@@ -80,6 +80,8 @@ def isolated_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.setenv("OMNIKIT_STATE_DIR", str(fake_state))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(fake_home / ".claude"))
+    for var in ("T3CODE_HOME", "CODEX_HOME", "GEMINI_CLI_HOME", "OMNIKIT_HOME"):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(profiles, "STATE", fake_state)
     monkeypatch.setattr(homes, "HOME", fake_home)
     return fake_state
@@ -318,6 +320,10 @@ def test_skl004_ast_handles_compare_dispatch_and_positional_scripts(sroot: Path)
 
 FAKE_SECRETS = {
     "sk": "sk-" + "a1B2c3D4" * 3,
+    "sk_ant": "sk-" + "ant-api03-" + "AbCd1234_-" * 3,
+    "sk_proj": "sk-" + "proj-" + "XyZ98765_-" * 3,
+    "ghp": "ghp" + "_" + "aB3dE6gH9" * 4,
+    "gh_pat": "github_pat" + "_" + "11ABCDEFG_" + "xY9z" * 12,
     "google": "AI" + "za" + "x" * 35,
     "oauth": "ya29" + "." + "A0b" * 10,
     "pem": "-----BEGIN " + "RSA PRIVATE KEY" + "-----",
@@ -429,11 +435,58 @@ def test_skl008_body_bytes_ratchet(sroot: Path, tmp_path: Path):
     b_errs, stats = validate.check_budget(data, sroot)
     assert b_errs == [] and stats["max_skill_body_bytes"] == size
     assert any("[SKL-008]" in e for e in validate.check_governance(data, sroot))
-    # 值不合法：check_budget 報錯，不當成沒設
-    for bad in ("-5", "abc", "true", "0"):
+    # 值不合法：check_budget 報錯，不當成沒設（含顯式 null）
+    for bad in ("-5", "abc", "true", "0", "null"):
         (data / "rules" / "budget.yaml").write_text(BUDGET_BASE + f"  skill_body_max_bytes: {bad}\n", encoding="utf-8")
         assert any("skill_body_max_bytes" in e for e in validate.check_budget(data, sroot)[0]), bad
         assert validate.skill_body_limit(data) is None
+
+
+def test_review_fixes_skl004_skl007_governance_and_soft_warnings(sroot: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """跨家審查 P2-1..P2-4 邊界補強：動態 subparsers、uv run --with、文字引用穿出、註解含 until、inline fence、副本目錄、假警報收斂。"""
+    sd = mk_skill(sroot, "edge-skill", body=(
+        "# 邊界\n\n"
+        "```inline``` 不是 fence，後面的 [斷頭](references/missing.md) 要被抓到。\n\n"
+        "```\n# Wait until server is ready\n// check while running\necho ok\nsleep 1\n```\n\n"
+        "```\nuv run scripts/dyn.py run\nuv run --with pyyaml scripts/stat.py ghost\n```\n"))
+    (sd / "scripts").mkdir()
+    (sd / "scripts" / "dyn.py").write_text(
+        "import argparse\nHANDLERS = {'run': 1}\ndef main():\n    ap = argparse.ArgumentParser()\n"
+        "    sub = ap.add_subparsers()\n    for k in HANDLERS:\n        sub.add_parser(k)\n", encoding="utf-8")
+    (sd / "scripts" / "stat.py").write_text(
+        "import argparse\ndef main():\n    ap = argparse.ArgumentParser()\n"
+        "    sub = ap.add_subparsers()\n    sub.add_parser('real')\n", encoding="utf-8")
+    errors = errs_of(sroot)
+    assert not any("dyn.py" in e for e in errors), errors
+    assert has(errors, "SKL-004", "scripts/stat.py", "子指令「ghost」")
+    assert has(errors, "SKL-004", "references/missing.md")
+    assert not any("[SKL-007]" in e for e in errors), errors
+
+    # 文字引用 symlink 穿出 skills 目錄（以 resolve mock 確保任何作業系統無須 symlink 權限也能穩定測到）
+    sd2 = mk_skill(sroot, "sym-skill", body="# 測試\n\n參考 `references/escaped.md`。\n")
+    (sd2 / "references").mkdir()
+    esc = sd2 / "references" / "escaped.md"
+    esc.write_text("# x\n", encoding="utf-8")
+    outside = tmp_path / "outside.md"
+    outside.write_text("# out\n", encoding="utf-8")
+    real_resolve = Path.resolve
+    monkeypatch.setattr(Path, "resolve", lambda self, *a, **kw: outside if self == esc else real_resolve(self, *a, **kw))
+    assert has(errs_of(sroot), "SKL-004", "references/escaped.md", "穿出 skills 目錄")
+    monkeypatch.undo()
+
+    # 副本 repo 跑 check_governance(data) 會自動找 data.parent/engine/skills，不靜默跳過
+    data = mk_data(tmp_path, BUDGET_BASE)
+    assert any("[SKL-004]" in e for e in validate.check_governance(data))
+
+    # P2-4：disable-model-invocation: true 免檢負面觸發、選單純提 MCP 不誤報、標題含 ECONNREFUSED 算結構化恢復
+    clean_root = tmp_path / "clean" / "engine" / "skills"
+    clean_root.mkdir(parents=True)
+    mk_skill(clean_root, "manual-menu", desc="只在明確輸入 /menu 時使用；單純回覆好不要用。",
+             extra_fm="disable-model-invocation: true\n",
+             body="# 選單\n\n7. 清點：檢查 CLI、MCP 與端點。一律確認結果。\n")
+    mk_skill(clean_root, "cap-tool", desc="清點 CLI 與 MCP；不要用在一般聊天。",
+             body="# 清點\n\n用 `t3 thread list` 檢查，一律確認。\n\n## 看到 t3 (ECONNREFUSED)：重啟中\n\n改走 t3_cli。\n")
+    assert warns_of(clean_root) == []
 
 
 # ---------- 軟警告與 --strict-skills ----------
@@ -759,7 +812,7 @@ def test_log_from_brief_rejects_bad_or_missing_id(isolated_state: Path, capsys: 
     outside = isolated_state / "dispatch" / "secret.json"
     outside.parent.mkdir(parents=True, exist_ok=True)
     outside.write_text(json.dumps({"task": "docs", "class": "claude-opus", "thinking": "medium"}), encoding="utf-8")
-    for bad in ("../secret", "..\\secret", "a/b", "b-does-not-exist", ""):
+    for bad in ("../secret", "..\\secret", "a/b", "b-does-not-exist", "", "b-ok\n"):
         with pytest.raises(SystemExit):
             dispatch.main(["log", "--from-brief", bad, "--verdict", "pass", "--dry-run"])
     broken = dispatch.pending_dir(isolated_state)
@@ -769,3 +822,100 @@ def test_log_from_brief_rejects_bad_or_missing_id(isolated_state: Path, capsys: 
         dispatch.main(["log", "--from-brief", "b-broken", "--verdict", "pass", "--dry-run"])
     capsys.readouterr()
     assert not dispatch.log_path(isolated_state).exists()
+
+
+def test_review_fixes_brief_track_review_and_override_guards(isolated_state: Path, capsys: pytest.CaptureFixture):
+    """跨家審查 P1-1 + P2-5：--author-class --track 寫審查路由、覆寫 --channel native／跨 driver 不殘留舊實例、7 天孤檔清理、極長實例保護。"""
+    use_sample_profile(isolated_state)
+    # 1. brief --task verify --author-class claude-fable --track 應追蹤審查路由 gemini-carbon，而非 primary claude-opus
+    got = json.loads(run_main(capsys, "brief", "--task", "verify", "--author-class", "claude-fable", "--track", "--json"))
+    CREATED_BRIEF_IDS.add(got["brief_id"])
+    assert got["primary"]["class"] == "claude-opus" and got["review"]["class"] == "gemini-carbon"
+    pfile = Path(got["pending_file"])
+    doc = json.loads(pfile.read_text(encoding="utf-8"))
+    assert (doc["target"], doc["class"], doc["role"], doc["channel"], doc["instance"]) == (
+        "review", "gemini-carbon", "reviewer", "delegate_task", "antigravity_main")
+    rec = log_record(capsys, "--from-brief", got["brief_id"], "--verdict", "pass", "--subject-pass", "no", "--dry-run")
+    assert (rec["class"], rec["model"], rec["role"], rec["channel"], rec["instance"], rec["subject_pass"], rec["model_ok"]) == (
+        "gemini-carbon", "gemini-4-carbon", "reviewer", "delegate_task", "antigravity_main", False, True)
+
+    # 2. 非 verify 任務（如 synthesis）帶 --author-class --track 也記為 reviewer；無可派審查者加 --track 明確報錯不寫 pending
+    syn = json.loads(run_main(capsys, "brief", "--task", "synthesis", "--author-class", "claude-fable", "--track", "--json"))
+    CREATED_BRIEF_IDS.add(syn["brief_id"])
+    syn_rec = log_record(capsys, "--from-brief", syn["brief_id"], "--verdict", "pass", "--subject-pass", "no", "--dry-run")
+    assert (syn_rec["task"], syn_rec["role"], syn_rec["class"], syn_rec["instance"]) == (
+        "synthesis", "reviewer", "gemini-carbon", "antigravity_main")
+    with pytest.raises(SystemExit):
+        dispatch.main(["brief", "--task", "docs", "--author-class", "gemini-fast", "--track"])
+    capsys.readouterr()
+
+    # 3. 手動覆寫 --channel native 省略 --instance 不殘留外部實例；跨 driver 改 --class 不殘留舊 driver 的實例與管道
+    docs_got, _ = track(capsys, isolated_state, task="docs")
+    assert docs_got["primary"]["instance"] == "antigravity_main"
+    ov_native = log_record(capsys, "--from-brief", docs_got["brief_id"], "--verdict", "pass", "--dry-run",
+                           "--class", "claude-opus", "--thinking", "medium", "--channel", "native")
+    assert (ov_native["class"], ov_native["channel"], ov_native["instance"]) == ("claude-opus", "native", "native")
+    ov_cross = log_record(capsys, "--from-brief", docs_got["brief_id"], "--verdict", "pass", "--dry-run",
+                          "--class", "claude-opus", "--thinking", "medium")
+    assert (ov_cross["class"], ov_cross["channel"], ov_cross["instance"]) == ("claude-opus", "native", "native")
+
+    # 4. 超過 7 天的舊 pending 孤檔在下次 write_pending 時自動清理
+    old = dispatch.pending_dir(isolated_state) / "b20260101-000000-000000.json"
+    old.write_text("{}\n", encoding="utf-8")
+    old_ts = (datetime.now(UTC) - timedelta(days=8)).timestamp()
+    os.utime(old, (old_ts, old_ts))
+    _, fresh = track(capsys, isolated_state, task="docs")
+    assert not old.exists() and fresh.is_file()
+
+    # 5. 極長實例名不切壞尾端 log 樣板與 Antigravity 四條收尾規定
+    long_b = json.loads(json.dumps(got))
+    for k in ("primary", "backup", "review"):
+        if long_b.get(k):
+            long_b[k]["instances"] = [f"antigravity_{'x' * 300}_{i}" for i in range(3)]
+            long_b[k]["instance"] = long_b[k]["instances"][0]
+    rendered = dispatch.brief_text(long_b)
+    assert len(rendered.encode("utf-8")) <= dispatch.BRIEF_MAX_BYTES
+    assert f"log --from-brief {got['brief_id']} --verdict <pass|fail|partial|skipped>" in rendered
+    assert "4. 伺服器、watcher 一律背景啟動" in rendered
+
+
+def test_review_fixes_brief_pick_burn_and_peer_review_policy():
+    """跨家審查 P1-3：中級 burn 不誤派審查、單帳號 burn 維持跨家、Carbon 冷卻不降級用 Neon 審 Fable、備援註記保留。"""
+    table = dispatch.resolved(POL, SAMPLE, "claude")
+    burn_all = {"triggered": True, "author_driver": "claudeAgent", "swaps": [
+        {"author_class": "claude-opus", "class": "claude-fable", "model": "claude-fable-5-2", "thinking": "high",
+         "thinking_name": "effort", "instances": ["claude_only", "native"], "unverified": []},
+        {"author_class": "claude-fable", "class": "claude-opus", "model": "claude-opus-5-5", "thinking": "xhigh",
+         "thinking_name": "effort", "instances": ["claude_only", "native"], "unverified": []},
+    ]}
+    # 1. 中級任務（docs）無 second_opinion，即使 burn=True 也不應誤派審查
+    med_rev = dispatch.brief_pick(POL, SAMPLE, table, burn_all, "docs", "claude-opus")["review"]
+    assert med_rev["source"] == "none"
+
+    # 2. 個人層僅 1 個 Claude 實例時觸發 burn，不得吞掉唯一合法的跨家選項 gemini-carbon
+    single_claude = {
+        "instances": {
+            "claude_only": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-fable"]},
+            "ag_main": {"driver": "antigravity", "classes": ["gemini-carbon", "gemini-pro"]},
+        },
+        "visibility": "visible",
+    }
+    st_single = dispatch.resolved(POL, single_claude, "claude")
+    single_rev = dispatch.brief_pick(POL, single_claude, st_single, burn_all, "synthesis", "claude-fable")["review"]
+    assert single_rev["source"] == "cross_vendor" and single_rev["class"] == "gemini-carbon"
+
+    # 3. Carbon 冷卻不可用時，claude-fable 不得降級派 gemini-pro（Neon）；claude-opus 仍可用 Neon 備援且保留備援註記
+    no_carbon = dispatch.resolved(POL, SAMPLE, "claude",
+                                  judge=lambda i, m: (m != "gemini-4-carbon", "冷卻中"))
+    fable_rev = dispatch.brief_pick(POL, SAMPLE, no_carbon, None, "synthesis", "claude-fable")["review"]
+    assert fable_rev["source"] == "none"
+    opus_b = dispatch.brief_pick(POL, SAMPLE, no_carbon, None, "synthesis", "claude-opus")
+    assert opus_b["review"]["source"] == "cross_vendor" and opus_b["review"]["class"] == "gemini-pro"
+    assert "備援" in dispatch.brief_text({**opus_b, "profile": "sample"})
+
+    # 4. 無 Fable 時審 Gemini 由 Opus xhigh 備援接手，brief_text 保留「備援」註記
+    gem_no_fable = {"instances": {"ag": {"driver": "antigravity", "classes": ["gemini-carbon", "gemini-pro"]}}}
+    gnf_b = dispatch.brief_pick(POL, gem_no_fable, dispatch.resolved(POL, gem_no_fable, "claude"),
+                                None, "synthesis", "gemini-carbon")
+    assert gnf_b["review"]["class"] == "claude-opus" and gnf_b["review"]["thinking"] == "xhigh"
+    assert "備援" in dispatch.brief_text({**gnf_b, "profile": "test"})

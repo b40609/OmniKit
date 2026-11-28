@@ -2104,7 +2104,8 @@ def run_agy(pol, args):
 # 純文字輸出硬上限 BRIEF_MAX_BYTES。預設唯讀、不寫任何檔；--track 才寫一筆 pending，給 log --from-brief 帶欄位與算耗時。
 
 BRIEF_MAX_BYTES = 1500
-BRIEF_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+BRIEF_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
+PENDING_TTL_DAYS = 7
 PENDING_FIELDS = ("ts", "task", "level", "class", "model", "thinking", "channel", "instance")
 T3_CHANNELS = ("delegate_task", "t3_thread_launch", "t3_cli")
 # 派給 Antigravity 的四條收尾規定（政策 antigravity_turns.brief 的精簡版；selftest 會核對條數一致）
@@ -2207,24 +2208,56 @@ def brief_pick(pol, mine, table, burn, task, author_class=None):
     pre = next((o for o in lv["options"] if o["kind"] == "prework" and takes(o) and not o["skip"]), None)
     review = None
     if author_class:
-        swap = next((s for s in (burn or {}).get("swaps") or []
-                     if (burn or {}).get("triggered") and s.get("author_class") == author_class), None)
-        fam, author_model = model_family(pol, author_class), classes[author_class]["model"]
-        cross = next((o for o in lv["options"] if o["kind"] == "second_opinion" and not o["skip"]
-                      and model_family(pol, o["class"]) != fam and o["model"] != author_model), None)
-        if swap:
-            drv = classes[swap["class"]]["driver"]
-            chans = brief_channels(pol, mine, drv, swap["instances"][0])
-            review = {"source": "burn", "author_class": author_class, "class": swap["class"], "model": swap["model"],
-                      "driver": drv, "thinking_name": swap["thinking_name"], "thinking": swap["thinking"],
-                      "instance": swap["instances"][0], "instances": list(swap["instances"]),
-                      "unverified": list(swap.get("unverified") or []), "channel": chans[0], "channels": chans,
-                      "why": "額度到期改判：同一家、不同模型、不同帳號（不能用作者那個帳號）"}
-        elif cross:
-            review = {"source": "cross_vendor", "author_class": author_class, **_brief_option(pol, mine, cross)}
-        else:
+        has_second_opinion = any(o["kind"] == "second_opinion" for o in lv["options"])
+        if not has_second_opinion:
             review = {"source": "none", "author_class": author_class,
-                      "why": "這一級沒有能派的不同家審查者：不做跨家審查，也不讓同一個模型審自己"}
+                      "why": "這一級政策沒有設第二意見審查"}
+        else:
+            swap = next((s for s in (burn or {}).get("swaps") or []
+                         if (burn or {}).get("triggered") and s.get("author_class") == author_class), None)
+            # 單一可自動派帳號時無法滿足「不同帳號」：依政策維持跨家第二意見，不吞掉跨家審查者
+            if swap:
+                author_drv = classes[author_class]["driver"]
+                mine_insts = (mine or {}).get("instances") or {}
+                same_drv_auto = [k for k, v in mine_insts.items()
+                                 if isinstance(v, dict) and v.get("driver") == author_drv
+                                 and v.get("classes") and v.get("usage_scope") != "manual_only"]
+                if mine_insts and len(same_drv_auto) <= 1:
+                    swap = None
+            fam, author_model = model_family(pol, author_class), classes[author_class]["model"]
+
+            def _cross_eligible(o):
+                if o["kind"] != "second_opinion" or o["skip"]:
+                    return False
+                if model_family(pol, o["class"]) == fam or o["model"] == author_model:
+                    return False
+                # 政策明訂 gemini-pro（Neon）僅作審 Claude Opus 的備援，不得降級審 Claude Fable
+                if author_class == "claude-fable" and o["class"] == "gemini-pro":
+                    return False
+                return True
+
+            cross = next((o for o in lv["options"] if _cross_eligible(o)), None)
+            if swap:
+                drv = classes[swap["class"]]["driver"]
+                insts = list(swap["instances"])
+                chans = brief_channels(pol, mine, drv, insts[0])
+                non_native = [i for i in insts if i != "native"]
+                cross_opt = _brief_option(pol, mine, cross) if cross else None
+                why = "額度到期改判：同一家、不同模型、不同帳號（不能用作者那個帳號）"
+                if len(non_native) < 2 and cross_opt:
+                    why += f"；若作者用 {insts[0]}，改維持跨家 {cross_opt['class']}（{cross_opt['instance'] or '—'}）"
+                review = {"source": "burn", "author_class": author_class, "class": swap["class"], "model": swap["model"],
+                          "driver": drv, "thinking_name": swap["thinking_name"], "thinking": swap["thinking"],
+                          "instance": insts[0], "instances": insts,
+                          "unverified": list(swap.get("unverified") or []), "channel": chans[0], "channels": chans,
+                          "why": why}
+                if cross_opt:
+                    review["cross_fallback"] = cross_opt
+            elif cross:
+                review = {"source": "cross_vendor", "author_class": author_class, **_brief_option(pol, mine, cross)}
+            else:
+                review = {"source": "none", "author_class": author_class,
+                          "why": "這一級沒有能派的對等不同家審查者：不做跨家審查，也不讓同一個模型審自己"}
     prework = _brief_option(pol, mine, pre) if pre else None
     picked = [x for x in (primary, backup, prework, review) if x and x.get("driver")]
     return {"task": task, "level": level, "level_name": lv.get("name", level), "primary": primary, "backup": backup,
@@ -2244,8 +2277,8 @@ def _clip(text, limit):
 
 
 def _brief_line(head, o, channels=True):
-    inst = o["instance"] or "—"
-    more = [i for i in o["instances"][1:3]]
+    inst = _clip(o["instance"] or "—", 40)
+    more = [_clip(i, 24) for i in o["instances"][1:3]]
     inst += f"（另有 {'、'.join(more)}）" if more else ""
     inst += "（未實測，先小量探測）" if o["instance"] in (o.get("unverified") or []) else ""
     line = f"{head}：{o['class']}（{o['model']}）{o['thinking_name']} {o['thinking']}；實例 {inst}"
@@ -2273,7 +2306,12 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
             add(f"  條件：{_clip(b['backup']['when'], 70)}", 2)
     r = b.get("review")
     if r:
-        add(_brief_line(f"審查（作者 {r['author_class']}）", r) + (f"；{r['why']}" if r.get("why") else "")
+        extra_r = ""
+        if r.get("why"):
+            extra_r = f"；{r['why']}"
+        elif r.get("note") and "備援" in str(r["note"]):
+            extra_r = f"；{_clip(r['note'], 48)}"
+        add(_brief_line(f"審查（作者 {r['author_class']}）", r) + extra_r
             if r.get("class") else f"審查（作者 {r['author_class']}）：{r['why']}")
     if b.get("prework"):
         add(_brief_line("前置（可選，不下結論）", b["prework"], channels=False), 3)
@@ -2281,14 +2319,19 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
         add("已跳過：" + "、".join(f"{s['class']}（{_clip(s['why'], 30)}）" for s in b["skipped"][:3]), 4)
     if b.get("antigravity_finish"):
         add("Antigravity 收尾（寫進任務說明）：" + "；".join(f"{i}. {t}" for i, t in enumerate(b["antigravity_finish"], 1)))
-    if p:
-        add(f"任務說明寫明：級別 {b['level']}、{p['thinking_name']} {p['thinking']}；結果由主控驗收")
+    is_review_target = bool(r and r.get("class"))
+    active = r if is_review_target else p
+    if active:
+        tag = "（審查路由）" if is_review_target else ""
+        add(f"任務說明寫明：級別 {b['level']}、{active['thinking_name']} {active['thinking']}{tag}；結果由主控驗收")
         if b.get("brief_id"):
-            add(f"brief_id：{b['brief_id']}（已記 pending；收完結果用下面這行記，欄位與耗時自動帶入）")
+            kind_tag = "［審查］" if is_review_target else ""
+            add(f"brief_id：{b['brief_id']}（已記 pending{kind_tag}；收完結果用下面這行記，欄位與耗時自動帶入）")
             add(f"log：{runner} log --from-brief {b['brief_id']} {verdict}")
         else:
-            where = "" if p["channel"] == "native" else f" --channel {p['channel']} --instance {p['instance']}"
-            add(f"log：{runner} log --task {b['task']} --class {p['class']} --thinking {p['thinking']}{where} {verdict}")
+            where = "" if active["channel"] == "native" else f" --channel {active['channel']} --instance {active['instance']}"
+            role_flag = " --role reviewer" if (is_review_target and b["task"] != "verify") else ""
+            add(f"log：{runner} log --task {b['task']} --class {active['class']} --thinking {active['thinking']}{where}{role_flag} {verdict}")
 
     def render(keep):
         return "\n".join(text for i, (_, text) in enumerate(rows) if i in keep)
@@ -2298,7 +2341,7 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
         if len(render(keep | {i}).encode("utf-8")) <= limit:
             keep.add(i)
     text = render(keep)
-    while len(text.encode("utf-8")) > limit:  # 保險：必要行本身超過上限時（實例名極長）從尾端裁，不會悄悄超限
+    while len(text.encode("utf-8")) > limit:  # 保險：必要行本身超過上限時從尾端裁，不會悄悄超限
         text = text[:-1]
     return text
 
@@ -2307,15 +2350,47 @@ def pending_dir(state):
     return Path(state) / "dispatch" / "pending"
 
 
+def _prune_stale_pending(pdir, now):
+    """順手清理超過 PENDING_TTL_DAYS 天的未結案 pending 孤檔，避免目錄長期堆積。"""
+    cutoff = now.timestamp() - PENDING_TTL_DAYS * 86400
+    try:
+        for stale in pdir.glob("*.json"):
+            try:
+                if stale.stat().st_mtime < cutoff:
+                    stale.unlink(missing_ok=True)
+            except OSError:
+                continue
+    except OSError:
+        pass
+
+
 def write_pending(state, b, now=None):
-    """brief --track：把這次選路記成一筆 pending，回 (brief_id, 檔案路徑)。"""
+    """brief --track：把這次選路記成一筆 pending，回 (brief_id, 檔案路徑)。
+    若帶了 --author-class（b['review'] 非空），追蹤的是審查路由（含 role='reviewer'）；無可派審查者則明確報錯。"""
     now = now or datetime.now(UTC)
-    p = b["primary"]
+    r = b.get("review")
+    if r is not None:
+        if not r.get("class"):
+            raise SystemExit("這一級沒有可派的審查者，沒有東西可以追蹤（--track）；不做跨家審查，也不讓同一個模型審自己")
+        picked = r
+        role = "reviewer"
+        route_target = "review"
+    else:
+        picked = b.get("primary")
+        if not picked:
+            raise SystemExit("這一級沒有可派的主路由，沒有東西可以追蹤（--track）；跑 show 看每個選項跳過的原因")
+        role = "reviewer" if b["task"] == "verify" else None
+        route_target = "primary"
     brief_id = f"b{now.strftime('%Y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
     doc = {"brief_id": brief_id, "ts": now.isoformat(timespec="seconds"), "task": b["task"], "level": b["level"],
-           "class": p["class"], "model": p["model"], "thinking": p["thinking"], "channel": p["channel"], "instance": p["instance"]}
-    path = pending_dir(state) / f"{brief_id}.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
+           "target": route_target, "class": picked["class"], "model": picked["model"], "thinking": picked["thinking"],
+           "channel": picked["channel"], "instance": picked["instance"]}
+    if role:
+        doc["role"] = role
+    pdir = pending_dir(state)
+    pdir.mkdir(parents=True, exist_ok=True)
+    _prune_stale_pending(pdir, now)
+    path = pdir / f"{brief_id}.json"
     path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     return brief_id, path
 
@@ -2336,11 +2411,36 @@ def read_pending(state, brief_id):
     return doc, path
 
 
-def apply_pending(args, pending, now=None):
-    """把 pending 的欄位補進沒顯式給的 log 參數；沒給 --duration-sec 就用現在減 brief 的時間。直接改 args。"""
-    for key, field in (("task", "task"), ("cls", "class"), ("thinking", "thinking"), ("channel", "channel"), ("instance", "instance")):
-        if getattr(args, key, None) is None and isinstance(pending.get(field), str) and pending[field]:
-            setattr(args, key, pending[field])
+def apply_pending(args, pending, pol=None, now=None):
+    """把 pending 的欄位補進沒顯式給的 log 參數；沒給 --duration-sec 就用現在減 brief 的時間。直接改 args。
+    覆寫保護：
+    - 顯式傳 --channel native 且沒給 --instance 時，instance 固定為 native，不沿用 pending 的外部實例；
+    - 顯式傳 --class 且其 driver 與 pending 不同時，不沿用舊 driver 的 thinking、channel 與 instance。"""
+    explicit_cls = getattr(args, "cls", None)
+    explicit_channel = getattr(args, "channel", None)
+    explicit_inst = getattr(args, "instance", None)
+    pending_cls = pending.get("class")
+    driver_changed = False
+    if pol and explicit_cls and pending_cls and explicit_cls != pending_cls:
+        classes = pol.get("model_classes") or {}
+        if explicit_cls in classes and pending_cls in classes:
+            driver_changed = classes[explicit_cls].get("driver") != classes[pending_cls].get("driver")
+
+    if getattr(args, "task", None) is None and isinstance(pending.get("task"), str) and pending["task"]:
+        args.task = pending["task"]
+    if getattr(args, "role", None) is None and isinstance(pending.get("role"), str) and pending["role"]:
+        args.role = pending["role"]
+    if explicit_cls is None and isinstance(pending_cls, str) and pending_cls:
+        args.cls = pending_cls
+    if not driver_changed:
+        if getattr(args, "thinking", None) is None and isinstance(pending.get("thinking"), str) and pending["thinking"]:
+            args.thinking = pending["thinking"]
+        if explicit_channel is None and isinstance(pending.get("channel"), str) and pending["channel"]:
+            args.channel = pending["channel"]
+        if explicit_inst is None and explicit_channel != "native" and isinstance(pending.get("instance"), str) and pending["instance"]:
+            args.instance = pending["instance"]
+    if getattr(args, "channel", None) == "native" and explicit_inst is None:
+        args.instance = "native"
     if getattr(args, "duration_sec", None) is None:
         try:
             started = datetime.fromisoformat(str(pending.get("ts")))
@@ -2496,8 +2596,6 @@ def main(argv=None):
         b = brief_pick(pol, mine, live["table"], live["burn"], args.task, args.author_class)
         b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None})
         if args.track:
-            if not b["primary"]:
-                raise SystemExit("這一級沒有可派的主路由，沒有東西可以追蹤（--track）；跑 show 看每個選項跳過的原因")
             b["brief_id"], path = write_pending(state, b)
             b["pending_file"] = str(path)
         text = brief_text(b, runner=_runner())
@@ -2532,7 +2630,7 @@ def main(argv=None):
         pending_file = None
         if args.from_brief:
             pending, pending_file = read_pending(state, args.from_brief)
-            apply_pending(args, pending)
+            apply_pending(args, pending, pol=pol)
         missing = [flag for flag, key in (("--task", "task"), ("--class", "cls"), ("--thinking", "thinking"))
                    if not getattr(args, key, None)]
         if missing:  # 這三個原本是 argparse 的 required；有 --from-brief 時可以由 pending 補，所以改在這裡檢查
