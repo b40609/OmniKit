@@ -62,6 +62,8 @@ jobs:
       - run: uv run engine/scripts/dispatch.py --selftest
       - run: uv run engine/scripts/dispatch.py check
       - run: uv run engine/skills/omnikit-dispatch/scripts/run.py show > /dev/null
+      # 單步選路（Code Mode）：只印這個任務該用的主路由，輸出上限 1,500 bytes
+      - run: uv run engine/skills/omnikit-dispatch/scripts/run.py brief --task synthesis > /dev/null
       # 帳號池第一、二、三階段：名冊與規約表、模型淘汰過濾、探測計畫、狀態機與接手順序、煙霧題組／試用／每週差異、多使用者建議器
       - run: uv run engine/scripts/accounts.py --selftest
       - run: uv run engine/scripts/accounts.py check

@@ -23,8 +23,13 @@ T3 透過 Agent SDK 跑 Claude 時狀態列會不會執行，還沒實測（待�
 
 用法：
   uv run engine/scripts/dispatch.py show [--agent claude|codex|antigravity] [--json]   套上這台 profile 之後的分派表
+  uv run engine/scripts/dispatch.py brief --task <類型> [--agent claude|codex|antigravity] [--author-class <類別>]
+        [--burn <實例>] [--track] [--json]                                           單步選路：只印這個任務該用的主路由、最多 1 個備援、
+                                                                                     log 樣板（純文字 <= 1,500 bytes）；預設不寫檔，
+                                                                                     --track 才寫 ~/.omnikit/dispatch/pending/<brief_id>.json
   uv run engine/scripts/dispatch.py check                                            檢查兩層政策
   uv run engine/scripts/dispatch.py log --task <類型> --class <類別> --thinking <程度> --verdict pass|fail|partial|skipped
+        [--from-brief <brief_id>]（有它時 --task、--class、--thinking、--channel、--instance 沒給的由 pending 檔帶入並自動算耗時）
         [--first-pass yes|no] [--retries N] [--retries-infra N] [--retries-quality N] [--escalations N] [--final-class <類別>]
         [--origin field|eval|probe] [--role author|reviewer|prework|judge] [--infra <基礎設施問題>]
         [--scope complete|capped_by_caller|truncated_by_model | --scope-capped] [--unverified]
@@ -52,7 +57,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from pathlib import Path
 
 import yaml
@@ -862,6 +867,10 @@ def _clamp_thinking_for_class(cls_spec, thinking):
 def make_record(pol, args, version, profile, project, now=None):
     """命令列參數 → 一筆 Schema v2 紀錄；不合政策或違反源頭防呆的直接失敗（SystemExit），不寫半筆。"""
     tasks, classes = pol["tasks"], pol["model_classes"]
+    lacking = [flag for flag, key in (("--task", "task"), ("--class", "cls"), ("--thinking", "thinking"))
+               if not getattr(args, key, None)]
+    if lacking:  # 命令列那層已改成選填（--from-brief 可以補），這裡守住不寫半筆
+        raise SystemExit(f"缺少必填參數：{'、'.join(lacking)}")
     if args.task not in tasks:
         raise SystemExit(f"任務類型不存在：{args.task}，可選：{'、'.join(tasks)}")
     level = getattr(args, "level", None) or tasks[args.task]["level"]
@@ -2089,6 +2098,260 @@ def run_agy(pol, args):
     return out
 
 
+# ---------- brief：單步選路（Code Mode） ----------
+# show 把整張分派表（約 14 KB）印進對話；多數時候 agent 只需要「這個任務類型現在該派給誰」。
+# brief 用跟 show 同一份 resolved() 與 burn_decision() 的結果，只挑這一級第 1 個能派的主路由與最多 1 個備援，
+# 純文字輸出硬上限 BRIEF_MAX_BYTES。預設唯讀、不寫任何檔；--track 才寫一筆 pending，給 log --from-brief 帶欄位與算耗時。
+
+BRIEF_MAX_BYTES = 1500
+BRIEF_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+PENDING_FIELDS = ("ts", "task", "level", "class", "model", "thinking", "channel", "instance")
+T3_CHANNELS = ("delegate_task", "t3_thread_launch", "t3_cli")
+# 派給 Antigravity 的四條收尾規定（政策 antigravity_turns.brief 的精簡版；selftest 會核對條數一致）
+AGY_FINISH_SHORT = (
+    "交付物先寫成檔案（路徑寫進任務說明）",
+    "最後一個動作寫完成標記 <交付檔>.done，寫完才回覆",
+    "最後回覆 <= 10 行，附交付檔路徑",
+    "伺服器、watcher 一律背景啟動",
+)
+
+
+def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
+    """show 與 brief 共用的即時分派資料：帳號名冊、額度、依策略排好的實例、分派表與第二意見改判。只讀不寫。"""
+    import account_pool
+    import accounts  # 帳號名冊與模型過濾；accounts 也 import 這支，所以在這裡才載入
+    pdoc = account_pool.load_state(state)
+    rows, judge, model_note = accounts.annotate(pol, mine, data, state, pool_doc=pdoc)
+    filtered, hints = accounts.filtered_summary(pol, mine, state, accounts.rates_index())
+    th = pol["usage_signal"]["claude_weekly_threshold_pct"]
+    c_quotas = account_pool.claude_quotas(state, rows, mine, th)
+    c_sel = account_pool.select_claude_instance(rows, mine, c_quotas, pdoc)
+    plan = account_pool.failover_plan(pol, mine, rows, pdoc, c_quotas)
+    alerts = account_pool.pending_alerts(pdoc, rows)
+    u = weekly_usage(state, th)  # 這段對話自己（native）的狀態列快照
+    per_inst = {q["instance"]: instance_usage(q, th) for q in c_quotas}
+    if u.get("over") is not None:
+        per_inst["native"] = u
+    verified = verified_pairs(state)
+    table = resolved(pol, mine, agent, judge, model_note, claude_order=c_sel.get("ordered"),
+                     verified=verified, usage=per_inst)
+    sob = pol.get("second_opinion_burn") or {}
+    cands = account_pool.burn_candidates(rows, mine, c_quotas, pdoc, within_hours=sob.get("within_hours"),
+                                         min_remaining_pct=sob.get("min_weekly_remaining_pct", 20), forced=list(forced_burn or []))
+    burn = burn_decision(pol, mine, cands, agent, judge, model_note, verified)
+    return {"rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas,
+            "claude_selection": c_sel, "failover": plan, "alerts": alerts, "usage": u, "usage_by_instance": per_inst,
+            "table": table, "burn": burn}
+
+
+def model_family(pol, cls):
+    """審查要換「不同家的模型」：看模型代號是哪一家（antigravity-opus 跑的是 Claude 的模型，算 Claude）。"""
+    c = pol["model_classes"][cls]
+    model = str(c.get("model", ""))
+    return "claude" if model.startswith("claude-") else "gemini" if model.startswith("gemini-") else c.get("driver")
+
+
+def brief_channels(pol, mine, driver, instance):
+    """建議管道，依序：原生子代理就是 native；Antigravity 的模型照使用者的 visibility；指定 T3 實例的走 T3 的三個管道。"""
+    if instance == "native":
+        return ["native"]
+    if driver == "antigravity" and pol.get("visibility"):
+        chans = [c.get("channel") for c in visibility(pol, mine)["channels"] if c.get("channel") in CHANNELS]
+        if chans:
+            return chans
+    return list(T3_CHANNELS)
+
+
+def _brief_option(pol, mine, o):
+    drv = pol["model_classes"][o["class"]]["driver"]
+    insts = list(o.get("instances") or [])
+    chans = brief_channels(pol, mine, drv, insts[0] if insts else None)
+    return {"kind": o.get("kind"), "class": o["class"], "model": o["model"], "driver": drv,
+            "thinking_name": o["thinking_name"], "thinking": o["thinking"],
+            "instance": insts[0] if insts else None, "instances": insts, "unverified": list(o.get("unverified") or []),
+            "channel": chans[0], "channels": chans, "when": o.get("when"), "note": o.get("role") or o.get("note")}
+
+
+def _skip_reason(o):
+    if o.get("filtered"):
+        return f"已過濾：{o['filtered']}"
+    if o.get("superseded"):
+        return f"已有 {o['superseded']}"
+    if o.get("blocked"):
+        return str(o["blocked"][0].get("why") or "不能自動派")
+    if o.get("opt_in_missing"):
+        return "選配沒宣告"
+    return "沒有實例"
+
+
+def brief_pick(pol, mine, table, burn, task, author_class=None):
+    """從 resolved() 的分派表挑這個任務類型要用的：第 1 個沒跳過、接這個任務的主路由（route），加最多 1 個備援；
+    有前置（prework）就附第一個能派的；給了作者類別就附審查選項（額度到期改判優先，否則第一個不同家模型的第二意見）。"""
+    tasks, classes = pol["tasks"], pol["model_classes"]
+    if task not in tasks:
+        raise SystemExit(f"任務類型不存在：{task}，可選：{'、'.join(tasks)}")
+    if author_class and author_class not in classes:
+        raise SystemExit(f"模型類別不存在：{author_class}，可選：{'、'.join(classes)}")
+    level = tasks[task]["level"]
+    lv = table[level]
+
+    def takes(o):
+        return not o.get("tasks") or task in o["tasks"]
+
+    routes = [o for o in lv["options"] if o["kind"] == "route" and takes(o)]
+    usable = [o for o in routes if not o["skip"]]
+    primary = _brief_option(pol, mine, usable[0]) if usable else None
+    backup = _brief_option(pol, mine, usable[1]) if len(usable) > 1 else None
+    first = routes.index(usable[0]) if usable else len(routes)
+    skipped = [{"class": o["class"], "why": _skip_reason(o)} for o in routes[:first]]
+    pre = next((o for o in lv["options"] if o["kind"] == "prework" and takes(o) and not o["skip"]), None)
+    review = None
+    if author_class:
+        swap = next((s for s in (burn or {}).get("swaps") or []
+                     if (burn or {}).get("triggered") and s.get("author_class") == author_class), None)
+        fam, author_model = model_family(pol, author_class), classes[author_class]["model"]
+        cross = next((o for o in lv["options"] if o["kind"] == "second_opinion" and not o["skip"]
+                      and model_family(pol, o["class"]) != fam and o["model"] != author_model), None)
+        if swap:
+            drv = classes[swap["class"]]["driver"]
+            chans = brief_channels(pol, mine, drv, swap["instances"][0])
+            review = {"source": "burn", "author_class": author_class, "class": swap["class"], "model": swap["model"],
+                      "driver": drv, "thinking_name": swap["thinking_name"], "thinking": swap["thinking"],
+                      "instance": swap["instances"][0], "instances": list(swap["instances"]),
+                      "unverified": list(swap.get("unverified") or []), "channel": chans[0], "channels": chans,
+                      "why": "額度到期改判：同一家、不同模型、不同帳號（不能用作者那個帳號）"}
+        elif cross:
+            review = {"source": "cross_vendor", "author_class": author_class, **_brief_option(pol, mine, cross)}
+        else:
+            review = {"source": "none", "author_class": author_class,
+                      "why": "這一級沒有能派的不同家審查者：不做跨家審查，也不讓同一個模型審自己"}
+    prework = _brief_option(pol, mine, pre) if pre else None
+    picked = [x for x in (primary, backup, prework, review) if x and x.get("driver")]
+    return {"task": task, "level": level, "level_name": lv.get("name", level), "primary": primary, "backup": backup,
+            "prework": prework, "review": review, "skipped": skipped,
+            "antigravity_finish": list(AGY_FINISH_SHORT) if any(x["driver"] == "antigravity" for x in picked) else None}
+
+
+def _runner():
+    """log 樣板開頭的指令：從 skill 的 run.py 進來就印 run.py 的寫法，直接跑這支就印這支的。"""
+    return ("uv run engine/scripts/dispatch.py" if Path(sys.argv[0]).name == Path(__file__).name
+            else "uv run scripts/run.py")
+
+
+def _clip(text, limit):
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def _brief_line(head, o, channels=True):
+    inst = o["instance"] or "—"
+    more = [i for i in o["instances"][1:3]]
+    inst += f"（另有 {'、'.join(more)}）" if more else ""
+    inst += "（未實測，先小量探測）" if o["instance"] in (o.get("unverified") or []) else ""
+    line = f"{head}：{o['class']}（{o['model']}）{o['thinking_name']} {o['thinking']}；實例 {inst}"
+    return line + (f"；管道 {' > '.join(o['channels'])}" if channels else "")
+
+
+def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
+    """brief 的純文字輸出，UTF-8 不超過 limit bytes：必要的行一定印，選填的行（條件、前置、已跳過）照優先序放得下才加。"""
+    p, verdict = b.get("primary"), "--verdict <pass|fail|partial|skipped>"
+    rows = []  # (優先序, 文字)：0 是必要，數字越小越先保留；輸出照加入的順序
+
+    def add(text, rank=0):
+        rows.append((rank, text))
+
+    add(f"brief：{b['task']} → {b['level_name']}（{b['level']}）；profile {b.get('profile') or '—'}")
+    if p:
+        add(_brief_line("主路由", p))
+        if p.get("when"):
+            add(f"  條件：{_clip(p['when'], 70)}", 1)
+    else:
+        add("主路由：這一級沒有能派的選項；跑 show 看每個選項跳過的原因，不要自己派給清單外的模型")
+    if b.get("backup"):
+        add(_brief_line("備援", b["backup"]))
+        if b["backup"].get("when"):
+            add(f"  條件：{_clip(b['backup']['when'], 70)}", 2)
+    r = b.get("review")
+    if r:
+        add(_brief_line(f"審查（作者 {r['author_class']}）", r) + (f"；{r['why']}" if r.get("why") else "")
+            if r.get("class") else f"審查（作者 {r['author_class']}）：{r['why']}")
+    if b.get("prework"):
+        add(_brief_line("前置（可選，不下結論）", b["prework"], channels=False), 3)
+    if b.get("skipped"):
+        add("已跳過：" + "、".join(f"{s['class']}（{_clip(s['why'], 30)}）" for s in b["skipped"][:3]), 4)
+    if b.get("antigravity_finish"):
+        add("Antigravity 收尾（寫進任務說明）：" + "；".join(f"{i}. {t}" for i, t in enumerate(b["antigravity_finish"], 1)))
+    if p:
+        add(f"任務說明寫明：級別 {b['level']}、{p['thinking_name']} {p['thinking']}；結果由主控驗收")
+        if b.get("brief_id"):
+            add(f"brief_id：{b['brief_id']}（已記 pending；收完結果用下面這行記，欄位與耗時自動帶入）")
+            add(f"log：{runner} log --from-brief {b['brief_id']} {verdict}")
+        else:
+            where = "" if p["channel"] == "native" else f" --channel {p['channel']} --instance {p['instance']}"
+            add(f"log：{runner} log --task {b['task']} --class {p['class']} --thinking {p['thinking']}{where} {verdict}")
+
+    def render(keep):
+        return "\n".join(text for i, (_, text) in enumerate(rows) if i in keep)
+
+    keep = {i for i, (rank, _) in enumerate(rows) if rank == 0}
+    for i in sorted((i for i, (rank, _) in enumerate(rows) if rank), key=lambda i: rows[i][0]):
+        if len(render(keep | {i}).encode("utf-8")) <= limit:
+            keep.add(i)
+    text = render(keep)
+    while len(text.encode("utf-8")) > limit:  # 保險：必要行本身超過上限時（實例名極長）從尾端裁，不會悄悄超限
+        text = text[:-1]
+    return text
+
+
+def pending_dir(state):
+    return Path(state) / "dispatch" / "pending"
+
+
+def write_pending(state, b, now=None):
+    """brief --track：把這次選路記成一筆 pending，回 (brief_id, 檔案路徑)。"""
+    now = now or datetime.now(UTC)
+    p = b["primary"]
+    brief_id = f"b{now.strftime('%Y%m%d-%H%M%S')}-{os.urandom(3).hex()}"
+    doc = {"brief_id": brief_id, "ts": now.isoformat(timespec="seconds"), "task": b["task"], "level": b["level"],
+           "class": p["class"], "model": p["model"], "thinking": p["thinking"], "channel": p["channel"], "instance": p["instance"]}
+    path = pending_dir(state) / f"{brief_id}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
+    return brief_id, path
+
+
+def read_pending(state, brief_id):
+    """log --from-brief：讀 pending 檔，回 (內容, 路徑)；id 不合法、檔案不在或壞了就停，不寫半筆。"""
+    if not BRIEF_ID_RE.match(str(brief_id or "")):
+        raise SystemExit(f"brief_id 只能是英數、底線與連字號：{brief_id}")
+    path = pending_dir(state) / f"{brief_id}.json"
+    if not path.is_file():
+        raise SystemExit(f"找不到這筆 brief 的 pending 檔：{path}（brief 要加 --track 才會記；已經記過 log 的會被清掉）")
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"pending 檔讀不懂：{path}（{e}）") from e
+    if not isinstance(doc, dict):
+        raise SystemExit(f"pending 檔不是 JSON 物件：{path}")
+    return doc, path
+
+
+def apply_pending(args, pending, now=None):
+    """把 pending 的欄位補進沒顯式給的 log 參數；沒給 --duration-sec 就用現在減 brief 的時間。直接改 args。"""
+    for key, field in (("task", "task"), ("cls", "class"), ("thinking", "thinking"), ("channel", "channel"), ("instance", "instance")):
+        if getattr(args, key, None) is None and isinstance(pending.get(field), str) and pending[field]:
+            setattr(args, key, pending[field])
+    if getattr(args, "duration_sec", None) is None:
+        try:
+            started = datetime.fromisoformat(str(pending.get("ts")))
+        except ValueError:
+            return args
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=UTC)
+        args.duration_sec = max(0.0, round(((now or datetime.now(UTC)) - started).total_seconds(), 1))
+    return args
+
+
 # ---------- 主程式 ----------
 
 def context(*, allow_default_fallback=False):
@@ -2132,11 +2395,24 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p.add_argument("--burn", action="append", default=[], metavar="實例",
                    help="使用者明說要燒的實例（可重複）：當成快到期，第二意見照 second_opinion_burn 改判")
+    p = sub.add_parser("brief", help="單步選路：只印這個任務類型該用的主路由、最多 1 個備援與 log 樣板（<= 1,500 bytes）")
+    p.add_argument("--task", required=True, help="任務類型（共用層 tasks 的 key）")
+    p.add_argument("--agent", choices=list(AGENT_DRIVER), default="claude")
+    p.add_argument("--author-class", help="被審物的作者類別：加印對應的跨家（或額度到期改判的）審查選項")
+    p.add_argument("--burn", action="append", default=[], metavar="實例",
+                   help="使用者明說要燒的實例（可重複），同 show --burn")
+    p.add_argument("--track", action="store_true",
+                   help="把這次選路寫到 ~/.omnikit/dispatch/pending/<brief_id>.json，之後用 log --from-brief 帶入欄位並自動算耗時；沒加就不寫任何檔")
+    p.add_argument("--json", action="store_true")
     sub.add_parser("check")
-    p = sub.add_parser("log")
-    p.add_argument("--task", required=True)
-    p.add_argument("--class", dest="cls", required=True)
-    p.add_argument("--thinking", required=True)
+    p = p_log = sub.add_parser("log")
+    # --task、--class、--thinking 沒有 --from-brief 時必填；改在載入 pending 之後檢查（見下面 log 分支）
+    p.add_argument("--task")
+    p.add_argument("--class", dest="cls")
+    p.add_argument("--thinking")
+    p.add_argument("--from-brief", metavar="brief_id",
+                   help="brief --track 印的 brief_id：沒顯式給的 --task、--class、--thinking、--channel、--instance 由 pending 檔帶入，"
+                        "沒給 --duration-sec 就用時間差算；寫入成功後刪掉 pending 檔（--dry-run 不刪）")
     p.add_argument("--verdict", required=True)
     p.add_argument("--first-pass", choices=["yes", "no"])
     p.add_argument("--retries", type=int, default=0)
@@ -2156,7 +2432,7 @@ def main(argv=None):
     p.add_argument("--duration-sec", type=float, default=None, help="本次委派耗時（秒）")
     p.add_argument("--work", default=None, help="同一工作包／對照實驗叢集 ID")
     p.add_argument("--eval-ref-json", default=None, help="關聯盲評／評測 JSON 物件字串")
-    p.add_argument("--channel", choices=CHANNELS, default="native")
+    p.add_argument("--channel", choices=CHANNELS, default=None, help="沒給就是 native（有 --from-brief 時用 pending 檔的）")
     p.add_argument("--instance")
     p.add_argument("--level")
     p.add_argument("--project")
@@ -2215,28 +2491,25 @@ def main(argv=None):
         errors = check(pol, mine)
         print("\n".join(errors) if errors else f"分派政策沒有問題（profile：{name}）")
         return 1 if errors else 0
+    if args.cmd == "brief":
+        live = live_view(pol, mine, data, state, args.agent, args.burn)
+        b = brief_pick(pol, mine, live["table"], live["burn"], args.task, args.author_class)
+        b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None})
+        if args.track:
+            if not b["primary"]:
+                raise SystemExit("這一級沒有可派的主路由，沒有東西可以追蹤（--track）；跑 show 看每個選項跳過的原因")
+            b["brief_id"], path = write_pending(state, b)
+            b["pending_file"] = str(path)
+        text = brief_text(b, runner=_runner())
+        b["text_bytes"] = len(text.encode("utf-8"))
+        print(json.dumps(b, ensure_ascii=False, indent=2) if args.json else text)
+        return 0
     if args.cmd == "show":
         import account_pool
-        import accounts  # 帳號名冊與模型過濾；accounts 也 import 這支，所以在這裡才載入
-        pdoc = account_pool.load_state(state)
-        rows, judge, model_note = accounts.annotate(pol, mine, data, state, pool_doc=pdoc)
-        filtered, hints = accounts.filtered_summary(pol, mine, state, accounts.rates_index())
-        th = pol["usage_signal"]["claude_weekly_threshold_pct"]
-        c_quotas = account_pool.claude_quotas(state, rows, mine, th)
-        c_sel = account_pool.select_claude_instance(rows, mine, c_quotas, pdoc)
-        plan = account_pool.failover_plan(pol, mine, rows, pdoc, c_quotas)
-        alerts = account_pool.pending_alerts(pdoc, rows)
-        u = weekly_usage(state, th)  # 這段對話自己（native）的狀態列快照
-        per_inst = {q["instance"]: instance_usage(q, th) for q in c_quotas}
-        if u.get("over") is not None:
-            per_inst["native"] = u
-        verified = verified_pairs(state)
-        table = resolved(pol, mine, args.agent, judge, model_note, claude_order=c_sel.get("ordered"),
-                         verified=verified, usage=per_inst)
-        sob = pol.get("second_opinion_burn") or {}
-        cands = account_pool.burn_candidates(rows, mine, c_quotas, pdoc, within_hours=sob.get("within_hours"),
-                                             min_remaining_pct=sob.get("min_weekly_remaining_pct", 20), forced=args.burn)
-        burn = burn_decision(pol, mine, cands, args.agent, judge, model_note, verified)
+        live = live_view(pol, mine, data, state, args.agent, args.burn)
+        rows, filtered, hints, th = live["rows"], live["filtered"], live["hints"], live["threshold"]
+        c_quotas, c_sel, plan, alerts = live["claude_quotas"], live["claude_selection"], live["failover"], live["alerts"]
+        u, per_inst, table, burn = live["usage"], live["usage_by_instance"], live["table"], live["burn"]
         plines = []
         if c_sel.get("chosen"):
             plines.append(f"  Claude 實例推薦（工作包邊界挑，同一條不中途換）：{c_sel['chosen']}（{c_sel['reason']}）")
@@ -2256,10 +2529,21 @@ def main(argv=None):
                                           account_lines(rows, filtered, hints), plines, burn))
         return 0
     if args.cmd == "log":
+        pending_file = None
+        if args.from_brief:
+            pending, pending_file = read_pending(state, args.from_brief)
+            apply_pending(args, pending)
+        missing = [flag for flag, key in (("--task", "task"), ("--class", "cls"), ("--thinking", "thinking"))
+                   if not getattr(args, key, None)]
+        if missing:  # 這三個原本是 argparse 的 required；有 --from-brief 時可以由 pending 補，所以改在這裡檢查
+            p_log.error(f"缺少必填參數：{'、'.join(missing)}"
+                        + ("（pending 檔也沒有這些欄位）" if args.from_brief else "（或用 --from-brief <brief_id> 由 brief --track 的紀錄帶入）"))
         rec = make_record(pol, args, rules_version(data), name, project_name())
         pool_msg = None
         if not args.dry_run:
             append(log_path(state), rec)
+            if pending_file is not None:
+                pending_file.unlink(missing_ok=True)  # 記完就清掉這筆 brief 的暫存；--dry-run 不刪
             if rec.get("instance") and rec["instance"] != "native":
                 import account_pool
                 drv = pol["model_classes"][rec["class"]]["driver"]
@@ -2702,10 +2986,75 @@ def selftest():
            and not looks_like_noise_project("OmniKit")
            and not looks_like_noise_project("LinePort"))
 
+    # ---- brief：單步選路（Code Mode）----
+    st = resolved(pol, sample, "claude")
+    briefs = {task: brief_pick(pol, sample, st, None, task) for task in pol["tasks"]}
+
+    def first_route(table, task):
+        lv = table[pol["tasks"][task]["level"]]
+        return next((o for o in lv["options"] if o["kind"] == "route" and not o["skip"]
+                     and (not o.get("tasks") or task in o["tasks"])), None)
+
+    ok("brief：每個任務類型挑到的主路由，就是 show 那一級第一個沒跳過、接這個任務的 route（類別、模型、思考程度、第一個實例都一樣）",
+       all((b["primary"]["class"], b["primary"]["model"], b["primary"]["thinking"], b["primary"]["instance"])
+           == (first_route(st, task)["class"], first_route(st, task)["model"], first_route(st, task)["thinking"],
+               first_route(st, task)["instances"][0]) for task, b in briefs.items()))
+    sizes = {task: len(brief_text({**b, "profile": "sample"}).encode("utf-8")) for task, b in briefs.items()}
+    ok(f"brief：每個任務類型的純文字輸出都不超過 {BRIEF_MAX_BYTES} bytes（實測最大 {max(sizes.values())}）",
+       max(sizes.values()) <= BRIEF_MAX_BYTES)
+    full = brief_pick(pol, sample, st, None, "accounting", "claude-fable")
+    full.update({"profile": "sample", "brief_id": "b20261129-080000-abcdef"})
+    full_text = brief_text(full)
+    ok("brief：帶作者類別時附不同家的審查選項；選到 Antigravity 就附四條收尾規定；有 brief_id 時 log 樣板改用 --from-brief",
+       full["review"]["source"] == "cross_vendor" and model_family(pol, full["review"]["class"]) == "gemini"
+       and full["antigravity_finish"] == list(AGY_FINISH_SHORT)
+       and len(AGY_FINISH_SHORT) == len(pol["antigravity_turns"]["brief"]) == 4
+       and all(f"{i}. " in full_text for i in range(1, 5))
+       and "log --from-brief b20261129-080000-abcdef --verdict" in full_text
+       and len(full_text.encode("utf-8")) <= BRIEF_MAX_BYTES)
+    long_names = json.loads(json.dumps(full))
+    for key in ("primary", "backup", "review"):
+        long_names[key]["instances"] = [f"antigravity_{'x' * 300}_{n}" for n in range(3)]
+        long_names[key]["instance"] = long_names[key]["instances"][0]
+    ok("brief：實例名長到必要行就超過上限時也從尾端裁到上限以內，不會悄悄超限",
+       len(brief_text(long_names).encode("utf-8")) <= BRIEF_MAX_BYTES)
+    ok("brief：antigravity-opus 跑的是 Claude 的模型，審它的要換 Gemini；作者是 Gemini 就換 Claude",
+       model_family(pol, "antigravity-opus") == "claude"
+       and model_family(pol, brief_pick(pol, sample, st, None, "synthesis", "antigravity-opus")["review"]["class"]) == "gemini"
+       and model_family(pol, brief_pick(pol, sample, st, None, "synthesis", "gemini-carbon")["review"]["class"]) == "claude")
+    bare_b = brief_pick(pol, None, resolved(pol, None, "claude"), None, "synthesis", "claude-opus")
+    ok("brief：只有 Claude 的同事拿到原生子代理的 Opus high，審查寫明沒有不同家審查者，不附 Antigravity 收尾",
+       bare_b["primary"]["class"] == "claude-opus" and bare_b["primary"]["channel"] == "native"
+       and bare_b["review"]["source"] == "none" and bare_b["antigravity_finish"] is None)
+    ok("brief：不存在的任務類型或作者類別直接停",
+       fails(lambda: brief_pick(pol, sample, st, None, "nope")) and fails(lambda: brief_pick(pol, sample, st, None, "docs", "nope")))
+    with tempfile.TemporaryDirectory() as tmp:
+        t_brief = datetime(2026, 11, 29, 8, 0, tzinfo=UTC)
+        tracked = brief_pick(pol, sample, st, None, "docs")
+        bid, pfile = write_pending(tmp, tracked, now=t_brief)
+        pend, pfile2 = read_pending(tmp, bid)
+        ns = argparse.Namespace(task=None, cls=None, thinking=None, channel=None, instance=None, duration_sec=None)
+        apply_pending(ns, pend, now=datetime(2026, 11, 29, 8, 2, 5, tzinfo=UTC))
+        explicit = argparse.Namespace(task="readonly", cls=None, thinking="high", channel=None, instance=None, duration_sec=9.0)
+        apply_pending(explicit, pend, now=datetime(2026, 11, 29, 9, 0, tzinfo=UTC))
+        ok("brief --track 的 pending 檔有八個欄位；log --from-brief 補上沒給的欄位並用時間差算耗時，顯式給的不覆寫",
+           pfile == pfile2 and pfile.parent == pending_dir(tmp) and BRIEF_ID_RE.match(bid) and all(k in pend for k in PENDING_FIELDS)
+           and (ns.task, ns.cls, ns.thinking, ns.channel, ns.instance)
+           == ("docs", tracked["primary"]["class"], tracked["primary"]["thinking"], tracked["primary"]["channel"], tracked["primary"]["instance"])
+           and ns.duration_sec == 125.0
+           and (explicit.task, explicit.thinking, explicit.duration_sec) == ("readonly", "high", 9.0)
+           and explicit.cls == tracked["primary"]["class"])
+        ok("log --from-brief：id 不合法（含路徑字元）或 pending 檔不存在都直接停",
+           fails(lambda: read_pending(tmp, "../x")) and fails(lambda: read_pending(tmp, "b-nope")))
+    ok("log 的 --task、--class、--thinking 缺任何一個，make_record 仍明確擋下",
+       fails(lambda: make_record(pol, argparse.Namespace(task="docs", cls=None, thinking="medium", verdict="pass"),
+                                 "v", "p", "x")))
+
     print(f"\n{'全部通過' if not failures else f'{len(failures)} 項失敗'}")
     return 1 if failures else 0
 
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")  # 錯誤訊息是中文：不設的話在 Windows 主控台會變亂碼
     sys.exit(main())
