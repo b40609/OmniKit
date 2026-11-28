@@ -1,0 +1,3 @@
+# 已下架的 Claude Code 原生 permissions.deny 墓碑清單。
+# 未來若要撤回某條 OmniKit 曾寫入的 deny 規則，從 claude-deny.txt 移到這裡，
+# 下次 sync.py / claude_allow.py 會自動從所有 Claude settings.json 清除該條而不碰使用者自訂規則。

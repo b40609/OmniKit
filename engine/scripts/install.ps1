@@ -713,6 +713,11 @@ function Show-InstallPlan {
     $approveTools = @($allow | ForEach-Object { $_ -replace '^mcp__(.+?)(__.+)?$', '$1' } | Select-Object -Unique)
     $plan += "免問核准（$($approveTools -join '、')）：安裝時逐一問你或於控制面板工作台調整，同意了才寫進 ~/.claude/settings.json 與 ~/.codex/config.toml（預設否）"
   }
+  $denyPath = Join-Path $Repo 'data\harness\claude-deny.txt'
+  $deny = if (Test-Path $denyPath) { @(Get-Content -Encoding UTF8 $denyPath | ForEach-Object { $_.Trim() } | Where-Object { $_ -and -not $_.StartsWith('#') }) } else { @() }
+  if ($deny -and ($agents -contains 'claude-code')) {
+    $plan += "Claude 安全拒絕底線（permissions.deny，$($deny.Count) 條）：無條件寫入機密檔讀取與禁止 --no-verify 防線（絕不覆蓋自訂 deny；可用 claude-deny-optout.txt 逐條退出）"
+  }
   if ($agents -contains 'claude-code') {
     $plan += 'Claude 護欄與提醒 hooks：透過本地薄 plugin（omnikit@omnikit-local）掛載確定性護欄、開新對話提醒、說做不到查證、設定目錄檢查與 T3 MCP 防護（找不到 claude CLI 時退回 settings.json hooks 備案），並寫入 statusLine；其他 Claude 設定目錄一併同步'
   }
