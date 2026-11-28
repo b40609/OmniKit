@@ -409,7 +409,7 @@ _SKILL_STOPWORDS = frozenset({
     "omnikit", "agent", "使用", "時候", "以及", "一個", "進行", "相關", "透過",
 })
 _NEG_TRIGGER_RE = re.compile(
-    r"(?:do\s+not\s+use|not\s+for|skip\s+when|不觸發|不適用|不要用於|非.+?不|僅.+?用)",
+    r"(?:do\s+not\s+use|not\s+for|skip\s+when|use\s+only\s+when|only\s+when|不觸發|不適用|不要用|非.+?不|僅.+?用|只在.+?時使用)",
     re.IGNORECASE,
 )
 # SKL-001：Unicode Tag（U+E0020..U+E007E）與 BiDi 覆寫／隔離字元（U+202A..U+202E、U+2066..U+2069）
@@ -417,7 +417,8 @@ _SMUGGLE_RE = re.compile(
     "[" + chr(0xE0020) + "-" + chr(0xE007E) + chr(0x202A) + "-" + chr(0x202E) + chr(0x2066) + "-" + chr(0x2069) + "]")
 # SKL-005：高置信度密鑰字樣（訊息只印種類與位置，不回印內容）
 _SECRET_RES = (
-    ("sk- 開頭的 API key", re.compile(r"(?<![A-Za-z0-9])sk-[A-Za-z0-9]{20,}")),
+    ("sk- 開頭的 API key", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})")),
+    ("GitHub token（ghp_/github_pat_…）", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
     ("Google API key（AIza…）", re.compile(r"AIza[A-Za-z0-9_-]{30,}")),
     ("Google OAuth token（ya29.…）", re.compile(r"ya29\.[A-Za-z0-9._-]{20,}")),
     ("私鑰區塊（BEGIN … PRIVATE KEY）", re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")),
@@ -430,6 +431,7 @@ _RETRY_BOUND_RE = re.compile(
     r"\bmax(?:imum)?\b|退路|改用|改走|改派|否則|升級|停下|回報|fall\s?back|otherwise|escalat|give\s+up",
     re.IGNORECASE)
 # SKL-007：fenced code 裡的前景睡眠輪詢迴圈（while／until … sleep、do { … Start-Sleep }、for (;;) … sleep）
+_CODE_COMMENT_RE = re.compile(r"^\s*(?:#|//)")
 _SLEEP_CALL = r"(?:\bStart-Sleep\b|\btime\.sleep\b|\bsleep\b\s*[\d$(.])"
 _SLEEP_LOOP_RE = re.compile(
     rf"\b(?:while|until)\b[\s\S]*?{_SLEEP_CALL}|\bdo\s*\{{[\s\S]*?{_SLEEP_CALL}|\bfor\s*\(\s*;\s*;\s*\)[\s\S]*?{_SLEEP_CALL}",
@@ -439,13 +441,15 @@ _MD_LINK_RE = re.compile(r"\]\(\s*<?([^)\s>]+)>?(?:\s+\"[^\"]*\")?\s*\)")
 _SKILL_REF_RE = re.compile(r"(?<![\w/.~\\>-])(scripts|references|contracts)/([A-Za-z0-9_.-]+\.[A-Za-z0-9]+)")
 # `uv run scripts/<檔>.py <子指令>`（skill 自己的腳本）與 `uv run …/engine/scripts/<檔>.py <子指令>`（repo 的腳本）
 _UV_RUN_RE = re.compile(
-    r"uv\s+run\s+(?:--\S+\s+)*(?P<prefix>\S*?engine/)?scripts/(?P<file>[A-Za-z0-9_.-]+\.py)"
+    r"uv\s+run\s+(?:(?:--(?:with|with-editable|with-requirements|python|directory|project|env-file|from)|-[pC])\s+\S+\s+|--\S+\s+)*"
+    r"(?P<prefix>\S*?engine/)?scripts/(?P<file>[A-Za-z0-9_.-]+\.py)"
     r"[ \t]+(?P<sub>[a-z][a-z0-9_-]*)(?![\w./\\=:<>*-])")
 _CMD_VAR_NAMES = frozenset({"command", "cmd", "subcommand", "subcmd"})
 _VERIFY_STEP_RE = re.compile(r"驗證|驗收|確認|檢查|核對|回讀|verify|validate|confirm|double-check", re.IGNORECASE)
 _EXTERNAL_TOOL_RE = re.compile(
-    r"mcp__|\bMCP\b|(?:^|[`\s])(?:gh|git|t3|agy|claude|codex|npx|npm|docker|curl)\s+[a-z-]", re.MULTILINE)
-_RECOVERY_WORDS = r"錯誤恢復|錯誤處理|排障|疑難|失敗時|出錯時|退路|troubleshoot|error\s+recovery|recovery|fallback"
+    r"mcp__|(?:呼叫|使用|接上|連線)\s*MCP\b|\bMCP\s+(?:tool|server|工具)|(?:^|[`\s])(?:gh|git|t3|agy|claude|codex|npx|npm|docker|curl)\s+[a-z-]",
+    re.MULTILINE | re.IGNORECASE)
+_RECOVERY_WORDS = r"錯誤恢復|錯誤處理|排障|疑難|失敗時|出錯時|退路|ECONNREFUSED|找不到|連不上|troubleshoot|error\s+recovery|recovery|fallback"
 _RECOVERY_RE = re.compile(
     rf"^\s*(?:#{{1,6}}\s.*(?:{_RECOVERY_WORDS})|\|.*(?:{_RECOVERY_WORDS}).*\|)", re.IGNORECASE | re.MULTILINE)
 _WEAK_WORD_RE = re.compile(r"可以考慮|也許|盡量|\bmaybe\b|\bconsider\b|\bif\s+possible\b", re.IGNORECASE)
@@ -488,7 +492,7 @@ def _split_fences(text: str) -> tuple[list[tuple[int, str]], list[tuple[int, lis
     for no, line in enumerate(text.splitlines(), 1):
         m = _FENCE_RE.match(line)
         if fence is None:
-            if m:
+            if m and not (m.group(1)[0] == "`" and "`" in line[m.end():]):
                 fence, cur, start = m.group(1), [], no
             else:
                 prose.append((no, line))
@@ -558,6 +562,7 @@ def script_subcommands(path: Path) -> tuple[set[str], bool, list[str]] | None:
                 loop_vals.setdefault(node.target.id, set()).update(vals)
     cmds: set[str] = set()
     has = False
+    dynamic = False
     imported: set[str] = set()
     main_calls: set[str] = set()
     for node in nodes:
@@ -574,11 +579,17 @@ def script_subcommands(path: Path) -> tuple[set[str], bool, list[str]] | None:
                 first = node.args[0]
                 if isinstance(first, ast.Constant) and isinstance(first.value, str):
                     cmds.add(first.value)
-                elif isinstance(first, ast.Name):
-                    cmds |= loop_vals.get(first.id, set())
+                elif isinstance(first, ast.Name) and first.id in loop_vals:
+                    cmds |= loop_vals[first.id]
+                else:
+                    dynamic = True  # 無法靜態完整列舉子指令，退回不核對以免誤殺
                 for kw in node.keywords:
                     if kw.arg == "aliases":
-                        cmds.update(_str_consts(kw.value) or [])
+                        vals = _str_consts(kw.value)
+                        if vals is not None:
+                            cmds.update(vals)
+                        else:
+                            dynamic = True
             elif attr == "main" and isinstance(node.func.value, ast.Name):
                 main_calls.add(node.func.value.id)
         elif isinstance(node, ast.Compare) and _is_cmd_expr(node.left):
@@ -589,18 +600,20 @@ def script_subcommands(path: Path) -> tuple[set[str], bool, list[str]] | None:
                 elif isinstance(op, ast.In) and _str_consts(comp):
                     cmds.update(_str_consts(comp))
                     has = True
+    if dynamic:
+        cmds.clear()
     return cmds, has, sorted(imported & main_calls)
 
 
 def resolve_subcommands(script: Path, engine_scripts: Path | None) -> set[str] | None:
     """一支腳本認得的子指令；它自己沒有子指令機制時，改看它轉發到的同資料夾或 engine/scripts 的 <模組>.py。
-    兩邊都沒有子指令機制（腳本只收位置參數）或讀不懂回 None，表示沒辦法核對。"""
+    兩邊都沒有子指令機制（腳本只收位置參數）、動態註冊無法靜態列舉、或讀不懂回 None，表示沒辦法核對。"""
     info = script_subcommands(script)
     if info is None:
         return None
     cmds, has, forwards = info
     if has:
-        return cmds
+        return cmds or None
     out: set[str] = set()
     found = False
     for mod in forwards:
@@ -608,6 +621,8 @@ def resolve_subcommands(script: Path, engine_scripts: Path | None) -> set[str] |
             target = folder / f"{mod}.py" if folder else None
             sub = script_subcommands(target) if target and target.is_file() else None
             if sub and sub[1]:
+                if not sub[0]:
+                    return None
                 out |= sub[0]
                 found = True
                 break
@@ -650,9 +665,12 @@ def _lint_skill_refs(sd: Path, md: Path, text: str, prose: list[tuple[int, str]]
                 continue
             seen.add(ref)
             target = sd / kind / fname
-            if not target.is_file():
+            resolved_ref = target.resolve()
+            if not resolved_ref.is_relative_to(root):
+                errors.append(f"{where}:{no}: [SKL-004] 引用的 {ref} 穿出 skills 目錄")
+            elif not resolved_ref.is_file():
                 errors.append(f"{where}:{no}: [SKL-004] 引用的 {ref} 不存在（斷頭引用）")
-            elif target.stat().st_size == 0:
+            elif resolved_ref.stat().st_size == 0:
                 errors.append(f"{where}:{no}: [SKL-004] 引用的 {ref} 是空檔")
         for m in _UV_RUN_RE.finditer(line):
             if m.group("prefix"):
@@ -727,7 +745,8 @@ def check_skills(skills_root: Path | None, *, body_max_bytes: int | None = None)
                 if hit and not _RETRY_BOUND_RE.search(para):
                     errors.append(f"{show(f)}:{no}: [SKL-006] 無上限重試句「{hit.group()}」：同一段要寫明次數上限或退路")
             for start, lines in blocks:
-                if _SLEEP_LOOP_RE.search("\n".join(lines)):
+                code_body = "\n".join(ln for ln in lines if not _CODE_COMMENT_RE.match(ln))
+                if _SLEEP_LOOP_RE.search(code_body):
                     errors.append(f"{show(f)}:{start}: [SKL-007] code block 有前景睡眠輪詢迴圈：改背景執行加完成通知，或用工具內建的等待")
                 if f == sm and len(lines) > SKILL_CODE_BLOCK_MAX_LINES:
                     warnings.append(f"{sd.name}: 第 {start} 行的 code block 有 {len(lines)} 行，超過 {SKILL_CODE_BLOCK_MAX_LINES} 行"
@@ -777,7 +796,7 @@ def check_skills(skills_root: Path | None, *, body_max_bytes: int | None = None)
             errors.append(f"{where}: [SKL-003] description 長度 {len(desc)} 字元超過上限 {SKILL_DESC_MAX_CHARS}")
 
         # ---- 軟警告 ----
-        if not _NEG_TRIGGER_RE.search(desc):
+        if fm.get("disable-model-invocation") is not True and not _NEG_TRIGGER_RE.search(desc):
             warnings.append(f"{sd.name}: description 未含負面觸發界線（建議補「不觸發／不適用」降低誤路由）")
         body = parts[2]
         _, body_blocks = _split_fences(body)
@@ -821,10 +840,18 @@ def check_skills(skills_root: Path | None, *, body_max_bytes: int | None = None)
     return errors, warnings
 
 
+def _skills_root_for(data: Path) -> Path | None:
+    """從 data 目錄推得對應的 engine/skills（副本目錄亦適用）。"""
+    cand = data.parent / "engine" / "skills"
+    if cand.is_dir():
+        return cand
+    return ROOT / "engine" / "skills" if data.resolve() == (ROOT / "data").resolve() else None
+
+
 def check_governance(data: Path, skills_root: Path | None = None) -> list[str]:
     """Commit 與 CI 治理檢查（patches.yaml、review_on 標記語法、eval_doc 參照、常駐預算棘輪、Skill Linter 硬規則 SKL-001 到 SKL-008），與執行期 check() 解耦。"""
-    if skills_root is None and data.resolve() == (ROOT / "data").resolve():
-        skills_root = ROOT / "engine" / "skills"
+    if skills_root is None:
+        skills_root = _skills_root_for(data)
     skill_errors, _ = check_skills(skills_root, body_max_bytes=skill_body_limit(data))
     return (
         check_patches(data)
@@ -852,10 +879,11 @@ def check_budget(data: Path, skills_root: Path | None = None) -> tuple[list[str]
         return [f"{show(path)}: limits 必須包含正整數欄位：{', '.join(req_keys)}"], {}
 
     errors = []
-    # 選填鍵（舊檔沒有不算錯）：單份 SKILL.md 的 UTF-8 bytes 棘輪上限，由 check_skills 的 SKL-008 執行
-    body_limit = limits.get("skill_body_max_bytes")
-    if body_limit is not None and (not isinstance(body_limit, int) or isinstance(body_limit, bool) or body_limit <= 0):
-        errors.append(f"{show(path)}: 選填鍵 skill_body_max_bytes 要是正整數")
+    # 選填鍵（舊檔沒有不算錯，但顯式寫 null 或非正整數會報錯）：單份 SKILL.md 的 UTF-8 bytes 棘輪上限，由 check_skills 的 SKL-008 執行
+    if "skill_body_max_bytes" in limits:
+        body_limit = limits["skill_body_max_bytes"]
+        if not isinstance(body_limit, int) or isinstance(body_limit, bool) or body_limit <= 0:
+            errors.append(f"{show(path)}: 選填鍵 skill_body_max_bytes 要是正整數")
     if limits["antigravity_shared_max_bytes"] > profiles.AGY_MAX_FILE_BYTES:
         errors.append(f"{show(path)}: antigravity_shared_max_bytes 不可超過平台硬上限 {profiles.AGY_MAX_FILE_BYTES}")
     if limits["antigravity_personal_max_bytes"] > profiles.AGY_MAX_FILE_BYTES:
@@ -1173,7 +1201,7 @@ def main():
         print("提醒（規則到期需檢討）：" + "；".join(f"{loc}（{d} {why}）".strip() for loc, d, why in gov["due_reviews"]))
     if gov["unverified_defaults"]:
         print("提醒（尚未登記裸模型／基準對照 baseline_eval 的 default 卡）：" + "、".join(gov["unverified_defaults"]))
-    skills_dir = ROOT / "engine" / "skills" if data == (ROOT / "data").resolve() else None
+    skills_dir = _skills_root_for(data)
     _, skill_warnings = check_skills(skills_dir, body_max_bytes=skill_body_limit(data))
     if skills_dir is not None:
         _, b_stats = check_budget(data, skills_dir)
