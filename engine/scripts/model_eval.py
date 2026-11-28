@@ -483,7 +483,16 @@ def weekly_diff(state, data, mine=None, *, days=7, now=None):
     trials = load_trials(state)
     log_rows, _ = dispatch.read_log(dispatch.log_path(state))
     anns = dispatch.read_annotations(state)
-    proj_rows = [dispatch.project_record(r, annotations=anns, pol=pol) for r in log_rows]
+    legacy_counts = {}
+    for r in log_rows:
+        lk = dispatch.legacy_record_fingerprint(r)
+        if lk:
+            legacy_counts[lk] = legacy_counts.get(lk, 0) + 1
+    ambiguous_legacy = {k for k, c in legacy_counts.items() if c > 1}
+    proj_rows = [
+        dispatch.project_record(r, annotations=anns, pol=pol, ambiguous_legacy_keys=ambiguous_legacy)
+        for r in log_rows
+    ]
     smoke_rows = read_smoke(state)
     items = []
 
@@ -502,10 +511,7 @@ def weekly_diff(state, data, mine=None, *, days=7, now=None):
             base_model = (classes_cfg.get(base_cls) or {}).get("model") if base_cls else None
             if base_model:
                 norm_b = accounts.norm(base_model)
-                b_rows = [
-                    p for p in clean_field
-                    if accounts.norm(p.get("judged_model") or p.get("model")) == norm_b or p.get("class") == base_cls
-                ]
+                b_rows = [p for p in clean_field if accounts.norm(p.get("judged_model") or p.get("model")) == norm_b]
             elif base_cls:
                 b_rows = [p for p in clean_field if p.get("class") == base_cls]
             else:
@@ -565,7 +571,7 @@ def weekly_diff(state, data, mine=None, *, days=7, now=None):
     pref = (mine or {}).get("thinking_preference")
     if pref == "max_available" and recent_quota >= QUOTA_HIT_WARN:
         items.append({"kind": "thinking_downgrade_hint", "model": None,
-                      "message": f"近 {days} 天撞額度（quota_exhausted）{recent_quota} 次；目前 thinking_preference 是 max_available，可考慮降一級到 balanced（由你決定）"})
+                      "message": f"近 {days} 天撞額度（含 quota_exhausted 與投影額度問題）{recent_quota} 次；目前 thinking_preference 是 max_available，可考慮降一級到 balanced（由你決定）"})
 
     # 4. 規約表新鮮度檢查
     term_errs = accounts.check_terms(accounts.load_terms(data), now_dt.date())

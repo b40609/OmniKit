@@ -137,7 +137,7 @@ uv run scripts/run.py log --task <任務類型> --class <模型類別> --thinkin
 - **審查者抓到真問題怎麼記（源頭防呆）**：當角色是 `reviewer`（例如 `verify`）且抓出被審物的真 bug 時，審查者本身是盡責成功的，請記 `--verdict pass --subject-pass no`（自動推導 `model_ok=true`）；若對 `reviewer` 記 `--verdict fail` 卻沒給 `--subject-pass` 也沒給 `--infra`/`--error`，腳本會直接擋下提示。
 - **顯式標模型失敗必填缺陷**：傳 `--model-ok no` 時必須搭配 `--defect`（`wrong_fact`、`false_claim`、`missed_requirement`、`overreach`、`unfinished`、`low_quality`、`other`）。
 - **基礎設施與範圍封頂去噪**：`--error`／`--error-text`（寫入 `log.jsonl` 並同步更新 `pool-state.json`）會自動映射 `--infra`（`quota`、`rate_limit`、`model_unavailable`、`auth`、`harness_timeout`、`harness_permission`、`harness_tooling`、`cancelled`），未通過且無模型缺陷時 `model_ok=null`；跑滿呼叫端指定的 12/15 組上限記 `--verdict partial --scope-capped`（無缺陷時 `model_ok=true`）。
-- `--origin`：預設 `field`（實地委派）；跑評測或模型探測請傳 `eval` 或 `probe`，避免污染實地良率。
+- `--origin`：預設 `field`（實地委派）；跑評測或模型探測請傳 `eval` 或 `probe`，避免污染實地良率。舊 `--control` 旗標保留向後相容（對照組標記）。
 - `--instance`：用 delegate_task、t3_thread_launch 時寫 providerInstanceId，用 t3_cli 時寫 `--provider` 的值；原生子代理不用寫。
 - `--note`：一句話，不寫專案內容細節、不寫金鑰或 token。時間、專案名稱、規則版本、profile 自動帶；不確定先加 `--dry-run` 預覽。寫在本機 `~/.omnikit/dispatch/log.jsonl`，不進 repo、不上傳。
 
