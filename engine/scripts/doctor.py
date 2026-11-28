@@ -24,7 +24,7 @@
    - 比對每個實例的 AGENTS.md、GEMINI.md、config/skills.json 與 ~/.gemini 本尊位元組是否一致：不同但等於 T3 的
      .t3-rule-copies.json 記錄判 WARN（下次啟動會刷新，sync 也會代刷）；也不等於記錄判 FAIL「T3 同步已卡住」；
    - 每個實例的 config/plugins/omnikit/hooks.json 已就位。
-4. SKILL.md 與 MCP 規範檢查：目錄名 == name、有 description、無 UTF-8 BOM、無穿出 skills 根目錄的相對路徑；
+4. SKILL.md 與 MCP 規範檢查：SKILL.md 交給 validate.check_skills（Skill Linter 硬規則 SKL-001 到 SKL-008，軟警告只計數）；
    servers.yaml 的 env 不得寫死密鑰值；同步器與 doctor 原始碼零遞迴刪除。
 
 用法：uv run engine/scripts/doctor.py [--preflight] [--json] [--no-lists]
@@ -44,8 +44,6 @@ import time
 import tomllib
 from pathlib import Path
 
-import yaml
-
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import claude_allow
 import edition
@@ -56,7 +54,6 @@ import sync
 OK, WARN, FAIL, UNKNOWN = "ok", "warn", "fail", "unknown"
 MARK = {OK: "✓", WARN: "！", FAIL: "✗", UNKNOWN: "？"}
 CODEX_SCRIPTS = (claude_allow.NUDGE, claude_allow.CLAIM, claude_allow.T3W, claude_allow.DONE)
-REL_LINK_RE = re.compile(r"\]\(([^)]+)\)")
 QUOTED_EXE_RE = re.compile(r'^(?:call\s+)?"([^"]+)"')
 
 
@@ -409,31 +406,16 @@ def check_repo_invariants(repo: Path) -> list[dict]:
     out.append(row("防呆規範", "", "零遞迴刪除", FAIL if bad_rec_del else OK,
                    f"{', '.join(bad_rec_del)} 出現禁用遞迴刪除" if bad_rec_del else "sync.py 與 doctor.py 無遞迴刪除"))
 
+    # SKILL.md 規範由 validate.check_skills（Skill Code Smell Linter）統一檢查，這裡不另寫一套：
+    # 硬規則（SKL-001 到 SKL-008）有錯才 FAIL，軟警告只附計數
+    import validate
     skills_root = (repo / "engine" / "skills").resolve()
-    skill_probs = []
-    if skills_root.is_dir():
-        for sd in sorted(skills_root.iterdir()):
-            if not sd.is_dir():
-                continue
-            sm = sd / "SKILL.md"
-            if not sm.is_file():
-                continue
-            raw = sm.read_bytes()
-            if raw.startswith(b"\xef\xbb\xbf"):
-                skill_probs.append(f"{sd.name}: 含 UTF-8 BOM")
-            txt = raw.decode("utf-8-sig")
-            parts = txt.split("---", 2)
-            fm = yaml.safe_load(parts[1]) if len(parts) >= 3 else {}
-            if not isinstance(fm, dict) or fm.get("name") != sd.name or not str(fm.get("description") or "").strip():
-                skill_probs.append(f"{sd.name}: name 與目錄不符或缺 description")
-            for md in sd.rglob("*.md"):
-                for target in REL_LINK_RE.findall(md.read_text("utf-8", errors="replace")):
-                    if ".." in target and not target.startswith(("http://", "https://", "#")):
-                        resolved = (md.parent / target.split("#")[0]).resolve()
-                        if not str(resolved).startswith(str(skills_root)):
-                            skill_probs.append(f"{sd.name}/{md.name}: 相對連結穿出 skills 目錄 ({target})")
-    out.append(row("防呆規範", "", "SKILL.md 格式與邊界", FAIL if skill_probs else OK,
-                   "；".join(skill_probs[:4]) if skill_probs else "目錄名、description、無 BOM、相對路徑皆合規"))
+    skill_errs, skill_warns = validate.check_skills(
+        skills_root if skills_root.is_dir() else None, body_max_bytes=validate.skill_body_limit(repo / "data"))
+    warn_note = f"；軟警告 {len(skill_warns)} 則（uv run engine/scripts/validate.py 看明細）" if skill_warns else ""
+    out.append(row("防呆規範", "", "SKILL.md 格式與邊界", FAIL if skill_errs else OK,
+                   ("；".join(skill_errs[:4]) + (f"（共 {len(skill_errs)} 項）" if len(skill_errs) > 4 else "") + warn_note)
+                   if skill_errs else "Skill Linter 硬規則 SKL-001 到 SKL-008 皆合規" + warn_note))
 
     try:
         sync.load_mcp_manifest(repo)
@@ -441,7 +423,6 @@ def check_repo_invariants(repo: Path) -> list[dict]:
     except SystemExit as e:
         out.append(row("防呆規範", "", "MCP 無密鑰檢查", FAIL, str(e.code)))
 
-    import validate
     gov_errs = (
         validate.check_patches(repo / "data")
         + validate.check_review_markers(repo / "data")

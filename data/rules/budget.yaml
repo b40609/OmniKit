@@ -2,7 +2,7 @@
 # 原則：超標即阻斷 CI，除非於同一 commit 顯式調高本檔（讓常駐膨脹成為可見 diff）；每次減肥後將上限下調扣緊。
 
 schema_version: 1
-updated_at: '2026-11-28'
+updated_at: '2026-11-29'
 
 limits:
   # Antigravity ~/.gemini/AGENTS.md 共用受管區塊上限（2026-11-28 補 D10 完工回執與唯讀 fs_guard 定義後實測 5,955 bytes）
@@ -13,3 +13,6 @@ limits:
   codex_combined_max_bytes: 14150
   # 所有未設 disable-model-invocation: true 的 engine/skills/*/SKILL.md 之 description 總 UTF-8 bytes（2026-11-28 解鎖第 9 個自動觸發技能 omnikit-watch 供三家自然語言巡檢 OmniKeep）
   auto_skill_desc_max_bytes: 4400
+  # 選填鍵：單份 engine/skills/*/SKILL.md 的 UTF-8 bytes 上限（Skill Linter 的 SKL-008；舊檔沒有這個鍵不算錯）。
+  # 2026-11-29 omnikit-dispatch 由 21,702 瘦身到 6,706 bytes 後，10 個 Skill 實測最大是 omnikit-setup 的 19,226 bytes，向上取整到百位
+  skill_body_max_bytes: 19300
