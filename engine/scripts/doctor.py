@@ -37,11 +37,13 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import time
 import tomllib
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import yaml
@@ -342,6 +344,149 @@ def check_t3_health(home: Path, agents: list[str]) -> list[dict]:
     return out
 
 
+_UNFINISHED_TAGS = ("【等你決定】", "【進行中】", "【卡住】")
+
+
+def _has_open_pr(payload: dict) -> bool:
+    for key in ("linkedPullRequest", "branchPullRequest"):
+        pr = payload.get(key)
+        if isinstance(pr, dict) and str(pr.get("state") or "").lower() == "open":
+            return True
+    prs = payload.get("pullRequests")
+    if isinstance(prs, list):
+        for pr in prs:
+            if isinstance(pr, dict) and str(pr.get("state") or "").lower() == "open":
+                return True
+    return False
+
+
+def check_t3_settlement_guard(home: Path, now: datetime | None = None) -> list[dict]:
+    """T3 防誤封存／漏球巡檢（純只讀）：檢查 PR 合併自動封存設定與 statev2.sqlite 異常封存。"""
+    userdata = home / ".t3" / "userdata"
+    db = userdata / "statev2.sqlite"
+    if not db.is_file():
+        return []
+    out: list[dict] = []
+
+    settings_p = userdata / "settings.json"
+    if settings_p.is_file():
+        try:
+            sdoc = json.loads(settings_p.read_text("utf-8-sig"))
+            val = sdoc.get("sidebarAutoSettleOnMerge") if isinstance(sdoc, dict) else None
+            if val is False:
+                out.append(row("T3 健康", "T3 Code", "PR 合併自動封存", OK, "sidebarAutoSettleOnMerge=false（PR 合併不自動封存對話）"))
+            else:
+                out.append(row("T3 健康", "T3 Code", "PR 合併自動封存", WARN,
+                               "sidebarAutoSettleOnMerge 預設為 true，PR 合併會自動封存對話（請於 T3 Settings → Auto-settle 關閉）"))
+        except (OSError, ValueError) as e:
+            out.append(row("T3 健康", "T3 Code", "PR 合併自動封存", UNKNOWN, f"無法解析 settings.json：{e}"))
+
+    ref_now = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+    cutoff_7d = (ref_now - timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%S")
+    con: sqlite3.Connection | None = None
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=1.0)
+        con.row_factory = sqlite3.Row
+        con.execute("PRAGMA query_only = ON")
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        if "orchestration_v2_projection_threads" not in tables:
+            out.append(row("T3 健康", "T3 Code", "誤封存／漏球巡檢", UNKNOWN, "statev2.sqlite 缺少 orchestration_v2_projection_threads 表"))
+            return out
+
+        threads: dict[str, dict] = {}
+        active_top = 0
+        unprotected_pr: list[str] = []
+        for r in con.execute("SELECT thread_id, title, archived_at, payload_json FROM orchestration_v2_projection_threads WHERE deleted_at IS NULL"):
+            tid = str(r["thread_id"] or "")
+            try:
+                p = json.loads(r["payload_json"]) if r["payload_json"] else {}
+            except ValueError:
+                p = {}
+            if not isinstance(p, dict):
+                p = {}
+            is_sub = (
+                tid.startswith(("thread:subagent:", "thread:delegated-task:", "thread:provider:"))
+                or (isinstance(p.get("lineage"), dict) and p["lineage"].get("relationshipToParent") == "subagent")
+            )
+            is_settled = bool(p.get("settledAt") or p.get("settledOverride") == "settled")
+            is_archived = bool(r["archived_at"])
+            title = str(r["title"] or tid)[:40]
+            threads[tid] = {"title": title, "sub": is_sub, "settled": is_settled, "archived": is_archived, "p": p}
+            if not is_sub and not is_settled and not is_archived:
+                active_top += 1
+                if _has_open_pr(p) and not p.get("pinnedAt") and not p.get("autoSettleDisabledAt"):
+                    unprotected_pr.append(title)
+
+        sched_settled: list[str] = []
+        future_sched = 0
+        if "scheduled_tasks" in tables:
+            for r in con.execute("SELECT title, thread_id FROM scheduled_tasks WHERE enabled = 1 AND next_run_at IS NOT NULL"):
+                future_sched += 1
+                tid = str(r["thread_id"] or "").strip()
+                if not tid or tid in ("new_thread", "fresh_session"):
+                    continue
+                tinfo = threads.get(tid)
+                if tinfo and (tinfo["settled"] or tinfo["archived"]):
+                    sched_settled.append(f"{str(r['title'] or tid)[:28]}→{tinfo['title'][:22]}")
+
+        auto_unfinished: list[str] = []
+        if "orchestration_command_receipts" in tables and "orchestration_v2_projection_messages" in tables:
+            last_cmd: dict[str, tuple[str, str]] = {}
+            for r in con.execute(
+                "SELECT aggregate_id, command_type, accepted_at FROM orchestration_command_receipts "
+                "WHERE command_type IN ('thread.settle', 'thread.auto-settle', 'thread.unsettle', 'thread.archive') "
+                "ORDER BY accepted_at ASC"
+            ):
+                last_cmd[str(r["aggregate_id"] or "")] = (str(r["command_type"] or ""), str(r["accepted_at"] or ""))
+
+            recent_auto_tids = [
+                tid for tid, tinfo in threads.items()
+                if not tinfo["sub"] and (tinfo["settled"] or tinfo["archived"])
+                and last_cmd.get(tid, ("", ""))[0] == "thread.auto-settle"
+                and last_cmd.get(tid, ("", ""))[1] >= cutoff_7d
+            ]
+            for tid in recent_auto_tids:
+                mrow = con.execute(
+                    "SELECT search_text, payload_json FROM orchestration_v2_projection_messages "
+                    "WHERE thread_id = ? AND role = 'assistant' ORDER BY rowid DESC LIMIT 1",
+                    (tid,),
+                ).fetchone()
+                if not mrow:
+                    continue
+                txt = str(mrow["search_text"] or "").strip()
+                if not txt and mrow["payload_json"]:
+                    try:
+                        pj = json.loads(mrow["payload_json"])
+                        if isinstance(pj, dict):
+                            txt = str(pj.get("text") or pj.get("content") or "").strip()
+                    except ValueError:
+                        txt = ""
+                head = txt.replace("\n", " ")[:45]
+                matched_tag = next((tag for tag in _UNFINISHED_TAGS if tag in head), None)
+                if matched_tag:
+                    auto_unfinished.append(f"{threads[tid]['title'][:28]}({matched_tag})")
+
+        issues: list[str] = []
+        if sched_settled:
+            issues.append(f"未來排程綁在已封存對話 {len(sched_settled)} 筆（{'、'.join(sched_settled[:3])}）")
+        if auto_unfinished:
+            issues.append(f"近 7 天自動封存但標未完結 {len(auto_unfinished)} 筆（{'、'.join(auto_unfinished[:3])}）")
+        if unprotected_pr:
+            issues.append(f"掛 open PR 且未釘選防呆 {len(unprotected_pr)} 筆（{'、'.join(unprotected_pr[:3])}）")
+
+        if issues:
+            out.append(row("T3 健康", "T3 Code", "誤封存／漏球巡檢", WARN, "；".join(issues)))
+        else:
+            out.append(row("T3 健康", "T3 Code", "誤封存／漏球巡檢", OK,
+                           f"0 條異常（已巡檢 {active_top} 條活躍頂層對話、{future_sched} 條未來排程）"))
+    except sqlite3.Error as e:
+        out.append(row("T3 健康", "T3 Code", "誤封存／漏球巡檢", UNKNOWN, f"無法唯讀查詢 statev2.sqlite：{e}"))
+    finally:
+        if con is not None:
+            con.close()
+    return out
+
+
 def check_hook_e2e_and_python(env: sync.Env, repo: Path) -> list[dict]:
     """對 harness_hooks.py 實跑餵入三種方言確認拿到 deny，並檢查實際裝入 hook 的執行檔路徑存在且非 Store stub。"""
     out = []
@@ -546,6 +691,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_skills(env, agents, claude_dirs, codex_dirs)
     rows += check_permissions_and_hooks(env, agents, claude_dirs, codex_dirs)
     rows += check_t3_health(env.home, agents)
+    rows += check_t3_settlement_guard(env.home)
     rows += check_hook_e2e_and_python(env, sync.ROOT)
     rows += check_repo_invariants(sync.resolve_real_repo(env.repo, env.state))
     rows += check_tripwire_stats(env.state)

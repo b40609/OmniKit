@@ -243,6 +243,8 @@ channels:
       Carbon 最高 high；Gemini 政策禁用 low、medium）；實際可用的值以 orchestrator_capabilities 查到的為準（2026-11-25 實查 7 個 Antigravity 實例皆列出 Neon、Hydrogen、Carbon）。
     settle: >-
       t3_thread_organize 帶 action settle 與 threadId，再用 t3_thread_read 回讀確認 settled 是 true（2026-11-18 實測）。
+      跨對話 settle 前必讀目標最後回覆，嚴禁封存標有【等你決定】／【進行中】／【卡住】或綁定未來排程之對話（除非使用者明確點名清除）；
+      若子任務因失敗／中斷／卡住遭 T3 自動封存，父對話必須把未完項落盤專案 NOW.md 或立即補派；常駐主線應釘選（pin）並在 T3 關閉 sidebarAutoSettleOnMerge 防 PR 合併誤封存。
 
   agy_cli:
     use: >-
