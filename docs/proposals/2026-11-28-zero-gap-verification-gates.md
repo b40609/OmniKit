@@ -62,8 +62,15 @@
 | **G1. 不可竄改旅程清單 `journeys.json` ＋ 真實 Clean-Room E2E** | Anthropic `feature_list.json`、Stripe Devbox、`vercel-labs/agent-browser`（★54,281）、`peteretelej/smokepod` | `data/harness/journeys.json` ＋ `engine/scripts/cleanroom_e2e.py`（接進 `windows-ci.ps1` 與 `validate.yml`） | 在**完全空白的假家目錄**真跑 `install.ps1`（非 `-WhatIf`）→ 真開面板伺服器 → 用真實無頭瀏覽器（桌機＋iPhone 15 WebKit）走完一鍵套用、建專案、檢查 0 console/network error 與 0 橫向溢出 → 真跑 `doctor.py` 全綠 → 真跑 `uninstall.ps1 -Yes` 驗證 100% 還原；也測「無 Claude 純 Codex／純 Antigravity」矩陣 |
 | **G2. 入口可達性與刪舊孤兒稽核 `wiring_audit.py`** | `sid732/loose-ends`、`Doric-builder/wireline`、OpenAI Garbage Collection、`jendrikseipp/vulture`（★5,009） | `engine/scripts/wiring_audit.py`（接進 `validate.py` / pre-commit / CI） | 自動檢查：(1) 名冊每個 `default`/`trial` 工具是否都有實際安裝接線；(2) 全 repo 的 `.md`、`SKILL.md`、`.ps1`、`.py` 引用的腳本路徑、CLI 旗標、skill 名是否真實存在（刪舊留殭屍立刻紅燈） |
 | **G3. 反假綠燈 Diff 掃描** | `fitzyracing1/fakegreen`、`tupe12334/block-no-verify` | 併入 `engine/scripts/wiring_audit.py` 與 `harness_hooks.py` | 攔截 `git commit --no-verify`／`core.hooksPath` 繞過，並掃描 diff 是否偷加 `.skip`、空 `except: pass`、或在 CI 偷加 `\|\| true` |
-| **G4. `done_check.py` 升級為分級硬攔截＋新鮮證據檢查** | Boris Cherny Stop Hook、`obra/superpowers`（★328,076）、`majiayu000/receipt`、`OthmanAdi/planning-with-files`（★28,260） | `engine/scripts/done_check.py`（預設改為分級 `block`，含 `stop_hook_active` 與上限熔斷） | **所有接上 OmniKit 的專案（含 OmniKeep）同步生效**：只要這回合改了程式／腳本／前端，Agent 喊【完成待收尾】時若回執只有 `單元／selftest` 而沒有**改碼後新鮮執行的「整合／實跑旅程」證據**，Stop hook 當場擋回不准收尾 |
+| **G4. `done_check.py` 升級為分級硬攔截＋新鮮證據檢查** | Boris Cherny Stop Hook、`obra/superpowers`（★328,076）、`majiayu000/receipt`、`OthmanAdi/planning-with-files`（★28,260）、Matt Pocock `pr` Merge Danger × Lydia Hallie 可逆性原則 | `engine/scripts/done_check.py`（預設改為分級 `block`，含 `stop_hook_active` 與上限熔斷） | **所有接上 OmniKit 的專案（含 OmniKeep）同步生效**：只要這回合改了程式／腳本／前端，Agent 喊【完成待收尾】時若回執只有 `單元／selftest` 而沒有**改碼後新鮮執行的「整合／實跑旅程」證據**，Stop hook 當場擋回不准收尾；實作時同步導入 **Merge Danger 風險分級**（低影響雙向門：如純文案／局部樣式可採輕量驗證免重度人工逐行審查；高影響單向門：如資料 schema、刪除、權限／安全底線、對外發布、帳務下單強制全套整合實跑與跨家審查） |
 | **G5. 跨家獨立「Customer-0 盲驗者」** | Anthropic 2026-03 *Planner / Generator / Evaluator*、GitLab *Customer 0* | 寫入 `omnikit-dispatch` `verify` 流程與本次改版最終驗收 | 收尾發 PR 前，派一條**零記憶、不看開發對話、不同家族模型**的子對話，只讀 `README.md` 與真實啟動的面板走完新用戶前 5 分鐘挑錯，有 Blocker 必退回修到過 |
+
+### 2026-11-29 補充對齊（7 支頂尖工程方法論影片評估先行實作項）
+
+為呼應 Dex Horthy（Forward vs Back Pressure）、Lydia Hallie（Reversibility Test）與 Matt Pocock（150k Smart Zone／Merge Danger）的收斂共識，以下三項已於 `feat/video-eval-hardening` 分支實作（待跨家複審與 PR 合併上線，不等待工作台大改版）：
+1. **原生 `permissions.deny` 雙層底線**：新增 `data/harness/claude-deny.txt`（19 條永遠禁止底線：`.env`、家目錄 `~/` 敏感憑證、`.p12/.pfx`、以及 Bash／PowerShell 的 `--no-verify`，附 `~/.omnikit/claude-deny-optout.txt` 退出機制），由 `claude_allow.py`／`doctor.py` 同步管理，在 Windows 原生 OS Sandbox 尚不可用時為常見寫法補上一層原生攔截（非完整 OS 隔離邊界，實測見 `docs/reports/2026-11-29-prompt-cache-sandbox-probe.md`）。
+2. **`session_nudge.py` 笨區水位預警**：針對近 14 天 421 個會話（含子代理檔）實測中 74.3%（313/421）峰值 >= 150k、其中 232 個（佔全體 55.1%）全程零自動壓縮，以及獨立回放 1,188 個頂層會話中 T3／桌面版多輪 `sdk` 對話原本被跳過的盲點，補上 180k tokens 一次性溫和交接提醒（涵蓋一般主線與 T3／桌面版 >= 2 則使用者訊息之互動主線，不打擾單輪派發子任務）。
+3. **正向推進（Forward Pressure）技能升級**：依 `omnikit-eval` 完成第 0 層掃描與 6 檔原文安全審查，經使用者核准將 `mattpocock-skills`（`main @ bbadaa63`）納入兩週試用（`2026-12-13` 檢討），補齊 `GLOSSARY.md`／ADR／深模組重構與 Merge Danger 分級能力。
 
 ---
 

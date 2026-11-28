@@ -1,10 +1,41 @@
 id: mattpocock-skills
-name: mattpocock skills
+name: mattpocock skills（main 精選）
 kind: collection
-slots: []
-status: pending
+slots:
+- dev-workflow
+- review
+status: trial
 url: https://github.com/mattpocock/skills
+works_with:
+- claude
+- codex
+- antigravity
+context_cost: 670
+decided_at: '2026-11-29'
+trial_until: '2026-12-13'
+reason: >-
+  2026-11-29 實審 main @ bbadaa63（plugin.json 版號 1.3.2、★334,662、MIT）：精選 grill-with-docs（GLOSSARY.md＋ADR）、
+  improve-codebase-architecture（深模組掃描）、pr（Merge Danger 單向門／雙向門分級）與 retro（確定性優先轉 lint）補齊
+  OmniKit 正向推進與架構防腐能力；經使用者於 2026-11-29 明確核准直接進兩週試用（略過完整第 2 層兩組對照盲評，保留 bmad 為預設）。
+plugin:
+  claude:
+    source: github
+    repo: mattpocock/skills
+    sha: bbadaa631c37af594e5a05c9cefacd9956136b18
+  codex:
+    source: url
+    url: https://github.com/mattpocock/skills.git
+    sha: bbadaa631c37af594e5a05c9cefacd9956136b18
 sources:
 - 訪談
-notes: 只用過 grill-me、to-spec，這兩個另有卡片。
+- 2026-11-29 七片方法論評估
+notes: >-
+  2026-11-29 第 0 層掃描（main @ bbadaa631c37af594e5a05c9cefacd9956136b18，plugin.json 版號 1.3.2，晚於 2026-10-29 的 v1.3.2 tag d1478fcb；
+  ★334,662，forks 28,158，MIT，最後推送 2026-11-27）：全 repo 共 39 個 skill，37 個 INFO、wizard 為 LOW、skills/engineering/implement 為 HIGH
+  （ACTIVE_REMOTE_ACQUIRE_EXECUTE）。人工原文審查 6 個核心 skill（implement、grill-with-docs、domain-modeling、improve-codebase-architecture、pr、retro）
+  確認 implement/SKILL.md:9 為靜態正則誤判且 6 檔均無提示詞注入；其餘 21 個 plugin 隨附 skill 尚未全數逐行人工讀完。
+  開場成本實算：plugin 含 27 個 skill，其中 16 個具 disable-model-invocation: true，11 個會載入開場（含 pr 與 domain-modeling，frontmatter 合計 2,676 字元約 670 tokens；
+  Codex／Antigravity 是否認 disable-model-invocation 待驗證，保守以全 27 個估算約 1,380 tokens）。
+  評估紀錄見 data/evals/2026-11-29-mattpocock-skills-v1-3-eval.md。
+  免責：靜態掃描召回率約 8%（廠商自測），中文自然語言指令無法偵測；通過不代表安全。
 added: '2026-11-04'

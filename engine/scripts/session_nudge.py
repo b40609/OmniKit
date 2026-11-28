@@ -4,12 +4,15 @@
 # ///
 """Claude Code 與 Codex 的 Stop hook：該開新對話時提醒使用者。只提醒，不做任何動作（只記下哪則提示講過了）。
 
-兩種訊號（換主題只能靠模型判斷，不在這裡）：
-1. 自動壓縮：這段對話累計第 1、3、9、27… 次自動壓縮發生在這一回合時提醒。
-   不看 token 數：對話開頭的固定成本就有幾萬 tokens，各模型的上限也不同（Opus 1M、
-   Codex 常設 96000），固定門檻一定會誤判；自動壓縮是 agent 自己判斷「滿了」，會跟著模型走。
-2. 任務告一段落：這一回合成功跑了 git push，而且是這段對話的第一次（之後每回合都 push，不再提醒）。
-Claude 的子對話（由別的對話開出來的）兩種都不提醒：做完就收，看收尾的狀態標籤就好。
+三種訊號（換主題只能靠模型判斷，不在這裡）：
+1. 笨區水位預警（2026-11-29 補入）：
+   在尚未發生自動壓縮前，本回合上下文首次跨過 SMART_ZONE_TOKENS（預設 180,000，可用環境變數
+   OMNIKIT_SMART_ZONE_TOKENS 調整、設 0 停用）時溫和提醒一次，之後不再重複打擾。
+   若提供 session_id 與 state_dir，會記錄已提醒的會話避免跨回合中斷漏報或同回合重複觸發。
+2. 自動壓縮：這段對話累計第 1、3、9、27… 次自動壓縮發生在這一回合時提醒（不限模型上限）。
+3. 任務告一段落：這一回合成功跑了 git push，而且是這段對話的第一次（之後每回合都 push，不再提醒）。
+子對話不提醒：單輪 sdk 起頭之派發子任務與非互動 CLI 子對話皆跳過；但 T3 Code／Claude 桌面版（entrypoint 為
+t3-code 或 claude-desktop）中累積 >= 2 則使用者訊息之互動主線會納入提醒。
 另外兩種小提示（tips.py，內容在 data/tips.json）：
 - 主線 session 的第一回合結束時，講一則用法提示（一天最多一則、每則只講一次；新的官方功能加進 data/tips.json 就會講到）。
   子對話、Codex 的 exec（非互動）、CI 都不講。
@@ -24,6 +27,7 @@ Claude 的子對話（由別的對話開出來的）兩種都不提醒：做完�
 自我測試：uv run engine/scripts/session_nudge.py --selftest
 """
 import json
+import os
 import re
 import sys
 import tempfile
@@ -33,9 +37,86 @@ SHELLS = {"Bash", "PowerShell"}
 # 只認指令開頭或 ; & | 之後的 git push，commit 訊息裡提到 git push 不算
 PUSH = re.compile(r"(?:^|[;&|]\s*)git(?:\s+-C\s+\S+)*\s+push\b(?!.*--dry-run)", re.M)
 PUSHED = "這一回合已推送到遠端。這件事若告一段落，下一件事建議開新對話。"
+DEFAULT_SMART_ZONE_TOKENS = 180_000
+INTERACTIVE_SDK_ENTRYPOINTS = {"t3-code", "claude-desktop"}
 # Codex rollout 只解析含這些字的行；大型 rollout 可達上百 MB
 CODEX_MARKS = ('"task_started"', '"compacted"', '"UserMessage"', '"CommandExecution"',
-               '"user_message"', '"exec_command_end"')
+               '"user_message"', '"exec_command_end"', '"token_count"')
+
+
+def smart_zone_limit() -> int:
+    raw = os.environ.get("OMNIKIT_SMART_ZONE_TOKENS", "").strip()
+    if not raw:
+        return DEFAULT_SMART_ZONE_TOKENS
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_SMART_ZONE_TOKENS
+
+
+def smart_zone_msg(tokens: int, agent: str) -> str:
+    return (f"這段對話上下文已達約 {tokens // 1000}k tokens（進入長上下文衰減區）。"
+            f"若這件事告一段落建議開新對話；還沒做完可跟 {agent} 說「交接」保留脈絡。")
+
+
+def _load_nudged_ids(state_dir: Path | None) -> set[str]:
+    if state_dir is None:
+        return set()
+    p = state_dir / "harness" / "smart-zone-nudged.json"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return {x for x in data[-500:] if isinstance(x, str)} if isinstance(data, list) else set()
+    except (OSError, ValueError):
+        return set()
+
+
+def _mark_nudged_id(state_dir: Path | None, session_id: str | None) -> None:
+    if state_dir is None or not session_id:
+        return
+    p = state_dir / "harness" / "smart-zone-nudged.json"
+    cur: list[str] = []
+    try:
+        if p.is_file():
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                cur = [x for x in raw if isinstance(x, str)]
+    except (OSError, ValueError):
+        cur = []  # 檔案損毀或截斷時自癒重建
+    try:
+        if session_id not in cur:
+            cur.append(session_id)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(json.dumps(cur[-500:], ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def claude_ctx_tokens(e: dict) -> int:
+    if e.get("type") != "assistant" or e.get("isSidechain"):
+        return 0
+    u = (e.get("message") or {}).get("usage")
+    if not isinstance(u, dict):
+        return 0
+    return int(u.get("input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0)
+
+
+def is_claude_subagent(entries: list[dict], prompts: list[int]) -> bool:
+    """判定是否為不提醒的子對話：sdk 起頭一律跳過，但 T3／桌面版累積 >= 2 則使用者訊息之互動主線例外。"""
+    if not prompts:
+        return False
+    first = entries[prompts[0]]
+    if first.get("turnOrigin") != "sdk":
+        return False
+    return not (len(prompts) >= 2 and str(first.get("entrypoint") or "") in INTERACTIVE_SDK_ENTRYPOINTS)
+
+
+def codex_ctx_tokens(e: dict) -> int:
+    if kind(e) != "token_count":
+        return 0
+    last = ((e.get("payload") or {}).get("info") or {}).get("last_token_usage")
+    if not isinstance(last, dict):
+        return 0
+    return int(last.get("input_tokens") or 0)
 
 
 def compacted(n: int, agent: str) -> str:
@@ -65,10 +146,9 @@ def pushed(entries: list[dict]) -> bool:
                for b in blocks)
 
 
-def nudge(entries: list[dict]) -> list[str]:
+def nudge(entries: list[dict], session_id: str | None = None, state_dir: Path | None = None) -> list[str]:
     prompts = [i for i, e in enumerate(entries) if is_prompt(e)]
-    # 第一則訊息由別的對話送出（turnOrigin 是 sdk）就是子對話；舊紀錄沒有這個欄位，當成主線
-    if prompts and entries[prompts[0]].get("turnOrigin") == "sdk":
+    if is_claude_subagent(entries, prompts):
         return []
     start = prompts[-1] if prompts else 0
     msgs = []
@@ -76,6 +156,16 @@ def nudge(entries: list[dict]) -> list[str]:
     during = sum(i >= start for i in compacts)
     if during and compaction_level(len(compacts)) > compaction_level(len(compacts) - during):
         msgs.append(compacted(len(compacts), "Claude"))
+    elif not compacts and (limit := smart_zone_limit()) > 0:
+        cur_max = max((claude_ctx_tokens(e) for e in entries[start:]), default=0)
+        if state_dir is not None and session_id:
+            if cur_max >= limit and session_id not in _load_nudged_ids(state_dir):
+                msgs.append(smart_zone_msg(cur_max, "Claude"))
+                _mark_nudged_id(state_dir, session_id)
+        else:
+            prev_max = max((claude_ctx_tokens(e) for e in entries[:start]), default=0)
+            if prev_max < limit <= cur_max:
+                msgs.append(smart_zone_msg(cur_max, "Claude"))
     if pushed(entries[start:]) and not pushed(entries[:start]):
         msgs.append(PUSHED)
     return msgs
@@ -116,17 +206,19 @@ def codex_pushed(items) -> bool:
     return False
 
 
-def codex_nudge(entries: list[dict], turn_id: str | None = None) -> list[str]:
+def codex_nudge(entries: list[dict], turn_id: str | None = None,
+                session_id: str | None = None, state_dir: Path | None = None) -> list[str]:
     """Codex rollout：回合從 task_started 開始；壓縮次數是 compacted 的 window_number。"""
     starts = [i for i, e in enumerate(entries) if kind(e) == "task_started"]
     start = next((i for i in reversed(starts) if entries[i]["payload"].get("turn_id") == turn_id),
                  starts[-1] if starts else 0)
-    items = list(codex_items(entries[start:]))
+    end = next((i for i in starts if i > start), len(entries))
+    items = list(codex_items(entries[start:end]))
     if not any(it.get("type") == "UserMessage" for it in items):
         return []  # 手動 /compact 這類沒有使用者訊息的回合
 
     msgs = []
-    windows = [(i, e["payload"].get("window_number", 0)) for i, e in enumerate(entries)
+    windows = [(i, e["payload"].get("window_number", 0)) for i, e in enumerate(entries[:end])
                if e.get("type") == "compacted" and isinstance(e.get("payload"), dict)]
     during = [w for i, w in windows if i > start]
     if during:
@@ -134,6 +226,16 @@ def codex_nudge(entries: list[dict], turn_id: str | None = None) -> list[str]:
         prev = next((w for i, w in reversed(windows) if i < start), during[0] - 1)
         if compaction_level(during[-1]) > compaction_level(prev):
             msgs.append(compacted(during[-1], "Codex"))
+    elif not windows and (limit := smart_zone_limit()) > 0:
+        cur_max = max((codex_ctx_tokens(e) for e in entries[start:end]), default=0)
+        if state_dir is not None and session_id:
+            if cur_max >= limit and session_id not in _load_nudged_ids(state_dir):
+                msgs.append(smart_zone_msg(cur_max, "Codex"))
+                _mark_nudged_id(state_dir, session_id)
+        else:
+            prev_max = max((codex_ctx_tokens(e) for e in entries[:start]), default=0)
+            if prev_max < limit <= cur_max:
+                msgs.append(smart_zone_msg(cur_max, "Codex"))
 
     if codex_pushed(items) and not codex_pushed(codex_items(entries[:start])):
         msgs.append(PUSHED)
@@ -220,7 +322,11 @@ def main() -> int:
         if data.get("stop_hook_active"):
             return 0
         entries = read_jsonl(data["transcript_path"])
-        msgs = codex_nudge(entries, data.get("turn_id")) if is_codex(entries) else nudge(entries)
+        sid = data.get("session_id") or Path(data["transcript_path"]).stem
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import statedir
+        sdir = statedir.state_dir()
+        msgs = codex_nudge(entries, data.get("turn_id"), sid, sdir) if is_codex(entries) else nudge(entries, sid, sdir)
         msgs += insights(entries, msgs)
         msgs += account_alerts(entries)
         msgs += notice(entries)
@@ -232,12 +338,29 @@ def main() -> int:
 
 
 def selftest() -> int:
-    def prompt(text="hi", origin="human"):
-        return {"type": "user", "message": {"content": text}, "turnOrigin": origin}
+    saved_sz = os.environ.pop("OMNIKIT_SMART_ZONE_TOKENS", None)
+    try:
+        return _selftest_body()
+    finally:
+        if saved_sz is not None:
+            os.environ["OMNIKIT_SMART_ZONE_TOKENS"] = saved_sz
+        else:
+            os.environ.pop("OMNIKIT_SMART_ZONE_TOKENS", None)
 
-    def reply(tokens, *blocks):
-        return {"type": "assistant", "message": {"usage": {"input_tokens": 2, "cache_read_input_tokens": tokens - 2},
-                                                 "content": list(blocks)}}
+
+def _selftest_body() -> int:
+    def prompt(text="hi", origin="human", entrypoint=None):
+        d = {"type": "user", "message": {"content": text}, "turnOrigin": origin}
+        if entrypoint is not None:
+            d["entrypoint"] = entrypoint
+        return d
+
+    def reply(tokens, *blocks, sidechain=False):
+        d = {"type": "assistant", "message": {"usage": {"input_tokens": 2, "cache_read_input_tokens": tokens - 2},
+                                              "content": list(blocks)}}
+        if sidechain:
+            d["isSidechain"] = True
+        return d
 
     def shell(cmd, ok=True, name="Bash"):
         return [reply(1, {"type": "tool_use", "id": cmd, "name": name, "input": {"command": cmd}}),
@@ -249,7 +372,36 @@ def selftest() -> int:
                 {"type": "user", "isCompactSummary": True, "turnOrigin": "human", "message": {"content": "摘要"}}]
 
     assert nudge([]) == []
-    assert nudge([prompt(), reply(90_000), prompt(), reply(900_000)]) == []  # 不看 token 數
+    assert nudge([prompt(), reply(90_000), prompt(), reply(179_999)]) == []  # 未達笨區門檻
+    sz = nudge([prompt(), reply(90_000), prompt(), reply(180_000)])
+    assert len(sz) == 1 and "180k tokens" in sz[0]  # 本回合首次跨過 180k 提醒一次
+    assert nudge([prompt(), reply(180_000), prompt(), reply(900_000)]) == []  # 之後不再重複打擾
+    assert nudge([prompt(origin="sdk"), reply(90_000), prompt(), reply(250_000)]) == []  # 一般 sdk 子對話不提醒
+    assert nudge([prompt(origin="sdk", entrypoint="t3-code"), reply(250_000)]) == []  # T3 單輪派發子任務不提醒
+    t3_main = nudge([prompt(origin="sdk", entrypoint="t3-code"), reply(90_000),
+                     prompt(origin="sdk", entrypoint="t3-code"), reply(200_000)])
+    assert len(t3_main) == 1 and "200k tokens" in t3_main[0]  # T3 多輪互動主線跨 180k 提醒
+    assert nudge([prompt(), reply(90_000), reply(220_000, sidechain=True)]) == []  # B1 sidechain 不計入主線水位
+    # B2/B3：有 state_dir 時，跨線回合中斷後下一回合會補提醒，且同回合重觸發絕不重複
+    with tempfile.TemporaryDirectory() as sd:
+        sdp = Path(sd)
+        hist = [prompt(), reply(190_000), prompt(), reply(210_000)]
+        assert len(nudge(hist, "sess-1", sdp)) == 1  # 補提醒
+        assert nudge(hist, "sess-1", sdp) == []  # 同回合再觸發不重複
+        assert nudge([*hist, prompt(), reply(250_000)], "sess-1", sdp) == []  # 後續回合不重複
+        # N3：狀態檔截斷或含非字串時不崩潰且可自癒
+        sf = sdp / "harness" / "smart-zone-nudged.json"
+        sf.write_text('["bad"', encoding="utf-8")
+        assert len(nudge(hist, "sess-2", sdp)) == 1
+        assert nudge(hist, "sess-2", sdp) == []  # 截斷後已自癒重建
+        sf.write_text('[{"x": 1}, "sess-2"]', encoding="utf-8")
+        assert nudge(hist, "sess-2", sdp) == []  # 含非字串元素不拋 TypeError
+    assert nudge([prompt(), *squeeze(), prompt(), reply(250_000)]) == []  # 已壓縮過不疊加笨區提醒
+    os.environ["OMNIKIT_SMART_ZONE_TOKENS"] = "0"
+    try:
+        assert nudge([prompt(), reply(90_000), prompt(), reply(900_000)]) == []  # 環境變數設 0 停用
+    finally:
+        os.environ.pop("OMNIKIT_SMART_ZONE_TOKENS", None)
     first = nudge([prompt(), reply(1), prompt(), *squeeze(), reply(1)])
     assert len(first) == 1 and "壓縮 1 次" in first[0]  # 第一次自動壓縮
     assert nudge([prompt(), *squeeze(), prompt(), reply(1)]) == []  # 上一回合壓縮的不算
@@ -288,7 +440,11 @@ def selftest() -> int:
 
     meta = {"type": "session_meta", "payload": {}}
     assert codex_nudge([meta]) == []
-    assert codex_nudge([meta, *turn("a", tokens(90_000)), *turn("b", tokens(900_000))]) == []  # 不看 token 數
+    assert codex_nudge([meta, *turn("a", tokens(90_000)), *turn("b", tokens(179_000))]) == []  # 未達門檻
+    csz = codex_nudge([meta, *turn("a", tokens(90_000)), *turn("b", tokens(210_000))])
+    assert len(csz) == 1 and "210k tokens" in csz[0]  # Codex 首次跨過 180k 提醒一次
+    assert codex_nudge([meta, *turn("a", tokens(90_000)), *turn("b", tokens(210_000))], turn_id="a") == []  # B4 turn a 不吃 turn b
+    assert codex_nudge([meta, *turn("a", tokens(200_000)), *turn("b", tokens(900_000))]) == []  # 不重複提醒
     first = codex_nudge([meta, *turn("a", tokens(90_000)), *turn("b", tokens(95_000), compact(1), tokens(20_000))])
     assert len(first) == 1 and "壓縮 1 次" in first[0]  # 第一次壓縮
     assert codex_nudge([meta, *turn("a", compact(1)), *turn("b", compact(2))]) == []  # 第 2 次不提醒
