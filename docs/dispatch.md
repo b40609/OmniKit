@@ -22,6 +22,8 @@
 
 派之前跑 `uv run engine/scripts/dispatch.py show`（或 skill 裡的 `run.py show`），會印出套上你的實例之後每一級依序能用的選項；沒有實例的、選配沒宣告的、已有更好選項的備援，都會標明跳過的原因。
 
+整張表約 14 KB。平常只要知道「這個任務現在該派給誰」時，改跑 `uv run engine/scripts/dispatch.py brief --task <任務類型>`（或 skill 裡的 `run.py brief`）：用同一份資料，只印這個任務的主路由、最多 1 個備援與一行預填好的 `log` 指令，輸出不超過 1,500 bytes，預設不寫任何檔。加 `--author-class <類別>` 多印審查選項；加 `--track` 會記一筆 `~/.omnikit/dispatch/pending/<brief_id>.json`，收尾用 `log --from-brief <brief_id>` 自動帶入欄位與耗時。
+
 ## 每一級用什麼
 
 下表是**沒有寫個人 `dispatch.md`、只有 Claude** 時 `show` 會給的結果（多數單一供應商環境的情況）：
