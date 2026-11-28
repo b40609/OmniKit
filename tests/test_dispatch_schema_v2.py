@@ -191,7 +191,8 @@ def test_legacy_cli_invocation_backward_compatible(isolated_state: Path, capsys:
     assert logged["schema_version"] == 2
     assert logged["class"] == "claude-sonnet"
     assert logged["final_class"] == "claude-opus"
-    assert logged["judged_model"] == "claude-opus-5-5"
+    # 品質升級（無 infra_issue）：這筆失敗歸屬於初始模型 claude-sonnet-5-5，不誤扣到接手模型
+    assert logged["judged_model"] == "claude-sonnet-5-5"
     assert logged["first_pass"] is False
     assert logged["model_ok"] is False
     saved, bad = dispatch.read_log(dispatch.log_path(isolated_state))
@@ -870,12 +871,162 @@ def test_cli_backfill_audit_json_and_zero_mutation(isolated_state: Path, capsys:
     assert lp.read_bytes() == before_bytes
 
 
-def test_context_falls_back_cleanly_in_worktree_when_gitignored_profile_absent(isolated_state: Path):
-    # 模擬 profile.json 指向被 .gitignore 忽略、不在當前 worktree 的個人 profile
+def test_context_respects_config_repo_and_blocks_silent_fallback(isolated_state: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]):
+    # 1. 無 config.json 時，預設 context() 維持 profiles.resolve 語意拋 SystemExit，不靜默改回 default
     (isolated_state / "profile.json").write_text('{"profile": "missing-local-profile"}\n', encoding="utf-8")
-    _, st, name, folder = dispatch.context()
+    with pytest.raises(SystemExit):
+        dispatch.context()
+
+    # 2. 只有顯式 allow_default_fallback=True（唯讀統計）才附 stderr 警告退回 default
+    _, st, name, folder = dispatch.context(allow_default_fallback=True)
     assert st == isolated_state
     assert name == "default"
     assert folder is not None and (folder / "AGENTS.md").is_file()
+    assert "警告" in capsys.readouterr().err
+
+    # 3. config.json 為無效型別（list）或 repo 為 null/相對路徑時，不崩潰也不逃逸
+    for bad_cfg in ("[]\n", '{"repo": null}\n', '{"repo": ""}\n', '{"repo": "relative/path"}\n'):
+        (isolated_state / "config.json").write_text(bad_cfg, encoding="utf-8")
+        with pytest.raises(SystemExit):
+            dispatch.context()
+
+    # 4. config.json 登記有效絕對路徑主 repo 時，成功解析到主 repo 個人 profile
+    fake_main = tmp_path / "main_repo"
+    prof_dir = fake_main / "data" / "profiles" / "missing-local-profile"
+    prof_dir.mkdir(parents=True)
+    (prof_dir / "AGENTS.md").write_text("# 個人規則\n", encoding="utf-8")
+    (isolated_state / "config.json").write_text(json.dumps({"repo": str(fake_main)}), encoding="utf-8")
+    _, st2, name2, folder2 = dispatch.context()
+    assert st2 == isolated_state
+    assert name2 == "missing-local-profile"
+    assert folder2 == prof_dir
+
+
+# ---------- 8. 跨家審查 P1 / P2 回歸測試 ----------
+
+
+def test_p1_1_quality_escalation_credits_initial_model_and_matches_weekly_diff(isolated_state: Path):
+    """P1-1：Sonnet 20 過＋10 筆品質升級改 Opus 過關，Opus 10 過；clean_table / stats / weekly_diff 三處必須一致判定退回。"""
+    lp = dispatch.log_path(isolated_state)
+    model_eval.save_trials(
+        isolated_state,
+        {"models": {"claude-sonnet-5-5": {"status": "trial", "role": "medium", "baseline": "claude-opus", "smoke": {}}}},
+        now=T0,
+    )
+    for i in range(20):
+        dispatch.append(lp, dispatch.make_record(
+            POL, _ns(task="docs", cls="claude-sonnet", thinking="medium", verdict="pass"),
+            "v", "default", "OmniKit", now=T0,
+        ))
+    for i in range(10):
+        dispatch.append(lp, dispatch.make_record(
+            POL,
+            _ns(task="docs", cls="claude-sonnet", thinking="medium", verdict="pass", escalations=1, final_class="claude-opus"),
+            "v", "default", "OmniKit", now=T0,
+        ))
+    for i in range(10):
+        dispatch.append(lp, dispatch.make_record(
+            POL, _ns(task="docs", cls="claude-opus", thinking="medium", verdict="pass"),
+            "v", "default", "OmniKit", now=T0,
+        ))
+    rows, _ = dispatch.read_log(lp)
+    st = dispatch.stats(POL, rows)
+    clean_by_model = {r["model"]: r for r in st["clean_table"]}
+    assert clean_by_model["claude-sonnet-5-5"]["ok"] == 20 and clean_by_model["claude-sonnet-5-5"]["n"] == 30
+    assert clean_by_model["claude-opus-5-5"]["ok"] == 10 and clean_by_model["claude-opus-5-5"]["n"] == 10
+    assert st["trials"]["sonnet-trial"][0]["revert"] is True
+
+    diff = model_eval.weekly_diff(isolated_state, ROOT / "data", {}, days=7, now=T0)
+    by_kind = {it["kind"]: it for it in diff["items"]}
+    assert "trial_demote" in by_kind and "trial_promote" not in by_kind
+
+
+def test_p1_2_annotation_fingerprint_collision_isolation_and_validation(isolated_state: Path):
+    """P1-2 & P2-7：同秒同類兩筆不同內容紀錄，主指紋鍵精準覆寫不互染；模糊舊鍵被拒並於 backfill-audit 警告；字串布林被拒。"""
+    lp = dispatch.log_path(isolated_state)
+    row_a = {
+        "ts": "2026-11-20T00:00:00+00:00", "task": "readonly", "level": "medium", "class": "gemini-flash",
+        "model": "gemini-3.8-flash", "thinking": "high", "instance": "antigravity_ryan",
+        "verdict": "pass", "first_pass": True, "retries": 0, "escalations": 0, "final_class": "gemini-flash",
+        "note": "第一筆正常通過",
+    }
+    row_b = {
+        **row_a, "verdict": "partial", "first_pass": False, "note": "第二筆夾帶自行添加的決策規則",
+    }
+    dispatch.append(lp, row_a)
+    dispatch.append(lp, row_b)
+    fp_a = dispatch.record_fingerprint(row_a)
+    fp_b = dispatch.record_fingerprint(row_b)
+    leg = dispatch.legacy_record_fingerprint(row_a)
+    assert fp_a != fp_b and leg == dispatch.legacy_record_fingerprint(row_b)
+
+    # 1. 寫入模糊舊鍵（應被拒用且在 backfill-audit 標示碰撞）＋ 精準覆寫 fp_b ＋ 無效字串 model_ok ＋ 壞行
+    ap = dispatch.annotations_path(isolated_state)
+    ap.parent.mkdir(parents=True, exist_ok=True)
+    ap.write_text(
+        "\n".join([
+            json.dumps({"key": leg, "model_ok": False, "defect_kind": "other"}),
+            json.dumps({"key": fp_b, "model_ok": True, "defect_kind": None, "failure_attribution": None}),
+            json.dumps({"key": fp_a, "model_ok": "true"}),
+            "not-valid-json",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    anns, bad_lines, inv_fields = dispatch.read_annotations_detailed(isolated_state)
+    assert bad_lines == 1 and inv_fields == 1
+    rep = dispatch.backfill_audit(lp, annotations=anns, pol=POL, ann_bad_lines=bad_lines, ann_invalid_fields=inv_fields)
+    assert any(c["legacy_key"] == leg and c["in_annotations"] and c["indices"] == [1, 2] for c in rep["annotation_collisions"])
+    # row_a 未被模糊舊鍵污染也沒有吃入字串 "true"，仍為 clean_pass；row_b 被 fp_b 精準轉正
+    assert rep["defect_total"] == 0 and rep["annotated_count"] == 1
+
+
+def test_p2_edge_cases_resilience_and_counterexamples(isolated_state: Path):
+    """P2-1/2/4/6/8 與反例：重跑 pass 仍進 verified_pairs、中文緊貼 xhigh 正確擷取、無誤報反例不誤殺、壞型別不崩潰。"""
+    # P2-1: verified_pairs 不因 model_ok=False（重跑過關）排除已實測通過的模型
+    lp = dispatch.log_path(isolated_state)
+    dispatch.append(lp, dispatch.make_record(
+        POL, _ns(task="docs", cls="claude-fable", thinking="high", verdict="pass", retries=1, instance="claudeAgent", channel="delegate_task"),
+        "v", "default", "OmniKit", now=T0,
+    ))
+    assert ("claudeAgent", "claude-fable-5-2") in dispatch.verified_pairs(isolated_state)
+
+    # P2-2: skipped / unverified 不可帶 --defect；reviewer partial 無歸因擋下
+    with pytest.raises(SystemExit):
+        dispatch.make_record(POL, _ns(verdict="skipped", defect="other"), "v", "default", "OmniKit", now=T0)
+    with pytest.raises(SystemExit):
+        dispatch.make_record(POL, _ns(task="verify", cls="claude-opus", thinking="xhigh", verdict="partial"), "v", "default", "OmniKit", now=T0)
+
+    # P2-4: 中文緊貼思考程度且多模型並列取最後接手者
+    p_th = dispatch.project_record({
+        "ts": "2026-11-27T00:00:00+00:00", "task": "verify", "level": "verify", "class": "claude-fable",
+        "model": "claude-fable-5-2", "thinking": "high", "verdict": "pass", "first_pass": False,
+        "escalations": 1, "final_class": "claude-opus", "error_kind": "quota_exhausted",
+        "note": "Fable high 撞限額後改Opus 5.5 xhigh備援完成",
+    }, pol=POL)
+    assert p_th["judged_model"] == "claude-opus-5-5" and p_th["judged_thinking"] == "xhigh"
+
+    # 反例：沒有誤報 / 誤報 0 件不應被誤殺為 model_defect
+    p_ok = dispatch.project_record({
+        "ts": "2026-11-28T00:00:00+00:00", "task": "readonly", "level": "medium", "class": "claude-opus",
+        "model": "claude-opus-5-5", "thinking": "medium", "verdict": "partial", "first_pass": False,
+        "note": "12 組上限未飽和；主控抽查沒有誤報，誤報 0 件",
+    }, pol=POL)
+    assert p_ok["model_ok"] is True and p_ok["failure_attribution"] == "scope_cap_partial"
+
+    # P2-6: 壞 schema_version / retries 字串不崩潰
+    p_bad = dispatch.project_record({
+        "ts": "2026-11-28T00:00:00+00:00", "schema_version": "abc", "task": "docs", "level": "medium",
+        "class": "claude-opus", "model": "claude-opus-5-5", "thinking": "medium",
+        "verdict": "pass", "first_pass": True, "retries": "oops", "escalations": "bad",
+    }, pol=POL)
+    assert p_bad["model_ok"] is True
+
+    # P2-8: --retries 5 --retries-infra 1 自動歸納剩餘 4 次到 retries_quality
+    r_split = dispatch.make_record(
+        POL, _ns(verdict="pass", retries=5, retries_infra=1, infra="quota"),
+        "v", "default", "OmniKit", now=T0,
+    )
+    assert r_split["retries"] == 5 and r_split["retries_infra"] == 1 and r_split["retries_quality"] == 4
+
 
 

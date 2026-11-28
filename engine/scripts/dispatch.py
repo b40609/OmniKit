@@ -501,7 +501,7 @@ def verified_pairs(state):
     out = set()
     for r in rows:
         if (r.get("verdict") == "pass" and not r.get("error_kind") and r.get("instance") and r.get("model")
-                and r.get("final_class") in (None, r.get("class")) and r.get("model_ok") is not False):
+                and r.get("final_class") in (None, r.get("class"))):
             out.add((r["instance"], r["model"]))
     for iid, rec in (accounts.load_matrix(state) or {}).items():
         for m, v in ((rec or {}).get("models") or {}).items():
@@ -674,37 +674,129 @@ def annotations_path(state):
     return Path(state) / "dispatch" / "annotations.jsonl"
 
 
-def record_fingerprint(row):
-    """紀錄指紋鍵：ts|class|instance|task，供 annotations.jsonl 非破壞性覆寫對齊。"""
+def _safe_int(val, default=0):
+    if isinstance(val, bool) or val is None:
+        return default
+    try:
+        return int(val)
+    except (TypeError, ValueError):
+        return default
+
+
+_FINGERPRINT_CONTENT_FIELDS = (
+    "ts", "project", "task", "level", "channel", "instance", "class", "model",
+    "thinking", "first_pass", "retries", "escalations", "final_class", "verdict",
+    "error_kind", "note",
+)
+
+
+def legacy_record_fingerprint(row):
+    """舊版紀錄指紋鍵：ts|class|instance|task（僅於整份 log 唯一時接受，碰撞時拒用）。"""
     if not isinstance(row, dict):
         return ""
     return f"{row.get('ts') or ''}|{row.get('class') or ''}|{row.get('instance') or ''}|{row.get('task') or ''}"
 
 
-def read_annotations(state):
-    """讀取可選覆寫檔 ~/.omnikit/dispatch/annotations.jsonl（或直接傳入 .jsonl 路徑），回傳 {指紋鍵: 覆寫欄位 dict}。"""
+def record_content_hash(row):
+    """對該筆紀錄的穩定核心欄位計算內容雜湊（sha256 前 12 碼），防止同秒同類多筆碰撞。"""
+    if not isinstance(row, dict):
+        return ""
+    core = {k: row.get(k) for k in _FINGERPRINT_CONTENT_FIELDS}
+    raw = json.dumps(core, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+def record_fingerprint(row):
+    """紀錄主指紋鍵：ts|class|instance|task#<內容雜湊前12碼>，避免同秒多筆碰撞。"""
+    base = legacy_record_fingerprint(row)
+    if not base or base == "|||":
+        return ""
+    return f"{base}#{record_content_hash(row)}"
+
+
+def _validate_annotation_override(ov):
+    """驗證 annotations.jsonl 覆寫欄位型別，濾除型別錯誤（例如字串 'true' 誤填布林欄），回傳 (合法 dict, 無效欄位名清單)。"""
+    clean, invalid = {}, []
+    for k, v in ov.items():
+        if k in ("model_ok", "subject_pass"):
+            if v is None or isinstance(v, bool):
+                clean[k] = v
+            else:
+                invalid.append(k)
+        elif k == "unverified":
+            if isinstance(v, bool):
+                clean[k] = v
+            else:
+                invalid.append(k)
+        elif k == "infra_issue":
+            if v is None or v in INFRA_ISSUES:
+                clean[k] = v
+            else:
+                invalid.append(k)
+        elif k == "scope":
+            if v in SCOPES:
+                clean[k] = v
+            else:
+                invalid.append(k)
+        elif k == "defect_kind":
+            if v is None or v in DEFECT_KINDS:
+                clean[k] = v
+            else:
+                invalid.append(k)
+        elif k == "origin":
+            if v in ORIGINS:
+                clean[k] = v
+            else:
+                invalid.append(k)
+        elif k == "role":
+            if v in ROLES:
+                clean[k] = v
+            else:
+                invalid.append(k)
+        elif k in ("retries_infra", "retries_quality"):
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                clean[k] = v
+            else:
+                invalid.append(k)
+        elif k == "duration_sec":
+            if v is None or (isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 and not math.isnan(v) and not math.isinf(v)):
+                clean[k] = float(v) if v is not None else None
+            else:
+                invalid.append(k)
+        else:
+            clean[k] = v
+    return clean, invalid
+
+
+def read_annotations_detailed(state):
+    """讀取可選覆寫檔 ~/.omnikit/dispatch/annotations.jsonl，回傳 (mapping, bad_lines, invalid_fields_count)。"""
     if state is None:
-        return {}
+        return {}, 0, 0
     p = Path(state)
     if p.suffix.lower() != ".jsonl":
         p = annotations_path(p)
     if not p.is_file():
-        return {}
+        return {}, 0, 0
     meta_keys = {"key", "fingerprint", "by", "author", "updated_at", "reason", "comment"}
     id_keys = {"ts", "class", "instance", "task"}
     out = {}
+    bad_lines = 0
+    invalid_fields = 0
     for line in p.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         try:
             obj = json.loads(line)
         except ValueError:
+            bad_lines += 1
             continue
         if not isinstance(obj, dict):
+            bad_lines += 1
             continue
         explicit_key = obj.get("key") or obj.get("fingerprint")
-        key = str(explicit_key) if explicit_key else record_fingerprint(obj)
+        key = str(explicit_key) if explicit_key else legacy_record_fingerprint(obj)
         if not key or key == "|||":
+            bad_lines += 1
             continue
         if isinstance(obj.get("override"), dict):
             ov = dict(obj["override"])
@@ -713,9 +805,16 @@ def read_annotations(state):
         else:
             skip = meta_keys | (set() if explicit_key else id_keys)
             ov = {k: v for k, v in obj.items() if k not in skip}
-        if ov:
-            out.setdefault(key, {}).update(ov)
-    return out
+        clean_ov, inv = _validate_annotation_override(ov)
+        invalid_fields += len(inv)
+        if clean_ov:
+            out.setdefault(key, {}).update(clean_ov)
+    return out, bad_lines, invalid_fields
+
+
+def read_annotations(state):
+    """讀取可選覆寫檔 ~/.omnikit/dispatch/annotations.jsonl（或直接傳入 .jsonl 路徑），回傳 {指紋鍵: 覆寫欄位 dict}。"""
+    return read_annotations_detailed(state)[0]
 
 
 def project_name(cwd=None):
@@ -856,8 +955,10 @@ def make_record(pol, args, version, profile, project, now=None):
         raise SystemExit("顯式指定 --model-ok no 時必填 --defect（缺陷類別）")
     if model_ok_arg in ("yes", "na") and defect_kind:
         raise SystemExit(f"顯式指定 --model-ok {model_ok_arg} 時不可同時指定 --defect")
-    if role == "reviewer" and args.verdict == "fail" and subj_arg is None and infra_issue is None:
-        raise SystemExit("審查者抓到真問題請記 --verdict pass --subject-pass no，環境故障請帶 --infra 或 --error")
+    if (args.verdict == "skipped" or unverified) and defect_kind:
+        raise SystemExit("--verdict skipped 或 --unverified 時不可同時指定 --defect（請改記實際結論與 --model-ok no）")
+    if role == "reviewer" and args.verdict in ("fail", "partial") and subj_arg is None and infra_issue is None and defect_kind is None:
+        raise SystemExit("審查者抓到真問題請記 --verdict pass --subject-pass no，環境故障請帶 --infra 或 --error，審查者本身失誤請帶 --defect")
 
     r_inf_arg = getattr(args, "retries_infra", None)
     r_qual_arg = getattr(args, "retries_quality", None)
@@ -867,6 +968,14 @@ def make_record(pol, args, version, profile, project, now=None):
     if r_inf_arg is not None or r_qual_arg is not None:
         retries_infra = int(r_inf_arg or 0)
         retries_quality = int(r_qual_arg or 0)
+        if r_legacy > retries_infra + retries_quality:
+            rem = int(r_legacy) - (retries_infra + retries_quality)
+            if r_inf_arg is not None and r_qual_arg is None:
+                retries_quality += rem
+                inferred.append("retries_quality")
+            elif r_qual_arg is not None and r_inf_arg is None:
+                retries_infra += rem
+                inferred.append("retries_infra")
         split_sum = retries_infra + retries_quality
         retries = int(r_legacy) if r_legacy > split_sum else split_sum
     else:
@@ -889,7 +998,9 @@ def make_record(pol, args, version, profile, project, now=None):
 
     final_cls = getattr(args, "final_class", None) or args.cls
     model = classes[args.cls]["model"]
-    if getattr(args, "final_class", None) and args.final_class != args.cls:
+    # 僅當基礎設施觸發換手（infra_issue 非空）時 judged_* 指向接手的 final_class；
+    # 品質升級（infra_issue 為空且 final_class != class）時這筆失敗屬於初始模型，絕不誤扣到接手模型。
+    if getattr(args, "final_class", None) and args.final_class != args.cls and infra_issue is not None:
         judged_model = classes[args.final_class]["model"]
         judged_thinking = _clamp_thinking_for_class(classes[args.final_class], args.thinking)
         inferred.extend(["judged_model", "judged_thinking"])
@@ -1012,7 +1123,9 @@ def read_log(path):
 
 # ---------- 非破壞性讀取期投影（v1 回溯瀑布流 ＋ 複合缺陷覆寫保護） ----------
 
-_ZERO_FALSE_POSITIVE_RE = re.compile(r"(?:0\s*誤報|零誤報|無誤報|0\s*缺漏|0\s*佔位符錯|0\s*missing)")
+_ZERO_FALSE_POSITIVE_RE = re.compile(
+    r"(?:0\s*誤報|零誤報|無誤報|沒有誤報|誤報\s*0\s*[件條筆處]?|0\s*缺漏|0\s*佔位符錯|0\s*missing)"
+)
 DEFECT_EVIDENCE_RE = re.compile(
     r"漏掉官方|結論不可靠|數字對不上|經核對不成立|誤報|寫錯|未對官方頁|"
     r"把文件當成已實作|引文有對不上|宣稱沒改檔|夾帶自行添加|抽測抓到.*失敗|"
@@ -1024,8 +1137,8 @@ _INFRA_NOTE_PATTERNS = (
     ("rate_limit", re.compile(r"\b429\b|rate[-_ ]?limit", re.I)),
     ("quota", re.compile(
         r"額度|配額|限額|quota|5h\s*(?:上限|限額|中斷|桶)|"
-        r"撞\s*(?:02:00|2am|上限|Ryan|Kai|個人|Gemini|週)|週上限|冷卻至|"
-        r"前半\s*(?:Kai|Ryan).*收尾\s*(?:antigravity|claude)",
+        r"撞\s*(?:02:00|2am|上限|個人|Gemini|週|[A-Za-z][A-Za-z0-9_-]{1,15}\s*5h)|週上限|冷卻至|"
+        r"前半\s*[A-Za-z0-9_-]{2,20}.*收尾\s*(?:antigravity|claude)",
         re.I,
     )),
     ("harness_timeout", re.compile(r"15\s*分鐘無輸出|sent nothing for 15 minutes", re.I)),
@@ -1040,7 +1153,10 @@ _UNVERIFIED_RE = re.compile(r"內容待主控查證|待主控查證")
 _VERIFY_CATCH_RE = re.compile(
     r"抓到|抓出|初審|首輪\s*FAIL|第一輪\s*FAIL|初驗\s*(?:FAIL|PASS)|修後窄範圍重驗|[DB]\d+\s*[-–]\s*[DB]?\d+"
 )
-_NOTE_THINKING_RE = re.compile(r"(?:Opus(?:\s*5\.5)?|Fable(?:\s*5\.2)?|Carbon|Neon|Hydrogen)\s+(low|medium|high|xhigh|max)\b", re.I)
+_NOTE_THINKING_RE = re.compile(
+    r"(?:Opus(?:\s*5\.5)?|Fable(?:\s*5\.2)?|Carbon|Neon|Hydrogen)\s+(low|medium|high|xhigh|max)(?![A-Za-z])",
+    re.I,
+)
 
 
 def _infer_defect_kind(clean_note):
@@ -1084,34 +1200,37 @@ def _derive_attribution(proj):
     return None
 
 
-def _resolve_judged_pair(row, pol=None):
+def _resolve_judged_pair(row, pol=None, infra_issue=None):
     cls = row.get("class")
     final_cls = row.get("final_class") or cls
     raw_model = row.get("model")
     raw_th = row.get("thinking")
     classes = (pol or {}).get("model_classes") or {}
-    if not final_cls or final_cls == cls:
+    # 僅在基礎設施觸發換手（infra_issue 非空）時才指向接手的 final_class；
+    # 品質升級（infra_issue 為空）代表初始模型未過關，judged_* 應留在初始模型免得誤扣接手模型。
+    if not final_cls or final_cls == cls or infra_issue is None:
         jm = raw_model or (classes.get(cls) or {}).get("model") or LEGACY_CLASS_MODELS.get(cls) or cls
         return jm, raw_th, False
     t_spec = classes.get(final_cls) or {}
     jm = t_spec.get("model") or LEGACY_CLASS_MODELS.get(final_cls) or raw_model or final_cls
     note = str(row.get("note") or "")
-    m_th = _NOTE_THINKING_RE.search(note)
-    if m_th:
-        jt = m_th.group(1).lower()
+    matches = _NOTE_THINKING_RE.findall(note)
+    if matches:
+        jt = matches[-1].lower()
     else:
         jt = _clamp_thinking_for_class(t_spec, raw_th) if t_spec else raw_th
     return jm, jt, True
 
 
-def project_record(row, annotations=None, pol=None):
+def project_record(row, annotations=None, pol=None, *, ambiguous_legacy_keys=None):
     """非破壞性讀取期投影：不修改傳入的 row、不改寫 log.jsonl。
     v1 紀錄（無 schema_version）透過確定性瀑布流與複合缺陷覆寫保護（Defect-Override Guard）投影為 v2 結構；
-    若有 annotations（dict: key -> override）命中紀錄指紋鍵則最後覆寫。"""
+    若有 annotations（dict: key -> override）命中主指紋鍵（含內容雜湊）則覆寫；舊鍵僅在未碰撞（不在 ambiguous_legacy_keys）時接受。"""
     out = dict(row)
     fp_key = record_fingerprint(out)
+    leg_key = legacy_record_fingerprint(out)
 
-    if out.get("schema_version") and int(out["schema_version"]) >= 2:
+    if _safe_int(out.get("schema_version"), 0) >= 2:
         inferred = list(out.get("inferred") or [])
         out.setdefault("origin", "field")
         out.setdefault("role", "reviewer" if out.get("task") == "verify" else "author")
@@ -1122,7 +1241,7 @@ def project_record(row, annotations=None, pol=None):
         out.setdefault("defect_kind", None)
         out.setdefault("retries_infra", 0)
         out.setdefault("retries_quality", 0)
-        jm, jt, _ = _resolve_judged_pair(out, pol)
+        jm, jt, _ = _resolve_judged_pair(out, pol, infra_issue=out.get("infra_issue"))
         out.setdefault("judged_model", jm)
         out.setdefault("judged_thinking", jt)
         out.setdefault("duration_sec", None)
@@ -1135,8 +1254,8 @@ def project_record(row, annotations=None, pol=None):
         inferred = ["v1_backfill"]
         verdict = out.get("verdict")
         task = out.get("task")
-        retries = int(out.get("retries") or 0)
-        escalations = int(out.get("escalations") or 0)
+        retries = _safe_int(out.get("retries"), 0)
+        escalations = _safe_int(out.get("escalations"), 0)
         if isinstance(out.get("first_pass"), bool):
             first_pass = out["first_pass"]
         else:
@@ -1261,7 +1380,7 @@ def project_record(row, annotations=None, pol=None):
             inferred.extend(["defect_kind", "fallback_non_first_pass"])
 
         inferred.append("model_ok")
-        jm, jt, changed_jm = _resolve_judged_pair(out, pol)
+        jm, jt, changed_jm = _resolve_judged_pair(out, pol, infra_issue=infra_issue)
         if changed_jm:
             inferred.extend(["judged_model", "judged_thinking"])
 
@@ -1287,16 +1406,22 @@ def project_record(row, annotations=None, pol=None):
             "inferred": inferred,
         })
 
-    if annotations and fp_key in annotations:
-        ov = annotations[fp_key]
+    if annotations:
+        ov = None
+        if fp_key and fp_key in annotations:
+            ov = annotations[fp_key]
+        elif leg_key and leg_key in annotations and (not ambiguous_legacy_keys or leg_key not in ambiguous_legacy_keys):
+            ov = annotations[leg_key]
         if isinstance(ov, dict) and ov:
-            out.update(ov)
-            inf = list(out.get("inferred") or [])
-            if "annotation" not in inf:
-                inf.append("annotation")
-            out["inferred"] = inf
-            if "failure_attribution" not in ov:
-                out["failure_attribution"] = _derive_attribution(out)
+            clean_ov, _ = _validate_annotation_override(ov)
+            if clean_ov:
+                out.update(clean_ov)
+                inf = list(out.get("inferred") or [])
+                if "annotation" not in inf:
+                    inf.append("annotation")
+                out["inferred"] = inf
+                if "failure_attribution" not in clean_ov:
+                    out["failure_attribution"] = _derive_attribution(out)
 
     return out
 
@@ -1332,7 +1457,13 @@ def stats(pol, rows, annotations=None):
     table = [{"level": lv, "class": c, "n": len(g), "first_pass_rate": rate(g),
               "escalated": sum(1 for r in g if r.get("escalations"))} for (lv, c), g in sorted(groups.items(), key=str)]
 
-    projected = [project_record(r, annotations=annotations, pol=pol) for r in rows]
+    legacy_counts = {}
+    for r in rows:
+        lk = legacy_record_fingerprint(r)
+        if lk and lk != "|||":
+            legacy_counts[lk] = legacy_counts.get(lk, 0) + 1
+    ambiguous_legacy = {k for k, c in legacy_counts.items() if c > 1}
+    projected = [project_record(r, annotations=annotations, pol=pol, ambiguous_legacy_keys=ambiguous_legacy) for r in rows]
 
     # 1. 去噪模型良率表：依 (level, judged_model, judged_thinking) 分組，只計 origin == "field" 且 model_ok is not None
     clean_field = [p for p in projected if p.get("origin") == "field" and p.get("model_ok") is not None]
@@ -1464,20 +1595,31 @@ def stats(pol, rows, annotations=None):
     }
 
 
-def backfill_audit(path, annotations=None, pol=None, limit=30):
-    """唯讀對帳：計算原 log.jsonl SHA-256 並執行讀取期投影，彙總歸因分布與前 limit 筆真模型缺陷／複合缺陷。"""
+def backfill_audit(path, annotations=None, pol=None, limit=30, *, ann_bad_lines=0, ann_invalid_fields=0):
+    """唯讀對帳：計算原 log.jsonl SHA-256 並執行讀取期投影，彙總歸因分布、舊指紋鍵碰撞警示與前 limit 筆真模型缺陷／複合缺陷。"""
     p = Path(path)
     before_sha = hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None
     rows, bad = read_log(p)
+    legacy_indices = {}
+    for idx, r in enumerate(rows, 1):
+        lk = legacy_record_fingerprint(r)
+        if lk and lk != "|||":
+            legacy_indices.setdefault(lk, []).append(idx)
+    ambiguous_legacy = {k for k, idxs in legacy_indices.items() if len(idxs) > 1}
+    annotation_collisions = [
+        {"legacy_key": k, "indices": idxs, "in_annotations": bool(annotations and k in annotations)}
+        for k, idxs in sorted(legacy_indices.items())
+        if len(idxs) > 1
+    ]
     attribution_counts = {}
     defects = []
     v1_count, v2_count, annotated_count = 0, 0, 0
     for idx, r in enumerate(rows, 1):
-        if r.get("schema_version") and int(r["schema_version"]) >= 2:
+        if _safe_int(r.get("schema_version"), 0) >= 2:
             v2_count += 1
         else:
             v1_count += 1
-        proj = project_record(r, annotations=annotations, pol=pol)
+        proj = project_record(r, annotations=annotations, pol=pol, ambiguous_legacy_keys=ambiguous_legacy)
         if "annotation" in (proj.get("inferred") or []):
             annotated_count += 1
         attr = proj.get("failure_attribution") or "clean_pass"
@@ -1485,6 +1627,7 @@ def backfill_audit(path, annotations=None, pol=None, limit=30):
         if proj.get("model_ok") is False or attr in ("model_defect", "compound_defect"):
             defects.append({
                 "index": idx,
+                "fingerprint": record_fingerprint(r),
                 "ts": proj.get("ts"),
                 "task": proj.get("task"),
                 "level": proj.get("level"),
@@ -1509,6 +1652,9 @@ def backfill_audit(path, annotations=None, pol=None, limit=30):
         "v1_count": v1_count,
         "v2_count": v2_count,
         "annotated_count": annotated_count,
+        "annotation_bad_lines": ann_bad_lines,
+        "annotation_invalid_fields": ann_invalid_fields,
+        "annotation_collisions": annotation_collisions,
         "attribution_counts": attribution_counts,
         "defect_total": len(defects),
         "defects": defects[: max(0, int(limit))],
@@ -1799,6 +1945,16 @@ def backfill_audit_text(rep):
     for k, v in sorted((rep.get("attribution_counts") or {}).items(), key=lambda kv: (-kv[1], kv[0])):
         pct = (v / rep["total"] * 100) if rep["total"] else 0.0
         lines.append(f"  {k}：{v} 筆（{pct:.1f}%）")
+    cols = rep.get("annotation_collisions") or []
+    active_cols = [c for c in cols if c.get("in_annotations")]
+    if active_cols:
+        lines.append(f"\n警告：annotations.jsonl 有 {len(active_cols)} 組模糊舊鍵發生碰撞（已拒用，請改用含 #雜湊 的主指紋鍵）：")
+        for c in active_cols[:10]:
+            lines.append(f"  {c['legacy_key']} -> 列 {c['indices']}")
+    if rep.get("annotation_bad_lines") or rep.get("annotation_invalid_fields"):
+        lines.append(
+            f"\n警告：annotations.jsonl 壞行 {rep.get('annotation_bad_lines', 0)}、型別無效欄位 {rep.get('annotation_invalid_fields', 0)}（已跳過）"
+        )
     lines.append(f"\n真模型缺陷／複合缺陷清單（共 {rep['defect_total']} 筆，顯示前 {len(rep['defects'])} 筆）：")
     for d in rep.get("defects") or []:
         lines.append(
@@ -1935,23 +2091,34 @@ def run_agy(pol, args):
 
 # ---------- 主程式 ----------
 
-def context():
+def context(*, allow_default_fallback=False):
     """這台的 data、state、選的 profile 與它的資料夾。
     在 git worktree 內開發時，被 .gitignore 忽略的個人 profile（data/profiles/<name>）只存在主 repo；
-    若當前 data/ 找不到，依序查 state/config.json 登記的主 repo，仍無則退回 default，避免 worktree 內 stats/backfill-audit 失敗。"""
+    若當前 data/ 找不到，查 state/config.json 登記的絕對路徑主 repo。
+    若仍找不到，僅限明確允許的唯讀統計指令（allow_default_fallback=True）附警告退回 default；
+    其餘指令維持 profiles.resolve 行為直接失敗，不悄悄換成 default。"""
     data, state = profiles.DATA, profiles.STATE
     chosen_name = profiles.chosen(state)
     if chosen_name and profiles.folder(data, state, chosen_name) is None:
         cfg_file = Path(state) / "config.json"
         if cfg_file.is_file():
             try:
-                cfg_repo = Path(json.loads(cfg_file.read_text(encoding="utf-8-sig")).get("repo") or "")
-                cand = cfg_repo / "data" / "profiles" / chosen_name
-                if (cand / "AGENTS.md").is_file():
-                    return data, state, chosen_name, cand
+                cfg = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
+                raw_repo = cfg.get("repo") if isinstance(cfg, dict) else None
+                if isinstance(raw_repo, str) and raw_repo.strip():
+                    cfg_repo = Path(raw_repo.strip())
+                    if cfg_repo.is_absolute():
+                        cand = cfg_repo / "data" / "profiles" / chosen_name
+                        if (cand / "AGENTS.md").is_file():
+                            return data, state, chosen_name, cand
             except (OSError, ValueError, TypeError):
                 pass
-        return data, state, profiles.DEFAULT, profiles.folder(data, state, profiles.DEFAULT)
+        if allow_default_fallback:
+            print(
+                f"警告：找不到已選 profile「{chosen_name}」，唯讀統計暫以 default 執行",
+                file=sys.stderr,
+            )
+            return data, state, profiles.DEFAULT, profiles.folder(data, state, profiles.DEFAULT)
     name, _ = profiles.resolve(data, state)
     return data, state, name, profiles.folder(data, state, name)
 
@@ -2041,7 +2208,7 @@ def main(argv=None):
         elif snap and "seven_day" in snap:
             print(f"Claude 本週 {float(snap['seven_day'].get('used_percentage', 0)):.0f}%")
         return 0
-    data, state, name, folder = context()
+    data, state, name, folder = context(allow_default_fallback=args.cmd in ("stats", "backfill-audit"))
     pol = policy(data)
     mine = personal(folder)
     if args.cmd == "check":
@@ -2124,8 +2291,11 @@ def main(argv=None):
         print(json.dumps(s, ensure_ascii=False, indent=2) if args.json else stats_text(s, mode=args.mode) + (f"\n讀不懂的行：{bad}" if bad else ""))
         return 0
     if args.cmd == "backfill-audit":
-        anns = read_annotations(state)
-        rep = backfill_audit(log_path(state), annotations=anns, pol=pol, limit=args.limit)
+        anns, ann_bad, ann_inv = read_annotations_detailed(state)
+        rep = backfill_audit(
+            log_path(state), annotations=anns, pol=pol, limit=args.limit,
+            ann_bad_lines=ann_bad, ann_invalid_fields=ann_inv,
+        )
         print(json.dumps(rep, ensure_ascii=False, indent=2) if args.json else backfill_audit_text(rep))
         return 0
     if args.cmd == "agy":
@@ -2429,9 +2599,9 @@ def selftest():
        and fails(lambda: make_record(pol, ns(**{**base, "cls": "antigravity-opus", "thinking": "xhigh"}), "v", "r", "p"))
        and fails(lambda: make_record(pol, ns(**{**base, "verdict": "ok"}), "v", "r", "p"))
        and fails(lambda: make_record(pol, ns(**{**base, "escalations": 1}), "v", "r", "p")))
-    ok("Schema v2：欄位與政策 log.fields 完全一致；源頭防呆擋下無 --defect 的 --model-ok no 與無歸因的 reviewer fail",
+    ok("Schema v2：欄位與政策 log.fields 完全一致；源頭防呆擋下無 --defect 的 --model-ok no 與無歸因的 reviewer fail；品質升級不誤扣接手模型",
        tuple(rec.keys()) == LOG_FIELDS and rec["schema_version"] == 2 and rec["model_ok"] is True
-       and esc["judged_model"] == "claude-opus-5-5" and esc["model_ok"] is False
+       and esc["judged_model"] == "claude-sonnet-5-5" and esc["model_ok"] is False
        and erec["infra_issue"] == "quota" and erec["model_ok"] is None
        and fails(lambda: make_record(pol, ns(**{**base, "model_ok": "no"}), "v", "r", "p"))
        and fails(lambda: make_record(pol, ns(**{**base, "task": "verify", "cls": "claude-opus", "thinking": "xhigh", "verdict": "fail"}), "v", "r", "p"))
