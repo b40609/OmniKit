@@ -2,14 +2,15 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""管理 Claude Code settings.json 的 permissions.allow（現行清單＋墓碑清單）與 statusLine，並支援備案 hook 註冊。
+"""管理 Claude Code settings.json 的 permissions.allow／permissions.deny（現行＋墓碑清單）與 statusLine，並支援備案 hook 註冊。
 
-2026-11-25 無帳本升級（Fable Stage 2 洞 3 修補）：
-- 權限清單擁有權改由 repo 內的現行清單（data/harness/claude-allow.txt）與下架墓碑清單
-  （data/harness/claude-allow-retired.txt）決定，不依賴本機雜湊帳本即可安全新增與下架權限。
+2026-11-25 無帳本升級（Fable Stage 2 洞 3 修補）、2026-11-29 補入原生 permissions.deny 雙層安全底線：
+- 權限清單擁有權改由 repo 內的現行清單（data/harness/claude-allow.txt、claude-deny.txt）與下架墓碑清單
+  （data/harness/claude-allow-retired.txt、claude-deny-retired.txt）決定，不依賴本機雜湊帳本即可安全新增與下架權限。
+- permissions.allow（免問放行）仍須使用者逐項同意；permissions.deny（機密檔讀取與禁止 `--no-verify` 底線）屬純防護規則，無條件寫入（可透過 `~/.omnikit/claude-deny-optout.txt` 逐條退出）且絕不覆蓋或誤刪使用者自訂規則。
 - 第一次改動某個 settings.json 之前，自動留存一份 settings.json.bak-omnikit 備份。
 - 預設搭配 Claude 薄 plugin（--plugin-hooks）：hooks 交由 plugin 的 hooks/hooks.json 提供，
-  本腳本自動清掉舊版留在 settings.json hooks 陣列裡的重複 OmniKit hook，只寫 permissions.allow 與 statusLine；
+  本腳本自動清掉舊版留在 settings.json hooks 陣列裡的重複 OmniKit hook，只寫 permissions.allow／deny 與 statusLine；
   未傳 --plugin-hooks 時保留直接寫入 hooks 陣列的備案相容性。
 
 用法：uv run engine/scripts/claude_allow.py [--settings <settings.json>] [--record <install-record.json>]
@@ -94,6 +95,20 @@ def rules(repo: Path = ROOT) -> list[str]:
 
 def retired_rules(repo: Path = ROOT) -> list[str]:
     return _read_lines(repo / "data" / "harness" / "claude-allow-retired.txt")
+
+
+def deny_rules(repo: Path = ROOT) -> list[str]:
+    return _read_lines(repo / "data" / "harness" / "claude-deny.txt")
+
+
+def retired_deny_rules(repo: Path = ROOT) -> list[str]:
+    return _read_lines(repo / "data" / "harness" / "claude-deny-retired.txt")
+
+
+def optout_deny_rules(state: Path | None = None) -> list[str]:
+    """使用者明確選擇退出的 deny 規則清單（~/.omnikit/claude-deny-optout.txt）。"""
+    base = state if state is not None else statedir.STATE
+    return _read_lines(base / "claude-deny-optout.txt")
 
 
 def is_ours(hook: dict, script: str) -> bool:
@@ -219,13 +234,26 @@ def remove_hooks(settings: dict, scripts=SCRIPTS) -> bool:
     return changed
 
 
-def drop_allow(settings: dict, drop: set) -> None:
-    allow = settings.get("permissions", {}).get("allow", [])
-    settings["permissions"]["allow"] = [r for r in allow if r not in drop]
-    if not settings["permissions"]["allow"]:
-        del settings["permissions"]["allow"]
-    if not settings["permissions"]:
+def _drop_perm(settings: dict, key: str, drop: set) -> None:
+    perms = settings.get("permissions")
+    if not isinstance(perms, dict) or key not in perms:
+        return
+    cur = perms.get(key) or []
+    if not isinstance(cur, list):
+        return
+    perms[key] = [r for r in cur if r not in drop]
+    if not perms[key]:
+        del perms[key]
+    if not perms:
         del settings["permissions"]
+
+
+def drop_allow(settings: dict, drop: set) -> None:
+    _drop_perm(settings, "allow", drop)
+
+
+def drop_deny(settings: dict, drop: set) -> None:
+    _drop_perm(settings, "deny", drop)
 
 
 def extra_entries(record: dict) -> dict:
@@ -234,30 +262,47 @@ def extra_entries(record: dict) -> dict:
 
 
 def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = ROOT) -> list:
+    has_entry = isinstance(entry, dict) and bool(entry)
     entry = entry if isinstance(entry, dict) else {}
     ours = set(entry.get("claude_allow") or (rules(repo) + retired_rules(repo)))
+    # 安全拒絕規則精準擁有權：只移除 OmniKit 自己曾寫入並記錄於 claude_deny 的項目；
+    # 若為空陣列（代表使用者安裝前自己就有同名規則）或從未記錄此目錄（entry is None），絕不盲刪使用者自訂防護。
+    has_deny_rec = "claude_deny" in entry
+    raw_rec_deny = entry.get("claude_deny")
+    ours_deny = set(raw_rec_deny) if has_deny_rec and isinstance(raw_rec_deny, list) else set()
     try:
         settings = load(settings_path)
     except ValueError:
         msg = (f"{settings_path} 不是合法的 JSON，沒有動；"
-               f"請自己拿掉 {', '.join(sorted(ours))} 與 hooks 裡的 {'、'.join(SCRIPTS)}")
+               f"請自己拿掉 {', '.join(sorted(ours | ours_deny))} 與 hooks 裡的 {'、'.join(SCRIPTS)}")
         return [msg]
-    allow = settings.get("permissions", {}).get("allow", [])
+    perms = settings.get("permissions") if isinstance(settings.get("permissions"), dict) else {}
+    allow = perms.get("allow") if isinstance(perms.get("allow"), list) else []
+    deny = perms.get("deny") if isinstance(perms.get("deny"), list) else []
     removed = [r for r in allow if r in ours]
+    removed_deny = [r for r in deny if r in ours_deny]
     scripts_to_rm = entry.get("claude_hooks") or SCRIPTS
-    hook_removed = remove_hooks(settings, scripts_to_rm) if ("claude_hooks" in entry or not entry) else False
-    sl_removed = remove_statusline(settings, entry) if ("claude_statusline" in entry or not entry) else False
-    if not (removed or hook_removed or sl_removed):
-        return []
+    hook_removed = remove_hooks(settings, scripts_to_rm) if ("claude_hooks" in entry or not has_entry) else False
+    sl_removed = remove_statusline(settings, entry) if ("claude_statusline" in entry or not has_entry) else False
+    lines = []
+    if not has_deny_rec and deny:
+        known = set(deny_rules(repo) + retired_deny_rules(repo))
+        if any(r in known for r in deny):
+            lines.append(f"保留未記錄目錄的 permissions.deny（{settings_path}），避免誤刪自訂安全規則；如須移除請手動檢視")
+    if not (removed or removed_deny or hook_removed or sl_removed):
+        return lines
     if removed:
         drop_allow(settings, ours)
+    if removed_deny:
+        drop_deny(settings, ours_deny)
     if settings:
         save(settings_path, settings)
     elif settings_path.exists():
         settings_path.unlink()
-    lines = []
     if removed:
         lines.append(f"已移除 Claude 的權限規則（{settings_path}）：{', '.join(removed)}")
+    if removed_deny:
+        lines.append(f"已移除 Claude 的安全拒絕規則（{settings_path}）：{', '.join(removed_deny)}")
     if hook_removed:
         lines.append(f"已移除 OmniKit 的 hook（{settings_path}）")
     if sl_removed:
@@ -280,10 +325,14 @@ def uninstall(settings_path: Path, record: dict, extra_paths=(), repo: Path = RO
 
 
 def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, retired: list = (),
-              plugin_hooks: bool = False, scripts_root: Path | None = None):
-    """套用現行權限＋墓碑移除＋狀態列；plugin_hooks=True 時移除舊版 settings.json 內的重複 OmniKit hooks。"""
+              plugin_hooks: bool = False, scripts_root: Path | None = None,
+              deny_wanted: list = (), deny_retired: list = (), deny_optout: set = frozenset()):
+    """套用現行權限（allow＋deny）＋墓碑移除＋狀態列；plugin_hooks=True 時移除舊版 settings.json 內的重複 OmniKit hooks。"""
     settings = load(settings_path)
-    allow = settings.get("permissions", {}).get("allow", [])
+    perms = settings.get("permissions")
+    if not isinstance(perms, dict):
+        perms = {}
+    allow = list(perms.get("allow")) if isinstance(perms.get("allow"), list) else []
     added = [r for r in wanted if r not in allow]
     recorded = entry.setdefault("claude_allow", [])
     retired_set = set(retired)
@@ -292,9 +341,33 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
         if (r in retired_set) or (r in listed and r not in wanted and (r in recorded or not recorded))
     ]
     if added:
-        settings.setdefault("permissions", {}).setdefault("allow", []).extend(added)
+        if not isinstance(settings.get("permissions"), dict):
+            settings["permissions"] = {}
+        p = settings["permissions"]
+        if not isinstance(p.get("allow"), list):
+            p["allow"] = []
+        p["allow"].extend(added)
     if withdrawn:
         drop_allow(settings, set(withdrawn))
+
+    deny = list(perms.get("deny")) if isinstance(perms.get("deny"), list) else []
+    deny_retired_set = set(deny_retired)
+    deny_optout_set = set(deny_optout)
+    deny_recorded = list(entry.get("claude_deny")) if isinstance(entry.get("claude_deny"), list) else []
+    deny_recorded_set = set(deny_recorded)
+    deny_added = [r for r in deny_wanted if r not in deny and r not in deny_retired_set and r not in deny_optout_set]
+    # 墓碑與 opt-out 清理只動 OmniKit 曾自己寫入的條目，絕不誤刪使用者安裝前就自己寫的同名 deny
+    deny_withdrawn = [r for r in deny if r in deny_recorded_set and (r in deny_retired_set or r in deny_optout_set)]
+    if deny_added:
+        if not isinstance(settings.get("permissions"), dict):
+            settings["permissions"] = {}
+        p = settings["permissions"]
+        if not isinstance(p.get("deny"), list):
+            p["deny"] = []
+        p["deny"].extend(deny_added)
+    if deny_withdrawn:
+        drop_deny(settings, set(deny_withdrawn))
+
     if plugin_hooks:
         hooked = remove_hooks(settings, SCRIPTS)
         entry.pop("claude_hooks", None)
@@ -305,13 +378,16 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
     statuslined = add_statusline(
         settings, settings_path, entry, scripts_root=scripts_root, wrap_existing=not plugin_hooks
     )
-    if added or withdrawn or hooked or statuslined:
+    if added or withdrawn or deny_added or deny_withdrawn or hooked or statuslined:
         save(settings_path, settings)
     recorded.extend(r for r in added if r not in recorded)
     entry["claude_allow"] = [r for r in recorded if r not in withdrawn]
     if not entry["claude_allow"]:
         del entry["claude_allow"]
-    return added, withdrawn, hooked, statuslined
+    # 永遠保留 claude_deny 鍵（即使是 []），以區分「OmniKit 已納管但一條未加」與「從未納管的目錄」
+    deny_recorded.extend(r for r in deny_added if r not in deny_recorded)
+    entry["claude_deny"] = [r for r in deny_recorded if r not in deny_withdrawn]
+    return added, withdrawn, deny_added, deny_withdrawn, hooked, statuslined
 
 
 def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path = ROOT, git=edition.hooks_path,
@@ -322,6 +398,9 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
     listed = rules(repo)
     retired = retired_rules(repo)
     wanted = [r for r in listed if r not in retired and allowed(edition.tool_of(r))]
+    deny_retired = retired_deny_rules(repo)
+    deny_optout = set(optout_deny_rules(state))
+    deny_wanted = [r for r in deny_rules(repo) if r not in set(deny_retired) and r not in deny_optout]
 
     lines = []
     pending = list(dict.fromkeys(edition.tool_of(r) for r in listed if r not in wanted and r not in retired
@@ -339,13 +418,18 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
             if isinstance(plugin_hooks, set)
             else bool(plugin_hooks)
         )
-        added, withdrawn, hooked, statuslined = apply_one(
-            path, entry, listed, wanted, retired=retired, plugin_hooks=use_plug, scripts_root=scripts_root
+        added, withdrawn, deny_added, deny_withdrawn, hooked, statuslined = apply_one(
+            path, entry, listed, wanted, retired=retired, plugin_hooks=use_plug, scripts_root=scripts_root,
+            deny_wanted=deny_wanted, deny_retired=deny_retired, deny_optout=deny_optout,
         )
         if withdrawn:
             changed.append(f"已拿掉沒有同意或已下架的 Claude 權限規則{where}：{', '.join(withdrawn)}")
         if added:
             changed.append(f"已加入 Claude 的權限規則{where}：{', '.join(added)}")
+        if deny_withdrawn:
+            changed.append(f"已拿掉已下架的 Claude 安全拒絕規則{where}：{', '.join(deny_withdrawn)}")
+        if deny_added:
+            changed.append(f"已加入 Claude 的安全拒絕底線（permissions.deny，{len(deny_added)} 條）{where}")
         if hooked:
             if use_plug:
                 changed.append(f"已清理 settings.json 舊版重複 hook（改由薄 plugin 提供）{where}")
@@ -383,8 +467,18 @@ def selftest() -> int:
             "# 註解\nmcp__chrome_devtools\nmcp__other__click\n", encoding="utf-8")
         (repo / "data" / "harness" / "claude-allow-retired.txt").write_text(
             "# 墓碑\nmcp__legacy_old\n", encoding="utf-8")
+        (repo / "data" / "harness" / "claude-deny.txt").write_text(
+            "# 底線\nRead(.env)\nBash(git commit --no-verify*)\n", encoding="utf-8")
+        (repo / "data" / "harness" / "claude-deny-retired.txt").write_text(
+            "# 墓碑\nRead(.old_secret)\n", encoding="utf-8")
         settings.parent.mkdir(parents=True, exist_ok=True)
-        settings.write_text(json.dumps({"model": "x", "permissions": {"allow": ["Bash(ls)", "mcp__legacy_old"]}}), encoding="utf-8")
+        settings.write_text(json.dumps({
+            "model": "x",
+            "permissions": {
+                "allow": ["Bash(ls)", "mcp__legacy_old"],
+                "deny": ["Bash(custom-danger)", "Read(.old_secret)"],
+            },
+        }), encoding="utf-8")
 
         def run(**kw):
             return apply(settings, record, state, repo, no_git, **kw)
@@ -392,10 +486,23 @@ def selftest() -> int:
         with flaky(os, "replace", times=2, match=lambda _s, d, *_: Path(d) == settings) as st:
             lines = run()
         allow = load(settings)["permissions"]["allow"]
+        deny = load(settings)["permissions"]["deny"]
         check("settings.json 首次修改先留 .bak-omnikit 備份，防毒鎖檔時重試成功",
               (settings.parent / "settings.json.bak-omnikit").is_file() and st.calls == 3)
         check("墓碑清單裡的舊權限自動移除，使用者自己的 Bash(ls) 保留；還沒問過的先不加",
               allow == ["Bash(ls)"] and any("還沒問過你" in line and "chrome_devtools、other" in line for line in lines))
+        check("安全拒絕底線寫入且不誤刪使用者安裝前自訂的同名墓碑（A4）",
+              deny == ["Bash(custom-danger)", "Read(.old_secret)", "Read(.env)", "Bash(git commit --no-verify*)"]
+              and load(record).get("claude_deny") == ["Read(.env)", "Bash(git commit --no-verify*)"])
+        # opt-out 退出機制（B1）：使用者把 Read(.env) 加入 claude-deny-optout.txt，下次 apply 撤回 OmniKit 加的那條且不再加回
+        (state / "claude-deny-optout.txt").write_text("Read(.env)\n", encoding="utf-8")
+        run()
+        check("退出機制（claude-deny-optout.txt）：撤回 OmniKit 加的規則且不重寫",
+              "Read(.env)" not in load(settings)["permissions"]["deny"]
+              and "Bash(git commit --no-verify*)" in load(settings)["permissions"]["deny"])
+        (state / "claude-deny-optout.txt").unlink()
+        run()
+        check("取消退出後重新補回規則", "Read(.env)" in load(settings)["permissions"]["deny"])
         check("未同意免問時：hook 照樣註冊，其他設定不動",
               any(is_nudge(h) for g in load(settings)["hooks"]["Stop"] for h in g["hooks"])
               and load(settings)["model"] == "x")
@@ -420,16 +527,60 @@ def selftest() -> int:
         edition.record(state, "other", True)
         kai = tmp / "home" / ".claude-kai" / "settings.json"
         kai.parent.mkdir(parents=True, exist_ok=True)
-        kai.write_text(json.dumps({"permissions": {"allow": ["Bash(git status)"]},
+        kai.write_text(json.dumps({"permissions": {"allow": ["Bash(git status)"], "deny": ["Bash(my-deny)"]},
                                    "statusLine": {"type": "command", "command": "my-status.sh"}}), encoding="utf-8")
         record2 = state / "record2.json"
         apply(settings, record2, state, repo, no_git, extra_settings=[kai])
-        check("已授權之其他設定目錄：規則、hook 與串接 statusLine 皆寫入",
+        check("已授權之其他設定目錄：allow／deny 規則、hook 與串接 statusLine 皆寫入",
               load(kai)["permissions"]["allow"] == ["Bash(git status)", "mcp__chrome_devtools", "mcp__other__click"]
+              and load(kai)["permissions"]["deny"] == ["Bash(my-deny)", "Read(.env)", "Bash(git commit --no-verify*)"]
               and is_ours_statusline(load(kai)["statusLine"]))
-        uninstall(settings, load(record2))
-        check("移除後使用者權限與原 statusLine 完整還原",
-              load(kai) == {"permissions": {"allow": ["Bash(git status)"]}, "statusLine": {"type": "command", "command": "my-status.sh"}})
+        uninstall(settings, load(record2), repo=repo)
+        check("移除後使用者 allow／deny 與原 statusLine 完整還原",
+              load(kai) == {"permissions": {"allow": ["Bash(git status)"], "deny": ["Bash(my-deny)"]},
+                            "statusLine": {"type": "command", "command": "my-status.sh"}})
+
+        # A1：使用者安裝前就已經自己寫好全部同名 deny -> apply 保留空陣列 claude_deny: [] -> uninstall 零誤刪
+        pre = tmp / "home" / ".claude-pre" / "settings.json"
+        pre.parent.mkdir(parents=True, exist_ok=True)
+        pre.write_text(json.dumps({"permissions": {"deny": ["Read(.env)", "Bash(git commit --no-verify*)"]}}), encoding="utf-8")
+        rec_pre = state / "rec_pre.json"
+        apply(pre, rec_pre, state, repo, no_git)
+        check("A1 原本已有全部同名 deny 時記錄 claude_deny: []", load(rec_pre).get("claude_deny") == [])
+        uninstall(pre, load(rec_pre), repo=repo)
+        check("A1 移除時完整保留使用者原本的同名 deny",
+              load(pre).get("permissions", {}).get("deny") == ["Read(.env)", "Bash(git commit --no-verify*)"])
+
+        # A2：從未被 OmniKit 納管過的額外目錄 -> uninstall 絕不刪使用者自訂 deny
+        untracked = tmp / "home" / ".claude-untracked" / "settings.json"
+        untracked.parent.mkdir(parents=True, exist_ok=True)
+        untracked.write_text(json.dumps({"permissions": {"deny": ["Read(.env)", "Bash(mine)"]}}), encoding="utf-8")
+        uninstall(settings, {}, extra_paths=[untracked], repo=repo)
+        check("A2 未納管目錄於 uninstall 時不誤刪使用者 deny",
+              load(untracked).get("permissions", {}).get("deny") == ["Read(.env)", "Bash(mine)"])
+
+        # A5／N2：permissions.deny 為 null 或 permissions 本身為 null 不拋例外
+        null_s = tmp / "home" / ".claude-null" / "settings.json"
+        null_s.parent.mkdir(parents=True, exist_ok=True)
+        null_s.write_text(json.dumps({"permissions": {"allow": None, "deny": None}}), encoding="utf-8")
+        apply(null_s, state / "rec_null.json", state, repo, no_git)
+        check("A5 permissions.deny 為 null 時正常寫入不拋例外",
+              load(null_s)["permissions"]["deny"] == ["Read(.env)", "Bash(git commit --no-verify*)"])
+        null_p = tmp / "home" / ".claude-nullp" / "settings.json"
+        null_p.parent.mkdir(parents=True, exist_ok=True)
+        null_p.write_text(json.dumps({"permissions": None}), encoding="utf-8")
+        apply(null_p, state / "rec_nullp.json", state, repo, no_git)
+        check("N2 permissions 本身為 null 時正常寫入不拋 AttributeError",
+              load(null_p)["permissions"]["deny"] == ["Read(.env)", "Bash(git commit --no-verify*)"])
+
+        # N7：OmniKit 記錄過的規則移入墓碑後正向移除，使用者自訂保留
+        (repo / "data" / "harness" / "claude-deny.txt").write_text("Read(.env)\n", encoding="utf-8")
+        (repo / "data" / "harness" / "claude-deny-retired.txt").write_text(
+            "Read(.old_secret)\nBash(git commit --no-verify*)\n", encoding="utf-8")
+        apply(null_p, state / "rec_nullp.json", state, repo, no_git)
+        check("N7 OmniKit 曾寫入之規則進入墓碑後自動清除且更新 claude_deny 紀錄",
+              load(null_p)["permissions"]["deny"] == ["Read(.env)"]
+              and load(state / "rec_nullp.json")["claude_deny"] == ["Read(.env)"])
 
     print(f"\n{'全部通過' if not failures else f'{len(failures)} 項失敗'}")
     return 1 if failures else 0

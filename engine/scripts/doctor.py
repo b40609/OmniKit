@@ -211,6 +211,16 @@ def check_permissions_and_hooks(env: sync.Env, agents: list[str], claude_dirs: l
     listed = claude_allow.rules(real_repo)
     retired = set(claude_allow.retired_rules(real_repo))
     wanted_allow = [r for r in listed if r not in retired and allowed(edition.tool_of(r))]
+    deny_file = real_repo / "data" / "harness" / "claude-deny.txt"
+    deny_listed = claude_allow.deny_rules(real_repo)
+    deny_retired = set(claude_allow.retired_deny_rules(real_repo))
+    deny_optout = set(claude_allow.optout_deny_rules(env.state))
+    wanted_deny = [r for r in deny_listed if r not in deny_retired and r not in deny_optout]
+    try:
+        raw_rec = claude_allow.load(env.state / "install-record.json") if (env.state / "install-record.json").is_file() else {}
+        rec_doc = raw_rec if isinstance(raw_rec, dict) else {}
+    except (OSError, ValueError):
+        rec_doc = {}
 
     if "claude-code" in agents:
         claude_exe = env.which("claude")
@@ -224,7 +234,8 @@ def check_permissions_and_hooks(env: sync.Env, agents: list[str], claude_dirs: l
             except ValueError:
                 out.append(row("權限", lbl, "settings.json", FAIL, "不是合法 JSON"))
                 continue
-            cur_allow = sdoc.get("permissions", {}).get("allow", [])
+            perms = sdoc.get("permissions") if isinstance(sdoc.get("permissions"), dict) else {}
+            cur_allow = perms.get("allow") if isinstance(perms.get("allow"), list) else []
             missing_a = [r for r in wanted_allow if r not in cur_allow]
             zombie_a = [r for r in cur_allow if r in retired]
             custom_a = [r for r in cur_allow if r not in listed and r not in retired]
@@ -233,6 +244,24 @@ def check_permissions_and_hooks(env: sync.Env, agents: list[str], claude_dirs: l
                 out.append(row("權限", lbl, "permissions.allow", OK, f"現行齊全、墓碑已清{extra_note}"))
             else:
                 out.append(row("權限", lbl, "permissions.allow", FAIL, f"缺 {missing_a} 或殘留墓碑 {zombie_a}：跑 sync.py sync"))
+
+            if not deny_file.is_file():
+                out.append(row("權限", lbl, "permissions.deny", FAIL, "缺少清單檔 data/harness/claude-deny.txt"))
+            else:
+                cur_deny = perms.get("deny") if isinstance(perms.get("deny"), list) else []
+                entry_rec = rec_doc if i == 0 else (rec_doc.get("claude_extra") or {}).get(str(sp), {})
+                rec_deny_set = set(entry_rec.get("claude_deny") or []) if isinstance(entry_rec, dict) else set()
+                missing_d = [r for r in wanted_deny if r not in cur_deny]
+                zombie_d = [r for r in cur_deny if r in deny_retired and r in rec_deny_set]
+                custom_d = [r for r in cur_deny if r not in deny_listed and r not in deny_retired]
+                opted_d = [r for r in deny_listed if r in deny_optout]
+                extra_dn = f"；manifest 外自訂 {len(custom_d)} 項" if custom_d else ""
+                if missing_d or zombie_d:
+                    out.append(row("權限", lbl, "permissions.deny", FAIL, f"缺 {len(missing_d)} 條或殘留墓碑 {zombie_d}：跑 sync.py sync"))
+                elif opted_d:
+                    out.append(row("權限", lbl, "permissions.deny", WARN, f"有效 {len(wanted_deny)} 條，已手動退出 {len(opted_d)} 條（claude-deny-optout.txt）{extra_dn}"))
+                else:
+                    out.append(row("權限", lbl, "permissions.deny", OK, f"安全底線齊全（{len(wanted_deny)} 條）、墓碑已清{extra_dn}"))
 
             cenv = sync.claude_cli_env(env.home, d)
             if claude_exe or env.runner is not None:
@@ -710,6 +739,8 @@ def selftest() -> int:
         (repo / "data" / "harness").mkdir(parents=True)
         (repo / "data" / "harness" / "claude-allow.txt").write_text("mcp__devtools\n", encoding="utf-8")
         (repo / "data" / "harness" / "claude-allow-retired.txt").write_text("mcp__retired\n", encoding="utf-8")
+        (repo / "data" / "harness" / "claude-deny.txt").write_text("Read(.env)\nBash(git commit --no-verify*)\n", encoding="utf-8")
+        (repo / "data" / "harness" / "claude-deny-retired.txt").write_text("Read(.legacy_secret)\n", encoding="utf-8")
         for sname in ("omnikit-alpha", "ok-alpha"):
             sd = repo / "engine" / "skills" / sname
             sd.mkdir(parents=True)
@@ -809,6 +840,26 @@ def selftest() -> int:
         st_bad = {(r["area"], r["agent"]): r["status"] for r in rows_bad if r["status"] == FAIL}
         check("skill junction 遺失與墓碑權限殘留皆被 doctor 判為 FAIL",
               ("skills", "Codex") in st_bad and ("權限", "Claude Code") in st_bad)
+
+        # P1-5：精準驗證 permissions.deny 缺條 FAIL、opt-out WARN、sync 恢復 OK、缺檔 FAIL
+        def deny_row(rows_list):
+            return next(r for r in rows_list if r["agent"] == "Claude Code" and r["item"] == "permissions.deny")
+
+        s_doc = claude_allow.load(home / ".claude" / "settings.json")
+        s_doc["permissions"]["deny"] = [r for r in s_doc["permissions"]["deny"] if r != "Read(.env)"]
+        claude_allow.save(home / ".claude" / "settings.json", s_doc)
+        check("permissions.deny 缺少規則時精準判為 FAIL", deny_row(collect(env, lists=False, environ={}))["status"] == FAIL)
+        (state / "claude-deny-optout.txt").write_text("Read(.env)\n", encoding="utf-8")
+        check("permissions.deny 使用者明確退出（opt-out）判 WARN 不判 FAIL",
+              deny_row(collect(env, lists=False, environ={}))["status"] == WARN)
+        (state / "claude-deny-optout.txt").unlink()
+        sync.run_sync(env, profile="default", agents_override=["claude-code"], take_over=True)
+        check("重新 sync 後 permissions.deny 恢復 OK", deny_row(collect(env, lists=False, environ={}))["status"] == OK)
+        deny_backup = (repo / "data" / "harness" / "claude-deny.txt").read_text(encoding="utf-8")
+        (repo / "data" / "harness" / "claude-deny.txt").unlink()
+        check("claude-deny.txt 缺檔時 doctor 判為 FAIL 不靜默綠燈",
+              deny_row(collect(env, lists=False, environ={}))["status"] == FAIL)
+        (repo / "data" / "harness" / "claude-deny.txt").write_text(deny_backup, encoding="utf-8")
 
         # 未接上的全新環境 -> 提示 install.ps1；若有舊狀態未合併 -> 提示 sync.py sync
         empty = sync.Env(home=base / "nohome", repo=repo, state=base / "nostate", environ={})
