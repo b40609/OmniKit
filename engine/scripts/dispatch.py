@@ -2108,6 +2108,10 @@ def run_agy(pol, args):
 # 純文字輸出硬上限 BRIEF_MAX_BYTES。預設唯讀、不寫任何檔；--track 才寫一筆 pending，給 log --from-brief 帶欄位與算耗時。
 
 BRIEF_MAX_BYTES = 1500
+# 重構類任務（--desc 含這些字）附 fix 清單提示：AI 重構常把 corner case 修補當冗餘刪掉（數字黑魔法影片 5 對照報告 5.4 節）
+REFACTOR_KEYWORDS_RE = re.compile(r"重構|重寫|refactor|rewrite", re.IGNORECASE)
+REFACTOR_CHECKLIST_HINT = ('重構檢核（寫進任務說明）：動手前先跑 git log --format="%h %s" -- <要改的檔>，'
+                           "挑出 fix／修 類 commit 當逐條檢核表，重構完逐條確認那些修補還在")
 BRIEF_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}\Z")
 PENDING_TTL_DAYS = 7
 PENDING_FIELDS = ("ts", "task", "level", "class", "model", "thinking", "channel", "instance")
@@ -2289,6 +2293,11 @@ def _brief_line(head, o, channels=True):
     return line + (f"；管道 {' > '.join(o['channels'])}" if channels else "")
 
 
+def refactor_checklist(desc):
+    """任務說明含「重構／重寫／refactor／rewrite」就回 fix 清單提示文字，否則 None；只給提示，不跑 git。"""
+    return REFACTOR_CHECKLIST_HINT if desc and REFACTOR_KEYWORDS_RE.search(desc) else None
+
+
 def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
     """brief 的純文字輸出，UTF-8 不超過 limit bytes：必要的行一定印，選填的行（條件、前置、已跳過）照優先序放得下才加。"""
     p, verdict = b.get("primary"), "--verdict <pass|fail|partial|skipped>"
@@ -2323,6 +2332,8 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
         add("已跳過：" + "、".join(f"{s['class']}（{_clip(s['why'], 30)}）" for s in b["skipped"][:3]), 4)
     if b.get("antigravity_finish"):
         add("Antigravity 收尾（寫進任務說明）：" + "；".join(f"{i}. {t}" for i, t in enumerate(b["antigravity_finish"], 1)))
+    if b.get("refactor_checklist"):
+        add(b["refactor_checklist"])
     is_review_target = bool(r and r.get("class"))
     active = r if is_review_target else p
     if active:
@@ -2507,6 +2518,8 @@ def main(argv=None):
                    help="使用者明說要燒的實例（可重複），同 show --burn")
     p.add_argument("--track", action="store_true",
                    help="把這次選路寫到 ~/.omnikit/dispatch/pending/<brief_id>.json，之後用 log --from-brief 帶入欄位並自動算耗時；沒加就不寫任何檔")
+    p.add_argument("--desc", default="",
+                   help="任務說明（一句話即可）：含「重構／重寫／refactor／rewrite」時加印 fix commit 檢核表提示")
     p.add_argument("--json", action="store_true")
     sub.add_parser("check")
     p = p_log = sub.add_parser("log")
@@ -2598,7 +2611,8 @@ def main(argv=None):
     if args.cmd == "brief":
         live = live_view(pol, mine, data, state, args.agent, args.burn)
         b = brief_pick(pol, mine, live["table"], live["burn"], args.task, args.author_class)
-        b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None})
+        b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,
+                  "refactor_checklist": refactor_checklist(args.desc)})
         if args.track:
             b["brief_id"], path = write_pending(state, b)
             b["pending_file"] = str(path)
