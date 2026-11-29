@@ -7,7 +7,7 @@
 怎麼用：
 1. 照 `tasks` 判斷任務類型，得到級別；在 `levels.<級別>.route` 由上往下挑第一個「你有實例、額度沒用完、`when` 成立（沒寫就算成立）、`tasks` 有列就要包含這個任務」的選項。
 2. 思考程度照選項寫明（Claude 叫 `effort`，Antigravity 叫 `thought_level`），不要沿用主線的設定，也不要靠預設值。
-3. 照 `channels` 選管道；派給 Antigravity 的模型時，管道照你的偏好 `visibility`（個人層 `dispatch.md` 的 `visibility`，沒寫用這裡的 `visibility.default`）；開子對話或派子代理時，在任務說明寫明級別與思考程度。派給 Antigravity 的模型時，任務說明還要照 `antigravity_turns.brief` 寫明交付檔與完成標記，驗收照 `antigravity_turns.verify`。
+3. 每個委派子任務的說明都要寫明最長時間或回合上限（見 `runaway_guard`），超過由主控 `task_cancel`。照 `channels` 選管道；派給 Antigravity 的模型時，管道照你的偏好 `visibility`（個人層 `dispatch.md` 的 `visibility`，沒寫用這裡的 `visibility.default`）；開子對話或派子代理時，在任務說明寫明級別與思考程度。派給 Antigravity 的模型時，任務說明還要照 `antigravity_turns.brief` 寫明交付檔與完成標記，驗收照 `antigravity_turns.verify`。
    - 唯讀審查與驗收（`second_opinion`、`verify`、`readonly`）的任務說明加一行：跑任何指令前後用 fs_guard 比對（`uv run engine/scripts/fs_guard.py run --watch <根目錄…> --allow <交付檔的絕對路徑> -- <指令>`，根目錄含被 .gitignore 的資料夾與專案宣告的家目錄路徑；`--allow` 不含萬用字元時是字面路徑，寫絕對路徑或相對於根目錄的路徑，不會放行子資料夾裡的同名檔），允許清單外有變動就停下回報，不能宣稱沒改檔。
 4. 重大架構盲審（`architecture`）與工具評測子對話，嚴格遵守 `blind_review` 協定並**隔離跨對話記憶注入**。
 5. 子任務結果收回、驗收完、要 settle 之前，記一行委派紀錄（`run.py log`）；一次委派一行，重跑與升級記在同一行。
@@ -29,15 +29,16 @@ model_classes:
   claude-fable:        {model: claude-fable-5-2,            driver: claudeAgent, default_thinking: high,   max_thinking: max,  opt_in: true}
   claude-opus:         {model: claude-opus-5-5,             driver: claudeAgent, default_thinking: medium, max_thinking: max}
   claude-sonnet:       {model: claude-sonnet-5-5,           driver: claudeAgent, default_thinking: high,   max_thinking: max}
-  gemini-carbon:       {model: gemini-4-carbon,             driver: antigravity, default_thinking: high,   max_thinking: high,  forbid_thinking: [low, medium]}
-  gemini-pro:          {model: gemini-4-neon,               driver: antigravity, default_thinking: xhigh,  max_thinking: xhigh, forbid_thinking: [low, medium]}
-  gemini-fast:         {model: gemini-4-hydrogen,           driver: antigravity, default_thinking: xhigh,  max_thinking: xhigh, forbid_thinking: [low, medium]}
-  gemini-orchestrator: {model: gemini-pro-orchestrator-neon, driver: antigravity, default_thinking: xhigh, max_thinking: xhigh, forbid_thinking: [low, medium]}
+  gemini-carbon:       {model: gemini-4-carbon,             driver: antigravity, default_thinking: high,   max_thinking: high}
+  gemini-pro:          {model: gemini-4-neon,               driver: antigravity, default_thinking: xhigh,  max_thinking: xhigh}
+  gemini-fast:         {model: gemini-4-hydrogen,           driver: antigravity, default_thinking: xhigh,  max_thinking: xhigh}
+  gemini-orchestrator: {model: gemini-pro-orchestrator-neon, driver: antigravity, default_thinking: xhigh, max_thinking: xhigh}
   antigravity-opus:    {model: claude-opus-5-5,             driver: antigravity, default_thinking: high,   max_thinking: high}
-# 共用政策定案（2026-11-18、2026-11-25）：所有 Gemini 模型的調用，thought_level 永遠是 high 或更高（Neon、Hydrogen、Orchestrator 開 xhigh；
-#   Carbon 最高 high；一律禁用 low、medium，dispatch.py check 與 run.py agy 會擋）。
+# 共用政策定案（2026-11-18、2026-11-25；2026-11-29 改）：Gemini 路由選項的 thought_level 都寫 high 以上（Neon、Hydrogen、Orchestrator 開 xhigh；
+#   Carbon 最高 high）。共用層不禁用 low、medium；個人層可用 forbid_thinking 自訂禁用檔位
+#   （例如 forbid_thinking: {gemini: [low, medium]}，鍵是模型類別或家族鍵 gemini），dispatch.py check、brief、show 與 run.py agy 會照個人層擋。
 # 背景參考（未逐一附官方原始頁 URL 的第三方網搜數據一律標【待驗證】，分派規則只寫定案後的角色與檔位）：
-# - Gemini 4 Hydrogen 對 3.8 Flash：Artificial Analysis 指數與寫程式工作階段勝出，low 表現退步故禁用【待驗證】。
+# - Gemini 4 Hydrogen 對 3.8 Flash：Artificial Analysis 指數與寫程式工作階段勝出，low 表現退步（個人層禁用 low 的依據）【待驗證】。
 # - Sonnet 5.5 對 Opus 5.5：SWE-Bench Pro 與 Terminal-Bench 差異依 harness 而定【待驗證】。
 # - Anthropic Applied AI〈When to fold subagents into your main agent loop〉（Diane Sarkis，2026-10-22，原文讀過）：
 #   單一 agent 加 skill 常比整組子代理好，成本與等待也較低；只在 context 塞到測得出變差、要平行且各要乾淨 context、
@@ -159,7 +160,7 @@ blind_review:
     - Stage 2（正面對決）：確認 Stage 1 檔案寫入磁碟後，才讀取待審提案，逐項對決優劣、潛在靜默漏洞與具體改判條件。
   memory_isolation: >-
     盲審與工具評測子對話必須隔離跨對話記憶注入。2026-11-26 實測確認 claude-mem 同時經 SessionStart 與 PreToolUse:Read
-    雙通道注入觀察標題，任務首行標記無法攔截；主控不得違反全自動模式自行跨目錄複製檔案，派送盲審時應指定 T3 的「No project」
+    雙通道注入觀察標題，任務首行標記無法攔截；派送盲審時應指定 T3 的「No project」
     （由 t3_project_list 查得對應 ~/.t3/scratch 之 projectId，傳入 create_threads / t3_thread_launch 或 t3 thread start <No-project-id>）
     建立獨立 Scratch 對話並將證據內容透過任務訊息傳入（S1 實測 SessionStart 視為無記憶新專案；Read 通道於 Scratch 下之行為【待驗證】），
     或指定未安裝記憶 plugin 之乾淨實例。
@@ -200,7 +201,7 @@ channels:
       其他：t3 thread show <id> --json 看狀態與最新訊息；t3 thread send <id> "<訊息>" --wait 追問；t3 thread list --json 列出對話。
     thinking: >-
       t3 v0.1.12（2026-11-25 查 --help 確認）已支援 --option id=value（Claude 用 --option effort=high；Antigravity 用 --option thought_level=xhigh）。
-      Antigravity 的模型也可把程度寫進模型代號（gemini-4-hydrogen-xhigh）；Gemini 一定要明確帶 high 以上（Carbon 最高 high；Neon、Hydrogen 最高 xhigh），
+      Antigravity 的模型也可把程度寫進模型代號（gemini-4-hydrogen-xhigh）；Gemini 一定要明確帶程度（路由選項都是 high 以上；Carbon 最高 high；Neon、Hydrogen 最高 xhigh），
       不帶就不知道後端用哪一級。
     settle: >-
       t3 CLI 目前沒有 settle 子指令。主控有 T3 MCP 就用 t3_thread_organize 結案（見 t3_thread_launch）；沒有就在回報裡
@@ -240,7 +241,7 @@ channels:
     thinking: >-
       t3_thread_launch 的 modelSelection.options 是陣列，例如 [{id: "thought_level", value: "xhigh"}]。id 依 provider 不同：
       claudeAgent 系列用 effort（low、medium、high、xhigh、max、ultrathink），antigravity 用 thought_level（low、medium、high、xhigh；
-      Carbon 最高 high；Gemini 政策禁用 low、medium）；實際可用的值以 orchestrator_capabilities 查到的為準（2026-11-25 實查 7 個 Antigravity 實例皆列出 Neon、Hydrogen、Carbon）。
+      Carbon 最高 high；個人層 forbid_thinking 禁用的檔位不要用）；實際可用的值以 orchestrator_capabilities 查到的為準（2026-11-25 實查 7 個 Antigravity 實例皆列出 Neon、Hydrogen、Carbon）。
     settle: >-
       t3_thread_organize 帶 action settle 與 threadId，再用 t3_thread_read 回讀確認 settled 是 true（2026-11-18 實測）。
       跨對話 settle 前必讀目標最後回覆，嚴禁封存標有【等你決定】／【進行中】／【卡住】或綁定未來排程之對話（除非使用者明確點名清除）；
@@ -252,7 +253,7 @@ channels:
       visibility 是 headless 的使用者預設用它；visible 的使用者只在 T3 沒在跑、或使用者同意時用（見 visibility.modes.visible.fallback），
       用了要在回報裡寫明「這次走無頭模式，T3 看不到」與原因。
       用 omnikit-dispatch skill 的 run.py agy --class <類別> --thinking <程度> --brief-file <任務說明>；
-      思考程度寫進模型代號（gemini-4-hydrogen-xhigh），只寫 gemini-4-hydrogen 會落到 medium，違反 Gemini 至少 high 的規則，一定要帶程度。
+      思考程度寫進模型代號（gemini-4-hydrogen-xhigh），只寫 gemini-4-hydrogen 會落到 medium，跟路由選項寫的程度不符，一定要帶程度。
     note: >-
       2026-11-16 用 agy 1.5.9 實測：xhigh 確實生效（log 印 resolved to gemini-4-hydrogen-xhigh，思考 token 約 high 的 2 到 3 倍）；
       能改檔並自己跑測試；終端機 PATH 只有系統路徑，腳本會把 uv、gh 的絕對路徑附在任務說明後面；
@@ -344,6 +345,30 @@ usage_signal:
   pending: >-
     claude_allow.py 會把 dispatch.py statusline --dir 接進 ~/.claude 及所有已宣告的多帳號 CLAUDE_CONFIG_DIR（如 ~/.claude-work 等；2026-11-23 多帳號實測通過）；
     T3 裡跑 Claude 則由 account_pool.py 讀取 ~/.t3/caches/<實例>.json 的 usageLimits（不讀 auth 欄位）。查不到（unknown）時不要假設已達 80%。
+  # 額度係數（2026-11-29）：同樣的 token，不同管道吃 Claude 訂閱額度的倍數不同；估算額度時乘上係數，量法是「實耗 ÷ 估算」。
+  # 出處：anthropics/claude-code#97074（open，claude -p 的 5 小時額度每 token 約 1.8 倍）、pingdotgg/t3code#24649（T3 改用 t3-code entrypoint）。
+  # 上游修好（#97074 關閉且實測回到 1 倍）就把 sdk-cli 改回 1.0。
+  quota_factors:
+    t3-code: {channels: [delegate_task, t3_thread_launch, t3_cli], five_hour: 1.0, weekly: 1.0, note: T3 管道的 Claude 對話（v0.1.7 起 entrypoint t3-code）}
+    sdk-cli: {channels: [claude -p], five_hour: 1.8, five_hour_observed: 1.6 到 3, weekly: 1.0, note: claude -p 無頭執行（entrypoint sdk-cli）}
+  no_entrypoint_spoof: >-
+    不要自己把 entrypoint（CLAUDE_CODE_ENTRYPOINT 等）改成 cli 來規避係數，那是冒充官方客戶端；需要 Claude 無頭執行又在意 5 小時額度時改走 T3 管道。
+
+# Antigravity 停權即全停（2026-11-29 定案）：Antigravity 條款把用第三方軟體存取服務寫成違約，停權後只能申訴一次，改派別的帳號可能連坐。
+account_suspension:
+  match: This service has been disabled in this account for violation of Terms of Service
+  scope: antigravity
+  infra_issue: account_suspended
+  action: >-
+    任一 Antigravity 實例回這句（account_pool 分類成 tos_banned）時，立刻停止派給所有 Antigravity 實例，不自動改派下一個帳號；
+    記委派紀錄 run.py log --error tos_banned（infra_issue 自動記 account_suspended，也可直接帶 --infra account_suspended），
+    回報第一句標【等你決定】，由使用者決定要不要申訴、何時恢復。Claude 與其他供應商照常派。
+
+# 背景失控上限（2026-11-29 定案）：每個委派子任務都要有停損點，避免背景迴圈在沒人看的時候燒額度。
+runaway_guard:
+  brief: 任務說明寫明最長時間（例如「時間上限 3 小時」）或回合上限；沒寫就不要派
+  enforce: 超過上限還在跑的，由主控 task_cancel（只有 t3_cli 時請使用者在 T3 停止），回報寫明做到哪、為什麼超時
+  measure: 委派紀錄的 duration_sec 超過任務說明上限的筆數，就是失控子任務次數
 
 # Sonnet 低優先退路品質保護（2026-11-27 拍板結案保留，原 16 筆 medium 一次通過率 75.0% 未達退回門檻）。
 trials:
