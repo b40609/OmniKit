@@ -469,12 +469,33 @@ function Set-GitHooks($mode) {
   }
 }
 
-function Test-GitIdentity {
-  $email = git -C $Repo config user.email
-  Write-Host "OmniKit 的 git 身分：$(git -C $Repo config user.name) <$email>"
-  if ($email -notmatch '@users\.noreply\.github\.com$') {
-    Write-Warning "這不是 GitHub noreply 信箱，commit 到公開 repo 會公開它。可以只在這個 repo 改設：git -C `"$Repo`" config user.email <noreply 信箱>"
+function Get-GitIdentityCheck($repoPath = $Repo) {
+  $userName = "$((git -C $repoPath config user.name))".Trim()
+  $email = "$((git -C $repoPath config user.email))".Trim()
+  if (-not $userName -and -not $email) {
+    return [pscustomobject]@{
+      Status = 'unset'
+      Line   = 'OmniKit 的 git 身分：（尚未設定 git user.name 與 user.email）'
+      Warn   = "這台尚未設定 Git 身分，commit 前請先設定：git -C `"$repoPath`" config user.name <名稱>；git -C `"$repoPath`" config user.email <GitHub noreply 信箱>"
+    }
   }
+  $display = if ($userName) { "$userName <$email>" } else { "<$email>" }
+  $warn = if (-not $email) {
+    "尚未設定 git user.email，commit 前請設定：git -C `"$repoPath`" config user.email <GitHub noreply 信箱>"
+  } elseif ($email -notmatch '@users\.noreply\.github\.com$') {
+    "這不是 GitHub noreply 信箱，commit 到公開 repo 會公開它。可以只在這個 repo 改設：git -C `"$repoPath`" config user.email <noreply 信箱>"
+  } else { '' }
+  return [pscustomobject]@{
+    Status = if ($warn) { 'warn' } else { 'ok' }
+    Line   = "OmniKit 的 git 身分：$display"
+    Warn   = $warn
+  }
+}
+
+function Test-GitIdentity {
+  $res = Get-GitIdentityCheck $Repo
+  Write-Host $res.Line
+  if ($res.Warn) { Write-Warning $res.Warn }
 }
 
 # 判斷是否允許啟動本機控制面板伺服器（CI、SSH、Session 0、-NoLaunch、OMNIKIT_NO_LAUNCH 時一律略過）
@@ -952,6 +973,30 @@ print(json.dumps(sys.argv[3:]))
     $pfOnlyNpm = Test-PreflightAllowsContinue @([pscustomobject]@{name='git';ok=$true}, [pscustomobject]@{name='npm';ok=$false})
     $pfNoGit = Test-PreflightAllowsContinue @([pscustomobject]@{name='git';ok=$false}, [pscustomobject]@{name='npm';ok=$false})
     Check 'Test-PreflightAllowsContinue：僅缺 npm 時允許降級繼續；缺 git 等硬性條件時嚴格阻斷' ($pfOnlyNpm.Ok -and $pfOnlyNpm.WarnOnlyNpm -and -not $pfNoGit.Ok)
+
+    # 新電腦尚未設全域 Git 身分 vs 私人信箱 vs GitHub noreply 信箱
+    $idRepo = Join-Path $tmp 'idrepo'
+    git init --quiet $idRepo
+    $savedGitCfg = $env:GIT_CONFIG_GLOBAL
+    $savedGitNoSys = $env:GIT_CONFIG_NOSYSTEM
+    try {
+      $env:GIT_CONFIG_GLOBAL = Join-Path $tmp 'empty-gitconfig'
+      $env:GIT_CONFIG_NOSYSTEM = '1'
+      [IO.File]::WriteAllText($env:GIT_CONFIG_GLOBAL, '', $utf8)
+      $idUnset = Get-GitIdentityCheck $idRepo
+      git -C $idRepo config user.name 'Kai'
+      git -C $idRepo config user.email 'kai@example.com'
+      $idPriv = Get-GitIdentityCheck $idRepo
+      git -C $idRepo config user.email '244623678+b40609@users.noreply.github.com'
+      $idNoreply = Get-GitIdentityCheck $idRepo
+      Check 'Get-GitIdentityCheck：新機未設 Git 身分時明確提示尚未設定（不印空 <>），私人信箱告警、noreply 通過' (
+        $idUnset.Status -eq 'unset' -and $idUnset.Line -notmatch '<>' -and
+        $idPriv.Status -eq 'warn' -and $idPriv.Warn -match 'noreply' -and
+        $idNoreply.Status -eq 'ok' -and -not $idNoreply.Warn)
+    } finally {
+      $env:GIT_CONFIG_GLOBAL = $savedGitCfg
+      $env:GIT_CONFIG_NOSYSTEM = $savedGitNoSys
+    }
   } finally {
     $env:LOCALAPPDATA, $script:Repo, $env:UV_CACHE_DIR = $realLocal, $realRepo, $realUvCache
     $env:OMNIKIT_STATE_DIR, $script:StateDir = $realStateEnv, $realStateDir

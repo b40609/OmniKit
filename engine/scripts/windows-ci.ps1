@@ -93,10 +93,16 @@ function Get-Status { return ((git -C $Repo -c core.longpaths=true status --porc
 # 「Failed to update Windows PE resources」或 os error 32。只有這類錯誤等 3 秒重試一次（FR-34），其他失敗不重試；
 # 重試過的會標在結果裡。stdout 與 stderr 分開收，stdout 才能直接當 JSON 讀
 $TransientUv = 'Failed to update Windows PE resources|os error 32\b|being used by another process'
+$UvBin = (Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $UvBin) { $UvBin = Join-Path $env:LOCALAPPDATA 'Programs\uv\uv.exe' }
+if (-not (Test-Path -LiteralPath $UvBin)) {
+  Write-Error "找不到 uv（PATH 與 $UvBin 皆不存在），請先執行 install.ps1 或安裝 uv 後再執行 windows-ci.ps1。"
+  exit 1
+}
 function Invoke-Uv([string[]]$arguments, [string]$stdin) {
   $errFile = Join-Path $Temp ('uv-' + [guid]::NewGuid().ToString('N') + '.err')
   for ($try = 1; $try -le 2; $try++) {
-    if ($PSBoundParameters.ContainsKey('stdin')) { $out = @($stdin | & uv @arguments 2> $errFile) } else { $out = @(& uv @arguments 2> $errFile) }
+    if ($PSBoundParameters.ContainsKey('stdin')) { $out = @($stdin | & $UvBin @arguments 2> $errFile) } else { $out = @(& $UvBin @arguments 2> $errFile) }
     $code = $LASTEXITCODE
     $err = if (Test-Path -LiteralPath $errFile) { ((Get-Content -LiteralPath $errFile) | ForEach-Object { "$_" }) -join "`n" } else { '' }
     if ($code -eq 0 -or $try -eq 2 -or $err -notmatch $TransientUv) { break }
@@ -131,11 +137,46 @@ $FakeHome = Join-Path $Base '使用者 家目錄'
 $FakeLocal = Join-Path $FakeHome 'AppData\Local'
 # OmniKit 的狀態資料夾（statedir.py）：家目錄底下的 .omnikit，不在 AppData
 $FakeState = Join-Path $FakeHome '.omnikit'
-$UvCache = (& uv cache dir | Out-String).Trim()
+$UvCache = (& $UvBin cache dir | Out-String).Trim()
+# Microsoft Store 版 Python（WindowsApps）是 MSIX AppExecLink，換掉 LOCALAPPDATA 後會找不到自己而 exit 103；
+# 優先選非 WindowsApps／非 Temp 的 Python 3.11–3.14，再放寬到任何 >= 3.11（絕不撿 3.10 以下，以免違反 requires-python）
+$UvPython = @(& $UvBin python list --only-installed | ForEach-Object {
+  if ($_ -match '^cpython-3\.(1[1-4])\.\S+\s+([A-Za-z]:\\.+?python[\d.]*\.exe)\s*$' -and
+      $Matches[2] -notmatch '\\Microsoft\\WindowsApps\\' -and $Matches[2] -notmatch '\\Temp\\') { $Matches[2].Trim() }
+}) | Select-Object -First 1
+if (-not $UvPython) {
+  $UvPython = @(& $UvBin python list --only-installed | ForEach-Object {
+    if ($_ -match '^cpython-3\.(1[1-9]|[2-9]\d)\.\S+\s+([A-Za-z]:\\.+?python[\d.]*\.exe)\s*$' -and
+        $Matches[2] -notmatch '\\Microsoft\\WindowsApps\\' -and $Matches[2] -notmatch '\\Temp\\') { $Matches[2].Trim() }
+  }) | Select-Object -First 1
+}
+$UvPythonInstalledForCi = $false
+$UvPythonInstallErr = ''
+if (-not $UvPython) {
+  # 純 Microsoft Store Python 或無 3.11+ 環境：切換隔離環境前先以 --no-bin --no-registry 裝 uv managed Python 3.12
+  Write-Host '未找到非 WindowsApps 的 Python 3.11+，嘗試為 CI 安裝 uv managed Python 3.12（--no-bin --no-registry）...'
+  $instOut = @(& $UvBin python install 3.12 --no-bin --no-registry 2>&1)
+  if ($LASTEXITCODE -eq 0) {
+    $foundManaged = (& $UvBin python find 3.12 --managed-python 2>$null | Out-String).Trim()
+    if ($foundManaged -and (Test-Path -LiteralPath $foundManaged)) {
+      $UvPython = $foundManaged
+      $UvPythonInstalledForCi = $true
+    } else {
+      $UvPythonInstallErr = 'uv python install 3.12 結束碼為 0，但 uv python find 3.12 --managed-python 未找到直譯器'
+    }
+  } else {
+    $UvPythonInstallErr = "uv python install 3.12 失敗（exit $LASTEXITCODE，離線或設了 UV_PYTHON_DOWNLOADS=never 時請先手動安裝 Python 3.11+）：$((($instOut | ForEach-Object { "$_" }) -join ' ').Trim())"
+  }
+}
 New-Item -ItemType Directory -Force -Path $Repo, $Temp, $FakeLocal | Out-Null
 
 Write-Host "PowerShell $($PSVersionTable.PSVersion)（$PsExe）"
 Write-Host "測試資料夾（$($Base.Length) 字元）：$Base"
+if ($UvPythonInstalledForCi) {
+  Add-Result "這次為 CI 下載了 uv managed Python 3.12（--no-bin --no-registry）：$UvPython" $true
+} elseif ($UvPythonInstallErr) {
+  Add-Result '純 Store Python 環境回退安裝 uv managed Python 3.12' $false $UvPythonInstallErr
+}
 
 # repo 複製過去：commit 過的與還沒 commit 的檔案都帶著（.gitignore 排除的不帶），再建一個只有暫存區的 git repo，
 # 讓「有沒有進版本控制」與 git status 都能判斷。origin 指向公開 repo，跟同事 clone 下來的一樣
@@ -159,14 +200,19 @@ $StatusCopied = Get-Status
 # 訪談步驟就把那裡的規則區塊與 skill 連結換成測試 profile（2026-11-27 在這台發生過，已用 sync.py sync 還原）
 $AgentDirVars = 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GEMINI_CLI_HOME', 'OMNIKIT_HOME', 'T3CODE_HOME'
 $savedEnv = @{}
-foreach ($k in @('TEMP', 'TMP', 'PYTHONIOENCODING', 'USERPROFILE', 'HOME', 'LOCALAPPDATA', 'UV_CACHE_DIR', 'OMNIKIT_STATE_DIR', 'OMNIKIT_NO_LAUNCH', 'OMNIKIT_NO_BROWSER') + $AgentDirVars) {
+foreach ($k in @('PATH', 'TEMP', 'TMP', 'PYTHONIOENCODING', 'USERPROFILE', 'HOME', 'LOCALAPPDATA', 'UV_CACHE_DIR', 'UV_PYTHON', 'OMNIKIT_STATE_DIR', 'OMNIKIT_NO_LAUNCH', 'OMNIKIT_NO_BROWSER') + $AgentDirVars) {
   $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k)
 }
 foreach ($k in $AgentDirVars) { [Environment]::SetEnvironmentVariable($k, $null) }
+if ($UvBin -and (Test-Path -LiteralPath $UvBin)) {
+  $uvDir = Split-Path -Parent $UvBin
+  if (($env:PATH -split ';') -notcontains $uvDir) { $env:PATH = "$uvDir;$env:PATH" }
+}
 $env:TEMP = $Temp
 $env:TMP = $Temp
 $env:PYTHONIOENCODING = 'cp950'
 $env:UV_CACHE_DIR = $UvCache
+if ($UvPython) { $env:UV_PYTHON = $UvPython }
 $env:USERPROFILE = $FakeHome
 $env:HOME = $FakeHome
 $env:LOCALAPPDATA = $FakeLocal

@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -94,13 +95,18 @@ def run_browser_journey(base_url: str, desktop_dir: Path) -> dict[str, Any]:
         page.goto(base_url, wait_until="networkidle")
         page.wait_for_selector("#btn-apply-wizard", timeout=10000)
 
-        # 確認開箱精靈可勾選超過 2 項習慣並一鍵套用
+        # 確認開箱精靈可勾選超過 2 項習慣、超過 5 項時顯示稀釋度軟提示，並一鍵套用
         checked_habits = page.locator("input[data-wizard-habit]:checked").count()
+        unchecked_first = page.locator("input[data-wizard-habit]:not(:checked)").first
+        unchecked_first.check()
+        hint_visible_on_6 = page.locator("#wiz-habit-hint").is_visible()
+        unchecked_first.uncheck()
         applied_prof = page.input_value("#wiz-prof-name").strip() or "personal"
         metrics["initial_checked_habits"] = checked_habits
+        metrics["habit_dilution_hint_works"] = bool(hint_visible_on_6)
         metrics["applied_profile"] = applied_prof
         page.click("#btn-apply-wizard")
-        page.wait_for_selector("#btn-home-new-proj", timeout=15000)
+        page.wait_for_selector("#btn-home-new-proj", timeout=45000)
 
         # 零專案新手一鍵建立第一個專案
         page.click("#btn-home-new-proj")
@@ -222,9 +228,12 @@ def run_cleanroom(*, require_browser: bool = False) -> tuple[int, dict[str, Any]
         (sample_repo / "package.json").write_text('{"name":"sample"}\n', encoding="utf-8")
         subprocess.run(["git", "init", "-b", "main", "--quiet"], cwd=str(sample_repo), check=True)
 
-        # J5 前半：在 Windows 上驗證 install.ps1 -WhatIf 結束碼 0 且零寫檔副作用
+        # J5 前半：在 Windows 上驗證 install.ps1 -WhatIf 結束碼 0 且零寫檔副作用（相容僅有內建 PowerShell 5.1 無 pwsh 或 Store 版 pwsh 的新機）
         if os.name == "nt":
-            ps_exe = "pwsh" if (os.environ.get("PSModulePath") and subprocess.run(["pwsh", "-v"], capture_output=True, check=False).returncode == 0) else "powershell"
+            pwsh_path = shutil.which("pwsh")
+            if pwsh_path and "\\microsoft\\windowsapps\\" in pwsh_path.lower():
+                pwsh_path = None
+            ps_exe = pwsh_path or shutil.which("powershell") or "powershell"
             iso_env = {
                 **os.environ,
                 "USERPROFILE": str(fake_home),
@@ -362,8 +371,9 @@ def run_cleanroom(*, require_browser: bool = False) -> tuple[int, dict[str, Any]
                 prof_name = m.get("applied_profile") or "personal"
                 check(
                     "J2-first-run-workbench-apply",
-                    "真實瀏覽器一鍵套用精選工作台與超過 2 項習慣成功落盤",
+                    "真實瀏覽器一鍵套用精選工作台、超過 5 項稀釋度軟提示連動與落盤成功",
                     m["initial_checked_habits"] >= 5
+                    and m.get("habit_dilution_hint_works") is True
                     and (state_dir / "kit.yaml").is_file()
                     and (state_dir / "profiles" / prof_name / "AGENTS.md").is_file()
                     and (fake_home / ".codex" / "AGENTS.md").is_file(),

@@ -47,19 +47,17 @@ Claude Code 用 AskUserQuestion（一次最多 4 題）；Codex 一次列出編�
 
 | # | 問題 | 答案欄位 |
 |---|---|---|
-| 5 | 要不要用 OmniKit 評估外部新工具？（選「先不要」就不裝 `omnikit-eval`；選「要」再請他給主要專案名稱作評估考題） | 要 → `evaluate_tools: true` + `projects.main`；先不要（一般使用者預設） → `evaluate_tools: false` |
+| 5 | 要不要用 OmniKit 評估外部新工具？（選「先不要」就不裝 `omnikit-eval`；選「要」若有現成專案請給名稱當考題，新機尚無專案可省略） | 要 → `evaluate_tools: true`（有專案加 `projects.main`）；先不要（預設） → `evaluate_tools: false` |
 
 補充：
 
-- 第 1 題決定之後給建議時看哪些槽位：只看選的領域、它們帶入的能力（瀏覽器、Office 檔等），以及每個人都有的基礎模組。
-  - `suggested` 是 true 的領域先幫使用者勾起來，並把 `why` 講出來（例如「專案裡有 package.json」）。預選只是建議，使用者可以改。
-  - 領域超過 4 個，Claude Code 的 AskUserQuestion 放不下：這一題改成列出編號清單，請使用者回編號，或說「照建議」。
-  - 選超過 3 個時提醒一句：選越多，建議會越多。
-  - 都不符合：先選最接近的一個（一個都不接近就不選），把實際的工作寫進第 6 題的 `background`；profile 建好之後，問要不要照第 5 節替這份工作加一個領域。
-  - 掃描結果的 `omnikit.private_modules` 是這台已經有的私有模組：一律啟用，不用放進這一題，講一句「另外有你自己加的：…」就好。`private_skipped` 不是空的，照實講哪個檔沒載入、原因是什麼。
-- 第 2 題選了「回覆太長」、第 3 題又選「詳細」：兩者矛盾，請使用者擇一。
-- profile 名稱用掃描的 `suggested_profile`（重新設定時用上次的名稱），在預覽時請使用者確認；沒有建議就問。名稱只能用小寫英數與 `-`，不能叫 `default`。
-- 專案名稱不能有 `<`、`>`。
+- 第 1 題決定給建議時看哪些槽位：只看選的領域、其帶入的能力（瀏覽器、Office 檔等）與基礎模組。
+  - `suggested` 為 true 的領域先勾起並講明 `why`（如「專案裡有 package.json」），使用者可改。
+  - 領域超過 4 個，AskUserQuestion 放不下時改列編號清單，請使用者回編號或說「照建議」。
+  - 選超過 3 個時提醒：選越多建議越多。都不符合時先選最接近的（或都不選），把實際工作寫進 `background`，建好後問要不要照第 5 節加私有領域。
+  - `omnikit.private_modules` 一律啟用，講一句「另外有你自己加的：…」即可；`private_skipped` 非空時照實講哪個檔沒載入與原因。
+- 第 2 題勾超過 5 項時提醒：重疊語意會自動合併，建議聚焦最常踩雷的 3～5 項遵循率最高。「回覆太長」與「詳細」矛盾，請擇一。
+- profile 名稱用 `suggested_profile`（重設時用上次名稱），預覽時確認；限小寫英數與 `-`，不能叫 `default`。專案名稱不可含 `<`、`>`。
 
 ## 3. 預覽
 
@@ -79,7 +77,7 @@ Claude Code 用 AskUserQuestion（一次最多 4 題）；Codex 一次列出編�
 }
 ```
 
-`evaluate_tools` 是 false 時不用 `projects`；沒有 `background` 就省略。格式見 repo 的 `engine/schema/answers.schema.json`。
+`evaluate_tools` 為 false 或新機尚無專案時省略 `projects`（沿用範本情境）；無 `background` 也省略。格式見 `engine/schema/answers.schema.json`。
 
 ```
 uv run scripts/setup.py profile --answers <answers_file>
