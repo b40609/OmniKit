@@ -324,30 +324,19 @@ class CockpitApp:
 
     def _scoped_which(self, name: str) -> str | None:
         iso = self._is_isolated_home()
+        stem = Path(name).stem.lower()
         if iso:
-            if name == "claude" and not (self.home_dir / ".claude").is_dir():
+            if stem == "claude" and not (self.home_dir / ".claude").is_dir():
                 return None
-            if name == "codex" and not (self.home_dir / ".codex").is_dir():
+            if stem == "codex" and not (self.home_dir / ".codex").is_dir():
                 return None
-            if name in ("agy", "antigravity") and not (
+            if stem in ("agy", "antigravity") and not (
                 (self.home_dir / ".gemini" / "config").is_dir() or (self.home_dir / ".gemini" / "antigravity").is_dir()
             ):
                 return None
-        found = shutil.which(name)
-        if found:
-            return found
-        exe_names = (f"{name}.exe", name) if os.name == "nt" else (name, f"{name}.exe")
-        prog_dirs = [self.home_dir / "AppData" / "Local" / "Programs" / name]
-        if not iso and os.environ.get("LOCALAPPDATA"):
-            local_prog = Path(os.environ["LOCALAPPDATA"]) / "Programs" / name
-            if local_prog not in prog_dirs:
-                prog_dirs.insert(0, local_prog)
-        for d in prog_dirs:
-            for exe in exe_names:
-                cand = d / exe
-                if cand.is_file():
-                    return str(cand)
-        return None
+        import scan as scan_mod  # type: ignore
+
+        return scan_mod.resolve_tool_path(name, shutil.which, self.home_dir, allow_host_localappdata=not iso)
 
     def _make_sync_env(self):
         import sync as sync_mod  # type: ignore
@@ -781,8 +770,15 @@ class CockpitApp:
                 if bg_val:
                     payload["background"] = str(bg_val).strip()
                 if payload["evaluate_tools"]:
-                    projs = answers_in.get("projects") if "projects" in answers_in else existing_ans.get("projects")
-                    if isinstance(projs, dict) and projs.get("main"):
+                    has_explicit_projs = "projects" in answers_in
+                    projs = answers_in.get("projects") if has_explicit_projs else existing_ans.get("projects")
+                    is_legacy_placeholder = (
+                        not has_explicit_projs
+                        and isinstance(projs, dict)
+                        and str(projs.get("main") or "").strip() == "我的主要專案"
+                        and str(projs.get("frontend") or "").strip() in ("", "前端介面")
+                    )
+                    if isinstance(projs, dict) and projs.get("main") and not is_legacy_placeholder:
                         payload["projects"] = projs
 
                 with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:

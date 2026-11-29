@@ -63,6 +63,8 @@ SKILLS = {"claude-code": [".claude/skills"], "codex": [".agents/skills", ".codex
                           ".gemini/skills"]}
 
 TOOLS = ["git", "node", "uv", "gh", "pwsh"]
+# install.ps1 會裝在 %LOCALAPPDATA%\Programs\<tool> 且不改 PATH 的 CLI 工具（不對 IDE/GUI 名稱走此退路）
+PROGRAMS_FALLBACK_TOOLS = {"uv", "gh", "gitleaks"}
 
 GENERIC_USERS = {"user", "admin", "administrator", "owner", "pc", "default"}
 
@@ -137,7 +139,7 @@ def antigravity_skills_from_manifest(home):
 
 
 def _claude_plugin_mcp_names(home, state=None):
-    """讀取 ~/.claude/settings.json 已啟用本地 directory marketplace 薄 plugin 的 .mcp.json。"""
+    """讀取 ~/.claude/settings.json 已啟用本地目錄型 marketplace（含 OmniKit 的 omnikit-local）薄 plugin 的 plugins/<name>/.mcp.json；非目錄型或內嵌 plugin.json 的第三方 marketplace 不在此範圍。"""
     settings_path = home / ".claude" / "settings.json"
     if not settings_path.is_file():
         return []
@@ -217,15 +219,27 @@ def mcp_names(agent, home, state=None):
     return None
 
 
-def resolve_tool_path(tool, which, home):
-    """先找 PATH，找不到時補查 install.ps1 不改 PATH 的本機安裝位置（%LOCALAPPDATA%/Programs/<tool>）。"""
+def _is_isolated_home(home):
+    try:
+        return os.path.normcase(str(Path(home).resolve())) != os.path.normcase(str(Path.home().resolve()))
+    except OSError:
+        return False
+
+
+def resolve_tool_path(tool, which, home, *, allow_host_localappdata=None):
+    """先找 PATH，找不到時僅對 install.ps1 本機安裝的 CLI 工具補查 %LOCALAPPDATA%/Programs/<tool>。"""
     found = which(tool)
     if found:
         return found
-    exe_names = (f"{tool}.exe", tool) if os.name == "nt" else (tool, f"{tool}.exe")
-    base_dirs = [home / "AppData" / "Local" / "Programs" / tool]
-    if which is shutil.which and os.environ.get("LOCALAPPDATA"):
-        local_prog = Path(os.environ["LOCALAPPDATA"]) / "Programs" / tool
+    stem = Path(tool).stem.lower()
+    if stem not in PROGRAMS_FALLBACK_TOOLS:
+        return None
+    if allow_host_localappdata is None:
+        allow_host_localappdata = (which is shutil.which) and not _is_isolated_home(home)
+    exe_names = (f"{stem}.exe", stem) if os.name == "nt" else (stem, f"{stem}.exe")
+    base_dirs = [Path(home) / "AppData" / "Local" / "Programs" / stem]
+    if allow_host_localappdata and os.environ.get("LOCALAPPDATA"):
+        local_prog = Path(os.environ["LOCALAPPDATA"]) / "Programs" / stem
         if local_prog not in base_dirs:
             base_dirs.insert(0, local_prog)
     for d in base_dirs:
@@ -519,6 +533,11 @@ def selftest():
               and "s3cret-" not in json.dumps(thin_res, ensure_ascii=False))
         check("本機 Programs 退路：PATH 尚未重載時仍能抓到 install.ps1 裝在 AppData/Local/Programs 的 uv",
               thin_res["tools"]["uv"]["found"] is True and thin_res["tools"]["uv"]["version"] == "uv 0.13.7")
+        agy_gui = "Antigravity.exe" if os.name == "nt" else "antigravity"
+        write(home / "AppData" / "Local" / "Programs" / "antigravity" / agy_gui, "fake-gui")
+        check("Programs 退路邊界：不誤撿非 CLI 工具（如 GUI Antigravity.exe），且明確隔離時不查主機 LOCALAPPDATA",
+              resolve_tool_path("antigravity", lambda _n: None, home) is None
+              and resolve_tool_path("gitleaks", lambda _n: None, home, allow_host_localappdata=False) is None)
 
     print(f"\n{'全部通過' if not failures else f'{len(failures)} 項失敗'}")
     return 1 if failures else 0
