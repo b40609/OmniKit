@@ -108,21 +108,131 @@ def names_in(folder):
     return sorted(p.name for p in folder.iterdir() if p.is_dir() and not p.name.startswith("."))
 
 
-def mcp_names(agent, home):
-    """只回傳 MCP server 名稱；檔案壞了回傳錯誤說明，不丟例外。"""
+def _win_json_path(raw):
+    """Antigravity skills.json 在 Windows 會寫成 /C:/Users/...，轉回本機 Path。"""
+    s = str(raw or "").strip()
+    if len(s) >= 4 and s[0] == "/" and s[1].isalpha() and s[2:4] == ":/":
+        s = s[1:]
+    return Path(s)
+
+
+def antigravity_skills_from_manifest(home):
+    """讀取 ~/.gemini/config/skills.json 原生參照的 skill 目錄（扣除 exclude）。"""
+    manifest = home / ".gemini" / "config" / "skills.json"
+    if not manifest.is_file():
+        return []
+    try:
+        doc = json.loads(manifest.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return []
+    found = set()
+    for entry in (doc.get("entries") or []) if isinstance(doc, dict) else []:
+        if not isinstance(entry, dict) or not entry.get("path"):
+            continue
+        excluded = {str(x) for x in (entry.get("exclude") or [])}
+        for name in names_in(_win_json_path(entry["path"])):
+            if name not in excluded:
+                found.add(name)
+    return sorted(found)
+
+
+def _claude_plugin_mcp_names(home, state=None):
+    """讀取 ~/.claude/settings.json 已啟用本地 directory marketplace 薄 plugin 的 .mcp.json。"""
+    settings_path = home / ".claude" / "settings.json"
+    if not settings_path.is_file():
+        return []
+    try:
+        settings = json.loads(settings_path.read_bytes().decode("utf-8-sig"))
+    except (OSError, ValueError):
+        return []
+    if not isinstance(settings, dict):
+        return []
+    enabled = settings.get("enabledPlugins") or {}
+    mkts = settings.get("extraKnownMarketplaces") or {}
+    if not isinstance(enabled, dict):
+        return []
+    servers = set()
+    for key, is_on in enabled.items():
+        if not is_on or "@" not in str(key):
+            continue
+        plugin_name, mkt_name = str(key).split("@", 1)
+        mkt_dir = None
+        mkt_entry = mkts.get(mkt_name) if isinstance(mkts, dict) else None
+        if isinstance(mkt_entry, dict):
+            src = mkt_entry.get("source")
+            if isinstance(src, dict) and src.get("path"):
+                mkt_dir = Path(str(src["path"]))
+        if mkt_dir is None and mkt_name == "omnikit-local" and state is not None:
+            mkt_dir = state / "claude-marketplace"
+        if mkt_dir is None:
+            continue
+        mcp_file = mkt_dir / "plugins" / plugin_name / ".mcp.json"
+        if mcp_file.is_file():
+            try:
+                doc = json.loads(mcp_file.read_bytes().decode("utf-8-sig"))
+                if isinstance(doc, dict) and isinstance(doc.get("mcpServers"), dict):
+                    servers.update(doc["mcpServers"].keys())
+            except (OSError, ValueError):
+                pass
+    return sorted(servers)
+
+
+def _antigravity_plugin_mcp_names(home):
+    """讀取 ~/.gemini/config/plugins/*/mcp_config.json 薄 plugin 的 MCP server 名稱。"""
+    plugins_dir = home / ".gemini" / "config" / "plugins"
+    if not plugins_dir.is_dir():
+        return []
+    servers = set()
+    for child in plugins_dir.iterdir():
+        mcp_file = child / "mcp_config.json"
+        if child.is_dir() and mcp_file.is_file():
+            try:
+                doc = json.loads(mcp_file.read_bytes().decode("utf-8-sig"))
+                if isinstance(doc, dict) and isinstance(doc.get("mcpServers"), dict):
+                    servers.update(doc["mcpServers"].keys())
+            except (OSError, ValueError):
+                pass
+    return sorted(servers)
+
+
+def mcp_names(agent, home, state=None):
+    """只回傳 MCP server 名稱（含薄 plugin 掛載）；頂層設定檔壞了回傳錯誤說明，不丟例外。"""
     try:
         if agent == "claude-code":
             path = home / ".claude.json"
-            return sorted(json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {})) if path.exists() else []
+            top = set(json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {})) if path.exists() else set()
+            return sorted(top | set(_claude_plugin_mcp_names(home, state)))
         if agent == "codex":
             path = home / ".codex" / "config.toml"
             return sorted(tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers", {})) if path.exists() else []
-        if agent in ("antigravity", "gemini-cli"):
-            rel = "config/mcp_config.json" if agent == "antigravity" else "settings.json"
-            path = home / ".gemini" / rel
+        if agent == "antigravity":
+            path = home / ".gemini" / "config" / "mcp_config.json"
+            top = set(json.loads(path.read_bytes().decode("utf-8-sig")).get("mcpServers", {})) if path.exists() else set()
+            return sorted(top | set(_antigravity_plugin_mcp_names(home)))
+        if agent == "gemini-cli":
+            path = home / ".gemini" / "settings.json"
             return sorted(json.loads(path.read_bytes().decode("utf-8-sig")).get("mcpServers", {})) if path.exists() else []
     except (OSError, ValueError, tomllib.TOMLDecodeError, AttributeError):
         return {"error": "讀不到或格式不對"}
+    return None
+
+
+def resolve_tool_path(tool, which, home):
+    """先找 PATH，找不到時補查 install.ps1 不改 PATH 的本機安裝位置（%LOCALAPPDATA%/Programs/<tool>）。"""
+    found = which(tool)
+    if found:
+        return found
+    exe_names = (f"{tool}.exe", tool) if os.name == "nt" else (tool, f"{tool}.exe")
+    base_dirs = [home / "AppData" / "Local" / "Programs" / tool]
+    if which is shutil.which and os.environ.get("LOCALAPPDATA"):
+        local_prog = Path(os.environ["LOCALAPPDATA"]) / "Programs" / tool
+        if local_prog not in base_dirs:
+            base_dirs.insert(0, local_prog)
+    for d in base_dirs:
+        for exe in exe_names:
+            cand = d / exe
+            if cand.is_file():
+                return str(cand)
     return None
 
 
@@ -217,15 +327,18 @@ def scan(home, data, state, which=shutil.which, run=run_version, login=None, git
             if agent_id in RULES:
                 entry["rules"] = rules_info(home / RULES[agent_id])
             if agent_id in SKILLS:
-                entry["skills"] = sorted({n for d in SKILLS[agent_id] for n in names_in(home / d)})
-            mcp = mcp_names(agent_id, home)
+                skill_set = {n for d in SKILLS[agent_id] for n in names_in(home / d)}
+                if agent_id == "antigravity":
+                    skill_set.update(antigravity_skills_from_manifest(home))
+                entry["skills"] = sorted(skill_set)
+            mcp = mcp_names(agent_id, home, state=state)
             if mcp is not None:
                 entry["mcp"] = mcp
         agents.append(entry)
 
     tools = {}
     for tool in TOOLS:
-        path = which(tool)
+        path = resolve_tool_path(tool, which, home)
         version, error = run(path) if path else (None, None)
         tools[tool] = {"found": bool(path), "version": version, **({"error": error} if error else {})}
 
@@ -376,6 +489,36 @@ def selftest():
               seen["private_modules"] == [{"id": "mine", "kind": "domain", "name": "我的領域", "summary": "只有我在做"}]
               and [Path(i["file"]).name for i in seen["private_skipped"]] == ["bad.yaml"]
               and seen["modules_dir"] == str(state / "modules") and [d["id"] for d in seen["domains"]] == ["data", "dev"])
+
+        # 新版薄 plugin（Claude / Antigravity）、skills.json 原生參照與 %LOCALAPPDATA%/Programs 工具退路
+        ext_skills = tmp / "ext-skills"
+        (ext_skills / "ok").mkdir(parents=True)
+        (ext_skills / "omnikit-eval").mkdir(parents=True)
+        posix_ext = ext_skills.as_posix()
+        if not posix_ext.startswith("/"):
+            posix_ext = "/" + posix_ext
+        write(home / ".gemini" / "config" / "skills.json",
+              json.dumps({"entries": [{"path": posix_ext, "exclude": ["omnikit-eval"]}]}))
+        write(home / ".gemini" / "config" / "plugins" / "omnikit" / "mcp_config.json",
+              json.dumps({"mcpServers": {"chrome_devtools": {"env": {"SECRET": "s3cret-agy"}}}}))
+        write(home / ".claude" / "settings.json",
+              json.dumps({"enabledPlugins": {"omnikit@omnikit-local": True}}))
+        write(state / "claude-marketplace" / "plugins" / "omnikit" / ".mcp.json",
+              json.dumps({"mcpServers": {"chrome_devtools": {"env": {"SECRET": "s3cret-mkt"}}}}))
+        uv_bin = "uv.exe" if os.name == "nt" else "uv"
+        write(home / "AppData" / "Local" / "Programs" / "uv" / uv_bin, "fake-uv")
+        thin_res = scan(home, data, state, which=paths.get,
+                        run=lambda p, *a: ("uv 0.13.7", None) if "uv" in Path(p).name else fake_run(p, *a),
+                        login="u")
+        thin_by_id = {a["id"]: a for a in thin_res["agents"]}
+        check("薄 plugin 與 skills.json：正確識別 Antigravity 原生參照技能（扣除 exclude）與兩端薄 plugin MCP，且不洩漏金鑰",
+              "ok" in thin_by_id["antigravity"]["skills"]
+              and "omnikit-eval" not in thin_by_id["antigravity"]["skills"]
+              and "chrome_devtools" in thin_by_id["antigravity"]["mcp"]
+              and "chrome_devtools" in thin_by_id["claude-code"]["mcp"]
+              and "s3cret-" not in json.dumps(thin_res, ensure_ascii=False))
+        check("本機 Programs 退路：PATH 尚未重載時仍能抓到 install.ps1 裝在 AppData/Local/Programs 的 uv",
+              thin_res["tools"]["uv"]["found"] is True and thin_res["tools"]["uv"]["version"] == "uv 0.13.7")
 
     print(f"\n{'全部通過' if not failures else f'{len(failures)} 項失敗'}")
     return 1 if failures else 0

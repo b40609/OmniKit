@@ -52,8 +52,10 @@ TEXT = {
         "note": "這份由 omnikit-setup 依訪談產生（{date}），可以直接改；重新訪談會先把舊檔備份成 .bak。",
         "lang_h": "## 語言",
         "lang": "用繁體中文（台灣用語）回覆；程式碼、指令、檔名、識別字、錯誤訊息原文維持原文。",
+        "lang_strict": "用繁體中文（台灣用語）回覆，全程維持指定語言、不夾雜英文段落或簡體字詞；程式碼、指令、檔名、識別字、錯誤訊息原文維持原文。",
         "comm_h": "## 溝通",
         "concise": "回覆精簡：先講結果，再講必要的細節；不寫開場白與客套話。",
+        "concise_short": "回覆精簡：先講結果，能一句講完不寫一段，細節等我問再補；不寫開場白與客套話。",
         "detailed": "回覆可以詳細：先講結果，再說明理由、做法與取捨。",
         "cite": "引用程式碼時附上 file:line。",
         "work_h": "## 工作習慣",
@@ -74,6 +76,9 @@ TEXT = {
             "manual-steps": "能用指令、腳本或工具自動完成的步驟就自己做完，不要丟回給我手動操作。",
             "no-plan": "遇到需求模糊或跨多檔的大改動，先列簡短步驟對焦再動手。",
         },
+        "anti_fake_verified": "防假完工：改完必須真實執行驗證（啟動服務、測試建置或瀏覽器檢查 0 錯誤）並附上實際輸出，禁止只跑假資料單測或加 skip 跳過失敗測試就宣稱完工。",
+        "hands_off_auto": "能用指令、腳本或工具自動完成的步驟就自己做完並回報，不要丟回給我手動操作；真的需要我決定或操作的才找我，而且一次講清楚。",
+        "hands_off_align": "安全底線與上方工作習慣約定先對焦的情境（如跨多檔模糊需求、需求外順手修改）之外，明確需求直接做完不用先問。",
         "bg_h": "## 背景",
         "bg": "我的主要工作：{background}",
         "confirm_h": "## 確認",
@@ -109,8 +114,10 @@ TEXT = {
                 "backs up the old file as .bak first.",
         "lang_h": "## Language",
         "lang": "Reply in English; keep code, commands, file names, identifiers and original error messages as they are.",
+        "lang_strict": "Reply strictly in English throughout the conversation and notes; keep code, commands, file names, identifiers and original error messages as they are.",
         "comm_h": "## Communication",
         "concise": "Be concise: lead with the result, then only the details that matter; no preamble or pleasantries.",
+        "concise_short": "Be concise: lead with the result, don't write a paragraph when one sentence is enough, and save details until asked; no preamble or pleasantries.",
         "detailed": "Detailed answers are welcome: lead with the result, then explain the reasoning, approach and trade-offs.",
         "cite": "When citing code, include file:line.",
         "work_h": "## Working habits",
@@ -134,6 +141,14 @@ TEXT = {
             "manual-steps": "Automate steps with scripts or tools whenever possible instead of handing manual chores back to me.",
             "no-plan": "For ambiguous or multi-file changes, outline a brief plan to align before editing.",
         },
+        "anti_fake_verified": "Never declare victory on mock-only tests or skipped assertions; run real checks "
+                              "(start the app, tests/build, or real browser with zero errors) and show actual output "
+                              "before reporting completion.",
+        "hands_off_auto": "Automate whatever can be done with commands or scripts and report afterwards instead of "
+                          "handing manual chores back to me; only come to me for decisions or actions only I can take, "
+                          "and ask everything at once.",
+        "hands_off_align": "Apart from the safety baseline and alignment cases above (ambiguous multi-file changes or "
+                           "out-of-scope edits), execute clear requests directly without asking first.",
         "bg_h": "## Background",
         "bg": "My main work: {background}",
         "confirm_h": "## Confirmation",
@@ -207,6 +222,7 @@ HABIT_PAIN_ORDER = (
 
 def render_rules(a, today):
     t = TEXT[a["language"]]
+    pains_set = set(a["pains"])
     out = [t["title"].format(name=a["name"]), "", t["profile"].format(name=a["name"]), "",
            t["note"].format(date=today)]
 
@@ -214,24 +230,48 @@ def render_rules(a, today):
         if lines:
             out.extend(["", title, *(f"- {line}" for line in lines)])
 
-    section(t["lang_h"], [t["lang"]])
-    comm = [t[a["verbosity"]]]
-    if "too-long" in a["pains"]:
-        comm.append(t["pains"]["too-long"])
+    # 包含合併（Subsumption）：避免多選習慣時跨區語意重疊稀釋注意力
+    section(t["lang_h"], [t["lang_strict"] if "english-drift" in pains_set else t["lang"]])
+    if a["verbosity"] == "concise" and "too-long" in pains_set:
+        comm = [t["concise_short"]]
+    else:
+        comm = [t[a["verbosity"]]]
+        if "too-long" in pains_set:
+            comm.append(t["pains"]["too-long"])
     section(t["comm_h"], [*comm, t["cite"]])
+
     habits = [t["work"][w] for w in WORK_ORDER if w in a.get("work", [])]
-    habits += [t["pains"][p] for p in HABIT_PAIN_ORDER if p in a["pains"]]
+    for p in HABIT_PAIN_ORDER:
+        if p not in pains_set:
+            continue
+        if p == "english-drift":
+            continue
+        if p == "manual-steps" and a["autonomy"] == "hands-off":
+            continue
+        if p == "no-verification" and "anti-fake-done" in pains_set:
+            continue
+        if p == "anti-fake-done" and "no-verification" in pains_set:
+            habits.append(t["anti_fake_verified"])
+        else:
+            habits.append(t["pains"][p])
     section(t["work_h"], habits)
+
     if a.get("background"):
         section(t["bg_h"], [t["bg"].format(background=a["background"])])
-    section(t["confirm_h"], t["autonomy"][a["autonomy"]])
+    confirm = list(t["autonomy"][a["autonomy"]])
+    if a["autonomy"] == "hands-off":
+        if "manual-steps" in pains_set:
+            confirm[0] = t["hands_off_auto"]
+        if "no-plan" in pains_set or "scope-creep" in pains_set:
+            confirm[2] = t["hands_off_align"]
+    section(t["confirm_h"], confirm)
     section(t["git_h"], t["git"])
     return "\n".join(out) + "\n"
 
 
 def render_scenarios(a, slots):
-    """評估工具時用的情境：把範本裡的 <你的專案> 換成真實專案；沒有佔位的槽位沿用範本，不列。"""
-    if not a["evaluate_tools"]:
+    """評估工具時用的情境：把範本裡的 <你的專案> 換成真實專案；未填專案或沒有佔位的槽位沿用範本，不列。"""
+    if not a["evaluate_tools"] or not a.get("projects"):
         return None
     names = {"main": a["projects"]["main"], "frontend": a["projects"].get("frontend") or a["projects"]["main"]}
     out = {}
@@ -484,7 +524,7 @@ def selftest():
             "名稱不能是 default": dict(name="default"),
             "授權程度不在選項裡": dict(autonomy="yolo"),
             "不存在的習慣代號": dict(pains=["not-a-valid-pain"]),
-            "要評估工具就要有專案名稱": dict(projects=None),
+            "給了 projects 物件卻漏填 main": dict(projects={}),
             "回覆詳細跟回覆太長矛盾": dict(verbosity="detailed", pains=["too-long"]),
             "專案名稱不能有 < >": dict(projects={"main": "<你的專案>"}),
             "領域不在名冊裡": dict(domains=["nope"]),
@@ -496,15 +536,36 @@ def selftest():
             code, out = quiet(answers_file(name, **changes), data, write=True)
             check(f"答案有問題：{label}", code == 1 and "答案有問題" in out and not (state / "profiles" / "carol").exists())
 
-        # 自由複選全部痛點與工作習慣（移除舊版限 2 項，且確認滿載規則仍在 Codex 32 KiB 與 Antigravity 24,000B 上限內）
+        # 新電腦尚無專案但想開啟 omnikit-eval：允許省略 projects，保留安裝 omnikit-eval 且沿用範本情境
+        code, out_np = quiet(answers_file("no-proj", evaluate_tools=True, projects=None), data, write=True)
+        err_np, roster_np = validate.check(data, profile="no-proj", state=state)
+        f1_np = next(s for s in roster_np["slots"] if s["id"] == "frontend-design")["scenarios"][0]["text"]
+        check("新機尚無專案仍可啟用 evaluate_tools：不寫假 scenarios.yaml，沿用範本 <你的專案>",
+              code == 0 and not err_np and not (state / "profiles" / "no-proj" / "scenarios.yaml").exists()
+              and "<你的前端專案>" in f1_np and "套用時不裝" not in quiet(answers_file("no-proj", evaluate_tools=True, projects=None), data)[1])
+
+        # 自由複選全部痛點與工作習慣（移除舊版限 2 項，且驗證跨區包含合併與滿載精實上限）
         all_pains = ["too-long", *HABIT_PAIN_ORDER]
         code, _ = quiet(answers_file("max-habits", pains=all_pains, work=list(WORK_ORDER)), data, write=True)
         max_rules = (state / "profiles" / "max-habits" / "AGENTS.md").read_text(encoding="utf-8")
         combined_b = len(profiles.content_block(profiles.compose(data, state, "max-habits")).encode("utf-8"))
         personal_b = len(profiles.content_block(profiles.compose_personal(data, state, "max-habits")).encode("utf-8"))
-        check("習慣自由複選無上限（8 項全勾）成功寫入，且滿載規則遠低於三家硬上限",
+        check("習慣自由複選無上限（9 項全勾）成功寫入，且滿載規則遠低於三家硬上限",
               code == 0 and "自動完成" in max_rules and combined_b < profiles.CODEX_MAX_FILE_BYTES
               and personal_b < profiles.AGY_MAX_FILE_BYTES)
+
+        code, _ = quiet(answers_file("max-hands-off", autonomy="hands-off", work=None, background=None,
+                                     domains=["software-dev"], pains=all_pains),
+                        data, write=True)
+        ho_rules = (state / "profiles" / "max-hands-off" / "AGENTS.md").read_text(encoding="utf-8")
+        ho_bullets = [ln for ln in ho_rules.splitlines() if ln.startswith("- ")]
+        check("包含合併（Subsumption）：9 項全勾 + hands-off 無重複子句、消除對焦張力，且壓在 14 條規則（30 行）內",
+              code == 0 and len(ho_bullets) <= 14 and len(ho_rules.splitlines()) <= 30
+              and ho_rules.count("自動完成") == 1
+              and "\n- 全程維持指定語言" not in ho_rules
+              and "\n- 改完要實際執行驗證" not in ho_rules
+              and "其他步驟都不用先問" not in ho_rules
+              and "明確需求直接做完不用先問" in ho_rules)
 
         code, out = quiet(answers_file("dave", language="en", pains=["guesses"]), data, write=True)
         rules = (state / "profiles" / "dave" / "AGENTS.md").read_text(encoding="utf-8")

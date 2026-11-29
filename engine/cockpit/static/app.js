@@ -362,6 +362,9 @@
             <span>${esc(h.label)}</span>
           </label>`;
       }).join("");
+      const wizHabitHint = d.pains.size > 5
+        ? `已勾選 ${d.pains.size} 項（重疊語意會自動合併精簡；實證建議聚焦最常踩雷的 3～5 項，遵循率最高）`
+        : "";
 
       const quickTools = (boot.workbench?.items || []).filter((it) => it.layer === "L1" || it.layer === "L2" || it.status === "default");
       const quickToolsHtml = quickTools.map((it) => {
@@ -445,6 +448,7 @@
             </div>
           </div>
           <div class="habit-grid">${habitsHtml}</div>
+          <div id="wiz-habit-hint" class="muted-sm" style="margin-top:8px;${wizHabitHint ? "" : "display:none;"}">${esc(wizHabitHint)}</div>
           <div class="inline-options">
             <label class="opt-group">
               <span>回覆語言與詳略</span>
@@ -1611,6 +1615,7 @@
           </div>
         </div>
         <div class="habit-grid">${habitsHtml}</div>
+        <div id="set-habit-hint" class="muted-sm" style="margin-top:8px;${curPains.size > 5 ? "" : "display:none;"}">${curPains.size > 5 ? `已勾選 ${curPains.size} 項（重疊語意會自動合併精簡；實證建議聚焦最常踩雷的 3～5 項，遵循率最高）` : ""}</div>
         <div class="inline-options">
           <label class="opt-group">
             <span>回覆語言與詳略</span>
@@ -2488,6 +2493,12 @@
         if (hab.checked) state.setupDraft.pains.add(hab.dataset.wizardHabit);
         else state.setupDraft.pains.delete(hab.dataset.wizardHabit);
         hab.closest(".habit-item")?.classList.toggle("is-checked", hab.checked);
+        const hintEl = $("#wiz-habit-hint");
+        if (hintEl) {
+          const n = state.setupDraft.pains.size;
+          hintEl.textContent = n > 5 ? `已勾選 ${n} 項（重疊語意會自動合併精簡；實證建議聚焦最常踩雷的 3～5 項，遵循率最高）` : "";
+          hintEl.style.display = n > 5 ? "" : "none";
+        }
         return;
       }
       const cand = e.target.closest("[data-wizard-cand]");
@@ -2506,6 +2517,18 @@
     });
 
     // 設定頁互動
+    $("#settings-page-root").addEventListener("change", (e) => {
+      if (e.target.matches('input[name="pain"]')) {
+        e.target.closest(".habit-item")?.classList.toggle("is-checked", e.target.checked);
+        const hintEl = $("#set-habit-hint");
+        if (hintEl) {
+          const n = $$('#form-profile-habits input[name="pain"]:checked').length;
+          hintEl.textContent = n > 5 ? `已勾選 ${n} 項（重疊語意會自動合併精簡；實證建議聚焦最常踩雷的 3～5 項，遵循率最高）` : "";
+          hintEl.style.display = n > 5 ? "" : "none";
+        }
+      }
+    });
+
     $("#settings-page-root").addEventListener("click", async (e) => {
       if (e.target.closest("#btn-page-theme")) {
         toggleTheme();

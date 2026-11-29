@@ -1034,3 +1034,55 @@ def test_isolated_profile_restore_writes_only_isolated_home(short_tmp: Path, mon
     assert res["ok"] is True
     assert "omnikit:rules:begin" in (home / ".claude" / "CLAUDE.md").read_text(encoding="utf-8")
     assert _tree_snapshot(real) == before, "還原 profile 寫到了隔離家目錄以外的設定"
+
+
+def test_new_pc_zero_project_eval_and_habit_subsumption(short_tmp: Path):
+    """回歸測試：新電腦尚無專案時啟用 evaluate_tools 不塞假專案名，且 9 項習慣全勾自動合併重複子句。"""
+    state = short_tmp / "state"
+    home = short_tmp / "home"
+    (home / ".codex").mkdir(parents=True)
+    uv_bin = "uv.exe" if os.name == "nt" else "uv"
+    local_uv = home / "AppData" / "Local" / "Programs" / "uv" / uv_bin
+    local_uv.parent.mkdir(parents=True, exist_ok=True)
+    local_uv.write_text("fake", encoding="utf-8")
+
+    app = server.CockpitApp(
+        state_dir=state,
+        home_dir=home,
+        default_repo_root=None,
+        t3_runner=lambda _: [],
+        cli_runner=lambda *_a, **_kw: (0, "[]", ""),
+        cache_ttl=0,
+        allowed_hosts=set(),
+        token=TOKEN,
+    )
+    all_pains = [h["id"] for h in server.HABIT_CATALOG]
+    res = app.apply_kit({
+        "tools": ["gitleaks"],
+        "done_check": "log",
+        "answers": {
+            "name": "newpc",
+            "language": "zh-TW",
+            "verbosity": "concise",
+            "autonomy": "hands-off",
+            "domains": ["software-dev"],
+            "pains": all_pains,
+            "evaluate_tools": True,
+        },
+    })
+    assert res["ok"] is True
+    prof_dir = state / "profiles" / "newpc"
+    saved_ans = json.loads((prof_dir / "answers.json").read_text(encoding="utf-8"))
+    assert saved_ans["evaluate_tools"] is True
+    assert "projects" not in saved_ans
+    assert not (prof_dir / "scenarios.yaml").exists(), "無專案時不應塞假專案名覆寫範本 scenarios.yaml"
+
+    rules_txt = (prof_dir / "AGENTS.md").read_text(encoding="utf-8")
+    bullets = [ln for ln in rules_txt.splitlines() if ln.startswith("- ")]
+    assert len(bullets) <= 14 and len(rules_txt.splitlines()) <= 30
+    assert rules_txt.count("自動完成") == 1
+    assert "\n- 全程維持指定語言" not in rules_txt
+    assert "\n- 改完要實際執行驗證" not in rules_txt
+    assert "明確需求直接做完不用先問" in rules_txt
+    assert res["bootstrap"]["cli_tools"]["uv"]["found"] is True
+

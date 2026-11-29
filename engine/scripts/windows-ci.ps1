@@ -93,10 +93,12 @@ function Get-Status { return ((git -C $Repo -c core.longpaths=true status --porc
 # 「Failed to update Windows PE resources」或 os error 32。只有這類錯誤等 3 秒重試一次（FR-34），其他失敗不重試；
 # 重試過的會標在結果裡。stdout 與 stderr 分開收，stdout 才能直接當 JSON 讀
 $TransientUv = 'Failed to update Windows PE resources|os error 32\b|being used by another process'
+$UvBin = (Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (-not $UvBin) { $UvBin = Join-Path $env:LOCALAPPDATA 'Programs\uv\uv.exe' }
 function Invoke-Uv([string[]]$arguments, [string]$stdin) {
   $errFile = Join-Path $Temp ('uv-' + [guid]::NewGuid().ToString('N') + '.err')
   for ($try = 1; $try -le 2; $try++) {
-    if ($PSBoundParameters.ContainsKey('stdin')) { $out = @($stdin | & uv @arguments 2> $errFile) } else { $out = @(& uv @arguments 2> $errFile) }
+    if ($PSBoundParameters.ContainsKey('stdin')) { $out = @($stdin | & $UvBin @arguments 2> $errFile) } else { $out = @(& $UvBin @arguments 2> $errFile) }
     $code = $LASTEXITCODE
     $err = if (Test-Path -LiteralPath $errFile) { ((Get-Content -LiteralPath $errFile) | ForEach-Object { "$_" }) -join "`n" } else { '' }
     if ($code -eq 0 -or $try -eq 2 -or $err -notmatch $TransientUv) { break }
@@ -131,7 +133,16 @@ $FakeHome = Join-Path $Base '使用者 家目錄'
 $FakeLocal = Join-Path $FakeHome 'AppData\Local'
 # OmniKit 的狀態資料夾（statedir.py）：家目錄底下的 .omnikit，不在 AppData
 $FakeState = Join-Path $FakeHome '.omnikit'
-$UvCache = (& uv cache dir | Out-String).Trim()
+$UvCache = (& $UvBin cache dir | Out-String).Trim()
+# Microsoft Store 版 Python（WindowsApps）是 MSIX AppExecLink，換掉 LOCALAPPDATA 後會找不到自己而 exit 103；優先選非 WindowsApps 的 Python 3.11–3.14
+$UvPython = @(& $UvBin python list --only-installed | ForEach-Object {
+  if ($_ -match '^cpython-3\.(1[1-4])\.\S+\s+(.+?python\.exe)\s*$' -and $Matches[2] -notmatch '\\Microsoft\\WindowsApps\\') { $Matches[2].Trim() }
+}) | Select-Object -First 1
+if (-not $UvPython) {
+  $UvPython = @(& $UvBin python list --only-installed | ForEach-Object {
+    if ($_ -match '\s+([A-Za-z]:\\.+?python\.exe)\s*$' -and $Matches[1] -notmatch '\\Microsoft\\WindowsApps\\') { $Matches[1].Trim() }
+  }) | Select-Object -First 1
+}
 New-Item -ItemType Directory -Force -Path $Repo, $Temp, $FakeLocal | Out-Null
 
 Write-Host "PowerShell $($PSVersionTable.PSVersion)（$PsExe）"
@@ -159,14 +170,19 @@ $StatusCopied = Get-Status
 # 訪談步驟就把那裡的規則區塊與 skill 連結換成測試 profile（2026-11-27 在這台發生過，已用 sync.py sync 還原）
 $AgentDirVars = 'CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'GEMINI_CLI_HOME', 'OMNIKIT_HOME', 'T3CODE_HOME'
 $savedEnv = @{}
-foreach ($k in @('TEMP', 'TMP', 'PYTHONIOENCODING', 'USERPROFILE', 'HOME', 'LOCALAPPDATA', 'UV_CACHE_DIR', 'OMNIKIT_STATE_DIR', 'OMNIKIT_NO_LAUNCH', 'OMNIKIT_NO_BROWSER') + $AgentDirVars) {
+foreach ($k in @('PATH', 'TEMP', 'TMP', 'PYTHONIOENCODING', 'USERPROFILE', 'HOME', 'LOCALAPPDATA', 'UV_CACHE_DIR', 'UV_PYTHON', 'OMNIKIT_STATE_DIR', 'OMNIKIT_NO_LAUNCH', 'OMNIKIT_NO_BROWSER') + $AgentDirVars) {
   $savedEnv[$k] = [Environment]::GetEnvironmentVariable($k)
 }
 foreach ($k in $AgentDirVars) { [Environment]::SetEnvironmentVariable($k, $null) }
+if ($UvBin -and (Test-Path -LiteralPath $UvBin)) {
+  $uvDir = Split-Path -Parent $UvBin
+  if (($env:PATH -split ';') -notcontains $uvDir) { $env:PATH = "$uvDir;$env:PATH" }
+}
 $env:TEMP = $Temp
 $env:TMP = $Temp
 $env:PYTHONIOENCODING = 'cp950'
 $env:UV_CACHE_DIR = $UvCache
+if ($UvPython) { $env:UV_PYTHON = $UvPython }
 $env:USERPROFILE = $FakeHome
 $env:HOME = $FakeHome
 $env:LOCALAPPDATA = $FakeLocal
