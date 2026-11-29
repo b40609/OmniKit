@@ -323,7 +323,8 @@ class CockpitApp:
         return os.path.normcase(str(self.home_dir.resolve())) != os.path.normcase(str(Path.home().resolve()))
 
     def _scoped_which(self, name: str) -> str | None:
-        if self._is_isolated_home():
+        iso = self._is_isolated_home()
+        if iso:
             if name == "claude" and not (self.home_dir / ".claude").is_dir():
                 return None
             if name == "codex" and not (self.home_dir / ".codex").is_dir():
@@ -332,7 +333,21 @@ class CockpitApp:
                 (self.home_dir / ".gemini" / "config").is_dir() or (self.home_dir / ".gemini" / "antigravity").is_dir()
             ):
                 return None
-        return shutil.which(name)
+        found = shutil.which(name)
+        if found:
+            return found
+        exe_names = (f"{name}.exe", name) if os.name == "nt" else (name, f"{name}.exe")
+        prog_dirs = [self.home_dir / "AppData" / "Local" / "Programs" / name]
+        if not iso and os.environ.get("LOCALAPPDATA"):
+            local_prog = Path(os.environ["LOCALAPPDATA"]) / "Programs" / name
+            if local_prog not in prog_dirs:
+                prog_dirs.insert(0, local_prog)
+        for d in prog_dirs:
+            for exe in exe_names:
+                cand = d / exe
+                if cand.is_file():
+                    return str(cand)
+        return None
 
     def _make_sync_env(self):
         import sync as sync_mod  # type: ignore
@@ -769,8 +784,6 @@ class CockpitApp:
                     projs = answers_in.get("projects") if "projects" in answers_in else existing_ans.get("projects")
                     if isinstance(projs, dict) and projs.get("main"):
                         payload["projects"] = projs
-                    else:
-                        payload["projects"] = {"main": "我的主要專案", "frontend": "前端介面"}
 
                 with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as tf:
                     json.dump(payload, tf, ensure_ascii=False)

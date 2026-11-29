@@ -58,7 +58,7 @@
       "maxLength": 200
     },
     "projects": {
-      "description": "評估工具時，情境範本裡的 <你的專案> 與 <你的前端專案> 要換成的名稱",
+      "description": "評估工具時，情境範本裡的 <你的專案> 與 <你的前端專案> 要換成的名稱（選填；新電腦尚無專案可省略，沿用範本）",
       "type": "object",
       "required": ["main"],
       "additionalProperties": false,
@@ -68,7 +68,5 @@
       }
     },
     "evaluate_tools": { "description": "要不要用 OmniKit 持續評估新工具", "type": "boolean" }
-  },
-  "if": { "properties": { "evaluate_tools": { "const": true } } },
-  "then": { "required": ["projects"] }
+  }
 }

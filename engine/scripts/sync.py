@@ -1305,6 +1305,21 @@ def disconnect(env: Env) -> list[str]:
     return lines or ["沒有要移除的 OmniKit 同步項目。"]
 
 
+def undecided_approval_tools(env: Env) -> list[str]:
+    servers = load_mcp_manifest(env.repo)
+    tools = sorted({edition.tool_of(r) for r in claude_allow.rules(env.repo)}
+                   | {n for n, s in servers.items() if ((s.get("options") or {}).get("codex") or {}).get("default_tools_approval_mode")})
+    return [t for t in tools if edition.decided(env.state, t) is None]
+
+
+def non_interactive_approval_note(env: Env) -> str | None:
+    pending = undecided_approval_tools(env)
+    if not pending:
+        return None
+    return (f"非互動環境略過免問核准詢問（待決定：{', '.join(pending)}）；"
+            f"稍後可於控制面板工作台開關，或執行 {claude_allow.GRANT}")
+
+
 def approvals_cmd(env: Env, ask_fn=None, grant=(), revoke=()) -> list[str]:
     servers = load_mcp_manifest(env.repo)
     tools = sorted({edition.tool_of(r) for r in claude_allow.rules(env.repo)}
@@ -1473,6 +1488,9 @@ def selftest() -> int:
         check("B6 撤回與重開核准：default_tools_approval_mode 原地刪除與加回皆通過 tomllib 驗證",
               "default_tools_approval_mode" not in codex_cfg_revoked["mcp_servers"]["devtools"]
               and codex_cfg_granted["mcp_servers"]["devtools"].get("default_tools_approval_mode") == "approve")
+        check("非互動免問核准提示：已決定過時不誤印待決定警告；未決定時明確列出待決定工具與面板提示",
+              non_interactive_approval_note(env) is None
+              and "devtools" in (non_interactive_approval_note(Env(home=home, repo=repo, state=Path(tmp) / "fresh-st", which=env.which, runner=fake_runner, environ={})) or ""))
 
         # B5 防護：模擬從 ~/.omnikit/current 觸發 sync，config.json["repo"] 不會被覆寫成 current
         cur_fake = state / "current"
@@ -1620,7 +1638,9 @@ def main(argv=None) -> int:
         ask_fn = (lambda t: input(f"同意 {t} 免問核准嗎？(y/N)：").strip().lower() in ("y", "yes")) if args.ask and interactive else None
         lines = approvals_cmd(env, ask_fn=ask_fn, grant=args.grant, revoke=args.revoke)
         if args.ask and not interactive:
-            lines.append(f"沒辦法詢問（不能互動）：還沒問的免問核准先不寫入；要同意就執行 {claude_allow.GRANT}")
+            note = non_interactive_approval_note(env)
+            if note:
+                lines.append(note)
         rc = 0
     elif args.command == "disconnect":
         lines = disconnect(env)
