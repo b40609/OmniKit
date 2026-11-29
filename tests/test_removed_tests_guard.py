@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -114,17 +115,26 @@ def test_tests_removed_marker_regex_needs_a_reason():
 # ---------- 1b. 淨刪測試：真 git repo（commit 後掃 HEAD~1..HEAD），只警告不擋 ----------
 
 def _git(repo: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
-                   check=True, capture_output=True)
+    # core.longpaths：CI 的 Windows 作業刻意把暫存目錄放在超長、含空白與中文的路徑下
+    subprocess.run(["git", "-C", str(repo), "-c", "core.longpaths=true", "-c", "user.name=t",
+                    "-c", "user.email=t@example.invalid", *args], check=True, capture_output=True)
 
 
 @pytest.fixture
-def git_repo(tmp_path, monkeypatch):
+def git_repo(monkeypatch):
+    """repo 建在系統 TEMP 下的短目錄（同 test_cockpit 的 short_tmp）：pytest 的 tmp_path 多層前綴加上 windows CI
+    刻意拉長的中文空白路徑會超過 260 字元，Git for Windows 連 core.longpaths 都寫不進 .git/config。"""
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", os.devnull)
-    repo = tmp_path / "proj"
-    repo.mkdir()
-    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, capture_output=True)
+    with tempfile.TemporaryDirectory(prefix="rt") as d:
+        repo = Path(d) / "p"
+        repo.mkdir()
+        subprocess.run(["git", "-c", "core.longpaths=true", "init", "-q", "-b", "main", str(repo)],
+                       check=True, capture_output=True)
+        yield _seed_repo(repo)
+
+
+def _seed_repo(repo: Path) -> Path:
     (repo / "test_core.py").write_text(
         f"{DEF}normal():\n    assert f(1) == 1\n\n{DEF}corner_case():\n    assert f(0) == 99\n", encoding="utf-8")
     _git(repo, "add", ".")
