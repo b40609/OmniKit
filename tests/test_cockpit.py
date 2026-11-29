@@ -112,6 +112,23 @@ def test_parse_now_md_four_quadrants_and_legacy_compat():
     assert parsed["next_action"]["owner"] == "user"
 
 
+def test_declined_section_not_counted_as_pending_decision():
+    text = """# Demo 狀態板
+
+## 等使用者決定的事
+- 確認報警門檻
+
+## 定了不做
+- 2026-11-27 不重新上 claude-mem（原話：先不要；改判條件：omnikit-mem 題庫命中率低於 80%）
+
+## 下一步
+- 【agent 可直接做】整理結案報告
+"""
+    parsed = collector.parse_now_md(text)
+    assert parsed["decisions"] == ["確認報警門檻"]
+    assert collector._classify_section("定了不做") is None
+
+
 def test_critique_write_preserves_header_timestamp_and_blocks_traversal(tmp_path: Path):
     state = tmp_path / "state"
     now_file = state / "status" / "DemoProj" / "NOW.md"
