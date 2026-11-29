@@ -10,13 +10,14 @@ description: 派子任務、子代理或開子對話時，照 OmniKit 分派政�
 ## 派之前：跑 brief
 
 ```
-uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別>] [--track]
+uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別>] [--desc "<任務說明>"] [--track]
 ```
 
 每次要派都先跑它，不要每次讀整張 `show`（約 14 KB）。它套上你的實例與即時額度，只印這個任務的**主路由**（類別、模型代號、思考參數與值、推薦實例、建議管道）、最多 1 個備援、一行預填好的 `log` 樣板，輸出不超過 1,500 bytes，預設不寫任何檔。
 
 - `--task`：docs、readonly、ui-small、code-small（中）；synthesis、major-change、accounting、risk、orders、design-decision（高）；hard-bug、acceptance-loop（更高）；verify；architecture。
 - `--author-class <被審物的作者類別>`：加印審查選項（不同家的模型；作者那一家額度快到期且有不同帳號時改判同家、不同模型、不同帳號）。印「沒有能派的對等不同家審查者」或「這一級政策沒有設第二意見審查」就不做跨家審查，也不讓同一個模型審自己。
+- `--desc "<一句任務說明>"`：含「重構／重寫／refactor／rewrite」時加印 fix commit 檢核表提示，照原樣寫進任務說明。
 - `--track`：記一筆 pending 並印 `brief_id`，收尾用 `log --from-brief` 自動帶欄位與耗時；搭配 `--author-class` 時追蹤的是該審查路由（含 `role=reviewer`；無可派審查者則報錯不寫 pending）。
 - 照主路由派；印了「條件」先確認成立，不成立或派不出去才用備援。brief 沒列的模型不要自己派（Fable 5.2 這類選配類別要 profile 的 `dispatch.md` 宣告才會出現）。
 - 任務說明必須寫明級別與思考程度（Claude 寫 `effort`，Gemini／Antigravity 寫 `thought_level`），不沿用主線設定、不靠預設值。
