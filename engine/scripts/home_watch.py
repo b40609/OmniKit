@@ -9,6 +9,8 @@
 - Claude Code 目錄：<dir>/CLAUDE.md 含有 OmniKit 受管區塊
 - Codex 目錄：<dir>/AGENTS.md 含有 OmniKit 受管區塊
 - T3 Antigravity 實例目錄（已建立目錄者）：<dir>/config/plugins/omnikit/hooks.json 已存在
+- hook 直接用的 Python 直譯器（hook_python.py）還在：被移除或升級掉時，背景重跑 sync 換成可用的直譯器或退回 uv run。
+  這支本身照舊走 uv run，直譯器不見了也跑得起來。
 同一組待接目錄 6 小時內只背景觸發一次，任何錯誤皆安靜結束（exit 0）。
 
 自我測試：uv run engine/scripts/home_watch.py --selftest
@@ -25,6 +27,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import homes
+import hook_python
 import profiles
 import statedir
 
@@ -144,6 +147,13 @@ def start_sync(state: Path, popen=subprocess.Popen):
         return popen(cmd, creationflags=flags, **opts)
 
 
+def hook_files(state: Path, home: Path) -> list[Path]:
+    """OmniKit 寫了 hook 指令的設定檔：Claude 薄 plugin（與 settings.json 備案）、Codex config.toml、Antigravity 薄 plugin。"""
+    return [state / "claude-marketplace" / "plugins" / "omnikit" / "hooks" / "hooks.json",
+            home / ".claude" / "settings.json", home / ".codex" / "config.toml",
+            home / ".gemini" / "config" / "plugins" / "omnikit" / "hooks.json"]
+
+
 def check(state=STATE, home=homes.HOME, environ=None, now=None, popen=subprocess.Popen):
     now = time.time() if now is None else now
     legacy = statedir.pending(state, environ)
@@ -157,6 +167,15 @@ def check(state=STATE, home=homes.HOME, environ=None, now=None, popen=subprocess
         where = "、".join(str(path) for _, path, _ in legacy)
         return (f"OmniKit：狀態檔改放 {state}，已在背景把舊位置（{where}）合併過去；"
                 f"過程記在 {state / 'home_watch.log'}")
+    gone = hook_python.missing_pythons(hook_files(state, home))
+    if gone:
+        keys = sorted(f"hookpy:{p}" for p in gone)
+        if due(state, keys, now):
+            state.mkdir(parents=True, exist_ok=True)
+            (state / "home_watch.json").write_text(json.dumps({"keys": keys, "at": now}, ensure_ascii=False), encoding="utf-8")
+            start_sync(state, popen)
+            return (f"OmniKit：hook 用的 Python（{'、'.join(gone)}）不見了，這段對話的 hook 先退回 uv run 或略過，"
+                    f"已在背景重新設定；下一段對話起恢復。過程記在 {state / 'home_watch.log'}")
     new = pending(state, homes.discover(home, environ))
     if not new:
         stale = rules_drift(state, home, environ)
@@ -308,6 +327,27 @@ def selftest():
         ok("破冰：暫緩到期，開場背景重新接上", msg is not None and len(calls) == 1 and calls[0][-2:] == ["sync", "--background"])
         md.write_text("# 只有自己的規則\n", encoding="utf-8")
         ok("破冰：沒有受管區塊的不算過期", rules_drift(state, h, {}) == [])
+    # hook 直接用的直譯器被移除（hook_python.py）：開場背景重跑 sync，6 小時內不重複；直譯器還在就不動
+    with tempfile.TemporaryDirectory() as t:
+        h, state = Path(t) / "home", Path(t) / "state"
+        state.mkdir(parents=True)
+        hj = state / "claude-marketplace" / "plugins" / "omnikit" / "hooks" / "hooks.json"
+        hj.parent.mkdir(parents=True)
+        script = (Path(t) / "engine" / "scripts" / "harness_hooks.py").as_posix()
+
+        def write_hooks(py):
+            hj.write_text(json.dumps({"hooks": {"PreToolUse": [{"hooks": [hook_python.claude_entry(py, script, 10)]}]}}),
+                          encoding="utf-8")
+        write_hooks(Path(sys.executable).as_posix())
+        calls = []
+        ok("hook 直譯器還在：不觸發", check(state, h, {}, 1000, lambda cmd, **kw: calls.append(cmd)) is None and not calls)
+        gone = (Path(t) / "old-python" / "python.exe").as_posix()
+        write_hooks(gone)
+        msg = check(state, h, {}, 2000, lambda cmd, **kw: calls.append(cmd))
+        ok("hook 直譯器不見了：背景跑 sync.py sync，提示一行",
+           msg is not None and gone in msg and len(calls) == 1 and calls[0][-2:] == ["sync", "--background"])
+        ok("同一支不見的直譯器 6 小時內不重跑", check(state, h, {}, 2000 + 60, lambda cmd, **kw: calls.append(cmd)) is None
+           and len(calls) == 1)
     print("home_watch selftest", "FAIL" if fails else "OK")
     return 1 if fails else 0
 

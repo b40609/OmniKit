@@ -8,7 +8,7 @@
 """omnikit-dispatch 的入口：找到 OmniKit repo，再交給 engine/scripts/dispatch.py。
 
 用法（路徑相對於這個 skill 的資料夾）：
-  uv run scripts/run.py brief --task <類型> [--author-class <類別>] [--track]   單步選路：這個任務該用的主路由、最多 1 個備援與 log 樣板
+  uv run scripts/run.py brief --task <類型> [--author-class <類別>] [--desc <說明>] [--track]   單步選路：這個任務該用的主路由、最多 1 個備援與 log 樣板
                                              （<= 1,500 bytes；預設不寫檔，--track 才記 pending 給 log --from-brief 用）
   uv run scripts/run.py show                 套上這台 profile 之後的整張分派表，開頭附本週 Claude 用量（要看全貌或跳過原因時才用）
   uv run scripts/run.py log --task ... --class ... --thinking ... --verdict ...   記一行委派紀錄（Schema v2）

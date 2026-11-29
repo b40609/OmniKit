@@ -34,15 +34,11 @@ stop_hook_active，第二次放行）；PreToolUse 放行回傳官方必填的 {
       uv run engine/scripts/harness_hooks.py --selftest
 """
 import fnmatch
-import hashlib
 import json
 import os
 import re
 import shlex
-import shutil
-import subprocess
 import sys
-import tempfile
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
@@ -312,13 +308,17 @@ def lint_relax(tool: str, inp: dict):
 
 
 # ---------- ruff ----------
+# shutil、subprocess、hashlib、tempfile 只在改 .py（ruff）、記錄改過的檔案或自我測試時才用到，
+# 用到時才匯入：每次工具呼叫都會啟動這支，PreToolUse 放行的路徑少匯入這幾個約省 30 ms（見 hook_bench.py）
 
 def ruff_exe():
+    import shutil
     return os.environ.get("OMNIKIT_RUFF") or shutil.which("ruff")
 
 
 def run_ruff(path: str, runner=None):
     """回傳 ruff 的錯誤輸出（沒有錯誤、沒裝或失敗都回 None）。"""
+    import subprocess
     exe = ruff_exe()
     if not exe and runner is None:
         return None
@@ -364,6 +364,7 @@ def new_issues(out, baseline):
 
 
 def _session_file(sid: str) -> Path:
+    import hashlib
     h = hashlib.sha256((sid or "nosession").encode("utf-8")).hexdigest()[:16]
     return state_dir() / "harness" / f"edited-{h}.json"
 
@@ -531,6 +532,8 @@ def main() -> int:
 # ---------- 自我測試 ----------
 
 def selftest() -> int:
+    import subprocess
+    import tempfile
     failures = []
 
     def ok(label, cond):
