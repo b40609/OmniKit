@@ -45,6 +45,7 @@ jobs:
       # 安裝前檢查的判斷規則（假的偵測結果）與 doctor
       - run: pwsh -NoProfile -File engine/scripts/preflight.ps1 -SelfTest
       - run: uv run engine/scripts/doctor.py --selftest
+      - run: uv run engine/scripts/t3_privacy.py --selftest
       # 開新對話提醒的自我測試
       - run: uv run engine/scripts/session_nudge.py --selftest
       - run: uv run engine/scripts/tips.py --selftest
