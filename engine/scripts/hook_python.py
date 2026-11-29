@@ -198,9 +198,10 @@ def _ps(s: str) -> str:
 
 
 def pwsh_command(py: str, uv: str, script: str) -> str:
-    """Codex 在 Windows 用 `pwsh -NoProfile -Command` 跑：直譯器不在就退回 uv run；最後把結束碼原樣傳出去。"""
+    """Codex 在 Windows 用 `pwsh -NoProfile -Command` 跑：直譯器不在就退回 uv run；最後把結束碼原樣傳出去。
+    用 .NET 的 File.Exists 檢查，不用 Test-Path：Test-Path 會讓 pwsh 自動載入模組，每次多約 140 ms（hook_bench 實測）。"""
     flags = " ".join(FLAGS)
-    return (f"if (Test-Path -LiteralPath {_ps(py)}) {{ & {_ps(py)} {flags} -c {_ps(LAUNCH)} {_ps(script)} }} "
+    return (f"if ([System.IO.File]::Exists({_ps(py)})) {{ & {_ps(py)} {flags} -c {_ps(LAUNCH)} {_ps(script)} }} "
             f"else {{ & {_ps(uv)} run --quiet --script {_ps(script)} }}; exit $LASTEXITCODE")
 
 
@@ -219,7 +220,7 @@ def sh_command(py: str, uv: str, script: str) -> str:
             f"else exec {q(uv)} run --quiet --script {q(script)}; fi")
 
 
-_PWSH_PY = re.compile(r"^if \(Test-Path -LiteralPath '((?:[^']|'')+)'\)")
+_PWSH_PY = re.compile(r"^if \(\[System\.IO\.File\]::Exists\('((?:[^']|'')+)'\)\)")
 _CMD_PY = re.compile(r'^if exist "([^"]+)" \(call ')
 _SH_PY = re.compile(r"^if \[ -x ('[^']*'|\S+) \]")
 
@@ -327,7 +328,7 @@ def selftest() -> int:
        "command": py, "args": ["-S", "-P", "-c", LAUNCH, s], "timeout": 15} and not set("'\"$%^&|<>") & set(LAUNCH))
     pc, cc, sc = pwsh_command(py, uv, s), cmd_command(py, uv, s), sh_command(py, uv, s)
     ok("pwsh／cmd／sh 指令都先檢查直譯器、退回 uv run，讀得回直譯器路徑",
-       "Test-Path" in pc and "run --quiet --script" in pc and pc.endswith("exit $LASTEXITCODE")
+       "File]::Exists(" in pc and "run --quiet --script" in pc and pc.endswith("exit $LASTEXITCODE")
        and cc.startswith('if exist "') and "run --quiet --script" in cc
        and sc.startswith("if [ -x ") and "run --quiet --script" in sc
        and direct_python(pc) == py and direct_python("& " + pc) == py and direct_python(cc) == py and direct_python(sc) == py
