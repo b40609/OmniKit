@@ -136,8 +136,9 @@ MAKERS = {"cmd": hp.cmd_command, "pwsh": hp.pwsh_command, "sh": hp.sh_command}
 
 
 @pytest.mark.parametrize("kind", SHELLS)
-def test_shell_form_runs_interpreter_directly(kind):
-    r = shell_run(MAKERS[kind](PY, UV or "uv", HARNESS), kind)
+def test_shell_form_runs_interpreter_directly(kind, tmp_path):
+    """uv 給不存在的路徑：只有真的走直譯器那條才擋得下來（退回 uv run 會失敗、不印 deny）。"""
+    r = shell_run(MAKERS[kind](PY, (tmp_path / "no-such-uv").as_posix(), HARNESS), kind)
     assert r.returncode == 0 and denied(r.stdout), r.stderr[-400:]
 
 

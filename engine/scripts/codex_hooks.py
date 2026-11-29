@@ -13,7 +13,7 @@
 
 Codex 在 Windows 上用 `pwsh -NoProfile -Command <command>` 跑 hook，所以指令前面要加 PowerShell 的 `&`。
 2026-11-29 起腳本只用標準函式庫時改用直譯器絕對路徑直接跑（見 hook_python.py）：Windows 寫成 pwsh 的
-`if (Test-Path <直譯器>) { & <直譯器> -S <腳本> } else { & <uv> run … }`，其他平台寫成 sh 的 `if [ -x … ]`，
+`if ([System.IO.File]::Exists(<直譯器>)) { & <直譯器> -S -P -c <啟動碼> <腳本> } else { & <uv> run … }`，其他平台寫成 sh 的 `if [ -x … ]`，
 直譯器之後被移除也會自動退回 uv run，不會讓 hook 壞掉。
 Codex 的新 hook 或改過的 hook 要使用者信任後才會執行（CLI 輸入 /hooks，桌面版在設定的 Hooks），
 這裡不代為信任。安裝紀錄的 codex_hooks 記加了哪幾支；--uninstall 只移除紀錄裡有的。
@@ -80,7 +80,7 @@ def script_of(command: str) -> str | None:
     tok = m[1]
     if tok.startswith('"'):
         return tok[1:-1]
-    if command.lstrip("& ").startswith("if (Test-Path"):
+    if command.removeprefix("& ").startswith("if ([System.IO.File]::Exists("):
         return tok[1:-1].replace("''", "'")
     return shlex.split(tok)[0]
 
