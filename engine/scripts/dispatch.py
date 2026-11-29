@@ -413,14 +413,18 @@ def check(pol, mine=None):
                 errors.append("個人層 effort_overrides 要是對照表（{模型類別或級別: 思考程度}）")
             else:
                 for k, th in overrides.items():
-                    if k not in classes and k not in levels:
+                    # 鍵可以是「模型類別」「級別」或「級別.模型類別」（effective_thinking 依序查 級別.類別 → 級別 → 類別）
+                    lvl, cname = str(k).split(".", 1) if "." in str(k) else (None, k)
+                    if lvl is not None and (lvl not in levels or cname not in classes):
+                        errors.append(f"個人層 effort_overrides 的鍵要是「級別.模型類別」：{k}")
+                    elif lvl is None and k not in classes and k not in levels:
                         errors.append(f"個人層 effort_overrides 的鍵不是模型類別也不是級別：{k}")
                     elif th not in THINKING:
                         errors.append(f"個人層 effort_overrides.{k} 要是 {THINKING} 之一：{th}")
-                    elif k in classes:
-                        if THINKING.index(th) > THINKING.index(classes[k].get("max_thinking", "max")):
-                            errors.append(f"個人層 effort_overrides.{k} 超過上限 {classes[k].get('max_thinking')}：{th}")
-                        elif th in (classes[k].get("forbid_thinking") or []):
+                    elif cname in classes:
+                        if THINKING.index(th) > THINKING.index(classes[cname].get("max_thinking", "max")):
+                            errors.append(f"個人層 effort_overrides.{k} 超過上限 {classes[cname].get('max_thinking')}：{th}")
+                        elif th in (classes[cname].get("forbid_thinking") or []):
                             errors.append(f"個人層 effort_overrides.{k} 禁用 {th}")
         import account_pool
         for key, allowed in (("thinking_preference", account_pool.THINKING_PREFS),
@@ -2801,6 +2805,13 @@ def selftest():
        [o for o in ov_t["verify"]["options"] if o["class"] == "claude-opus"][0]["thinking"] == "medium"
        and [o for o in ov_t["verify"]["options"] if o["class"] == "claude-opus"][0]["thinking_why"] == "effort_overrides: claude-opus"
        and any("effort_overrides" in e for e in check(pol, {"effort_overrides": {"gemini-pro": "low"}})))
+    lv_t = resolved(pol, {**sample, "effort_overrides": {"high.claude-opus": "xhigh"}}, "claude")
+    ok("effort_overrides 的「級別.模型類別」鍵只覆寫該級別，check 接受合法鍵、擋下不存在的級別與越過上限",
+       all(o["thinking"] == "xhigh" for o in lv_t["high"]["options"] if o["class"] == "claude-opus")
+       and any(o["class"] == "claude-opus" and o["thinking"] == "medium" for o in lv_t["medium"]["options"])
+       and not any("effort_overrides" in e for e in check(pol, {"effort_overrides": {"high.claude-opus": "xhigh"}}))
+       and any("effort_overrides" in e for e in check(pol, {"effort_overrides": {"nope.claude-opus": "xhigh"}}))
+       and any("effort_overrides" in e for e in check(pol, {"effort_overrides": {"high.gemini-carbon": "xhigh"}})))
     econ = resolved(pol, {**sample, "thinking_preference": "economy"}, "claude")
     ok("thinking_preference: economy 降一般任務一檔（Neon/Hydrogen xhigh→high、Sonnet medium→low），但絕不把 Gemini 降到禁用的 medium／low",
        [o for o in econ["medium"]["options"] if o["class"] == "gemini-pro"][0]["thinking"] == "high"
