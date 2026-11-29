@@ -164,6 +164,7 @@ def test_make_record_scope_capped_unverified_and_infra_mapping():
         ("rate_limit", "rate_limit"),
         ("model_forbidden", "model_unavailable"),
         ("auth_expired", "auth"),
+        ("tos_banned", "account_suspended"),
         ("timeout_15min", "harness_timeout"),
         ("other", "harness_tooling"),
     ]
@@ -1030,3 +1031,28 @@ def test_p2_edge_cases_resilience_and_counterexamples(isolated_state: Path):
 
 
 
+
+
+def test_infra_account_suspended_cli(isolated_state: Path, capsys: pytest.CaptureFixture[str]):
+    # Antigravity 停權即全停：--infra account_suspended 要收；--error tos_banned 自動記成 account_suspended
+    assert "account_suspended" in dispatch.INFRA_ISSUES
+    rc = dispatch.main([
+        "log", "--task", "docs", "--class", "gemini-fast", "--thinking", "xhigh",
+        "--verdict", "fail", "--infra", "account_suspended",
+    ])
+    assert rc == 0
+    logged = json.loads(capsys.readouterr().out.strip().splitlines()[0])
+    assert logged["infra_issue"] == "account_suspended"
+    assert logged["model_ok"] is None
+    assert POL["account_suspension"]["infra_issue"] in dispatch.INFRA_ISSUES
+
+
+def test_personal_forbid_thinking_is_opt_in():
+    # 共用層不禁用 Gemini 的 medium；個人層宣告才擋
+    assert not POL["model_classes"]["gemini-pro"].get("forbid_thinking")
+    assert dispatch.agy_model(POL, "gemini-pro", "medium", {}) == "gemini-4-neon-medium"
+    with pytest.raises(SystemExit):
+        dispatch.agy_model(POL, "gemini-pro", "medium", {"forbid_thinking": {"gemini": ["low", "medium"]}})
+    assert dispatch.check(POL, {"effort_overrides": {"gemini-fast": "medium"}}) == []
+    assert any("禁用 medium" in e for e in dispatch.check(
+        POL, {"effort_overrides": {"gemini-fast": "medium"}, "forbid_thinking": {"gemini": ["low", "medium"]}}))

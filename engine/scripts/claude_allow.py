@@ -26,6 +26,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import edition
+import hook_python
 import profiles
 import statedir
 from fsretry import flaky, retry
@@ -46,6 +47,9 @@ MATCHERS = {("PreToolUse", HARNESS): "Bash|PowerShell|Read|Grep|Edit|Write|Multi
 HOOK_NAMES = {NUDGE: "開新對話提醒", WATCH: "設定目錄檢查", CLAIM: "說做不到查證", T3W: "T3 MCP 斷線防護",
               HARNESS: "確定性護欄", DONE: "完工宣稱檢查"}
 SCRIPTS = list(dict.fromkeys(script for _, script, _ in HOOKS))
+# 這些事件的 hook 直接用直譯器跑（exec form，見 hook_python.py）；SessionStart 照舊走 uv run：
+# home_watch 要在直譯器被移除時還能跑起來，在背景重跑 sync 修好其他 hook
+DIRECT_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Stop", "SubagentStop"})
 STATUSLINE_SCRIPT = "dispatch.py"
 GRANT = "uv run engine/scripts/sync.py approvals --grant <名稱>"
 LATEST = "Claude 的權限規則、hook 與狀態列已是最新。"
@@ -112,7 +116,8 @@ def optout_deny_rules(state: Path | None = None) -> list[str]:
 
 
 def is_ours(hook: dict, script: str) -> bool:
-    return script in hook.get("command", "")
+    args = hook.get("args")
+    return script in hook.get("command", "") or (isinstance(args, list) and any(script in str(a) for a in args))
 
 
 def is_nudge(hook: dict) -> bool:
@@ -122,7 +127,26 @@ def is_nudge(hook: dict) -> bool:
 def hook_command(script: str, scripts_root: Path | None = None) -> str:
     uv = Path(os.environ.get("UV") or shutil.which("uv") or "uv").as_posix()
     sroot = scripts_root or (ROOT / "engine" / "scripts")
-    return f'"{uv}" run --quiet --script "{(sroot / script).as_posix()}"'
+    return hook_python.uv_command(uv, (sroot / script).as_posix())
+
+
+def hook_entry(event: str, script: str, timeout: int, scripts_root: Path | None = None,
+               exec_form: bool | None = None) -> dict:
+    """Claude Code 的一個 hook 項目。能直接跑就用 exec form（直譯器絕對路徑＋args，不經 shell、不經 uv run），
+    否則照舊 `uv run --script`。exec_form=None 時看這台 claude 的版本（2.1.139 起支援）。"""
+    sroot = scripts_root or (ROOT / "engine" / "scripts")
+    path = sroot / script
+    if event in DIRECT_EVENTS:
+        if exec_form is None:
+            exec_form = hook_python.claude_exec_ok()
+        py = hook_python.python_for(path) if exec_form else None
+        if py:
+            return hook_python.claude_entry(py, path.as_posix(), timeout)
+    return {"type": "command", "command": hook_command(script, scripts_root=scripts_root), "timeout": timeout}
+
+
+def same_hook(a: dict, b: dict) -> bool:
+    return a.get("command") == b.get("command") and (a.get("args") or None) == (b.get("args") or None)
 
 
 def nudge_command() -> str:
@@ -189,26 +213,31 @@ def remove_statusline(settings: dict, entry: dict | None = None) -> bool:
     return True
 
 
-def add_hook(settings: dict, event: str, script: str, timeout: int, scripts_root: Path | None = None) -> bool:
-    command = hook_command(script, scripts_root=scripts_root)
+def add_hook(settings: dict, event: str, script: str, timeout: int, scripts_root: Path | None = None,
+             exec_form: bool | None = None) -> bool:
+    want = hook_entry(event, script, timeout, scripts_root=scripts_root, exec_form=exec_form)
     groups = settings.setdefault("hooks", {}).setdefault(event, [])
     ours = [h for group in groups for h in group.get("hooks", []) if is_ours(h, script)]
-    if ours and all(h["command"] == command for h in ours):
+    if ours and all(same_hook(h, want) for h in ours):
         return False
     for h in ours:
-        h["command"] = command
+        h["command"] = want["command"]
+        if "args" in want:
+            h["args"] = list(want["args"])
+        else:
+            h.pop("args", None)
     if not ours:
-        group = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+        group = {"hooks": [dict(want)]}
         if MATCHERS.get((event, script)):
             group = {"matcher": MATCHERS[(event, script)], **group}
         groups.append(group)
     return True
 
 
-def add_hooks(settings: dict, scripts_root: Path | None = None) -> bool:
+def add_hooks(settings: dict, scripts_root: Path | None = None, exec_form: bool | None = None) -> bool:
     changed = False
     for event, script, timeout in HOOKS:
-        changed = add_hook(settings, event, script, timeout, scripts_root=scripts_root) or changed
+        changed = add_hook(settings, event, script, timeout, scripts_root=scripts_root, exec_form=exec_form) or changed
     return changed
 
 

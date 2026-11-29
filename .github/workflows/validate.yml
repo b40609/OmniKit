@@ -45,6 +45,7 @@ jobs:
       # 安裝前檢查的判斷規則（假的偵測結果）與 doctor
       - run: pwsh -NoProfile -File engine/scripts/preflight.ps1 -SelfTest
       - run: uv run engine/scripts/doctor.py --selftest
+      - run: uv run engine/scripts/t3_privacy.py --selftest
       # 開新對話提醒的自我測試
       - run: uv run engine/scripts/session_nudge.py --selftest
       - run: uv run engine/scripts/tips.py --selftest
@@ -56,6 +57,9 @@ jobs:
       - run: uv run engine/scripts/claude_allow.py --selftest
       # 確定性護欄 hook：擋 --no-verify、機密檔不進對話、門禁設定不准偷關、改 .py 後 ruff 回饋（只回報新增問題）、Stop 不無限迴圈
       - run: uv run engine/scripts/harness_hooks.py --selftest
+      # hook 直接用直譯器跑、不經 uv run（Claude exec form、Codex pwsh／sh、Antigravity cmd／sh 都退回 uv run）與延遲量測工具
+      - run: uv run engine/scripts/hook_python.py --selftest
+      - run: uv run engine/scripts/hook_bench.py --selftest
       # 規則分層（安全底線 + 分派共用層 + profile）的自我測試
       - run: uv run engine/scripts/profiles.py --selftest
       # 子任務分派：兩層政策的檢查、委派紀錄、Sonnet 試行的判定、本週 Claude 用量的快照

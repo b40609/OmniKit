@@ -24,7 +24,9 @@
    - 比對每個實例的 AGENTS.md、GEMINI.md、config/skills.json 與 ~/.gemini 本尊位元組是否一致：不同但等於 T3 的
      .t3-rule-copies.json 記錄判 WARN（下次啟動會刷新，sync 也會代刷）；也不等於記錄判 FAIL「T3 同步已卡住」；
    - 每個實例的 config/plugins/omnikit/hooks.json 已就位。
-4. SKILL.md 與 MCP 規範檢查：SKILL.md 交給 validate.check_skills（Skill Linter 硬規則 SKL-001 到 SKL-008，軟警告只計數）；
+4. T3 隱私（選配，只顯示不改；T3 資料夾不存在就不顯示）：T3 遙測是否已關、每個 Claude 實例的 usageAccess、
+   agentFeedback.mode；沒關的列出一行套用指令（engine/scripts/t3_privacy.py apply --yes），由使用者自己決定要不要跑。
+5. SKILL.md 與 MCP 規範檢查：SKILL.md 交給 validate.check_skills（Skill Linter 硬規則 SKL-001 到 SKL-008，軟警告只計數）；
    servers.yaml 的 env 不得寫死密鑰值；同步器與 doctor 原始碼零遞迴刪除。
 
 用法：uv run engine/scripts/doctor.py [--preflight] [--json] [--no-lists]
@@ -52,6 +54,7 @@ import edition
 import homes
 import profiles
 import sync
+import t3_privacy
 
 OK, WARN, FAIL, UNKNOWN = "ok", "warn", "fail", "unknown"
 MARK = {OK: "✓", WARN: "！", FAIL: "✗", UNKNOWN: "？"}
@@ -513,6 +516,13 @@ def check_t3_settlement_guard(home: Path, now: datetime | None = None) -> list[d
     return out
 
 
+def check_t3_privacy(home: Path) -> list[dict]:
+    """T3 隱私（選配）：只顯示現況與一行套用指令，不改任何東西。隔離家目錄時不讀真環境變數與登錄檔。"""
+    if home == homes.HOME:
+        return t3_privacy.check(home)
+    return t3_privacy.check(home, environ={}, layers={"程序": {}, "使用者": None})
+
+
 def check_hook_e2e_and_python(env: sync.Env, repo: Path) -> list[dict]:
     """對 harness_hooks.py 實跑餵入三種方言確認拿到 deny，並檢查實際裝入 hook 的執行檔路徑存在且非 Store stub。"""
     out = []
@@ -702,6 +712,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_permissions_and_hooks(env, agents, claude_dirs, codex_dirs)
     rows += check_t3_health(env.home, agents)
     rows += check_t3_settlement_guard(env.home)
+    rows += check_t3_privacy(env.home)
     rows += check_hook_e2e_and_python(env, sync.ROOT)
     rows += check_repo_invariants(sync.resolve_real_repo(env.repo, env.state))
     rows += check_tripwire_stats(env.state)
@@ -880,6 +891,18 @@ def selftest() -> int:
         rows_over = collect(env, lists=False, environ={})
         check("常駐預算棘輪超標時 doctor 精準判為 FAIL",
               any(r["item"] == "常駐預算棘輪" and r["status"] == FAIL for r in rows_over))
+
+        # T3 隱私（選配）：沒有 T3 資料夾不顯示；有的話列出 usageAccess 與一行套用指令，不改檔
+        check("沒有 T3 資料夾時不顯示 T3 隱私列", check_t3_privacy(base / "home-without-t3") == [])
+        t3s = home / ".t3" / "userdata" / "settings.json"
+        t3s.parent.mkdir(parents=True, exist_ok=True)
+        t3_text = '{\n  "providerInstances": {\n    "claudeAgent": {\n      "driver": "claudeAgent",\n      "usageAccess": "allowed"\n    }\n  }\n}\n'
+        t3s.write_text(t3_text, encoding="utf-8")
+        priv = [r for r in check_t3_privacy(home) if r["area"] == "T3 隱私"]
+        check("有 T3 資料夾時列出 usageAccess 現況與套用指令（選配未套用不算警告）、且不改 settings.json",
+              any("usageAccess" in r["item"] and r["status"] == OK and r["applied"] is False
+                  and "t3_privacy.py apply --yes" in r["detail"] for r in priv)
+              and t3s.read_text(encoding="utf-8") == t3_text)
 
     failed = [n for n, ok in checks if not ok]
     for name, ok in checks:

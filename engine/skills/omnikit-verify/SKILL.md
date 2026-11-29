@@ -17,6 +17,7 @@ description: 防假完工真機驗收：在宣告完成前抓出假綠燈（.ski
 uv run ~/.omnikit/current/engine/scripts/wiring_audit.py --project "<目前專案絕對路徑>"
 ```
 - 發現偷加 `.skip`／`xit`／`@pytest.mark.skip`、CI `|| true`、斷頭腳本或未解衝突標記時，**當場修好程式碼與測試**，嚴禁刪除測試混過去。
+- 印出「淨刪 N 個測試定義或斷言」警告（不影響結束碼）時，逐檔確認是不是重構誤刪；確定是正當退役，就在 commit 訊息寫 `tests-removed: <理由>`（還沒 commit 時設環境變數 `OMNIKIT_TESTS_REMOVED=<理由>`）。
 
 ### 2. 真實無 Mock 啟動（Walking Skeleton）
 - **後端／API／CLI／安裝腳本**：在真實環境（或乾淨暫存目錄，不用 `-WhatIf` 乾跑代替）實際啟動服務或執行完整指令，確認結束碼為 0、健康檢查回應正常、無未捕獲例外。

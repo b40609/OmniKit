@@ -57,6 +57,7 @@ import claude_allow
 import codex_hooks
 import edition
 import homes
+import hook_python
 import profiles
 import statedir
 import t3_acp
@@ -581,15 +582,22 @@ def _normalize_cmd_exe_case(cmd_str: str) -> str:
     return f"{head} {parts[1]}" if len(parts) > 1 else head
 
 
-def claude_plugin_payloads(target_root: Path, servers: dict[str, dict]) -> tuple[str, dict, dict]:
-    """回傳（帶內容雜湊的 SemVer 版本號, hooks 物件, mcpServers 物件），確保指令或路徑變動時更新 Claude 快取。"""
+def claude_plugin_payloads(target_root: Path, servers: dict[str, dict],
+                           exec_form: bool | None = None) -> tuple[str, dict, dict]:
+    """回傳（帶內容雜湊的 SemVer 版本號, hooks 物件, mcpServers 物件），確保指令或路徑變動時更新 Claude 快取。
+    exec_form=None 時看這台 claude 的版本決定 hook 要不要直接用直譯器跑（見 hook_python.py）。"""
     scripts_root = target_root / "engine" / "scripts"
     hooks_obj: dict[str, list] = {}
     sig_hooks: dict[str, list] = {}
     for event, script, timeout in claude_allow.HOOKS:
-        cmd = claude_allow.hook_command(script, scripts_root=scripts_root)
-        group: dict = {"hooks": [{"type": "command", "command": cmd, "timeout": timeout}]}
-        sig_group: dict = {"hooks": [{"type": "command", "command": _normalize_cmd_exe_case(cmd), "timeout": timeout}]}
+        entry = claude_allow.hook_entry(event, script, timeout, scripts_root=scripts_root, exec_form=exec_form)
+        sig_entry = dict(entry)
+        if "args" in entry:  # exec form：直譯器路徑大小寫在 Windows 不影響
+            sig_entry["command"] = os.path.normcase(entry["command"]) if os.name == "nt" else entry["command"]
+        else:
+            sig_entry["command"] = _normalize_cmd_exe_case(entry["command"])
+        group: dict = {"hooks": [entry]}
+        sig_group: dict = {"hooks": [sig_entry]}
         if claude_allow.MATCHERS.get((event, script)):
             m_val = claude_allow.MATCHERS[(event, script)]
             group = {"matcher": m_val, **group}
@@ -937,15 +945,23 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
     return diffs
 
 
+def agy_hook_command(script: Path) -> str:
+    """Antigravity 的 hook 指令（Windows 用 cmd /c 跑，其他平台用 sh）：能直接跑就用直譯器絕對路徑，
+    指令裡先檢查直譯器還在不在，不在就退回 uv run（fail-open）；不能直接跑就照舊 uv run。"""
+    uv = Path(os.environ.get("UV") or shutil.which("uv") or "uv").as_posix()
+    path = script.as_posix()
+    py = hook_python.python_for(script)
+    if py:
+        return hook_python.cmd_command(py, uv, path) if os.name == "nt" else hook_python.sh_command(py, uv, path)
+    prefix = "call " if os.name == "nt" else ""
+    return f"{prefix}{hook_python.uv_command(uv, path)}"
+
+
 def write_agy_thin_plugin(plugin_dir: Path, target_root: Path, servers: dict[str, dict], check_only: bool = False) -> list[str]:
     """在 config/plugins/omnikit/ 寫入 3 個薄宣告 JSON（指令加 call 前綴避開 Windows cmd /c 雙引號剝除問題）。"""
     diffs = []
-    uv = Path(os.environ.get("UV") or shutil.which("uv") or "uv").as_posix()
-    harness = (target_root / "engine" / "scripts" / "harness_hooks.py").as_posix()
-    done = (target_root / "engine" / "scripts" / "done_check.py").as_posix()
-    prefix = "call " if os.name == "nt" else ""
-    hcmd = f'{prefix}"{uv}" run --quiet --script "{harness}"'
-    dcmd = f'{prefix}"{uv}" run --quiet --script "{done}"'
+    hcmd = agy_hook_command(target_root / "engine" / "scripts" / "harness_hooks.py")
+    dcmd = agy_hook_command(target_root / "engine" / "scripts" / "done_check.py")
     files = {
         "plugin.json": {"name": "omnikit", "version": PLUGIN_BASE_VERSION},
         "hooks.json": {
