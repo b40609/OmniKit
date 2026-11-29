@@ -1,0 +1,21 @@
+id: stitch-skills
+name: stitch-skills（Google Labs）
+kind: collection
+slots:
+- frontend-design
+status: assess
+ring: assess
+url: https://github.com/google-labs-code/stitch-skills
+works_with:
+- claude
+- codex
+- antigravity
+trust: community
+context_cost: 0
+decided_at: '2026-11-29'
+reason: 一手查證（2026-11-29 gh api：★13,941，Apache-2.0，v1.0（2026-05-18），最後 push 2026-11-28）：16 個 skill 分 stitch-design、stitch-build、stitch-utilities 三個 plugin；除 site-md 外，allowed-tools 都列 Stitch MCP（stitch*:* 或 StitchMCP），主流程要 Google 帳號登入 Stitch 雲端服務。前端設計槽位由 impeccable 試用到 2026-12-11，impeccable 已能讀寫 DESIGN.md，這次不導入。
+sources:
+- OmniKeep 2026-11-29 收錄（google-labs-code/stitch-skills）
+- data/evals/2026-11-18-tool-reeval/design-research.md:85（11-18 首次列入，當時 ★10,263）
+notes: 反例：(1) 雲端綁定：react-components、generate-design、design-md、taste-design 的 frontmatter 都列 Stitch MCP，不開 Stitch 帳號就跑不完；extract-design-md 抽 DESIGN.md 本身只讀原始碼，推回 Stitch 才轉交 manage-design-system 走 MCP（SKILL.md:427-429）；(2) 名稱不合規：extract-design-md、react-components、generate-design 的 name 是 stitch::…，違反我方 SKL-002（engine/scripts/validate.py:696，name 要等於資料夾名且為 kebab-case），README 也寫 OpenCode 要改名才能載入；(3) extract-design-md 有 469 行，接近 SKL-003 的 500 行上限；(4) 和 impeccable 的 DESIGN.md 流程重疊，個人規則寫明不讓 agent 自挑設計 skill。改判條件：2026-12-11 impeccable 試用結算若顯示「從既有程式碼反推 DESIGN.md」做不好，就拿 extract-design-md 在 brand 或 OmniKeep 前端做一次對照；或使用者開始用 Google Stitch 出設計稿時，再評 stitch-build 一組。
+added: '2026-11-29'
