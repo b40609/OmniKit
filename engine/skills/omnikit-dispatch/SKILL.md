@@ -20,6 +20,7 @@ uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別>
 - `--track`：記一筆 pending 並印 `brief_id`，收尾用 `log --from-brief` 自動帶欄位與耗時；搭配 `--author-class` 時追蹤的是該審查路由（含 `role=reviewer`；無可派審查者則報錯不寫 pending）。
 - 照主路由派；印了「條件」先確認成立，不成立或派不出去才用備援。brief 沒列的模型不要自己派（Fable 5.2 這類選配類別要 profile 的 `dispatch.md` 宣告才會出現）。
 - 任務說明必須寫明級別與思考程度（Claude 寫 `effort`，Gemini／Antigravity 寫 `thought_level`），不沿用主線設定、不靠預設值。
+- 新開調研、新閘門、新規則類的任務，說明另寫一行「這會改變哪個可量的結果、怎麼量」；寫不出來就不派，列給使用者決定要不要記進 NOW.md 的「定了不做」。
 - 要看整張表、每個選項跳過的原因、帳號與額度時才跑 `uv run scripts/run.py show`；讀法在 `references/accounts.md`。
 - 重大架構盲審（`architecture`）與工具評測子對話必須隔離跨對話記憶注入，做法在 `references/channels.md` 的「記憶隔離」。
 
