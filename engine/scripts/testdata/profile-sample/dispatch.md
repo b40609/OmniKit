@@ -7,6 +7,8 @@ visibility: visible
 thinking_preference: max_available
 on_exhausted: prompt_manual_switch
 exclude_models: [gemini-3.8-flash, gpt-oss-120b, gemini-4-argon, claude-haiku-5-5]
+# 個人層自訂禁用檔位（共用層不禁用）：鍵是模型類別，或家族鍵 gemini（所有 gemini- 開頭的類別）
+forbid_thinking: {gemini: [low, medium]}
 
 instances:
   # claude-fable 只宣告在 claudeAgent；claudeAgent_claude_b 有存取到期日（測燒額度與到期判斷）
