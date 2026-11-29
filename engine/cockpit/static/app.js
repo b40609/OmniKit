@@ -44,6 +44,10 @@
     active: "執行中",
     parked: "已停泊",
   };
+
+  function formatHabitHint(n) {
+    return n > 5 ? `已勾選 ${n} 項（重疊語意會自動合併精簡；建議聚焦最常踩雷的 3～5 項，遵循率最高）` : "";
+  }
   const SLOPE_LABEL = { uphill: "上坡探索中", downhill: "下坡純執行" };
   const STATUS_LABELS = {
     default: "預設",
@@ -362,6 +366,7 @@
             <span>${esc(h.label)}</span>
           </label>`;
       }).join("");
+      const wizHabitHint = formatHabitHint(d.pains.size);
 
       const quickTools = (boot.workbench?.items || []).filter((it) => it.layer === "L1" || it.layer === "L2" || it.status === "default");
       const quickToolsHtml = quickTools.map((it) => {
@@ -445,6 +450,7 @@
             </div>
           </div>
           <div class="habit-grid">${habitsHtml}</div>
+          <div id="wiz-habit-hint" class="muted-sm" style="margin-top:8px;${wizHabitHint ? "" : "display:none;"}">${esc(wizHabitHint)}</div>
           <div class="inline-options">
             <label class="opt-group">
               <span>回覆語言與詳略</span>
@@ -1611,6 +1617,7 @@
           </div>
         </div>
         <div class="habit-grid">${habitsHtml}</div>
+        <div id="set-habit-hint" class="muted-sm" style="margin-top:8px;${curPains.size > 5 ? "" : "display:none;"}">${esc(formatHabitHint(curPains.size))}</div>
         <div class="inline-options">
           <label class="opt-group">
             <span>回覆語言與詳略</span>
@@ -2488,6 +2495,12 @@
         if (hab.checked) state.setupDraft.pains.add(hab.dataset.wizardHabit);
         else state.setupDraft.pains.delete(hab.dataset.wizardHabit);
         hab.closest(".habit-item")?.classList.toggle("is-checked", hab.checked);
+        const hintEl = $("#wiz-habit-hint");
+        if (hintEl) {
+          const msg = formatHabitHint(state.setupDraft.pains.size);
+          hintEl.textContent = msg;
+          hintEl.style.display = msg ? "" : "none";
+        }
         return;
       }
       const cand = e.target.closest("[data-wizard-cand]");
@@ -2506,6 +2519,18 @@
     });
 
     // 設定頁互動
+    $("#settings-page-root").addEventListener("change", (e) => {
+      if (e.target.matches('input[name="pain"]')) {
+        e.target.closest(".habit-item")?.classList.toggle("is-checked", e.target.checked);
+        const hintEl = $("#set-habit-hint");
+        if (hintEl) {
+          const msg = formatHabitHint($$('#form-profile-habits input[name="pain"]:checked').length);
+          hintEl.textContent = msg;
+          hintEl.style.display = msg ? "" : "none";
+        }
+      }
+    });
+
     $("#settings-page-root").addEventListener("click", async (e) => {
       if (e.target.closest("#btn-page-theme")) {
         toggleTheme();

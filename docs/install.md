@@ -18,7 +18,8 @@
 
 > **給幫忙安裝的 agent：**
 > 1. 若本機已存在舊的 OmniKit 資料夾，**務必先執行 `git fetch --tags --force` 並 `git checkout <最新穩定 tag>`**（或重新 clone 到 `$env:USERPROFILE\OmniKit`）再跑 `install.ps1`，切勿直接沿用過期副本。
-> 2. 第 2 步裝完、`install.ps1` 印出「下一步」之後，若在無頭環境或使用者偏好對話設定，直接讀 `engine/skills/omnikit-setup/SKILL.md` 在同一段對話接著做設定訪談並給新手導覽。
+> 2. 使用者已明確要求安裝或升級時，先跑 `install.ps1 -WhatIf` 確認安裝前檢查全過且無異常覆寫後，**同一輪直接接著執行 `install.ps1`** 啟動本機控制面板，不必在 `-WhatIf` 預覽後空停一輪讓使用者以為跳過了初次設定。
+> 3. 裝完印出「下一步」後，先告訴使用者本機控制面板已開啟（可一鍵勾選套用）；若在無頭環境或使用者想在對話內設定，直接讀 `engine/skills/omnikit-setup/SKILL.md` 在同一段對話接著做設定訪談並給新手導覽。
 
 1. **Clone。** 放在之後不會搬動的淺層路徑（如 `$env:USERPROFILE\OmniKit`，避免 Windows 預設長路徑上限）：規則與 skills 會連到這個資料夾。建議直接指定最新穩定發行 tag（若直接 clone 預設分支，`install.ps1` 偵測到 `v*` 發行 tag 時也會自動切過去）：
 
