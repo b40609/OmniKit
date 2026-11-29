@@ -13,6 +13,9 @@
    - 掃描活躍文件、SKILL.md、PowerShell/Shell 腳本與 GitHub Actions 引用的腳本與技能路徑是否真實存在。
 2. 反假綠燈作弊（Anti-Fake-Green）：
    - 掃描 git diff 新增行是否偷加 .skip / xit / @pytest.mark.skip / @unittest.skip 或 CI `|| true` 繞過失敗。
+   - 淨刪測試警告（只警告、不擋：不影響 ok 與 exit code，沒有 strict 模式）：同一檔案 diff 裡刪掉的測試定義與斷言
+     （Python `def test_`、`assert`；JS／TS `it(`、`test(`、`expect(`）多於新增的就列出檔名與淨減數；
+     掃描範圍內的 commit 訊息有 `tests-removed: <理由>`，或環境變數 OMNIKIT_TESTS_REMOVED=<理由> 就放行。
 3. 支援 `--project <任意專案路徑>`：供所有裝了 OmniKit 的外部用戶透過 `omnikit-verify`（`/ok 驗收`）檢查自己的專案。
 
 用法：
@@ -49,6 +52,21 @@ FAKE_GREEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 CI_SWALLOW_RE = re.compile(r"(?:\|\|\s*true\b|^\s*continue-on-error\s*:\s*true\b)")
 TEST_FILE_RE = re.compile(r"(?:^test_|_test\.py$|\.(?:test|spec)\.[A-Za-z0-9]+$)", re.IGNORECASE)
 
+# 淨刪測試偵測：重構時連 corner case 的回歸測試一起刪掉，新增行掃描看不到（數字黑魔法影片 5 對照報告 5.3 節 B）
+PY_TEST_ITEM_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^\s*(?:async\s+)?def\s+test_?\w*\s*\("),
+    re.compile(r"^\s*assert\b"),
+    re.compile(r"\bself\.assert[A-Z]\w*\s*\("),
+)
+JS_TEST_ITEM_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"(?<![\w.$])(?:it|test)\s*\("),  # 排除 regex.test(…)、submit(…) 這類
+    re.compile(r"(?<![\w.$])expect\s*\("),
+)
+PY_EXTS = (".py",)
+JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+TESTS_REMOVED_RE = re.compile(r"(?im)^\s*tests-removed\s*:\s*(\S.*)$")
+TESTS_REMOVED_ENV = "OMNIKIT_TESTS_REMOVED"
+
 OMNIKIT_PATH_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_./\\-])((?:engine/(?:scripts|skills|schema|cockpit)|scripts|\.githooks)/[A-Za-z0-9_./-]+)"
 )
@@ -84,6 +102,130 @@ def _run_git(cwd: Path, args: list[str]) -> tuple[int, str]:
         return 1, ""
 
 
+def collect_diff(project_dir: Path, *, staged_only: bool = False, base_ref: str | None = None) -> tuple[str, list[str]]:
+    """收集要稽核的 git diff（--unified=0）：staged、工作區對 HEAD、基準分支提交差異，或 commit 後的 HEAD~1..HEAD。
+    回傳 (diff 文字, 涵蓋的 commit 範圍)；commit 範圍給 `tests-removed:` 放行讀 commit 訊息用。"""
+    chunks: list[str] = []
+    ranges: list[str] = []
+    if staged_only:
+        rc, out = _run_git(project_dir, ["diff", "--cached", "--unified=0", "--", "."])
+        if rc == 0 and out.strip():
+            chunks.append(out)
+        return "\n".join(chunks), ranges
+
+    rc, out = _run_git(project_dir, ["diff", "HEAD", "--unified=0", "--", "."])
+    if rc != 0:
+        rc, out = _run_git(project_dir, ["diff", "--cached", "--unified=0", "--", "."])
+    if rc == 0 and out.strip():
+        chunks.append(out)
+
+    # 補齊 commit 後與 CI 乾淨 checkout 的變更範圍掃描（修 Fable P1-7）
+    resolved_base = base_ref
+    if not resolved_base:
+        gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
+        if gh_base:
+            rc_b, _ = _run_git(project_dir, ["rev-parse", "--verify", "-q", f"origin/{gh_base}"])
+            if rc_b == 0:
+                resolved_base = f"origin/{gh_base}"
+    if resolved_base:
+        rc_r, out_r = _run_git(project_dir, ["diff", f"{resolved_base}...HEAD", "--unified=0", "--", "."])
+        if rc_r == 0 and out_r.strip():
+            chunks.append(out_r)
+            ranges.append(f"{resolved_base}..HEAD")
+    elif not chunks:
+        rc_h, out_h = _run_git(project_dir, ["diff", "HEAD~1..HEAD", "--unified=0", "--", "."])
+        if rc_h == 0 and out_h.strip():
+            chunks.append(out_h)
+            ranges.append("HEAD~1..HEAD")
+    return "\n".join(chunks), ranges
+
+
+def _count_test_items(path: str, line: str) -> int:
+    """一行裡有幾個測試定義或斷言；不是 Python／JS／TS 檔、或是註解行就回 0。"""
+    stripped = line.strip()
+    if not stripped or stripped.startswith(("#", "//", "/*", "*")):
+        return 0
+    low = path.lower()
+    if low.endswith(PY_EXTS):
+        pats = PY_TEST_ITEM_RES
+    elif low.endswith(JS_EXTS):
+        pats = JS_TEST_ITEM_RES
+    else:
+        return 0
+    return sum(len(p.findall(line)) for p in pats)
+
+
+def tests_removed_allowance(project_dir: Path, ranges: list[str]) -> str | None:
+    """`tests-removed: <理由>` 放行：先看環境變數 OMNIKIT_TESTS_REMOVED，再看掃描範圍內的 commit 訊息。回傳理由或 None。"""
+    env_reason = os.environ.get(TESTS_REMOVED_ENV, "").strip()
+    if env_reason:
+        return env_reason
+    for rng in ranges:
+        rc, out = _run_git(project_dir, ["log", "--format=%B", rng])
+        if rc == 0:
+            m = TESTS_REMOVED_RE.search(out)
+            if m:
+                return m.group(1).strip()
+    return None
+
+
+def scan_removed_tests(
+    project_dir: Path,
+    *,
+    diff_text: str | None = None,
+    staged_only: bool = False,
+    base_ref: str | None = None,
+    allow_reason: str | None = None,
+) -> list[dict[str, Any]]:
+    """淨刪測試警告：同一檔案 diff 的刪除行（`-`，排除 `---`）比新增行多出的測試定義與斷言數 > 0 就列一則。
+    只回警告，呼叫端不把它算進 problems；有 `tests-removed:` 放行理由就回空清單。"""
+    ranges: list[str] = []
+    if diff_text is None:
+        diff_text, ranges = collect_diff(project_dir, staged_only=staged_only, base_ref=base_ref)
+    if not diff_text.strip():
+        return []
+    if allow_reason is None:
+        allow_reason = tests_removed_allowance(project_dir, ranges)
+    if allow_reason:
+        return []
+
+    removed: dict[str, int] = {}
+    added: dict[str, int] = {}
+    cur_file = ""
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("--- "):
+            # 刪整個檔時 +++ 是 /dev/null，檔名要從 --- a/ 這行拿
+            cur_file = raw_line[6:].strip() if raw_line.startswith("--- a/") else ""
+            continue
+        if raw_line.startswith("+++ "):
+            if raw_line.startswith("+++ b/"):
+                cur_file = raw_line[6:].strip()
+            continue
+        if not cur_file or cur_file in SELF_EXEMPT_FILES:
+            continue
+        if raw_line.startswith("-"):
+            n = _count_test_items(cur_file, raw_line[1:])
+            if n:
+                removed[cur_file] = removed.get(cur_file, 0) + n
+        elif raw_line.startswith("+"):
+            n = _count_test_items(cur_file, raw_line[1:])
+            if n:
+                added[cur_file] = added.get(cur_file, 0) + n
+
+    warnings: list[dict[str, Any]] = []
+    for path in sorted(removed):
+        net = removed[path] - added.get(path, 0)
+        if net > 0:
+            warnings.append({
+                "kind": "tests_removed",
+                "file": path,
+                "net_removed": net,
+                "detail": (f"淨刪 {net} 個測試定義或斷言（刪 {removed[path]}、增 {added.get(path, 0)}）；"
+                           f"確定要刪就在 commit 訊息寫 `tests-removed: <理由>`"),
+            })
+    return warnings
+
+
 def scan_fakegreen_diff(
     project_dir: Path,
     *,
@@ -95,35 +237,7 @@ def scan_fakegreen_diff(
     findings: list[dict[str, Any]] = []
     explicit_diff = diff_text is not None
     if diff_text is None:
-        chunks: list[str] = []
-        if staged_only:
-            rc, out = _run_git(project_dir, ["diff", "--cached", "--unified=0", "--", "."])
-            if rc == 0 and out.strip():
-                chunks.append(out)
-        else:
-            rc, out = _run_git(project_dir, ["diff", "HEAD", "--unified=0", "--", "."])
-            if rc != 0:
-                rc, out = _run_git(project_dir, ["diff", "--cached", "--unified=0", "--", "."])
-            if rc == 0 and out.strip():
-                chunks.append(out)
-
-            # 補齊 commit 後與 CI 乾淨 checkout 的變更範圍掃描（修 Fable P1-7）
-            resolved_base = base_ref
-            if not resolved_base:
-                gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
-                if gh_base:
-                    rc_b, _ = _run_git(project_dir, ["rev-parse", "--verify", "-q", f"origin/{gh_base}"])
-                    if rc_b == 0:
-                        resolved_base = f"origin/{gh_base}"
-            if resolved_base:
-                rc_r, out_r = _run_git(project_dir, ["diff", f"{resolved_base}...HEAD", "--unified=0", "--", "."])
-                if rc_r == 0 and out_r.strip():
-                    chunks.append(out_r)
-            elif not chunks:
-                rc_h, out_h = _run_git(project_dir, ["diff", "HEAD~1..HEAD", "--unified=0", "--", "."])
-                if rc_h == 0 and out_h.strip():
-                    chunks.append(out_h)
-        diff_text = "\n".join(chunks)
+        diff_text, _ = collect_diff(project_dir, staged_only=staged_only, base_ref=base_ref)
 
     if diff_text.strip():
         cur_file = ""
@@ -280,6 +394,7 @@ def audit_omnikit_repo(repo_root: Path = ROOT, *, staged_only: bool = False, bas
         "mode": "omnikit",
         "scanned_files": len(scan_targets),
         "problems": problems,
+        "warnings": scan_removed_tests(repo_root, staged_only=staged_only, base_ref=base_ref),
     }
 
 
@@ -342,6 +457,7 @@ def audit_user_project(project_dir: Path, *, staged_only: bool = False, base_ref
         "mode": "project",
         "scanned_files": checked,
         "problems": problems,
+        "warnings": scan_removed_tests(pdir, staged_only=staged_only, base_ref=base_ref),
     }
 
 
@@ -374,6 +490,18 @@ def selftest() -> int:
         len(hits) == 5
         and {h["rule"] for h in hits} == {"test-skip-js", "test-only-js", "pytest-skip-unconditional", "ci-swallow-error"},
     )
+
+    # 1b. 淨刪測試警告（只警告；tests-removed 放行）
+    removed_diff = (
+        "diff --git a/tests/test_calc.py b/tests/test_calc.py\n"
+        "--- a/tests/test_calc.py\n"
+        "+++ b/tests/test_calc.py\n"
+        "-def test_corner_case():\n"
+        "-    assert calc(0) == 1\n"
+    )
+    warns = scan_removed_tests(ROOT, diff_text=removed_diff, allow_reason="")
+    check("scan_removed_tests 抓出淨刪 2 個測試項目", len(warns) == 1 and warns[0]["net_removed"] == 2)
+    check("tests-removed 放行後不警告", scan_removed_tests(ROOT, diff_text=removed_diff, allow_reason="功能退役") == [])
 
     # 2. 外部用戶專案斷頭腳本、合併衝突與 commit 後假綠燈測試
     with tempfile.TemporaryDirectory() as tmp:
@@ -439,6 +567,12 @@ def main(argv: list[str] | None = None) -> int:
             for p in res["problems"]:
                 loc = f"[{p['file']}] " if p.get("file") else ""
                 print(f"  - {loc}{p['detail']}")
+        warns = res.get("warnings") or []
+        if warns:
+            print(f"警告 {len(warns)} 項（只提醒、不影響結果）：")
+            for w in warns:
+                loc = f"[{w['file']}] " if w.get("file") else ""
+                print(f"  - {loc}{w['detail']}")
     return 0 if res["ok"] else 1
 
 
