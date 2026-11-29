@@ -12,6 +12,9 @@
 否則不寫、直接失敗。
 
 Codex 在 Windows 上用 `pwsh -NoProfile -Command <command>` 跑 hook，所以指令前面要加 PowerShell 的 `&`。
+2026-11-29 起腳本只用標準函式庫時改用直譯器絕對路徑直接跑（見 hook_python.py）：Windows 寫成 pwsh 的
+`if (Test-Path <直譯器>) { & <直譯器> -S <腳本> } else { & <uv> run … }`，其他平台寫成 sh 的 `if [ -x … ]`，
+直譯器之後被移除也會自動退回 uv run，不會讓 hook 壞掉。
 Codex 的新 hook 或改過的 hook 要使用者信任後才會執行（CLI 輸入 /hooks，桌面版在設定的 Hooks），
 這裡不代為信任。安裝紀錄的 codex_hooks 記加了哪幾支；--uninstall 只移除紀錄裡有的。
 
@@ -22,12 +25,27 @@ import copy
 import json
 import os
 import re
+import shlex
+import shutil
 import sys
 import tempfile
 import tomllib
 from pathlib import Path
 
-from claude_allow import CLAIM, DONE, HOOK_NAMES, NUDGE, RECORD, T3W, hook_command, is_ours, load, save
+import hook_python
+from claude_allow import (
+    CLAIM,
+    DONE,
+    HOOK_NAMES,
+    NUDGE,
+    RECORD,
+    ROOT,
+    T3W,
+    hook_command,
+    is_ours,
+    load,
+    save,
+)
 from fsretry import flaky, retry  # 防毒短暫鎖住檔案時等一下再試（FR-34）
 
 SCRIPTS = (NUDGE, CLAIM, T3W, DONE)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
@@ -49,13 +67,50 @@ def group_line(event: str):
 
 GROUP = group_line("Stop")
 PARTS = re.compile(r'"([^"]+)" run --quiet --script "([^"]+)"')
+_SCRIPT_TOKEN = re.compile(r"run --quiet --script (\"[^\"]+\"|'(?:[^']|'')+'|\S+)")
+
+
+def script_of(command: str) -> str | None:
+    """hook 指令裡的腳本路徑：舊的 uv run 寫法，以及直譯器寫法（pwsh、sh）退回 uv run 的那段。"""
+    if m := PARTS.search(command):
+        return m[2]
+    m = _SCRIPT_TOKEN.search(command)
+    if not m:
+        return None
+    tok = m[1]
+    if tok.startswith('"'):
+        return tok[1:-1]
+    if command.lstrip("& ").startswith("if (Test-Path"):
+        return tok[1:-1].replace("''", "'")
+    return shlex.split(tok)[0]
 
 
 def still_valid(old: str, new: str) -> bool:
     """舊指令的 uv 還在、腳本路徑也一樣就不改：指令一變，Codex 就要使用者重新信任。
-    git hook 與 install.ps1 可能跑到不同支 uv，不能每次都換成當下這支。"""
-    o, n = PARTS.search(old), PARTS.search(new)
-    return bool(o and n) and o[2] == n[2] and Path(o[1]).exists()
+    git hook 與 install.ps1 可能跑到不同支 uv，不能每次都換成當下這支。
+    直譯器寫法同理：腳本一樣、舊指令的直譯器還在就不改（指令裡本來就會退回 uv run）；
+    從 uv run 換成直譯器寫法則要改（只改這一次，之後直譯器還在就不再動）。"""
+    o_script, n_script = script_of(old), script_of(new)
+    if not o_script or o_script != n_script:
+        return False
+    old_py, new_py = hook_python.direct_python(old), hook_python.direct_python(new)
+    if old_py:
+        return Path(old_py).exists()
+    if new_py:
+        return False
+    o = PARTS.search(old)
+    return bool(o) and Path(o[1]).exists()
+
+
+def codex_command(script: str, scripts_root: Path | None = None) -> str:
+    """Codex 的 hook 指令：能直接跑就用直譯器（指令內先檢查、不在就退回 uv run），否則照舊 `& uv run`。"""
+    path = (scripts_root or (ROOT / "engine" / "scripts")) / script
+    py = hook_python.python_for(path)
+    if not py:
+        return "& " + hook_command(script, scripts_root=scripts_root)
+    uv = Path(os.environ.get("UV") or shutil.which("uv") or "uv").as_posix()
+    make = hook_python.pwsh_command if os.name == "nt" else hook_python.sh_command
+    return make(py, uv, path.as_posix())
 
 
 def toml_str(s: str) -> str:
@@ -267,7 +322,7 @@ def apply(args: argparse.Namespace) -> int:
         return 0
     added = []
     for script in SCRIPTS:
-        new = add(text, "& " + hook_command(script), script)
+        new = add(text, codex_command(script), script)
         if new is not None:
             text = new
             added.append(script)
