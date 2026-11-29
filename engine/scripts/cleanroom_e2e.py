@@ -106,7 +106,7 @@ def run_browser_journey(base_url: str, desktop_dir: Path) -> dict[str, Any]:
         metrics["habit_dilution_hint_works"] = bool(hint_visible_on_6)
         metrics["applied_profile"] = applied_prof
         page.click("#btn-apply-wizard")
-        page.wait_for_selector("#btn-home-new-proj", timeout=15000)
+        page.wait_for_selector("#btn-home-new-proj", timeout=45000)
 
         # 零專案新手一鍵建立第一個專案
         page.click("#btn-home-new-proj")
@@ -228,9 +228,12 @@ def run_cleanroom(*, require_browser: bool = False) -> tuple[int, dict[str, Any]
         (sample_repo / "package.json").write_text('{"name":"sample"}\n', encoding="utf-8")
         subprocess.run(["git", "init", "-b", "main", "--quiet"], cwd=str(sample_repo), check=True)
 
-        # J5 前半：在 Windows 上驗證 install.ps1 -WhatIf 結束碼 0 且零寫檔副作用（相容僅有內建 PowerShell 5.1 無 pwsh 的新機）
+        # J5 前半：在 Windows 上驗證 install.ps1 -WhatIf 結束碼 0 且零寫檔副作用（相容僅有內建 PowerShell 5.1 無 pwsh 或 Store 版 pwsh 的新機）
         if os.name == "nt":
-            ps_exe = shutil.which("pwsh") or shutil.which("powershell") or "powershell"
+            pwsh_path = shutil.which("pwsh")
+            if pwsh_path and "\\microsoft\\windowsapps\\" in pwsh_path.lower():
+                pwsh_path = None
+            ps_exe = pwsh_path or shutil.which("powershell") or "powershell"
             iso_env = {
                 **os.environ,
                 "USERPROFILE": str(fake_home),

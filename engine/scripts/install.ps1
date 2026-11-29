@@ -978,8 +978,10 @@ print(json.dumps(sys.argv[3:]))
     $idRepo = Join-Path $tmp 'idrepo'
     git init --quiet $idRepo
     $savedGitCfg = $env:GIT_CONFIG_GLOBAL
+    $savedGitNoSys = $env:GIT_CONFIG_NOSYSTEM
     try {
       $env:GIT_CONFIG_GLOBAL = Join-Path $tmp 'empty-gitconfig'
+      $env:GIT_CONFIG_NOSYSTEM = '1'
       [IO.File]::WriteAllText($env:GIT_CONFIG_GLOBAL, '', $utf8)
       $idUnset = Get-GitIdentityCheck $idRepo
       git -C $idRepo config user.name 'Kai'
@@ -993,6 +995,7 @@ print(json.dumps(sys.argv[3:]))
         $idNoreply.Status -eq 'ok' -and -not $idNoreply.Warn)
     } finally {
       $env:GIT_CONFIG_GLOBAL = $savedGitCfg
+      $env:GIT_CONFIG_NOSYSTEM = $savedGitNoSys
     }
   } finally {
     $env:LOCALAPPDATA, $script:Repo, $env:UV_CACHE_DIR = $realLocal, $realRepo, $realUvCache

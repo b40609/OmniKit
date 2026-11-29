@@ -1036,8 +1036,8 @@ def test_isolated_profile_restore_writes_only_isolated_home(short_tmp: Path, mon
     assert _tree_snapshot(real) == before, "還原 profile 寫到了隔離家目錄以外的設定"
 
 
-def test_new_pc_zero_project_eval_and_habit_subsumption(short_tmp: Path):
-    """回歸測試：新電腦尚無專案時啟用 evaluate_tools 不塞假專案名，且 9 項習慣全勾自動合併重複子句。"""
+def test_new_pc_zero_project_eval_and_habit_subsumption(short_tmp: Path, monkeypatch: pytest.MonkeyPatch):
+    """回歸測試：新電腦尚無專案時啟用 evaluate_tools 不塞假專案名、清除舊假專案、9 項習慣全勾自動合併，且驗證 Programs 退路與隔離邊界。"""
     state = short_tmp / "state"
     home = short_tmp / "home"
     (home / ".codex").mkdir(parents=True)
@@ -1045,6 +1045,13 @@ def test_new_pc_zero_project_eval_and_habit_subsumption(short_tmp: Path):
     local_uv = home / "AppData" / "Local" / "Programs" / "uv" / uv_bin
     local_uv.parent.mkdir(parents=True, exist_ok=True)
     local_uv.write_text("fake", encoding="utf-8")
+    # 故意放一個 GUI 程式在 Programs/antigravity 下，確認 _scoped_which 不會誤撿非 CLI 工具
+    agy_gui = "Antigravity.exe" if os.name == "nt" else "antigravity"
+    local_agy = home / "AppData" / "Local" / "Programs" / "antigravity" / agy_gui
+    local_agy.parent.mkdir(parents=True, exist_ok=True)
+    local_agy.write_text("fake-gui", encoding="utf-8")
+    # 讓 PATH 上的 shutil.which 全回 None，強制驗證 AppData/Local/Programs/uv 退路確實生效
+    monkeypatch.setattr(server.shutil, "which", lambda _name: None)
 
     app = server.CockpitApp(
         state_dir=state,
@@ -1056,6 +1063,19 @@ def test_new_pc_zero_project_eval_and_habit_subsumption(short_tmp: Path):
         allowed_hosts=set(),
         token=TOKEN,
     )
+    assert app._scoped_which("antigravity") is None, "Programs 退路不應撿到 GUI 程式"
+    assert app._scoped_which("claude.cmd") is None, "隔離家目錄沒有 .claude 時應擋住帶副檔名的 claude.cmd"
+
+    # 預先埋入舊版 cockpit 曾塞過的假專案名與假 scenarios.yaml，確認重新套用時會清掉
+    legacy_prof = state / "profiles" / "newpc"
+    legacy_prof.mkdir(parents=True, exist_ok=True)
+    (legacy_prof / "AGENTS.md").write_text("# old\n", encoding="utf-8")
+    (legacy_prof / "answers.json").write_text(
+        json.dumps({"name": "newpc", "evaluate_tools": True, "projects": {"main": "我的主要專案", "frontend": "前端介面"}}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    (legacy_prof / "scenarios.yaml").write_text("scenarios: {}\n", encoding="utf-8")
+
     all_pains = [h["id"] for h in server.HABIT_CATALOG]
     res = app.apply_kit({
         "tools": ["gitleaks"],
@@ -1075,12 +1095,13 @@ def test_new_pc_zero_project_eval_and_habit_subsumption(short_tmp: Path):
     saved_ans = json.loads((prof_dir / "answers.json").read_text(encoding="utf-8"))
     assert saved_ans["evaluate_tools"] is True
     assert "projects" not in saved_ans
-    assert not (prof_dir / "scenarios.yaml").exists(), "無專案時不應塞假專案名覆寫範本 scenarios.yaml"
+    assert not (prof_dir / "scenarios.yaml").exists(), "無專案時不應塞假專案名或殘留舊假 scenarios.yaml"
 
     rules_txt = (prof_dir / "AGENTS.md").read_text(encoding="utf-8")
     bullets = [ln for ln in rules_txt.splitlines() if ln.startswith("- ")]
     assert len(bullets) <= 14 and len(rules_txt.splitlines()) <= 30
     assert rules_txt.count("自動完成") == 1
+    assert "測試與建置之外" in rules_txt
     assert "\n- 全程維持指定語言" not in rules_txt
     assert "\n- 改完要實際執行驗證" not in rules_txt
     assert "明確需求直接做完不用先問" in rules_txt

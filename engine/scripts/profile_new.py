@@ -76,9 +76,11 @@ TEXT = {
             "manual-steps": "能用指令、腳本或工具自動完成的步驟就自己做完，不要丟回給我手動操作。",
             "no-plan": "遇到需求模糊或跨多檔的大改動，先列簡短步驟對焦再動手。",
         },
-        "anti_fake_verified": "防假完工：改完必須真實執行驗證（啟動服務、測試建置或瀏覽器檢查 0 錯誤）並附上實際輸出，禁止只跑假資料單測或加 skip 跳過失敗測試就宣稱完工。",
+        "anti_fake_verified": "防假完工：測試與建置之外，改程式或畫面必須真實啟動服務或用瀏覽器檢查（0 錯誤）並附上實際輸出，禁止只跑假資料單測或加 skip 跳過失敗測試就宣稱完工。",
         "hands_off_auto": "能用指令、腳本或工具自動完成的步驟就自己做完並回報，不要丟回給我手動操作；真的需要我決定或操作的才找我，而且一次講清楚。",
-        "hands_off_align": "安全底線與上方工作習慣約定先對焦的情境（如跨多檔模糊需求、需求外順手修改）之外，明確需求直接做完不用先問。",
+        "hands_off_align_cases": {"no-plan": "跨多檔模糊需求", "scope-creep": "需求外順手修改", "docs": "文件大綱確認"},
+        "hands_off_align_sep": "、",
+        "hands_off_align": "安全底線與上方工作習慣約定先對焦的情境（如{cases}）之外，明確需求直接做完不用先問。",
         "bg_h": "## 背景",
         "bg": "我的主要工作：{background}",
         "confirm_h": "## 確認",
@@ -141,14 +143,16 @@ TEXT = {
             "manual-steps": "Automate steps with scripts or tools whenever possible instead of handing manual chores back to me.",
             "no-plan": "For ambiguous or multi-file changes, outline a brief plan to align before editing.",
         },
-        "anti_fake_verified": "Never declare victory on mock-only tests or skipped assertions; run real checks "
-                              "(start the app, tests/build, or real browser with zero errors) and show actual output "
+        "anti_fake_verified": "Never declare victory on mock-only tests or skipped assertions; beyond running tests and builds, "
+                              "start the app or verify in a real browser with zero errors and show actual output "
                               "before reporting completion.",
         "hands_off_auto": "Automate whatever can be done with commands or scripts and report afterwards instead of "
                           "handing manual chores back to me; only come to me for decisions or actions only I can take, "
                           "and ask everything at once.",
-        "hands_off_align": "Apart from the safety baseline and alignment cases above (ambiguous multi-file changes or "
-                           "out-of-scope edits), execute clear requests directly without asking first.",
+        "hands_off_align_cases": {"no-plan": "ambiguous multi-file changes", "scope-creep": "out-of-scope edits", "docs": "document outlines"},
+        "hands_off_align_sep": ", ",
+        "hands_off_align": "Apart from the safety baseline and alignment cases above ({cases}), "
+                           "execute clear requests directly without asking first.",
         "bg_h": "## Background",
         "bg": "My main work: {background}",
         "confirm_h": "## Confirmation",
@@ -262,8 +266,12 @@ def render_rules(a, today):
     if a["autonomy"] == "hands-off":
         if "manual-steps" in pains_set:
             confirm[0] = t["hands_off_auto"]
-        if "no-plan" in pains_set or "scope-creep" in pains_set:
-            confirm[2] = t["hands_off_align"]
+        align_keys = [k for k in ("no-plan", "scope-creep") if k in pains_set]
+        if "docs" in set(a.get("work", [])):
+            align_keys.append("docs")
+        if align_keys:
+            cases_txt = t["hands_off_align_sep"].join(t["hands_off_align_cases"][k] for k in align_keys)
+            confirm[2] = t["hands_off_align"].format(cases=cases_txt)
     section(t["confirm_h"], confirm)
     section(t["git_h"], t["git"])
     return "\n".join(out) + "\n"
@@ -562,10 +570,21 @@ def selftest():
         check("包含合併（Subsumption）：9 項全勾 + hands-off 無重複子句、消除對焦張力，且壓在 14 條規則（30 行）內",
               code == 0 and len(ho_bullets) <= 14 and len(ho_rules.splitlines()) <= 30
               and ho_rules.count("自動完成") == 1
+              and "測試與建置之外" in ho_rules
               and "\n- 全程維持指定語言" not in ho_rules
               and "\n- 改完要實際執行驗證" not in ho_rules
               and "其他步驟都不用先問" not in ho_rules
+              and "如跨多檔模糊需求、需求外順手修改" in ho_rules
               and "明確需求直接做完不用先問" in ho_rules)
+
+        # 動態對焦括號與 docs 衝突消除：只勾 scope-creep 不洩漏 no-plan；只勾 work=docs 亦消除「其他步驟都不用先問」張力
+        only_sc = render_rules({"name": "sc", "language": "zh-TW", "verbosity": "concise", "autonomy": "hands-off",
+                                "domains": ["software-dev"], "pains": ["scope-creep"], "evaluate_tools": False}, "2026-11-29")
+        only_docs = render_rules({"name": "dc", "language": "zh-TW", "verbosity": "concise", "autonomy": "hands-off",
+                                  "work": ["docs"], "pains": [], "evaluate_tools": False}, "2026-11-29")
+        check("hands-off 動態對焦：只勾 scope-creep 不混入未選的 no-plan；只勾 docs 亦消除先問張力",
+              "如需求外順手修改" in only_sc and "跨多檔模糊需求" not in only_sc
+              and "如文件大綱確認" in only_docs and "其他步驟都不用先問" not in only_docs)
 
         code, out = quiet(answers_file("dave", language="en", pains=["guesses"]), data, write=True)
         rules = (state / "profiles" / "dave" / "AGENTS.md").read_text(encoding="utf-8")
