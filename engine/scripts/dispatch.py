@@ -75,6 +75,7 @@ INFRA_ISSUES = (
     "rate_limit",
     "model_unavailable",
     "auth",
+    "account_suspended",  # 帳號被停權（例如 Antigravity「disabled ... for violation of Terms of Service」），政策要求同家全停
     "harness_timeout",
     "harness_permission",
     "harness_tooling",
@@ -97,12 +98,12 @@ ERROR_TO_INFRA = {
     "model_forbidden": "model_unavailable",
     "auth_expired": "auth",
     "validation_required": "auth",
-    "tos_banned": "auth",
+    "tos_banned": "account_suspended",
     "hard_forbidden": "auth",
     "timeout_15min": "harness_timeout",
     "other": "harness_tooling",
 }
-QUOTA_INFRA = frozenset({"quota", "rate_limit", "model_unavailable", "auth"})
+QUOTA_INFRA = frozenset({"quota", "rate_limit", "model_unavailable", "auth", "account_suspended"})
 HARNESS_INFRA = frozenset({"harness_timeout", "harness_permission", "harness_tooling", "cancelled"})
 LEGACY_CLASS_MODELS = {
     "claude-fable": "claude-fable-5-2",
@@ -202,6 +203,9 @@ def check(pol, mine=None):
     for key in ("model_classes", "tasks", "levels", "escalation", "channels", "visibility", "antigravity_turns", "usage_signal", "trials", "log"):
         if key not in pol:
             errors.append(f"共用層少了 {key}")
+    susp = pol.get("account_suspension")
+    if susp is not None and (not isinstance(susp, dict) or susp.get("infra_issue") not in INFRA_ISSUES):
+        errors.append(f"account_suspension.infra_issue 要是 --infra 可選的值 {INFRA_ISSUES} 之一")
     if "log" in pol:
         log_cfg = pol.get("log")
         fields = (log_cfg or {}).get("fields") if isinstance(log_cfg, dict) else None
@@ -407,6 +411,16 @@ def check(pol, mine=None):
                         errors.append(f"個人層 opt_in_classes：{cls} 不是選配類別，不用宣告")
         if "visibility" in mine and mine.get("visibility") not in VISIBILITY:
             errors.append(f"個人層 visibility 要是 {list(VISIBILITY)} 之一：{mine.get('visibility')}")
+        per_forbid = mine.get("forbid_thinking")
+        if per_forbid is not None:
+            if not isinstance(per_forbid, dict):
+                errors.append("個人層 forbid_thinking 要是對照表（{模型類別或 gemini: [思考程度…]}），例如 {gemini: [low, medium]}")
+            else:
+                for k, ths in per_forbid.items():
+                    if k not in classes and k != GEMINI_FAMILY:
+                        errors.append(f"個人層 forbid_thinking 的鍵要是模型類別或 {GEMINI_FAMILY}：{k}")
+                    elif not isinstance(ths, list) or any(t not in THINKING for t in ths):
+                        errors.append(f"個人層 forbid_thinking.{k} 要是 {THINKING} 組成的清單：{ths}")
         overrides = mine.get("effort_overrides")
         if overrides is not None:
             if not isinstance(overrides, dict):
@@ -424,7 +438,7 @@ def check(pol, mine=None):
                     elif cname in classes:
                         if THINKING.index(th) > THINKING.index(classes[cname].get("max_thinking", "max")):
                             errors.append(f"個人層 effort_overrides.{k} 超過上限 {classes[cname].get('max_thinking')}：{th}")
-                        elif th in (classes[cname].get("forbid_thinking") or []):
+                        elif th in forbidden_thinking(pol, cname, mine):
                             errors.append(f"個人層 effort_overrides.{k} 禁用 {th}")
         import account_pool
         for key, allowed in (("thinking_preference", account_pool.THINKING_PREFS),
@@ -457,6 +471,24 @@ def opted_in(pol, mine, cls):
     return any(cls in ((spec or {}).get("classes") or []) for spec in (mine.get("instances") or {}).values())
 
 
+GEMINI_FAMILY = "gemini"  # 個人層 forbid_thinking 的家族鍵：model 以 gemini- 開頭的類別（含之後新增的）
+
+
+def forbidden_thinking(pol, cls_name, mine=None):
+    """這個類別禁用的思考程度：共用層 model_classes.<類別>.forbid_thinking 加上個人層 forbid_thinking。
+    個人層寫法（2026-11-29 起共用層不再替 Gemini 禁用 low、medium，由每個人自己選）：
+    forbid_thinking: {gemini: [low, medium], claude-sonnet: [low]}，鍵是模型類別或家族鍵 gemini。"""
+    cls = (pol.get("model_classes") or {}).get(cls_name) or {}
+    out = set(cls.get("forbid_thinking") or [])
+    per = (mine or {}).get("forbid_thinking")
+    if isinstance(per, dict):
+        for key, ths in per.items():
+            hit = key == cls_name or (key == GEMINI_FAMILY and str(cls.get("model", "")).startswith("gemini-"))
+            if hit and isinstance(ths, list):
+                out |= {t for t in ths if t in THINKING}
+    return out
+
+
 def instances_for(pol, mine, cls, agent="claude"):
     """這個模型類別可以用的實例，依序。目前的 agent 跟類別同一個供應商時，原生子代理（native）排第一；
     選配類別沒宣告的不算原生子代理（避免派給方案裡沒有的模型）。"""
@@ -473,8 +505,17 @@ def instances_for(pol, mine, cls, agent="claude"):
 def effective_thinking(pol, cls_name, base_thinking, level, kind, mine=None):
     """套用個人層 effort_overrides 與 thinking_preference（max_available / balanced / economy / custom）後的思考程度與原因。"""
     cls = pol["model_classes"][cls_name]
-    forbid = set(cls.get("forbid_thinking") or [])
+    forbid = forbidden_thinking(pol, cls_name, mine)
     top = cls.get("max_thinking", base_thinking)
+    if base_thinking in forbid:
+        # 政策選項的檔位被這個人禁用：往上找第一個沒禁用、不超過上限的檔位；沒有才往下找
+        idx, top_i = THINKING.index(base_thinking), THINKING.index(top) if top in THINKING else len(THINKING) - 1
+        alt = next((t for t in THINKING[idx + 1:top_i + 1] if t not in forbid), None) or next(
+            (t for t in reversed(THINKING[:idx]) if t not in forbid), None)
+        if alt:
+            base_thinking, bumped = alt, f"個人層 forbid_thinking 禁用 {base_thinking}，改用 {alt}"
+            th, why = effective_thinking(pol, cls_name, base_thinking, level, kind, mine)
+            return th, why or bumped
     overrides = (mine or {}).get("effort_overrides")
     if isinstance(overrides, dict):
         for key in (f"{level}.{cls_name}", level, cls_name):
@@ -2016,8 +2057,8 @@ def agy_marks(result_file):
         out["warnings"] = [f"沒有完成標記檔 {done}：先看交付檔與它改的檔，再判斷做完了沒有"]
     return out
 
-def agy_model(pol, cls, thinking):
-    """模型類別加思考程度 → agy 的模型代號；不合政策就停。"""
+def agy_model(pol, cls, thinking, mine=None):
+    """模型類別加思考程度 → agy 的模型代號；不合政策（含個人層 forbid_thinking）就停。"""
     c = (pol.get("model_classes") or {}).get(cls)
     if c is None:
         raise SystemExit(f"模型類別不存在：{cls}")
@@ -2027,8 +2068,8 @@ def agy_model(pol, cls, thinking):
         raise SystemExit(f"思考程度要寫明（{THINKING} 之一）：{thinking}")
     if THINKING.index(thinking) > THINKING.index(c.get("max_thinking", "max")):
         raise SystemExit(f"{cls} 的思考程度最高 {c['max_thinking']}，寫了 {thinking}")
-    if thinking in (c.get("forbid_thinking") or []):
-        raise SystemExit(f"{cls} 禁用思考程度 {thinking}")
+    if thinking in forbidden_thinking(pol, cls, mine):
+        raise SystemExit(f"{cls} 禁用思考程度 {thinking}（共用層或個人層 forbid_thinking）")
     return f"{c['model']}-{thinking}"
 
 
@@ -2082,11 +2123,11 @@ def agy_result(raw):
             "total_tokens": u.get("total_tokens"), "response": resp}
 
 
-def run_agy(pol, args):
+def run_agy(pol, args, mine=None):
     exe = shutil.which("agy")
     if not exe:
         raise SystemExit("找不到 agy（Antigravity CLI）；這台沒裝就走 delegate_task 或原生子代理")
-    model = agy_model(pol, args.cls, args.thinking)
+    model = agy_model(pol, args.cls, args.thinking, mine)
     brief = Path(args.brief_file).read_text(encoding="utf-8-sig") if args.brief_file else args.brief
     if not brief:
         raise SystemExit("要給 --brief 或 --brief-file")
@@ -2338,7 +2379,7 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
     active = r if is_review_target else p
     if active:
         tag = "（審查路由）" if is_review_target else ""
-        add(f"任務說明寫明：級別 {b['level']}、{active['thinking_name']} {active['thinking']}{tag}；結果由主控驗收")
+        add(f"任務說明寫明：級別 {b['level']}、{active['thinking_name']} {active['thinking']}{tag}、時間或回合上限（超過主控 task_cancel）；結果由主控驗收")
         if b.get("brief_id"):
             kind_tag = "［審查］" if is_review_target else ""
             add(f"brief_id：{b['brief_id']}（已記 pending{kind_tag}；收完結果用下面這行記，欄位與耗時自動帶入）")
@@ -2699,7 +2740,7 @@ def main(argv=None):
         print(json.dumps(rep, ensure_ascii=False, indent=2) if args.json else backfill_audit_text(rep))
         return 0
     if args.cmd == "agy":
-        out = run_agy(pol, args)
+        out = run_agy(pol, args, mine)
         print(json.dumps(out, ensure_ascii=False, indent=2))
         return 0 if out["ok"] else 1
     if args.cmd == "usage":
@@ -2788,6 +2829,7 @@ def selftest():
        all(o.get("thinking") in THINKING for lv in pol["levels"] for o in options(pol, lv)))
 
     bad = json.loads(json.dumps(pol))
+    bad["model_classes"][bad["levels"]["medium"]["route"][0]["class"]]["forbid_thinking"] = ["low"]  # 共用層的禁用機制仍要能擋
     bad["levels"]["medium"]["route"][0]["thinking"] = "low"
     for opt in bad["levels"]["high"]["route"]:
         if opt["class"] in ("gemini-carbon", "antigravity-opus"):
@@ -2818,7 +2860,7 @@ def selftest():
     ok("個人層 effort_overrides 可覆寫特定類別／級別的思考程度，不合法覆寫會被 check 擋下",
        [o for o in ov_t["verify"]["options"] if o["class"] == "claude-opus"][0]["thinking"] == "medium"
        and [o for o in ov_t["verify"]["options"] if o["class"] == "claude-opus"][0]["thinking_why"] == "effort_overrides: claude-opus"
-       and any("effort_overrides" in e for e in check(pol, {"effort_overrides": {"gemini-pro": "low"}})))
+       and any("effort_overrides" in e for e in check(pol, {"effort_overrides": {"gemini-pro": "low"}, "forbid_thinking": {"gemini": ["low"]}})))
     lv_t = resolved(pol, {**sample, "effort_overrides": {"high.claude-opus": "xhigh"}}, "claude")
     ok("effort_overrides 的「級別.模型類別」鍵只覆寫該級別，check 接受合法鍵、擋下不存在的級別與越過上限",
        all(o["thinking"] == "xhigh" for o in lv_t["high"]["options"] if o["class"] == "claude-opus")
@@ -2923,8 +2965,31 @@ def selftest():
        and agy_model(pol, "gemini-carbon", "high") == "gemini-4-carbon-high"
        and agy_model(pol, "antigravity-opus", "high") == "claude-opus-5-5-high")
     ok("agy：不合政策的不派（Claude Code 的類別、禁用的 low、超過 Carbon 上限 xhigh、沒寫思考程度）",
-       fails(lambda: agy_model(pol, "claude-opus", "high")) and fails(lambda: agy_model(pol, "gemini-pro", "low"))
+       fails(lambda: agy_model(pol, "claude-opus", "high")) and fails(lambda: agy_model(pol, "gemini-pro", "low", sample))
        and fails(lambda: agy_model(pol, "gemini-carbon", "xhigh")) and fails(lambda: agy_model(pol, "gemini-pro", None)))
+    # 2026-11-29：共用層不再禁用 Gemini 的 low、medium，由個人層 forbid_thinking 自選
+    no_forbid = {k: v for k, v in sample.items() if k != "forbid_thinking"}
+    ok("個人層 forbid_thinking：沒宣告的人選 Gemini medium 不被擋（check、agy、effort_overrides），有宣告的被擋",
+       agy_model(pol, "gemini-pro", "medium", no_forbid) == "gemini-4-neon-medium"
+       and agy_model(pol, "gemini-pro", "medium") == "gemini-4-neon-medium"
+       and not check(pol, {"effort_overrides": {"gemini-fast": "medium"}})
+       and fails(lambda: agy_model(pol, "gemini-pro", "medium", sample))
+       and any("禁用 medium" in e for e in check(pol, {**sample, "effort_overrides": {"gemini-fast": "medium"}}))
+       and forbidden_thinking(pol, "gemini-carbon", sample) == {"low", "medium"}
+       and forbidden_thinking(pol, "claude-opus", sample) == set())
+    ok("個人層 forbid_thinking 寫錯會被 check 擋下（不是對照表、鍵不是類別或 gemini、值不是檔位）",
+       any("forbid_thinking" in e for e in check(pol, {"forbid_thinking": ["low"]}))
+       and any("forbid_thinking 的鍵" in e for e in check(pol, {"forbid_thinking": {"nope": ["low"]}}))
+       and any("forbid_thinking.gemini" in e for e in check(pol, {"forbid_thinking": {"gemini": ["ultra"]}})))
+    econ_nf = resolved(pol, {**no_forbid, "thinking_preference": "economy"}, "claude")
+    econ_f = resolved(pol, {**sample, "thinking_preference": "economy", "effort_overrides": {"medium.gemini-carbon": "medium"}}, "claude")
+    ok("show／brief 的檔位照個人層禁用：被禁用的檔位往上改到沒禁用的，沒宣告的照常",
+       next(o for o in econ_nf["medium"]["options"] if o["class"] == "gemini-pro")["thinking"] == "high"
+       and all(o["thinking"] not in ("low", "medium") for lv in econ_f.values() for o in lv["options"]
+               if o["class"].startswith("gemini-"))
+       and effective_thinking(pol, "gemini-pro", "medium", "medium", "route", {"forbid_thinking": {"gemini": ["low", "medium"]}})
+       == ("high", "個人層 forbid_thinking 禁用 medium，改用 high")
+       and effective_thinking(pol, "gemini-pro", "medium", "medium", "route", {})[0] == "medium")
     cmd = agy_command("agy", "任務", "gemini-4-hydrogen-high", 600, "r.md", "x.log")
     ok("agy：指令帶模型代號、JSON 輸出、逾時、log 與略過權限；任務說明前面加硬性限制與收尾規定；不帶 --mode（accept-edits 會擋掉終端機指令）",
        cmd[:2] == ["agy", "-p"] and cmd[2] == agy_prefix("r.md") + "任務" and cmd[2].startswith(AGY_GUARD)
@@ -3160,6 +3225,8 @@ def selftest():
         apply_pending(ns, pend, now=datetime(2026, 11, 29, 8, 2, 5, tzinfo=UTC))
         explicit = argparse.Namespace(task="readonly", cls=None, thinking="high", channel=None, instance=None, duration_sec=9.0)
         apply_pending(explicit, pend, now=datetime(2026, 11, 29, 9, 0, tzinfo=UTC))
+        ok("brief：任務說明那行要求寫明時間或回合上限（背景失控上限，超過由主控 task_cancel）",
+           "時間或回合上限" in brief_text(tracked))
         ok("brief --track 的 pending 檔有八個欄位；log --from-brief 補上沒給的欄位並用時間差算耗時，顯式給的不覆寫",
            pfile == pfile2 and pfile.parent == pending_dir(tmp) and BRIEF_ID_RE.match(bid) and all(k in pend for k in PENDING_FIELDS)
            and (ns.task, ns.cls, ns.thinking, ns.channel, ns.instance)

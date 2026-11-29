@@ -145,9 +145,9 @@ uv run scripts/setup.py profile --answers <answers_file> --write --apply
 
 兩個都會重新接上規則，開新對話才生效；這段對話照樣不再提。
 
-## 4b. 套用之後：三項設定
+## 4b. 套用之後：四項設定
 
-新手導覽最後使用者說要，再逐項問這三項（說不要就結束，之後說「幫我設定 OmniKit」可以再來）。每一項都是改使用者的設定檔：先講會改哪個檔、改成什麼，同意才改；不要的就跳過。改之前備份原檔。細節與各家的對應見 `docs/cli-features.md`。
+新手導覽最後使用者說要，再逐項問這幾項（說不要就結束，之後說「幫我設定 OmniKit」可以再來）。每一項都是改使用者的設定檔：先講會改哪個檔、改成什麼，同意才改；不要的就跳過。改之前備份原檔。細節與各家的對應見 `docs/cli-features.md`。
 
 1. **帳號池與多模型分派設定（4 到 5 題）**
    - 掃描結果的 `account_pool`（或跑 `uv run scripts/setup.py pool recommend`）已經列出這台偵測到的 T3 實例、多個 `CLAUDE_CONFIG_DIR`／`CODEX_HOME`、環境變數裡有沒有 API 金鑰／雲端專案（只看有沒有，絕不讀值），以及每一項設定的**建議值與原因**。使用者的選擇永遠優先。
@@ -171,6 +171,8 @@ uv run scripts/setup.py profile --answers <answers_file> --write --apply
    - 說明：對話越長，每一回合重送的越多。設門檻會在超過時自動把前面換成摘要，省用量，代價是細節會少一些。
    - Claude Code：在 `~/.claude/settings.json` 設 `"autoCompactWindow": 400000`（維護者這台 7 天紀錄的模擬：最多省約兩成；沒設的話 1M 的模型要到約 967k 才壓縮）。
    - Codex：設定鍵是 `model_auto_compact_token_limit`，該設多少沒有資料，先不設，告訴使用者有這個選項。
+
+4. T3 隱私（選配）：`engine/scripts/t3_privacy.py apply [--yes]`
 
 另外提醒一句（不用改設定）：每個專案的規則檔寫上「做完要跑的檢查指令」，agent 才有辦法自己驗證；需求或驗收標準還沒想清楚時，直接用內建 `/plan`（Antigravity 亦可用 `/grill-me`）先對焦再動手。
 
