@@ -1,0 +1,21 @@
+id: google-skills
+name: google/skills（Google 官方）
+kind: collection
+slots:
+- dev-workflow
+status: on_demand
+ring: trial
+url: https://github.com/google/skills
+works_with:
+- claude
+- codex
+- antigravity
+trust: community
+context_cost: 0
+trigger_when: 改 OmniKeep app/providers/gemini.py 的 Vertex express 或 global endpoint 呼叫、升級 google-genai 碰到 vertexai 改 enterprise 參數、接 Gemini Live／Interactions／Agents API，或任何專案要部署到 GCP／Firebase 時，只按需裝單一 skill（例如 skills/cloud/gemini-api），不整包安裝。
+decided_at: '2026-11-29'
+reason: 一手查證（2026-11-29 gh api：★25,177，Apache-2.0，無 release，最後 push 2026-11-27）：index.json 列 220 個 skill，其中 196 個是 GCP（skills/cloud），其餘 ads 15、developers 4、analytics 2、identity 2、platform-devices 1；附 Claude／Codex／Antigravity plugin 與 finding-google-skills 路由 skill（遠端抓 index.json、只載入命中項、TLS 失敗即停不降級）。我方只有 OmniKeep 用 google-genai（AI Studio 與 Vertex express 兩條路），與 gemini-api skill 有交集，其餘 GCP 內容沒有對應專案，列按需。
+sources:
+- OmniKeep 2026-11-29 收錄（google/skills）
+notes: 反例：(1) skills/cloud/gemini-api/SKILL.md 的 compatibility 寫明要 Google Cloud 憑證、開帳單與 aiplatform API，偏 Vertex 企業路線，AI Studio 免費金鑰路線該看 google-gemini/gemini-skills 的 gemini-api-dev；(2) 整包裝會把 220 條 description 灌進 skill 清單、稀釋路由，只能單裝；(3) finding-google-skills 每次要聯網抓約 160 KB 的 index.json，離線或公司內網會失敗。實測對照（2026-11-29）：OmniKeep 執行環境 google-genai 2.32.0 的 Client 同時有 enterprise 與 vertexai 參數，現行 vertexai=True（app/providers/gemini.py:21）仍可用。改判條件：google-genai 宣告 vertexai 參數棄用或移除、OmniKeep 新增 Live／Interactions API，或有專案上 GCP／Firebase 時，裝單一 skill 實測後再升格。
+added: '2026-11-29'
