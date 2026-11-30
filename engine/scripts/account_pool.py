@@ -47,7 +47,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 ERROR_KINDS = (
@@ -102,10 +102,10 @@ ALERT_REPEAT_HOURS = 24      # 同一異常 24 小時內只透過 hook 提醒一
 
 def utc_now(now=None):
     if now is None:
-        return datetime.now(timezone.utc)
+        return datetime.now(UTC)
     if isinstance(now, (int, float)):
-        return datetime.fromtimestamp(now, timezone.utc)
-    return now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+        return datetime.fromtimestamp(now, UTC)
+    return now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
 
 
 def iso_utc(dt):
@@ -118,7 +118,7 @@ def parse_ts(val):
         return None
     if isinstance(val, (int, float)):
         try:
-            return datetime.fromtimestamp(float(val), timezone.utc)
+            return datetime.fromtimestamp(float(val), UTC)
         except (OSError, OverflowError, ValueError):
             return None
     s = str(val).strip()
@@ -128,7 +128,7 @@ def parse_ts(val):
         s = s[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(s)
-        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -759,7 +759,7 @@ def refresh_agy_usage(state, instance, *, runner=None, now=None):
             r = subprocess.run(
                 [exe, "-p", "/usage", "--output-format", "json"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                stdin=subprocess.DEVNULL, env=env, timeout=20,
+                stdin=subprocess.DEVNULL, env=env, timeout=20, check=False,
             )
             raw = (r.stdout or "") + "\n" + (r.stderr or "")
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -1096,7 +1096,7 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
             continue
         iid = r["id"]
         sel_ok, sel_why = accounts.can_auto(r, "auto_select", now=now_dt)
-        blk, blk_why, blk_code = is_blocked(state_doc, iid, driver=driver, now=now_dt)
+        blk, blk_why, _blk_code = is_blocked(state_doc, iid, driver=driver, now=now_dt)
         q = qmap.get(iid) or {}
         w_rem = q.get("weekly_remaining_pct") if q.get("status") in ("ok", "stale") else None
         h_rem = q.get("five_hour_remaining_pct") if q.get("status") == "ok" else None
@@ -1374,7 +1374,6 @@ def _agy_bucket_status(q, bucket_key, now_dt):
 def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=None, home=None):
     """計算額度用完的接手順序（提案第四節 D1/D2）。
     purpose: 'general'、'cross_review_claude'（審 Claude 寫的東西時跳過換成 Claude）或 'cross_review_gemini'（審 Gemini 寫的東西時跳過換回 Gemini）。"""
-    import accounts
     now_dt = utc_now(now)
     mode = (mine or {}).get("on_exhausted") or "prompt_manual_switch"
     if mode not in ON_EXHAUSTED_MODES:
@@ -1386,8 +1385,6 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
     auto_agy = [r for r in rows if r["driver"] == "antigravity" and r["auto"][0]]
     manual_agy = [r for r in rows if r["driver"] == "antigravity" and r["usage_scope"] == "manual_only" and r.get("in_t3") is not False]
     paid_api = [r for r in rows if r["terms"].get("verdict") == "ok" and r["auto"][0]]
-    rates = accounts.rates_index()
-    agy_roles = accounts.role_models(pol, "antigravity")
 
     # Step 1–2：自動派工 Antigravity 實例的兩個桶（Gemini Models → Claude & GPT 桶 Opus；agy 1.5.16 起 Argon 已併入 Gemini 大桶）
     for r in auto_agy:
@@ -1566,7 +1563,7 @@ def send_notification(alerts, mode="hook", *, env=None, runner=None, poster=None
             ok = runner(script)
             return {"sent": bool(ok), "mode": mode, "reason": None if ok else "桌面通知執行失敗"}
         try:
-            r = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, timeout=10,
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, timeout=10, check=False,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             return {"sent": r.returncode == 0, "mode": mode, "reason": None if r.returncode == 0 else f"exit {r.returncode}"}
         except (OSError, subprocess.SubprocessError) as e:
@@ -1575,7 +1572,7 @@ def send_notification(alerts, mode="hook", *, env=None, runner=None, poster=None
         url = (env.get("OMNIKIT_NOTIFY_WEBHOOK_URL") or "").strip()
         if not url:
             return {"sent": False, "mode": mode, "reason": "未設定環境變數 OMNIKIT_NOTIFY_WEBHOOK_URL"}
-        if not (url.startswith("https://") or url.startswith("http://127.0.0.1") or url.startswith("http://localhost")):
+        if not url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
             return {"sent": False, "mode": mode, "reason": "Webhook 網址必須是 https://（或本機 127.0.0.1）"}
         payload = json.dumps({"title": "OmniKit 帳號警示", "message": body, "count": len(alerts)}, ensure_ascii=False).encode("utf-8")
         if poster is not None:
@@ -1947,7 +1944,7 @@ def selftest():
         if not cond:
             failures.append(label)
 
-    t0 = datetime(2026, 11, 23, 6, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 11, 23, 6, 0, 0, tzinfo=UTC)
 
     # 1. 錯誤分類器與敏感資訊遮罩
     c_rate = classify_error("HTTP 429 Too Many Requests: rate limit exceeded, try again in 5 seconds", 429, now=t0)
@@ -2198,7 +2195,7 @@ def selftest():
         m_state = st / "mstate"
         set_claude_quota(m_state, "claudeAgent_2", weekly_used=30, weekday="wed", hour_utc=21, now=t0)
         msnap = manual_claude_snapshot(load_state(m_state), "claudeAgent_2", t0)
-        nxt = datetime.fromtimestamp(msnap["seven_day"]["resets_at"], timezone.utc)
+        nxt = datetime.fromtimestamp(msnap["seven_day"]["resets_at"], UTC)
         ok("手動登記：weekday＋hour 推出下一次重置（未來 7 天內、週三 21:00 UTC）",
            nxt > t0 and (nxt - t0) <= timedelta(days=7) and nxt.weekday() == 2 and nxt.hour == 21
            and msnap["seven_day"]["used_percentage"] == 30.0)
