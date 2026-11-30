@@ -43,6 +43,7 @@ from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
 
 import dispatch  # 同目錄的 dispatch.py：子任務分派政策的檢查
+import dispositions  # 同目錄的 dispositions.py：工具決定帳的處置對照
 import profiles  # 同目錄的 profiles.py：這台選的 profile
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1113,6 +1114,7 @@ def check(data, profile=None, state=None, private=False):
             )
         if doc.get("replaces") and doc["replaces"] not in tools:
             errors.append(f"{show(path)}: replaces 指向不存在的工具「{doc['replaces']}」")
+        errors += [f"{show(path)}: {p}" for p in dispositions.card_problems(doc)]
     for slot, ids in sorted(defaults.items()):
         if len(ids) > 1:
             errors.append(f"槽位「{slot}」有 {len(ids)} 個預設：{'、'.join(ids)}；一個槽位只能留一個")
@@ -1201,6 +1203,15 @@ def main():
         print("提醒（規則到期需檢討）：" + "；".join(f"{loc}（{d} {why}）".strip() for loc, d, why in gov["due_reviews"]))
     if gov["unverified_defaults"]:
         print("提醒（尚未登記裸模型／基準對照 baseline_eval 的 default 卡）：" + "、".join(gov["unverified_defaults"]))
+    # 工具決定帳（Q4）：拖太久的 pending 與到期的改判日只提醒、不擋
+    today = dt_date.today()
+    stale = dispositions.stale_pending(roster["tools"].values(), today)
+    if stale:
+        print(f"提醒（pending 超過 {dispositions.PENDING_STALE_DAYS} 天：{len(stale)} 張，最舊 {stale[0]['age']} 天；"
+              "跑 engine/skills/omnikit-eval/scripts/digest.py 看最舊 10 張並勾處置）")
+    due = dispositions.due_rechecks(roster["tools"].values(), today)
+    if due:
+        print(f"提醒（改判日到期：{len(due)} 張）：" + "、".join(f"{r['id']}（{r['recheck_on']}）" for r in due))
     skills_dir = _skills_root_for(data)
     _, skill_warnings = check_skills(skills_dir, body_max_bytes=skill_body_limit(data))
     if skills_dir is not None:
