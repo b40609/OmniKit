@@ -22,7 +22,7 @@ patches:
 
   - id: saturation-research-before-conclusion
     file: data/rules/baseline.md
-    section: 誠實回報（飽和式調研）
+    section: 誠實回報（分級調研）
     born_at: '2026-11-16'
     born_era: claude-opus-5-5 / gemini-4-hydrogen
     has_hook: null
