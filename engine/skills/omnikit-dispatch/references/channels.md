@@ -62,7 +62,7 @@ agy_cli、t3_cli、`t3_thread_launch`，主控在 T3 裡用 delegate_task 也一
   - Codex：`codex mcp add t3 --url http://127.0.0.1:3773/mcp` 再 `codex mcp login t3`（2026-11-19 實測 codex-cli 0.168.0：`add` 會寫進 `~/.codex/config.toml` 的 `[mcp_servers.t3]`，並偵測到 OAuth、直接印出授權網址等瀏覽器回呼；沒有核准時 `codex mcp list` 顯示 Not logged in。登入核准後能不能叫用 T3 工具【待驗證】）。
 - 在外部 agent 用 `t3_thread_launch`，不要用 `delegate_task`（會回錯）。
 - 斷線（2026-11-21 查證）：看到 `t3 (ECONNREFUSED)` 或工具清單沒有 `mcp__t3__*`，代表這段對話開的時候 T3 在重啟、更新或沒開，不是沒裝。agent 不能自己重撥：請使用者在本對話打 `/mcp` 選 t3 按 Reconnect，同時改走 `t3_cli`，不要回答派不了。SessionStart hook `t3_watch.py` 會在連不上時叫起 T3 並留提醒。
-- 思考程度：`modelSelection.options` 是陣列，例如 `[{id: "thought_level", value: "xhigh"}]`。claudeAgent 系列的 id 是 `effort`（low、medium、high、xhigh、max、ultrathink），antigravity 是 `thought_level`（low、medium、high、xhigh；Carbon 最高 high；個人層 `forbid_thinking` 禁用的檔位不要用）；值以 `orchestrator_capabilities` 查到的為準（2026-11-25 實查 7 個 Antigravity 實例皆列出 Neon、Hydrogen、Carbon）。
+- 思考程度：`modelSelection.options` 是陣列，例如 `[{id: "thought_level", value: "xhigh"}]`。claudeAgent 系列的 id 是 `effort`（low、medium、high、xhigh、max、ultrathink），antigravity 是 `thought_level`（low、medium、high、xhigh；Carbon 最高 high；個人層 `forbid_thinking` 禁用的檔位不要用），codex（GPT）是 `reasoningEffort`（low 到 ultra；Luna 沒有 ultra；max、ultra 只在使用者明確指定時用），而且一律加 `{id: "serviceTier", value: "default"}`（T3 預設 priority 會加倍耗額；2026-11-30 實查值有 default、priority）；值以 `orchestrator_capabilities` 查到的為準（2026-11-25 實查 7 個 Antigravity 實例皆列出 Neon、Hydrogen、Carbon）。
 - 結案：`t3_thread_organize` 帶 `action: "settle"` 與 `threadId`，再用 `t3_thread_read` 回讀確認 `settled: true`。
 - 記紀錄時 `--channel t3_thread_launch --instance <實例>`。
 
@@ -80,7 +80,7 @@ agy_cli、t3_cli、`t3_thread_launch`，主控在 T3 裡用 delegate_task 也一
   - 要獨立 worktree：加 `--worktree <分支或 commit>`，可再加 `--branch <新分支名>`。
   - `--wait` 等它做完並印回覆；結束碼 1 是執行失敗、2 是對話在等人回答（用 `send` 回它）。不加 `--wait` 就只印對話 id，適合長任務。
 - 之後：`t3 thread show <id> --json` 看狀態與最新訊息；`t3 thread send <id> "<訊息>" --wait` 追問；`t3 thread list --json` 列出對話。
-- 限制（t3 v0.1.12）：已支援 `--option id=value`（例如 `--option thought_level=xhigh` 或 `--option effort=high`），Antigravity 也可把程度寫進代號（`gemini-4-hydrogen-xhigh`）；目前沒有 settle 子指令，主控有 T3 MCP 就用 `t3_thread_organize` 結案，沒有就在回報裡列出對話 id 與標題，請使用者在 T3 結案。
+- 限制（t3 v0.1.12）：已支援 `--option id=value`（例如 `--option thought_level=xhigh`、`--option effort=high`；GPT 是 `--option reasoningEffort=high --option serviceTier=default`，可重複帶兩個選項【待驗證】），Antigravity 也可把程度寫進代號（`gemini-4-hydrogen-xhigh`）；目前沒有 settle 子指令，主控有 T3 MCP 就用 `t3_thread_organize` 結案，沒有就在回報裡列出對話 id 與標題，請使用者在 T3 結案。
 - 記紀錄時 `--channel t3_cli --instance <實例>`。
 
 ### 和其他管道的分工

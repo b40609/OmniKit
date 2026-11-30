@@ -1,6 +1,6 @@
 ---
 name: omnikit-dispatch
-description: 派子任務、子代理或開子對話時，照 OmniKit 分派政策選管道、模型與思考程度，settle 前記一行委派紀錄。要 delegate_task、從 Claude Code 或 Codex 開 T3 對話（t3 thread），或看「分派統計」「Sonnet 試行」「本週 Claude 用量」時使用；單檔小改或純討論不觸發。Picks the model and effort for a sub-task from the OmniKit dispatch policy and logs each delegation.
+description: 派子任務、子代理或開子對話時，照 OmniKit 分派政策選管道、模型與思考程度，settle 前記一行委派紀錄。要 delegate_task、從 Claude Code 或 Codex 開 T3 對話（t3 thread），或看「分派統計」「Sonnet 試行」「本週 Claude 用量」「Codex 用量」時使用；單檔小改或純討論不觸發。Picks the model and effort for a sub-task from the OmniKit dispatch policy and logs each delegation.
 ---
 
 # 子任務分派與委派紀錄
@@ -10,17 +10,18 @@ description: 派子任務、子代理或開子對話時，照 OmniKit 分派政�
 ## 派之前：跑 brief
 
 ```
-uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別>] [--desc "<任務說明>"] [--track]
+uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別或家族>] [--work <工作包>] [--desc "<任務說明>"] [--track]
 ```
 
 每次要派都先跑它，不要每次讀整張 `show`（約 14 KB）。它套上你的實例與即時額度，只印這個任務的**主路由**（類別、模型代號、思考參數與值、推薦實例、建議管道）、最多 1 個備援、一行預填好的 `log` 樣板，輸出不超過 1,500 bytes，預設不寫任何檔。
 
 - `--task`：docs、readonly、ui-small、code-small（中）；synthesis、major-change、accounting、risk、orders、design-decision（高）；hard-bug、acceptance-loop（更高）；verify；architecture。
-- `--author-class <被審物的作者類別>`：加印審查選項（不同家的模型；作者那一家額度快到期且有不同帳號時改判同家、不同模型、不同帳號）。印「沒有能派的對等不同家審查者」或「這一級政策沒有設第二意見審查」就不做跨家審查，也不讓同一個模型審自己。
+- `--author-class <被審物的作者類別>`：可寫類別或家族名 `claude`、`gemini`、`codex`（`gpt` 同義）。加印審查選項（不同家的模型；作者那一家額度快到期且有不同帳號時改判同家、不同模型、不同帳號）。印「沒有能自動派的對等不同家審查者」或「這一級政策沒有設第二意見審查」就不自動做跨家審查，也不讓同一個模型審自己；有印「可手動派（手動帳號，要使用者同意）」的，先問使用者再派；只有一家時印的「同家降級」是不同模型的唯讀審查，回報寫明不是跨家。
 - `--desc "<一句任務說明>"`：含「重構／重寫／refactor／rewrite」時加印 fix commit 檢核表提示，照原樣寫進任務說明。
 - `--track`：記一筆 pending 並印 `brief_id`，收尾用 `log --from-brief` 自動帶欄位與耗時；搭配 `--author-class` 時追蹤的是該審查路由（含 `role=reviewer`；無可派審查者則報錯不寫 pending）。
 - 照主路由派；印了「條件」先確認成立，不成立或派不出去才用備援。brief 沒列的模型不要自己派（Fable 5.2 這類選配類別要 profile 的 `dispatch.md` 宣告才會出現）。
-- 任務說明必須寫明級別與思考程度（Claude 寫 `effort`，Gemini／Antigravity 寫 `thought_level`），不沿用主線設定、不靠預設值。
+- 任務說明必須寫明級別與思考程度（Claude 寫 `effort`，Gemini／Antigravity 寫 `thought_level`，GPT／Codex 寫 `reasoningEffort` 並一律帶 brief 印的 `serviceTier: default`），不沿用主線設定、不靠預設值。GPT 的 `max`、`ultra` 只在使用者明確指定時用。
+- 降檔閘（個人層 `effort_trials` 有啟用才有）：brief 印「降檔閘 <名稱>：這次是 <檔位> 臂」時照那一臂派，同一個工作包帶同一個 `--work`；log 照樣板帶 `--effort-trial`，審查確認的 P0／P1 數記 `--review-findings`。不要自己改 `effort_overrides`。
 - 新開調研、新閘門、新規則類的任務，說明另寫一行「這會改變哪個可量的結果、怎麼量」；寫不出來就不派，列給使用者決定要不要記進 NOW.md 的「定了不做」。
 - 要看整張表、每個選項跳過的原因、帳號與額度時才跑 `uv run scripts/run.py show`；讀法在 `references/accounts.md`。
 - 重大架構盲審（`architecture`）與工具評測子對話必須隔離跨對話記憶注入，做法在 `references/channels.md` 的「記憶隔離」。
@@ -67,7 +68,7 @@ uv run scripts/run.py backfill-audit [--limit 30] [--json]
 uv run scripts/run.py usage [--all] [--refresh-agy]
 ```
 
-- `stats`：去噪模型良率（Wilson 95% 信賴區間）、基礎設施損耗率、審查抓蟲率與試行判定。照輸出回報，不要自己改規則；要退回或調整先問使用者。
+- `stats`：去噪模型良率（Wilson 95% 信賴區間）、基礎設施損耗率、審查抓蟲率與試行判定（含 GPT 影子試行 `gpt-shadow` 的轉正建議、降檔閘兩臂對照）。照輸出回報，不要自己改規則；要退回、轉正或降檔先問使用者。
 - `backfill-audit`：唯讀對帳舊紀錄，絕不改寫 `log.jsonl`。
-- `usage`：本週 Claude 用量；`--all` 列全部 Claude 設定目錄與 Antigravity 帳號。用量是「未知」時不要假設已達 80%。
+- `usage`：本週 Claude 用量；`--all` 列全部 Claude 設定目錄、Codex（GPT）帳號的 5 小時與每週用量，以及 Antigravity 帳號。用量是「未知」時不要假設已達 80%。
 - 帳號哪些能自動派、模型過濾、額度來源、接手順序、新模型探測與評測：`references/accounts.md`。沒列在「可自動派」或冷卻中的帳號不要派，也不要自己填 `tos_ack`。

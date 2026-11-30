@@ -65,7 +65,13 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import profiles  # noqa: E402  同一個資料夾：這台選的 profile 與它的資料夾
 
-THINKING = ["low", "medium", "high", "xhigh", "max"]
+# ultra（2026-11-30）：GPT（codex）的最高檔，含自動拆子代理；max、ultra 都不當任何路由預設，只在使用者明確指定時用
+THINKING = ["low", "medium", "high", "xhigh", "max", "ultra"]
+MANUAL_ONLY_THINKING = ("max", "ultra")
+# 思考參數在各 driver 的名字：Claude 叫 effort、GPT（codex）叫 reasoningEffort，其他（Antigravity）叫 thought_level
+THINKING_OPTION = {"claudeAgent": "effort", "codex": "reasoningEffort"}
+# 某些 driver 的類別必須帶的派送選項：T3 對 codex 的 serviceTier 預設是 priority（加倍耗額），一律顯式帶 default
+REQUIRED_CLASS_OPTIONS = {"codex": {"serviceTier": "default"}}
 VERDICTS = ("pass", "fail", "partial", "skipped")
 SCHEMA_VERSION = 2
 ORIGINS = ("field", "eval", "probe")
@@ -124,6 +130,7 @@ LOG_FIELDS = (
     "schema_version", "origin", "role", "infra_issue", "scope", "unverified",
     "subject_pass", "model_ok", "defect_kind", "retries_infra", "retries_quality",
     "judged_model", "judged_thinking", "duration_sec", "work_id", "eval_ref", "inferred",
+    "effort_trial", "review_findings",
 )
 # 管道名稱要和共用層 channels 的 key 一致（check 會比對）。t3_cli：不在 T3 裡，用本機 t3 thread CLI 開 T3 對話。
 CHANNELS = ("native", "agy_cli", "t3_cli", "delegate_task", "t3_thread_launch")
@@ -193,6 +200,45 @@ def rules_version(data):
 def options(pol, level):
     lv = pol["levels"][level]
     return list(lv.get("prework") or []) + list(lv.get("route") or []) + list(lv.get("second_opinion") or [])
+
+
+TRIAL_GROUP_KEYS = ("class", "role")  # 試行除了級別之外還能再分組的欄位（gpt-shadow 依類別與角色分開看）
+
+
+def check_effort_trial(name, tr, classes, levels):
+    """降檔閘（trials 裡 kind: effort 的項目）的欄位檢查。"""
+    errs, where = [], f"trials.{name}"
+    for k in ("class", "levels", "arm", "baseline", "min_samples", "max_gap_pp", "min_speedup_pct"):
+        if k not in tr:
+            errs.append(f"{where} 少了 {k}")
+    cls = classes.get(tr.get("class"))
+    if tr.get("class") is not None and cls is None:
+        errs.append(f"{where}.class 的模型類別不存在：{tr.get('class')}")
+    lvs = tr.get("levels")
+    if lvs is not None and (not isinstance(lvs, list) or not lvs or any(lv not in levels for lv in lvs)):
+        errs.append(f"{where}.levels 要是存在的級別清單：{lvs}")
+    for k in ("arm", "baseline"):
+        th = tr.get(k)
+        if th is None:
+            continue
+        if th not in THINKING:
+            errs.append(f"{where}.{k} 要是 {THINKING} 之一：{th}")
+        elif th in MANUAL_ONLY_THINKING:
+            errs.append(f"{where}.{k}：{th} 只在使用者明確指定時用，不能自動輪流派")
+        elif cls and THINKING.index(th) > THINKING.index(cls.get("max_thinking", "max")):
+            errs.append(f"{where}.{k}：{tr.get('class')} 最高 {cls.get('max_thinking')}，寫了 {th}")
+    if tr.get("arm") in THINKING and tr.get("baseline") in THINKING and \
+            THINKING.index(tr["arm"]) >= THINKING.index(tr["baseline"]):
+        errs.append(f"{where}：arm 是要試的低檔，要比 baseline 低（寫了 arm {tr['arm']}、baseline {tr['baseline']}）")
+    for k in ("min_samples", "min_reviewed"):
+        v = tr.get(k)
+        if v is not None and (not isinstance(v, int) or isinstance(v, bool) or v < 1):
+            errs.append(f"{where}.{k} 要是正整數：{v}")
+    for k in ("max_gap_pp", "min_speedup_pct"):
+        v = tr.get(k)
+        if v is not None and (not isinstance(v, (int, float)) or isinstance(v, bool) or not 0 <= v <= 100):
+            errs.append(f"{where}.{k} 要是 0 到 100 的數字：{v}")
+    return errs
 
 
 def check(pol, mine=None):
@@ -295,10 +341,13 @@ def check(pol, mine=None):
                     errors.append(f"second_opinion_burn.same_vendor.{a}：改判要同一家，{rc} 是別家")
                 if (rv or {}).get("thinking") not in THINKING:
                     errors.append(f"second_opinion_burn.same_vendor.{a}：thinking 要是 {THINKING} 之一")
+                elif rv["thinking"] in MANUAL_ONLY_THINKING:
+                    errors.append(f"second_opinion_burn.same_vendor.{a}：{rv['thinking']} 只在使用者明確指定時用，不能寫進自動改判")
     for lv_name, lv in levels.items():
-        for o in (lv or {}).get("route") or []:
-            if o.get("usage_gate") not in (None, "below_threshold"):
-                errors.append(f"levels.{lv_name}.route：usage_gate 只能是 below_threshold：{o.get('usage_gate')}")
+        for kind in ("prework", "route", "second_opinion"):
+            for o in (lv or {}).get(kind) or []:
+                if o.get("usage_gate") not in (None, "below_threshold"):
+                    errors.append(f"levels.{lv_name}.{kind}：usage_gate 只能是 below_threshold：{o.get('usage_gate')}")
     for name, c in classes.items():
         for k in ("model", "driver", "default_thinking", "max_thinking"):
             if k not in c:
@@ -308,6 +357,13 @@ def check(pol, mine=None):
                 errors.append(f"model_classes.{name}.{k} 不是 {THINKING} 之一：{c[k]}")
         if "opt_in" in c and not isinstance(c["opt_in"], bool):
             errors.append(f"model_classes.{name}.opt_in 要是 true 或 false：{c['opt_in']}")
+        opts = c.get("options")
+        if opts is not None and (not isinstance(opts, dict)
+                                 or any(not isinstance(v, (str, int, float, bool)) for v in opts.values())):
+            errors.append(f"model_classes.{name}.options 要是 {{選項 id: 值}} 的對照表：{opts}")
+        for k, v in (REQUIRED_CLASS_OPTIONS.get(c.get("driver")) or {}).items():
+            if not isinstance(opts, dict) or opts.get(k) != v:
+                errors.append(f"model_classes.{name}：{c.get('driver')} 的類別要在 options 顯式寫 {k}: {v}（T3 預設值會多耗額度）")
     for task, t in (pol.get("tasks") or {}).items():
         if t.get("level") not in levels:
             errors.append(f"tasks.{task} 的級別不存在：{t.get('level')}")
@@ -327,6 +383,8 @@ def check(pol, mine=None):
                 errors.append(f"{where}：{o['class']} 的 thinking 最高 {c['max_thinking']}，寫了 {th}")
             elif th in (c.get("forbid_thinking") or []):
                 errors.append(f"{where}：{o['class']} 禁用 thinking {th}")
+            elif th in MANUAL_ONLY_THINKING:
+                errors.append(f"{where}：{th} 只在使用者明確指定時用，不能當路由預設")
             for task in o.get("tasks") or []:
                 if task not in (pol.get("tasks") or {}):
                     errors.append(f"{where}：tasks 裡的任務類型不存在：{task}")
@@ -335,13 +393,24 @@ def check(pol, mine=None):
             fb = o.get("fallback_for")
             if fb is not None and (fb not in classes or fb == o.get("class")):
                 errors.append(f"{where}：fallback_for 要寫另一個存在的模型類別：{fb}")
+            af = o.get("author_families")
+            if af is not None and (not isinstance(af, list) or any(f not in set(FAMILY_ALIASES.values()) for f in af)):
+                errors.append(f"{where}：author_families 要是 {sorted(set(FAMILY_ALIASES.values()))} 組成的清單：{af}")
     for name, tr in (pol.get("trials") or {}).items():
+        tr = tr or {}
+        if tr.get("kind") == "effort":
+            errors += check_effort_trial(name, tr, classes, levels)
+            continue
         for k in ("class", "baseline", "min_samples", "max_gap_pp"):
             if k not in tr:
                 errors.append(f"trials.{name} 少了 {k}")
         for k in ("class", "baseline"):
-            if tr.get(k) and tr[k] not in classes:
-                errors.append(f"trials.{name}.{k} 的模型類別不存在：{tr[k]}")
+            vals = tr.get(k) if isinstance(tr.get(k), list) and k == "class" else [tr.get(k)]
+            for v in vals:
+                if v and v not in classes:
+                    errors.append(f"trials.{name}.{k} 的模型類別不存在：{v}")
+        if any(g not in TRIAL_GROUP_KEYS for g in (tr.get("group_by") or [])):
+            errors.append(f"trials.{name}.group_by 只能用 {list(TRIAL_GROUP_KEYS)}：{tr.get('group_by')}")
     esc_edges = {}
     for i, e in enumerate(pol.get("escalation") or []):
         for k in ("from", "to"):
@@ -354,6 +423,10 @@ def check(pol, mine=None):
                 for lv_name in raw.get("levels") or []:
                     if lv_name not in levels:
                         errors.append(f"escalation 第 {i + 1} 條的 {k}.levels 不認得：{lv_name}")
+        esc_to = e.get("to")
+        to_th = (esc_to.get("thinking") if isinstance(esc_to, dict) else None) or e.get("thinking")
+        if to_th in MANUAL_ONLY_THINKING:
+            errors.append(f"escalation 第 {i + 1} 條升到 {to_th}：max、ultra 只在使用者明確指定時用，不能寫進升級鏈")
         if not e.get("once"):
             f_raw, t_raw = e.get("from"), e.get("to")
             fc = f_raw.get("class") if isinstance(f_raw, dict) else f_raw
@@ -417,10 +490,25 @@ def check(pol, mine=None):
                 errors.append("個人層 forbid_thinking 要是對照表（{模型類別或 gemini: [思考程度…]}），例如 {gemini: [low, medium]}")
             else:
                 for k, ths in per_forbid.items():
-                    if k not in classes and k != GEMINI_FAMILY:
-                        errors.append(f"個人層 forbid_thinking 的鍵要是模型類別或 {GEMINI_FAMILY}：{k}")
+                    if k not in classes and k not in FORBID_FAMILY_KEYS:
+                        errors.append(f"個人層 forbid_thinking 的鍵要是模型類別或家族鍵 {'、'.join(FORBID_FAMILY_KEYS)}：{k}")
                     elif not isinstance(ths, list) or any(t not in THINKING for t in ths):
                         errors.append(f"個人層 forbid_thinking.{k} 要是 {THINKING} 組成的清單：{ths}")
+        et = mine.get("effort_trials")
+        if et is not None:
+            trials = pol.get("trials") or {}
+            if not isinstance(et, list):
+                errors.append("個人層 effort_trials 要是降檔閘名稱清單，例如 [effort-opus-high-vs-xhigh]")
+            else:
+                for tname in et:
+                    tr = trials.get(tname)
+                    if not isinstance(tr, dict) or tr.get("kind") != "effort":
+                        errors.append(f"個人層 effort_trials：共用層 trials 沒有這個降檔閘（kind: effort）：{tname}")
+                        continue
+                    bad_th = [t for t in (tr.get("arm"), tr.get("baseline"))
+                              if tr.get("class") in classes and t in forbidden_thinking(pol, tr["class"], mine)]
+                    if bad_th:
+                        errors.append(f"個人層 effort_trials：{tname} 的檔位 {'、'.join(bad_th)} 被你的 forbid_thinking 禁用")
         overrides = mine.get("effort_overrides")
         if overrides is not None:
             if not isinstance(overrides, dict):
@@ -472,18 +560,41 @@ def opted_in(pol, mine, cls):
 
 
 GEMINI_FAMILY = "gemini"  # 個人層 forbid_thinking 的家族鍵：model 以 gemini- 開頭的類別（含之後新增的）
+CODEX_FAMILY = "codex"    # 2026-11-30：GPT（driver codex 或 model 以 gpt- 開頭）的家族鍵
+FORBID_FAMILY_KEYS = (GEMINI_FAMILY, CODEX_FAMILY)
+# brief --author-class 可以直接寫家族名：claude、gemini、codex（gpt 是 codex 的別名）
+FAMILY_ALIASES = {"claude": "claude", "gemini": "gemini", "codex": "codex", "gpt": "codex"}
+
+
+def class_family(cls_spec):
+    """模型類別屬於哪一家：看模型代號（antigravity-opus 跑的是 Claude 的模型，算 claude）；GPT 算 codex。"""
+    c = cls_spec or {}
+    model = str(c.get("model", ""))
+    if model.startswith("claude-"):
+        return "claude"
+    if model.startswith("gemini-"):
+        return "gemini"
+    if model.startswith("gpt-") or c.get("driver") == "codex":
+        return "codex"
+    return c.get("driver")
+
+
+def thinking_option(driver):
+    """派送時思考參數的名字（delegate_task 的 target.options、t3_thread_launch 的 modelSelection.options 的 id）。"""
+    return THINKING_OPTION.get(driver, "thought_level")
 
 
 def forbidden_thinking(pol, cls_name, mine=None):
     """這個類別禁用的思考程度：共用層 model_classes.<類別>.forbid_thinking 加上個人層 forbid_thinking。
     個人層寫法（2026-11-29 起共用層不再替 Gemini 禁用 low、medium，由每個人自己選）：
-    forbid_thinking: {gemini: [low, medium], claude-sonnet: [low]}，鍵是模型類別或家族鍵 gemini。"""
+    forbid_thinking: {gemini: [low, medium], codex: [low], claude-sonnet: [low]}，鍵是模型類別或家族鍵 gemini、codex。"""
     cls = (pol.get("model_classes") or {}).get(cls_name) or {}
     out = set(cls.get("forbid_thinking") or [])
     per = (mine or {}).get("forbid_thinking")
     if isinstance(per, dict):
+        fam = class_family(cls)
         for key, ths in per.items():
-            hit = key == cls_name or (key == GEMINI_FAMILY and str(cls.get("model", "")).startswith("gemini-"))
+            hit = key == cls_name or (key in FORBID_FAMILY_KEYS and key == fam)
             if hit and isinstance(ths, list):
                 out |= {t for t in ths if t in THINKING}
     return out
@@ -560,13 +671,18 @@ def verified_pairs(state):
     return out
 
 
-def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_order=None, verified=None, usage=None):
+def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_order=None, verified=None, usage=None,
+             orders=None):
     """每一級的選項，加上可以用的實例；沒有實例的標 skip。
     judge（accounts.annotate 給的）：(實例, 模型) → (能不能自動派, 原因)；不能派的實例移到 blocked 並附原因。
     model_note：模型被淘汰過濾時回原因（整個選項跳過）。
     claude_order：依額度策略排好的 Claude 實例優先順序（工作包邊界挑）。
+    orders：其他 driver 的同類排序，{driver: [實例…]}（例如 codex 的 weekly-first）；claude_order 等於 orders["claudeAgent"]。
     verified：verified_pairs 的結果；給了就把選配類別沒實測過的實例標 unverified、排到後面。
-    usage：實例 → instance_usage 的結果；route 選項寫 usage_gate: below_threshold 的，已達門檻的實例移到 blocked。"""
+    usage：實例 → instance_usage 的結果；選項寫 usage_gate: below_threshold 的，已達門檻的實例移到 blocked。"""
+    orders = dict(orders or {})
+    if claude_order:
+        orders["claudeAgent"] = claude_order
     # 第二家：只算真的能派的實例（有 classes、不是只給手動）；登記了但只給手動的帳號不算有第二家
     configured_drivers = {(spec or {}).get("driver") for spec in ((mine or {}).get("instances") or {}).values()
                           if (spec or {}).get("driver") and (spec or {}).get("classes") and (spec or {}).get("usage_scope") != "manual_only"}
@@ -594,8 +710,9 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                 superseded = o.get("fallback_for") if o.get("fallback_for") and usable(o["fallback_for"]) else None
                 opt_in_missing = not opted_in(pol, mine, o["class"])
                 inst, blocked = ([] if single_vendor_skip or superseded else instances_for(pol, mine, o["class"], agent)), []
-                if claude_order and cls["driver"] == "claudeAgent" and inst:
-                    rank = {iid: idx for idx, iid in enumerate(claude_order)}
+                order = orders.get(cls["driver"])
+                if order and inst:
+                    rank = {iid: idx for idx, iid in enumerate(order)}
                     head = [i for i in inst if i == "native"]
                     rest = [i for i in inst if i != "native"]
                     rest.sort(key=lambda i: (rank.get(i, 999), inst.index(i)))
@@ -616,7 +733,8 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                 filtered = model_note(cls["model"]) if model_note else ""
                 th, th_why = effective_thinking(pol, o["class"], o["thinking"], level, kind, mine)
                 rows.append({"kind": kind, "class": o["class"], "model": cls["model"], "thinking": th,
-                             "policy_thinking": o["thinking"], "thinking_name": "effort" if cls["driver"] == "claudeAgent" else "thought_level",
+                             "policy_thinking": o["thinking"], "thinking_name": thinking_option(cls["driver"]),
+                             "options": dict(cls.get("options") or {}), "author_families": o.get("author_families"),
                              "thinking_why": th_why, "when": o.get("when"), "tasks": o.get("tasks"),
                              "instances": [] if filtered else inst, "blocked": blocked, "filtered": filtered,
                              "single_vendor_skip": single_vendor_skip, "superseded": superseded,
@@ -675,7 +793,7 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
             inst = [i for i in inst if i not in unverified] + unverified
         if inst:
             swaps.append({"author_class": author_cls, "class": rc, "model": model, "thinking": rv.get("thinking"),
-                          "thinking_name": "effort" if drv == "claudeAgent" else "thought_level",
+                          "thinking_name": thinking_option(drv), "options": dict(rcls.get("options") or {}),
                           "instances": inst, "unverified": unverified})
     vendor = VENDOR_NAMES.get(drv, drv)
     other_names = "、".join(VENDOR_NAMES.get(d, d) for d in sorted(others))
@@ -689,6 +807,32 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
             "reason": reason + f" → 審 {vendor} 產出的第二意見改用同一家、不同模型、不同帳號（快到期的帳號排前面）"}
 
 
+def options_text(o):
+    """模型類別要顯式帶的派送選項（例如 codex 的 serviceTier: default），接在思考程度後面印。"""
+    return "".join(f"、{k}: {v}" for k, v in ((o or {}).get("options") or {}).items())
+
+
+def active_effort_trials(pol, mine):
+    """個人層 effort_trials 宣告、共用層也有的降檔閘：{名稱: 設定}；沒宣告就是空的（預設關閉）。"""
+    names = (mine or {}).get("effort_trials")
+    if not isinstance(names, list):
+        return {}
+    trials = (pol or {}).get("trials") or {}
+    return {n: trials[n] for n in names if isinstance(trials.get(n), dict) and trials[n].get("kind") == "effort"}
+
+
+def effort_trial_lines(pol, mine):
+    """show 的降檔閘段落：只在個人層有啟用時印。"""
+    act = active_effort_trials(pol, mine)
+    if not act:
+        return []
+    lines = ["\n降檔閘（個人層 effort_trials 啟用；brief 以工作包為單位交替兩臂，log 帶 --effort-trial）："]
+    for n, tr in act.items():
+        lines.append(f"  {n}：{tr['class']} 在 {'、'.join(tr.get('levels') or [])} 輪流 {tr['arm']} 對 {tr['baseline']}；"
+                     "stats 看對照，達標只建議、不自動改 effort_overrides")
+    return lines
+
+
 def burn_lines(burn):
     """show 的「第二意見改判」段落。"""
     if not burn:
@@ -697,7 +841,8 @@ def burn_lines(burn):
              f"  {'改判' if burn['triggered'] else '不改判'}：{burn['reason']}"]
     for sw in burn.get("swaps") or []:
         unv = f"（未實測：{'、'.join(sw['unverified'])}）" if sw.get("unverified") else ""
-        lines.append(f"  作者 {sw['author_class']} → 審查 {sw['class']}（{sw['model']}）{sw['thinking_name']} {sw['thinking']}；"
+        lines.append(f"  作者 {sw['author_class']} → 審查 {sw['class']}（{sw['model']}）{sw['thinking_name']} {sw['thinking']}"
+                     f"{options_text(sw)}；"
                      f"實例：{'、'.join(sw['instances'])}{unv}")
     if burn["triggered"]:
         lines.append("  審查者不能用作者那個帳號、也不能跟作者同一個模型；只剩作者那個帳號時維持原本的跨家第二意見。")
@@ -805,6 +950,11 @@ def _validate_annotation_override(ov):
                 invalid.append(k)
         elif k in ("retries_infra", "retries_quality"):
             if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
+                clean[k] = v
+            else:
+                invalid.append(k)
+        elif k == "review_findings":
+            if v is None or (isinstance(v, int) and not isinstance(v, bool) and v >= 0):
                 clean[k] = v
             else:
                 invalid.append(k)
@@ -1116,6 +1266,28 @@ def make_record(pol, args, version, profile, project, now=None):
     channel = getattr(args, "channel", "native") or "native"
     instance = getattr(args, "instance", None) or ("native" if channel == "native" else None)
 
+    # 降檔閘（kind: effort 的試行）：只記這筆屬於哪一個閘，臂從 thinking 判斷；類別與檔位要對得上，免得錯記污染比較
+    effort_trial = getattr(args, "effort_trial", None) or None
+    if effort_trial:
+        tr = (pol.get("trials") or {}).get(effort_trial)
+        if not isinstance(tr, dict) or tr.get("kind") != "effort":
+            raise SystemExit(f"--effort-trial：共用層 trials 沒有這個降檔閘（kind: effort）：{effort_trial}")
+        if args.cls != tr.get("class") or args.thinking not in (tr.get("arm"), tr.get("baseline")):
+            raise SystemExit(f"--effort-trial {effort_trial} 只收 {tr.get('class')} 的 {tr.get('arm')} 或 {tr.get('baseline')}："
+                             f"這筆是 {args.cls} {args.thinking}")
+        if level not in (tr.get("levels") or []):
+            raise SystemExit(f"--effort-trial {effort_trial} 只收級別 {'、'.join(tr.get('levels') or [])}：這筆是 {level}")
+    rf_raw = getattr(args, "review_findings", None)
+    if rf_raw is None:
+        review_findings = None
+    else:
+        try:
+            review_findings = int(rf_raw)
+        except (TypeError, ValueError):
+            raise SystemExit(f"--review-findings 要是非負整數（跨家審查確認的 P0／P1 數）：{rf_raw}") from None
+        if review_findings < 0 or isinstance(rf_raw, bool) or (isinstance(rf_raw, float) and rf_raw != review_findings):
+            raise SystemExit(f"--review-findings 要是非負整數（跨家審查確認的 P0／P1 數）：{rf_raw}")
+
     return {
         "ts": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds"),
         "project": getattr(args, "project", None) or project,
@@ -1153,6 +1325,8 @@ def make_record(pol, args, version, profile, project, now=None):
         "work_id": work_id,
         "eval_ref": eval_ref,
         "inferred": inferred,
+        "effort_trial": effort_trial,
+        "review_findings": review_findings,
     }
 
 
@@ -1301,6 +1475,8 @@ def project_record(row, annotations=None, pol=None, *, ambiguous_legacy_keys=Non
         out.setdefault("duration_sec", None)
         out.setdefault("work_id", None)
         out.setdefault("eval_ref", None)
+        out.setdefault("effort_trial", None)
+        out.setdefault("review_findings", None)
         out["inferred"] = inferred
         if "failure_attribution" not in out:
             out["failure_attribution"] = _derive_attribution(out)
@@ -1456,6 +1632,8 @@ def project_record(row, annotations=None, pol=None, *, ambiguous_legacy_keys=Non
             "duration_sec": out.get("duration_sec"),
             "work_id": out.get("work_id"),
             "eval_ref": out.get("eval_ref"),
+            "effort_trial": out.get("effort_trial"),
+            "review_findings": out.get("review_findings"),
             "failure_attribution": failure_attribution,
             "inferred": inferred,
         })
@@ -1498,6 +1676,84 @@ def wilson_ci(k, n, z=1.96):
 
 def rate(rows):
     return (sum(1 for r in rows if r.get("first_pass")) / len(rows)) if rows else None
+
+
+def trial_classes(tr):
+    """試行的類別：class 可以是單一類別或清單（gpt-shadow 同時看 Sol 與 Astra）。"""
+    c = (tr or {}).get("class")
+    return [x for x in c if isinstance(x, str)] if isinstance(c, list) else ([c] if isinstance(c, str) else [])
+
+
+def _median(vals):
+    vals = [float(v) for v in vals if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    return round(statistics.median(vals), 1) if vals else None
+
+
+def effort_trial_stats(name, tr, projected):
+    """降檔閘的兩臂對照：只算帶 effort_trial 標記的實地紀錄（避免挑選偏差），臂看派出去的 thinking。
+    指標：一次通過率＋Wilson、跨家審查確認的真缺陷率（已審樣本：有 review_findings 或同 work_id 的審查者紀錄）、
+    升級次數、中位耗時。達標只印「建議降檔，等你拍板」，絕不自動改個人層 effort_overrides。"""
+    arm, base = tr.get("arm"), tr.get("baseline")
+    tagged = [p for p in projected if p.get("effort_trial") == name and p.get("origin", "field") == "field"
+              and p.get("verdict") != "skipped" and p.get("class") == tr.get("class")]
+    reviews = {}
+    for p in projected:
+        if (p.get("role") in ("reviewer", "judge") and p.get("work_id") and p.get("subject_pass") is not None
+                and p.get("effort_trial") != name):
+            reviews.setdefault(p["work_id"], []).append(p["subject_pass"])
+
+    def arm_stats(th):
+        rows = [p for p in tagged if p.get("thinking") == th and p.get("model_ok") is not None]
+        n = len(rows)
+        fp = sum(1 for p in rows if p.get("first_pass") is True)
+        reviewed, defects = 0, 0
+        for p in rows:
+            rf = p.get("review_findings")
+            linked = reviews.get(p.get("work_id")) if p.get("work_id") else None
+            if rf is None and not linked:
+                continue
+            reviewed += 1
+            if (isinstance(rf, int) and rf > 0) or (linked and False in linked):
+                defects += 1
+        return {"thinking": th, "n": n, "first_pass": fp, "first_pass_rate": (fp / n) if n else None,
+                "wilson_ci": wilson_ci(fp, n), "reviewed_n": reviewed, "defects": defects,
+                "defect_rate": (defects / reviewed) if reviewed else None,
+                "defect_wilson_ci": wilson_ci(defects, reviewed),
+                "escalations": sum(_safe_int(p.get("escalations"), 0) for p in rows),
+                "median_duration_sec": _median(p.get("duration_sec") for p in rows)}
+
+    a, b = arm_stats(arm), arm_stats(base)
+    need, need_rev = tr.get("min_samples", 20), tr.get("min_reviewed", 10)
+    max_gap, min_speed = tr.get("max_gap_pp", 10), tr.get("min_speedup_pct", 30)
+    gap = None
+    if a["first_pass_rate"] is not None and b["first_pass_rate"] is not None:
+        gap = round((b["first_pass_rate"] - a["first_pass_rate"]) * 100, 1)
+    speedup = None
+    if a["median_duration_sec"] is not None and b["median_duration_sec"]:
+        speedup = round((b["median_duration_sec"] - a["median_duration_sec"]) / b["median_duration_sec"] * 100, 1)
+    recommend = False
+    if a["n"] < need or b["n"] < need:
+        verdict = f"樣本不足：{arm} 有 {a['n']} 筆、{base} 有 {b['n']} 筆，各要 {need} 筆"
+    elif gap >= max_gap:
+        verdict = f"維持 {base}：{arm} 一次通過率低 {gap} 個百分點（門檻 {max_gap}）"
+    elif a["reviewed_n"] < need_rev or b["reviewed_n"] < need_rev:
+        verdict = (f"審查樣本不足：{arm} 已審 {a['reviewed_n']} 筆、{base} 已審 {b['reviewed_n']} 筆，各要 {need_rev} 筆"
+                   "（--review-findings 或同 --work 的審查者 --subject-pass）")
+    elif a["defect_wilson_ci"][0] > b["defect_wilson_ci"][1]:
+        verdict = (f"維持 {base}：{arm} 的真缺陷率顯著較高（Wilson 區間 {a['defect_wilson_ci']} 對 "
+                   f"{b['defect_wilson_ci']}，沒有重疊）")
+    elif speedup is None:
+        verdict = "缺耗時：兩臂都要記 --duration-sec 才能判斷快多少"
+    elif speedup < min_speed:
+        verdict = f"維持 {base}：{arm} 中位耗時只快 {speedup}%（門檻 {min_speed}%）"
+    else:
+        recommend = True
+        verdict = (f"建議降檔，等你拍板：{arm} 一次通過率差 {gap} 個百分點（門檻 {max_gap}）、"
+                   f"真缺陷率區間重疊或較低、中位耗時快 {speedup}%；要改請自己調個人層 effort_overrides，這裡不自動改")
+    return [{"kind": "effort", "class": tr.get("class"), "levels": list(tr.get("levels") or []),
+             "arm": a, "baseline": b, "gap_pp": gap, "speedup_pct": speedup,
+             "verdict": verdict, "recommend": recommend, "revert": False, "promote": False,
+             "raw_trial_rate": a["first_pass_rate"], "wilson_ci": a["wilson_ci"]}]
 
 
 def stats(pol, rows, annotations=None):
@@ -1588,17 +1844,33 @@ def stats(pol, rows, annotations=None):
         attribution_counts[attr] = attribution_counts.get(attr, 0) + 1
 
     # 5. 試行判定：改以去噪 model_ok 為基準，附 raw_trial_rate 與 wilson_ci
+    #    class 可以是清單（gpt-shadow）；group_by 再依類別、角色分開看；goal: promote 印轉正建議；kind: effort 是降檔閘
     trials = {}
     for name, tr in (pol.get("trials") or {}).items():
-        clean_mine = [p for p in clean_field if p.get("class") == tr["class"]]
-        raw_mine = [r for r in judged if r.get("class") == tr["class"]]
-        levels = sorted({p.get("level") for p in (clean_mine or raw_mine)}, key=str)
+        if tr.get("kind") == "effort":
+            trials[name] = effort_trial_stats(name, tr, projected)
+            continue
+        tcls = trial_classes(tr)
+        group_by = [g for g in (tr.get("group_by") or []) if g in TRIAL_GROUP_KEYS]
+        promote = tr.get("goal") == "promote"
+        label_all = "、".join(tcls)
+        clean_mine = [p for p in clean_field if p.get("class") in tcls]
+        raw_mine = [r for r in judged if r.get("class") in tcls]
+        keys = sorted({(p.get("level"),) + tuple(p.get(g) for g in group_by) for p in (clean_mine or raw_mine)}, key=str)
         per = []
-        for lv in levels:
-            a = [p for p in clean_mine if p.get("level") == lv]
-            b = [p for p in clean_field if p.get("class") == tr["baseline"] and p.get("level") == lv]
-            raw_a = [r for r in raw_mine if r.get("level") == lv]
-            raw_b = [r for r in judged if r.get("class") == tr["baseline"] and r.get("level") == lv]
+        for key in keys:
+            lv, sub = key[0], dict(zip(group_by, key[1:]))
+
+            def match(r, lv=lv, sub=sub):
+                return r.get("level") == lv and all(r.get(g) == v for g, v in sub.items() if g != "class")
+
+            def mine_cls(r, sub=sub):
+                return "class" not in sub or r.get("class") == sub["class"]
+            label = sub.get("class") or label_all
+            a = [p for p in clean_mine if match(p) and mine_cls(p)]
+            b = [p for p in clean_field if p.get("class") == tr["baseline"] and match(p)]
+            raw_a = [r for r in raw_mine if match(r) and mine_cls(r)]
+            raw_b = [r for r in judged if r.get("class") == tr["baseline"] and match(r)]
             ok_a = sum(1 for p in a if p.get("model_ok") is True)
             ok_b = sum(1 for p in b if p.get("model_ok") is True)
             ra = (ok_a / len(a)) if a else None
@@ -1606,16 +1878,27 @@ def stats(pol, rows, annotations=None):
             ci_a = wilson_ci(ok_a, len(a))
             ci_b = wilson_ci(ok_b, len(b))
             gap = None if ra is None or rb is None else round((rb - ra) * 100, 1)
+            promote_ok = False
             if len(a) < tr["min_samples"]:
-                verdict = f"樣本不足：{tr['class']} 有 {len(a)} 筆，要 {tr['min_samples']} 筆"
+                verdict = f"樣本不足：{label} 有 {len(a)} 筆，要 {tr['min_samples']} 筆"
             elif len(b) < tr.get("min_baseline", 1):
-                verdict = f"基準不足：{tr['baseline']} 在這一級有 {len(b)} 筆，要 {tr.get('min_baseline', 1)} 筆（見 trials.{name}.note）"
+                verdict = f"基準不足：{tr['baseline']} 在這一組有 {len(b)} 筆，要 {tr.get('min_baseline', 1)} 筆（見 trials.{name}.note）"
+            elif promote:
+                if gap >= tr["max_gap_pp"]:
+                    verdict = f"不轉正：{label} 比 {tr['baseline']} 低 {gap} 個百分點（門檻 {tr['max_gap_pp']}）"
+                elif ci_a[1] < ci_b[0]:
+                    verdict = f"不轉正：{label} 的 Wilson 95% 區間整段低於 {tr['baseline']}（{ci_a} 對 {ci_b}）"
+                else:
+                    promote_ok = True
+                    verdict = (f"達轉正門檻，等你拍板：{label} 差距 {gap} 個百分點，低於門檻 {tr['max_gap_pp']}，"
+                               f"Wilson 區間 {ci_a} 對 {ci_b}")
             elif gap >= tr["max_gap_pp"]:
-                verdict = f"退回：{tr['class']} 比 {tr['baseline']} 低 {gap} 個百分點（門檻 {tr['max_gap_pp']}）"
+                verdict = f"退回：{label} 比 {tr['baseline']} 低 {gap} 個百分點（門檻 {tr['max_gap_pp']}）"
             else:
                 verdict = f"繼續試行：差距 {gap} 個百分點，低於門檻 {tr['max_gap_pp']}"
             per.append({
                 "level": lv,
+                **{f"group_{g}": v for g, v in sub.items()},
                 "trial_n": len(a),
                 "trial_rate": ra,
                 "raw_trial_n": len(raw_a),
@@ -1628,10 +1911,12 @@ def stats(pol, rows, annotations=None):
                 "gap_pp": gap,
                 "verdict": verdict,
                 "revert": verdict.startswith("退回"),
+                "promote": promote_ok,
             })
         trials[name] = per or [{
-            "verdict": f"樣本不足：{tr['class']} 還沒有紀錄",
+            "verdict": f"樣本不足：{label_all} 還沒有紀錄",
             "revert": False,
+            "promote": False,
             "raw_trial_rate": None,
             "wilson_ci": [0.0, 0.0],
         }]
@@ -1904,11 +2189,13 @@ def show_text(table, profile, has_personal, usage=None, pol=None, mine=None, acc
             detail = o.get("role") or o.get("note") or ""
             role = f"；{detail}" if detail else ""
             th_note = f"（{o['thinking_why']}）" if o.get("thinking_why") else ""
-            lines.append(f"  {head} {o['class']}（{o['model']}）{o['thinking_name']} {o['thinking']}{th_note}；{inst}{extra}{role}")
+            lines.append(f"  {head} {o['class']}（{o['model']}）{o['thinking_name']} {o['thinking']}{th_note}{options_text(o)}；"
+                         f"{inst}{extra}{role}")
             for b in o.get("blocked") or []:
                 lines.append(f"     不派 {b['instance']}：{b['why']}")
             if o["pending"]:
                 lines.append(f"     {o['pending'].strip()}")
+    lines += effort_trial_lines(pol, mine)
     if accounts:
         lines += accounts
     if pool_lines:
@@ -1978,14 +2265,30 @@ def stats_text(s, mode="both"):
                 f"\n審查抓蟲率（reviewer）：共 {vs['reviewer_total']} 筆，已評被審物 {vs['evaluated_n']} 筆，"
                 f"抓出真問題 {vs['caught_n']} 筆（{cpct}，95% CI [{vlo * 100:.1f}%, {vhi * 100:.1f}%]）"
             )
+    def pct_ci(rate_v, ci):
+        if rate_v is None:
+            return "—"
+        return f"{rate_v * 100:.1f}%（95% CI [{ci[0] * 100:.1f}%, {ci[1] * 100:.1f}%]）"
+
     for name, per in s["trials"].items():
         for p in per:
+            if p.get("kind") == "effort":
+                lv = "、".join(p.get("levels") or [])
+                lines.append(f"降檔閘 {name}（{p.get('class')}，{lv}；{p['arm']['thinking']} 對 {p['baseline']['thinking']}）：")
+                for tag, a in (("試", p["arm"]), ("基準", p["baseline"])):
+                    med = "—" if a["median_duration_sec"] is None else f"{a['median_duration_sec']:.1f}s"
+                    lines.append(f"  {tag} {a['thinking']}：{a['n']} 筆，一次通過 {pct_ci(a['first_pass_rate'], a['wilson_ci'])}；"
+                                 f"已審 {a['reviewed_n']} 筆，真缺陷 {a['defects']} 筆 {pct_ci(a['defect_rate'], a['defect_wilson_ci'])}；"
+                                 f"升級 {a['escalations']} 次；中位耗時 {med}")
+                lines.append(f"  判定：{p['verdict']}")
+                continue
             extra = ""
             if p.get("trial_rate") is not None and p.get("wilson_ci"):
                 lo, hi = p["wilson_ci"]
                 raw_s = f"，原始 {p['raw_trial_rate'] * 100:.1f}%" if p.get("raw_trial_rate") is not None else ""
                 extra = f"（去噪 {p['trial_rate'] * 100:.1f}%，95% CI [{lo * 100:.1f}%, {hi * 100:.1f}%]{raw_s}）"
-            lines.append(f"試行 {name}{'（' + p['level'] + '）' if p.get('level') else ''}：{p['verdict']}{extra}")
+            grp = "、".join(str(p[k]) for k in ("level", "group_class", "group_role") if p.get(k))
+            lines.append(f"試行 {name}{'（' + grp + '）' if grp else ''}：{p['verdict']}{extra}")
     return "\n".join(lines)
 
 
@@ -2176,29 +2479,34 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     th = pol["usage_signal"]["claude_weekly_threshold_pct"]
     c_quotas = account_pool.claude_quotas(state, rows, mine, th)
     c_sel = account_pool.select_claude_instance(rows, mine, c_quotas, pdoc)
+    # Codex（GPT）：只讀 T3 快取的 usageLimits.windows；GPT 第二意見的 usage_gate 用 codex_weekly_threshold_pct
+    x_th = pol["usage_signal"].get("codex_weekly_threshold_pct", th)
+    x_quotas = account_pool.codex_quotas(state, rows, mine, x_th, state_doc=pdoc)
+    x_sel = account_pool.select_claude_instance(rows, mine, x_quotas, pdoc, driver="codex")
     plan = account_pool.failover_plan(pol, mine, rows, pdoc, c_quotas)
     alerts = account_pool.pending_alerts(pdoc, rows)
     u = weekly_usage(state, th)  # 這段對話自己（native）的狀態列快照
     per_inst = {q["instance"]: instance_usage(q, th) for q in c_quotas}
+    per_inst.update({q["instance"]: instance_usage(q, x_th) for q in x_quotas})
     if u.get("over") is not None:
         per_inst["native"] = u
     verified = verified_pairs(state)
     table = resolved(pol, mine, agent, judge, model_note, claude_order=c_sel.get("ordered"),
-                     verified=verified, usage=per_inst)
+                     verified=verified, usage=per_inst, orders={"codex": x_sel.get("ordered")})
     sob = pol.get("second_opinion_burn") or {}
-    cands = account_pool.burn_candidates(rows, mine, c_quotas, pdoc, within_hours=sob.get("within_hours"),
+    cands = account_pool.burn_candidates(rows, mine, c_quotas + x_quotas, pdoc, within_hours=sob.get("within_hours"),
                                          min_remaining_pct=sob.get("min_weekly_remaining_pct", 20), forced=list(forced_burn or []))
     burn = burn_decision(pol, mine, cands, agent, judge, model_note, verified)
-    return {"rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas,
-            "claude_selection": c_sel, "failover": plan, "alerts": alerts, "usage": u, "usage_by_instance": per_inst,
+    manual = manual_candidates(rows, pdoc)
+    return {"rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas, "manual": manual,
+            "claude_selection": c_sel, "codex_quotas": x_quotas, "codex_selection": x_sel, "codex_threshold": x_th,
+            "failover": plan, "alerts": alerts, "usage": u, "usage_by_instance": per_inst,
             "table": table, "burn": burn}
 
 
 def model_family(pol, cls):
-    """審查要換「不同家的模型」：看模型代號是哪一家（antigravity-opus 跑的是 Claude 的模型，算 Claude）。"""
-    c = pol["model_classes"][cls]
-    model = str(c.get("model", ""))
-    return "claude" if model.startswith("claude-") else "gemini" if model.startswith("gemini-") else c.get("driver")
+    """審查要換「不同家的模型」：看模型代號是哪一家（antigravity-opus 跑的是 Claude 的模型，算 Claude；GPT 算 codex）。"""
+    return class_family(pol["model_classes"][cls])
 
 
 def brief_channels(pol, mine, driver, instance):
@@ -2217,7 +2525,7 @@ def _brief_option(pol, mine, o):
     insts = list(o.get("instances") or [])
     chans = brief_channels(pol, mine, drv, insts[0] if insts else None)
     return {"kind": o.get("kind"), "class": o["class"], "model": o["model"], "driver": drv,
-            "thinking_name": o["thinking_name"], "thinking": o["thinking"],
+            "thinking_name": o["thinking_name"], "thinking": o["thinking"], "options": dict(o.get("options") or {}),
             "instance": insts[0] if insts else None, "instances": insts, "unverified": list(o.get("unverified") or []),
             "channel": chans[0], "channels": chans, "when": o.get("when"), "note": o.get("role") or o.get("note")}
 
@@ -2234,14 +2542,93 @@ def _skip_reason(o):
     return "沒有實例"
 
 
-def brief_pick(pol, mine, table, burn, task, author_class=None):
+def resolve_author_class(pol, author_class):
+    """--author-class 可以寫類別或家族名（claude、gemini、codex；gpt 是 codex 的別名）：家族名對到該家第一個
+    非選配類別（claude → claude-opus、gemini → gemini-carbon、codex → codex-sol）。不認得就回 None。"""
+    classes = pol["model_classes"]
+    if author_class in classes:
+        return author_class
+    fam = FAMILY_ALIASES.get(str(author_class or "").lower())
+    if not fam:
+        return None
+    picks = [c for c, spec in classes.items() if class_family(spec) == fam]
+    return next((c for c in picks if not classes[c].get("opt_in")), picks[0] if picks else None)
+
+
+def manual_candidates(rows, state_doc=None, now=None):
+    """可手動派的帳號（brief 找不到能自動派的跨家審查者時提示用）：profile 有登記、本人名下、只給手動、T3 裡有而且沒停用、
+    沒被狀態檔擋住。沒登記或擁有人未確認的不列（例如擁有人未確認的 GPT 帳號）。回 [{instance, driver, account}]。"""
+    import account_pool
+    out = []
+    for r in rows or []:
+        if (r.get("usage_scope") != "manual_only" or not r.get("registered") or r.get("owner") not in (None, "self")
+                or r.get("in_t3") is not True or r.get("enabled") is False):
+            continue
+        if state_doc is not None and account_pool.is_blocked(state_doc, r["id"], driver=r.get("driver"), now=now)[0]:
+            continue
+        out.append({"instance": r["id"], "driver": r.get("driver"), "account": r.get("account") or r.get("label") or r["id"]})
+    return out
+
+
+def effort_assignments(pol, mine, rows=(), pendings=(), work_id=None):
+    """降檔閘（個人層 effort_trials 有啟用的才算）這次要用哪一臂：{名稱: {thinking, why}}。
+    以工作包為單位交替：同一個 --work 沿用上次那一臂；否則看帶標記的紀錄＋還沒記 log 的 pending，
+    哪一臂的工作包少就派哪一臂；一樣多就跟最近一次相反；都沒有就從低檔（arm）開始。"""
+    out = {}
+    for name, tr in active_effort_trials(pol, mine).items():
+        arms = (tr["arm"], tr["baseline"])
+        tagged = [r for r in list(rows) + list(pendings)
+                  if isinstance(r, dict) and r.get("effort_trial") == name and r.get("thinking") in arms]
+        tagged.sort(key=lambda r: str(r.get("ts") or ""))
+        prev = next((r for r in reversed(tagged) if work_id and r.get("work_id") == work_id), None)
+        if prev:
+            out[name] = {"thinking": prev["thinking"], "why": f"同一個工作包 {work_id} 沿用上次的 {prev['thinking']}"}
+            continue
+        seen, counts = set(), dict.fromkeys(arms, 0)
+        for r in tagged:
+            key = r.get("work_id") or id(r)
+            if (r["thinking"], key) in seen:
+                continue
+            seen.add((r["thinking"], key))
+            counts[r["thinking"]] += 1
+        if not tagged:
+            th, why = tr["arm"], "還沒有紀錄，從低檔開始"
+        elif counts[arms[0]] != counts[arms[1]]:
+            th = min(arms, key=lambda a: counts[a])
+            why = f"{th} 的工作包較少（{arms[0]} {counts[arms[0]]}、{arms[1]} {counts[arms[1]]}）"
+        else:
+            last = tagged[-1]["thinking"]
+            th = arms[1] if last == arms[0] else arms[0]
+            why = f"兩臂一樣多（各 {counts[arms[0]]}），跟最近一次（{last}）相反"
+        out[name] = {"thinking": th, "why": why}
+    return out
+
+
+def _apply_effort(pol, mine, opt, level, assign):
+    """主路由或備援是降檔閘的類別與級別時，思考程度換成這次分到的那一臂，並標上閘的名字。"""
+    if not opt or opt.get("kind") != "route":
+        return opt
+    for name, tr in active_effort_trials(pol, mine).items():
+        if name in (assign or {}) and opt["class"] == tr.get("class") and level in (tr.get("levels") or []):
+            a = assign[name]
+            return {**opt, "thinking": a["thinking"], "effort_trial": name, "effort_why": a["why"],
+                    "effort_arms": (tr["arm"], tr["baseline"])}
+    return opt
+
+
+def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, effort=None):
     """從 resolved() 的分派表挑這個任務類型要用的：第 1 個沒跳過、接這個任務的主路由（route），加最多 1 個備援；
-    有前置（prework）就附第一個能派的；給了作者類別就附審查選項（額度到期改判優先，否則第一個不同家模型的第二意見）。"""
+    有前置（prework）就附第一個能派的；給了作者類別就附審查選項（額度到期改判優先，否則第一個不同家模型的第二意見）。
+    author_class 可以寫家族名（claude、gemini、codex／gpt）。manual：manual_candidates 的結果，找不到能自動派的跨家審查者時
+    改印可手動派的帳號（要使用者同意）。effort：effort_assignments 的結果（降檔閘有啟用才有），套到主路由與備援。"""
     tasks, classes = pol["tasks"], pol["model_classes"]
     if task not in tasks:
         raise SystemExit(f"任務類型不存在：{task}，可選：{'、'.join(tasks)}")
-    if author_class and author_class not in classes:
-        raise SystemExit(f"模型類別不存在：{author_class}，可選：{'、'.join(classes)}")
+    if author_class:
+        resolved_cls = resolve_author_class(pol, author_class)
+        if not resolved_cls:
+            raise SystemExit(f"模型類別不存在：{author_class}，可選：{'、'.join(classes)}，或家族名 claude、gemini、codex（gpt）")
+        author_class = resolved_cls
     level = tasks[task]["level"]
     lv = table[level]
 
@@ -2250,10 +2637,14 @@ def brief_pick(pol, mine, table, burn, task, author_class=None):
 
     routes = [o for o in lv["options"] if o["kind"] == "route" and takes(o)]
     usable = [o for o in routes if not o["skip"]]
-    primary = _brief_option(pol, mine, usable[0]) if usable else None
-    backup = _brief_option(pol, mine, usable[1]) if len(usable) > 1 else None
+    primary = _apply_effort(pol, mine, _brief_option(pol, mine, usable[0]) if usable else None, level, effort)
+    backup = _apply_effort(pol, mine, _brief_option(pol, mine, usable[1]) if len(usable) > 1 else None, level, effort)
     first = routes.index(usable[0]) if usable else len(routes)
-    skipped = [{"class": o["class"], "why": _skip_reason(o)} for o in routes[:first]]
+    # 已跳過只列這個人有的那幾家（有實例或被擋下的實例）；沒有的家族（例如只訂 GPT 的人的 Claude、Gemini）不列，免得看起來能派
+    have = {classes[o["class"]]["driver"] for lvx in table.values() for o in lvx["options"]
+            if o.get("instances") or o.get("blocked")}
+    have |= {classes[o["class"]]["driver"] for lvx in table.values() for o in lvx["options"] if "native" in (o.get("instances") or [])}
+    skipped = [{"class": o["class"], "why": _skip_reason(o)} for o in routes[:first] if classes[o["class"]]["driver"] in have]
     pre = next((o for o in lv["options"] if o["kind"] == "prework" and takes(o) and not o["skip"]), None)
     review = None
     if author_class:
@@ -2275,15 +2666,19 @@ def brief_pick(pol, mine, table, burn, task, author_class=None):
                     swap = None
             fam, author_model = model_family(pol, author_class), classes[author_class]["model"]
 
-            def _cross_eligible(o):
-                if o["kind"] != "second_opinion" or o["skip"]:
+            def _family_ok(o):
+                """不同家、不同模型、接這個任務；選項寫了 author_families 的只審那幾家的產出。"""
+                if o["kind"] != "second_opinion" or not takes(o):
                     return False
                 if model_family(pol, o["class"]) == fam or o["model"] == author_model:
                     return False
-                # 政策明訂 gemini-pro（Neon）僅作審 Claude Opus 的備援，不得降級審 Claude Fable
-                if author_class == "claude-fable" and o["class"] == "gemini-pro":
+                if o.get("author_families") and fam not in o["author_families"]:
                     return False
-                return True
+                # 政策明訂 gemini-pro（Neon）僅作審 Claude Opus 的備援，不得降級審 Claude Fable
+                return not (author_class == "claude-fable" and o["class"] == "gemini-pro")
+
+            def _cross_eligible(o):
+                return _family_ok(o) and not o["skip"]
 
             cross = next((o for o in lv["options"] if _cross_eligible(o)), None)
             if swap:
@@ -2306,11 +2701,34 @@ def brief_pick(pol, mine, table, burn, task, author_class=None):
                 review = {"source": "cross_vendor", "author_class": author_class, **_brief_option(pol, mine, cross)}
             else:
                 review = {"source": "none", "author_class": author_class,
-                          "why": "這一級沒有能派的對等不同家審查者：不做跨家審查，也不讓同一個模型審自己"}
+                          "why": "這一級沒有能自動派的對等不同家審查者：不自動做跨家審查，也不讓同一個模型審自己"}
+                # 可手動派的跨家帳號（要使用者同意）：照政策第二意見的順序，第一個有手動帳號的不同家選項
+                for o in lv["options"]:
+                    drv = classes[o["class"]]["driver"]
+                    insts = [m["instance"] for m in (manual or []) if m.get("driver") == drv]
+                    if _family_ok(o) and insts:
+                        review["manual"] = {"class": o["class"], "model": o["model"], "thinking_name": o["thinking_name"],
+                                            "thinking": o["thinking"], "options": dict(o.get("options") or {}),
+                                            "instances": insts}
+                        break
+                # 同家降級（照 second_opinion_burn.same_vendor）：只在沒有其他家可自動派時提示，標明不是跨家審查
+                configured = {(sp or {}).get("driver") for sp in ((mine or {}).get("instances") or {}).values()
+                              if (sp or {}).get("classes") and (sp or {}).get("usage_scope") != "manual_only"}
+                configured |= {classes[o["class"]]["driver"] for o in lv["options"] if "native" in (o.get("instances") or [])}
+                sv = ((pol.get("second_opinion_burn") or {}).get("same_vendor") or {}).get(author_class) or {}
+                rc = sv.get("class")
+                rinst = next((list(o["instances"]) for lvx in table.values() for o in lvx["options"]
+                              if o["class"] == rc and o.get("instances")), []) if rc in classes else []
+                if rinst and len(configured) <= 1:  # 對照的審查者這個人沒有就不提示（不出現沒有的家族或模型）
+                    review["same_vendor"] = {"class": rc, "model": classes[rc]["model"],
+                                             "thinking_name": thinking_option(classes[rc]["driver"]),
+                                             "thinking": sv.get("thinking"), "options": dict(classes[rc].get("options") or {}),
+                                             "instances": rinst}
     prework = _brief_option(pol, mine, pre) if pre else None
     picked = [x for x in (primary, backup, prework, review) if x and x.get("driver")]
     return {"task": task, "level": level, "level_name": lv.get("name", level), "primary": primary, "backup": backup,
             "prework": prework, "review": review, "skipped": skipped,
+            "effort_trial": (primary or {}).get("effort_trial"),
             "antigravity_finish": list(AGY_FINISH_SHORT) if any(x["driver"] == "antigravity" for x in picked) else None}
 
 
@@ -2330,7 +2748,7 @@ def _brief_line(head, o, channels=True):
     more = [_clip(i, 24) for i in o["instances"][1:3]]
     inst += f"（另有 {'、'.join(more)}）" if more else ""
     inst += "（未實測，先小量探測）" if o["instance"] in (o.get("unverified") or []) else ""
-    line = f"{head}：{o['class']}（{o['model']}）{o['thinking_name']} {o['thinking']}；實例 {inst}"
+    line = f"{head}：{o['class']}（{o['model']}）{o['thinking_name']} {o['thinking']}{options_text(o)}；實例 {inst}"
     return line + (f"；管道 {' > '.join(o['channels'])}" if channels else "")
 
 
@@ -2367,6 +2785,18 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
             extra_r = f"；{_clip(r['note'], 48)}"
         add(_brief_line(f"審查（作者 {r['author_class']}）", r) + extra_r
             if r.get("class") else f"審查（作者 {r['author_class']}）：{r['why']}")
+        m = r.get("manual")
+        if m:
+            add(f"  可手動派（手動帳號，要使用者同意）：{m['class']}（{m['model']}）{m['thinking_name']} {m['thinking']}"
+                f"{options_text(m)}；帳號 {'、'.join(_clip(i, 24) for i in m['instances'][:3])}")
+        sv = r.get("same_vendor")
+        if sv:
+            where = "、".join(_clip(i, 24) for i in sv["instances"][:2]) or "沒有能派的實例"
+            add(f"  同家降級（只有一家，不算跨家審查，優先用跟作者不同的帳號）：{sv['class']}（{sv['model']}）"
+                f"{sv['thinking_name']} {sv['thinking']}{options_text(sv)}；實例 {where}")
+    if p and p.get("effort_trial"):
+        add(f"降檔閘 {p['effort_trial']}：這次是 {p['thinking']} 臂（{_clip(p.get('effort_why'), 40)}）；"
+            f"兩臂 {' 對 '.join(p.get('effort_arms') or ())}，同一個工作包不換臂")
     if b.get("prework"):
         add(_brief_line("前置（可選，不下結論）", b["prework"], channels=False), 3)
     if b.get("skipped"):
@@ -2379,7 +2809,8 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
     active = r if is_review_target else p
     if active:
         tag = "（審查路由）" if is_review_target else ""
-        add(f"任務說明寫明：級別 {b['level']}、{active['thinking_name']} {active['thinking']}{tag}、時間或回合上限（超過主控 task_cancel）；結果由主控驗收")
+        add(f"任務說明寫明：級別 {b['level']}、{active['thinking_name']} {active['thinking']}{options_text(active)}{tag}、"
+            "時間或回合上限（超過主控 task_cancel）；結果由主控驗收")
         if b.get("brief_id"):
             kind_tag = "［審查］" if is_review_target else ""
             add(f"brief_id：{b['brief_id']}（已記 pending{kind_tag}；收完結果用下面這行記，欄位與耗時自動帶入）")
@@ -2387,7 +2818,10 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
         else:
             where = "" if active["channel"] == "native" else f" --channel {active['channel']} --instance {active['instance']}"
             role_flag = " --role reviewer" if (is_review_target and b["task"] != "verify") else ""
-            add(f"log：{runner} log --task {b['task']} --class {active['class']} --thinking {active['thinking']}{where}{role_flag} {verdict}")
+            et = f" --effort-trial {active['effort_trial']}" if active.get("effort_trial") else ""
+            wk = f" --work {b['work_id']}" if b.get("work_id") else ""
+            add(f"log：{runner} log --task {b['task']} --class {active['class']} --thinking {active['thinking']}{where}{role_flag}"
+                f"{et}{wk} {verdict}")
 
     def render(keep):
         return "\n".join(text for i, (_, text) in enumerate(rows) if i in keep)
@@ -2443,12 +2877,33 @@ def write_pending(state, b, now=None):
            "channel": picked["channel"], "instance": picked["instance"]}
     if role:
         doc["role"] = role
+    if picked.get("effort_trial"):
+        doc["effort_trial"] = picked["effort_trial"]
+    if b.get("work_id"):
+        doc["work_id"] = b["work_id"]
     pdir = pending_dir(state)
     pdir.mkdir(parents=True, exist_ok=True)
     _prune_stale_pending(pdir, now)
     path = pdir / f"{brief_id}.json"
     path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     return brief_id, path
+
+
+def list_pending(state):
+    """還沒記 log 的 pending（降檔閘交替時算進去）；讀不懂的略過。"""
+    out = []
+    try:
+        files = sorted(pending_dir(state).glob("*.json"))
+    except OSError:
+        return out
+    for f in files:
+        try:
+            doc = json.loads(f.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(doc, dict):
+            out.append(doc)
+    return out
 
 
 def read_pending(state, brief_id):
@@ -2497,6 +2952,12 @@ def apply_pending(args, pending, pol=None, now=None):
             args.instance = pending["instance"]
     if getattr(args, "channel", None) == "native" and explicit_inst is None:
         args.instance = "native"
+    if getattr(args, "work", None) is None and isinstance(pending.get("work_id"), str) and pending["work_id"]:
+        args.work = pending["work_id"]
+    # 降檔閘：類別與思考程度都跟 brief 分到的一樣才沿用標記；改了就不算這一臂（免得錯記污染對照）
+    if (getattr(args, "effort_trial", None) is None and isinstance(pending.get("effort_trial"), str)
+            and getattr(args, "cls", None) == pending_cls and getattr(args, "thinking", None) == pending.get("thinking")):
+        args.effort_trial = pending["effort_trial"]
     if getattr(args, "duration_sec", None) is None:
         try:
             started = datetime.fromisoformat(str(pending.get("ts")))
@@ -2554,7 +3015,8 @@ def main(argv=None):
     p = sub.add_parser("brief", help="單步選路：只印這個任務類型該用的主路由、最多 1 個備援與 log 樣板（<= 1,500 bytes）")
     p.add_argument("--task", required=True, help="任務類型（共用層 tasks 的 key）")
     p.add_argument("--agent", choices=list(AGENT_DRIVER), default="claude")
-    p.add_argument("--author-class", help="被審物的作者類別：加印對應的跨家（或額度到期改判的）審查選項")
+    p.add_argument("--author-class", help="被審物的作者類別或家族名（claude、gemini、codex／gpt）：加印對應的跨家（或額度到期改判的）審查選項")
+    p.add_argument("--work", default=None, help="工作包 ID：降檔閘同一個工作包沿用同一臂；--track 時寫進 pending、log 自動帶入")
     p.add_argument("--burn", action="append", default=[], metavar="實例",
                    help="使用者明說要燒的實例（可重複），同 show --burn")
     p.add_argument("--track", action="store_true",
@@ -2589,6 +3051,8 @@ def main(argv=None):
     p.add_argument("--defect", choices=DEFECT_KINDS, default=None, help="模型缺陷分類")
     p.add_argument("--duration-sec", type=float, default=None, help="本次委派耗時（秒）")
     p.add_argument("--work", default=None, help="同一工作包／對照實驗叢集 ID")
+    p.add_argument("--effort-trial", default=None, help="降檔閘名稱（共用層 trials 裡 kind: effort 的）：brief 印了哪一臂就帶這個")
+    p.add_argument("--review-findings", type=int, default=None, help="跨家審查確認的 P0／P1 數（降檔閘的真缺陷指標，選填）")
     p.add_argument("--eval-ref-json", default=None, help="關聯盲評／評測 JSON 物件字串")
     p.add_argument("--channel", choices=CHANNELS, default=None, help="沒給就是 native（有 --from-brief 時用 pending 檔的）")
     p.add_argument("--instance")
@@ -2651,9 +3115,13 @@ def main(argv=None):
         return 1 if errors else 0
     if args.cmd == "brief":
         live = live_view(pol, mine, data, state, args.agent, args.burn)
-        b = brief_pick(pol, mine, live["table"], live["burn"], args.task, args.author_class)
+        effort = None
+        if active_effort_trials(pol, mine):  # 降檔閘沒啟用就不讀紀錄，brief 行為跟原本一樣
+            effort = effort_assignments(pol, mine, read_log(log_path(state))[0], list_pending(state), args.work)
+        b = brief_pick(pol, mine, live["table"], live["burn"], args.task, args.author_class,
+                       manual=live.get("manual"), effort=effort)
         b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,
-                  "refactor_checklist": refactor_checklist(args.desc)})
+                  "refactor_checklist": refactor_checklist(args.desc), "work_id": args.work})
         if args.track:
             b["brief_id"], path = write_pending(state, b)
             b["pending_file"] = str(path)
@@ -2670,6 +3138,9 @@ def main(argv=None):
         plines = []
         if c_sel.get("chosen"):
             plines.append(f"  Claude 實例推薦（工作包邊界挑，同一條不中途換）：{c_sel['chosen']}（{c_sel['reason']}）")
+        x_sel = live.get("codex_selection") or {}
+        if x_sel.get("chosen"):
+            plines.append(f"  Codex 實例推薦（同上，weekly-first）：{x_sel['chosen']}（{x_sel['reason']}）")
         plines.append("")
         plines += account_pool.failover_text(plan).splitlines()
         if alerts:
@@ -2677,6 +3148,7 @@ def main(argv=None):
             plines += [f"  [{a['severity']}] {a['message']}" for a in alerts]
         print(json.dumps({"usage": u, "usage_by_instance": per_inst, "second_opinion_burn": burn,
                           "claude_quotas": c_quotas, "claude_selection": c_sel,
+                          "codex_quotas": live.get("codex_quotas"), "codex_selection": x_sel,
                           "levels": table, "channels": pol.get("channels"), "accounts": rows,
                           "filtered_models": filtered, "model_hints": hints, "failover": plan,
                           "alerts": alerts, "visibility": visibility(pol, mine),
@@ -2855,7 +3327,8 @@ def selftest():
        and med[1]["thinking"] == "xhigh" and med[1]["thinking_name"] == "thought_level"
        and any(o["class"] == "claude-opus" and o["thinking"] == "medium" and o["tasks"] == ["docs", "readonly"] for o in med)
        and any(o["class"] == "claude-opus" and o["thinking"] == "high" and o["tasks"] == ["ui-small", "code-small"] for o in med)
-       and med[-1]["class"] == "claude-sonnet")
+       and [o for o in med if model_family(pol, o["class"]) != "codex"][-1]["class"] == "claude-sonnet"
+       and all(o["skip"] and not o["instances"] for o in med if model_family(pol, o["class"]) == "codex"))
     ov_t = resolved(pol, {**sample, "effort_overrides": {"claude-opus": "medium"}}, "claude")
     ok("個人層 effort_overrides 可覆寫特定類別／級別的思考程度，不合法覆寫會被 check 擋下",
        [o for o in ov_t["verify"]["options"] if o["class"] == "claude-opus"][0]["thinking"] == "medium"
@@ -2977,10 +3450,13 @@ def selftest():
        and any("禁用 medium" in e for e in check(pol, {**sample, "effort_overrides": {"gemini-fast": "medium"}}))
        and forbidden_thinking(pol, "gemini-carbon", sample) == {"low", "medium"}
        and forbidden_thinking(pol, "claude-opus", sample) == set())
-    ok("個人層 forbid_thinking 寫錯會被 check 擋下（不是對照表、鍵不是類別或 gemini、值不是檔位）",
+    ok("個人層 forbid_thinking 寫錯會被 check 擋下（不是對照表、鍵不是類別或家族鍵 gemini、codex、值不是檔位）",
        any("forbid_thinking" in e for e in check(pol, {"forbid_thinking": ["low"]}))
        and any("forbid_thinking 的鍵" in e for e in check(pol, {"forbid_thinking": {"nope": ["low"]}}))
-       and any("forbid_thinking.gemini" in e for e in check(pol, {"forbid_thinking": {"gemini": ["ultra"]}})))
+       and any("forbid_thinking.gemini" in e for e in check(pol, {"forbid_thinking": {"gemini": ["huge"]}}))
+       and not check(pol, {"forbid_thinking": {"codex": ["low"], "gemini": ["ultra"]}})
+       and forbidden_thinking(pol, "codex-astra", {"forbid_thinking": {"codex": ["low"]}}) == {"low"}
+       and forbidden_thinking(pol, "claude-opus", {"forbid_thinking": {"codex": ["low"]}}) == set())
     econ_nf = resolved(pol, {**no_forbid, "thinking_preference": "economy"}, "claude")
     econ_f = resolved(pol, {**sample, "thinking_preference": "economy", "effort_overrides": {"medium.gemini-carbon": "medium"}}, "claude")
     ok("show／brief 的檔位照個人層禁用：被禁用的檔位往上改到沒禁用的，沒宣告的照常",
@@ -3239,6 +3715,30 @@ def selftest():
     ok("log 的 --task、--class、--thinking 缺任何一個，make_record 仍明確擋下",
        fails(lambda: make_record(pol, argparse.Namespace(task="docs", cls=None, thinking="medium", verdict="pass"),
                                  "v", "p", "x")))
+
+    # 2026-11-30 Q5：GPT 接線與降檔閘（完整情境在 tests/test_dispatch_gpt_effort.py）
+    gpt_mine = {"instances": {"cx": {"driver": "codex", "classes": ["codex-sol", "codex-astra"]},
+                              "ag": {"driver": "antigravity", "classes": ["gemini-carbon"]}}, "effort_trials": ["effort-opus-high-vs-xhigh"]}
+    g_t = resolved(pol, gpt_mine, "claude", judge=lambda i, m: (m != "gemini-4-carbon", "測試冷卻"))
+    g_b = brief_pick(pol, gpt_mine, g_t, None, "synthesis", "claude-opus")
+    ok("GPT：Carbon 冷卻時審 Claude 產出改派 codex-sol high，顯式帶 reasoningEffort 與 serviceTier: default；作者寫 gpt 換家審",
+       check(pol, gpt_mine) == [] and (g_b["review"]["class"], g_b["review"]["thinking"]) == ("codex-sol", "high")
+       and "reasoningEffort high、serviceTier: default" in brief_text({**g_b, "profile": "t"})
+       and model_family(pol, brief_pick(pol, gpt_mine, g_t, None, "synthesis", "gpt")["review"]["class"]) == "claude")
+    ok("GPT：沒有 GPT 實例的人，所有 GPT 選項都跳過",
+       all(o["skip"] for lv in resolved(pol, sample, "claude").values() for o in lv["options"] if model_family(pol, o["class"]) == "codex"))
+
+    def e_rows(th, n_pass, dur):
+        return [{"schema_version": 2, "origin": "field", "verdict": "pass", "class": "claude-opus", "level": "high", "role": "author",
+                 "thinking": th, "first_pass": i < n_pass, "model_ok": i < n_pass, "duration_sec": dur, "work_id": f"{th}{i}",
+                 "effort_trial": "effort-opus-high-vs-xhigh", "review_findings": (1 if i == 0 else 0) if i < 12 else None}
+                for i in range(20)]
+    e_ok = stats(pol, e_rows("high", 18, 100.0) + e_rows("xhigh", 19, 200.0))["trials"]["effort-opus-high-vs-xhigh"][0]
+    e_gap = stats(pol, e_rows("high", 14, 100.0) + e_rows("xhigh", 19, 200.0))["trials"]["effort-opus-high-vs-xhigh"][0]
+    ok("降檔閘：兩臂各 20 筆、差 5 個百分點、缺陷率重疊、快 50% → 建議降檔等你拍板；差 25 個百分點 → 維持 xhigh；沒啟用不套",
+       e_ok["recommend"] and e_ok["verdict"].startswith("建議降檔，等你拍板")
+       and not e_gap["recommend"] and e_gap["verdict"].startswith("維持 xhigh")
+       and effort_assignments(pol, sample) == {} and effort_assignments(pol, gpt_mine)["effort-opus-high-vs-xhigh"]["thinking"] == "high")
 
     print(f"\n{'全部通過' if not failures else f'{len(failures)} 項失敗'}")
     return 1 if failures else 0
