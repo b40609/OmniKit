@@ -317,28 +317,54 @@ def scan_fakegreen_diff(
     return findings
 
 
+def _collect_target_names(node: ast.AST, out: set[str], prefix: str = "") -> None:
+    if isinstance(node, ast.Name):
+        out.add(f"{prefix}{node.id}")
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            _collect_target_names(elt, out, prefix)
+
+
+def _collect_stmts(stmts: list[ast.stmt], out: set[str], prefix: str = "") -> None:
+    for node in stmts:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out.add(f"{prefix}{node.name}")
+        elif isinstance(node, ast.ClassDef):
+            cls_full = f"{prefix}{node.name}"
+            out.add(cls_full)
+            _collect_stmts(node.body, out, f"{cls_full}.")
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                _collect_target_names(tgt, out, prefix)
+        elif isinstance(node, ast.AnnAssign):
+            _collect_target_names(node.target, out, prefix)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    out.add(f"{prefix}{alias.asname or alias.name}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                out.add(f"{prefix}{alias.asname or alias.name.split('.', 1)[0]}")
+        elif isinstance(node, (ast.If, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor)):
+            _collect_stmts(node.body, out, prefix)
+            _collect_stmts(getattr(node, "orelse", []), out, prefix)
+        elif isinstance(node, ast.Try):
+            _collect_stmts(node.body, out, prefix)
+            for h in node.handlers:
+                _collect_stmts(h.body, out, prefix)
+            _collect_stmts(node.orelse, out, prefix)
+            _collect_stmts(node.finalbody, out, prefix)
+
+
 def extract_python_symbols(py_path: Path) -> set[str] | None:
-    """以純標準庫 AST 抽出 Python 檔頂層 def / async def / class（含方法 Class.method）與頂層賦值常數。"""
+    """以純標準庫 AST 抽出 Python 檔模組與類別符號（含多重賦值、條件／例外區塊、import 轉出、類別屬性與巢狀類別）。"""
     try:
         src = py_path.read_text(encoding="utf-8", errors="replace")
         tree = ast.parse(src, filename=str(py_path))
     except (OSError, SyntaxError):
         return None
     symbols: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            symbols.add(node.name)
-        elif isinstance(node, ast.ClassDef):
-            symbols.add(node.name)
-            for child in node.body:
-                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    symbols.add(f"{node.name}.{child.name}")
-        elif isinstance(node, ast.Assign):
-            for tgt in node.targets:
-                if isinstance(tgt, ast.Name):
-                    symbols.add(tgt.id)
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            symbols.add(node.target.id)
+    _collect_stmts(tree.body, symbols)
     return symbols
 
 
@@ -361,7 +387,11 @@ def scan_doc_symbol_drift(repo_root: Path, scan_targets: list[Path]) -> list[dic
                 continue
             py_path = repo_root / py_rel
             if not py_path.is_file():
-                continue  # 檔案缺失已由 dangling_reference 捕捉，避免重複回報
+                rel_alt = src.parent / py_rel
+                if rel_alt.is_file():
+                    py_path = rel_alt
+                else:
+                    continue  # 檔案缺失已由 dangling_reference 捕捉，避免重複回報
             if py_path not in cache:
                 cache[py_path] = extract_python_symbols(py_path)
             defined = cache[py_path]

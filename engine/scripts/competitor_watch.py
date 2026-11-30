@@ -86,13 +86,18 @@ INTENT_LENS_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
 URL_RE = re.compile(r"https?://[^\s<>\"'`)\]}，。、；！？]+", re.IGNORECASE)
 FOLLOWUP_SKIP_DOMAINS = frozenset({
     "instagram.com", "www.instagram.com", "facebook.com", "www.facebook.com",
-    "fb.watch", "threads.net", "www.threads.net", "pbs.twimg.com", "video.twimg.com",
-    "t.co", "youtu.be", "youtube.com", "www.youtube.com", "i.ytimg.com",
+    "fb.watch", "threads.net", "www.threads.net", "threads.com", "www.threads.com",
+    "x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com",
+    "pbs.twimg.com", "video.twimg.com", "t.co",
+    "youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com", "i.ytimg.com",
 })
 FOLLOWUP_MEDIA_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".mov", ".m4a", ".mp3", ".svg")
 SUB_TOOL_RE = re.compile(
-    r"(?m)^\s*(?:\*\*)?No\.\s*0?(\d{1,2})\s+([^\n*`]{2,70}?)(?:\*\*)?\s*(?:[（(:：]|$)"
+    r"(?m)^[ \t]*(?:\*\*)?No\.\s*0?(\d{1,2})[ \t]+([^\n*`]{2,70}?)(?:\*\*)?[ \t]*(?:[（(:：]|$)"
 )
+_SUB_TOOL_STOPWORDS = frozenset({
+    "priority", "reason", "step", "rule", "issue", "thing", "question", "point", "option", "choice", "tip",
+})
 NOISE_CATEGORY_KEYWORDS = (
     "投資", "財經", "股票", "股市", "理財", "生活", "美食", "旅遊", "娛樂",
     "影視", "新聞", "時事", "健康", "運動", "穿搭", "房地產", "政治", "八卦",
@@ -314,7 +319,7 @@ def extract_now_persona(text: str, *, max_chars: int = 320) -> dict[str, Any]:
             continue
         if s.startswith("## "):
             h = s[3:].strip()
-            if "完工路徑" in h:
+            if "完工路徑" in h and "不在" not in h:
                 cur = "todo"
             elif "不滿意" in h:
                 cur = "unsatisfied"
@@ -605,7 +610,7 @@ def extract_followup_urls(primary_url: str, content_raw: str) -> list[str]:
         low_u = raw_u.lower().rstrip("/")
         if not low_u or low_u == primary_norm or low_u in seen:
             continue
-        if any(low_u.split("?", 1)[0].endswith(ext) for ext in FOLLOWUP_MEDIA_EXTS):
+        if any(low_u.split("#", 1)[0].split("?", 1)[0].endswith(ext) for ext in FOLLOWUP_MEDIA_EXTS):
             continue
         host_part = low_u.split("://", 1)[-1].split("/", 1)[0]
         if host_part in FOLLOWUP_SKIP_DOMAINS:
@@ -631,6 +636,9 @@ def extract_sub_tools(content_raw: str) -> list[str]:
     for m in SUB_TOOL_RE.finditer(content_raw):
         name = re.sub(r"\s+", " ", m.group(2)).strip(" -—–:：|")
         key = name.lower()
+        first_word = key.split(" ", 1)[0]
+        if first_word in _SUB_TOOL_STOPWORDS:
+            continue
         if len(name) >= 2 and key not in seen:
             seen.add(key)
             found.append(name)
@@ -642,7 +650,7 @@ def extract_sub_tools(content_raw: str) -> list[str]:
     seen.clear()
     # 備援：若內文含 >= 3 個編號粗體子項目（如 `1. **ToolName**`），亦視為合集展開
     bullet_hits: list[str] = []
-    for m in re.finditer(r"(?m)^\s*(?:\d{1,2}[.)]\s+|[-*]\s+)\*\*([A-Za-z0-9_./\u4e00-\u9fff -]{2,45})\*\*", content_raw):
+    for m in re.finditer(r"(?m)^[ \t]*(?:\d{1,2}[.)][ \t]+|[-*][ \t]+)\*\*([A-Za-z0-9_./\u4e00-\u9fff -]{2,45})\*\*", content_raw):
         name = re.sub(r"\s+", " ", m.group(1)).strip(" -—–:：|")
         key = name.lower()
         if len(name) >= 2 and key not in seen:
@@ -658,10 +666,10 @@ def _is_fast_track(item: dict[str, Any], extra_markers: tuple[str, ...] = ()) ->
     一般備註與單純加星只於評分加權，不跳過分類雜訊過濾。
     """
     reasons: list[str] = []
-    intent_val = (item.get("intent") or "").strip().lower()
+    intent_val = str(item.get("intent") or "").strip().lower()
     if "lens:must" in intent_val:
         reasons.append("意圖標記 lens:must")
-    note = (item.get("user_note") or "").strip()
+    note = str(item.get("user_note") or "").strip()
     if note:
         low_note = note.lower()
         for mk in (*FAST_TRACK_MARKERS, *extra_markers):
@@ -751,6 +759,21 @@ def verify_github_repo(repo: str, runner=None) -> dict[str, Any]:
     }
 
 
+_GENERIC_REPO_TOKENS = frozenset({
+    "app", "api", "bot", "cli", "web", "doc", "docs", "kit", "mcp", "sdk", "lib", "core", "src", "dev", "tool", "tools",
+})
+
+
+def _mention_in_raw(token: str, raw_lower: str) -> bool:
+    """檢查工具或 repo 名稱是否真的出現在原文內容裡（英文短詞加詞邊界，避開子字串誤命中）。"""
+    tok = re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", str(token or "").strip().lower())
+    if len(tok) < 3 or tok in _GENERIC_REPO_TOKENS:
+        return False
+    if tok.isascii():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", raw_lower))
+    return tok in raw_lower
+
+
 def build_scan_packet(
     items: list[dict[str, Any]],
     roster: dict[str, dict[str, Any]],
@@ -771,25 +794,49 @@ def build_scan_packet(
 
     candidates: list[dict[str, Any]] = []
     filtered_out: list[dict[str, Any]] = []
+    max_item_ts = ""
 
     for item in items:
-        cit_urls = " ".join(c.get("url", "") for c in item.get("citations") or [])
-        cit_names = " ".join(f"{c.get('name', '')} {c.get('context', '')}" for c in item.get("citations") or [])
-        raw_content = item.get("content_raw") or ""
-        has_raw = "content_raw" in item and bool(raw_content.strip())
+        item_ts = str(item.get("updated_at") or item.get("created_at") or "").strip()
+        if item_ts and item_ts > max_item_ts:
+            max_item_ts = item_ts
+        cit_list = item.get("citations") or []
+        cit_urls = " ".join(str(c.get("url") or "") for c in cit_list)
+        cit_names = " ".join(f"{c.get('name') or ''} {c.get('context') or ''}" for c in cit_list)
+        has_raw_col = "content_raw" in item
+        raw_content = str(item.get("content_raw") or "")
+        raw_lower = raw_content.lower()
 
         all_extracted_repos = extract_github_repos(
-            item.get("url") or "",
+            str(item.get("url") or ""),
             raw_content,
             cit_urls,
-            item.get("title_l1") or "",
-            item.get("summary_l1") or "",
-            (item.get("deep_analysis") or "")[:4000],
+            str(item.get("title_l1") or ""),
+            str(item.get("summary_l1") or ""),
+            str(item.get("deep_analysis") or "")[:4000],
         )
-        if has_raw:
-            verified_repos = extract_github_repos(item.get("url") or "", raw_content)
+        if has_raw_col:
+            verified_repos = extract_github_repos(str(item.get("url") or ""), raw_content)
             verified_lower = {r.lower() for r in verified_repos}
-            inferred_repos = [r for r in all_extracted_repos if r.lower() not in verified_lower]
+
+            # 若 citation 對應的 repo 名或工具名實際出現在原文中（例：原文提 Archify 但沒貼網址），視為原文佐證之已驗 repo
+            cit_names_by_repo: dict[str, list[str]] = {}
+            for c in cit_list:
+                for cr in extract_github_repos(str(c.get("url") or "")):
+                    cit_names_by_repo.setdefault(cr.lower(), []).append(str(c.get("name") or ""))
+
+            inferred_repos: list[str] = []
+            for r in all_extracted_repos:
+                rl = r.lower()
+                if rl in verified_lower:
+                    continue
+                repo_slug = r.split("/", 1)[-1]
+                cand_names = [repo_slug, *cit_names_by_repo.get(rl, ())]
+                if raw_lower.strip() and any(_mention_in_raw(nm, raw_lower) for nm in cand_names):
+                    verified_repos.append(r)
+                    verified_lower.add(rl)
+                else:
+                    inferred_repos.append(r)
             repos = verified_repos
         else:
             verified_repos = all_extracted_repos
@@ -797,16 +844,16 @@ def build_scan_packet(
             repos = all_extracted_repos
 
         lenses = extract_intent_lens(item)
-        followup_urls = extract_followup_urls(item.get("url") or "", raw_content)
+        followup_urls = extract_followup_urls(str(item.get("url") or ""), raw_content)
         sub_tools = extract_sub_tools(raw_content)
 
         blob = " ".join([
-            item.get("title_l1") or "",
-            item.get("summary_l1") or "",
-            item.get("category_name") or "",
-            " ".join(item.get("tech_tags") or []),
-            item.get("user_note") or "",
-            item.get("intent") or "",
+            str(item.get("title_l1") or ""),
+            str(item.get("summary_l1") or ""),
+            str(item.get("category_name") or ""),
+            " ".join(str(t) for t in (item.get("tech_tags") or [])),
+            str(item.get("user_note") or ""),
+            str(item.get("intent") or ""),
             cit_names,
             " ".join(repos),
             " ".join(sub_tools),
@@ -833,18 +880,26 @@ def build_scan_packet(
                 })
                 continue
 
+        # 名冊比對同時涵蓋已驗與推斷 repo（推斷命中標 inferred=True，避免已評估工具被重評）
         roster_hits = []
-        for r in repos:
+        seen_roster_ids: set[str] = set()
+        for r in verified_repos:
             hit = roster["by_repo"].get(r.lower())
-            if hit:
-                roster_hits.append({"repo": r, **hit})
+            if hit and hit["id"] not in seen_roster_ids:
+                seen_roster_ids.add(hit["id"])
+                roster_hits.append({"repo": r, "inferred": False, **hit})
+        for r in inferred_repos:
+            hit = roster["by_repo"].get(r.lower())
+            if hit and hit["id"] not in seen_roster_ids:
+                seen_roster_ids.add(hit["id"])
+                roster_hits.append({"repo": r, "inferred": True, **hit})
 
         score = 0
         score_reasons: list[str] = []
         if fast_track:
             score += 60
             score_reasons.append(f"快車道(+60: {', '.join(ft_reasons)})")
-        elif (item.get("user_note") or "").strip():
+        elif str(item.get("user_note") or "").strip():
             score += 10
             score_reasons.append("含一般備註(+10)")
         if lenses:
@@ -1032,6 +1087,7 @@ def build_scan_packet(
         "mode": "scan",
         "batch_auto": bool(batch_auto),
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "max_item_updated_at": max_item_ts,
         "days": days,
         "since_iso": since_iso,
         "max_deep": deep_limit,
@@ -1166,6 +1222,10 @@ def render_markdown(packet: dict[str, Any]) -> str:
             if not packet.get("batch_auto"):
                 lines.append("")
                 lines.append("> 互動對焦提示：執行互動 `/omnikit-watch` 時，先讓使用者掃完上方 Stage 1 清單並確認本輪重點項目與關注角度（看方法／評工具／借介面），再進 Stage 2 雙軌深挖。")
+                if packet.get("max_item_updated_at"):
+                    lines.append(
+                        f"> 結案精確水位線（不漏期間新收錄）：`--mark-seen-at \"{packet['max_item_updated_at']}\"`"
+                    )
             lines.append("")
 
         # Layer A：全景分組表
@@ -1242,7 +1302,8 @@ def render_markdown(packet: dict[str, Any]) -> str:
                 lines.append("- 原文／留言待追讀長文 URL：" + "；".join(cand["followup_urls"]))
             if cand["roster_matches"]:
                 rm = "；".join(
-                    f"{h['id']} ({h['status']}: {h['reason'][:60]})" for h in cand["roster_matches"]
+                    f"{h['id']}{'[待核實]' if h.get('inferred') else ''} ({h['status']}: {h['reason'][:60]})"
+                    for h in cand["roster_matches"]
                 )
                 lines.append(f"- 名冊查重命中：{rm}")
             lines.append(f"- 篩選依據：{'；'.join(cand['score_reasons'])}")
@@ -1454,7 +1515,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan", help="掃描 OmniKeep 手動收錄並產出全景＋Top N 檢視包")
     p_scan.add_argument("--days", type=int, default=7, help="回看天數（預設 7；若啟用 --since-last 且有水位線則優先用水位線）")
     p_scan.add_argument("--since-last", action="store_true", help="只掃描上次水位線之後新增或更新的收錄（無水位線時退回 --days）")
-    p_scan.add_argument("--mark-seen", action="store_true", help="掃描完畢後把本次時間與項目寫入增量水位線")
+    p_scan.add_argument("--mark-seen", action="store_true", help="掃描完畢後把本次項目最大時間戳（不吃掉期間新收錄）寫入增量水位線")
+    p_scan.add_argument("--mark-seen-at", default="", help="搭配或單獨使用：顯式指定要推進至的水位線 ISO 時間戳（例 Stage 1 的 max_item_updated_at）")
     p_scan.add_argument("--cursor", type=Path, default=DEFAULT_CURSOR_PATH, help="增量水位線檔案路徑")
     p_scan.add_argument("--config", type=Path, default=DEFAULT_WATCH_CONFIG, help="個人擴充設定檔路徑（預設 ~/.omnikit/watch.yaml）")
     p_scan.add_argument("--max-deep", type=int, default=3, help="最多深挖幾項（預設 3，上限 5）")
@@ -1525,8 +1587,12 @@ def main(argv: list[str] | None = None) -> int:
             watch_cfg=watch_cfg,
             batch_auto=bool(args.batch_auto),
         )
-        if args.mark_seen:
-            newest_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if args.mark_seen or str(args.mark_seen_at or "").strip():
+            newest_ts = (
+                str(args.mark_seen_at or "").strip()
+                or str(packet.get("max_item_updated_at") or "").strip()
+                or datetime.now(timezone.utc).isoformat(timespec="seconds")
+            )
             prev_ids = list(cursor_doc.get("seen_ids") or [])
             new_ids = [str(i.get("id")) for i in items if i.get("id")]
             save_cursor(args.cursor, last_scan_at=newest_ts, seen_ids=prev_ids + new_ids)

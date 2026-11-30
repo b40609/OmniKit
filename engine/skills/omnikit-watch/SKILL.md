@@ -23,7 +23,7 @@ argument-hint: "[--since-last | --days 7 | --batch-auto | <github-url-or-owner/r
   ```
   uv run <OmniKit>/engine/scripts/competitor_watch.py scan --since-last --no-gh
   ```
-  - 固定回看 N 天改用 `--days 7`；無人值守排程加 `--batch-auto`（單段直出 Stage 1 清單＋Top 3 雙軌深挖）。
+  - 固定回看 N 天改用 `--days 7`；無人值守排程加 `--batch-auto --mark-seen`（單段直出 Stage 1 清單＋Top 3 雙軌深挖，並以本次最大項目時間戳推進水位線）。
 - **單一專案即時對決**（參數含 GitHub URL 或 `owner/repo`）：
   ```
   uv run <OmniKit>/engine/scripts/competitor_watch.py target "<url-or-owner/repo>" --project "<可選專案名>" --note "<使用者提問>"
@@ -49,9 +49,9 @@ argument-hint: "[--since-last | --days 7 | --batch-auto | <github-url-or-owner/r
    - **至少 1 條反例／適用邊界**（含 Windows 環境實況或為何現任較好，嚴禁迎合）。
    - **可檢驗的改判條件**：寫明未來出現什麼客觀事實才重審。
    - **五選一處置**（必擇一，禁留 `pending`）：`adopt_or_integrate`、`steal_pattern`、`replace_or_retire`、`watch_with_trigger`、`dismiss_with_evidence`。
-3. **結案後才推進水位線**：確認分析已完整交付使用者後，再補跑：
+3. **結案後才推進水位線（用 Stage 1 的 `max_item_updated_at`，不吃掉互動期間的新收錄）**：確認分析已完整交付使用者後，執行 Stage 1 附帶的精確推進指令：
    ```
-   uv run <OmniKit>/engine/scripts/competitor_watch.py scan --since-last --mark-seen --no-gh
+   uv run <OmniKit>/engine/scripts/competitor_watch.py scan --since-last --mark-seen-at "<Stage 1 max_item_updated_at>" --no-gh
    ```
 
 ### 4. 重大改向升級規則
