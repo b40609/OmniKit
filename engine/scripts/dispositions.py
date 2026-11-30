@@ -298,7 +298,7 @@ def _dump(doc: dict) -> str:
 def write_card(path: Path, doc: dict) -> None:
     """跟 record_decision.py 同一種寫法：safe_dump、保留欄位順序、原子替換。
 
-    注意：safe_dump 重寫整份檔案，原卡片裡的 YAML 註解（# 開頭）會遺失。2026-11-30 名冊 176 張卡只有 2 張含 #，
+    注意：safe_dump 重寫整份檔案，原卡片裡的 YAML 註解（# 開頭）會遺失。2026-11-30 名冊 174 張卡只有 2 張含 #，
     所以不換成保留註解的寫法；要保留註解的卡請手改，或寫回後自己補。
     """
     write_cards([(path, doc)])
