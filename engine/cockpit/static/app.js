@@ -118,6 +118,140 @@
 
   const stripOwnerTag = (text) => String(text || "").replace(/^\s*【[^】]{1,16}】\s*/, "");
 
+  function formatShortAge(isoStr) {
+    if (!isoStr) return "";
+    const ts = Date.parse(isoStr);
+    if (!Number.isFinite(ts)) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (diffSec < 60) return "剛才";
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin} 分前`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr} 小時前`;
+    const diffDay = Math.floor(diffHr / 24);
+    return `${diffDay} 天前`;
+  }
+
+  function renderThreadCommandDeck(ov) {
+    const projects = ov?.projects || [];
+    const buckets = { attention: [], running: [], settle: [] };
+    const statusText = {
+      waiting: "等你回覆",
+      failed: "執行失敗",
+      interrupted: "已中斷",
+      running: "工作中",
+      starting: "啟動中",
+      preparing: "準備中",
+      queued: "排隊中",
+      completed: "已完成",
+      idle: "待收尾",
+    };
+
+    let t3Available = false;
+    for (const p of projects) {
+      if (p.t3?.available) t3Available = true;
+      for (const th of (p.t3?.threads || [])) {
+        const st = String(th.status || "idle").toLowerCase();
+        const item = {
+          projectId: p.id,
+          projectName: p.name || p.id,
+          title: th.title || "未命名對話",
+          status: st,
+          statusLabel: statusText[st] || st,
+          updatedAt: th.updated_at || "",
+          overloaded: Boolean(th.overloaded),
+          isSubagent: Boolean(th.is_subagent),
+          link: safeUrl(th.link),
+        };
+        if (st === "waiting" || st === "failed" || st === "interrupted") {
+          buckets.attention.push(item);
+        } else if (st === "running" || st === "starting" || st === "preparing" || st === "queued") {
+          buckets.running.push(item);
+        } else if (st === "completed" || (st === "idle" && item.isSubagent)) {
+          buckets.settle.push(item);
+        }
+      }
+    }
+
+    const byUrgency = (a, b) => {
+      const rank = (s) => (s === "failed" || s === "interrupted" ? 2 : s === "waiting" ? 1 : 0);
+      const rDiff = rank(b.status) - rank(a.status);
+      if (rDiff !== 0) return rDiff;
+      return String(b.updatedAt).localeCompare(String(a.updatedAt));
+    };
+    const byTime = (a, b) => String(b.updatedAt).localeCompare(String(a.updatedAt));
+    buckets.attention.sort(byUrgency);
+    buckets.running.sort(byTime);
+    buckets.settle.sort(byTime);
+
+    const total = buckets.attention.length + buckets.running.length + buckets.settle.length;
+    if (!total) {
+      return `
+        <section class="panel-card cmd-deck-panel" id="thread-command-deck" aria-label="跨專案對話指揮台">
+          <div class="cmd-deck-empty">
+            <div>
+              <h2>跨專案對話指揮台</h2>
+              <p class="muted-sm">${t3Available ? "目前跨專案沒有待回覆、進行中或待收尾的 T3 對話。" : "尚未偵測到作用中的 T3 對話；在專案開啟 T3 後將自動彙整至此。"}</p>
+            </div>
+            <button type="button" class="btn btn-sm" data-goto-tab="cockpit">前往專案狀態板</button>
+          </div>
+        </section>`;
+    }
+
+    const cols = [
+      { key: "attention", title: "等你回覆／異常", dot: "is-warn", items: buckets.attention, empty: "目前無卡關或待回覆對話" },
+      { key: "running", title: "工作中", dot: "is-live", items: buckets.running, empty: "目前無執行中的背景對話" },
+      { key: "settle", title: "可收尾", dot: "is-done", items: buckets.settle, empty: "目前無待結案對話" },
+    ];
+
+    const colHtml = cols.map((col) => {
+      const shown = col.items.slice(0, 5);
+      const overflow = col.items.length - shown.length;
+      const rows = shown.length
+        ? shown.map((it) => {
+            const age = formatShortAge(it.updatedAt);
+            const stCls = (it.status === "failed" || it.status === "interrupted") ? "is-danger" : "";
+            const action = it.link
+              ? `<a class="btn btn-sm cmd-open-btn" href="${esc(it.link)}" target="_blank" rel="noopener">開啟 ${ICON.ext}</a>`
+              : `<button type="button" class="btn btn-sm cmd-open-btn" data-goto-project="${esc(it.projectId)}">檢視</button>`;
+            return `
+              <div class="cmd-thread-row">
+                <div class="cmd-thread-main">
+                  <div class="cmd-thread-top">
+                    <button type="button" class="cmd-proj-chip" data-goto-project="${esc(it.projectId)}">${esc(it.projectName)}</button>
+                    <span class="cmd-thread-meta ${stCls}">${esc(it.statusLabel)}${age ? ` · ${esc(age)}` : ""}${it.overloaded ? " · 超載" : ""}</span>
+                  </div>
+                  <div class="cmd-thread-title" title="${esc(it.title)}">${esc(it.title)}</div>
+                </div>
+                ${action}
+              </div>`;
+          }).join("")
+        : `<p class="cmd-col-empty">${esc(col.empty)}</p>`;
+
+      return `
+        <div class="cmd-col" data-cmd-col="${col.key}">
+          <div class="cmd-col-head">
+            <span class="cmd-col-title"><span class="cmd-dot ${col.dot}" aria-hidden="true"></span>${esc(col.title)}</span>
+            <span class="cmd-col-count num">${col.items.length}</span>
+          </div>
+          <div class="cmd-col-list">${rows}</div>
+          ${overflow > 0 ? `<button type="button" class="btn btn-sm btn-quiet cmd-more-btn" data-goto-tab="cockpit">還有 ${overflow} 條，到專案狀態板檢視</button>` : ""}
+        </div>`;
+    }).join("");
+
+    return `
+      <section class="panel-card cmd-deck-panel" id="thread-command-deck" aria-label="跨專案對話指揮台">
+        <div class="panel-head cmd-deck-head">
+          <div>
+            <h2>跨專案對話指揮台</h2>
+            <p>跨專案集中檢視待回覆、執行中與待收尾的 T3 對話，點擊直跳對應會話</p>
+          </div>
+          <button type="button" class="btn btn-sm" data-goto-tab="cockpit">專案狀態板（${total} 條活躍）</button>
+        </div>
+        <div class="cmd-deck-grid">${colHtml}</div>
+      </section>`;
+  }
+
   let toastTimer = null;
   function showToast(msg) {
     const el = $("#toast");
@@ -576,6 +710,8 @@
           <span class="stat-note">點此查看健康檢查（Doctor）與剩餘額度</span>
         </button>
       </div>
+
+      ${renderThreadCommandDeck(ov)}
 
       <div class="home-two-col">
         <div class="panel-card">
@@ -2368,6 +2504,15 @@
 
     // 首頁互動（精靈與總覽）
     $("#home-root").addEventListener("click", async (e) => {
+      const gotoProj = e.target.closest("[data-goto-project]");
+      if (gotoProj) {
+        state.selectedId = gotoProj.dataset.gotoProject;
+        switchTab("cockpit");
+        renderList();
+        renderInspector();
+        if (window.innerWidth < 920) setMobileDetail(true);
+        return;
+      }
       const gotoBtn = e.target.closest("[data-goto-tab]");
       if (gotoBtn) {
         switchTab(gotoBtn.dataset.gotoTab);
