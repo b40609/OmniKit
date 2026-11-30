@@ -41,7 +41,8 @@ def ledger_sections(tools, today):
         return lines + ["- 沒有拖太久的 pending"]
     shown = stale[:STALE_LIST_MAX]
     lines.append(f"- 共 {len(stale)} 張；以下是最舊的 {len(shown)} 張，每張勾一個處置"
-                 "（套用：uv run engine/scripts/dispositions.py apply <id> <處置> --reason <理由>）")
+                 "（套用：uv run engine/scripts/dispositions.py apply <id> <處置> --reason <理由> --write；"
+                 "不加 --write 只預覽）")
     blank = "　".join(f"[ ] {k}" for k in dispositions.DISPOSITIONS)
     for r in shown:
         where = "、".join(r["slots"]) or "未分配"
