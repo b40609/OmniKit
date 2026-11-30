@@ -1,0 +1,21 @@
+id: gemini-frontend-design
+name: gemini-frontend-design（Google Gemini DemoLab）
+kind: skill
+slots:
+- frontend-design
+status: assess
+ring: assess
+url: https://github.com/google-gemini/demolab
+works_with:
+- antigravity
+- claude
+- codex
+trust: curated
+context_cost: 0
+trigger_when: 2026-12-11 前端設計試用到期對照評測（與 impeccable 及裸模型並排盲評，特別針對 Gemini 4 Neon 工具介面與網頁實測）。
+decided_at: '2026-11-30'
+reason: 一手查證（2026-11-30 gh api：★3,483，Apache-2.0，最後 push 2026-11-27，檔案 skills/gemini-frontend-design/SKILL.md）：Google Gemini 官方針對模型前端高頻毛病制定的具體禁令型 Skill（打破米白配磚紅／深色霓虹紫預設反射、工具頁禁放行銷 Hero、字體家族 <= 2 與正文級距 <= 3、禁止 AI 裝飾膠囊與假 LIVE 徽章、交稿前雙視口截圖自查），官方自評勝過裸模型 67%、勝過第三方前端 skill 75%。納入 2026-12-11 前端設計試用到期對照組實測後再決定是否轉 trial。
+sources:
+- OmniKeep 2026-11-29 收錄（google-gemini/demolab）
+notes: 一手檢視 skills/gemini-frontend-design/SKILL.md（2026-11-30）：純文字 Apache-2.0 規範、無外部執行依賴；反例：67%／75% 屬 Google 內部評測（對我方工具頁與中文行動端尚待驗證），須於 2026-12-11 與 impeccable 及裸模型跑同題雙盲評測決定去留。
+added: '2026-11-30'

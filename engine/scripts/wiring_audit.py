@@ -26,6 +26,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 import os
 import re
@@ -69,6 +70,11 @@ TESTS_REMOVED_ENV = "OMNIKIT_TESTS_REMOVED"
 
 OMNIKIT_PATH_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_./\\-])((?:engine/(?:scripts|skills|schema|cockpit)|scripts|\.githooks)/[A-Za-z0-9_./-]+)"
+)
+# 顯式文件符號引用語法（借鏡 Graphify test_architecture_doc.py 防文件與程式碼漂移）：
+# 例如 engine/scripts/competitor_watch.py::build_scan_packet 或 engine/scripts/kit.py::TOOL_COSTS
+DOC_SYMBOL_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9_./\\-])((?:engine/(?:scripts|cockpit)|scripts)/[A-Za-z0-9_./-]+\.py)::([A-Za-z_][A-Za-z0-9_.]*)"
 )
 HISTORICAL_DOC_DIRS = {"proposals", "evals", "reports", "reviews", "v2"}
 SELF_EXEMPT_FILES = {
@@ -311,6 +317,99 @@ def scan_fakegreen_diff(
     return findings
 
 
+def _collect_target_names(node: ast.AST, out: set[str], prefix: str = "") -> None:
+    if isinstance(node, ast.Name):
+        out.add(f"{prefix}{node.id}")
+    elif isinstance(node, (ast.Tuple, ast.List)):
+        for elt in node.elts:
+            _collect_target_names(elt, out, prefix)
+
+
+def _collect_stmts(stmts: list[ast.stmt], out: set[str], prefix: str = "") -> None:
+    for node in stmts:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            out.add(f"{prefix}{node.name}")
+        elif isinstance(node, ast.ClassDef):
+            cls_full = f"{prefix}{node.name}"
+            out.add(cls_full)
+            _collect_stmts(node.body, out, f"{cls_full}.")
+        elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                _collect_target_names(tgt, out, prefix)
+        elif isinstance(node, ast.AnnAssign):
+            _collect_target_names(node.target, out, prefix)
+        elif isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                if alias.name != "*":
+                    out.add(f"{prefix}{alias.asname or alias.name}")
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                out.add(f"{prefix}{alias.asname or alias.name.split('.', 1)[0]}")
+        elif isinstance(node, (ast.If, ast.With, ast.AsyncWith, ast.For, ast.AsyncFor)):
+            _collect_stmts(node.body, out, prefix)
+            _collect_stmts(getattr(node, "orelse", []), out, prefix)
+        elif isinstance(node, ast.Try):
+            _collect_stmts(node.body, out, prefix)
+            for h in node.handlers:
+                _collect_stmts(h.body, out, prefix)
+            _collect_stmts(node.orelse, out, prefix)
+            _collect_stmts(node.finalbody, out, prefix)
+
+
+def extract_python_symbols(py_path: Path) -> set[str] | None:
+    """以純標準庫 AST 抽出 Python 檔模組與類別符號（含多重賦值、條件／例外區塊、import 轉出、類別屬性與巢狀類別）。"""
+    try:
+        src = py_path.read_text(encoding="utf-8", errors="replace")
+        tree = ast.parse(src, filename=str(py_path))
+    except (OSError, SyntaxError):
+        return None
+    symbols: set[str] = set()
+    _collect_stmts(tree.body, symbols)
+    return symbols
+
+
+def scan_doc_symbol_drift(repo_root: Path, scan_targets: list[Path]) -> list[dict[str, Any]]:
+    """檢查活躍文件／SKILL.md 中顯式 `<path>.py::<symbol>` 引用是否與真實 Python AST 符號漂移。"""
+    problems: list[dict[str, Any]] = []
+    cache: dict[Path, set[str] | None] = {}
+    for src in scan_targets:
+        rel_src = src.relative_to(repo_root).as_posix()
+        if rel_src in SELF_EXEMPT_FILES:
+            continue
+        try:
+            txt = src.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in DOC_SYMBOL_REF_RE.finditer(txt):
+            py_rel = m.group(1)
+            sym = m.group(2).rstrip(".")
+            if not sym:
+                continue
+            py_path = repo_root / py_rel
+            if not py_path.is_file():
+                rel_alt = src.parent / py_rel
+                if rel_alt.is_file():
+                    py_path = rel_alt
+                else:
+                    continue  # 檔案缺失已由 dangling_reference 捕捉，避免重複回報
+            if py_path not in cache:
+                cache[py_path] = extract_python_symbols(py_path)
+            defined = cache[py_path]
+            if defined is None:
+                problems.append({
+                    "kind": "doc_symbol_drift",
+                    "file": rel_src,
+                    "detail": f"文件引用 {py_rel}::{sym}，但目標 Python 檔無法進行 AST 解析",
+                })
+            elif sym not in defined:
+                problems.append({
+                    "kind": "doc_symbol_drift",
+                    "file": rel_src,
+                    "detail": f"文件與程式碼符號漂移：{py_rel} 找不到符號 `{sym}`",
+                })
+    return problems
+
+
 def audit_omnikit_repo(repo_root: Path = ROOT, *, staged_only: bool = False, base_ref: str | None = None) -> dict[str, Any]:
     """稽核 OmniKit repo 的工具名冊接線、活躍文件／腳本孤兒引用與工作區假綠燈。"""
     problems: list[dict[str, Any]] = []
@@ -384,6 +483,9 @@ def audit_omnikit_repo(repo_root: Path = ROOT, *, staged_only: bool = False, bas
                     "file": rel_src,
                     "detail": f"引用了不存在的內部路徑：{ref}",
                 })
+
+    # 2b. 文件與程式碼符號防漂移檢查（顯式 `<path>.py::<symbol>`）
+    problems.extend(scan_doc_symbol_drift(repo_root, scan_targets))
 
     # 3. 反假綠燈 diff 掃描
     problems.extend(scan_fakegreen_diff(repo_root, staged_only=staged_only, base_ref=base_ref))
@@ -518,6 +620,28 @@ def selftest() -> int:
         (proj / "app.js").write_text("const a = 2;\n", encoding="utf-8")
         res_good = audit_user_project(proj)
         check("修好後 audit_user_project 通過（0 問題）", res_good["ok"])
+
+        # 2b. 文件符號防漂移檢查（合法引用通過、不存在符號必攔截）
+        sym_repo = Path(tmp) / "sym_repo"
+        (sym_repo / "engine" / "scripts").mkdir(parents=True)
+        (sym_repo / "docs").mkdir(parents=True)
+        (sym_repo / "engine" / "scripts" / "sample.py").write_text(
+            "SAMPLE_CONST = 1\n\nclass Worker:\n    def run(self): pass\n\ndef build_scan():\n    return 42\n",
+            encoding="utf-8",
+        )
+        doc_ok = sym_repo / "docs" / "guide.md"
+        doc_ok.write_text(
+            "見 `engine/scripts/sample.py::build_scan`、`engine/scripts/sample.py::Worker.run` 與 `engine/scripts/sample.py::SAMPLE_CONST`。\n",
+            encoding="utf-8",
+        )
+        check("scan_doc_symbol_drift 合法函數／類別方法／常數引用回 0 錯誤", scan_doc_symbol_drift(sym_repo, [doc_ok]) == [])
+        doc_bad = sym_repo / "docs" / "stale.md"
+        doc_bad.write_text("舊入口 `engine/scripts/sample.py::ghost_func` 已被刪除。\n", encoding="utf-8")
+        drift_hits = scan_doc_symbol_drift(sym_repo, [doc_bad])
+        check(
+            "scan_doc_symbol_drift 能抓出不存在的 Python 符號引用",
+            len(drift_hits) == 1 and drift_hits[0]["kind"] == "doc_symbol_drift" and "ghost_func" in drift_hits[0]["detail"],
+        )
 
         if shutil.which("git"):
             git_proj = Path(tmp) / "git_demo"
