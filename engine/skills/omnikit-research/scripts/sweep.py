@@ -12,10 +12,13 @@
       [--level L0|L1|L2] [--size small|medium|large] [--budget N] [--kind general|skill|mcp|cli|package|product]...
       開帳本（或改帳本的題目設定）：級別與題目大小決定組數預算（L0 3 組；L1 6／9／12 組；L2 每個研究者 6 組）。
   uv run scripts/sweep.py channels "<關鍵字>" [--ledger <帳本.json>] [--topic <topic>]... [--with <管道>]... [--top 5] [--all]
+      [--over-budget]
       查這一組該查的程式管道（核心：GitHub topic、GitHub 關鍵字、Exa；按題目：skills.sh、npm、MCP Registry；
       HN 整次前 3 組；awesome 整次 1 次），8 個平行跑。預設每管道只印帳本沒見過的前 5 列（依字面相關度與星數），
       原始列全部寫到帳本旁的 <帳本名>.raw/<組>.jsonl；--all 回到舊行為（8 個管道全查、全部印）。
-      限速（HTTP 403 rate limit、429、Exa rateLimit）自動退避重試 1 次，仍失敗就把這組標 degraded。
+      限速（HTTP 403 rate limit、429、Exa rateLimit）自動退避重試 1 次；仍失敗、其他錯誤或沒發出請求（skipped）
+      這組都標 degraded，不算進連續數。帳本預算到了就拒絕執行（exit 3），硬跑要加 --over-budget，帳本記一筆。
+      連網前只讀帳本快照，連網完才在檔案鎖（<帳本>.lock）內重讀帳本、合併這組結果、原子寫回。
   uv run scripts/sweep.py add <帳本.json> --group "<關鍵字>" --channel web-zh|web-en|producthunt|related|... --names A B ...
       把網頁搜尋這類 agent 自己查的結果、以及判斷過跟題目相關的名字記進同一組。
   uv run scripts/sweep.py note <帳本.json> --pattern "<底層模式>" --source <一手來源> --sub <子問題編號或原文>
@@ -34,11 +37,13 @@
 
 只送關鍵字與 repo 名稱出去。GitHub 走本機 gh（要先 gh auth login）；其他都是不用金鑰的公開端點
 （Exa 匿名有限速；設了 EXA_API_KEY 就帶上，額度較高）。
-skills.sh 依 IP 限速：每次至少隔 3 秒，被擋就記「查不到」，不繞過。
+skills.sh 依 IP 限速：每次至少隔 3 秒（跨程序：暫存資料夾的時間戳檔＋檔案鎖），被擋就記「查不到」，不繞過。
 """
 import argparse
 import base64
+import contextlib
 import datetime as dt
+import hashlib
 import itertools
 import json
 import math
@@ -48,6 +53,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -90,6 +96,9 @@ NPM = "https://registry.npmjs.org/-/v1/search"
 REGISTRY = "https://registry.modelcontextprotocol.io/v0/servers"
 SKILLS = "https://skills.sh/api/search"
 SKILLS_GAP = 3
+# skills.sh 的間隔要跨程序算（兩條調研同時跑也不能 3 秒內連打）：時間戳檔放暫存資料夾，讀寫都在檔案鎖內
+SKILLS_STAMP = Path(tempfile.gettempdir()) / "omnikit-sweep" / "skills-sh.stamp"
+LOCK_TIMEOUT = 120.0  # 等檔案鎖最多幾秒（skills.sh 會在鎖內等間隔、打一次請求，所以要比請求逾時長）
 # 虛詞：組相鄰詞時直接跳過；STOP_WORDS 其他的（ai、agent…）是通用字，組相鄰詞時當斷點
 FUNCTION_WORDS = {"for", "the", "and", "with", "a", "an", "to", "of", "from", "in", "on", "by", "into", "using",
                   "your", "any"}
@@ -141,21 +150,110 @@ def norm_text(s):
     return re.sub(r"[\s\W_]+", "", (s or "").lower())
 
 
+# 檔案後面的行號：x.py:10、x.py:10-20、src/a.ts:L5（前面要像檔案：有副檔名或路徑，arxiv:1234 這種不動）
+FILE_LINE = re.compile(r"^(.*(?:\.[\w+-]{1,12}|/[^/:]+)):L?\d+(?:-L?\d+)?$", re.IGNORECASE)
+
+
 def norm_source(s):
-    return (s or "").strip().rstrip("/").lower()
+    """一手來源以「文件」計：網址去掉 # 片段與查詢參數，repo 檔案去掉行號（x.py:10、x.py:10-20、x.py#L10），
+    同一份文件的兩個錨點只算 1 個。"""
+    s = (s or "").strip()
+    if re.match(r"[a-z][a-z0-9+.-]*://", s, re.IGNORECASE):
+        u = urllib.parse.urlsplit(s)
+        s = urllib.parse.urlunsplit((u.scheme, u.netloc, FILE_LINE.sub(r"\1", u.path), "", ""))
+    else:
+        s = FILE_LINE.sub(r"\1", s.split("#", 1)[0].split("?", 1)[0].strip())
+    return s.rstrip("/").lower()
+
+
+# ---------- 帳本檔：跨程序鎖、原子寫入 ----------
+
+@contextlib.contextmanager
+def file_lock(path, timeout=None, poll=0.05):
+    """跨程序的獨佔鎖：開 path（沒有就建）後用 msvcrt（Windows）或 fcntl（其他）鎖住；程序結束作業系統會自動放鎖，
+    不會留下卡死的鎖檔。等超過 timeout 秒丟 TimeoutError。"""
+    timeout = LOCK_TIMEOUT if timeout is None else timeout
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o644)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"等 {p} 的鎖超過 {timeout:g} 秒（另一個 sweep.py 還在寫）") from None
+                time.sleep(poll)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_UN)
+    finally:
+        os.close(fd)
+
+
+def lock_path(ledger_path):
+    p = Path(ledger_path)
+    return p.with_name(p.name + ".lock")
+
+
+def _retry(fn, tries=40, wait=0.05):
+    """Windows 上別的程序剛好開著檔案時 replace／讀取會短暫 PermissionError：等一下再試。"""
+    for i in range(tries):
+        try:
+            return fn()
+        except PermissionError:
+            if i == tries - 1:
+                raise
+            time.sleep(wait)
+    return None
 
 
 def load(path):
     p = Path(path)
     if p.exists():
-        return json.loads(p.read_text(encoding="utf-8"))
+        return json.loads(_retry(lambda: p.read_text(encoding="utf-8")))
     return {"created": dt.date.today().isoformat(), "groups": []}
 
 
 def save(path, ledger):
+    """原子寫回：先寫同資料夾的暫存檔再 os.replace，讀的人只會看到舊的或新的完整帳本。"""
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(ledger, ensure_ascii=False, indent=1), encoding="utf-8")
+    fd, tmp = tempfile.mkstemp(dir=p.parent, prefix=p.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(json.dumps(ledger, ensure_ascii=False, indent=1))
+            f.flush()
+            os.fsync(f.fileno())
+        _retry(lambda: os.replace(tmp, p))
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+@contextlib.contextmanager
+def locked_ledger(path):
+    """讀－改－寫整段在帳本鎖內：進來時重讀帳本，區塊正常結束才原子寫回（中途丟例外就不寫）。"""
+    with file_lock(lock_path(path)):
+        ledger = load(path)
+        yield ledger
+        save(path, ledger)
 
 
 def kinds_of(ledger):
@@ -187,6 +285,8 @@ def init_ledger(ledger, question, criteria=None, subs=(), level="L1", size="medi
     bad = [k for k in kinds if k not in KIND_CHANNELS]
     if bad:
         raise ValueError(f"題目類型要是 {KINDS} 之一：{', '.join(bad)}")
+    if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 1):
+        raise ValueError(f"--budget 要是正整數：{budget}")
     warns = []
     ledger["question"] = question
     if criteria is not None:
@@ -209,25 +309,59 @@ def init_ledger(ledger, question, criteria=None, subs=(), level="L1", size="medi
     return warns
 
 
-def record(ledger, group, channel, names, error=None, hits=None):
+def record(ledger, group, channel, names, error=None, hits=None, skipped=None, attempt=True):
     """一個管道的結果記進一組（同一組可以分好幾次記）。names 是判斷過、跟題目相關的工具名；
     hits 是這個管道回了幾筆原始結果（程式管道只記這個，雜訊不算名字）。error 不是 None 就是「查不到」，
-    錯誤是限速的另外標 rate_limited（這組算 degraded，不推進停機連續數）。"""
+    錯誤是限速的另外標 rate_limited；skipped 是沒發出請求的原因（例如中文關鍵字轉不出 topic）。
+    每次查詢都記 last（ok／error／skipped）：同一組最後一次是錯誤或沒發請求，這組就算 degraded，不推進停機連續數；
+    ok 是成功發出請求的次數（整次該查一次的管道要至少成功一次才算查過）。attempt=False 是只補記名字
+    （add 把程式管道看到的名字記進來），不算一次查詢、不改 last，免得先前的結果蓋掉後來的限速。"""
     g = next((x for x in ledger["groups"] if x["group"] == group), None)
     if g is None:
         g = {"group": group, "channels": {}, "at": dt.datetime.now().isoformat(timespec="seconds")}
         ledger["groups"].append(g)
     c = g["channels"].setdefault(channel, {"names": [], "errors": []})
+    c.setdefault("ok", 0)
     for n in names:
         if n and n not in c["names"]:
             c["names"].append(n)
+    if not attempt and not error and not skipped:
+        return g
     if error:
         c["errors"].append(error)
+        c["last"] = "error"
         if is_rate_limited(error):
             c["rate_limited"] = True
-    if hits is not None:
+    elif skipped:
+        c.setdefault("skipped", []).append(skipped)
+        c["last"] = "skipped"
+    else:
+        c["ok"] += 1
+        c["last"] = "ok"
+    if hits is not None and not skipped:
         c["hits"] = c.get("hits", 0) + hits
     return g
+
+
+def channel_ok(c):
+    """這個管道在這組至少成功查到一次（有記名字、有原始筆數，或成功發出過請求）。
+    舊帳本沒有 ok 欄位：沒有錯誤就當成功。"""
+    if c.get("names") or c.get("hits"):
+        return True
+    if "ok" in c:
+        return c["ok"] > 0
+    return not c.get("errors") and not c.get("skipped")
+
+
+def channel_outcome(c):
+    """這個管道在這組的狀態：error（最後一次是錯誤）、skipped（沒發出請求、也沒成功過）或 ok。
+    舊帳本沒有 last：有任何錯誤就算 error（看不出先後，從嚴）。"""
+    last = c.get("last")
+    if last == "error" or (last is None and c.get("errors")):
+        return "error"
+    if channel_ok(c):
+        return "ok"
+    return "skipped" if c.get("skipped") else "ok"
 
 
 def note(ledger, pattern, source, sub, names=(), group=None):
@@ -277,8 +411,9 @@ def status(ledger, min_stars=None):
     - 名字停法：連續 STOP_AFTER 組沒有新名字；或給了 min_stars 時，★min_stars 以上的 GitHub repo 連續 STOP_AFTER 組沒有
       新的（帳本裡還有 repo 沒查過星數時不判定）。
     - 答案停法：每個子問題都有 ANSWER_MIN_SOURCES 個以上不同的一手來源，而且連續 ANSWER_STREAK 組沒有新模式。
-    三種都要整次該查一次的管道（ONCE）都查過。一組裡有該查的管道沒查過，那組不算完成、連續數歸零；
-    一組有管道被限速（degraded）而且沒有新東西，連續數不推進也不歸零。
+    三種都要整次該查一次的管道（ONCE）都至少成功查過一次（全部錯誤或沒發請求的不算）。
+    一組裡有該查的管道沒查過，那組不算完成、連續數歸零；一組有管道最後一次是限速或錯誤、或該查的管道沒發出請求
+    （degraded），而且沒有新東西，連續數不推進也不歸零（同一組先前成功的結果蓋不掉後來的限速）。
     到預算還沒有任何停法成立：budget_reached，交卷並列缺口。"""
     stars = ledger.get("stars", {})
     req = required_channels(ledger)
@@ -299,9 +434,13 @@ def status(ledger, min_stars=None):
             if k and not seen_before(k, keys, shorts):
                 keys.add(k)
                 shorts.add(short(k))
-        failed = sorted(ch for ch, c in g["channels"].items() if c["errors"] and not c["names"] and not c.get("hits"))
-        degraded = sorted(ch for ch in failed
-                          if g["channels"][ch].get("rate_limited") or any(map(is_rate_limited, g["channels"][ch]["errors"])))
+        outcome = {ch: channel_outcome(c) for ch, c in g["channels"].items()}
+        failed = sorted(ch for ch, o in outcome.items() if o == "error")
+        limited = [ch for ch in failed if is_rate_limited((g["channels"][ch]["errors"] or [""])[-1])
+                   or ("last" not in g["channels"][ch] and (g["channels"][ch].get("rate_limited")
+                                                           or any(map(is_rate_limited, g["channels"][ch]["errors"]))))]
+        skipped = sorted(ch for ch, o in outcome.items() if o == "skipped")
+        degraded = sorted(set(failed) | {ch for ch in skipped if ch in req})
         missing = [ch for ch in req if ch not in g["channels"]]
         if not any(ch in g["channels"] for ch in WEB):
             missing.append("web-zh 或 web-en")
@@ -313,6 +452,8 @@ def status(ledger, min_stars=None):
                                     for s, found in ((streak, new), (nstreak, notable), (pstreak, newp)))
         rows.append({"group": g["group"], "names": len({key_of(n) for n in names if key_of(n)}), "new": new,
                      "new_notable": notable, "new_patterns": newp, "missing": missing, "failed": failed,
+                     "rate_limited": limited, "skipped": skipped,
+                     "skip_reasons": {ch: g["channels"][ch]["skipped"][-1] for ch in skipped},
                      "degraded": degraded, "complete": complete, "streak": streak, "notable_streak": nstreak,
                      "pattern_streak": pstreak, "channels": list(g["channels"])})
     once_missing = once_missing_of(ledger)
@@ -331,10 +472,13 @@ def status(ledger, min_stars=None):
         gaps.append(f"長尾未飽和：★{min_stars} 以下與沒有星數的名字不保證找齊")
     gaps += [f"整次調研還沒查過：{ONCE[k]}" for k in once_missing]
     if unpriced:
-        gaps.append(f"{len(unpriced)} 個 repo 沒查到星數")
+        gaps.append(f"{len(unpriced)} 個 repo 沒查到星數（星數未知，下次 status --min-stars 會補查）")
     dg = [r["group"] for r in rows if r["degraded"]]
     if dg:
-        gaps.append("被限速、沒查完整的組：" + "、".join(dg))
+        gaps.append("有管道限速、查不到或沒發請求（degraded，不算進連續數）的組：" + "、".join(dg))
+    forced = ledger.get("over_budget_runs") or []
+    if forced:
+        gaps.append("預算到了還硬跑（--over-budget）的組：" + "、".join(dict.fromkeys(f["group"] for f in forced)))
     return {"groups": rows, "total": len(keys), "streak": streak, "once_missing": once_missing, "stop": stop,
             "min_stars": min_stars, "notable_streak": nstreak, "unpriced": unpriced, "stop_notable": stop_notable,
             "subquestions": ans["subs"], "sources": ans["sources"], "patterns": ans["patterns"],
@@ -350,11 +494,18 @@ def advance(streak, found, complete, degraded):
     return streak if degraded else streak + 1
 
 
+def ok_in(g, ch):
+    """這組的這個管道至少成功查到一次。"""
+    c = g["channels"].get(ch)
+    return c is not None and channel_ok(c)
+
+
 def once_missing_of(ledger):
+    """整次該查一次的管道還缺哪些：要至少成功一次才算，全部 429、錯誤或沒發請求的不算。"""
     groups = ledger["groups"]
     need = ["web-zh", "web-en", "related"] + (["producthunt"] if "product" in kinds_of(ledger) else [])
-    out = [k for k in need if not any(k in g["channels"] for g in groups)]
-    if sum("hn" in g["channels"] for g in groups) < HN_MIN:
+    out = [k for k in need if not any(ok_in(g, k) for g in groups)]
+    if sum(ok_in(g, "hn") for g in groups) < HN_MIN:
         out.append("hn")
     return out
 
@@ -372,23 +523,44 @@ def stop_point(ledger, min_stars=None):
     return None, None
 
 
+def star_known(v):
+    """帳本裡這筆星數是查到的（不是查詢失敗）。舊帳本把查不到記成 0 星加 error，也當未知。"""
+    return isinstance(v, dict) and isinstance(v.get("stars"), int) and not isinstance(v.get("stars"), bool) \
+        and not v.get("error")
+
+
 def repos_without_stars(ledger):
+    """還不知道星數的 repo：沒查過，或查過但失敗（星數未知，下次補查）。"""
     stars = ledger.get("stars", {})
     return sorted({key_of(n) for g in ledger["groups"] for c in g["channels"].values() for n in c["names"]
-                   if "/" in key_of(n) and key_of(n) not in stars})
+                   if "/" in key_of(n) and not star_known(stars.get(key_of(n)))})
 
 
 def price(ledger, gh=None, today=None):
-    """帳本裡還沒有星數的 GitHub repo 用 gh 查一次，存進 ledger["stars"]（key 是帳本裡的名字）。
-    搜尋結果帶回來的星數 channels 已經先存了，這裡只查剩下的；查不到的記 0 星與錯誤，下次不重查。回傳這次查了幾個。"""
+    """帳本裡還不知道星數的 GitHub repo 用 gh 查一次，存進 ledger["stars"]（key 是帳本裡的名字）。
+    搜尋結果帶回來的星數 channels 已經先存了，這裡只查剩下的；查不到的記成星數未知（stars 為 None）加錯誤，
+    不快取成 0：下次 status 會再補查，★停法在補到之前照舊不判停。回傳這次查了幾個。"""
     stars = ledger.setdefault("stars", {})
     todo = repos_without_stars(ledger)
     for key in todo:
         row = verify([key], gh=gh or gh_json, today=today)[0]
-        stars[key] = {"stars": row.get("stars") or 0, "checked": row["checked"]}
-        if row.get("error"):
-            stars[key]["error"] = row["error"]
+        n = row.get("stars")
+        if row.get("error") or not isinstance(n, int) or isinstance(n, bool):
+            stars[key] = {"stars": None, "checked": row["checked"],
+                          "error": row.get("error") or f"gh 回的星數不是整數：{n!r}"[:200]}
+        else:
+            stars[key] = {"stars": n, "checked": row["checked"]}
     return len(todo)
+
+
+def merge_stars(dst, src):
+    """把 src 的星數併進 dst（帳本鎖內重讀後用）：dst 已經知道的不蓋，未知的拿 src 查到的補。回傳補了幾個。"""
+    out, n = dst.setdefault("stars", {}), 0
+    for k, v in (src.get("stars") or {}).items():
+        if not star_known(out.get(k)) and (star_known(v) or k not in out):
+            out[k] = v
+            n += 1
+    return n
 
 
 def keep_stars(ledger, res, today=None):
@@ -398,8 +570,9 @@ def keep_stars(ledger, res, today=None):
     for ch in ("github-topic", "github-keyword", "awesome"):
         for r in (res.get(ch) or {}).get("rows", []):
             k = key_of(r.get("name"))
-            if "/" in k and r.get("stars") is not None and k not in stars:
-                stars[k] = {"stars": r["stars"], "checked": day, "via": "search"}
+            s = r.get("stars")
+            if "/" in k and isinstance(s, int) and not isinstance(s, bool) and not star_known(stars.get(k)):
+                stars[k] = {"stars": s, "checked": day, "via": "search"}
                 n += 1
     return n
 
@@ -459,9 +632,16 @@ def repo_rows(items):
              "desc": (i.get("description") or "")[:100]} for i in items or []]
 
 
+class Skipped(Exception):
+    """這個管道這次沒有發出請求（例如中文關鍵字轉不出 topic）：記 skipped 加原因，不算查過、也不算零結果。"""
+
+
 def ch_github_topic(keyword, limit, gh, extra_topics=()):
     rows, notes = [], []
-    for t in list(dict.fromkeys([*extra_topics, *topics_of(keyword)])):
+    topics = list(dict.fromkeys([*extra_topics, *topics_of(keyword)]))
+    if not topics:
+        raise Skipped("關鍵字轉不出 GitHub topic（中文或只剩通用字）；結果裡看到的 topic 用 --topic 指定")
+    for t in topics:
         got = repo_rows(gh(["search", "repos", "--topic", t, "--sort", "stars", "--limit", str(limit), "--json", GH_FIELDS]))
         notes.append(f"topic:{t}={len(got)}")
         rows += [r for r in got if r["name"] not in {x["name"] for x in rows}]
@@ -505,7 +685,7 @@ def ch_npm(keyword, limit, fetch):
 def ch_registry(keyword, limit, fetch):
     term = next((w for w in re.findall(r"[a-z0-9]+", keyword.lower()) if w not in STOP_WORDS and len(w) >= 3), None)
     if not term:
-        return [], ["關鍵字沒有 3 個字元以上的英文字，Registry 不查"]
+        raise Skipped("關鍵字拿掉通用字後沒有 3 個字元以上的英文字，MCP Registry 沒查")
     doc = fetch(f"{REGISTRY}?{urllib.parse.urlencode({'search': term, 'version': 'latest', 'limit': min(limit, 100)})}")
     rows = []
     for item in doc.get("servers") or []:
@@ -515,20 +695,30 @@ def ch_registry(keyword, limit, fetch):
     return rows, [f"Registry 只比對名稱子字串，送出的字：{term}"]
 
 
-_last_skills = [0.0]
+def read_stamp(path):
+    try:
+        return float(Path(path).read_text(encoding="utf-8").strip() or 0)
+    except (OSError, ValueError):
+        return 0.0
 
 
-def ch_skills(keyword, limit, fetch, sleep=time.sleep, clock=time.monotonic):
+def ch_skills(keyword, limit, fetch, sleep=time.sleep, clock=time.time, stamp=None, gap=None):
+    """skills.sh 依 IP 限速：上一次請求（不論哪個程序打的）結束後至少隔 gap 秒。時間戳檔與它的鎖放暫存資料夾，
+    等間隔、打請求、寫時間戳整段在鎖內，兩條調研同時跑也會排隊。"""
     term = term_of(keyword)
     if len(term) < 2:
-        return [], ["拿掉通用字後沒有關鍵字，skills.sh 不查"]
-    wait = SKILLS_GAP - (clock() - _last_skills[0])
-    if wait > 0:
-        sleep(wait)
-    try:
-        doc = fetch(f"{SKILLS}?{urllib.parse.urlencode({'q': term, 'limit': limit})}")
-    finally:
-        _last_skills[0] = clock()
+        raise Skipped("關鍵字拿掉通用字後沒有英文字，skills.sh 沒查")
+    stamp = Path(stamp or SKILLS_STAMP)
+    gap = SKILLS_GAP if gap is None else gap
+    with file_lock(stamp.with_name(stamp.name + ".lock")):
+        # 時間戳在未來（時鐘被調過）最多也只等 gap 秒
+        wait = min(gap, gap - (clock() - read_stamp(stamp)))
+        if wait > 0:
+            sleep(wait)
+        try:
+            doc = fetch(f"{SKILLS}?{urllib.parse.urlencode({'q': term, 'limit': limit})}")
+        finally:
+            stamp.write_text(repr(clock()), encoding="utf-8")
     rows = []
     for s in doc.get("skills") or []:
         src, skill = str(s.get("source") or ""), str(s.get("skillId") or s.get("name") or "")
@@ -582,14 +772,33 @@ def ch_exa(keyword, limit, post=exa_post):
     return rows, [f"{auth}；名字取 repo 或頁面標題，標題要自己判斷工具名"]
 
 
-CHANNEL_ERRORS = (RuntimeError, OSError, ValueError, KeyError, TypeError, urllib.error.URLError,
-                  subprocess.TimeoutExpired)
+ROW_NUMBERS = ("stars", "installs", "points")
+
+
+def clean_rows(rows):
+    """管道解析出來的列先驗形狀：要是 dict 的 list、name 是字串、星數這類數字欄位是整數（不是就清成 None）。
+    形狀不對丟 TypeError，在該管道內記成錯誤，不讓整批結果寫不進帳本。"""
+    if not isinstance(rows, list):
+        raise TypeError(f"管道回的不是列表：{type(rows).__name__}")
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            raise TypeError(f"管道回的列不是物件：{str(r)[:80]}")
+        r = dict(r)
+        if r.get("name") is not None and not isinstance(r["name"], str):
+            r["name"] = str(r["name"])
+        for k in ROW_NUMBERS:
+            if k in r and (isinstance(r[k], bool) or not isinstance(r[k], (int, float))):
+                r[k] = None
+        out.append(r)
+    return out
 
 
 def run_channels(keyword, limit, topics=(), gh=gh_json, fetch=http_json, exa=exa_post, only=None,
                  sleep=time.sleep, retry_wait=None):
     """查 only 指定的管道（None 就是 8 個全查），平行跑；限速的錯誤退避 retry_wait 秒重試 1 次。
-    回傳 {管道: {rows, notes, error, rate_limited}}，順序照 SCRIPT_CHANNELS。"""
+    單一管道的任何例外（連不上、限速、解析到非預期的 JSON）都在該管道內接住記成錯誤；沒發出請求的記 skipped。
+    回傳 {管道: {rows, notes, error, skipped, rate_limited}}，順序照 SCRIPT_CHANNELS。"""
     jobs = {
         "github-topic": lambda: ch_github_topic(keyword, limit, gh, topics),
         "github-keyword": lambda: ch_github_keyword(keyword, limit, gh),
@@ -607,15 +816,19 @@ def run_channels(keyword, limit, topics=(), gh=gh_json, fetch=http_json, exa=exa
         for attempt in (1, 2):
             try:
                 rows, notes = jobs[name]()
-                return name, {"rows": rows, "notes": notes + (["限速，退避後重試 1 次成功"] if attempt == 2 else []),
-                              "error": None, "rate_limited": False}
-            except CHANNEL_ERRORS as e:
+                rows = clean_rows(rows)
+                return name, {"rows": rows, "notes": list(notes) + (["限速，退避後重試 1 次成功"] if attempt == 2 else []),
+                              "error": None, "skipped": None, "rate_limited": False}
+            except Skipped as e:
+                return name, {"rows": [], "notes": [], "error": None, "skipped": str(e), "rate_limited": False}
+            except Exception as e:  # noqa: BLE001 一個管道壞掉（含非預期的 JSON 形狀）只記成這個管道的錯誤
                 err = f"{type(e).__name__}: {str(e)[:200]}"
                 if attempt == 1 and is_rate_limited(err):
                     sleep(wait)
                     continue
                 return name, {"rows": [], "notes": [], "error": err + ("（重試 1 次仍被限速）" if attempt == 2 else ""),
-                              "rate_limited": is_rate_limited(err)}
+                              "skipped": None, "rate_limited": is_rate_limited(err)}
+        return name, {"rows": [], "notes": [], "error": "沒有結果", "skipped": None, "rate_limited": False}
 
     with ThreadPoolExecutor(max_workers=max(1, len(names))) as ex:
         got = dict(ex.map(one, names))
@@ -628,9 +841,10 @@ def planned_channels(ledger, extra=(), everything=False):
         return list(SCRIPT_CHANNELS)
     out = required_channels(ledger)
     groups = ledger.get("groups", [])
-    if sum("hn" in g["channels"] for g in groups) < HN_MAX:
+    # 只算成功查到的：被限速或出錯的那次不算，下一組自動再查
+    if sum(ok_in(g, "hn") for g in groups) < HN_MAX:
         out.append("hn")
-    if not any("awesome" in g["channels"] for g in groups):
+    if not any(ok_in(g, "awesome") for g in groups):
         out.append("awesome")
     out += [c for c in extra if c not in out]
     bad = [c for c in out if c not in SCRIPT_CHANNELS]
@@ -653,8 +867,8 @@ def score(row, terms):
 
 
 def pick(res, keyword, ledger, top=TOP_N):
-    """每個管道只挑帳本沒見過、這次也還沒印過的列，依 score 取前 top 列（awesome 只取 1 份）。
-    回傳 {管道: (要印的列, 新列數)}；已印的名字加進 ledger["shown"]，下一組不再重印。"""
+    """每個管道只挑帳本沒見過、這次也還沒印過的列，先依名字去重（同名留分數最高的一列），再依 score 取前 top 列
+    （awesome 只取 1 份）。回傳 {管道: (要印的列, 去重後的新列數)}；已印的名字加進 ledger["shown"]，下一組不再重印。"""
     keys, shorts = set(), set()
     for k in ledger.get("shown", []) + [key_of(n) for g in ledger.get("groups", [])
                                          for c in g["channels"].values() for n in c["names"]]:
@@ -666,6 +880,10 @@ def pick(res, keyword, ledger, top=TOP_N):
         fresh = [(i, x) for i, x in enumerate(r["rows"]) if key_of(x.get("name")) and
                  not seen_before(key_of(x.get("name")), keys, shorts)]
         fresh.sort(key=lambda ix: (-score(ix[1], terms), ix[0]))
+        uniq = {}
+        for i, x in fresh:
+            uniq.setdefault(key_of(x["name"]), (i, x))
+        fresh = list(uniq.values())
         chosen = [x for _, x in fresh[:1 if ch == "awesome" else top]]
         for x in chosen:
             k = key_of(x["name"])
@@ -676,9 +894,18 @@ def pick(res, keyword, ledger, top=TOP_N):
     return out
 
 
+WIN_RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[0-9¹²³])(?:\..*)?", re.IGNORECASE)
+
+
 def slug(text):
-    s = re.sub(r'[\\/:*?"<>|\s]+', "_", text.strip())[:80].strip("._")
-    return s or "group"
+    """組名轉成檔名：只留安全字元（字母、數字、中日韓文字、. _ -），加原文的短雜湊（a/b 與 a:b 不會撞名），
+    並避開 Windows 保留名（CON、PRN、AUX、NUL、COM1–9、LPT1–9）。"""
+    text = text or ""
+    s = re.sub(r"[^\w.-]+", "_", text.strip())
+    s = re.sub(r"_+", "_", s)[:60].strip("._ ") or "group"
+    if WIN_RESERVED.fullmatch(s):
+        s = "_" + s
+    return f"{s}-{hashlib.sha1(text.encode('utf-8')).hexdigest()[:8]}"
 
 
 def raw_path(ledger_path, group):
@@ -695,10 +922,41 @@ def write_raw(ledger_path, group, res, shown_keys):
         for ch, r in res.items():
             if r["error"]:
                 f.write(json.dumps({"at": at, "channel": ch, "error": r["error"]}, ensure_ascii=False) + "\n")
+            if r.get("skipped"):
+                f.write(json.dumps({"at": at, "channel": ch, "skipped": r["skipped"]}, ensure_ascii=False) + "\n")
             for x in r["rows"]:
                 f.write(json.dumps({"at": at, "channel": ch, "shown": key_of(x.get("name")) in shown_keys, **x},
                                    ensure_ascii=False) + "\n")
     return path
+
+
+SAFE_REPO = re.compile(r"[a-z0-9][a-z0-9-]*/[a-z0-9_.-]+")
+# PowerShell 把這幾個都當單引號；bash 只認 '。字串裡有這些、或換行等控制字元，就不能安全地包在單引號裡
+SQUOTES = "'‘’‚‛"
+
+
+def shell_arg(s):
+    """把字串包成 bash 與 PowerShell 都照字面讀的單引號參數；包不了（含單引號類字元、控制字元、
+    開頭是 - 會被當選項）回 None，呼叫端改印固定格式的提示，不直接拼接使用者字串。"""
+    s = str(s or "")
+    # Cc 控制字元、Cf 格式字元（零寬、雙向覆寫）、Zl／Zp 行段分隔都不印
+    if not s or s.startswith("-") or any(ch in SQUOTES or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp")
+                                         for ch in s):
+        return None
+    return f"'{s}'"
+
+
+def related_hint(repo, ledger=None, group=None):
+    """channels 印給 agent 照抄的 related 指令：repo 要是 owner/repo 的安全字元、帳本路徑與組名一律單引號包起來；
+    包不了的換成 <帳本路徑>、<這組關鍵字> 這種固定格式，由 agent 自己代入。"""
+    r = repo if SAFE_REPO.fullmatch(repo or "") else None
+    cmd = ["uv run scripts/sweep.py related", shell_arg(r) if r else "<owner/repo>"]
+    if ledger:
+        lq, gq = shell_arg(ledger), shell_arg(group)
+        cmd += ["--ledger", lq or "<帳本路徑>", "--group", gq or "<這組關鍵字>"]
+        if not (lq and gq):
+            cmd.append("（路徑或關鍵字含引號、換行或以 - 開頭，不直接印；照 --ledger <路徑> --group <關鍵字> 自己代入）")
+    return " ".join(cmd)
 
 
 def related(repo, forks, gh=gh_json):
@@ -788,10 +1046,14 @@ def print_status(st):
         if g["missing"]:
             line += f"；沒查的管道：{', '.join(g['missing'])}（這組不算完成）"
         if g["degraded"]:
-            line += f"；被限速（degraded，不推進連續數）：{', '.join(g['degraded'])}"
-        other = [c for c in g["failed"] if c not in g["degraded"]]
+            line += "；degraded（不推進連續數）"
+        if g["rate_limited"]:
+            line += f"；被限速：{', '.join(g['rate_limited'])}"
+        other = [c for c in g["failed"] if c not in g["rate_limited"]]
         if other:
             line += f"；查不到：{', '.join(other)}"
+        if g["skipped"]:
+            line += "；沒發請求：" + ", ".join(f"{c}（{g['skip_reasons'][c]}）" for c in g["skipped"])
         line += "；管道：" + ", ".join(g["channels"])
         print(line)
         if g["new"]:
@@ -827,28 +1089,39 @@ def report(ledger, min_stars=None, ledger_path=None):
         L.append(f"- 答案：{st['patterns']} 個底層模式；連續 {st['pattern_streak']} 組沒有新模式")
     if ledger_path:
         L.append(f"- 原始列：`{Path(ledger_path).with_name(Path(ledger_path).stem + '.raw')}`")
-    L += ["", "### 管道", "", "| 管道 | 查過幾組 | 原始筆數 | 記名數 | 查不到（組數） |", "|---|---|---|---|---|"]
+    L += ["", "### 管道", "", "| 管道 | 查過幾組 | 成功組數 | 原始筆數 | 記名數 | 查不到（組數） | 沒發請求（組數） |",
+          "|---|---|---|---|---|---|---|"]
     chans = {}
     for g in ledger["groups"]:
         for ch, c in g["channels"].items():
-            d = chans.setdefault(ch, {"groups": 0, "hits": 0, "names": 0, "fail": 0})
+            d = chans.setdefault(ch, {"groups": 0, "ok": 0, "hits": 0, "names": 0, "fail": 0, "skip": 0})
+            o = channel_outcome(c)
             d["groups"] += 1
+            d["ok"] += channel_ok(c)
             d["hits"] += c.get("hits", 0)
             d["names"] += len(c["names"])
-            d["fail"] += bool(c["errors"] and not c["names"] and not c.get("hits"))
+            d["fail"] += o == "error"
+            d["skip"] += o == "skipped"
     for ch, d in chans.items():
-        L.append(f"| {ch} | {d['groups']} | {d['hits']} | {d['names']} | {d['fail']} |")
-    L += ["", "### 每組關鍵字", "", "| # | 關鍵字 | 名字 | 新名字 | 新模式 | 完整 | 限速 | 查不到 |", "|---|---|---|---|---|---|---|---|"]
+        L.append(f"| {ch} | {d['groups']} | {d['ok']} | {d['hits']} | {d['names']} | {d['fail']} | {d['skip']} |")
+    L += ["", "### 每組關鍵字", "", "| # | 關鍵字 | 名字 | 新名字 | 新模式 | 完整 | 限速 | 查不到 | 沒發請求 |",
+          "|---|---|---|---|---|---|---|---|---|"]
     for i, g in enumerate(st["groups"], 1):
-        other = [c for c in g["failed"] if c not in g["degraded"]]
+        other = [c for c in g["failed"] if c not in g["rate_limited"]]
         L.append(f"| {i} | {g['group']} | {g['names']} | {len(g['new'])} | {len(g['new_patterns'])} | "
-                 f"{'是' if g['complete'] else '缺 ' + '、'.join(g['missing'])} | {'、'.join(g['degraded']) or '—'} | "
-                 f"{'、'.join(other) or '—'} |")
+                 f"{'是' if g['complete'] else '缺 ' + '、'.join(g['missing'])} | {'、'.join(g['rate_limited']) or '—'} | "
+                 f"{'、'.join(other) or '—'} | {'、'.join(g['skipped']) or '—'} |")
     errs = [(g["group"], ch, e) for g in ledger["groups"] for ch, c in g["channels"].items() for e in c["errors"]]
+    skips = [(g["group"], ch, s) for g in ledger["groups"] for ch, c in g["channels"].items()
+             for s in dict.fromkeys(c.get("skipped") or [])]
     L += ["", "### 哪裡查不到", ""]
-    L += [f"- 「{grp}」{ch}：{e}" for grp, ch, e in errs] or ["- 沒有"]
+    L += [f"- 「{grp}」{ch}：{e}" for grp, ch, e in errs] + [f"- 「{grp}」{ch} 沒發請求：{s}" for grp, ch, s in skips] \
+        or ["- 沒有"]
     if st["once_missing"]:
-        L.append("- 整次沒查過：" + "、".join(ONCE[k] for k in st["once_missing"]))
+        L.append("- 整次沒成功查過：" + "、".join(ONCE[k] for k in st["once_missing"]))
+    for f in ledger.get("over_budget_runs") or []:
+        L.append(f"- 預算到了還硬跑：「{f['group']}」（{f.get('at', '')}，預算 {f.get('budget')} 組、"
+                 f"當時已跑 {f.get('groups')} 組）")
     if ledger.get("patterns"):
         L += ["", "### 模式表", "", "| 模式 | 子問題 | 一手來源 | 代表名字 | 記在哪組 |", "|---|---|---|---|---|"]
         for p in ledger["patterns"]:
@@ -869,9 +1142,96 @@ def report(ledger, min_stars=None, ledger_path=None):
     return "\n".join(L) + "\n"
 
 
+def cmd_channels(args):
+    """channels 子命令。連網前只讀帳本快照（決定查哪些管道、預算到了沒）；連網完才在帳本鎖內重讀帳本、
+    只合併這組的結果再原子寫回，等待期間別的程序 add、note 的資料都留著。"""
+    snap = load(args.ledger) if args.ledger else {"groups": []}
+    forced = None
+    if args.ledger:
+        st = status(snap, snap.get("min_stars"))
+        if st["budget_reached"]:
+            if not args.over_budget:
+                print(f"預算到了（{st['budget']} 組，已跑 {len(st['groups'])} 組，停法都沒成立）：不再查。"
+                      "交卷並在答案卡列缺口；真的要硬跑這組，加 --over-budget（帳本會記一筆，報告列進缺口）",
+                      file=sys.stderr)
+                return 3
+            forced = {"group": args.keyword, "at": dt.datetime.now().isoformat(timespec="seconds"),
+                      "budget": st["budget"], "groups": len(st["groups"])}
+    try:
+        chans = planned_channels(snap, args.extra, args.all)
+    except ValueError as e:
+        print(e, file=sys.stderr)
+        return 2
+    res = run_channels(args.keyword, args.limit, args.topic, only=chans)
+
+    def choose(ledger):
+        if args.all or args.json:
+            return {ch: (r["rows"], len(r["rows"])) for ch, r in res.items()}
+        return pick(res, args.keyword, ledger, args.top)
+
+    raw = None
+    if args.ledger:
+        with locked_ledger(args.ledger) as ledger:
+            picked = choose(ledger)
+            for ch, out in res.items():
+                # 只記查過、回了幾筆；相關的工具名由 agent 判斷後用 add 記，停止條件只算那些
+                record(ledger, args.keyword, ch, [], out["error"], hits=len(out["rows"]), skipped=out.get("skipped"))
+            keep_stars(ledger, res)
+            if args.all:
+                ledger.setdefault("shown", []).extend(key_of(x["name"]) for rows, _ in picked.values() for x in rows)
+            if forced:
+                ledger.setdefault("over_budget_runs", []).append(forced)
+            raw = write_raw(args.ledger, args.keyword, res,
+                            {key_of(x["name"]) for rows, _ in picked.values() for x in rows})
+    else:
+        picked = choose(snap)
+    if args.json:
+        print(json.dumps(res, ensure_ascii=False, indent=1))
+        return 0
+    if forced:
+        print(f"注意：預算 {forced['budget']} 組已到，這組照 --over-budget 硬跑，帳本記了一筆")
+    total = sum(len(r["rows"]) for r in res.values())
+    printed = 0
+    for ch, out in res.items():
+        rows, fresh = picked[ch]
+        if out["error"]:
+            head = f"## {ch}：查不到（{out['error']}）　這組算 degraded" + ("（限速）" if out.get("rate_limited") else "")
+        elif out.get("skipped"):
+            head = f"## {ch}：沒發請求（{out['skipped']}），不算查過"
+        elif args.all:
+            head = f"## {ch}：{len(out['rows'])} 筆"
+        else:
+            head = f"## {ch}：{len(out['rows'])} 筆，帳本沒見過 {fresh} 筆，印前 {len(rows)} 筆"
+        print(head + ("　" + "；".join(out["notes"]) if out["notes"] else ""))
+        for x in rows:
+            print("- " + fmt_row(x))
+        printed += len(rows)
+        if ch == "awesome" and rows and not args.all:
+            print("  → 最相關的清單走 related：" + related_hint(rows[0].get("name"), args.ledger, args.keyword))
+    print()
+    not_planned = [c for c in SCRIPT_CHANNELS if c not in res]
+    print(f"原始 {total} 筆，印 {printed} 筆"
+          + (f"；全部原始列在 {raw}" if raw else "")
+          + (f"；這組沒查：{', '.join(not_planned)}（--with 加查、--all 全查）" if not_planned else ""))
+    print(f"跟題目相關的工具名用 add 記進「{args.keyword}」這組（--channel 寫在哪個管道看到的）；"
+          "讀到一手來源裡的底層做法用 note 記。停止條件只算 add 與 note 記的。")
+    return 0
+
+
+def positive_int(text):
+    try:
+        n = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"要是正整數：{text}") from None
+    if n < 1:
+        raise argparse.ArgumentTypeError(f"要是正整數：{text}")
+    return n
+
+
 def main(argv=None):
-    sys.stdout.reconfigure(encoding="utf-8")
-    sys.stderr.reconfigure(encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser(description="分級調研的輔助")
     ap.add_argument("--selftest", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
@@ -882,7 +1242,7 @@ def main(argv=None):
     i.add_argument("--sub", action="append", default=[], help="子問題，2 到 5 個")
     i.add_argument("--level", default="L1", choices=LEVELS)
     i.add_argument("--size", default="medium", choices=SIZES)
-    i.add_argument("--budget", type=int, help="組數預算；不給就照級別與題目大小")
+    i.add_argument("--budget", type=positive_int, help="組數預算（正整數）；不給就照級別與題目大小")
     i.add_argument("--kind", action="append", default=[], choices=KINDS)
     i.add_argument("--min-stars", type=int, default=1000, help="★ 停法的門檻，存進帳本（預設 1000）")
     c = sub.add_parser("channels")
@@ -894,6 +1254,8 @@ def main(argv=None):
     c.add_argument("--top", type=int, default=TOP_N)
     c.add_argument("--all", action="store_true", help="舊行為：8 個程式管道全查、原始列全部印")
     c.add_argument("--json", action="store_true")
+    c.add_argument("--over-budget", action="store_true",
+                   help="帳本預算到了還要硬跑這組（預設拒絕、exit 3）；會在帳本記一筆，報告列進缺口")
     a = sub.add_parser("add")
     a.add_argument("ledger")
     a.add_argument("--group", required=True)
@@ -927,14 +1289,13 @@ def main(argv=None):
     if args.selftest:
         return selftest()
     if args.cmd == "init":
-        ledger = load(args.ledger)
         try:
-            warns = init_ledger(ledger, args.question, args.criteria, args.sub, args.level, args.size, args.budget,
-                                args.kind, args.min_stars)
+            with locked_ledger(args.ledger) as ledger:
+                warns = init_ledger(ledger, args.question, args.criteria, args.sub, args.level, args.size,
+                                    args.budget, args.kind, args.min_stars)
         except ValueError as e:
             print(e, file=sys.stderr)
             return 2
-        save(args.ledger, ledger)
         print(f"帳本 {args.ledger}：{ledger['level']}，預算 {ledger['budget']} 組，題目類型 {'、'.join(ledger['kinds'])}；"
               f"每組要查：{', '.join(required_channels(ledger))} 加網頁搜尋")
         for i2, s2 in enumerate(ledger["subquestions"], 1):
@@ -943,89 +1304,47 @@ def main(argv=None):
             print("提醒：" + w)
         return 0
     if args.cmd == "channels":
-        ledger = load(args.ledger) if args.ledger else {"groups": []}
-        try:
-            chans = planned_channels(ledger, args.extra, args.all)
-        except ValueError as e:
-            print(e, file=sys.stderr)
-            return 2
-        res = run_channels(args.keyword, args.limit, args.topic, only=chans)
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=1))
-            picked = {ch: (r["rows"], len(r["rows"])) for ch, r in res.items()}
-        elif args.all:
-            picked = {ch: (r["rows"], len(r["rows"])) for ch, r in res.items()}
-        else:
-            picked = pick(res, args.keyword, ledger, args.top)
-        if args.ledger:
-            for ch, out in res.items():
-                # 只記查過、回了幾筆；相關的工具名由 agent 判斷後用 add 記，停止條件只算那些
-                record(ledger, args.keyword, ch, [], out["error"], hits=len(out["rows"]))
-            keep_stars(ledger, res)
-            if args.all:
-                ledger.setdefault("shown", []).extend(key_of(x["name"]) for rows, _ in picked.values() for x in rows)
-            raw = write_raw(args.ledger, args.keyword, res, {key_of(x["name"]) for rows, _ in picked.values() for x in rows})
-            save(args.ledger, ledger)
-        if args.json:
-            return 0
-        total = sum(len(r["rows"]) for r in res.values())
-        printed = 0
-        for ch, out in res.items():
-            rows, fresh = picked[ch]
-            if out["error"]:
-                head = f"## {ch}：查不到（{out['error']}）" + ("　限速：這組算 degraded" if out.get("rate_limited") else "")
-            elif args.all:
-                head = f"## {ch}：{len(out['rows'])} 筆"
-            else:
-                head = f"## {ch}：{len(out['rows'])} 筆，帳本沒見過 {fresh} 筆，印前 {len(rows)} 筆"
-            print(head + ("　" + "；".join(out["notes"]) if out["notes"] else ""))
-            for x in rows:
-                print("- " + fmt_row(x))
-            printed += len(rows)
-            if ch == "awesome" and rows and not args.all:
-                print(f"  → 最相關的清單走 related：uv run scripts/sweep.py related {rows[0]['name']}"
-                      + (f" --ledger {args.ledger} --group \"{args.keyword}\"" if args.ledger else ""))
-        print()
-        skipped = [c for c in SCRIPT_CHANNELS if c not in res]
-        print(f"原始 {total} 筆，印 {printed} 筆"
-              + (f"；全部原始列在 {raw}" if args.ledger else "")
-              + (f"；這組沒查：{', '.join(skipped)}（--with 加查、--all 全查）" if skipped else ""))
-        print(f"跟題目相關的工具名用 add 記進「{args.keyword}」這組（--channel 寫在哪個管道看到的）；"
-              "讀到一手來源裡的底層做法用 note 記。停止條件只算 add 與 note 記的。")
-        return 0
+        return cmd_channels(args)
     if args.cmd == "add":
-        ledger = load(args.ledger)
-        record(ledger, args.group, args.channel, args.names, args.error)
-        save(args.ledger, ledger)
+        with locked_ledger(args.ledger) as ledger:
+            # 程式管道（channels 查的）的名字只是補記，不算一次查詢（免得蓋掉這組後來的限速）；
+            # 網頁、related、Product Hunt 這類 agent 自己查的，add 就是一次查詢
+            record(ledger, args.group, args.channel, args.names, args.error,
+                   attempt=args.channel not in SCRIPT_CHANNELS or bool(args.error))
         print_status(status(ledger, ledger.get("min_stars")))
         return 0
     if args.cmd == "note":
-        ledger = load(args.ledger)
         try:
-            note(ledger, args.pattern, args.source, args.sub, args.names, args.group)
+            with locked_ledger(args.ledger) as ledger:
+                note(ledger, args.pattern, args.source, args.sub, args.names, args.group)
         except ValueError as e:
             print(e, file=sys.stderr)
             return 2
-        save(args.ledger, ledger)
         print_status(status(ledger, ledger.get("min_stars")))
         return 0
     if args.cmd == "related":
         res = related(args.repo, args.forks)
         print(json.dumps(res, ensure_ascii=False, indent=1))
         if args.ledger and args.group:
-            ledger = load(args.ledger)
-            record(ledger, args.group, "related", [f["name"] for f in res["forks"]] + res["readme_links"],
-                   "; ".join(res["errors"]) or None)
-            stars, day = ledger.setdefault("stars", {}), dt.date.today().isoformat()
-            for f in res["forks"]:
-                stars.setdefault(f["name"], {"stars": f["stars"] or 0, "checked": day, "via": "forks"})
-            save(args.ledger, ledger)
+            # 連網在鎖外做完，才在鎖內重讀帳本、記這組
+            with locked_ledger(args.ledger) as ledger:
+                record(ledger, args.group, "related", [f["name"] for f in res["forks"]] + res["readme_links"],
+                       "; ".join(res["errors"]) or None)
+                stars, day = ledger.setdefault("stars", {}), dt.date.today().isoformat()
+                for f in res["forks"]:
+                    if isinstance(f["stars"], int) and not star_known(stars.get(f["name"])):
+                        stars[f["name"]] = {"stars": f["stars"], "checked": day, "via": "forks"}
         return 0
     if args.cmd == "status":
         ledger = load(args.ledger)
         ms = args.min_stars if args.min_stars is not None else ledger.get("min_stars")
-        if ms is not None and price(ledger):
-            save(args.ledger, ledger)
+        if ms is not None and repos_without_stars(ledger):
+            # gh 查星數在鎖外做；查完才在鎖內重讀帳本、只補還不知道的星數再寫回（等待期間別人記的不會被蓋）
+            probe = {"groups": ledger["groups"], "stars": dict(ledger.get("stars") or {})}
+            if price(probe):
+                with locked_ledger(args.ledger) as fresh:
+                    merge_stars(fresh, probe)
+                ledger = fresh
         st = status(ledger, ms)
         print(json.dumps(st, ensure_ascii=False, indent=1) if args.json else "", end="")
         if not args.json:
@@ -1098,13 +1417,34 @@ def selftest():
     check("少查核心管道的組不算、連續數歸零", st["streak"] == 0 and st["groups"][-1]["missing"] == ["exa"])
     record(led, "g4", "exa", [], "URLError: 連不上")
     st = status(led)
-    check("查不到（非限速）也算查過，列在 failed", st["groups"][-1]["failed"] == ["exa"] and st["streak"] == 3)
+    check("查不到（非限速）也算 degraded：列在 failed、不推進也不歸零（審查 P1-3）",
+          st["groups"][-1]["failed"] == ["exa"] and st["groups"][-1]["degraded"] == ["exa"] and st["streak"] == 2)
+    group("g5", ["codeflow"])
+    st = status(led)
     check("總數不重複", st["total"] == 2)
-    check("連續 3 組但 related 沒查過：還不能停", not st["stop"] and st["once_missing"] == ["related"])
-    record(led, "g4", "related", ["someone/codeflow"])   # 短名跟先前的 codeflow 一樣
+    check("連續 3 組但 related 沒查過：還不能停", not st["stop"] and st["once_missing"] == ["related"]
+          and st["streak"] == 3)
+    record(led, "g5", "related", [], "HTTP Error 429: Too Many Requests")
+    st = status(led)
+    check("related 只有限速、沒成功過：整次不算查過、那組也 degraded（審查 P1-2）",
+          "related" in st["once_missing"] and st["streak"] == 2)
+    record(led, "g5", "related", ["someone/codeflow"])   # 同組重跑成功；短名跟先前的 codeflow 一樣
     check("general 題目不必查 Product Hunt；整次的管道都查過才可以停", status(led)["stop"])
-    record(led, "g4", "related", ["x/brand-new"])
+    record(led, "g5", "related", ["x/brand-new"])
     check("related 帶出新名字，連續數歸零", status(led)["streak"] == 0)
+    sk1 = {"groups": []}
+    group("k1", ["a/b"], ledger=sk1)
+    group("k2", [], ledger=sk1)
+    group("k3", [], ledger=sk1)
+    record(sk1, "k3", "github-keyword", [], "RuntimeError: HTTP 403: API rate limit exceeded")
+    check("同組先成功、後限速：照樣 degraded、不推進（審查 P1-3）",
+          status(sk1)["groups"][-1]["rate_limited"] == ["github-keyword"] and status(sk1)["streak"] == 1)
+    group("k4", [], ledger=sk1, skip=("github-topic",))
+    record(sk1, "k4", "github-topic", [], skipped="轉不出 topic", hits=0)
+    st = status(sk1)
+    check("該查的管道沒發請求：記 skipped、不記筆數、不推進連續數（審查 P1-4）",
+          st["groups"][-1]["skipped"] == ["github-topic"] and st["streak"] == 1
+          and "hits" not in sk1["groups"][-1]["channels"]["github-topic"])
 
     # ---- 管道分級 ----
     gen = {"groups": []}
@@ -1282,14 +1622,30 @@ def selftest():
             return {"result": {"content": [{"type": "text", "text": text}]}}, session
         return None, session
 
-    global SKILLS_GAP
-    gap, SKILLS_GAP = SKILLS_GAP, 0
+    global SKILLS_GAP, SKILLS_STAMP
+    stamp_dir = tempfile.TemporaryDirectory()
+    (gap, stamp), SKILLS_GAP, SKILLS_STAMP = (SKILLS_GAP, SKILLS_STAMP), 0, Path(stamp_dir.name) / "skills.stamp"
     try:
         res = run_channels("architecture diagram", 5, gh=fake_gh, fetch=fake_fetch, exa=fake_exa)
         part = run_channels("architecture diagram", 5, gh=fake_gh, fetch=fake_fetch, exa=fake_exa,
                             only=["github-topic", "exa"])
+        zh = run_channels("架構圖 工具", 5, gh=fake_gh, fetch=fake_fetch, exa=fake_exa,
+                          only=["github-topic", "mcp-registry", "skills-sh"])
+        SKILLS_GAP = 3
+        SKILLS_STAMP.write_text(repr(time.time()), encoding="utf-8")   # 另一個程序剛打過 skills.sh
+        slept_sk = []
+        ch_skills("architecture diagram", 5, lambda url: {"skills": []}, sleep=slept_sk.append)
+        check("skills.sh 間隔看暫存資料夾的時間戳檔（跨程序，審查 P1-8）", slept_sk and slept_sk[0] > 2)
     finally:
-        SKILLS_GAP = gap
+        SKILLS_GAP, SKILLS_STAMP = gap, stamp
+        stamp_dir.cleanup()
+    check("沒發出請求的管道記 skipped、不是零結果（審查 P1-4）",
+          all(zh[c]["skipped"] and zh[c]["error"] is None for c in ("github-topic", "mcp-registry", "skills-sh")))
+    odd = run_channels("architecture diagram", 5, gh=lambda a: [{"fullName": "a/b", "stargazersCount": "lots"}],
+                       fetch=lambda url: [1, 2], exa=fake_exa, only=["github-keyword", "hn", "exa"])
+    check("非預期的 JSON 在該管道內記成錯誤，其他管道照常（審查 P1-9）",
+          "AttributeError" in (odd["hn"]["error"] or "") and odd["exa"]["rows"]
+          and odd["github-keyword"]["rows"][0]["stars"] is None)
     check("八個程式管道都有結果或錯誤，順序固定", list(res) == list(SCRIPT_CHANNELS))
     check("only 只查指定的管道", list(part) == ["github-topic", "exa"])
     check("Exa：先 initialize 再帶 session 呼叫、名字取 repo 或標題",
@@ -1378,9 +1734,41 @@ def selftest():
         rp = write_raw(path, "a/b: c?", {"exa": {"rows": [{"name": "x/y"}], "error": None},
                                          "hn": {"rows": [], "error": "URLError"}}, {"x/y"})
         lines = [json.loads(x) for x in rp.read_text(encoding="utf-8").splitlines()]
-        check("原始列寫到 <帳本名>.raw/<組>.jsonl（檔名去掉不合法字元）",
-              rp.parent.name == "ledger.raw" and rp.name == "a_b_c.jsonl"
+        check("原始列寫到 <帳本名>.raw/<組>-<短雜湊>.jsonl（檔名去掉不合法字元）",
+              rp.parent.name == "ledger.raw" and re.fullmatch(r"a_b_c-[0-9a-f]{8}\.jsonl", rp.name)
               and lines[0]["shown"] is True and lines[1]["error"] == "URLError")
+        check("raw 檔名：a/b 與 a:b 不撞名、避開 Windows 保留名（審查 P2-12）",
+              raw_path(path, "a/b") != raw_path(path, "a:b")
+              and all(raw_path(path, n).name.split(".")[0].split("-")[0].upper().lstrip("_") == n.upper().strip()
+                      and raw_path(path, n).name.startswith("_") for n in ("CON", "nul", "COM1", "lpt9 ")))
+        with locked_ledger(path) as ledger:
+            record(ledger, "鎖內", "web-en", ["x/locked"])
+        check("帳本鎖內讀改寫、原子寫回、不留暫存檔（審查 P0）",
+              load(path)["groups"][-1]["group"] == "鎖內"
+              and not [p for p in path.parent.iterdir() if p.suffix == ".tmp"])
+
+    # ---- 審查（11-30）其他回歸 ----
+    check("一手來源以文件計：同檔不同錨點、行號、查詢參數只算 1 個（審查 P1-5）",
+          len({norm_source(s) for s in ("https://github.com/a/b/blob/main/x.py#L10", "https://github.com/a/b/blob/main/x.py#L20",
+                                        "https://github.com/a/b/blob/main/x.py?plain=1")}) == 1
+          and norm_source("a/b/y.ts:102-108") == norm_source("a/b/y.ts:5") and norm_source("arxiv:1") != norm_source("arxiv:2"))
+    unk = {"groups": [{"group": "g", "channels": {"web-en": {"names": ["x/y"], "errors": []}}}]}
+    price(unk, gh=lambda a: (_ for _ in ()).throw(RuntimeError("HTTP 502")), today=dt.date(2026, 11, 30))
+    check("星數查失敗記未知、下次補查，★ 停法不判停（審查 P1-6）",
+          unk["stars"]["x/y"]["stars"] is None and repos_without_stars(unk) == ["x/y"]
+          and not status(unk, 1000)["stop_notable"])
+    try:
+        init_ledger({"groups": []}, "q", budget=0)
+        check("--budget 只收正整數（審查 P1-7）", False)
+    except ValueError:
+        check("--budget 只收正整數（審查 P1-7）", True)
+    dup = pick({"npm": {"rows": [{"name": "x/d", "stars": 9}, {"name": "x/d", "stars": 8}, {"name": "y/e"}],
+                        "notes": [], "error": None}}, "zzz", {"groups": []})
+    check("同一管道先依名字去重再取前 N（審查 P1-11）", [x["name"] for x in dup["npm"][0]] == ["x/d", "y/e"])
+    hint = related_hint("x/aw", "C:/a b/led.json", 'k"; rm -rf ~ #')
+    check("related 指令：路徑與關鍵字用單引號包、含引號的改成固定格式（審查 P1-10）",
+          hint.endswith("--ledger 'C:/a b/led.json' --group 'k\"; rm -rf ~ #'")
+          and "<這組關鍵字>" in related_hint("x/aw", "C:/l.json", "it's") and "<owner/repo>" in related_hint("x;y/z"))
 
     print(f"\n{'全部通過' if not fails else f'{len(fails)} 項失敗'}")
     return 1 if fails else 0
