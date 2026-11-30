@@ -297,6 +297,18 @@ def main():
     if (_omnikit.ROOT / "data" / "funnel" / "layer2-todo.md").exists():
         check("彙整：列出手寫的第 2 層待測清單", "- 第 2 層待測清單（" in digest and "  - behavior-rules：" in digest)
     check("彙整：舊使用統計已移除，不再列出沒用到的 skill 與 plugin", "沒用到的 skill 與 plugin" not in digest)
+    # 工具決定帳（Q4）：預期值從名冊推導（pending 起算日 pending_since，沒寫用 added）
+    import dispositions
+    check("彙整：有「改判日到期」與「pending 超過 14 天」兩段", "## 改判日到期" in digest and "## pending 超過 14 天" in digest)
+    stale = dispositions.stale_pending(tools, date.today())
+    if stale:
+        check(f"彙整：pending 超過 14 天的總數（{len(stale)}）", f"- 共 {len(stale)} 張；以下是最舊的 {min(10, len(stale))} 張" in digest)
+        check("彙整：最舊那張排第一、每張附空白處置欄位",
+              f"- `{stale[0]['id']}`：" in digest and digest.count("  - 處置：[ ] adopt_or_integrate") == min(10, len(stale)))
+    far = date.today() + timedelta(days=400)
+    check("彙整：一年後所有 pending 都算拖太久",
+          f"- 共 {sum(1 for t in tools if t['status'] == 'pending')} 張；" in run("digest", "--today", far.isoformat(), "--no-usage")
+          or not any(t["status"] == "pending" for t in tools))
 
     for name, ok in isolation_checks():
         check(name, ok)
