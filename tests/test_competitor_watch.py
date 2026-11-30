@@ -407,3 +407,92 @@ def test_slice1_persona_zero_hide_f1_guard_lenses_subtools_and_followup(tmp_path
     assert "合集子工具清單" in md
     assert "https://short.example.tw/skills-over-mcp" in md
     assert "--batch-auto" in md
+
+
+def test_review_fixes_citation_name_grounding_watermark_and_noise_edges(tmp_path: Path):
+    """回應跨家審查 P1-1/P1-2/P2：原文提工具名沒貼網址仍算已驗、空內文不冒充已驗、精準水位線不漏新項、排除 x.com 與英文序數誤判。"""
+    now_iso = "2026-11-30T10:00:00+00:00"
+    newer_iso = "2026-11-30T10:30:00+00:00"
+    roster = {
+        "by_id": {},
+        "by_repo": {
+            "tt-a1i/archify": {"id": "archify", "status": "assess", "slots": ["diagram"], "reason": "測試名冊"},
+            "anthropics/claude-code": {"id": "claude-code", "status": "default", "slots": ["agent"], "reason": "主力"},
+        },
+    }
+    items = [
+        # 原文提到 Archify 但沒貼 GitHub URL -> citation 應被佐證歸入 verified_repos 並命中名冊
+        {
+            "id": "cit_ok",
+            "url": "https://threads.com/p/arch",
+            "category_name": "AI",
+            "title_l1": "Archify 自動產架構圖",
+            "summary_l1": "好用的圖表工具",
+            "tech_tags": ["AI"],
+            "is_starred": 0,
+            "user_note": "",
+            "intent": "read",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "content_raw": "實測 Archify 畫系統圖很順，來源 https://x.com/demo/status/1 與圖 https://cdn.test/a.png#L1",
+            "citations": [{"name": "Archify", "url": "https://github.com/tt-a1i/archify", "context": ""}],
+            "deep_analysis": "",
+        },
+        # 空 content_raw 時 citation 推斷 repo 不應冒充 verified_repos，但仍要查名冊標待核實
+        {
+            "id": "empty_raw",
+            "url": "https://threads.com/p/empty",
+            "category_name": "AI",
+            "title_l1": "抓不到內文的貼文",
+            "summary_l1": "討論 skill",
+            "tech_tags": ["Skill"],
+            "is_starred": 0,
+            "user_note": "#競品",
+            "intent": "read",
+            "created_at": now_iso,
+            "updated_at": now_iso,
+            "content_raw": "",
+            "citations": [{"name": "Claude Code", "url": "https://github.com/anthropics/claude-code", "context": ""}],
+            "deep_analysis": "",
+        },
+    ]
+    pkt = cw.build_scan_packet(items, roster, [], days=7, max_deep=3, verify_gh=False)
+    by_id = {c["id"]: c for c in pkt["deep_candidates"] + pkt["overflow_candidates"]}
+    assert by_id["cit_ok"]["verified_repos"] == ["tt-a1i/archify"]
+    assert by_id["cit_ok"]["roster_matches"][0]["id"] == "archify"
+    assert by_id["cit_ok"]["roster_matches"][0]["inferred"] is False
+    assert by_id["cit_ok"]["followup_urls"] == []  # x.com 與 a.png#L1 皆排除
+
+    assert by_id["empty_raw"]["verified_repos"] == []
+    assert by_id["empty_raw"]["inferred_repos"] == ["anthropics/claude-code"]
+    assert by_id["empty_raw"]["roster_matches"][0]["inferred"] is True
+    assert pkt["max_item_updated_at"] == now_iso
+
+    # 英文序數不應誤判為多工具合集
+    assert cw.extract_sub_tools("No. 1 priority is speed\nNo. 2 reason is cost\n") == []
+
+    # 精準水位線（--mark-seen-at 使用 Stage 1 最大時間戳）不會漏掉互動期間新進來的項目
+    db_path = tmp_path / "wm.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE items (
+            id TEXT PRIMARY KEY, url TEXT, source_type TEXT, category_name TEXT,
+            title_l1 TEXT, summary_l1 TEXT, tech_tags TEXT, is_starred INTEGER,
+            is_read INTEGER, origin TEXT, user_note TEXT, intent TEXT, agent_status TEXT,
+            created_at TEXT, updated_at TEXT, deep_analysis TEXT, content_raw TEXT
+        );
+    """)
+    conn.executemany(
+        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            ("old1", "https://example.com/1", "web", "AI", "舊項", "s", "[]", 0, 0, "manual", "", "read", "none", now_iso, now_iso, "", "raw"),
+            ("mid_new", "https://example.com/2", "web", "AI", "互動期間新項", "s", "[]", 0, 0, "manual", "", "read", "none", newer_iso, newer_iso, "", "raw"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    cursor_p = tmp_path / "wm_cursor.json"
+    cw.save_cursor(cursor_p, last_scan_at=pkt["max_item_updated_at"], seen_ids=["old1"])
+    later_items = cw.fetch_recent_items(db_path, since_iso=cw.load_cursor(cursor_p)["last_scan_at"])
+    assert [i["id"] for i in later_items] == ["mid_new"]
+

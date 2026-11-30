@@ -43,4 +43,11 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
   3. 輸入框字級 `>= 16px`
   沒跑就照安全底線〈誠實回報〉寫明沒跑。
 - **確定性檢查優先**：能寫成規則的用確定性工具擋（stylelint 禁用值、ast-grep 規則、axe-core 開 `wcag22aa` 並補 44×44px 觸控目標檢查），不要只靠文字提醒；工具卡在 `data/tools/`，槽位 `static-guardrails`、`mobile-web-verify`。
-- **現代 Web 標準互補（按需）**：寫新互動元件（`<dialog>`、Popover、CSS、表單、無障礙、PWA）或重構舊前端時，可按需執行 `npx modern-web-guidance@latest legacy-scan .` 或 `search "<主題>"`（需 Node >= 22，`data/tools/modern-web-guidance.yaml`）查 Chrome／Edge／Firefox／MDN 官方最新寫法，再套用本檔 WebKit 行動端底線。
+- **現代 Web 標準互補（按需）**：寫新互動元件（`<dialog>`、Popover、CSS、表單、無障礙、PWA）或重構舊前端時，可按需執行 `npx modern-web-guidance@1.0.2 legacy-scan .` 或 `search "<主題>"`（需 Node >= 22，`data/tools/modern-web-guidance.yaml`）查 Chrome／Edge／Firefox／MDN 官方最新寫法，再套用本檔 WebKit 行動端底線。
+
+## 錯誤恢復
+
+| 失敗情境 | 處理方式 |
+|---|---|
+| `playwright-cli` 或 WebKit 瀏覽器未安裝 | 改用專案內 Playwright Python／Node 腳本驗證，若仍缺 WebKit 引擎於完工回執誠實標註未驗項 |
+| 本機 Node < 22 導致 `modern-web-guidance` 無法執行 | 直接改查 MDN 與本檔行動端底線，不強升全域 Node 版本 |
