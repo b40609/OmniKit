@@ -56,8 +56,6 @@ def funnel_section(root, today):
     還沒跑過 batch0.py 就略過整段。"""
     import json
 
-    import batch0
-
     funnel = root / "data" / "funnel"
     path = funnel / "layer0.json"
     if not path.exists():
