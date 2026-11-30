@@ -63,6 +63,13 @@ ALLOWED_STATUS: dict[str, frozenset[str]] = {
     "dismiss_with_evidence": frozenset({"rejected"}),
 }
 
+# 換處置時先清掉：上一個處置留下的附屬欄位，再由新處置重寫自己需要的
+DISPOSITION_FIELDS = ("recheck_on", "recheck_when", "pattern_taken", "trial_until", "trigger_when", "replaces")
+# 有寫就要是真的日期（schema 的 pattern 只管格式）
+DATE_FIELDS = ("pending_since", "recheck_on")
+# 這些 status 不再看改判日
+CLOSED_STATUS = frozenset({"rejected", "retired"})
+
 
 class Loader(yaml.SafeLoader):
     """日期維持字串（跟 validate.py 一樣），交給 schema 的 pattern 檢查。"""
@@ -89,11 +96,10 @@ def _as_date(value) -> date | None:
 
 
 def pending_since(card: dict) -> str | None:
-    """pending 卡的起算日：pending_since，沒寫就用 added；不是 pending 回 None。"""
+    """pending 卡的起算日：pending_since，沒寫或不是真的日期（例如 2026-02-30）就退回 added；不是 pending 回 None。"""
     if not isinstance(card, dict) or card.get("status") != "pending":
         return None
-    raw = card.get("pending_since") or card.get("added")
-    d = _as_date(raw)
+    d = _as_date(card.get("pending_since")) or _as_date(card.get("added"))
     return d.isoformat() if d else None
 
 
@@ -114,18 +120,19 @@ def stale_pending(tools, today: date | str, days: int = PENDING_STALE_DAYS) -> l
         rows.append({
             "id": card.get("id"), "name": card.get("name") or card.get("id"),
             "since": pending_since(card), "age": age,
-            "source": "pending_since" if card.get("pending_since") else "added",
+            "source": "pending_since" if _as_date(card.get("pending_since")) else "added",
             "slots": list(card.get("slots") or []),
         })
     return sorted(rows, key=lambda r: (r["since"], str(r["id"])))
 
 
 def due_rechecks(tools, today: date | str) -> list[dict]:
-    """recheck_on 已到（<= today）的卡，最早到期的在前。每筆：{id, name, status, recheck_on, recheck_when, overdue}。"""
+    """recheck_on 已到（<= today）的卡，最早到期的在前。每筆：{id, name, status, recheck_on, recheck_when, overdue}。
+    已排除或退役（rejected／retired）的卡就算殘留 recheck_on 也不列。"""
     t = _as_date(today)
     rows = []
     for card in tools:
-        if not isinstance(card, dict):
+        if not isinstance(card, dict) or card.get("status") in CLOSED_STATUS:
             continue
         d = _as_date(card.get("recheck_on"))
         if d is None or d > t:
@@ -138,8 +145,30 @@ def due_rechecks(tools, today: date | str) -> list[dict]:
     return sorted(rows, key=lambda r: (r["recheck_on"], str(r["id"])))
 
 
+def date_problems(card: dict) -> list[str]:
+    """pending_since、recheck_on 有寫就要是真的日期：schema 的 pattern 擋不到 2026-02-30 這種。validate 當錯誤。"""
+    if not isinstance(card, dict):
+        return []
+    out = []
+    for key in DATE_FIELDS:
+        value = card.get(key)
+        if value is None:
+            continue
+        try:
+            date.fromisoformat(str(value))
+        except ValueError:
+            out.append(f"{key}「{value}」不是存在的日期（要寫 YYYY-MM-DD）")
+    return out
+
+
 def card_problems(card: dict) -> list[str]:
-    """schema 管不到的跨欄位規則：寫了 disposition 時 status 要對得上。回傳問題文字清單。"""
+    """schema 管不到的跨欄位規則：日期要存在（date_problems），寫了 disposition 時 status 要對得上（status_problems）。
+    apply() 兩種都硬擋；validate.py 只把日期問題當錯誤，處置／status 不一致只提醒。"""
+    return date_problems(card) + status_problems(card)
+
+
+def status_problems(card: dict) -> list[str]:
+    """寫了 disposition 時 status 要在 ALLOWED_STATUS 裡。回傳問題文字清單。"""
     disp = card.get("disposition") if isinstance(card, dict) else None
     if not disp or disp not in ALLOWED_STATUS:
         return []  # 沒寫或寫錯值交給 schema 報
@@ -165,6 +194,8 @@ def _finish(card: dict, *, disposition: str, status: str, reason: str, today: st
     card["decided_at"] = today
     card.pop("pending_since", None)  # 已經有處置，不再算 pending
     card.pop("ring", None)           # ring 由 status 推導，舊值可能跟新 status 不一致
+    for key in DISPOSITION_FIELDS:   # 上一個處置的附屬欄位，由這次的處置重寫
+        card.pop(key, None)
     return card
 
 
@@ -260,12 +291,43 @@ def load_tools(data: Path) -> list[dict]:
     return out
 
 
+def _dump(doc: dict) -> str:
+    return yaml.safe_dump(doc, allow_unicode=True, sort_keys=False, width=1000)
+
+
 def write_card(path: Path, doc: dict) -> None:
-    """跟 record_decision.py 同一種寫法：safe_dump、保留欄位順序、原子替換。"""
-    text = yaml.safe_dump(doc, allow_unicode=True, sort_keys=False, width=1000)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
+    """跟 record_decision.py 同一種寫法：safe_dump、保留欄位順序、原子替換。
+
+    注意：safe_dump 重寫整份檔案，原卡片裡的 YAML 註解（# 開頭）會遺失。2026-11-30 名冊 176 張卡只有 2 張含 #，
+    所以不換成保留註解的寫法；要保留註解的卡請手改，或寫回後自己補。
+    """
+    write_cards([(path, doc)])
+
+
+def write_cards(items: list[tuple[Path, dict]]) -> None:
+    """一次寫多張卡，全有或全無：先全部寫成暫存檔，再逐一替換；任何一步失敗就把已替換的卡還原成原內容、
+    刪掉暫存檔，再把錯誤往上丟（不會留下「現任已退役、挑戰者沒進試用」的半套狀態）。"""
+    originals: dict[Path, bytes | None] = {p: (p.read_bytes() if p.is_file() else None) for p, _ in items}
+    tmps: list[Path] = []
+    replaced: list[Path] = []
+    try:
+        for path, doc in items:
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmps.append(tmp)
+            tmp.write_text(_dump(doc), encoding="utf-8", newline="\n")
+        for (path, _), tmp in zip(items, tmps):
+            os.replace(tmp, path)
+            replaced.append(path)
+    except BaseException:
+        for path in reversed(replaced):
+            old = originals[path]
+            if old is None:
+                path.unlink(missing_ok=True)
+            else:
+                path.write_bytes(old)
+        for tmp in tmps:
+            tmp.unlink(missing_ok=True)
+        raise
 
 
 # ---------------------------------------------------------------- CLI
@@ -283,6 +345,12 @@ def cmd_apply(args) -> int:
     if not path.is_file():
         print(f"找不到卡片：{path}", file=sys.stderr)
         return 2
+    card = load_card(path)
+    # 卡內 id 必須等於檔名 id：不然 apply() 回傳的 key 會把卡寫到別的檔名
+    if not isinstance(card, dict) or card.get("id") != args.id:
+        got = card.get("id") if isinstance(card, dict) else None
+        print(f"卡片 id「{got}」跟命令列給的「{args.id}」不同（{path}）；沒有寫任何檔", file=sys.stderr)
+        return 2
     incumbent = None
     if args.incumbent:
         ipath = data / "tools" / f"{args.incumbent}.yaml"
@@ -290,17 +358,33 @@ def cmd_apply(args) -> int:
             print(f"找不到現任卡片：{ipath}", file=sys.stderr)
             return 2
         incumbent = load_card(ipath)
+        if not isinstance(incumbent, dict) or incumbent.get("id") != args.incumbent:
+            got = incumbent.get("id") if isinstance(incumbent, dict) else None
+            print(f"現任卡片 id「{got}」跟 --incumbent 給的「{args.incumbent}」不同（{ipath}）；沒有寫任何檔",
+                  file=sys.stderr)
+            return 2
     try:
-        result = apply(load_card(path), args.disposition, reason=args.reason, today=args.today,
+        result = apply(card, args.disposition, reason=args.reason, today=args.today,
                        recheck_on=args.recheck_on, recheck_when=args.recheck_when,
                        pattern_taken=args.pattern_taken, incumbent=incumbent, trigger_when=args.trigger_when)
     except ValueError as e:
         print(f"沒有套用：{e}", file=sys.stderr)
         return 1
+    # 寫檔一律用檔名 id（命令列給的 id），不靠卡內 id 決定路徑
+    by_file = {args.id: result.get(args.id)}
+    if args.incumbent:
+        by_file[args.incumbent] = result.get(args.incumbent)
+    if set(by_file) != set(result) or any(doc is None for doc in by_file.values()):
+        print(f"沒有套用：套用結果的卡片（{'、'.join(result)}）跟命令列給的（{'、'.join(by_file)}）對不上",
+              file=sys.stderr)
+        return 2
     if args.write:
-        for cid, doc in result.items():
-            write_card(data / "tools" / f"{cid}.yaml", doc)
-        print(f"已寫回 {len(result)} 張卡：{'、'.join(result)}（請再跑 uv run engine/scripts/validate.py）")
+        try:
+            write_cards([(data / "tools" / f"{fid}.yaml", doc) for fid, doc in by_file.items()])
+        except OSError as e:
+            print(f"寫回失敗，已還原所有卡片：{e}", file=sys.stderr)
+            return 1
+        print(f"已寫回 {len(by_file)} 張卡：{'、'.join(by_file)}（請再跑 uv run engine/scripts/validate.py）")
     else:
         print("（預覽，沒寫檔；加 --write 才寫回）")
         for cid, doc in result.items():
@@ -396,6 +480,13 @@ def selftest() -> int:
     check("card_problems：disposition 與 status 對不上會報",
           card_problems({**base, "disposition": "steal_pattern"}) != [] and card_problems({**base}) == []
           and card_problems({**base, "status": "rejected", "disposition": "dismiss_with_evidence"}) == [])
+
+    watched = apply(base, "watch_with_trigger", reason="等 v2", today=today, recheck_on="2027-01-15", recheck_when="v2")
+    redo = apply(watched["demo-tool"], "dismiss_with_evidence", reason="v2 也不行", today=today)["demo-tool"]
+    check("改判清掉上一個處置的欄位（recheck_on／recheck_when）", "recheck_on" not in redo and "recheck_when" not in redo)
+    check("不存在的日期：card_problems 報出、pending 退回 added",
+          card_problems({**base, "pending_since": "2026-02-30"}) != []
+          and pending_since({**base, "pending_since": "2026-02-30"}) == "2026-11-04")
 
     tools = [
         {**base, "id": "a-old", "added": "2026-11-04"},

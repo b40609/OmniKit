@@ -1101,6 +1101,7 @@ def check(data, profile=None, state=None, private=False):
         tools[doc["id"]] = doc
 
     defaults = {}
+    disposition_warnings: list[str] = []
     for tool_id, doc in tools.items():
         path = data / "tools" / f"{tool_id}.yaml"
         for slot in doc["slots"]:
@@ -1114,7 +1115,10 @@ def check(data, profile=None, state=None, private=False):
             )
         if doc.get("replaces") and doc["replaces"] not in tools:
             errors.append(f"{show(path)}: replaces 指向不存在的工具「{doc['replaces']}」")
-        errors += [f"{show(path)}: {p}" for p in dispositions.card_problems(doc)]
+        # 工具決定帳（Q4）：不存在的日期（例如 2026-02-30）是錯誤；處置與 status 對不上只提醒、不擋 CI
+        # （dispositions.apply() 套用時仍硬擋），提醒印在 main() 的提醒區
+        errors += [f"{show(path)}: {p}" for p in dispositions.date_problems(doc)]
+        disposition_warnings += [f"{show(path)}: {p}" for p in dispositions.status_problems(doc)]
     for slot, ids in sorted(defaults.items()):
         if len(ids) > 1:
             errors.append(f"槽位「{slot}」有 {len(ids)} 個預設：{'、'.join(ids)}；一個槽位只能留一個")
@@ -1166,7 +1170,7 @@ def check(data, profile=None, state=None, private=False):
                 "slots": [s["id"] for s in m["slots"] if isinstance(s, dict)]} for m in modules]
     return errors, {"config": config, "modules": summary, "slots": slots, "tools": tools, "profile": name,
                     "profile_dir": str(where) if where else None,
-                    "domains": selected, "enabled": enabled, **extra}
+                    "domains": selected, "enabled": enabled, "disposition_warnings": disposition_warnings, **extra}
 
 
 def main():
@@ -1203,7 +1207,12 @@ def main():
         print("提醒（規則到期需檢討）：" + "；".join(f"{loc}（{d} {why}）".strip() for loc, d, why in gov["due_reviews"]))
     if gov["unverified_defaults"]:
         print("提醒（尚未登記裸模型／基準對照 baseline_eval 的 default 卡）：" + "、".join(gov["unverified_defaults"]))
-    # 工具決定帳（Q4）：拖太久的 pending 與到期的改判日只提醒、不擋
+    # 工具決定帳（Q4）：處置／status 不一致、拖太久的 pending 與到期的改判日只提醒、不擋
+    if roster["disposition_warnings"]:
+        print(f"提醒（處置與 status 對不上：{len(roster['disposition_warnings'])} 張；"
+              "用 engine/scripts/dispositions.py apply <id> <處置> --reason <理由> --write 重新套用）：")
+        for w in roster["disposition_warnings"]:
+            print(f"  - {w}")
     today = dt_date.today()
     stale = dispositions.stale_pending(roster["tools"].values(), today)
     if stale:
