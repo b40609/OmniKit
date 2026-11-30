@@ -836,11 +836,16 @@ def claude_instance_dirs(home=None, mine=None, t3_raw=None):
     return out
 
 
+WINDOW_KINDS = {"session": "five_hour", "weekly": "seven_day"}  # Codex 快取的視窗種類 → 跟 Claude 同形狀的鍵
+QUOTA_DRIVERS = ("claudeAgent", "codex")  # 用 T3 快取的 5 小時＋週額度、能依 weekly-first 排序的 driver
+
+
 def t3_usage_snapshot(iid, home=None):
     """T3 Code 的供應商快取 ~/.t3/caches/<實例 id>.json 裡的 usageLimits（T3 自己定時查的 5 小時與每週額度）。
     2026-11-24 實測：T3 在 Claude 實例的快取寫 usageLimits.windows[{id: five_hour|seven_day, usedPercent, resetsAt}]
-    與 checkedAt；同一個檔案也有 auth 區塊，這裡只取 usageLimits.windows 的數字與時間，絕不讀、不回傳其他欄位。
-    回傳跟狀態列快照同形狀的 {five_hour, seven_day, recorded_at, source}；沒有就 None。"""
+    與 checkedAt；2026-11-30 實測 Codex 實例寫 windows[{id: primary|secondary, kind: session|weekly, usedPercent, resetsAt}]，
+    kind session 當 5 小時窗、weekly 當週窗。同一個檔案也有 auth 區塊，這裡只取 usageLimits.windows 的數字與時間與 checkedAt，
+    絕不讀、不回傳其他欄位。回傳跟狀態列快照同形狀的 {five_hour, seven_day, recorded_at, source}；沒有就 None。"""
     import homes
     base = Path(home) if home else homes.HOME
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
@@ -854,16 +859,19 @@ def t3_usage_snapshot(iid, home=None):
         return None
     snap = {}
     for w in lim["windows"]:
-        if not isinstance(w, dict) or w.get("id") not in ("five_hour", "seven_day"):
+        if not isinstance(w, dict):
+            continue
+        key = w.get("id") if w.get("id") in ("five_hour", "seven_day") else WINDOW_KINDS.get(w.get("kind"))
+        if not key or key in snap:
             continue
         used = w.get("usedPercent")
-        if not isinstance(used, (int, float)):
+        if not isinstance(used, (int, float)) or isinstance(used, bool):
             continue
         ent = {"used_percentage": float(used)}
         rst = parse_ts(w.get("resetsAt"))
         if rst:
             ent["resets_at"] = int(rst.timestamp())
-        snap[w["id"]] = ent
+        snap[key] = ent
     if "seven_day" not in snap:
         return None
     chk = parse_ts(lim.get("checkedAt"))
@@ -983,18 +991,22 @@ def _pick_snapshot(cands, now_ts):
     return live[0][3]
 
 
-def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, now=None, state_doc=None):
-    """全部 Claude 實例（含三個設定目錄）的額度快照列表。
-    來源依序：Claude Code 狀態列快照（dispatch.py statusline）、T3 Code 的供應商快取（~/.t3/caches/<id>.json，
-    在 T3 裡跑 Claude 不會觸發狀態列時靠它）、使用者手動登記（set-claude-quota）。同時有多個時取最新的。"""
+def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, now=None, state_doc=None,
+                  driver="claudeAgent"):
+    """全部 Claude 實例（含三個設定目錄）的額度快照列表；driver="codex" 時改看 Codex 實例（codex_quotas）。
+    來源依序：Claude Code 狀態列快照（dispatch.py statusline，只有 Claude）、T3 Code 的供應商快取（~/.t3/caches/<id>.json，
+    在 T3 裡跑不會觸發狀態列時靠它）、使用者手動登記（set-claude-quota）。同時有多個時取最新的。"""
     now_dt = utc_now(now)
     now_ts = now_dt.timestamp()
-    snaps = load_claude_snapshots(state)
-    dirs = claude_instance_dirs(home, mine, t3_raw)
+    is_claude = driver == "claudeAgent"
+    snaps = load_claude_snapshots(state) if is_claude else {}
+    dirs = claude_instance_dirs(home, mine, t3_raw) if is_claude else {}
     doc = state_doc if state_doc is not None else load_state(state)
+    none_why = ("沒有快照：狀態列、T3 快取（~/.t3/caches）都沒有，也沒手動登記（account_pool.py set-claude-quota）" if is_claude
+                else "沒有快照：T3 快取（~/.t3/caches/<實例>.json 的 usageLimits.windows）沒有週視窗，也沒手動登記")
     out = []
     for r in rows:
-        if r.get("driver") != "claudeAgent":
+        if r.get("driver") != driver:
             continue
         iid = r["id"]
         cdir = dirs.get(iid)
@@ -1017,7 +1029,8 @@ def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, 
             "over_threshold": None,
             "age_hours": None,
             "source": None,
-            "why": "沒有快照：狀態列、T3 快取（~/.t3/caches）都沒有，也沒手動登記（account_pool.py set-claude-quota）",
+            "driver": driver,
+            "why": none_why,
         }
         if not hit:
             out.append(base)
@@ -1062,22 +1075,28 @@ def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, 
     return out
 
 
+def codex_quotas(state, rows, mine=None, threshold=80, home=None, now=None, state_doc=None):
+    """Codex（GPT）實例的 5 小時（session）與週（weekly）額度：只讀 T3 快取的 usageLimits.windows 與手動登記。"""
+    return claude_quotas(state, rows, mine, threshold, home=home, now=now, state_doc=state_doc, driver="codex")
+
+
 # ---------- Claude 多帳號選擇器（weekly-first＋黏著＋防震盪） ----------
 
-def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=None, persist_state=None):
-    """依策略從允許自動挑（auto_select）且沒被狀態檔擋住的 Claude 實例挑出推薦順序。
-    只在工作包邊界挑，同一條對話不中途換。"""
+def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=None, persist_state=None,
+                           driver="claudeAgent"):
+    """依策略從允許自動挑（auto_select）且沒被狀態檔擋住的 Claude 實例挑出推薦順序；driver="codex" 時挑 Codex 實例
+    （同一套 weekly-first，黏著狀態分開記）。只在工作包邊界挑，同一條對話不中途換。"""
     import accounts
     now_dt = utc_now(now)
     qmap = {q["instance"]: q for q in quotas}
     order = {iid: idx for idx, iid in enumerate(((mine or {}).get("instances") or {}).keys())}
     cands = []
     for r in rows:
-        if r.get("driver") != "claudeAgent":
+        if r.get("driver") != driver:
             continue
         iid = r["id"]
         sel_ok, sel_why = accounts.can_auto(r, "auto_select", now=now_dt)
-        blk, blk_why, blk_code = is_blocked(state_doc, iid, driver="claudeAgent", now=now_dt)
+        blk, blk_why, blk_code = is_blocked(state_doc, iid, driver=driver, now=now_dt)
         q = qmap.get(iid) or {}
         w_rem = q.get("weekly_remaining_pct") if q.get("status") in ("ok", "stale") else None
         h_rem = q.get("five_hour_remaining_pct") if q.get("status") == "ok" else None
@@ -1126,7 +1145,8 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
     if strat not in ACCOUNT_STRATEGIES:
         strat = "weekly-first"
     if not elig:
-        return {"chosen": None, "strategy": strat, "reason": "沒有可自動挑的 Claude 實例", "ordered": [], "candidates": cands}
+        vendor = "Claude" if driver == "claudeAgent" else "Codex"
+        return {"chosen": None, "strategy": strat, "reason": f"沒有可自動挑的 {vendor} 實例", "ordered": [], "candidates": cands}
 
     def sort_key(c):
         if strat == "priority":
@@ -1146,7 +1166,7 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
 
     ranked = sorted(elig, key=sort_key)
     best = ranked[0]
-    sticky = ((state_doc or {}).get("sticky") or {}).get("claudeAgent") or {}
+    sticky = ((state_doc or {}).get("sticky") or {}).get(driver) or {}
     cur = next((c for c in elig if c["instance"] == sticky.get("instance")), None)
     chosen = best
     reason = f"策略 {strat}：{best['why']}"
@@ -1179,7 +1199,7 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
     if persist_state is not None and chosen["instance"] != sticky.get("instance"):
         with state_lock(persist_state):
             doc = load_state(persist_state)
-            doc["sticky"]["claudeAgent"] = {"instance": chosen["instance"], "switched_at": iso_utc(now_dt), "reason": reason}
+            doc.setdefault("sticky", {})[driver] = {"instance": chosen["instance"], "switched_at": iso_utc(now_dt), "reason": reason}
             save_state(persist_state, doc, now_dt)
     return {"chosen": chosen["instance"], "strategy": strat, "reason": reason, "ordered": ordered, "candidates": cands}
 
@@ -1189,7 +1209,8 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
 def burn_candidates(rows, mine, quotas, state_doc, *, within_hours=None, min_remaining_pct=20.0,
                     forced=(), now=None, home=None):
     """每家（driver）值得先燒的帳號：距週重置不到 within_hours、週剩 >= min_remaining_pct、可自動派、沒被狀態檔擋住。
-    Claude 讀 claude_quotas（狀態列、T3 快取、手動登記，跟 weekly-first 同一個來源）；Antigravity 讀 effective_agy_quota 的各額度桶。
+    Claude 讀 claude_quotas、Codex 讀 codex_quotas（呼叫端把兩家的 quotas 合在一起傳，跟 weekly-first 同一個來源）；
+    Antigravity 讀 effective_agy_quota 的各額度桶。
     forced：使用者明說要燒的實例，不看門檻直接列入（仍要可自動派、沒被擋）。
     回傳 {driver: [{instance, weekly_remaining_pct, weekly_resets_at, bucket, forced, why}]}。"""
     import accounts
@@ -1227,7 +1248,7 @@ def burn_candidates(rows, mine, quotas, state_doc, *, within_hours=None, min_rem
 
     for r in rows or []:
         iid, drv = r.get("id"), r.get("driver")
-        if drv not in ("claudeAgent", "antigravity") or not classes.get(iid):
+        if drv not in ("claudeAgent", "codex", "antigravity") or not classes.get(iid):
             continue
         if not accounts.can_auto(r, "auto_dispatch", now=now_dt)[0]:
             continue
@@ -1236,10 +1257,10 @@ def burn_candidates(rows, mine, quotas, state_doc, *, within_hours=None, min_rem
             continue  # 訂閱已到期
         if is_blocked(state_doc, iid, driver=drv, now=now_dt)[0]:
             continue
-        if drv == "claudeAgent":
+        if drv in QUOTA_DRIVERS:
             q = qmap.get(iid) or {}
             fresh = q.get("status") == "ok"
-            consider(drv, iid, "claude", q.get("weekly_remaining_pct") if fresh else None,
+            consider(drv, iid, "claude" if drv == "claudeAgent" else "codex", q.get("weekly_remaining_pct") if fresh else None,
                      parse_ts(q.get("weekly_resets_at")) if fresh else None, end)
         else:
             acc = ((state_doc or {}).get("accounts") or {}).get(iid)
@@ -1572,12 +1593,19 @@ def send_notification(alerts, mode="hook", *, env=None, runner=None, poster=None
 # ---------- 文字格式化 ----------
 
 def quota_view_data(state, pol, mine, rows, home=None, now=None):
-    """整理所有 Claude 與 Antigravity 實例的整合額度與狀態視圖。"""
+    """整理所有 Claude、Codex（GPT）與 Antigravity 實例的整合額度與狀態視圖。"""
     now_dt = utc_now(now)
     doc = load_state(state)
-    th = ((pol or {}).get("usage_signal") or {}).get("claude_weekly_threshold_pct", 80)
+    sig = (pol or {}).get("usage_signal") or {}
+    th = sig.get("claude_weekly_threshold_pct", 80)
     c_quotas = claude_quotas(state, rows, mine, th, home=home, now=now_dt)
     sel = select_claude_instance(rows, mine, c_quotas, doc, now=now_dt)
+    x_th = sig.get("codex_weekly_threshold_pct", th)
+    x_quotas = codex_quotas(state, rows, mine, x_th, home=home, now=now_dt, state_doc=doc)
+    auto = {r["id"]: r["auto"][0] for r in rows}
+    for q in x_quotas:
+        q["auto"] = auto.get(q["instance"], False)
+    x_sel = select_claude_instance(rows, mine, x_quotas, doc, now=now_dt, driver="codex")
     agy_rows = []
     for r in rows:
         if r.get("driver") != "antigravity":
@@ -1603,7 +1631,8 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
             "quota_error": aq.get("error"),
             "buckets": buckets,
         })
-    return {"claude": c_quotas, "claude_selection": sel, "antigravity": agy_rows, "alerts": pending_alerts(doc, rows, now_dt)}
+    return {"claude": c_quotas, "claude_selection": sel, "codex": x_quotas, "codex_selection": x_sel,
+            "antigravity": agy_rows, "alerts": pending_alerts(doc, rows, now_dt)}
 
 
 def usage_view_text(view):
@@ -1622,6 +1651,25 @@ def usage_view_text(view):
     sel = view["claude_selection"]
     if sel.get("chosen"):
         lines.append(f"  推薦下一個工作包用：{sel['chosen']}（{sel['reason']}）")
+
+    if view.get("codex"):
+        lines.append("\nCodex（GPT）帳號額度（T3 快取 usageLimits.windows：session 5 小時、weekly 每週）：")
+        for q in view["codex"]:
+            tag = "自動派" if q.get("auto") else "手動"
+            if q["status"] == "unknown":
+                lines.append(f"  {q['instance']}（{q['account']}，{tag}）：未知（{q['why']}）")
+                continue
+            f_part = f"5h 已用 {q['five_hour_used_pct']:.0f}%" if q["five_hour_used_pct"] is not None else "5h 未知"
+            w_part = (f"週已用 {q['weekly_used_pct']:.0f}%（剩 {q['weekly_remaining_pct']:.0f}%，門檻 {q['threshold']}%）"
+                      if q["weekly_used_pct"] is not None else "週未知")
+            rst = parse_ts(q.get("weekly_resets_at"))
+            r_part = f"，週重置 {fmt_local(rst)}" if rst else ""
+            stale = f"【舊資料：{q['why']}】" if q["status"] == "stale" else ""
+            src = {"t3_cache": "T3 快取", "manual": "手動登記"}.get(q.get("source"), q.get("source") or "?")
+            lines.append(f"  {q['instance']}（{q['account']}，{tag}）：{w_part}、{f_part}{r_part}（來源：{src}）{stale}")
+        x_sel = view.get("codex_selection") or {}
+        if x_sel.get("chosen"):
+            lines.append(f"  推薦下一個工作包用：{x_sel['chosen']}（{x_sel['reason']}）")
 
     lines.append("\nAntigravity 帳號額度（T3 快取為主，agy -p /usage 較新時用它）：")
     for a in view["antigravity"]:
