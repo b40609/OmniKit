@@ -315,3 +315,95 @@ def test_validate_check_skills_catches_errors_and_collisions(tmp_path: Path):
     assert any("wrong-name" in e for e in errs)
     assert any("skill-b" in w and "負面觸發" in w for w in warns)
     assert any("skill-a <-> skill-b" in w for w in warns)
+
+
+def test_slice1_persona_zero_hide_f1_guard_lenses_subtools_and_followup(tmp_path: Path):
+    """驗證 Slice 1 全套改造：watch_persona、Stage 1 零隱藏、F1② 錯掛 Repo 防汙染、意圖鏡頭、合集子工具與留言長文抽取。"""
+    db_path = tmp_path / "omnikeep_rich.db"
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE items (
+            id TEXT PRIMARY KEY, url TEXT, source_type TEXT, category_name TEXT,
+            title_l1 TEXT, summary_l1 TEXT, tech_tags TEXT, is_starred INTEGER,
+            is_read INTEGER, origin TEXT, user_note TEXT, intent TEXT, agent_status TEXT,
+            created_at TEXT, updated_at TEXT, deep_analysis TEXT, content_raw TEXT
+        );
+        CREATE TABLE item_citations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, source_parent_id TEXT,
+            target_name TEXT, target_canonical_url TEXT, mention_context TEXT
+        );
+    """)
+    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    conn.executemany(
+        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            # 案例 1：F1② 錯掛 repo（內文沒提 anthropics/claude-code，卻被 citation 誤掛）+ 帶看方法鏡頭
+            ("f1_bad", "https://threads.net/p/8ab", "web", "AI", "如何做好任務分類與接續",
+             "談分類與工作流接續方法", '["工作流"]', 0, 0, "manual", "", "lens:method", "none",
+             now_iso, now_iso, "", "這篇專門講如何用分類規則與接續上下文來做長流程管理。"),
+            # 案例 2：合集貼文 No.01-03 + 留言外部長文
+            ("bundle1", "https://threads.net/p/d94", "web", "AI", "7 款 Agent 效率合集",
+             "介紹多款工具", '["Agent"]', 0, 0, "manual", "", "read", "none",
+             now_iso, now_iso, "",
+             "No.01 Graphify（架構知識圖譜）\nNo.02 SkillRouter（路由引擎）\nNo.03 ModernWeb（前端標準）\n"
+             "完整長文在留言：https://short.example.tw/skills-over-mcp\n"
+             "附圖：https://cdn.example.com/pic.png\n"),
+            # 案例 3：Telegram 1-tap 必深挖（lens:must）即使在生活分類也必進快車道
+            ("must1", "https://threads.net/p/must", "web", "生活", "某介面交互靈感",
+             "極簡卡片互動模式", '["UI"]', 0, 0, "manual", "[借介面]", "lens:must", "none",
+             now_iso, now_iso, "", "單手滑動分流加上撤銷氣泡，零二次確認彈窗。"),
+            # 案例 4：純美食無鏡頭無專案關聯（仍被標 low_signal，但 Stage 1 全量露出）
+            ("food1", "https://example.com/ramen", "web", "美食", "拉麵探店",
+             "很好吃", '["美食"]', 0, 0, "manual", "", "read", "none",
+             now_iso, now_iso, "", "今天吃了一碗拉麵。"),
+        ],
+    )
+    conn.execute(
+        "INSERT INTO item_citations (source_parent_id, target_name, target_canonical_url, mention_context) VALUES (?,?,?,?)",
+        ("f1_bad", "claude-code", "https://github.com/anthropics/claude-code", "LLM 誤掛"),
+    )
+    conn.commit()
+    conn.close()
+
+    status_dir = tmp_path / "status"
+    (status_dir / "OmniKit").mkdir(parents=True)
+    (status_dir / "OmniKit" / "NOW.md").write_text(
+        "# OmniKit — 2026-11-30\n## 進行中的主線\n- 升級 omnikit-watch 與 Cockpit 對話指揮台\n## 下一步\n- 補齊文件符號防漂移檢查\n",
+        encoding="utf-8",
+    )
+
+    items = cw.fetch_recent_items(db_path, days=7)
+    projects = cw.load_project_profiles(status_dir)
+    assert "omnikit-watch" in projects[0]["persona"]["summary"]
+
+    pkt = cw.build_scan_packet(items, {"by_id": {}, "by_repo": {}}, projects, days=7, max_deep=3, verify_gh=False, batch_auto=True)
+    assert "omnikit-watch" in pkt["watch_persona"][0]["persona"]
+    assert not pkt["watch_persona"][0]["persona"].startswith("{")
+    assert pkt["batch_auto"] is True
+    # Stage 1 零隱藏：全部 4 筆都在 all_items，包含 food1
+    assert {x["id"] for x in pkt["all_items"]} == {"f1_bad", "bundle1", "must1", "food1"}
+    assert [f["id"] for f in pkt["filtered_out"]] == ["food1"]
+
+    by_id = {c["id"]: c for c in pkt["deep_candidates"] + pkt["overflow_candidates"]}
+    # F1② 錯掛 repo 隔離：f1_bad 不得把 anthropics/claude-code 列為 verified_repos
+    assert by_id["f1_bad"]["verified_repos"] == []
+    assert by_id["f1_bad"]["inferred_repos"] == ["anthropics/claude-code"]
+    assert by_id["f1_bad"]["intent_lenses"] == ["method"]
+
+    # 合集子工具與留言長文（過濾圖片副檔名）
+    assert by_id["bundle1"]["sub_tools"] == ["Graphify", "SkillRouter", "ModernWeb"]
+    assert by_id["bundle1"]["followup_urls"] == ["https://short.example.tw/skills-over-mcp"]
+
+    # lens:must 進入快車道且同時讀到備註中的 [借介面]
+    assert by_id["must1"]["fast_track"] is True
+    assert set(by_id["must1"]["intent_lenses"]) == {"must", "ui"}
+    assert pkt["deep_candidates"][0]["id"] == "must1"
+
+    md = cw.render_markdown(pkt)
+    assert "活躍專案即時畫像（watch_persona" in md
+    assert "Stage 1：全量收錄對焦清單（共 4 筆" in md
+    assert "food1" in md
+    assert "推斷待核實 Repo" in md
+    assert "合集子工具清單" in md
+    assert "https://short.example.tw/skills-over-mcp" in md
+    assert "--batch-auto" in md

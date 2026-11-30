@@ -1,56 +1,68 @@
 ---
 name: omnikit-watch
 description: 巡檢 OmniKeep 近期手動收錄或指定 GitHub 專案，對照各專案 NOW.md 與一手原始碼，產出全景分組表、反例與五選一處置。使用者說「巡一下 OmniKeep」「看 OmniKeep 新連結」「分析 OmniKeep 收錄」「跟專案比對」或打 /omnikit-watch 時使用；非競品／收藏對照任務不觸發。Cross-checks OmniKeep captures against active projects.
-argument-hint: "[--since-last | --days 7 | <github-url-or-owner/repo> [專案名]]"
+argument-hint: "[--since-last | --days 7 | --batch-auto | <github-url-or-owner/repo> [專案名]]"
 ---
 
-# /omnikit-watch：外部競品與 OmniKeep 收錄交叉檢視
+# /omnikit-watch：外部競品與 OmniKeep 收錄意圖對齊巡檢
 
-> 通用設計：任何安裝 OmniKit＋OmniKeep 的使用者皆可開箱使用。腳本自動掃描本機 `~/.omnikit/status/*/NOW.md`（與無帳號模式 `~/.omnikit/local-status/*/NOW.md`）推導專案領域關鍵詞，亦可透過個人設定檔 `~/.omnikit/watch.yaml` 自訂專案關鍵詞與 DB 路徑。完整規範見 `docs/scope-c-competitor-watch.md`。
+> 通用設計：任何安裝 OmniKit＋OmniKeep 的使用者皆可開箱使用。腳本自動掃描 `~/.omnikit/status/*/NOW.md`（與 `~/.omnikit/local-status/*/NOW.md`）動態合成 `watch_persona`（各專案未完路徑、不滿意待改、進行中卡點、待決事項與定了不做），亦可透過 `~/.omnikit/watch.yaml` 自訂專案與 DB 路徑。
 
-## 手動觸發方式（三家 Agent 通用）
+## 觸發方式（三家 Agent 通用）
 
-- **自然語言**：直接說「巡一下 OmniKeep」「看 OmniKeep 新連結」「分析我剛丟進 OmniKeep 的連結」。
-- **斜線指令**：`/omnikit-watch`（預設增量看上次水位線之後）、`/omnikit-watch --days 7`、或 `/omnikit-watch <github-url> [專案名]`。
+- **自然語言**：說「巡一下 OmniKeep」「看 OmniKeep 新連結」「分析我剛丟進 OmniKeep 的連結」。
+- **斜線指令**：`/omnikit-watch`（預設增量兩段對齊）、`/omnikit-watch --days 7`、`/omnikit-watch --batch-auto`（無人值守排程用）、或 `/omnikit-watch <github-url> [專案名]`。
 
-## 執行步驟
+## 執行步驟（手動預設兩段式：Stage 1 全量對焦 → Stage 2 雙軌深挖）
 
-### 1. 判斷觸發模式並跑確定性前置漏斗
+### 1. 跑確定性前置引擎（唯讀、零靜默隱藏）
 
-腳本位置：`engine/scripts/competitor_watch.py`（若在非 OmniKit 目錄，先從 `~/.omnikit/config.json` 讀 `repo` 路徑）。
+腳本位置：`engine/scripts/competitor_watch.py`（核心漏斗 `engine/scripts/competitor_watch.py::build_scan_packet`；非 OmniKit 目錄先從 `~/.omnikit/config.json` 讀 `repo` 路徑）。
 
-- **增量巡檢（預設／每週排程／手動清收錄）**：
-  ```bash
-  uv run <OmniKit>/engine/scripts/competitor_watch.py scan --since-last
+- **增量巡檢（手動預設，先不推水位線）**：
   ```
-  - 若想固定回看 N 天：`uv run <OmniKit>/engine/scripts/competitor_watch.py scan --days 7`
-  - **結案後才推進水位線**（確認分析已交付給使用者後，補跑 `--since-last --mark-seen --no-gh`，避免中途失敗遺漏未處理連結）。
-- **丟特定專案即時對決**（參數包含 GitHub URL 或 `owner/repo`）：
-  ```bash
+  uv run <OmniKit>/engine/scripts/competitor_watch.py scan --since-last --no-gh
+  ```
+  - 固定回看 N 天改用 `--days 7`；無人值守排程加 `--batch-auto`（單段直出 Stage 1 清單＋Top 3 雙軌深挖）。
+- **單一專案即時對決**（參數含 GitHub URL 或 `owner/repo`）：
+  ```
   uv run <OmniKit>/engine/scripts/competitor_watch.py target "<url-or-owner/repo>" --project "<可選專案名>" --note "<使用者提問>"
   ```
 
-### 2. 呈現兩層輸出（Layer A 全景 ＋ Layer B Top 3 深挖）
+### 2. Stage 1：全量對焦看板（手動模式必停下確認，絕不直接結案）
 
-1. **Layer A（30 秒全景分組表）**：把本次新收錄依專案歸類為「值得深挖／借鏡模式／已排除或踩雷」，讓使用者一眼掃完所有關聯連結。
-2. **Layer B（嚴格上限 3 項一手原始碼深挖；若 0 項則誠實回報無需動作）**：
-   - 核對 `gh api` 實測星數、授權、最新 release、最後 push 與查證日期（不抄貼文或二手摘要）。
-   - 檢視關鍵原始碼（`gh api repos/<o>/<r>/contents/...` 或淺層克隆至暫存區），對照我方對應專案的實際程式碼與 `NOW.md`。
-   - 必要時對關鍵缺口補用 `omnikit-research` 檢查是否有更強的同類主競品。
+1. 實讀 `watch_persona` 與本次 `Stage 1：全量收錄對焦清單` 的**每一筆**（含低訊號項、合集影片展開之 `sub_tools`、以及留言附帶的 `followup_urls`），禁止只看單行標題就替使用者判死刑。
+2. 輸出一張精簡編號表：`編號 | ID | 真正講什麼（方法／工具一句話） | 備註或關注角度 | AI 猜你想看的角度與對應專案`。
+3. 停下來問使用者一句：
+   > 「這批共 N 筆，我建議優先深挖 #A（看 XX 方法）、#B（拆 YY 源碼）……。請回編號＋想看的角度（例：`3 看分類接續、7 只看 modern-web-guidance`），或回『照建議』直接開挖。」
+4. **Stage 1 嚴禁推進水位線（不可加 `--mark-seen`）**。
 
-### 3. 反迎合結案（強制五選一，禁建 pending 墳場）
+### 3. Stage 2：精準雙軌深挖（方法解構與工具判定分離，禁敷衍）
 
-每項深挖標的必須具備四要素，缺一不可：
-1. **一手證據對照**：附 `owner/repo`、實測星數與日期、檢視過的原始檔與我方對應檔案（`file:line`）。
-2. **至少 1 條反例／適用邊界**：明確寫出弱點、Windows 環境風險或為何現任可能更好（不得迎合吹捧）。
-3. **可檢驗的改判條件**：寫明未來出現什麼客觀事實才需要重審。
-4. **五選一處置**（必擇一，嚴禁留 `pending`）：
-   - `adopt_or_integrate`（直接導入／改接）
-   - `steal_pattern`（只借鏡關鍵模式）
-   - `replace_or_retire`（取代／退役我方過重實作）
-   - `watch_with_trigger`（帶明確觸發條件的觀望）
-   - `dismiss_with_evidence`（附證據排除）
+針對使用者點選（或 `--batch-auto` 建議）的每一筆，**必須同時完成兩軌，缺一不可**：
+
+1. **軌 A：方法與解決方案解構（必寫，禁止跳過）**：
+   - 若該筆附有 `followup_urls`（作者留言長文、技術部落格、Gist），**必須追讀一手原文**，禁止只轉述短影音或二手摘要。
+   - 清楚拆解：**解決什麼痛點 -> 核心機制與步驟 -> 原作者實測踩坑與關鍵取捨 -> 就算不裝這套工具，方法能怎麼借鏡進我方哪個專案（附 `file:line`）**。
+2. **軌 B：工具／規格判定（一手源碼＋四要素）**：
+   - 以 `gh api` 核對實測星數、授權（G1）、供應鏈（G2）、最新 release、最後 push 與查證日期；檢視關鍵原始碼並對照我方專案實際檔案（`file:line`）。
+   - **至少 1 條反例／適用邊界**（含 Windows 環境實況或為何現任較好，嚴禁迎合）。
+   - **可檢驗的改判條件**：寫明未來出現什麼客觀事實才重審。
+   - **五選一處置**（必擇一，禁留 `pending`）：`adopt_or_integrate`、`steal_pattern`、`replace_or_retire`、`watch_with_trigger`、`dismiss_with_evidence`。
+3. **結案後才推進水位線**：確認分析已完整交付使用者後，再補跑：
+   ```
+   uv run <OmniKit>/engine/scripts/competitor_watch.py scan --since-last --mark-seen --no-gh
+   ```
 
 ### 4. 重大改向升級規則
 
 若結論涉及推翻某專案核心架構或入口設計，只提出建議與風險，**不直接改碼**，改觸發 OmniKit 兩階段防迎合盲審（開在 `No project` 隔離記憶）與跨家對等審查。
+
+## 錯誤恢復
+
+| 失敗情境 | 處理方式 |
+|---|---|
+| 找不到 `omnikeep.db` | 請使用者以 `--db`、環境變數 `OMNIKEEP_DB` 或 `~/.omnikit/watch.yaml` 指定路徑 |
+| `gh api` 限流或未登入 | 加上 `--no-gh` 完成 Stage 1，並註明一手星數「待驗證」 |
+| `followup_urls` 遇 403／反爬 | 改用 `web-unblock` 或搜尋官方原文，失敗則誠實標明僅讀到社群轉錄 |
+| SQLite 資料庫暫時鎖定 | 稍候重試一次（上限 2 次），仍失敗即停下回報不強制解鎖 |

@@ -1,0 +1,21 @@
+id: modern-web-guidance
+name: Modern Web Guidance（Chrome / Edge / Firefox / MDN）
+kind: skill
+slots:
+- frontend-design
+status: on_demand
+ring: trial
+url: https://github.com/GoogleChrome/modern-web-guidance-src
+works_with:
+- claude
+- codex
+- antigravity
+trust: curated
+context_cost: 0
+trigger_when: 實作現代 Web 互動元件（dialog、popover、CSS anchor、表單、無障礙、PWA、效能優化）或重構既有前端時，按需執行 `npx modern-web-guidance@latest legacy-scan .` 或 `search` 查最新瀏覽器標準寫法，與 omnikit-mobile-web 行動端踩坑底線互補。
+decided_at: '2026-11-30'
+reason: 一手查證（2026-11-30 gh api：★11,912，Apache-2.0，最後 push 2026-11-30）：由 Google Chrome、Microsoft Edge、Mozilla Firefox 與 MDN 團隊共同維護，涵蓋 16 類現代 Web 標準與 Baseline 相容性資料並提供 legacy-scan CLI；官方真瀏覽器每日評測將 AI 網頁最佳實務通過率由 54% 提升至 92%。不取代 omnikit-mobile-web 的 iOS WebKit 踩坑底線，兩者高度互補，納入 on_demand 零常駐成本按需啟用。
+sources:
+- OmniKeep 2026-11-30 收錄（GoogleChrome/modern-web-guidance-src）
+notes: 一手原始碼查證（2026-11-30 檢視 README.md、guides/、skills-src/）：需 Node.js >= 22 執行 `npx modern-web-guidance@latest`；內含 accessibility、css、forms、html、js、performance、privacy、pwa、security、ui-atoms、ui-behaviors、ui-components、user-experience、visual-design、wasm、webmcp 共 16 主題指南。反例：偏重標準 Web 平台能力，不含 iOS 26/27 獨立 PWA 狀態列與中文 WebKit 觸控踩坑細節，須搭配 omnikit-mobile-web 使用。
+added: '2026-11-30'

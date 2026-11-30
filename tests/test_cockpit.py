@@ -1107,3 +1107,46 @@ def test_new_pc_zero_project_eval_and_habit_subsumption(short_tmp: Path, monkeyp
     assert "明確需求直接做完不用先問" in rules_txt
     assert res["bootstrap"]["cli_tools"]["uv"]["found"] is True
 
+
+def test_home_thread_command_deck_assets_and_overview_thread_buckets(short_tmp: Path):
+    """驗證首頁「跨專案對話指揮台」三類對話（等你回覆／工作中／可收尾）API 與靜態資產完整性。"""
+    tmp_path = short_tmp
+    state = tmp_path / "state"
+    repo_a = tmp_path / "ProjAlpha"
+    repo_b = tmp_path / "ProjBeta"
+    _init_git_repo(repo_a)
+    _init_git_repo(repo_b)
+    collector.register_project(state, name="ProjAlpha", path=str(repo_a))
+    collector.register_project(state, name="ProjBeta", path=str(repo_b))
+
+    def fake_t3(path: Path):
+        if path.resolve() == repo_a.resolve():
+            return [
+                {"threadId": "t-wait", "title": "等確認架構方案", "status": "waiting", "settled": False,
+                 "itemCount": 12, "updatedAt": "2026-11-30T10:00:00+00:00", "link": "https://t3.local/threads/e1/t-wait"},
+                {"threadId": "t-run", "title": "背景跑壓測", "status": "running", "settled": False,
+                 "itemCount": 8, "updatedAt": "2026-11-30T10:05:00+00:00", "link": "https://t3.local/threads/e1/t-run"},
+            ]
+        if path.resolve() == repo_b.resolve():
+            return [
+                {"threadId": "t-done", "title": "審查完成待收尾", "status": "completed", "settled": False,
+                 "itemCount": 20, "updatedAt": "2026-11-30T09:50:00+00:00", "link": "https://t3.local/threads/e1/t-done"},
+            ]
+        return []
+
+    ov = collector.collect_overview(state, default_repo_root=None, t3_runner=fake_t3)
+    by_id = {p["id"]: p for p in ov["projects"]}
+    assert by_id["ProjAlpha"]["t3"]["waiting_count"] == 1
+    assert by_id["ProjAlpha"]["t3"]["running_count"] == 1
+    assert by_id["ProjBeta"]["t3"]["ready_to_settle_count"] == 1
+
+    static_dir = ROOT / "engine" / "cockpit" / "static"
+    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
+    style_css = (static_dir / "style.css").read_text(encoding="utf-8")
+    assert "function renderThreadCommandDeck(" in app_js
+    assert 'id="thread-command-deck"' in app_js
+    assert "data-goto-project" in app_js
+    assert ".cmd-deck-grid" in style_css
+    assert ".cmd-thread-row" in style_css
+
+
