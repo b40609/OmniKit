@@ -102,7 +102,29 @@
         "eval_doc": { "type": "string", "minLength": 1 }
       }
     },
-    "added": { "$ref": "#/$defs/date" }
+    "added": { "$ref": "#/$defs/date" },
+    "disposition": {
+      "description": "工具決定帳（Q4）的處置，與 omnikit-watch 的五選一同名；對 status 的對照見 engine/scripts/dispositions.py：adopt_or_integrate（導入或改接 -> trial／on_demand）、steal_pattern（只借鏡模式 -> rejected，記 pattern_taken）、replace_or_retire（取代或退役現任 -> 現任 retired）、watch_with_trigger（帶改判條件觀望 -> assess，recheck_on 必填）、dismiss_with_evidence（附證據排除 -> rejected）",
+      "enum": ["adopt_or_integrate", "steal_pattern", "replace_or_retire", "watch_with_trigger", "dismiss_with_evidence"]
+    },
+    "recheck_when": {
+      "description": "改判條件：可檢驗的事件或門檻，例如「發佈 v2.0 正式版」「支援 Windows 原生沙盒」",
+      "type": "string",
+      "minLength": 1
+    },
+    "recheck_on": {
+      "description": "改判日：到了這天 digest.py 會列進「改判日到期」",
+      "$ref": "#/$defs/date"
+    },
+    "pending_since": {
+      "description": "開始 pending 的日期；沒寫時執行期用 added 推算（舊卡不用回頭補）",
+      "$ref": "#/$defs/date"
+    },
+    "pattern_taken": {
+      "description": "steal_pattern 借了什麼模式、落在哪個檔",
+      "type": "string",
+      "minLength": 1
+    }
   },
   "allOf": [
     {
@@ -124,6 +146,16 @@
       "description": "新工具先試用兩週，要寫到期日",
       "if": { "properties": { "status": { "const": "trial" } } },
       "then": { "required": ["trial_until"] }
+    },
+    {
+      "description": "帶改判條件觀望一定要有改判日，不然又變成無限期 pending",
+      "if": { "required": ["disposition"], "properties": { "disposition": { "const": "watch_with_trigger" } } },
+      "then": { "required": ["recheck_on"] }
+    },
+    {
+      "description": "只借鏡模式要寫借了什麼、落在哪",
+      "if": { "required": ["disposition"], "properties": { "disposition": { "const": "steal_pattern" } } },
+      "then": { "required": ["pattern_taken"] }
     }
   ],
   "$defs": {

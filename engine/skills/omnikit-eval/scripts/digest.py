@@ -5,7 +5,7 @@
 # [tool.uv]
 # exclude-newer = "2026-11-01T00:00:00Z"
 # ///
-"""每週彙整：試用快到期、這段期間新進的工具、本週的深度評估額度、建議這週評估的槽位與評估漏斗進度。輸出 Markdown。
+"""每週彙整：試用快到期、改判日到期、pending 超過 14 天、這段期間新進的工具、本週的深度評估額度、建議這週評估的槽位與評估漏斗進度。輸出 Markdown。
 
 平常新工具只記進名冊，不逐筆通知；每週看一次這份彙整。
 
@@ -19,14 +19,42 @@ from datetime import date, timedelta
 import _omnikit
 
 FOCUS = {"active": "主動找", "watch": "有新工具才看", "frozen": "凍結"}
+STALE_LIST_MAX = 10  # pending 超過 14 天只列最舊這幾張，其餘只給總數
+
+
+def ledger_sections(tools, today):
+    """工具決定帳（Q4）：改判日到期、pending 超過 14 天（最舊 10 張，附空白處置欄位讓使用者勾）。"""
+    import dispositions  # engine/scripts/dispositions.py（_omnikit 已把 engine/scripts 放進 sys.path）
+
+    lines = ["", "## 改判日到期", ""]
+    due = dispositions.due_rechecks(tools, today)
+    for r in due:
+        late = "今天到期" if r["overdue"] == 0 else f"已過 {r['overdue']} 天"
+        cond = f"；條件：{r['recheck_when']}" if r["recheck_when"] else ""
+        lines.append(f"- {r['name']}（{r['id']}，{r['status']}）：改判日 {r['recheck_on']}，{late}{cond}")
+    lines.append(f"- 共 {len(due)} 張" if due else "- 沒有到期的改判日")
+
+    days = dispositions.PENDING_STALE_DAYS
+    stale = dispositions.stale_pending(tools, today, days)
+    lines += ["", f"## pending 超過 {days} 天", ""]
+    if not stale:
+        return lines + ["- 沒有拖太久的 pending"]
+    shown = stale[:STALE_LIST_MAX]
+    lines.append(f"- 共 {len(stale)} 張；以下是最舊的 {len(shown)} 張，每張勾一個處置"
+                 "（套用：uv run engine/scripts/dispositions.py apply <id> <處置> --reason <理由> --write；"
+                 "不加 --write 只預覽）")
+    blank = "　".join(f"[ ] {k}" for k in dispositions.DISPOSITIONS)
+    for r in shown:
+        where = "、".join(r["slots"]) or "未分配"
+        lines.append(f"- `{r['id']}`：{r['name']}｜{where}｜pending {r['age']} 天（自 {r['since']}，取自 {r['source']}）")
+        lines.append(f"  - 處置：{blank}")
+    return lines
 
 
 def funnel_section(root, today):
     """維護者週報的評估漏斗：第 0 層淘汰與要勾選的候選、第 1 層建議排實測的、值得實測的外部證據。
     還沒跑過 batch0.py 就略過整段。"""
     import json
-
-    import batch0
 
     funnel = root / "data" / "funnel"
     path = funnel / "layer0.json"
@@ -83,6 +111,8 @@ def main():
         lines.append(f"- {t['name']}（{'、'.join(t['slots'])}）：試用到 {t['trial_until']}，{when}；到期要決定 Keep 或 Update")
     if not trials:
         lines.append("- 沒有試用中的工具")
+
+    lines += ledger_sections(tools, today)
 
     lines += ["", "## 這段期間新進的工具", ""]
     new = [t for t in tools if date.fromisoformat(t["added"]) >= since]
