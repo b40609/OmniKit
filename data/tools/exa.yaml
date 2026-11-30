@@ -2,17 +2,24 @@ id: exa
 name: Exa
 kind: mcp
 slots:
-- product-research
-status: trial
+- web-sources
+status: default
 url: https://github.com/exa-labs/exa-mcp-server
 works_with:
 - claude
 - codex
-decided_at: '2026-11-16'
-trial_until: '2026-11-30'
-reason: P2 實測（找能把 repo 畫成架構圖的工具，3 組關鍵字）：Exa 多出 26 個 WebSearch 與 omnikit-research 免費管道都沒有的名字，雜訊 3% 對 WebSearch 21%；但 3 組都沒找到 Archify，所以是多加一個管道，不取代 GitHub topic。hosted MCP 匿名可用，試用不用金鑰。
+- antigravity
+context_cost: 0
+decided_at: '2026-11-30'
+reason: 2026-11-30 轉正（使用者 Q3 選 1：維持匿名、不註冊金鑰）。依據：11-16 到 11-30 共 35 本真實帳本 349 組，Exa 原始 3,460 筆、被記 744 個名字，記名率 21.5%，與 github-keyword（20.9%）並列最高，多本帳本的首見貢獻前 4 名；匿名限速只在 3 本帳本出現（診斷報告 2026-11-30 第二節）。P2 實測（找能把 repo 畫成架構圖的工具，3 組關鍵字）：Exa 多出 26 個 WebSearch 與其他免費管道都沒有的名字，雜訊 3% 對 WebSearch 21%；3 組都沒找到 Archify，所以是多加一個核心管道，不取代 GitHub topic。槽位放 web-sources（product-research 的預設已是 bmad，一個槽位只留一個預設）；實際用在 omnikit-research 的 sweep.py 每組核心管道。
+baseline_eval:
+  verified_at: '2026-11-30'
+  verified_model: deterministic-search（sweep.py 直接打 hosted MCP，不經模型）
+  verdict: scoped_beats_vanilla
+  scope_note: 只在 omnikit-research 的 sweep 管道內勝出：P2 對 WebSearch 多 26 個新名字、雜訊 3% 對 21%；349 組記名率 21.5%。單獨當網頁搜尋的替代品沒有驗過。
+  eval_doc: data/evals/2026-11-16-product-research-P2.md
 sources:
 - RIA:C048
 - 使用者提出
-notes: 語意搜尋 API 的官方 MCP，exa-labs/exa-mcp-server ★5,235，MIT（2026-11-16 gh api）。第 0 層通過，兩個 skill 掃描都是 INFO。hosted MCP https://mcp.exa.ai/mcp 匿名可用、有限速（多少沒公布）；金鑰用 x-api-key 或 Authorization 標頭，放環境變數 EXA_API_KEY。預設 2 個工具（web_search_exa 的 objective 必填），定義 2,421 bytes；Claude Code 的 tool search 預設延遲載入，開頭只多工具名與 458 字元的 instructions。費用：註冊後每月 $10 額度、每月重置，搜尋每千次 $4 到 $7（exa.ai/pricing，2026-11-16）。OmniKit 的 servers.yaml 只收 stdio，遠端 URL 要另外接。實測紀錄見 data/evals/2026-11-16-product-research-P2.md。試用的接法（2026-11-16 使用者選定）：omnikit-research 的 sweep.py 多一個 exa 管道，直接對 hosted MCP 講協定，不裝進任何 agent，對話開頭成本 0。試用結束看 Exa 帶來的新名字占比、有沒有撞到匿名限速。
+notes: 語意搜尋 API 的官方 MCP，exa-labs/exa-mcp-server ★5,235，MIT（2026-11-16 gh api）。第 0 層通過，兩個 skill 掃描都是 INFO。hosted MCP https://mcp.exa.ai/mcp 匿名可用、有限速（多少沒公布）；金鑰用 x-api-key 或 Authorization 標頭，放環境變數 EXA_API_KEY。預設 2 個工具（web_search_exa 的 objective 必填），定義 2,421 bytes。費用：註冊後每月 $10 額度、每月重置，搜尋每千次 $4 到 $7（exa.ai/pricing，2026-11-16，待驗證是否仍適用）。接法（2026-11-16 使用者選定，11-30 沿用）：omnikit-research 的 sweep.py 有一個 exa 核心管道，直接對 hosted MCP 講協定，不裝進任何 agent，對話開頭成本 0；限速時自動退避重試 1 次，仍失敗那組標 degraded。改判條件：匿名限速在一週內超過 3 本帳本、或記名率掉到 10% 以下，就重評（註冊免費金鑰或降成按題目才查）。實測紀錄見 data/evals/2026-11-16-product-research-P2.md。
 added: '2026-11-04'
