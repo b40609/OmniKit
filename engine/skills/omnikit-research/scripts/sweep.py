@@ -241,6 +241,9 @@ def norm_source(s):
         raw_host = u.hostname or ""
         host_decoded = urllib.parse.unquote(raw_host, errors="strict")
         ipv6 = ":" in raw_host and "[" in u.netloc
+        if scheme == "file" and (port is not None or u.username is not None or u.password is not None
+                                 or "@" in u.netloc or (u.netloc.endswith("]:") if ipv6 else ":" in u.netloc)):
+            raise ValueError("file 網址不支援連接埠或使用者資訊")
         if scheme == "file" and not raw_host:
             host = ""
         elif ipv6:
