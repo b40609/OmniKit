@@ -314,7 +314,9 @@ function Remove-ProfileState {
   }
   Remove-Item -Recurse -Force $ComposedRules, $ClaudeMarketplace, $AppliedStateDir, $LocksDir -ErrorAction SilentlyContinue
   if (Test-Path -LiteralPath $CockpitDir) {
-    foreach ($runtimeName in @('server.json', 'snapshot.json', 'launch-on-demand.ps1', 'autostart-cockpit.ps1', 'server.log', 'server.err.log',
+    # threads.json（主線登記）跟 config.json 一樣是個人登記，保留；快取與鎖檔一起清
+    foreach ($runtimeName in @('server.json', 'snapshot.json', 'snapshot.lock', 'thread-tags-cache.json', 'thread-tags-cache.lock', 'threads.lock',
+        'launch-on-demand.ps1', 'autostart-cockpit.ps1', 'server.log', 'server.err.log',
         'poller-heartbeat.json', 'watchdog-state.json', 'watchdog-task.json', 'watchdog-task.xml', 'watchdog-tick.ps1', 'watchdog.log')) {
       $rtPath = Join-Path $CockpitDir $runtimeName
       if (Test-Path -LiteralPath $rtPath) { Remove-Item -Force -LiteralPath $rtPath -ErrorAction SilentlyContinue }
@@ -331,7 +333,7 @@ function Remove-ClaudePermissions {
   if (-not ($record['claude_allow'] -or $record['claude_deny'] -or $record['claude_hooks'] -or $record['claude_statusline'] -or $record['claude_extra'])) { return }
   $uv = Get-Uv
   if (-not $uv) {
-    Write-Warning "找不到 uv，請自己從 ~/.claude/settings.json（及其他 Claude 設定目錄）拿掉 permissions.allow：$($record['claude_allow'] -join ', ')、permissions.deny：$($record['claude_deny'] -join ', ')、hooks.Stop 裡的 session_nudge.py、claim_check.py、done_check.py、hooks.SubagentStop 裡的 done_check.py 與 hooks.SessionStart 裡的 home_watch.py"
+    Write-Warning "找不到 uv，請自己從 ~/.claude/settings.json（及其他 Claude 設定目錄）拿掉 permissions.allow：$($record['claude_allow'] -join ', ')、permissions.deny：$($record['claude_deny'] -join ', ')、hooks.Stop 裡的 session_nudge.py、claim_check.py、done_check.py、hooks.SubagentStop 裡的 done_check.py 與 hooks.SessionStart 裡的 home_watch.py、t3_watch.py、warroom_hook.py"
     return
   }
   $r = Invoke-UvRun $uv @('run', '--quiet', (Join-Path $Repo 'engine\scripts\claude_allow.py'), '--uninstall')

@@ -37,6 +37,9 @@ model_classes:
 # GPT（Codex）類別（2026-11-30 Q5 選 1；依 2026-11-29 實測 40/40 格與 T3 實查）：driver codex，思考參數叫 reasoningEffort。
 #   T3 的 serviceTier 預設是 priority（會加倍耗額），Astra 與 Terra 的 reasoningEffort 預設是 low，所以派 GPT 一律顯式帶
 #   reasoningEffort 與 options 的 serviceTier: default（show、brief 都會印；check 會擋少了 serviceTier: default 的 codex 類別）。
+#   實際傳參以 orchestrator_capabilities 查到「該實例」支援的選項為準（2026-12-01 Astra 實測）：有 serviceTier 選項的實例
+#   （例如 Kai 的 codex）必帶 serviceTier: default；沒有這個選項的實例（例如 Anne）就省略不傳，只帶 reasoningEffort。
+#   類別裡的 options 照樣保留（check 與測試靠它守住「有選項就一定帶 default」），省略只發生在派送那一步。
 #   max、ultra 不當任何路由預設（check 會擋），只在使用者明確指定時用；ultra 會自動拆子代理，耗額與耗時未實測。
 #   舊代（gpt-6.1-sol、gpt-6-astra、gpt-6-sol、gpt-5.6-*）不進類別。GPT 先當可選備援與審查者，不搶現有第一順位（見 trials.gpt-shadow）。
   codex-sol:           {model: gpt-6.2-sol,                 driver: codex,       default_thinking: medium, max_thinking: ultra, options: {serviceTier: default}}
@@ -302,6 +305,10 @@ channels:
   agy_cli:
     use: >-
       用 agy 無頭模式派給 Antigravity 的模型：在背景跑、比較省事，但 T3 看不到這條對話，使用者看不到 prompt 和過程。
+      Google Antigravity 條款第 6 條（https://antigravity.google/terms）明文允許透過支援介面跨代理呼叫與 agy -p 無頭模式，
+      但禁止把 harness 當成外部迴圈或推論後端的裸模型代理（原始轉送）。
+      在此紅線之上，OmniKit 另設自訂護欄：只用於單次代理任務並要求交付檔與 .done 完成標記（antigravity_turns.brief 的四件事，
+      屬 OmniKit 自訂要求、非 Google 條款原文）；迴圈評審、批次評測或批次摘要一律改走 Claude 或 GPT 官方管道（agy -p /usage 等官方斜線指令不受此限）。
       visibility 是 headless 的使用者預設用它；visible 的使用者只在 T3 沒在跑、或使用者同意時用（見 visibility.modes.visible.fallback），
       用了要在回報裡寫明「這次走無頭模式，T3 看不到」與原因。
       用 omnikit-dispatch skill 的 run.py agy --class <類別> --thinking <程度> --brief-file <任務說明>；
@@ -411,7 +418,8 @@ usage_signal:
   no_entrypoint_spoof: >-
     不要自己把 entrypoint（CLAUDE_CODE_ENTRYPOINT 等）改成 cli 來規避係數，那是冒充官方客戶端；需要 Claude 無頭執行又在意 5 小時額度時改走 T3 管道。
 
-# Antigravity 停權即全停（2026-11-29 定案）：Antigravity 條款把用第三方軟體存取服務寫成違約，停權後只能申訴一次，改派別的帳號可能連坐。
+# Antigravity 停權即全停（2026-11-29 定案；2026-12-01 依新條款改寫理由、機制不變）：新條款寫明違規只停用 Antigravity 存取、
+# 可申訴恢復，不影響 Google 主帳號；但停權當下不知道是哪一條觸發，原因未明前繼續改派別的帳號可能踩同一個雷而連坐，所以照樣全停。
 account_suspension:
   match: This service has been disabled in this account for violation of Terms of Service
   scope: antigravity
@@ -419,7 +427,8 @@ account_suspension:
   action: >-
     任一 Antigravity 實例回這句（account_pool 分類成 tos_banned）時，立刻停止派給所有 Antigravity 實例，不自動改派下一個帳號；
     記委派紀錄 run.py log --error tos_banned（infra_issue 自動記 account_suspended，也可直接帶 --infra account_suspended），
-    回報第一句標【等你決定】，由使用者決定要不要申訴、何時恢復。Claude 與其他供應商照常派。
+    回報第一句標【等你決定】，由使用者決定要不要申訴、何時恢復。只停 Antigravity 存取（可申訴），不影響 Google 主帳號；
+    Claude 與其他供應商照常派。
 
 # 背景失控上限（2026-11-29 定案）：每個委派子任務都要有停損點，避免背景迴圈在沒人看的時候燒額度。
 runaway_guard:

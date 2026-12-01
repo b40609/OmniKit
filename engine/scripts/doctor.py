@@ -917,6 +917,179 @@ def check_repo_invariants(repo: Path) -> list[dict]:
     return out
 
 
+def _hooks_doc_has_warroom(doc: object) -> tuple[bool, str | None]:
+    """檢查 hooks.json 或 settings.json 解析後的物件是否結構合法且含 SessionStart warroom_hook.py。"""
+    if not isinstance(doc, dict):
+        return False, f"頂層應為物件（實際為 {type(doc).__name__}）"
+    hooks_obj = doc.get("hooks")
+    if hooks_obj is None:
+        return False, None
+    if not isinstance(hooks_obj, dict):
+        return False, f"hooks 欄位應為物件（實際為 {type(hooks_obj).__name__}）"
+    groups = hooks_obj.get("SessionStart")
+    if groups is None:
+        return False, None
+    if not isinstance(groups, list):
+        return False, f"hooks.SessionStart 應為陣列（實際為 {type(groups).__name__}）"
+    found = any(
+        claude_allow.is_ours(h, claude_allow.WARROOM)
+        for g in groups if isinstance(g, dict)
+        for h in (g.get("hooks") if isinstance(g.get("hooks"), list) else [])
+        if isinstance(h, dict)
+    )
+    return found, None
+
+
+def _hooks_file_has_warroom(path: Path) -> tuple[bool, str | None]:
+    if not path.is_file():
+        return False, f"找不到檔案（{path.name}）"
+    try:
+        hdoc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        return False, f"讀不到或損毀：{type(exc).__name__}"
+    return _hooks_doc_has_warroom(hdoc)
+
+
+def _dir_has_enabled_plugin_disk(cdir: Path) -> bool:
+    """離線檢查單一 Claude 設定目錄是否已啟用 omnikit@omnikit-local。
+    enabledPlugins 明確設為 False 時視為停用，絕不因 installed_plugins.json 殘留登錄而誤判啟用。"""
+    sp = cdir / "settings.json"
+    if sp.is_file():
+        try:
+            sdoc = claude_allow.load(sp)
+        except (OSError, ValueError):
+            sdoc = {}
+        ep = sdoc.get("enabledPlugins") if isinstance(sdoc, dict) else None
+        if isinstance(ep, dict) and sync.PLUGIN_ID in ep:
+            return ep.get(sync.PLUGIN_ID) is True
+    inst = cdir / "plugins" / "installed_plugins.json"
+    if inst.is_file():
+        try:
+            idoc = json.loads(inst.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            idoc = {}
+        if isinstance(idoc, dict):
+            plugs = idoc.get("plugins")
+            if isinstance(plugs, dict) and sync.PLUGIN_ID in plugs:
+                return True
+            if isinstance(plugs, list) and any(isinstance(p, dict) and p.get("id") == sync.PLUGIN_ID for p in plugs):
+                return True
+    return False
+
+
+def _warroom_hook_installed(state: Path, *, env: sync.Env | None = None,
+                            claude_dirs: list[Path] | None = None) -> tuple[bool, str]:
+    """驗證 warroom_hook.py 是否已實際安裝並啟用於 Claude 設定目錄（薄 plugin 或 settings.json 備案），
+    不會只看到 marketplace 來源檔存在就判通過，也不因畸形 hooks.json（如 {\"hooks\": [1]}）拋錯；
+    若某目錄已配置有效的 settings.json 備案 hook，不因損壞的 plugin hooks.json 而誤提前判失敗。"""
+    plug_folder = state / "claude-marketplace" / "plugins" / "omnikit"
+    plug_hooks = plug_folder / "hooks" / "hooks.json"
+    src_ok = False
+    src_err: str | None = None
+    if plug_hooks.is_file():
+        src_ok, src_err = _hooks_file_has_warroom(plug_hooks)
+
+    dirs = list(claude_dirs or [])
+    if not dirs:
+        if src_err:
+            return False, f"薄 plugin hooks.json 結構錯誤或損毀：{src_err}"
+        if src_ok:
+            return False, "僅有 marketplace 來源 hooks.json，尚未驗證任何 Claude 設定目錄是否安裝啟用：跑 uv run engine/scripts/sync.py sync"
+        return False, "尚未安裝到薄 plugin 或 Claude 設定目錄：跑 uv run engine/scripts/sync.py sync"
+
+    can_query_cli = env is not None and bool(env.which("claude") or env.runner is not None)
+    claude_exe = (env.which("claude") or "claude") if env is not None else "claude"
+    missing_dirs: list[str] = []
+    plugin_errs: list[str] = []
+    modes: set[str] = set()
+    for d in dirs:
+        installed_here = False
+        if can_query_cli and env is not None:
+            cenv = sync.claude_cli_env(env.home, d)
+            entry = sync.find_claude_plugin_entry(env, claude_exe, cenv)
+            if entry is not None and entry.get("enabled") is True:
+                read_dir = Path(str(entry.get("readFromFolder") or ""))
+                cand_hooks = read_dir / "hooks" / "hooks.json" if str(read_dir) else plug_hooks
+                ok_here, err_here = _hooks_file_has_warroom(cand_hooks)
+                if err_here:
+                    plugin_errs.append(f"{d.name} 薄 plugin hooks.json 異常：{err_here}")
+                elif ok_here:
+                    installed_here = True
+                    modes.add("薄 plugin")
+        elif src_ok and _dir_has_enabled_plugin_disk(d):
+            installed_here = True
+            modes.add("薄 plugin")
+        elif src_err and _dir_has_enabled_plugin_disk(d):
+            plugin_errs.append(f"{d.name} 薄 plugin hooks.json 結構錯誤或損毀：{src_err}")
+
+        if not installed_here:
+            sp = d / "settings.json"
+            if sp.is_file():
+                try:
+                    sdoc = claude_allow.load(sp)
+                except (OSError, ValueError):
+                    sdoc = {}
+                fb_ok, _fb_err = _hooks_doc_has_warroom(sdoc)
+                if fb_ok:
+                    installed_here = True
+                    modes.add("settings.json 備案")
+        if not installed_here:
+            missing_dirs.append(d.name or str(d))
+
+    if missing_dirs:
+        if plugin_errs:
+            return False, "；".join(plugin_errs)
+        if src_err:
+            return False, f"薄 plugin hooks.json 結構錯誤或損毀：{src_err}"
+        return False, f"Claude 設定目錄（{'、'.join(missing_dirs)}）尚未安裝啟用 warroom_hook.py：跑 uv run engine/scripts/sync.py sync"
+    return True, f"已實際安裝並啟用（{'＋'.join(sorted(modes))}）；Codex 暫不接，避免要求重新信任 hooks"
+
+
+def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | None = None,
+                  claude_dirs: list[Path] | None = None) -> list[dict]:
+    """M1 第 0 層入口：驗證 warroom_hook.py 的定義與實際安裝狀態、snapshot.json 結構與 schema v2、掉 pin 主線。"""
+    out = []
+    wired = any(script == claude_allow.WARROOM and event == "SessionStart" for event, script, _ in claude_allow.HOOKS)
+    if not wired:
+        out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）", FAIL,
+                       "claude_allow.HOOKS 沒有 warroom_hook.py"))
+    else:
+        inst_ok, inst_detail = _warroom_hook_installed(state, env=env, claude_dirs=claude_dirs)
+        out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）",
+                       OK if inst_ok else WARN, inst_detail))
+    snap = state / "cockpit" / "snapshot.json"
+    if not snap.is_file():
+        out.append(row("戰情台", "", "snapshot.json", OK, "還沒有快照（戰情台 hook 保持靜默）；要看就跑 uv run engine/scripts/kit.py next --refresh"))
+        return out
+    try:
+        doc = json.loads(snap.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        out.append(row("戰情台", "", "snapshot.json", WARN, f"讀不到或損毀：{type(exc).__name__}"))
+        return out
+    if not isinstance(doc, dict):
+        out.append(row("戰情台", "", "snapshot.json", WARN, f"結構錯誤：頂層應為物件，實際為 {type(doc).__name__}"))
+        return out
+    ver = doc.get("schema_version")
+    made = None
+    try:
+        raw_ts = doc.get("overview_generated_at") or doc.get("generated_at")
+        made = datetime.fromisoformat(str(raw_ts)) if raw_ts else None
+    except (TypeError, ValueError):
+        made = None
+    ref = now or datetime.now(UTC)
+    age_h = (ref - made).total_seconds() / 3600.0 if made and made.tzinfo else None
+    if ver != 2:
+        out.append(row("戰情台", "", "snapshot.json schema", WARN, f"schema_version={ver}：重跑 collector.py --write-snapshot 升到 v2"))
+    elif age_h is None or age_h > 24:
+        out.append(row("戰情台", "", "snapshot.json", WARN, "總覽超過 24 小時沒更新：SessionStart 戰情台會保持靜默"))
+    else:
+        drift = len(doc.get("pin_drift") or [])
+        out.append(row("戰情台", "", "snapshot.json", OK if not drift else WARN,
+                       f"schema v2、{age_h:.1f} 小時前；輪到你／可收割／病態 {len(doc.get('attention_queue') or [])} 筆"
+                       + (f"；掉 pin 主線 {drift} 條（請重新釘選）" if drift else "")))
+    return out
+
+
 def check_tripwire_stats(state: Path) -> list[dict]:
     """彙總 ~/.omnikit/harness/tripwire-hits.jsonl 的護欄絆線命中紀錄（含近 30 天與累計，對話內不跨目錄讀檔）。"""
     from datetime import UTC, datetime, timedelta
@@ -994,6 +1167,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_hook_e2e_and_python(env, sync.ROOT)
     rows += check_repo_invariants(sync.resolve_real_repo(env.repo, env.state))
     rows += check_tripwire_stats(env.state)
+    rows += check_warroom(env.state, env=env, claude_dirs=claude_dirs)
     rows += state_rows
     if pre:
         rows += preflight(run)
@@ -1273,6 +1447,38 @@ def selftest() -> int:
               and "codex-wt" in ep_bad[0]["detail"]
               and "openai-bundled" not in ep_bad[0]["detail"]
               and len(ep_ok) == 1 and ep_ok[0]["status"] == OK)
+
+        # 戰情台（M1）：空 Claude 目錄即使有來源檔仍判 WARN、畸形 hooks.json 不拋錯、實際啟用後判 OK；
+        # 沒快照 OK、v2 新快照 OK、掉 pin／舊 schema／非物件 JSON 判 WARN
+        wstate = base / "warroom-state"
+        w_cdir = base / "warroom-claude"
+        w_cdir.mkdir(parents=True)
+        w_none = check_warroom(wstate, claude_dirs=[w_cdir])
+        sync.build_claude_marketplace(wstate, repo, {})
+        w_src_only = check_warroom(wstate, claude_dirs=[w_cdir])
+        plug_hooks = wstate / "claude-marketplace" / "plugins" / "omnikit" / "hooks" / "hooks.json"
+        orig_hooks_txt = plug_hooks.read_text(encoding="utf-8")
+        plug_hooks.write_text('{"hooks": [1]}', encoding="utf-8")
+        w_bad_hooks = check_warroom(wstate, claude_dirs=[w_cdir])
+        plug_hooks.write_text(orig_hooks_txt, encoding="utf-8")
+        (w_cdir / "settings.json").write_text(json.dumps({"enabledPlugins": {sync.PLUGIN_ID: True}}), encoding="utf-8")
+        (wstate / "cockpit").mkdir(parents=True)
+        w_now = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+        snap = {"schema_version": 2, "overview_generated_at": "2026-12-01T08:00:00+00:00", "attention_queue": [{}], "pin_drift": []}
+        (wstate / "cockpit" / "snapshot.json").write_text(json.dumps(snap), encoding="utf-8")
+        w_ok = check_warroom(wstate, now=w_now, claude_dirs=[w_cdir])
+        (wstate / "cockpit" / "snapshot.json").write_text(json.dumps({**snap, "pin_drift": [{"thread_id": "m"}]}), encoding="utf-8")
+        w_drift = check_warroom(wstate, now=w_now, claude_dirs=[w_cdir])
+        (wstate / "cockpit" / "snapshot.json").write_text(json.dumps({**snap, "schema_version": 1}), encoding="utf-8")
+        w_v1 = check_warroom(wstate, now=w_now, claude_dirs=[w_cdir])
+        (wstate / "cockpit" / "snapshot.json").write_text("[]", encoding="utf-8")
+        w_list = check_warroom(wstate, now=w_now, claude_dirs=[w_cdir])
+        check("戰情台：warroom_hook 驗實際安裝（未裝／僅來源檔／畸形 hooks.json 皆 WARN，啟用後 OK）；快照各態正確",
+              w_none[0]["status"] == WARN and w_none[1]["status"] == OK
+              and w_src_only[0]["status"] == WARN and w_bad_hooks[0]["status"] == WARN
+              and w_ok[0]["status"] == OK and w_ok[1]["status"] == OK
+              and w_drift[1]["status"] == WARN and "掉 pin" in w_drift[1]["detail"]
+              and w_v1[1]["status"] == WARN and w_list[1]["status"] == WARN and "結構錯誤" in w_list[1]["detail"])
 
     failed = [n for n, ok in checks if not ok]
     for name, ok in checks:

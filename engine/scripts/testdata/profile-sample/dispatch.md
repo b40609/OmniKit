@@ -22,10 +22,10 @@ instances:
     owner: self
     tos_ack: "測試：知道規約表的限制，固定這一個、不輪換、一次一條"
   # 以下 6 個是手動帳號（classes 留空，agent 不自動派、不自動輪換）
-  antigravity_m1: {driver: antigravity, account: m1, classes: []}
-  antigravity_m2: {driver: antigravity, account: m2, classes: []}
-  antigravity_m3: {driver: antigravity, account: m3, classes: []}
-  antigravity_m4: {driver: antigravity, account: m4, classes: []}
-  antigravity_m5: {driver: antigravity, account: m5, classes: []}
-  antigravity_m6: {driver: antigravity, account: m6, classes: []}
+  antigravity_m1: {driver: antigravity, account: m1, owner: self, classes: []}
+  antigravity_m2: {driver: antigravity, account: m2, owner: self, classes: []}
+  antigravity_m3: {driver: antigravity, account: m3, owner: self, classes: []}
+  antigravity_m4: {driver: antigravity, account: m4, owner: self, classes: []}
+  antigravity_m5: {driver: antigravity, account: m5, owner: self, classes: []}
+  antigravity_m6: {driver: antigravity, account: m6, owner: self, classes: []}
 ```
