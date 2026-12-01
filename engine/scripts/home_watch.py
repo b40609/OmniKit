@@ -137,14 +137,17 @@ def start_sync(state: Path, popen=subprocess.Popen):
     with log_path.open("ab") as hdr:
         hdr.write(f"\n== {time.strftime('%Y-%m-%d %H:%M:%S')} sync.py sync（home_watch）\n".encode())
     log = log_path.open("ab")
-    opts = {"cwd": str(repo_root), "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
-    if os.name != "nt":
-        return popen(cmd, start_new_session=True, **opts)
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     try:
-        return popen(cmd, creationflags=flags | BREAKAWAY, **opts)
-    except OSError:
-        return popen(cmd, creationflags=flags, **opts)
+        opts = {"cwd": str(repo_root), "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
+        if os.name != "nt":
+            return popen(cmd, start_new_session=True, **opts)
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        try:
+            return popen(cmd, creationflags=flags | BREAKAWAY, **opts)
+        except OSError:
+            return popen(cmd, creationflags=flags, **opts)
+    finally:
+        log.close()
 
 
 def hook_files(state: Path, home: Path) -> list[Path]:
