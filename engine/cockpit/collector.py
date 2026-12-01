@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -24,7 +25,7 @@ from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "engine" / "scripts"
@@ -1027,8 +1028,78 @@ FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
-DELIVERABLE_HINT_RE = re.compile(r"\]\([^)\s]+\)|`[0-9a-f]{7,40}`|/pull/\d+|\bPR\s*#\d+", re.IGNORECASE)
-DONE_MARKER_RE = re.compile(r"\.done\b|完成標記|done marker", re.IGNORECASE)
+_CODE_COMMIT_RE = re.compile(r"`[0-9a-f]{7,40}`|\bcommit\s+[0-9a-f]{7,40}\b|\bPR\s*#\d+\b", re.IGNORECASE)
+_FORGE_DELIVERABLE_URL_RE = re.compile(
+    r"https://(?:github\.com|gitlab\.com)/[\w.-]+/[\w.-]+/(?:pull/\d+|merge_requests/\d+|commit/[0-9a-f]{7,40}|releases/tag/[^\s)\]]+)",
+    re.IGNORECASE,
+)
+_MD_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
+_DONE_PATH_RE = re.compile(
+    r"(?:file:///[^\s)\]`\"']+?\.done|[A-Za-z]:[\\/][^\s)\]`\"']+?\.done|(?:[\w.~-]+[\\/])+[\w.~-]+\.done|(?<![\w/\\.-])[\w.~-]+\.done\b)",
+    re.IGNORECASE,
+)
+
+
+def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | None:
+    target = str(raw_target or "").strip().strip("`<>\"'")
+    if not target:
+        return None
+    low = target.lower()
+    if low.startswith("file://"):
+        try:
+            sp = urlsplit(target)
+        except ValueError:
+            return None
+        path_str = unquote(sp.path)
+        if os.name == "nt" and len(path_str) >= 3 and path_str[0] == "/" and path_str[2] == ":":
+            path_str = path_str[1:]
+        cand = Path(path_str)
+        try:
+            return cand if cand.is_file() else None
+        except OSError:
+            return None
+    if "://" in target:
+        return None
+    # 去掉錨點（如 #L10-L20）或 query
+    clean = target.split("#", 1)[0].split("?", 1)[0]
+    if not clean:
+        return None
+    p = Path(clean)
+    cands = [p]
+    if project_path is not None and not p.is_absolute():
+        cands.append(project_path / clean.lstrip("/\\"))
+    elif project_path is not None and clean.startswith("/") and not p.is_file():
+        cands.append(project_path / clean.lstrip("/"))
+    for c in cands:
+        try:
+            if c.is_file():
+                return c
+        except OSError:
+            continue
+    return None
+
+
+def _has_deliverable(body: str, project_path: Path | None = None) -> bool:
+    """檢查回覆是否帶有可重查的實際交付（真實 PR/commit URL、commit hash、PR 號或磁碟存在之交付檔）；
+    不把純背景參考連結（例如 https://example.invalid/）當成交付。"""
+    if _CODE_COMMIT_RE.search(body) or _FORGE_DELIVERABLE_URL_RE.search(body):
+        return True
+    for m in _MD_LINK_RE.finditer(body):
+        target = m.group(1)
+        if _FORGE_DELIVERABLE_URL_RE.fullmatch(target):
+            return True
+        if _resolve_local_file(target, project_path) is not None:
+            return True
+    return False
+
+
+def _find_existing_done_marker(body: str, project_path: Path | None = None) -> str:
+    """從回覆中擷取 .done 檔案路徑並實際查驗磁碟存在；找不到實體檔回空字串（避免誤判 'no .done yet'）。"""
+    for m in _DONE_PATH_RE.finditer(body):
+        found = _resolve_local_file(m.group(0), project_path)
+        if found is not None:
+            return str(found)
+    return ""
 
 
 def parse_status_tag(text: str | None) -> str:
@@ -1038,26 +1109,30 @@ def parse_status_tag(text: str | None) -> str:
     return m.group(1) if m else ""
 
 
-def _tag_record(thread_id: str, updated_at: str | None, text: str | None) -> dict[str, Any]:
+def _tag_record(thread_id: str, updated_at: str | None, text: str | None,
+                *, project_path: Path | None = None) -> dict[str, Any]:
     body = str(text or "")
     first = next((ln for ln in body.splitlines() if ln.strip()), "")
+    done_path = _find_existing_done_marker(body, project_path)
     return {
         "thread_id": thread_id,
         "updated_at": updated_at,
         "status_tag": parse_status_tag(body),
         "first_line": sanitize(first, 160),
         "schedule_hint": bool(SCHEDULE_HINT_RE.search(body)),
-        "deliverable_hint": bool(DELIVERABLE_HINT_RE.search(body)),
-        "done_marker": bool(DONE_MARKER_RE.search(body)),
+        "deliverable_hint": _has_deliverable(body, project_path),
+        "done_marker": bool(done_path),
+        "done_marker_path": done_path,
     }
 
 
-def _default_t3_show(thread_id: str) -> str | None:
-    """跑 `t3 thread show --messages 1 --json <id>`，回最後一則 assistant 回覆的文字；失敗回 None。"""
+def _default_t3_show(thread_id: str, timeout: float = TAG_FETCH_TIMEOUT_S) -> str | None:
+    """跑 `t3 thread show --messages 1 --json <id>`，回最後一則 assistant 回覆的文字；失敗或找不到 assistant 訊息回 None（未知）。"""
     cli = _find_t3_cli()
     if not cli:
         return None
-    rc, out, _err = _run_cmd([cli, "thread", "show", "--messages", "1", "--json", thread_id], timeout=TAG_FETCH_TIMEOUT_S)
+    eff_timeout = max(0.2, min(float(TAG_FETCH_TIMEOUT_S), float(timeout)))
+    rc, out, _err = _run_cmd([cli, "thread", "show", "--messages", "1", "--json", thread_id], timeout=eff_timeout)
     if rc != 0:
         return None
     try:
@@ -1070,7 +1145,21 @@ def _default_t3_show(thread_id: str) -> str | None:
     for msg in reversed(msgs):
         if isinstance(msg, dict) and msg.get("role") == "assistant":
             return str(msg.get("text") or "")
-    return ""
+    # 僅回傳使用者訊息或沒有任何 assistant 回覆時保留未知（None），不當成「已知無標籤」
+    return None
+
+
+def _call_show_runner(show: Callable[..., str | None], tid: str, timeout_s: float) -> str | None:
+    """支援帶 timeout 參數的預設 runner 與單參數測試注入 runner。"""
+    if show is _default_t3_show:
+        return _default_t3_show(tid, timeout=timeout_s)
+    try:
+        sig = inspect.signature(show)
+        if "timeout" in sig.parameters:
+            return show(tid, timeout=timeout_s)
+    except (TypeError, ValueError):
+        pass
+    return show(tid)
 
 
 def tag_cache_path(state_dir: Path) -> Path:
@@ -1085,7 +1174,9 @@ def _load_tag_cache(path: Path | None) -> dict[str, dict[str, Any]]:
     except (OSError, ValueError):
         return {}
     entries = doc.get("entries") if isinstance(doc, dict) else None
-    return {str(k): v for k, v in (entries or {}).items() if isinstance(v, dict)}
+    if not isinstance(entries, dict):
+        return {}
+    return {str(k): v for k, v in entries.items() if isinstance(v, dict)}
 
 
 def _save_tag_cache(path: Path | None, entries: dict[str, dict[str, Any]]) -> None:
@@ -1206,6 +1297,9 @@ def probe_t3_threads(
         tid = str(th.get("threadId") or "")
         pinned_raw = th.get("pinned")
 
+        pr_raw = th.get("openPullRequestCount")
+        open_pr_count = pr_raw if isinstance(pr_raw, int) and not isinstance(pr_raw, bool) else None
+
         entry: dict[str, Any] = {
             "thread_id": tid,
             "title": str(th.get("title") or "未命名對話"),
@@ -1224,7 +1318,7 @@ def probe_t3_threads(
             "snoozed_until": str(th.get("snoozedUntil") or "") or None,
             "pending_background_tasks": len(th.get("pendingBackgroundTasks") or []),
             "blocked_on_thread_wait": bool(th.get("blockedOnThreadWait")),
-            "open_pr_count": int(th.get("openPullRequestCount") or 0),
+            "open_pr_count": open_pr_count,
             "overloaded": items >= overload_items,
             "link": rewrite_t3_link(th.get("link"), t3_base_url),
             "app_link": str(th.get("link") or ""),
@@ -1237,10 +1331,12 @@ def probe_t3_threads(
             if rec is not None and rec.get("updated_at") != entry["updated_at"]:
                 rec = None
             if rec is None:
-                if tag_budget is None or tag_budget.get("remaining", 0.0) > 0:
+                rem = float(tag_budget.get("remaining", 0.0)) if tag_budget is not None else float(TAG_FETCH_TIMEOUT_S)
+                if tag_budget is None or rem > 0:
+                    call_timeout = min(float(TAG_FETCH_TIMEOUT_S), max(0.2, rem))
                     started = time.monotonic()
                     try:
-                        text = show(tid)
+                        text = _call_show_runner(show, tid, call_timeout)
                     except Exception as exc:  # noqa: BLE001  單條讀不到不能讓整個探測掛掉
                         sys.stderr.write(f"[cockpit] 讀 {sanitize(tid, 80)} 最後一則回覆失敗：{sanitize(exc)}\n")
                         text = None
@@ -1248,7 +1344,7 @@ def probe_t3_threads(
                         tag_budget["remaining"] = tag_budget.get("remaining", 0.0) - (time.monotonic() - started)
                     tag_fetched += 1
                     if text is not None:
-                        rec = _tag_record(tid, entry["updated_at"], text)
+                        rec = _tag_record(tid, entry["updated_at"], text, project_path=project_path)
                         cache_dirty[tid] = rec
                 else:
                     tag_deferred += 1
@@ -1258,6 +1354,8 @@ def probe_t3_threads(
                 entry["last_reply_first_line"] = str(rec.get("first_line") or "")
                 for k in ("schedule_hint", "deliverable_hint", "done_marker"):
                     entry[k] = bool(rec.get(k))
+                if rec.get("done_marker_path"):
+                    entry["done_marker_path"] = str(rec["done_marker_path"])
 
         bucket = classify_thread(entry)
         entry["bucket"] = bucket
@@ -1664,10 +1762,11 @@ def collect_project(
     main_tid = str((mainline or {}).get("thread_id") or "")
     main_thread = next((t for t in threads_list if main_tid and t.get("thread_id") == main_tid), None)
     waiting_threads = [t for t in threads_list if t.get("bucket") == "needs_me"]
+    waiting_subagents = [t for t in waiting_threads if t.get("is_subagent") and not t.get("is_mainline")]
     primary_t3_url = ""
     primary_reason = ""
-    if waiting_threads and not any(t.get("is_mainline") for t in waiting_threads):
-        oldest = min(waiting_threads, key=lambda t: t.get("updated_at") or "")
+    if waiting_subagents and not any(t.get("is_mainline") for t in waiting_threads):
+        oldest = min(waiting_subagents, key=lambda t: t.get("updated_at") or "")
         primary_t3_url, primary_reason = oldest.get("link") or "", "waiting_thread"
     if not primary_t3_url and main_thread:
         primary_t3_url, primary_reason = main_thread.get("link") or "", "mainline"
@@ -1751,7 +1850,7 @@ _SNAPSHOT_LAST_GOOD: dict[str, dict[str, Any]] = {}
 
 
 def read_snapshot(state_dir: Path) -> dict[str, Any]:
-    """讀 snapshot.json：遇到暫時的鎖檔（Windows 分享違規）或寫一半的內容短暫重試 3 次；
+    """讀 snapshot.json：遇到暫時的鎖檔（Windows 分享違規）、寫一半或非物件 JSON 時短暫重試 3 次；
     都失敗就回這個行程上一次讀到的完好版本（避免畫面閃空），找不到檔回 {}。"""
     path = cockpit_dir(state_dir) / "snapshot.json"
     key = os.path.normcase(os.path.abspath(str(path)))
@@ -1762,13 +1861,12 @@ def read_snapshot(state_dir: Path) -> dict[str, Any]:
         try:
             doc = json.loads(path.read_bytes().decode("utf-8-sig"))
         except (OSError, ValueError):
-            if attempt + 1 < SNAPSHOT_READ_ATTEMPTS:
-                time.sleep(SNAPSHOT_READ_DELAY_S)
-            continue
+            doc = None
         if isinstance(doc, dict):
             _SNAPSHOT_LAST_GOOD[key] = doc
             return doc
-        return {}
+        if attempt + 1 < SNAPSHOT_READ_ATTEMPTS:
+            time.sleep(SNAPSHOT_READ_DELAY_S)
     return dict(_SNAPSHOT_LAST_GOOD.get(key) or {})
 
 
@@ -1793,27 +1891,59 @@ def latest_runtime(state_dir: Path, *, now: datetime, default_repo_root: Path | 
 SNAPSHOT_SCHEMA_VERSION = 2
 TAG_FETCH_BUDGET_S = 4.0   # 一次總覽最多花這麼久開 `t3 thread show` 讀末句標籤（只計子行程時間；DeskCat 刷新逾時 15 秒），沒讀完的下一輪補
 SAFE_OPEN_URL_PREFIXES = ("t3-thread://", "t3://", "https://app.t3.codes/")
-SAFE_LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
+SAFE_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_T3_SAFE_NETLOC_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
 KIND_ORDER = {"needs_me": 0, "harvestable": 1, "sick": 2}
 
 
+def _has_valid_port(netloc: str, parsed) -> bool:
+    if ":" in netloc:
+        if netloc.endswith("]"):
+            return True
+        _, sep, port_str = netloc.rpartition(":")
+        if sep and (not port_str or not port_str.isdigit()):
+            return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port is None or (1 <= port <= 65535)
+
+
 def safe_open_url(raw: Any) -> str | None:
-    """戰情台 open_url 白名單（對齊 t3-deskcat warroom.rs／warroom.mjs，並把 https 收窄到 app.t3.codes）：
-    `t3-thread://`、`t3://`、`https://app.t3.codes/`、`http://127.0.0.1`、`http://localhost`；其他一律 None。"""
+    """戰情台 open_url 嚴格白名單（對齊 t3-deskcat warroom.rs／warroom.mjs，並把 https 收窄到 app.t3.codes）：
+    以 urlsplit 驗證 scheme、hostname、無認證資訊、合法連接埠、無控制字元與反斜線及 T3 URI 結構；
+    只放行 `t3-thread://`、`t3://`、`https://app.t3.codes/...`、`http://127.0.0.1[:port]...`、`http://localhost[:port]...`。"""
     url = str(raw or "").strip()
-    if not url or len(url) > 2048 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+    if (not url or len(url) > 2048 or "\\" in url
+            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)):
         return None
-    low = url.lower()
-    for prefix in SAFE_OPEN_URL_PREFIXES:
-        if low.startswith(prefix) and len(low) > len(prefix):
-            return url
-    if low.startswith("http://"):
-        rest = low[len("http://"):]
-        for host in SAFE_LOOPBACK_HOSTS:
-            if rest.startswith(host):
-                after = rest[len(host):]
-                if after == "" or after[0] in ":/?#":
-                    return url
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
+    scheme = parsed.scheme.lower()
+    if scheme == "http":
+        host = (parsed.hostname or "").lower()
+        if host not in SAFE_LOOPBACK_HOSTS or not _has_valid_port(parsed.netloc, parsed):
+            return None
+        return url
+    if scheme == "https":
+        host = (parsed.hostname or "").lower()
+        if host != "app.t3.codes" or not _has_valid_port(parsed.netloc, parsed):
+            return None
+        if not parsed.path.startswith("/") or len(parsed.path) <= 1:
+            return None
+        return url
+    if scheme in ("t3", "t3-thread"):
+        if not parsed.netloc or not _T3_SAFE_NETLOC_RE.fullmatch(parsed.netloc):
+            return None
+        segs = [s for s in parsed.path.split("/") if s]
+        if not segs or any(s in (".", "..") for s in segs):
+            return None
+        return url
     return None
 
 
@@ -1846,8 +1976,7 @@ def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_i
     from . import threads_gov
 
     now_links = {str(p.get("id")): str(((p.get("now") or {}).get("main_thread")) or "") for p in projects}
-    mains = threads_gov.mainline_map(state_dir, now_links)
-    main_ids = threads_gov.all_mainline_ids(state_dir, now_links)
+    mains, main_ids, sidecar_err = threads_gov.resolve_mainlines(state_dir, now_links)
     sick = threads_gov.detect_sick_threads(projects, overload_items=overload_items, now=now)
     sick_ids = {x["thread_id"] for x in sick}
     attention: list[dict[str, Any]] = []
@@ -1891,9 +2020,17 @@ def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_i
     attention.sort(key=lambda it: (KIND_ORDER.get(it["kind"], 9), it.get("updated_at") or "9999"))
     running.sort(key=lambda it: it.get("updated_at") or "", reverse=True)
     gc = threads_gov.evaluate_gc_dry_run(projects, main_ids, now=now,
-                                         log_path=log_path if log_path is not None else state_dir / "dispatch" / "log.jsonl")
+                                         log_path=log_path if log_path is not None else state_dir / "dispatch" / "log.jsonl",
+                                         sidecar_error=sidecar_err)
     for g in gc["proposals"]:
         g["open_url"] = safe_open_url(g.get("open_url"))
+    gc_summary: dict[str, Any] = {
+        "excluded_mainlines": gc["excluded_mainlines"],
+        "checked": gc["checked"],
+        "executed": False,
+        "paused": bool(gc.get("paused")),
+        "paused_reason": gc.get("paused_reason"),
+    }
     return {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "attention_queue": attention,
@@ -1901,8 +2038,9 @@ def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_i
         "sick_threads": sick,
         "pin_drift": threads_gov.pin_drift(projects, mains),
         "gc_proposals": gc["proposals"],
-        "gc_summary": {"excluded_mainlines": gc["excluded_mainlines"], "checked": gc["checked"], "executed": False},
+        "gc_summary": gc_summary,
         "mainlines": {v["project_id"]: {"thread_id": v["thread_id"], "source": v["source"]} for v in mains.values()},
+        **({"sidecar_error": sidecar_err} if sidecar_err else {}),
     }
 
 
@@ -2012,11 +2150,56 @@ _SNAPSHOT_LOCK = threading.RLock()
 
 
 def _newer(a: Any, b: Any) -> bool:
-    """a 的時間是否嚴格比 b 新（解析不了的當最舊）。"""
+    """a 的時間是否嚴格比 b 新（一律轉 UTC datetime 比較；解析不了的當最舊）。"""
     da, db = parse_timestamp(a), parse_timestamp(b)
     if da is None:
         return False
     return db is None or da > db
+
+
+def _merge_runtime(kept: dict[str, Any] | None, incoming: dict[str, Any] | None) -> dict[str, Any] | None:
+    """合併舊快照與本次寫入的 runtime：
+    - 統一以 UTC datetime 比較 generated_at（避免 +08:00 與 +00:00 字串排序倒退）；
+    - 缺合法時間戳的新物件不得覆蓋已有合法時間戳的舊物件；
+    - 同時間戳（或 incoming 為不含 projects 的部分更新，例如 overview.runtime）時保留既有 runtime.projects。"""
+    if not isinstance(kept, dict) or not kept:
+        return dict(incoming) if isinstance(incoming, dict) else None
+    if not isinstance(incoming, dict) or not incoming:
+        return dict(kept)
+    dt_k = parse_timestamp(kept.get("generated_at"))
+    dt_i = parse_timestamp(incoming.get("generated_at"))
+    if dt_k is not None and (dt_i is None or dt_k > dt_i):
+        return dict(kept)
+    if dt_k is not None and dt_i is not None and dt_k == dt_i:
+        merged = {**kept, **incoming}
+        if isinstance(kept.get("projects"), dict) and not isinstance(incoming.get("projects"), dict):
+            merged["projects"] = kept["projects"]
+        return merged
+    # incoming 嚴格較新（或 kept 缺合法時間戳）
+    return dict(incoming)
+
+
+def _ensure_v2_fields(doc: dict[str, Any], *, state_dir: Path) -> None:
+    """發布 schema_version: 2 前確保契約必要欄位全部齊全（含首次只寫 runtime 的情況）。"""
+    if not isinstance(doc.get("projects"), list):
+        doc["projects"] = []
+    if not isinstance(doc.get("summary"), dict):
+        doc["summary"] = {}
+    if not isinstance(doc.get("attention_queue"), list):
+        try:
+            doc.update(build_warroom(doc["projects"], state_dir=state_dir, overload_items=int(
+                (doc.get("settings") or {}).get("overload_items") or DEFAULT_CONFIG["overload_items"])))
+        except Exception as exc:  # noqa: BLE001  戰情台欄位算不出來不能讓快照寫不進去
+            sys.stderr.write(f"[cockpit] 戰情台欄位計算失敗：{sanitize(exc)}\n")
+    doc.setdefault("attention_queue", [])
+    doc.setdefault("running_threads", [])
+    doc.setdefault("sick_threads", [])
+    doc.setdefault("pin_drift", [])
+    doc.setdefault("gc_proposals", [])
+    doc.setdefault("gc_summary", {"excluded_mainlines": 0, "checked": 0, "executed": False,
+                                  "paused": False, "paused_reason": None})
+    doc.setdefault("mainlines", {})
+    doc["schema_version"] = SNAPSHOT_SCHEMA_VERSION
 
 
 def write_snapshot(state_dir: Path, overview: dict[str, Any] | None = None, *, runtime: dict[str, Any] | None = None) -> Path:
@@ -2024,48 +2207,53 @@ def write_snapshot(state_dir: Path, overview: dict[str, Any] | None = None, *, r
 
     兩個寫入者共用這一份：開面板／`--write-snapshot` 時的總覽（專案清單、球權分流、戰情台 v2 欄位），與背景巡檢每一輪的運行態三軸。
     - 整段讀改寫都在跨行程鎖（cockpit/snapshot.lock）與行程內 RLock 裡做，兩個程序同時寫不會互蓋。
-    - 給 overview：比檔案裡的 overview_generated_at 舊就不採用（保留檔案裡比較新的總覽），防並發倒退。
-    - 給 runtime：換上最新的三軸，並把各專案底下的 runtime 一起更新；比檔案裡的 runtime.generated_at 舊就保留舊的。
-    最外層的 generated_at 是「這個檔案最後一次寫入的內容時間」，前端與看門狗靠它判斷快照有沒有凍結；
-    總覽那一部分是什麼時候採的，另外記在 overview_generated_at。大小只跟專案數、對話數與設定的服務數有關，不會越寫越大。
+    - 給 overview：統一用 UTC 比較 overview_generated_at，較舊或缺時間戳不覆蓋既有總覽，防並發倒退。
+    - 給 runtime：統一用 UTC 比較 runtime.generated_at，同時間戳部分更新保留既有 runtime.projects，較舊或缺時間戳保留舊的。
+    - 發布 schema_version: 2 前一定補齊必要頂層欄位（含首次只寫 runtime）。
     """
     out = cockpit_dir(state_dir) / "snapshot.json"
     with _SNAPSHOT_LOCK, snapshot_lock(state_dir):
         prev = read_snapshot(state_dir)
-        prev_ov_at = prev.get("overview_generated_at") or (prev.get("generated_at") if prev.get("projects") is not None else None)
-        if overview is not None and (not prev_ov_at or not _newer(prev_ov_at, overview.get("generated_at"))):
+        prev_ov_at = prev.get("overview_generated_at") or (
+            prev.get("generated_at")
+            if prev.get("schema_version") != SNAPSHOT_SCHEMA_VERSION and prev.get("projects") is not None
+            else None
+        )
+        use_overview = False
+        if overview is not None:
+            ov_at = overview.get("generated_at")
+            prev_dt = parse_timestamp(prev_ov_at)
+            ov_dt = parse_timestamp(ov_at)
+            if prev_dt is None or (ov_dt is not None and ov_dt >= prev_dt):
+                use_overview = True
+        if use_overview and overview is not None:
             doc = dict(overview)
             doc["overview_generated_at"] = overview.get("generated_at")
         else:
             doc = dict(prev)
-            doc.setdefault("overview_generated_at", prev.get("generated_at"))
+            if prev_ov_at is not None:
+                doc.setdefault("overview_generated_at", prev_ov_at)
         kept = prev.get("runtime") if isinstance(prev.get("runtime"), dict) else None
-        if kept and isinstance(kept.get("projects"), dict):
-            mine = runtime if runtime is not None else (overview or {}).get("runtime") or {}
-            if _newer(kept.get("generated_at"), mine.get("generated_at")) or (
-                    str(kept.get("generated_at") or "") > str(mine.get("generated_at") or "")):
-                runtime = kept
-        if runtime is not None:
-            doc["runtime"] = runtime
-            stamp = runtime.get("generated_at") or doc.get("generated_at")
-            if _newer(doc.get("generated_at"), stamp):
-                stamp = doc.get("generated_at")
-            doc["generated_at"] = stamp
-            doc["generated_local"] = runtime.get("generated_local") or doc.get("generated_local")
-            by_id = {str(k).lower(): v for k, v in (runtime.get("projects") or {}).items()}
-            if isinstance(doc.get("projects"), list):
+        incoming_rt = runtime if runtime is not None else (
+            overview.get("runtime") if (use_overview and isinstance((overview or {}).get("runtime"), dict)) else None
+        )
+        merged_rt = _merge_runtime(kept, incoming_rt)
+        if merged_rt is not None:
+            doc["runtime"] = merged_rt
+            rt_ts = merged_rt.get("generated_at")
+            cur_ts = doc.get("generated_at")
+            if _newer(rt_ts, cur_ts) or (parse_timestamp(cur_ts) is None and rt_ts):
+                doc["generated_at"] = rt_ts
+                doc["generated_local"] = merged_rt.get("generated_local") or doc.get("generated_local")
+            elif not cur_ts and rt_ts:
+                doc["generated_at"] = rt_ts
+            if isinstance(merged_rt.get("projects"), dict) and isinstance(doc.get("projects"), list):
+                by_id = {str(k).lower(): v for k, v in merged_rt["projects"].items()}
                 doc["projects"] = [{**p, "runtime": by_id.get(str(p.get("id")).lower())} if isinstance(p, dict) else p
                                    for p in doc["projects"]]
         doc["wake_grace_active"] = bool((doc.get("runtime") or {}).get("wake_grace_active"))
-        if isinstance(doc.get("projects"), list) and not isinstance(doc.get("attention_queue"), list):
-            # 舊呼叫端（只給 v1 形狀的總覽）也補上 v2 戰情台欄位，讀者只要認 schema_version 2
-            try:
-                doc.update(build_warroom(doc["projects"], state_dir=state_dir, overload_items=int(
-                    (doc.get("settings") or {}).get("overload_items") or DEFAULT_CONFIG["overload_items"])))
-            except Exception as exc:  # noqa: BLE001  戰情台欄位算不出來不能讓快照寫不進去
-                sys.stderr.write(f"[cockpit] 戰情台欄位計算失敗：{sanitize(exc)}\n")
         if doc:
-            doc["schema_version"] = SNAPSHOT_SCHEMA_VERSION
+            _ensure_v2_fields(doc, state_dir=state_dir)
         write_utf8_atomic(out, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
     return out
 
