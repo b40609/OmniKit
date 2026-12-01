@@ -373,37 +373,111 @@ def check_t3_health(home: Path, agents: list[str]) -> list[dict]:
     return out
 
 
-def check_t3_codex_shadow_isolation(home: Path, agents: list[str]) -> list[dict]:
-    """T3 次要 Codex 實例（非預設 codex）的 homePath 隔離與 shadow 實體重疊檢查。
+def check_t3_codex_shadow_isolation(home: Path, agents: list[str], environ: dict | None = None) -> list[dict]:
+    """T3 Codex 實例的 homePath 隔離與 authOverlay shadow 實體重疊檢查。
 
     一手查證（2026-12-01/02，T3 Nightly resources/server.asar）：
-    - `CodexManagedHome.ts` (`resolveManagedCodexHomeLayout`) 僅對 `setupMode === "managed"` 且 `instanceId !== "codex"`
-      （或明確設 `shadowHomePath`）啟用 `authOverlay` shadow home；未設 `setupMode` 或設 `existing` 屬 `direct` 模式。
+    - `CodexManagedHome.ts` (`resolveManagedCodexHomeLayout`) 對 `setupMode === "managed"` 且 `instanceId !== "codex"`
+      （或任何實例明確設 `shadowHomePath`，含主實例 `codex`）啟用 `authOverlay` shadow home；
+      未設 `setupMode` 或設 `existing` 且未設 `shadowHomePath` 屬 `direct` 模式。
     - `CodexHomeLayout.ts` (`SHADOW_LOCAL_ENTRY_NAMES` 僅含 log/memories/tmp/.DS_Store) 漏列 `.tmp`、`.sandbox`
-      與 SQLite WAL 副檔（`*.sqlite-shm`、`*.sqlite-wal`）；一旦 shared home 出現同名實體項目與 `shadow/` 重疊，
-      T3 開啟 session 會直接炸 `CodexShadowHomeEntryConflictError`。
+      與 SQLite WAL 副檔（`*.sqlite-shm`、`*.sqlite-wal`），且 `materializeCodexShadowHome` 固定建立
+      `KNOWN_SHARED_DIRECTORIES` symlink；一旦 shared 與 `shadow/` 出現同名實體項目，T3 開啟 session 會直接炸
+      `CodexShadowHomeEntryConflictError`。
     """
-    if "codex" not in agents or not (home / ".t3").is_dir() or not homes.t3_initialized(home):
+    t3_root = homes.t3_base_dir(home, environ)
+    if "codex" not in agents or not t3_root.is_dir() or not homes.t3_initialized(home, environ):
         return []
+    userdata = t3_root / "userdata"
     default_codex = home / ".codex"
     out = []
     seen_homes: dict[str, str] = {}
-    for iid, inst in homes.t3_instances(home).items():
-        if not isinstance(inst, dict) or inst.get("driver") != "codex" or iid == "codex":
-            continue
-        if inst.get("enabled") is False:
+    for iid, inst in homes.t3_instances(home, environ).items():
+        if not isinstance(inst, dict) or inst.get("driver") != "codex" or inst.get("enabled") is False:
             continue
         cfg = inst.get("config") if isinstance(inst.get("config"), dict) else {}
-        raw_home = str(cfg.get("homePath") or "").strip()
+        raw_home = homes._t3_codex_raw_home(inst)
         raw_shadow = str(cfg.get("shadowHomePath") or "").strip()
-        is_overlay = bool(raw_shadow) or cfg.get("setupMode") == "managed"
+        is_overlay = bool(raw_shadow) or (cfg.get("setupMode") == "managed" and str(iid) != "codex")
+        if iid == "codex" and not is_overlay:
+            continue
         lbl = f"T3（{iid}）"
-        if not raw_home:
+
+        if not is_overlay:
+            # Direct 模式（次要實例）：不啟用 shadow home，無 CodexShadowHomeEntryConflictError 風險，僅檢查目錄隔離
+            if not raw_home:
+                out.append(row(
+                    "T3 健康", lbl, "Codex shadow home 隔離", WARN,
+                    "直接模式未設獨立 config.homePath（會與主實例共用 ~/.codex 的登入與設定）；建議改設獨立 homePath（例如 ~/.codex-<名>）",
+                ))
+                continue
+            expanded = homes.expand_home(raw_home, home)
+            if not expanded.is_absolute():
+                out.append(row(
+                    "T3 健康", lbl, "Codex shadow home 隔離", WARN,
+                    f"config.homePath 為相對路徑（{raw_home}），會隨工作目錄漂移；建議改為 ~/ 開頭或絕對路徑",
+                ))
+                continue
+            if sync.same_path(expanded, default_codex):
+                out.append(row(
+                    "T3 健康", lbl, "Codex shadow home 隔離", WARN,
+                    "直接模式 config.homePath 指回預設 ~/.codex（與主實例共用登入與設定）；建議改設獨立 homePath（例如 ~/.codex-<名>）",
+                ))
+                continue
+            norm_key = os.path.normcase(str(homes.canonical(expanded)))
+            if norm_key in seen_homes:
+                out.append(row(
+                    "T3 健康", lbl, "Codex shadow home 隔離", WARN,
+                    f"config.homePath（{raw_home}）與 {seen_homes[norm_key]} 共用同一目錄，仍會互相衝突；建議各設獨立 homePath",
+                ))
+                continue
+            seen_homes[norm_key] = iid
             out.append(row(
-                "T3 健康", lbl, "Codex shadow home 隔離", WARN,
-                "未設獨立 config.homePath（會與 ~/.codex 共用設定與 SQLite WAL，易撞 CodexShadowHomeEntryConflictError）；建議改設獨立 homePath（例如 ~/.codex-<名>）",
+                "T3 健康", lbl, "Codex shadow home 隔離", OK,
+                f"直接模式（{raw_home}），不使用 T3 shadow home，無 symlink 衝突風險",
             ))
             continue
+
+        # authOverlay shadow 模式（次要 managed 實例，或任一明確設 shadowHomePath 的實例）
+        shadow_dir = (
+            homes.expand_home(raw_shadow, home)
+            if raw_shadow
+            else userdata / "providers" / "codex" / str(iid) / "shadow"
+        )
+        if not shadow_dir.is_absolute():
+            out.append(row(
+                "T3 健康", lbl, "Codex shadow home 隔離", WARN,
+                f"config.shadowHomePath 為相對路徑（{raw_shadow}），會隨工作目錄漂移；建議改為絕對路徑或移除改用 direct 模式",
+            ))
+            continue
+
+        def _conflict_row(shared_label: str, shared_path: Path, hits: list[str]) -> dict:
+            login_hint = f"CODEX_HOME={shared_label} codex login"
+            return row(
+                "T3 健康", lbl, "Codex shadow home 隔離", FAIL,
+                f"偵測到 shadow 實體重疊衝突：{', '.join(hits)}（{shared_label} 與 {shadow_dir} 同時存在非 symlink 實體項目，"
+                "T3 開啟該實例將失敗）；建議移除衝突項目，或改為 direct 模式（於 T3 settings.json 移除 setupMode: managed 與 shadowHomePath，"
+                f"再以 `{login_hint}` 重新登入）",
+            )
+
+        if not raw_home:
+            conflicts = homes.t3_codex_shadow_conflicts(default_codex, shadow_dir)
+            if conflicts:
+                out.append(_conflict_row("~/.codex", default_codex, conflicts))
+                continue
+            if iid == "codex":
+                out.append(row(
+                    "T3 健康", lbl, "Codex shadow home 隔離", OK,
+                    f"主實例自訂 shadowHomePath（{raw_shadow}），目前無實體重疊衝突（避免直接以 CODEX_HOME=~/.codex 跑 codex plugin）",
+                ))
+            else:
+                out.append(row(
+                    "T3 健康", lbl, "Codex shadow home 隔離", WARN,
+                    "authOverlay 模式未設獨立 config.homePath（會與 ~/.codex 共用設定與 SQLite WAL，易撞 CodexShadowHomeEntryConflictError）；"
+                    "建議改設獨立 homePath（例如 ~/.codex-<名>）或改用 direct 模式",
+                ))
+            continue
+
         expanded = homes.expand_home(raw_home, home)
         if not expanded.is_absolute():
             out.append(row(
@@ -411,12 +485,30 @@ def check_t3_codex_shadow_isolation(home: Path, agents: list[str]) -> list[dict]
                 f"config.homePath 為相對路徑（{raw_home}），會隨工作目錄漂移；建議改為 ~/ 開頭或絕對路徑",
             ))
             continue
+
         if sync.same_path(expanded, default_codex):
-            out.append(row(
-                "T3 健康", lbl, "Codex shadow home 隔離", WARN,
-                "config.homePath 指回預設 ~/.codex（仍共用 SQLite WAL，易撞 CodexShadowHomeEntryConflictError）；建議改設獨立 homePath（例如 ~/.codex-<名>）",
-            ))
+            conflicts = homes.t3_codex_shadow_conflicts(default_codex, shadow_dir)
+            if conflicts:
+                out.append(_conflict_row(raw_home, default_codex, conflicts))
+                continue
+            if iid == "codex":
+                out.append(row(
+                    "T3 健康", lbl, "Codex shadow home 隔離", OK,
+                    f"主實例自訂 shadowHomePath（{raw_shadow}），目前無實體重疊衝突（避免直接以 CODEX_HOME={raw_home} 跑 codex plugin）",
+                ))
+            else:
+                out.append(row(
+                    "T3 健康", lbl, "Codex shadow home 隔離", WARN,
+                    "authOverlay 模式 config.homePath 指回預設 ~/.codex（仍共用 SQLite WAL，易撞 CodexShadowHomeEntryConflictError）；"
+                    "建議改設獨立 homePath（例如 ~/.codex-<名>）或改用 direct 模式",
+                ))
             continue
+
+        conflicts = homes.t3_codex_shadow_conflicts(expanded, shadow_dir)
+        if conflicts:
+            out.append(_conflict_row(raw_home, expanded, conflicts))
+            continue
+
         norm_key = os.path.normcase(str(homes.canonical(expanded)))
         if norm_key in seen_homes:
             out.append(row(
@@ -425,30 +517,107 @@ def check_t3_codex_shadow_isolation(home: Path, agents: list[str]) -> list[dict]
             ))
             continue
         seen_homes[norm_key] = iid
-        if not is_overlay:
-            out.append(row(
-                "T3 健康", lbl, "Codex shadow home 隔離", OK,
-                f"直接模式（{raw_home}），不使用 T3 shadow home，無 symlink 衝突風險",
-            ))
-            continue
-        shadow_dir = (
-            homes.expand_home(raw_shadow, home)
-            if raw_shadow
-            else home / ".t3" / "userdata" / "providers" / "codex" / str(iid) / "shadow"
-        )
-        conflicts = homes.t3_codex_shadow_conflicts(expanded, shadow_dir) if shadow_dir.is_absolute() else []
-        if conflicts:
-            out.append(row(
-                "T3 健康", lbl, "Codex shadow home 隔離", FAIL,
-                f"偵測到 shadow 實體重疊衝突：{', '.join(conflicts)}（{raw_home} 與 {shadow_dir} 同時存在非 symlink 實體項目，"
-                "T3 開啟該實例將失敗）；建議移除衝突項目或改為 direct 模式（移除 setupMode: managed 並改用 codex login）",
-            ))
-            continue
         out.append(row(
             "T3 健康", lbl, "Codex shadow home 隔離", OK,
             f"獨立 homePath（{raw_home}，authOverlay shadow 模式，目前無實體重疊衝突；避免直接以 CODEX_HOME={raw_home} 跑 codex plugin）",
         ))
     return out
+
+
+def _ephemeral_marketplace_reason(raw_path: str) -> str | None:
+    """判斷本機 marketplace 來源路徑是否落在易逝的 worktree 或系統暫存目錄底下。"""
+    s = raw_path.strip()
+    if not s:
+        return None
+    if s.startswith("\\\\?\\"):
+        s = s[4:]
+    norm = s.replace("\\", "/").lower()
+    # 排除 Codex 內建 bundled-marketplaces（位於 .codex/.tmp/bundled-marketplaces）
+    if "/.tmp/bundled-marketplaces" in norm:
+        return None
+    if "/.t3/worktrees/" in norm or "/.claude/worktrees/" in norm:
+        return "暫時 worktree"
+    if "/appdata/local/temp/" in norm or norm.startswith("/tmp/") or norm.startswith("/var/folders/"):
+        return "暫存目錄"
+    try:
+        tmp_norm = os.path.normcase(str(homes.canonical(Path(tempfile.gettempdir())))).replace("\\", "/").rstrip("/")
+        path_norm = os.path.normcase(str(homes.canonical(Path(s)))).replace("\\", "/")
+        if tmp_norm and (path_norm == tmp_norm or path_norm.startswith(tmp_norm + "/")):
+            return "暫存目錄"
+    except OSError:
+        pass
+    return None
+
+
+def check_ephemeral_marketplaces(
+    home: Path,
+    agents: list[str],
+    claude_dirs: list[Path],
+    codex_dirs: list[Path],
+) -> list[dict]:
+    """巡檢 Claude known_marketplaces.json 與 Codex config.toml [marketplaces.*] 是否指向暫時 worktree 或 TEMP。"""
+    hits: list[str] = []
+    checked = 0
+    if "claude-code" in agents:
+        for cdir in claude_dirs:
+            km = cdir / "plugins" / "known_marketplaces.json"
+            if not km.is_file():
+                continue
+            try:
+                doc = json.loads(km.read_text(encoding="utf-8-sig"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(doc, dict):
+                continue
+            for mname, entry in sorted(doc.items()):
+                if not isinstance(entry, dict):
+                    continue
+                src = entry.get("source") if isinstance(entry.get("source"), dict) else {}
+                candidates = []
+                if src.get("source") == "directory" and isinstance(src.get("path"), str):
+                    candidates.append(src["path"])
+                if isinstance(entry.get("installLocation"), str):
+                    candidates.append(entry["installLocation"])
+                if not candidates:
+                    continue
+                checked += 1
+                for cand in candidates:
+                    reason = _ephemeral_marketplace_reason(cand)
+                    if reason:
+                        hits.append(f"Claude（{cdir.name}）{mname} 指向{reason}：{cand}")
+                        break
+    if "codex" in agents:
+        for xdir in codex_dirs:
+            cfg_p = xdir / "config.toml"
+            if not cfg_p.is_file():
+                continue
+            try:
+                doc = tomllib.loads(cfg_p.read_text(encoding="utf-8-sig"))
+            except (OSError, tomllib.TOMLDecodeError):
+                continue
+            mkts = doc.get("marketplaces")
+            if not isinstance(mkts, dict):
+                continue
+            for mname, entry in sorted(mkts.items()):
+                if not isinstance(entry, dict) or entry.get("source_type") != "local":
+                    continue
+                src_p = str(entry.get("source") or "").strip()
+                if not src_p:
+                    continue
+                checked += 1
+                reason = _ephemeral_marketplace_reason(src_p)
+                if reason:
+                    hits.append(f"Codex（{xdir.name}）{mname} 指向{reason}：{src_p}")
+    if hits:
+        return [row(
+            "外掛來源", "", "marketplace 暫時路徑檢查", WARN,
+            f"偵測到 {len(hits)} 筆 marketplace 指向暫時路徑（{'；'.join(hits[:4])}）；"
+            "worktree 或暫存目錄清理後外掛將失效，建議改指向固定 repo 路徑",
+        )]
+    return [row(
+        "外掛來源", "", "marketplace 暫時路徑檢查", OK,
+        f"已檢查 {checked} 個本機 marketplace 來源，無暫時 worktree／TEMP 污染",
+    )]
 
 
 _UNFINISHED_TAGS = ("【等你決定】", "【進行中】", "【卡住】")
@@ -789,7 +958,8 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_skills(env, agents, claude_dirs, codex_dirs)
     rows += check_permissions_and_hooks(env, agents, claude_dirs, codex_dirs)
     rows += check_t3_health(env.home, agents)
-    rows += check_t3_codex_shadow_isolation(env.home, agents)
+    rows += check_t3_codex_shadow_isolation(env.home, agents, environ)
+    rows += check_ephemeral_marketplaces(env.home, agents, claude_dirs, codex_dirs)
     rows += check_t3_settlement_guard(env.home)
     rows += check_t3_privacy(env.home)
     rows += check_hook_e2e_and_python(env, sync.ROOT)
@@ -983,37 +1153,89 @@ def selftest() -> int:
                   and "t3_privacy.py apply --yes" in r["detail"] for r in priv)
               and t3s.read_text(encoding="utf-8") == t3_text)
 
-        # T3 次要 Codex shadow home 隔離與實體重疊檢查：沒設、相對路徑或重複 homePath 判 WARN、shadow 出現 .tmp 重疊判 FAIL、
-        # 獨立 direct 或無衝突 shadow 判 OK、主實例與停用實例不誤報
+        # T3 Codex shadow home 隔離與實體重疊檢查（含主實例明確設 shadowHomePath、overlay 未設 homePath 衝突判 FAIL、direct 不誤報 shadow error）
+        (home / ".codex" / ".tmp").mkdir(parents=True, exist_ok=True)
         (home / ".codex-conflict" / ".tmp").mkdir(parents=True)
         (home / ".codex-conflict" / "tmp").mkdir(parents=True)
         conflict_shadow = home / ".t3" / "userdata" / "providers" / "codex" / "codex_conflict" / "shadow"
         (conflict_shadow / ".tmp").mkdir(parents=True)
         (conflict_shadow / "tmp").mkdir(parents=True)
+        shared_conflict_shadow = home / ".t3" / "userdata" / "providers" / "codex" / "codex_shared_hit" / "shadow"
+        (shared_conflict_shadow / ".tmp").mkdir(parents=True)
+        main_custom_shadow = home / ".codex-main-shadow"
+        (main_custom_shadow / "plugins").mkdir(parents=True)
         (home / ".codex-anne" / "tmp").mkdir(parents=True)
         anne_shadow = home / ".t3" / "userdata" / "providers" / "codex" / "codex_isolated" / "shadow"
         (anne_shadow / "tmp").mkdir(parents=True)
         t3s.write_text(json.dumps({"providerInstances": {
-            "codex": {"driver": "codex", "enabled": True},
+            "codex": {"driver": "codex", "enabled": True, "config": {"shadowHomePath": "~/.codex-main-shadow"}},
             "codex_shared": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}},
+            "codex_shared_hit": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}},
             "codex_isolated": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
             "codex_direct": {"driver": "codex", "enabled": True, "config": {"homePath": "~/.codex-direct"}},
+            "codex_direct_shared": {"driver": "codex", "enabled": True, "config": {}},
             "codex_conflict": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-conflict"}},
             "codex_dup": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
             "codex_rel": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": ".codex-rel"}},
             "codex_off": {"driver": "codex", "enabled": False, "config": {"setupMode": "managed"}},
         }}), encoding="utf-8")
         iso_rows = {r["agent"]: r for r in check_t3_codex_shadow_isolation(home, ["codex"])}
-        check("T3 次要 Codex 隔離與衝突檢查：未設／重複／相對判 WARN、.tmp 重疊判 FAIL、direct 與無衝突 shadow（含 tmp）判 OK、主實例與停用不誤報",
-              set(iso_rows) == {"T3（codex_shared）", "T3（codex_isolated）", "T3（codex_direct）", "T3（codex_conflict）", "T3（codex_dup）", "T3（codex_rel）"}
+        check("T3 Codex 隔離與衝突檢查：主實例 shadowHomePath 與無 homePath overlay 衝突判 FAIL、direct 不誤報 shadow 錯誤、無衝突判 OK",
+              set(iso_rows) == {
+                  "T3（codex）", "T3（codex_shared）", "T3（codex_shared_hit）", "T3（codex_isolated）",
+                  "T3（codex_direct）", "T3（codex_direct_shared）", "T3（codex_conflict）", "T3（codex_dup）", "T3（codex_rel）",
+              }
+              and iso_rows["T3（codex）"]["status"] == FAIL
+              and "plugins" in iso_rows["T3（codex）"]["detail"]
               and iso_rows["T3（codex_shared）"]["status"] == WARN
+              and iso_rows["T3（codex_shared_hit）"]["status"] == FAIL
+              and ".tmp" in iso_rows["T3（codex_shared_hit）"]["detail"]
               and iso_rows["T3（codex_isolated）"]["status"] == OK
               and iso_rows["T3（codex_direct）"]["status"] == OK
               and "直接模式" in iso_rows["T3（codex_direct）"]["detail"]
+              and iso_rows["T3（codex_direct_shared）"]["status"] == WARN
+              and "CodexShadowHomeEntryConflictError" not in iso_rows["T3（codex_direct_shared）"]["detail"]
               and iso_rows["T3（codex_conflict）"]["status"] == FAIL
-              and ".tmp" in iso_rows["T3（codex_conflict）"]["detail"]
+              and "shadowHomePath" in iso_rows["T3（codex_conflict）"]["detail"]
+              and "codex login" in iso_rows["T3（codex_conflict）"]["detail"]
               and iso_rows["T3（codex_dup）"]["status"] == WARN
               and iso_rows["T3（codex_rel）"]["status"] == WARN)
+
+        # marketplace 暫時路徑巡檢：抓出 .t3/worktrees 與 TEMP，放行正常固定 repo 與內建 bundled-marketplaces
+        km_dir = home / ".claude" / "plugins"
+        km_dir.mkdir(parents=True, exist_ok=True)
+        (km_dir / "known_marketplaces.json").write_text(json.dumps({
+            "omnikit-b40609": {
+                "source": {"source": "directory", "path": r"C:\Users\user\.t3\worktrees\OmniKit\t3-abc"},
+                "installLocation": r"C:\Users\user\.t3\worktrees\OmniKit\t3-abc",
+            },
+        }), encoding="utf-8")
+        (home / ".codex" / "config.toml").write_text(
+            '[marketplaces.openai-bundled]\nsource_type = "local"\n'
+            "source = '\\\\?\\C:\\Users\\user\\.codex\\.tmp\\bundled-marketplaces\\openai-bundled'\n\n"
+            '[marketplaces.temp-bad]\nsource_type = "local"\n'
+            f'source = {json.dumps(str(base / "ephemeral-mkt"))}\n',
+            encoding="utf-8",
+        )
+        ep_bad = check_ephemeral_marketplaces(home, ["claude-code", "codex"], [home / ".claude"], [home / ".codex"])
+        (km_dir / "known_marketplaces.json").write_text(json.dumps({
+            "omnikit-b40609": {
+                "source": {"source": "directory", "path": r"C:\Users\user\Desktop\OmniKit"},
+                "installLocation": r"C:\Users\user\Desktop\OmniKit",
+            },
+        }), encoding="utf-8")
+        (home / ".codex" / "config.toml").write_text(
+            '[marketplaces.openai-bundled]\nsource_type = "local"\n'
+            "source = '\\\\?\\C:\\Users\\user\\.codex\\.tmp\\bundled-marketplaces\\openai-bundled'\n\n"
+            '[marketplaces.omnikit-b40609]\nsource_type = "local"\n'
+            "source = 'C:\\Users\\user\\Desktop\\OmniKit'\n",
+            encoding="utf-8",
+        )
+        ep_ok = check_ephemeral_marketplaces(home, ["claude-code", "codex"], [home / ".claude"], [home / ".codex"])
+        check("marketplace 暫時路徑檢查：worktree／TEMP 判 WARN，固定路徑與內建 bundled-marketplaces 判 OK",
+              len(ep_bad) == 1 and ep_bad[0]["status"] == WARN
+              and "omnikit-b40609" in ep_bad[0]["detail"] and "temp-bad" in ep_bad[0]["detail"]
+              and len(ep_ok) == 1 and ep_ok[0]["status"] == OK)
 
     failed = [n for n, ok in checks if not ok]
     for name, ok in checks:

@@ -840,6 +840,122 @@ def set_codex_approval_mode_toml(txt: str, name: str, mode: str | None) -> str:
     return res
 
 
+def _parse_toml_table_path(line: str) -> tuple[str, ...] | None:
+    """用 tomllib 解析單行 TOML table header（如 [plugins."a@b"]），回傳鍵路徑 tuple；非合法 header 回傳 None。"""
+    s = line.lstrip()
+    if not s.startswith("["):
+        return None
+    try:
+        parsed = tomllib.loads(s + "\n")
+    except tomllib.TOMLDecodeError:
+        return None
+    path: list[str] = []
+    cur: object = parsed
+    while True:
+        if isinstance(cur, dict) and len(cur) == 1:
+            k, v = next(iter(cur.items()))
+            path.append(str(k))
+            cur = v
+        elif isinstance(cur, list) and len(cur) == 1 and isinstance(cur[0], dict):
+            cur = cur[0]
+        else:
+            break
+    return tuple(path) if path else None
+
+
+def _toml_has_table_prefix(doc: dict, prefix: tuple[str, ...]) -> bool:
+    cur: object = doc
+    for seg in prefix:
+        if isinstance(cur, dict) and seg in cur:
+            cur = cur[seg]
+        else:
+            return False
+    return True
+
+
+def remove_codex_toml_tables(txt: str, targets: list[tuple[str, ...]]) -> tuple[str, list[str]]:
+    """以純文字安全移除 Codex config.toml 中指定的 table 區段（含其子表），寫回前以 tomllib 強制驗證。"""
+    if not txt.strip() or not targets:
+        return txt, []
+    try:
+        doc = tomllib.loads(txt)
+    except tomllib.TOMLDecodeError:
+        return txt, []
+    present = [t for t in targets if _toml_has_table_prefix(doc, t)]
+    if not present:
+        return txt, []
+
+    lines = txt.splitlines()
+    out: list[str] = []
+    removed: list[str] = []
+    skipping = False
+    ml_delim: str | None = None
+    for line in lines:
+        if ml_delim is None:
+            tpath = _parse_toml_table_path(line)
+            if tpath is not None:
+                matched = next((t for t in present if tpath[:len(t)] == t), None)
+                if matched is not None:
+                    skipping = True
+                    label = ".".join(matched)
+                    if label not in removed:
+                        removed.append(label)
+                    continue
+                skipping = False
+        if not skipping:
+            out.append(line)
+        # 追蹤多行字串開關（""" 或 '''），避免把多行字串內部以 [ 開頭的行誤判為 table header
+        scan = line
+        i = 0
+        while i < len(scan):
+            if ml_delim is not None:
+                if scan[i:i + 3] == ml_delim and (ml_delim == "'''" or (i == 0 or scan[i - 1] != "\\")):
+                    ml_delim = None
+                    i += 3
+                    continue
+                i += 1
+                continue
+            ch = scan[i]
+            if ch == "#":
+                break
+            if scan[i:i + 3] in ('"""', "'''"):
+                ml_delim = scan[i:i + 3]
+                i += 3
+                continue
+            if ch in ('"', "'"):
+                q = ch
+                i += 1
+                while i < len(scan):
+                    if scan[i] == "\\" and q == '"':
+                        i += 2
+                        continue
+                    if scan[i] == q:
+                        i += 1
+                        break
+                    i += 1
+                continue
+            i += 1
+
+    if not removed:
+        return txt, []
+    # 收斂因移除區段遺留的連續多餘空行
+    cleaned: list[str] = []
+    blank_run = 0
+    for ln in out:
+        if not ln.strip():
+            blank_run += 1
+            if blank_run <= 2:
+                cleaned.append(ln)
+        else:
+            blank_run = 0
+            cleaned.append(ln)
+    while cleaned and not cleaned[0].strip():
+        cleaned.pop(0)
+    res = "\n".join(cleaned) + ("\n" if cleaned and (txt.endswith("\n") or cleaned) else "")
+    tomllib.loads(res)  # 強制驗證移除後仍為合法 TOML
+    return res, removed
+
+
 def codex_cli_cmd(env: Env) -> list[str] | None:
     """解析 Codex CLI 啟動指令：Windows npm 安裝的 codex.cmd 經過 cmd.exe 會展開參數裡的 %APPDATA%，
     直接改用 [node, codex.js] 呼叫可完整保留字面參數並避免 sync --check 誤報差異。"""
@@ -873,13 +989,14 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                 opts.pop("default_tools_approval_mode", None)
         wanted[name] = {"command": s["command"], "args": list(s.get("args") or []), **opts}
 
-    shadow_shared = homes.t3_codex_shadow_shared_keys(env.home)
+    shadow_shared = homes.t3_codex_shadow_shared_keys(env.home, environ=env.environ)
     codex_cmd = codex_cli_cmd(env)
     for cdir in codex_dirs:
         cenv = {"CODEX_HOME": str(cdir)}
         cfg_path = cdir / "config.toml"
         is_shadow_shared = os.path.normcase(str(homes.canonical(cdir))) in shadow_shared
-        if codex_cmd and not is_shadow_shared:
+        if codex_cmd:
+            before_top = homes.t3_codex_top_entries(cdir) if is_shadow_shared else set()
             rc_l, out_l, _ = _run_cli(env, [*codex_cmd, "mcp", "list", "--json"], cenv)
             parsed_l = parse_json_output(out_l) if rc_l == 0 else None
             cur = {item["name"]: item for item in parsed_l if isinstance(item, dict) and "name" in item} if isinstance(parsed_l, list) else {}
@@ -896,6 +1013,13 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                     diffs.append(f"移除已下架 Codex MCP：{name} @ {cdir}")
                     if not check_only:
                         _run_cli(env, [*codex_cmd, "mcp", "remove", name], cenv)
+            if is_shadow_shared and not check_only:
+                unexpected = homes.t3_codex_unexpected_shadow_entries(before_top, homes.t3_codex_top_entries(cdir))
+                if unexpected:
+                    diffs.append(
+                        f"警告：Codex（{cdir}）為 T3 authOverlay shadow 共用目錄，執行 codex mcp 後新增頂層項目 "
+                        f"{', '.join(unexpected)}，請檢查是否與 shadow 重疊"
+                    )
             # 對帳並就地更新／撤回 default_tools_approval_mode（經 tomllib 驗證）
             if cfg_path.is_file():
                 txt, nl = codex_hooks.read(cfg_path)
@@ -1262,7 +1386,7 @@ def disconnect(env: Env) -> list[str]:
                 if "codex" in pspec_d:
                     curated_codex_plugins.append(pid_d)
 
-    shadow_shared = homes.t3_codex_shadow_shared_keys(env.home)
+    shadow_shared = homes.t3_codex_shadow_shared_keys(env.home, environ=env.environ)
     for d in [*claude_dirs, *codex_dirs, env.home / ".agents"]:
         sdir = d / "skills"
         if sdir.is_dir():
@@ -1279,12 +1403,46 @@ def disconnect(env: Env) -> list[str]:
                     codex_hooks.write(cfg_p, cleaned, nl)
             codex_cmd = codex_cli_cmd(env)
             is_shadow_shared = os.path.normcase(str(homes.canonical(d))) in shadow_shared
-            if codex_cmd and d.is_dir() and not is_shadow_shared:
+            if codex_cmd and d.is_dir():
+                before_top = homes.t3_codex_top_entries(d) if is_shadow_shared else set()
                 for name in set(servers) | retired_mcp:
                     _run_cli(env, [*codex_cmd, "mcp", "remove", name], {"CODEX_HOME": str(d)})
-                for cpid in curated_codex_plugins:
-                    _run_cli(env, [*codex_cmd, "plugin", "remove", cpid], {"CODEX_HOME": str(d)})
-                _run_cli(env, [*codex_cmd, "plugin", "marketplace", "remove", curated_mkt], {"CODEX_HOME": str(d)})
+                if is_shadow_shared:
+                    unexpected = homes.t3_codex_unexpected_shadow_entries(before_top, homes.t3_codex_top_entries(d))
+                    if unexpected:
+                        lines.append(
+                            f"警告：Codex（{d.name}）為 T3 shadow 共用目錄，執行 codex mcp remove 後新增頂層項目："
+                            f"{', '.join(unexpected)}（請檢查是否與 shadow 重疊）"
+                        )
+                else:
+                    for cpid in curated_codex_plugins:
+                        _run_cli(env, [*codex_cmd, "plugin", "remove", cpid], {"CODEX_HOME": str(d)})
+                    _run_cli(env, [*codex_cmd, "plugin", "marketplace", "remove", curated_mkt], {"CODEX_HOME": str(d)})
+            if is_shadow_shared and d.is_dir():
+                # T3 authOverlay shadow 共用目錄不可跑 codex plugin CLI（會建立 .tmp 撞壞 shadow），
+                # 改以純文字 TOML 安全移除 OmniKit 外掛與 marketplace 區段，並明確回報快取殘留。
+                removed_tbls: list[str] = []
+                if cfg_p.is_file():
+                    txt_s, nl_s = codex_hooks.read(cfg_p)
+                    targets_s: list[tuple[str, ...]] = [("plugins", cpid) for cpid in curated_codex_plugins]
+                    targets_s.append(("marketplaces", curated_mkt))
+                    new_txt_s, removed_tbls = remove_codex_toml_tables(txt_s, targets_s)
+                    if removed_tbls and new_txt_s != txt_s:
+                        codex_hooks.write(cfg_p, new_txt_s, nl_s)
+                        lines.append(
+                            f"已離線移除 Codex（{d.name}，T3 shadow 共用目錄）config.toml 區段："
+                            f"{', '.join(removed_tbls)}（已略過 codex plugin CLI 避免建立 .tmp 衝突）"
+                        )
+                cache_dir = d / "plugins" / "cache" / curated_mkt
+                if cache_dir.exists():
+                    lines.append(
+                        f"提醒：Codex（{d.name}，T3 shadow 共用目錄）略過 codex plugin CLI，外掛快取目錄仍保留：{cache_dir}"
+                        "（如需徹底清空請手動刪除該目錄，切勿以 CODEX_HOME 指向該目錄執行 codex plugin）"
+                    )
+                elif not removed_tbls and (curated_codex_plugins or curated_mkt):
+                    lines.append(
+                        f"Codex（{d.name}，T3 shadow 共用目錄）已略過 codex plugin CLI（config.toml 與快取均無 {curated_mkt} 殘留）"
+                    )
 
     claude_exe = env.which("claude")
     if claude_exe or env.runner is not None:
@@ -1427,16 +1585,39 @@ def selftest() -> int:
         (repo / "data" / "mcp").mkdir(parents=True)
         (repo / "data" / "mcp" / "servers.yaml").write_text(
             "servers:\n  devtools:\n    command: cmd\n    args: [/c, echo, hi]\n    targets: [claude, codex, antigravity]\n"
-            "    options:\n      codex:\n        default_tools_approval_mode: approve\n",
+            "    options:\n      codex:\n        default_tools_approval_mode: approve\n"
+            "retired:\n  - retired_old\n",
             encoding="utf-8",
         )
+        (repo / "data" / "omnikit.yaml").write_text("marketplace: omnikit-b40609\n", encoding="utf-8")
+        (repo / "data" / "tools").mkdir(parents=True)
+        (repo / "data" / "tools" / "frontend-design.yaml").write_text(
+            "id: frontend-design\nplugin:\n  name: frontend-design\n  codex: true\n",
+            encoding="utf-8",
+        )
+        # 在 T3 shadow 共用目錄預先放入區塊外的過期 devtools、退役 retired_old、omnikit-legacy，以及 plugin/marketplace 與快取殘留
+        (home / ".codex-shadow" / "config.toml").write_text(
+            '[mcp_servers.devtools]\ncommand = "OLD"\nargs = ["stale"]\n\n'
+            '[mcp_servers.retired_old]\ncommand = "old-bin"\nargs = []\n\n'
+            '[mcp_servers.omnikit-legacy]\ncommand = "legacy-bin"\nargs = []\n\n'
+            '[marketplaces.omnikit-b40609]\nsource_type = "local"\nsource = "C:\\\\repo"\n\n'
+            '[plugins."frontend-design@omnikit-b40609"]\nenabled = true\n',
+            encoding="utf-8",
+        )
+        (home / ".codex-shadow" / "plugins" / "cache" / "omnikit-b40609").mkdir(parents=True)
         edition.set_edition(state, "dev")
         edition.record(state, "devtools", True)
 
         cli_calls = []
-        codex_cli_homes: list[str] = []
+        codex_cli_calls: list[tuple[str, list[str]]] = []
         installed_plugins: dict[str, dict] = {}
-        codex_mcps: dict[str, dict] = {}
+        codex_mcps: dict[str, dict] = {
+            str(homes.canonical(home / ".codex-shadow")): {
+                "devtools": {"command": "OLD", "args": ["stale"]},
+                "retired_old": {"command": "old-bin", "args": []},
+                "omnikit-legacy": {"command": "legacy-bin", "args": []},
+            },
+        }
 
         def fake_runner(cmd, env_map):
             has_ccd = "CLAUDE_CONFIG_DIR" in env_map
@@ -1465,8 +1646,8 @@ def selftest() -> int:
                     installed_plugins.pop(cdir, None)
                     return 0, "", ""
             if cmd[0] == "codex":
-                ch = env_map.get("CODEX_HOME") or str(home / ".codex")
-                codex_cli_homes.append(os.path.normcase(str(homes.canonical(Path(ch)))))
+                ch = str(homes.canonical(Path(env_map.get("CODEX_HOME") or str(home / ".codex"))))
+                codex_cli_calls.append((os.path.normcase(ch), list(cmd[1:])))
                 if cmd[1:3] == ["mcp", "list"]:
                     items = [{"name": k, "enabled": True, "transport": v} for k, v in codex_mcps.get(ch, {}).items()]
                     return 0, json.dumps(items), ""
@@ -1476,17 +1657,28 @@ def selftest() -> int:
                     codex_mcps.setdefault(ch, {})[name] = {"command": cmd[idx + 1], "args": cmd[idx + 2:]}
                     toml_p = Path(ch) / "config.toml"
                     prev = toml_p.read_text("utf-8") if toml_p.is_file() else ""
-                    if f"[mcp_servers.{name}]" not in prev:
-                        toml_p.write_text(prev + f'\n[mcp_servers.{name}]\ncommand = "{cmd[idx + 1]}"\n', encoding="utf-8")
+                    prev_clean, _ = remove_codex_toml_tables(prev, [("mcp_servers", name)])
+                    toml_p.write_text(
+                        prev_clean + f'\n[mcp_servers.{name}]\ncommand = {json.dumps(cmd[idx + 1])}\nargs = {json.dumps(cmd[idx + 2:])}\n',
+                        encoding="utf-8",
+                    )
                     return 0, "", ""
                 if cmd[1:3] == ["mcp", "remove"]:
-                    codex_mcps.get(ch, {}).pop(cmd[3], None)
+                    name = cmd[3]
+                    codex_mcps.get(ch, {}).pop(name, None)
+                    toml_p = Path(ch) / "config.toml"
+                    if toml_p.is_file():
+                        prev = toml_p.read_text("utf-8")
+                        cleaned_m, _ = remove_codex_toml_tables(prev, [("mcp_servers", name)])
+                        toml_p.write_text(cleaned_m, encoding="utf-8")
                     return 0, "", ""
             return 0, "", ""
 
         # 故意在父環境放 CLAUDE_CONFIG_DIR 指向 kai，驗證 B1 對 ~/.claude 會移除該變數而非設空字串
         env = Env(home=home, repo=repo, state=state, which=lambda n: n if n in ("claude", "codex", "agy") else None,
                   runner=fake_runner, environ={"CLAUDE_CONFIG_DIR": str(home / ".claude-kai")})
+        # 先對 shadow 共用目錄跑 check_only，確認能抓出區塊外過期 devtools、retired_old、omnikit-legacy 三項差異
+        pre_shadow_diffs = sync_codex_mcp_and_hooks(env, [home / ".codex-shadow"], *load_mcp_manifest_full(repo), check_only=True)
         rc, _ = run_sync(env, profile="default", agents_override=["claude-code", "codex", "antigravity"], take_over=True)
         check("connect 同步三家成功且未產生雜湊帳本 agents.json 或 .omnikit.json",
               rc == 0 and not (state / "agents.json").exists() and not list(home.rglob(LEGACY_MARKER)))
@@ -1501,12 +1693,20 @@ def selftest() -> int:
         codex_cfg = tomllib.loads((home / ".codex" / "config.toml").read_text("utf-8"))
         shadow_cfg = tomllib.loads((home / ".codex-shadow" / "config.toml").read_text("utf-8"))
         shadow_norm = os.path.normcase(str(homes.canonical(home / ".codex-shadow")))
+        shadow_calls = [args for hnorm, args in codex_cli_calls if hnorm == shadow_norm]
+        post_shadow_diffs = sync_codex_mcp_and_hooks(env, [home / ".codex-shadow"], *load_mcp_manifest_full(repo), check_only=True)
         check("B6 Codex：skills junction 與 MCP CLI 就位，且 default_tools_approval_mode 合法寫入 TOML",
               is_link(home / ".codex" / "skills" / "omnikit-handoff")
               and codex_cfg["mcp_servers"]["devtools"].get("default_tools_approval_mode") == "approve")
-        check("T3 authOverlay shadow 共用目錄不啟動 codex CLI，改由離線純文字 TOML 安全同步 MCP",
-              shadow_norm not in codex_cli_homes
-              and shadow_cfg["mcp_servers"]["devtools"].get("default_tools_approval_mode") == "approve")
+        check("T3 authOverlay shadow 共用目錄對帳不退步：codex mcp 更新過期 devtools 並清除 retired_old／omnikit-legacy，--check 零假綠燈且絕不呼叫 codex plugin",
+              len(pre_shadow_diffs) >= 3
+              and post_shadow_diffs == []
+              and shadow_cfg["mcp_servers"]["devtools"].get("command") == "cmd"
+              and shadow_cfg["mcp_servers"]["devtools"].get("default_tools_approval_mode") == "approve"
+              and "retired_old" not in shadow_cfg.get("mcp_servers", {})
+              and "omnikit-legacy" not in shadow_cfg.get("mcp_servers", {})
+              and any(a[:1] == ["mcp"] for a in shadow_calls)
+              and not any(a[:1] == ["plugin"] for a in shadow_calls))
 
         # 測試撤回與重開個人免問核准時，B6 能乾淨移除 default_tools_approval_mode 且不產生重複鍵
         approvals_cmd(env, revoke=["devtools"])
@@ -1564,16 +1764,25 @@ def selftest() -> int:
         )
 
         # disconnect 乾淨移除，.claude-kai 鏡像連結移除且 ~/.claude 使用者自己的 skill 本尊完好無損
-        codex_cli_homes.clear()
-        disconnect(env)
-        check("disconnect：移除所有 OmniKit 連結、鏡像連結與薄 plugin，~/.claude 使用者自訂 skill 本尊完好保留，且不對 T3 shadow 目錄啟動 codex CLI",
+        codex_cli_calls.clear()
+        disc_lines = disconnect(env)
+        shadow_disc_calls = [args for hnorm, args in codex_cli_calls if hnorm == shadow_norm]
+        shadow_after_disc = tomllib.loads((home / ".codex-shadow" / "config.toml").read_text("utf-8"))
+        check("disconnect：移除所有 OmniKit 連結、鏡像連結與薄 plugin，~/.claude 使用者自訂 skill 本尊完好保留",
               not is_link(home / ".claude" / "skills" / "omnikit-handoff")
               and not is_link(home / ".claude-kai" / "skills" / "my-own-skill")
               and not is_link(home / ".codex" / "skills" / "omnikit-handoff")
               and not (agy_inst / "config" / "plugins" / "omnikit").exists()
               and not (state / "claude-marketplace").exists()
-              and (home / ".claude" / "skills" / "my-own-skill" / "SKILL.md").is_file()
-              and shadow_norm not in codex_cli_homes)
+              and (home / ".claude" / "skills" / "my-own-skill" / "SKILL.md").is_file())
+        check("disconnect 對 T3 shadow 共用目錄照常跑 codex mcp remove、不跑 codex plugin、離線清除 config.toml 外掛／marketplace 並明確回報快取殘留",
+              any(a[:2] == ["mcp", "remove"] for a in shadow_disc_calls)
+              and not any(a[:1] == ["plugin"] for a in shadow_disc_calls)
+              and "omnikit-b40609" not in shadow_after_disc.get("marketplaces", {})
+              and "frontend-design@omnikit-b40609" not in shadow_after_disc.get("plugins", {})
+              and "devtools" not in shadow_after_disc.get("mcp_servers", {})
+              and any("已離線移除" in ln and ".codex-shadow" in ln for ln in disc_lines)
+              and any("快取目錄仍保留" in ln and "omnikit-b40609" in ln for ln in disc_lines))
 
         # Windows npm shim：codex.cmd 應繞過 cmd.exe 直接改用 [node, codex.js]，避免 %APPDATA% 被展開
         if os.name == "nt":
