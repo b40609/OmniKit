@@ -227,38 +227,37 @@ def norm_source(s):
     if URL_SCHEME.match(s):
         if any(ch.isspace() for ch in s):
             raise ValueError("網址裡有空白")
+        if PCT_BAD.search(s):
+            raise ValueError("網址含無效百分比編碼")
+        try:
+            s_decoded = urllib.parse.unquote(s, errors="strict")
+        except UnicodeDecodeError:
+            raise ValueError("網址含非 UTF-8 百分比編碼") from None
+        if any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs") for ch in s_decoded):
+            raise ValueError("網址解碼後含控制字元")
         u = urllib.parse.urlsplit(s)
         port = u.port   # 連接埠不是數字也丟 ValueError
         scheme = u.scheme.lower()
         raw_host = u.hostname or ""
-        if PCT_BAD.search(u.netloc):
-            raise ValueError("網址主機段含無效百分比編碼")
-        try:
-            host_decoded = urllib.parse.unquote(raw_host, errors="strict")
-        except UnicodeDecodeError:
-            raise ValueError("主機名稱含無效百分比編碼") from None
+        host_decoded = urllib.parse.unquote(raw_host, errors="strict")
         ipv6 = ":" in raw_host and "[" in u.netloc
-        if scheme == "file":
-            if not raw_host:
-                host = ""
-            elif ipv6:
-                raise ValueError("file 網址不支援 IPv6 主機")
-            else:
-                checked = _check_domain_host(host_decoded)
-                host = "" if checked == "localhost" else checked
+        if scheme == "file" and not raw_host:
+            host = ""
         elif ipv6:
-            if not host_decoded or _bad_chars(host_decoded):
+            raw_addr, raw_sep, _ = raw_host.lower().partition("%25")
+            if "%" in raw_addr or not host_decoded or _bad_chars(host_decoded):
                 raise ValueError("IPv6 主機名稱缺漏或含非法字元")
             addr_part, sep, zone = host_decoded.partition("%")
             canon_ip = str(ipaddress.IPv6Address(addr_part))
-            if sep:
+            if sep or raw_sep:
                 if not zone or not ZONE_OK.fullmatch(zone):
                     raise ValueError("IPv6 zone id 不合法")
-                host = f"{canon_ip}%{zone.lower()}"
+                host = f"{canon_ip}%25{zone.lower()}"
             else:
                 host = canon_ip
         else:
-            host = _check_domain_host(host_decoded)
+            checked = _check_domain_host(host_decoded)
+            host = "" if (scheme == "file" and checked == "localhost") else checked
         netloc = f"[{host}]" if ipv6 else host
         if port is not None and port != DEFAULT_PORTS.get(scheme):
             netloc += f":{port}"
