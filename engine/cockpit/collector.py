@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 13  # v13 起全鏈路嚴格 O(N)（預索引 URI + 連續空白單次跳躍）、跨平台封鎖黏著 / 與 \ 前綴，且路徑中段 ：！？*|<> 僅於 .done 後斷開防 fail-open
+TAG_CACHE_VERSION = 14  # v14 起補齊 POSIX 分隔符後絕對路徑（,/;/<br>/括號）、統一 .done 停點消滅斜線預掃與 md title 平方退化，並封鎖中段硬停緊貼尾段外洩
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1039,12 +1039,12 @@ _BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]+)`")
 _DQUOTE_SPAN_RE = re.compile(r'"([^\s"\r\n][^"\r\n，。；、：]*\.done)"', re.IGNORECASE)
 _ANGLE_SPAN_RE = re.compile(r"<([^\s<>\r\n][^<>\r\n]*\.done)>", re.IGNORECASE)
 # 確定性 O(N) 裸路徑詞法掃描器（預索引 URI + 單向消費、零回溯：每段起點一旦命中必整段抹除，絕不回退較短前綴或外洩尾段）
-# 硬停字元收斂為換行、反引號、雙引號與中文句間斷句標點（：！？*|<> 皆移至 .done 後才斷開，杜絕路徑中段截斷外洩）
+# 硬停字元收斂為換行、反引號、雙引號與中文句間斷句標點（若硬停前尚未出現 .done，會一併吞除緊黏後方的非空白尾段防外洩）
 _HARD_STOP_CHARS = frozenset("\r\n`\"，。；、")
 _URI_STOP_CHARS = frozenset(" \t\r\n)\"`'<>|，。；、：！？（）「」『』【】*")
 _DONE_AFTER_STOP_CHARS = frozenset(")]}>([{,;'\"!*，。；、：！？（）「」『』【】|<>")
 _PUNCT_AFTER_DOT_OR_Q = frozenset(" \t\r\n,;:)]}>\"'`，。；、：！？（）「」『』【】|<>*")
-_POSIX_LB_CHARS = frozenset(" \t\r\n([<\"'=：，。；、！？（【「『'|*")
+_POSIX_LB_CHARS = frozenset(" \t\r\n([<{,;)]}\"'=：，。；、！？（【「『）】」』|*`")
 _SCHEME_PREV_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
 _WIN_PREV_FORBID = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\\/.?")
 _BRACKET_OPEN_TO_CLOSE: dict[str, str] = {
@@ -1052,7 +1052,7 @@ _BRACKET_OPEN_TO_CLOSE: dict[str, str] = {
 }
 _BRACKET_CLOSE_TO_OPEN: dict[str, str] = {v: k for k, v in _BRACKET_OPEN_TO_CLOSE.items()}
 _OUTER_CLOSE_FOLLOW_CHARS = frozenset(" \t\r\n,;:.!?)]}）】」』`\"<>|，。；、：！？*")
-_WORD_SEP_CHARS = frozenset(" \t\r\n,;|<>\"'`，。；、()[]{}（）【】「」『』")
+_WORD_SEP_CHARS = frozenset(" \t\r\n,;|<>\"'`，。；、：!！？*()[]{}（）【】「」『』")
 # 純相對 token 切分：保留括號、撇號與 ：！？*，避免把 M1：final.done、report（v2）.done、O'Brien.done 或 missing(1)final.done 切碎
 _RAW_TOKEN_SPLIT_RE = re.compile(r"[\s,;|<>\"`，。；、]+")
 _OUTER_DELIM_PAIRS: tuple[tuple[str, str], ...] = (
@@ -1239,6 +1239,16 @@ def _verify_deliverable_ref(deliver_ref: str, project_path: Path | None = None) 
     return _is_existing_abs_file(ref)
 
 
+def _strip_md_link_title(raw: str) -> str:
+    """嚴格 O(N) 剝除 Markdown 連結末尾可選的引號標題（如 `path "title"`），杜絕大量空白觸發正則平方回溯。"""
+    s = raw.strip()
+    if len(s) >= 3 and s.endswith('"'):
+        open_q = s.rfind('"', 0, len(s) - 1)
+        if open_q > 0 and s[open_q - 1].isspace():
+            return s[:open_q].rstrip()
+    return s
+
+
 def _extract_and_strip_md_links(text: str) -> tuple[list[str], str]:
     """嚴格 O(N) 單向掃描 Markdown 連結 `](...)`（支援尖括號 `<...>` 與一層平衡括號如 `Program Files (x86)`），
     回傳 (targets, stripped_text)，杜絕大量未閉合 `](` 觸發平方回溯。"""
@@ -1293,8 +1303,7 @@ def _extract_and_strip_md_links(text: str) -> tuple[list[str], str]:
                 break
             j += 1
         if closed != -1:
-            raw = text[start:closed].strip()
-            raw = re.sub(r'\s+"[^"]*"\s*$', "", raw).strip()
+            raw = _strip_md_link_title(text[start:closed])
             if raw:
                 targets.append(raw)
             out.append(text[pos:idx])
@@ -1368,6 +1377,9 @@ def _is_posix_lb(line: str, idx: int) -> bool:
     prev = line[idx - 1]
     if prev in _POSIX_LB_CHARS:
         return True
+    if prev == ">":
+        # 允許 HTML 標籤後如 <br>/abs，排除箭頭 ->/ 與 =>/
+        return idx < 2 or line[idx - 2] not in ("-", "=")
     if prev == ":":
         # 允許行首 :\、非 ASCII/非字母冒號（路徑:\）與多字母標籤冒號（path:\），排除單字母磁碟機 C:\
         if idx == 1:
@@ -1377,6 +1389,27 @@ def _is_posix_lb(line: str, idx: int) -> bool:
             return True
         return idx >= 3 and line[idx - 3].isascii() and line[idx - 3].isalpha()
     return False
+
+
+def _done_stop_next_idx(line: str, j: int, span_start: int) -> int | None:
+    """若位置 j 剛結束 .done 且此處為合法停止邊界，回傳 j；
+    若為連續 ./? 續接（如 .done..bak）回傳跳過後的下一個索引（> j，不停）；否則回傳 None。"""
+    if j < span_start + 5 or line[j - 5 : j].lower() != ".done":
+        return None
+    n = len(line)
+    c = line[j]
+    if c in _DONE_AFTER_STOP_CHARS:
+        return j
+    if c == ":" and (j + 1 == n or line[j + 1] in _PUNCT_AFTER_DOT_OR_Q or not line[j + 1].isascii()):
+        return j
+    if c in ".?":
+        m = j + 1
+        while m < n and line[m] == c:
+            m += 1
+        if m == n or line[m] in _PUNCT_AFTER_DOT_OR_Q:
+            return j
+        return m
+    return None
 
 
 def _index_uri_starts(line: str) -> dict[int, tuple[str, int]]:
@@ -1544,9 +1577,14 @@ def _scan_bare_paths(
                     w_end < n
                     and not line[w_end].isspace()
                     and line[w_end] not in _WORD_SEP_CHARS
-                    and line[w_end] not in "：！？*"
                     and w_end not in uri_starts
                 ):
+                    stop_res = _done_stop_next_idx(line, w_end, word_start)
+                    if stop_res == w_end:
+                        break
+                    if stop_res is not None:
+                        w_end = stop_res
+                        continue
                     w_end += 1
                 full_word = line[word_start:w_end]
                 if i == word_start or not line[i - 1].isalnum():
@@ -1585,7 +1623,7 @@ def _scan_bare_paths(
                 if open_before[op] > 0:
                     open_before[op] -= 1
             i += 1
-            if ch.isspace() or ch in _WORD_SEP_CHARS:
+            if ch.isspace() or ch in _WORD_SEP_CHARS or ch == ":":
                 word_start = i
                 word_out_idx = len(out)
             continue
@@ -1617,24 +1655,19 @@ def _scan_bare_paths(
             word_out_idx = len(out)
             continue
         local_depth: dict[str, int] = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
+        hard_stopped_ch = ""
         while j < n:
             c = line[j]
             if c in _HARD_STOP_CHARS:
+                hard_stopped_ch = c
                 break
+            stop_res = _done_stop_next_idx(line, j, span_start)
+            if stop_res == j:
+                break
+            if stop_res is not None:
+                j = stop_res
+                continue
             just_done = j >= span_start + 5 and line[j - 5 : j].lower() == ".done"
-            if just_done:
-                if c in _DONE_AFTER_STOP_CHARS:
-                    break
-                if c == ":" and (j + 1 == n or line[j + 1] in _PUNCT_AFTER_DOT_OR_Q or not line[j + 1].isascii()):
-                    break
-                if c in ".?":
-                    m = j + 1
-                    while m < n and line[m] == c:
-                        m += 1
-                    if m == n or line[m] in _PUNCT_AFTER_DOT_OR_Q:
-                        break
-                    j = m
-                    continue
             if c.isspace():
                 k = j + 1
                 while k < n and line[k].isspace():
@@ -1655,9 +1688,24 @@ def _scan_bare_paths(
                 op = _BRACKET_CLOSE_TO_OPEN[c]
                 if local_depth[op] > 0:
                     local_depth[op] -= 1
-                elif open_before[op] > 0 and (j + 1 == n or line[j + 1] in _OUTER_CLOSE_FOLLOW_CHARS):
+                elif open_before[op] > 0 and (
+                    j + 1 == n
+                    or line[j + 1] in _OUTER_CLOSE_FOLLOW_CHARS
+                    or _match_bare_start(line, j + 1, uri_starts) is not None
+                ):
                     break
             j += 1
+        if hard_stopped_ch and hard_stopped_ch not in "\r\n" and ".done" not in line[span_start:j].lower():
+            # 路徑中段硬停且前面尚無 .done：一併吞除緊黏後方的非空白尾段（遇空白／換行／外層閉括號／新起點即停）並判無效，
+            # 杜絕 <R>\M1 驗收，final.done 偷切尾段，同時保護「見 <R>\docs，另外 ok.done」
+            j += 1
+            while j < n and not line[j].isspace() and line[j] not in "\r\n":
+                if _match_bare_start(line, j, uri_starts) is not None:
+                    break
+                if line[j] in _BRACKET_CLOSE_TO_OPEN and open_before[_BRACKET_CLOSE_TO_OPEN[line[j]]] > 0:
+                    break
+                j += 1
+            kind = "invalid"
         if kind == "valid":
             span = line[span_start:j]
             pos = span.lower().rfind(".done")
