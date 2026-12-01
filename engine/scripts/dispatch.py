@@ -3538,7 +3538,11 @@ def main(argv=None):
             rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data))
             refreshed = None
             if args.refresh_agy:
-                refreshed = account_pool.refresh_agy_usage(state, account_pool.agy_cli_target(rows, mine))
+                target = account_pool.agy_cli_target(rows, mine)
+                if target is None:  # 零錯帳：沒綁定就報錯，絕不寫進任何實例
+                    print(account_pool.AGY_CLI_UNBOUND, file=sys.stderr)
+                    return 2
+                refreshed = account_pool.refresh_agy_usage(state, target)
             view = account_pool.quota_view_data(state, pol, mine, rows)
             if refreshed is not None:
                 view["refreshed_agy"] = refreshed

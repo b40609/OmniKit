@@ -174,6 +174,9 @@ def registry(t3, mine, terms, now=None):
             r["problems"].append("T3 裡停用")
         if scope not in SCOPES:
             r["problems"].append(f"usage_scope 要是 {list(SCOPES)} 之一：{scope}")
+        if driver == "antigravity" and iid in reg and spec.get("owner") != "self":
+            # P1-C3（2026-12-01 盲審定案）：Antigravity 一定要逐帳號登記本人持有，缺填或不是本人都拒用
+            r["problems"].append(f"Antigravity 實例沒有登記 owner: self（目前 {spec.get('owner')!r}）；補登記本人持有前一律拒用")
         r["auto"] = can_auto(r, "auto_dispatch", now=now)
         rows.append(r)
     return rows
@@ -193,6 +196,9 @@ def can_auto(row, what="auto_dispatch", now=None):
         return False, "T3 裡停用"
     if row["registered"] and row["owner"] not in (None, "self"):
         return False, f"帳號不是本人的（owner: {row['owner']}）；三家條款都禁止把帳號給別人用"
+    if row["driver"] == "antigravity" and row.get("owner") != "self":
+        # P1-C3：Antigravity 不接受「沒寫就當本人」；缺填 owner 一樣拒用，避免把別人的帳號排進派工
+        return False, f"Antigravity 實例沒有登記 owner: self（目前 {row.get('owner')!r}）；本人持有確認前拒用"
     perm = row["terms"].get(what, "needs_ack")
     if perm == "forbidden":
         return False, f"規約不允許（{row['driver']} {row['auth_mode']}：{what} forbidden）"
@@ -578,13 +584,15 @@ def selftest():
           "cl_a": {"driver": "claudeAgent", "label": "A", "enabled": True, "auth_mode": None},
           "cl_off": {"driver": "claudeAgent", "label": "Off", "enabled": False, "auth_mode": None},
           "grok": {"driver": "grok", "label": "Grok", "enabled": False, "auth_mode": None}}
-    mine = {"instances": {"ag_main": {"driver": "antigravity", "classes": ["gemini-pro"], "tos_ack": "2026-11-22 2B"},
-                          "ag_spare": {"driver": "antigravity", "classes": []},
-                          "ag_key": {"driver": "antigravity", "classes": ["gemini-pro"]},
+    mine = {"instances": {"ag_main": {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "2026-11-22 2B"},
+                          "ag_spare": {"driver": "antigravity", "classes": [], "owner": "self"},
+                          "ag_key": {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self"},
                           "cl_a": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23"},
                           "cl_off": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23"},
                           "cl_friend": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "friend", "tos_ack": "x"},
-                          "ag_gone": {"driver": "antigravity", "classes": ["gemini-pro"], "tos_ack": "x"}},
+                          "ag_gone": {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "x"},
+                          "ag_noowner": {"driver": "antigravity", "classes": ["gemini-pro"], "tos_ack": "x"},
+                          "ag_friend": {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "friend", "tos_ack": "x"}},
             "exclude_models": ["gpt-oss-120b"]}
     rows = by_id(registry(t3, mine, terms))
     assert "grok" not in rows
@@ -597,7 +605,16 @@ def selftest():
     assert not rows["cl_off"]["auto"][0] and "停用" in rows["cl_off"]["auto"][1]
     assert not rows["cl_friend"]["auto"][0] and "本人" in rows["cl_friend"]["auto"][1]
     assert not rows["ag_gone"]["auto"][0] and rows["ag_gone"]["problems"]
-    mine2 = {"instances": {"ag_main": {"driver": "antigravity", "classes": ["gemini-pro"]}}}
+    # P1-C3：Antigravity 缺填 owner 或不是本人一律拒用，並列進 problems
+    t3x = {**t3, "ag_noowner": {"driver": "antigravity", "label": "N", "enabled": True, "auth_mode": None},
+           "ag_friend": {"driver": "antigravity", "label": "F", "enabled": True, "auth_mode": None}}
+    rx = by_id(registry(t3x, mine, terms))
+    assert not rx["ag_noowner"]["auto"][0] and "owner: self" in rx["ag_noowner"]["auto"][1]
+    assert any("owner: self" in p for p in rx["ag_noowner"]["problems"])
+    assert not rx["ag_friend"]["auto"][0] and any("owner: self" in p for p in rx["ag_friend"]["problems"])
+    assert not can_auto(rx["ag_noowner"], "auto_select")[0]
+    assert rx["ag_main"]["auto"][0] and not rx["ag_main"]["problems"]
+    mine2 = {"instances": {"ag_main": {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self"}}}
     r2 = by_id(registry(t3, mine2, terms))
     assert not r2["ag_main"]["auto"][0] and "tos_ack" in r2["ag_main"]["auto"][1]
     r3 = by_id(registry(None, mine, terms))  # 這台沒有 T3（CI、只用 Claude Code 的人）：照 profile 判斷

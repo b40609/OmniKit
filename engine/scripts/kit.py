@@ -23,6 +23,7 @@
   uv run engine/scripts/kit.py toggle <tool_id> --tier <resident|on_demand|disabled> [--json]
   uv run engine/scripts/kit.py drift [--resolve <id> --action <adopt|restore|snooze>] [--json]
   uv run engine/scripts/kit.py dump [--out <檔案>]
+  uv run engine/scripts/kit.py next [--refresh] [--json] [--gc-dry-run] [--register-mainline <專案> <thread_id>]
   uv run engine/scripts/kit.py --selftest
 """
 from __future__ import annotations
@@ -1067,6 +1068,121 @@ def export_bundle(state: Path | None = None) -> dict[str, Any]:
 
 
 # ---------- 自我測試 ----------
+# ---------- 第 0 層入口：跨專案戰情台（kit.py next，M1 2026-12-01） ----------
+
+KIND_LABEL = {"needs_me": "輪到你", "harvestable": "可收割", "running": "在跑", "sick": "病態"}
+QUOTA_LABEL = {"known_available": "已知可用", "known_exhausted": "已知見底", "unknown": "未知"}
+
+
+def _cockpit():
+    """延遲載入 engine.cockpit（collector、threads_gov）：只有 next 用得到，其他子指令不付這個成本。"""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from engine.cockpit import collector, threads_gov
+
+    return collector, threads_gov
+
+
+def _quota_hint(state: Path, instance_id: str, *, pool_doc: dict[str, Any] | None = None) -> dict[str, Any]:
+    """對話所在實例的額度狀態（只顯示、不推薦）。Antigravity 讀 pool-state 與 T3 快取；其他只看有沒有冷卻／停權紀錄。"""
+    iid = str(instance_id or "")
+    if not iid:
+        return {"quota_state": "unknown", "text": "沒有實例資訊"}
+    try:
+        import account_pool
+
+        doc = pool_doc if pool_doc is not None else account_pool.load_state(state)
+        blk, why, _code = account_pool.is_blocked(doc, iid)
+        if blk:
+            return {"quota_state": "known_exhausted", "text": f"冷卻或停用：{why}"}
+        if iid.startswith("antigravity"):
+            aq = account_pool.effective_agy_quota((doc.get("accounts") or {}).get(iid) or {}, iid)
+            st = account_pool._agy_bucket_status(aq, "gemini", account_pool.utc_now(None)) if aq else None
+            if st:
+                return {"quota_state": st.get("quota_state") or "unknown", "text": st.get("text") or ""}
+            return {"quota_state": "unknown", "text": "還沒有額度資料"}
+        return {"quota_state": "unknown", "text": "沒有冷卻紀錄（細節看 account_pool.py usage）"}
+    except Exception as exc:  # noqa: BLE001  額度讀不到不能讓戰情台掛掉
+        return {"quota_state": "unknown", "text": f"讀不到額度：{type(exc).__name__}"}
+
+
+def next_view(state: Path, *, refresh: bool = False, top: int = 3) -> dict[str, Any]:
+    """讀（或 --refresh 重產）snapshot.json，排出跨專案前幾名：輪到你 → 可收割 → 在跑。"""
+    collector, _tg = _cockpit()
+    if refresh:
+        collector.write_snapshot(state, collector.collect_overview(state))
+    snap = collector.read_snapshot(state)
+    if not snap:
+        return {"ok": False, "reason": "還沒有 snapshot.json（跑 kit.py next --refresh 或開 Cockpit 面板產生）",
+                "items": [], "pin_drift": [], "sick_count": 0, "gc_count": 0}
+    queue = [x for x in snap.get("attention_queue") or [] if isinstance(x, dict)]
+    ordered = ([x for x in queue if x.get("kind") == "needs_me"]
+               + [x for x in queue if x.get("kind") == "harvestable"]
+               + [x for x in snap.get("running_threads") or [] if isinstance(x, dict)])
+    pool_doc = None
+    try:
+        import account_pool
+
+        pool_doc = account_pool.load_state(state)
+    except Exception:  # noqa: BLE001
+        pool_doc = None
+    items = []
+    for x in ordered[:max(1, top)]:
+        items.append({**x, "quota": _quota_hint(state, x.get("provider_instance_id") or "", pool_doc=pool_doc)})
+    return {
+        "ok": True,
+        "schema_version": snap.get("schema_version"),
+        "generated_at": snap.get("generated_at"),
+        "overview_generated_at": snap.get("overview_generated_at"),
+        "items": items,
+        "total": {"needs_me": sum(1 for x in queue if x.get("kind") == "needs_me"),
+                  "harvestable": sum(1 for x in queue if x.get("kind") == "harvestable"),
+                  "running": len(snap.get("running_threads") or [])},
+        "pin_drift": snap.get("pin_drift") or [],
+        "sick_count": len(snap.get("sick_threads") or []),
+        "gc_count": len(snap.get("gc_proposals") or []),
+        "gc_proposals": snap.get("gc_proposals") or [],
+        "gc_summary": snap.get("gc_summary") or {},
+    }
+
+
+def next_text(view: dict[str, Any], *, gc: bool = False) -> str:
+    if not view.get("ok"):
+        return view.get("reason") or "沒有戰情台資料"
+    lines = [f"OmniKit 戰情台（快照 {view.get('generated_at') or '?'}，schema v{view.get('schema_version') or 1}）"]
+    if not view["items"]:
+        lines.append("目前沒有輪到你、可收割或在跑的對話。")
+    for i, x in enumerate(view["items"], 1):
+        tag = f"{x.get('status_tag')} " if x.get("status_tag") else ""
+        main = "（主線）" if x.get("is_mainline") else ""
+        lines.append(f"{i}. [{KIND_LABEL.get(x.get('kind'), x.get('kind'))}] {x.get('project_name')}｜{x.get('title') or '（專案層）'}{main}"
+                     f" — {tag}{x.get('reason') or ''}")
+        q = x.get("quota") or {}
+        inst = x.get("provider_instance_id") or "?"
+        model = x.get("model") or "?"
+        lines.append(f"   實例 {inst}／{model}；額度：{QUOTA_LABEL.get(q.get('quota_state'), '未知')}"
+                     + (f"（{q.get('text')}）" if q.get("text") else ""))
+        if x.get("open_url"):
+            lines.append(f"   開啟：{x['open_url']}")
+    t = view.get("total") or {}
+    lines.append(f"合計：輪到你 {t.get('needs_me', 0)}、可收割 {t.get('harvestable', 0)}、在跑 {t.get('running', 0)}")
+    drift = view.get("pin_drift") or []
+    if drift:
+        names = "、".join(f"{d.get('project_name')}（{d.get('title') or d.get('thread_id')}）" for d in drift[:3])
+        lines.append(f"注意：掉 pin 主線 {len(drift)} 條：{names}（T3 的 snooze 會清 pin，請重新釘選）")
+    if view.get("sick_count"):
+        lines.append(f"注意：病態單 {view['sick_count']} 條（失敗且超載或停滯逾 24 小時）")
+    if gc:
+        summ = view.get("gc_summary") or {}
+        lines.append(f"GC 預演（只提案、不執行 settle）：提案 {view.get('gc_count', 0)} 條，排除主線 {summ.get('excluded_mainlines', 0)} 條")
+        for g in view.get("gc_proposals") or []:
+            mark = "工件齊全" if g.get("artifacts_verified") else f"工件不齊：{g.get('artifacts_reason')}"
+            lines.append(f"  - {g.get('project_name')}｜{g.get('title')}（{g.get('thread_id')}）— {mark}")
+    elif view.get("gc_count"):
+        lines.append(f"GC 預演提案 {view['gc_count']} 條（kit.py next --gc-dry-run 看明細）")
+    return "\n".join(lines)
+
+
 
 def selftest() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
@@ -1176,6 +1292,32 @@ def selftest() -> int:
         bak = Path(f"{kit_path(state)}.bak")
         check("損壞的 kit.yaml 在下次寫入前自動備份為 kit.yaml.bak", bak.is_file() and "active_profile: [" in bak.read_text(encoding="utf-8"))
 
+        # 7. 第 0 層入口 next：沒有快照時提示、不寫檔；有快照時依 輪到你 → 可收割 → 在跑 排前 3 名，主線登記寫進 threads.json
+        nstate = Path(tmp) / "next-state"
+        empty = next_view(nstate)
+        check("kit.py next：沒有 snapshot.json 時回提示、不產生任何檔案", not empty["ok"] and not nstate.exists())
+        snap_dir = nstate / "cockpit"
+        snap_dir.mkdir(parents=True)
+        item = {"project_id": "P", "project_name": "P", "title": "t", "is_mainline": False, "status_tag": "",
+                "reason": "r", "provider_instance_id": "claudeAgent", "model": "claude-opus-5-5", "open_url": None}
+        (snap_dir / "snapshot.json").write_text(json.dumps({
+            "schema_version": 2, "generated_at": "2026-12-01T00:00:00+00:00",
+            "attention_queue": [{**item, "kind": "harvestable", "thread_id": "h1", "updated_at": "2026-12-01T00:00:00+00:00"},
+                                {**item, "kind": "needs_me", "thread_id": "n1", "updated_at": "2026-12-01T00:01:00+00:00"},
+                                {**item, "kind": "sick", "thread_id": "s1", "updated_at": "2026-12-01T00:02:00+00:00"}],
+            "running_threads": [{**item, "kind": "running", "thread_id": "r1"}, {**item, "kind": "running", "thread_id": "r2"}],
+            "sick_threads": [{"thread_id": "s1"}], "pin_drift": [{"project_name": "P", "thread_id": "m1", "title": "主線"}],
+            "gc_proposals": [], "gc_summary": {"excluded_mainlines": 1}}), encoding="utf-8")
+        nv = next_view(nstate)
+        txt = next_text(nv, gc=True)
+        check("kit.py next：前 3 名依 輪到你 → 可收割 → 在跑，病態不進前 3、只計數；文字有掉 pin 與病態提醒、不寫「推薦」",
+              [x["thread_id"] for x in nv["items"]] == ["n1", "h1", "r1"] and nv["sick_count"] == 1
+              and "掉 pin 主線 1 條" in txt and "病態單 1 條" in txt and "推薦" not in txt and "排除主線 1 條" in txt)
+        _col, tg = _cockpit()
+        tg.register_mainline(nstate, "P", "t3-thread://v2/env/m1")
+        check("kit.py next --register-mainline：寫進 cockpit/threads.json（thread id 從連結取出）",
+              json.loads((snap_dir / "threads.json").read_text(encoding="utf-8"))["mainlines"]["P"]["thread_id"] == "m1")
+
     print(f"\n{'kit.py selftest：全部通過' if not fails else f'kit.py selftest：{len(fails)} 項失敗'}")
     return 1 if fails else 0
 
@@ -1212,6 +1354,13 @@ def main(argv: list[str] | None = None) -> int:
     p_dm.add_argument("--out")
 
     sub.add_parser("init-workbench")
+
+    p_nx = sub.add_parser("next", help="跨專案戰情台前 3 名（輪到你 → 可收割 → 在跑）")
+    p_nx.add_argument("--refresh", action="store_true", help="先重產 snapshot.json 再讀")
+    p_nx.add_argument("--json", action="store_true")
+    p_nx.add_argument("--gc-dry-run", action="store_true", help="列出 GC 預演結案提案（不執行 settle）")
+    p_nx.add_argument("--register-mainline", nargs=2, metavar=("PROJECT", "THREAD_ID"), help="登記專案主線到 threads.json")
+    p_nx.add_argument("--top", type=int, default=3)
 
     args = parser.parse_args(argv)
     if args.selftest:
@@ -1285,6 +1434,24 @@ def main(argv: list[str] | None = None) -> int:
             for d in drifts:
                 print(f"  - [{d['id']}] {d['title']}")
         return 0
+
+    if args.cmd == "next":
+        if args.register_mainline:
+            _col, tg = _cockpit()
+            try:
+                ent = tg.register_mainline(state, args.register_mainline[0], args.register_mainline[1])
+            except ValueError as exc:
+                print(f"登記失敗：{exc}", file=sys.stderr)
+                return 2
+            print(json.dumps(ent, ensure_ascii=False) if args.json else
+                  f"已登記 {args.register_mainline[0]} 的主線：{ent['thread_id']}（{_col.cockpit_dir(state) / 'threads.json'}）")
+            return 0
+        view = next_view(state, refresh=args.refresh, top=args.top)
+        if args.json:
+            print(json.dumps(view, ensure_ascii=False, indent=2))
+        else:
+            print(next_text(view, gc=args.gc_dry_run))
+        return 0 if view.get("ok") else 1
 
     if args.cmd == "dump":
         b = export_bundle(state)

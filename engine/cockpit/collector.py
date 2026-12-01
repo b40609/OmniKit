@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -18,7 +19,8 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -209,6 +211,89 @@ def write_utf8_atomic(path: Path, content: str) -> None:
         except OSError:
             pass
         raise
+
+
+# ---------- 跨行程檔案鎖（同執行緒可重入） ----------
+
+def _file_lock_held() -> dict[str, int]:
+    """全行程共用的同執行緒鎖計數表（掛在 sys 上：`engine.cockpit.collector` 與直接執行的 __main__ 兩份載入共用）。"""
+    tl = getattr(sys, "_omnikit_cockpit_lock_local", None)
+    if tl is None:
+        tl = threading.local()
+        sys._omnikit_cockpit_lock_local = tl  # type: ignore[attr-defined]
+    held = getattr(tl, "held", None)
+    if held is None:
+        held = {}
+        tl.held = held
+    return held
+
+
+@contextlib.contextmanager
+def file_lock(lock_file: Path, *, timeout_s: float = 20.0) -> Iterator[None]:
+    """跨行程與跨執行緒排他鎖（對齊 kit.py 的 kit_lock）：Windows 用 msvcrt.locking、其他用 fcntl.flock。
+    同一執行緒重入只加計數，不會自己卡死；鎖的是旁邊的 .lock 檔，讀者（DeskCat）讀 snapshot.json 不受影響。"""
+    key = os.path.normcase(os.path.abspath(str(lock_file)))
+    held = _file_lock_held()
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+            if held[key] <= 0:
+                held.pop(key, None)
+        return
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    f = open(lock_file, "a+b")  # noqa: SIM115  鎖要跨 yield 持有，手動關閉
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"等 {lock_file.name} 超過 {timeout_s:g} 秒") from None
+                    time.sleep(0.02)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held.pop(key, None)
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"等 {lock_file.name} 超過 {timeout_s:g} 秒") from None
+                    time.sleep(0.02)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held.pop(key, None)
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    finally:
+        f.close()
+
+
+def snapshot_lock(state_dir: Path):
+    """snapshot.json 的讀改寫鎖：`<state>/cockpit/snapshot.lock`。"""
+    return file_lock(cockpit_dir(state_dir) / "snapshot.lock")
 
 
 # ---------- 設定與安全路徑 ----------
@@ -933,17 +1018,143 @@ def rewrite_t3_link(original_link: str | None, t3_base_url: str) -> str:
     return link
 
 
+STATUS_TAG_RE = re.compile(r"^\s*(【(?:等你決定|卡住|進行中|完成待收尾)】)")
+NEEDS_ME_TAGS = ("【等你決定】", "【卡住】")
+IN_PROGRESS_TAG = "【進行中】"
+DONE_TAG = "【完成待收尾】"
+RUNNING_STATES = ("running", "starting", "preparing", "queued")
+FAILED_STATES = ("failed", "interrupted")
+TAG_CACHE_MAX = 1500
+TAG_FETCH_TIMEOUT_S = 6
+SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
+DELIVERABLE_HINT_RE = re.compile(r"\]\([^)\s]+\)|`[0-9a-f]{7,40}`|/pull/\d+|\bPR\s*#\d+", re.IGNORECASE)
+DONE_MARKER_RE = re.compile(r"\.done\b|完成標記|done marker", re.IGNORECASE)
+
+
+def parse_status_tag(text: str | None) -> str:
+    """最後一則回覆首行的狀態標籤（只認四個：等你決定、卡住、進行中、完成待收尾）；沒有回空字串。"""
+    first = next((ln for ln in str(text or "").splitlines() if ln.strip()), "")
+    m = STATUS_TAG_RE.match(first)
+    return m.group(1) if m else ""
+
+
+def _tag_record(thread_id: str, updated_at: str | None, text: str | None) -> dict[str, Any]:
+    body = str(text or "")
+    first = next((ln for ln in body.splitlines() if ln.strip()), "")
+    return {
+        "thread_id": thread_id,
+        "updated_at": updated_at,
+        "status_tag": parse_status_tag(body),
+        "first_line": sanitize(first, 160),
+        "schedule_hint": bool(SCHEDULE_HINT_RE.search(body)),
+        "deliverable_hint": bool(DELIVERABLE_HINT_RE.search(body)),
+        "done_marker": bool(DONE_MARKER_RE.search(body)),
+    }
+
+
+def _default_t3_show(thread_id: str) -> str | None:
+    """跑 `t3 thread show --messages 1 --json <id>`，回最後一則 assistant 回覆的文字；失敗回 None。"""
+    cli = _find_t3_cli()
+    if not cli:
+        return None
+    rc, out, _err = _run_cmd([cli, "thread", "show", "--messages", "1", "--json", thread_id], timeout=TAG_FETCH_TIMEOUT_S)
+    if rc != 0:
+        return None
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        return None
+    msgs = doc.get("messages") if isinstance(doc, dict) else None
+    if not isinstance(msgs, list):
+        return None
+    for msg in reversed(msgs):
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            return str(msg.get("text") or "")
+    return ""
+
+
+def tag_cache_path(state_dir: Path) -> Path:
+    return cockpit_dir(state_dir) / "thread-tags-cache.json"
+
+
+def _load_tag_cache(path: Path | None) -> dict[str, dict[str, Any]]:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        doc = json.loads(read_utf8(path))
+    except (OSError, ValueError):
+        return {}
+    entries = doc.get("entries") if isinstance(doc, dict) else None
+    return {str(k): v for k, v in (entries or {}).items() if isinstance(v, dict)}
+
+
+def _save_tag_cache(path: Path | None, entries: dict[str, dict[str, Any]]) -> None:
+    if path is None:
+        return
+    try:
+        with file_lock(path.with_suffix(".lock")):
+            merged = _load_tag_cache(path)
+            merged.update(entries)
+            if len(merged) > TAG_CACHE_MAX:
+                keep = sorted(merged.items(), key=lambda kv: str(kv[1].get("updated_at") or ""), reverse=True)
+                merged = dict(keep[:TAG_CACHE_MAX])
+            write_utf8_atomic(path, json.dumps({"version": 1, "entries": merged}, ensure_ascii=False) + "\n")
+    except (OSError, TimeoutError) as exc:
+        sys.stderr.write(f"[cockpit] 標籤快取寫入失敗：{sanitize(exc)}\n")
+
+
+def classify_thread(entry: dict[str, Any]) -> str:
+    """單條未結案對話的分流：needs_me / running / harvestable / failed / in_progress / idle。
+
+    末句標籤優先：【等你決定】【卡住】一律算 needs_me、【進行中】不算可收尾；主線永遠不算可收尾。
+    沒讀到標籤（測試、這台沒有 t3、時間預算用完）時退回舊規則：completed，或子代理 idle，算可收尾。
+    讀到了但沒有標籤：只有子代理 completed／idle 算可收尾，頂層對話不猜。
+    """
+    status = entry.get("status") or "idle"
+    tag = entry.get("status_tag") or ""
+    if status in RUNNING_STATES:
+        return "running"
+    if status == "waiting":
+        return "needs_me"
+    if status in FAILED_STATES:
+        return "failed"
+    if tag in NEEDS_ME_TAGS:
+        return "needs_me"
+    if tag == IN_PROGRESS_TAG:
+        return "in_progress"
+    if entry.get("is_mainline"):
+        return "idle"
+    if tag == DONE_TAG:
+        return "harvestable"
+    is_sub = bool(entry.get("is_subagent"))
+    if entry.get("tag_known"):
+        return "harvestable" if is_sub and status in ("completed", "idle") else "idle"
+    if status == "completed" or (status == "idle" and is_sub):
+        return "harvestable"
+    return "idle"
+
+
 def probe_t3_threads(
     project_path: Path,
     *,
     overload_items: int = 1000,
     t3_base_url: str = "",
     t3_runner: Callable[[Path], list[dict[str, Any]] | None] | None = None,
+    mainline_ids: set[str] | None = None,
+    t3_show_runner: Callable[[str], str | None] | None = None,
+    tag_cache: Path | None = None,
+    tag_budget: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """透過官方 `t3 thread list --project <path> --json` 抓該專案對話（絕不碰 statev2.sqlite）。"""
+    """透過官方 `t3 thread list --project <path> --json` 抓該專案對話（絕不碰 statev2.sqlite）。
+
+    未結案且 completed／idle 的對話再讀最後一則回覆首行的狀態標籤（`t3 thread show --messages 1 --json`），
+    以 (thread_id, updated_at) 快取在 tag_cache；有注入 t3_runner（測試）卻沒注入 t3_show_runner 時不讀標籤，
+    絕不在單元測試叫真的 t3。tag_budget（{"remaining": 秒}）只計開子行程的時間，用完就不再開，留給下一輪補。
+    """
     raw_threads: list[dict[str, Any]] | None
     if t3_runner is not None:
         raw_threads = t3_runner(project_path)
+        show = t3_show_runner
     else:
         cli = _find_t3_cli()
         if not cli or not project_path.is_dir():
@@ -964,15 +1175,20 @@ def probe_t3_threads(
             raw_threads = parsed if isinstance(parsed, list) else []
         except ValueError:
             return {"available": False, "reason": "t3 回傳非合法 JSON", "threads": []}
+        show = t3_show_runner if t3_show_runner is not None else _default_t3_show
 
     if raw_threads is None:
         return {"available": False, "reason": "略過 T3 探測", "threads": []}
 
+    mains = {str(x) for x in (mainline_ids or set()) if x}
+    cache = _load_tag_cache(tag_cache) if show is not None else {}
+    cache_dirty: dict[str, dict[str, Any]] = {}
+    tag_fetched = 0
+    tag_deferred = 0
+
     unsettled: list[dict[str, Any]] = []
-    running_count = 0
-    waiting_count = 0
-    failed_count = 0
-    ready_to_settle_count = 0
+    counts = {"running": 0, "needs_me": 0, "failed": 0, "harvestable": 0, "in_progress": 0, "idle": 0}
+    tag_waiting_count = 0
     overloaded: list[dict[str, Any]] = []
     latest_dt: datetime | None = None
 
@@ -987,48 +1203,91 @@ def probe_t3_threads(
         upd_dt = parse_timestamp(th.get("updatedAt"))
         if upd_dt and (latest_dt is None or upd_dt > latest_dt):
             latest_dt = upd_dt
+        tid = str(th.get("threadId") or "")
+        pinned_raw = th.get("pinned")
 
-        entry = {
-            "thread_id": str(th.get("threadId") or ""),
+        entry: dict[str, Any] = {
+            "thread_id": tid,
             "title": str(th.get("title") or "未命名對話"),
             "status": status,
             "item_count": items,
             "updated_at": iso_utc(upd_dt),
+            "created_at": iso_utc(parse_timestamp(th.get("createdAt"))),
             "model": str(th.get("model") or ""),
             "provider": str(th.get("providerInstanceId") or ""),
+            "provider_instance_id": str(th.get("providerInstanceId") or ""),
             "is_subagent": is_sub,
+            "is_mainline": bool(tid and tid in mains),
+            "parent_thread_id": str(th.get("parentThreadId") or ""),
+            "pinned": bool(pinned_raw) if pinned_raw is not None else None,
+            "snoozed": bool(th.get("snoozed")),
+            "snoozed_until": str(th.get("snoozedUntil") or "") or None,
+            "pending_background_tasks": len(th.get("pendingBackgroundTasks") or []),
+            "blocked_on_thread_wait": bool(th.get("blockedOnThreadWait")),
             "open_pr_count": int(th.get("openPullRequestCount") or 0),
             "overloaded": items >= overload_items,
             "link": rewrite_t3_link(th.get("link"), t3_base_url),
             "app_link": str(th.get("link") or ""),
+            "status_tag": "",
+            "tag_known": False,
         }
+
+        if show is not None and tid and status in ("completed", "idle"):
+            rec = cache.get(tid)
+            if rec is not None and rec.get("updated_at") != entry["updated_at"]:
+                rec = None
+            if rec is None:
+                if tag_budget is None or tag_budget.get("remaining", 0.0) > 0:
+                    started = time.monotonic()
+                    try:
+                        text = show(tid)
+                    except Exception as exc:  # noqa: BLE001  單條讀不到不能讓整個探測掛掉
+                        sys.stderr.write(f"[cockpit] 讀 {sanitize(tid, 80)} 最後一則回覆失敗：{sanitize(exc)}\n")
+                        text = None
+                    if tag_budget is not None:
+                        tag_budget["remaining"] = tag_budget.get("remaining", 0.0) - (time.monotonic() - started)
+                    tag_fetched += 1
+                    if text is not None:
+                        rec = _tag_record(tid, entry["updated_at"], text)
+                        cache_dirty[tid] = rec
+                else:
+                    tag_deferred += 1
+            if rec is not None:
+                entry["status_tag"] = str(rec.get("status_tag") or "")
+                entry["tag_known"] = True
+                entry["last_reply_first_line"] = str(rec.get("first_line") or "")
+                for k in ("schedule_hint", "deliverable_hint", "done_marker"):
+                    entry[k] = bool(rec.get(k))
+
+        bucket = classify_thread(entry)
+        entry["bucket"] = bucket
         unsettled.append(entry)
-
-        if status in ("running", "starting", "preparing", "queued"):
-            running_count += 1
-        elif status == "waiting":
-            waiting_count += 1
-        elif status in ("failed", "interrupted"):
-            failed_count += 1
-        elif status == "completed" or (status == "idle" and is_sub):
-            ready_to_settle_count += 1
-
+        counts[bucket] += 1
+        if bucket == "needs_me" and status != "waiting":
+            tag_waiting_count += 1
         if items >= overload_items:
             overloaded.append(entry)
+
+    if cache_dirty:
+        _save_tag_cache(tag_cache, cache_dirty)
 
     unsettled.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
     return {
         "available": True,
         "total_threads": len(raw_threads),
         "unsettled_count": len(unsettled),
-        "running_count": running_count,
-        "waiting_count": waiting_count,
-        "failed_count": failed_count,
-        "ready_to_settle_count": ready_to_settle_count,
+        "running_count": counts["running"],
+        "waiting_count": counts["needs_me"],
+        "tag_waiting_count": tag_waiting_count,
+        "failed_count": counts["failed"],
+        "ready_to_settle_count": counts["harvestable"],
+        "in_progress_count": counts["in_progress"],
         "overloaded_count": len(overloaded),
         "overloaded_threads": overloaded[:5],
         "latest_updated_at": iso_utc(latest_dt),
-        "threads": unsettled[:10],
+        "tags_fetched": tag_fetched,
+        "tags_deferred": tag_deferred,
+        "threads": unsettled,
     }
 
 
@@ -1272,8 +1531,13 @@ def collect_project(
     now: datetime,
     t3_runner: Callable[[Path], list[dict[str, Any]] | None] | None = None,
     runtime_project: dict[str, Any] | None = None,
+    mainline: dict[str, Any] | None = None,
+    t3_show_runner: Callable[[str], str | None] | None = None,
+    tag_budget: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """採集並對帳單一專案的完整 4 格狀態與球權分流。
+
+    mainline 是這個專案登記的主線（threads_gov.mainline_map 的一筆：sidecar 顯式登記優先、NOW.md 保底）。
 
     runtime_project 是這個專案的運行態三軸（engine/cockpit/probes.py 掃出來的）：有服務異常就進「卡在你身上」。
     它只加進 block_reasons，不碰 stale_reasons（那是 NOW.md、Git、T3 三源對帳的契約，重新對帳靠它決定要不要開對話）。
@@ -1298,12 +1562,17 @@ def collect_project(
     remote_only = not local_available
 
     git_info = probe_git(local_path, now_updated_at=now_dt) if local_available and local_path else {"available": False, "reason": "遠端專案或未設定本機路徑"}
+    main_ids = {str(mainline["thread_id"])} if mainline and mainline.get("thread_id") else set()
     t3_info = (
         probe_t3_threads(
             local_path,
             overload_items=cfg["overload_items"],
             t3_base_url=cfg["t3_base_url"],
             t3_runner=t3_runner,
+            mainline_ids=main_ids,
+            t3_show_runner=t3_show_runner,
+            tag_cache=tag_cache_path(state_dir),
+            tag_budget=tag_budget,
         )
         if local_available and local_path
         else {"available": False, "reason": "遠端專案（無本機 T3 資訊）", "threads": []}
@@ -1343,18 +1612,19 @@ def collect_project(
     overloaded_count = int(t3_info.get("overloaded_count") or 0)
     dirty_count = int(git_info.get("dirty_count") or 0)
 
-    # 球權分流判定
+    # 球權分流判定（R1-2：不滿意待改只影響 health＝refining，不再把專案推進「卡在你身上」）
     block_reasons: list[str] = []
-    if open_critiques:
-        block_reasons.append(f"{len(open_critiques)} 條不滿意待改")
     if decisions:
         block_reasons.append(f"{len(decisions)} 件等你決定")
     if next_owner == "user":
         block_reasons.append("下一步卡在你身上")
     if waiting_count > 0:
-        block_reasons.append(f"{waiting_count} 條對話等待回覆")
+        tag_waiting = int(t3_info.get("tag_waiting_count") or 0)
+        block_reasons.append(f"{waiting_count} 條對話等待回覆" + (f"（{tag_waiting} 條末句標【等你決定】或【卡住】）" if tag_waiting else ""))
     if failed_count > 0:
         block_reasons.append(f"{failed_count} 條對話異常中斷")
+    # T3 即時訊號（等待回覆、異常中斷、末句等你決定／卡住）：手動停泊也蓋不過（P2-A5）
+    live_block = waiting_count > 0 or failed_count > 0
     runtime_counts = runtime_reasons(runtime_project, block_reasons)
 
     settle_reasons: list[str] = []
@@ -1365,10 +1635,11 @@ def collect_project(
     if stale_reasons and days_idle <= cfg["parked_days"]:
         settle_reasons.append(stale_reasons[0])
 
-    if block_reasons:
-        lane = "blocked_on_me"
-    elif entry.get("manual_parked"):
+    if entry.get("manual_parked") and not live_block:
+        # P2-A5：手動停泊優先於 NOW.md 文字類理由與收尾理由，但絕不蓋過 T3 即時 waiting／failed／末句等你決定
         lane = "parked"
+    elif block_reasons:
+        lane = "blocked_on_me"
     elif settle_reasons:
         lane = "ready_to_settle"
     elif running_count > 0 or dirty_count > 0 or days_idle <= cfg["parked_days"]:
@@ -1388,9 +1659,24 @@ def collect_project(
 
     commands = _build_commands(pid, f"{pid}/NOW.md", now_info, stale_reasons, t3_info)
 
-    # 主入口連結：優先連最新未結案對話，其次 T3 首頁
-    primary_thread = t3_info["threads"][0] if t3_info.get("threads") else None
-    primary_t3_url = (primary_thread["link"] if primary_thread else "") or cfg["t3_base_url"]
+    # 主入口連結：只有「正在等你」的是某條非主線子單時才直連它；否則指向登記的主線，再退回最新未結案對話與 T3 首頁
+    threads_list = t3_info.get("threads") or []
+    main_tid = str((mainline or {}).get("thread_id") or "")
+    main_thread = next((t for t in threads_list if main_tid and t.get("thread_id") == main_tid), None)
+    waiting_threads = [t for t in threads_list if t.get("bucket") == "needs_me"]
+    primary_t3_url = ""
+    primary_reason = ""
+    if waiting_threads and not any(t.get("is_mainline") for t in waiting_threads):
+        oldest = min(waiting_threads, key=lambda t: t.get("updated_at") or "")
+        primary_t3_url, primary_reason = oldest.get("link") or "", "waiting_thread"
+    if not primary_t3_url and main_thread:
+        primary_t3_url, primary_reason = main_thread.get("link") or "", "mainline"
+    if not primary_t3_url and mainline and str(mainline.get("link") or "").startswith(("https://", "t3-thread://", "t3://")):
+        primary_t3_url, primary_reason = str(mainline["link"]), "mainline_now_md"
+    if not primary_t3_url and threads_list:
+        primary_t3_url, primary_reason = threads_list[0].get("link") or "", "latest_thread"
+    if not primary_t3_url:
+        primary_t3_url, primary_reason = cfg["t3_base_url"], "t3_home"
 
     return {
         "id": pid,
@@ -1416,6 +1702,10 @@ def collect_project(
         "open_critiques_count": len(open_critiques),
         "commands": commands,
         "primary_t3_url": primary_t3_url,
+        "primary_t3_reason": primary_reason,
+        "mainline": ({"thread_id": main_tid, "source": (mainline or {}).get("source"),
+                      "pinned": main_thread.get("pinned") if main_thread else None,
+                      "title": main_thread.get("title") if main_thread else ""} if main_tid else None),
         "runtime": runtime_project,
         "runtime_counts": runtime_counts,
     }
@@ -1455,13 +1745,31 @@ def runtime_reasons(runtime_project: dict[str, Any] | None, block_reasons: list[
 RUNTIME_SNAPSHOT_MAX_AGE_S = 300.0   # 快照裡的運行態超過這麼久就不採信，改成當場掃一輪
 
 
+SNAPSHOT_READ_ATTEMPTS = 3
+SNAPSHOT_READ_DELAY_S = 0.04
+_SNAPSHOT_LAST_GOOD: dict[str, dict[str, Any]] = {}
+
+
 def read_snapshot(state_dir: Path) -> dict[str, Any]:
+    """讀 snapshot.json：遇到暫時的鎖檔（Windows 分享違規）或寫一半的內容短暫重試 3 次；
+    都失敗就回這個行程上一次讀到的完好版本（避免畫面閃空），找不到檔回 {}。"""
     path = cockpit_dir(state_dir) / "snapshot.json"
-    try:
-        doc = json.loads(read_utf8(path)) if path.is_file() else {}
-    except (OSError, ValueError):
+    key = os.path.normcase(os.path.abspath(str(path)))
+    for attempt in range(SNAPSHOT_READ_ATTEMPTS):
+        if not path.is_file():
+            _SNAPSHOT_LAST_GOOD.pop(key, None)
+            return {}
+        try:
+            doc = json.loads(path.read_bytes().decode("utf-8-sig"))
+        except (OSError, ValueError):
+            if attempt + 1 < SNAPSHOT_READ_ATTEMPTS:
+                time.sleep(SNAPSHOT_READ_DELAY_S)
+            continue
+        if isinstance(doc, dict):
+            _SNAPSHOT_LAST_GOOD[key] = doc
+            return doc
         return {}
-    return doc if isinstance(doc, dict) else {}
+    return dict(_SNAPSHOT_LAST_GOOD.get(key) or {})
 
 
 def latest_runtime(state_dir: Path, *, now: datetime, default_repo_root: Path | None = ROOT,
@@ -1482,6 +1790,122 @@ def latest_runtime(state_dir: Path, *, now: datetime, default_repo_root: Path | 
         return None
 
 
+SNAPSHOT_SCHEMA_VERSION = 2
+TAG_FETCH_BUDGET_S = 4.0   # 一次總覽最多花這麼久開 `t3 thread show` 讀末句標籤（只計子行程時間；DeskCat 刷新逾時 15 秒），沒讀完的下一輪補
+SAFE_OPEN_URL_PREFIXES = ("t3-thread://", "t3://", "https://app.t3.codes/")
+SAFE_LOOPBACK_HOSTS = ("127.0.0.1", "localhost")
+KIND_ORDER = {"needs_me": 0, "harvestable": 1, "sick": 2}
+
+
+def safe_open_url(raw: Any) -> str | None:
+    """戰情台 open_url 白名單（對齊 t3-deskcat warroom.rs／warroom.mjs，並把 https 收窄到 app.t3.codes）：
+    `t3-thread://`、`t3://`、`https://app.t3.codes/`、`http://127.0.0.1`、`http://localhost`；其他一律 None。"""
+    url = str(raw or "").strip()
+    if not url or len(url) > 2048 or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return None
+    low = url.lower()
+    for prefix in SAFE_OPEN_URL_PREFIXES:
+        if low.startswith(prefix) and len(low) > len(prefix):
+            return url
+    if low.startswith("http://"):
+        rest = low[len("http://"):]
+        for host in SAFE_LOOPBACK_HOSTS:
+            if rest.startswith(host):
+                after = rest[len(host):]
+                if after == "" or after[0] in ":/?#":
+                    return url
+    return None
+
+
+def _warroom_item(kind: str, project: dict[str, Any], th: dict[str, Any] | None, *, reason: str,
+                  mainline_ids: set[str]) -> dict[str, Any]:
+    th = th or {}
+    tid = str(th.get("thread_id") or "")
+    return {
+        "kind": kind,
+        "project_id": project.get("id") or "",
+        "project_name": project.get("name") or project.get("id") or "",
+        "thread_id": tid,
+        "title": th.get("title") or project.get("name") or "",
+        "is_mainline": bool(tid and (tid in mainline_ids or th.get("is_mainline"))),
+        "status_tag": th.get("status_tag") or "",
+        "reason": reason,
+        "provider_instance_id": th.get("provider_instance_id") or th.get("provider") or "",
+        "model": th.get("model") or "",
+        "updated_at": th.get("updated_at") or project.get("last_activity_at") or "",
+        "open_url": safe_open_url(th.get("app_link") or th.get("link")) or safe_open_url(project.get("primary_t3_url")),
+    }
+
+
+def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_items: int = 1000,
+                  now: datetime | None = None, log_path: Path | None = None) -> dict[str, Any]:
+    """snapshot v2 的戰情台欄位：attention_queue、running_threads、sick_threads、pin_drift、gc_proposals。
+
+    attention_queue 依優先級排：輪到你（等最久的在前）→ 可收割 → 病態。
+    """
+    from . import threads_gov
+
+    now_links = {str(p.get("id")): str(((p.get("now") or {}).get("main_thread")) or "") for p in projects}
+    mains = threads_gov.mainline_map(state_dir, now_links)
+    main_ids = threads_gov.all_mainline_ids(state_dir, now_links)
+    sick = threads_gov.detect_sick_threads(projects, overload_items=overload_items, now=now)
+    sick_ids = {x["thread_id"] for x in sick}
+    attention: list[dict[str, Any]] = []
+    running: list[dict[str, Any]] = []
+    for p in projects:
+        threads = (p.get("t3") or {}).get("threads") or []
+        thread_needs = False
+        for th in threads:
+            bucket = th.get("bucket")
+            if th.get("thread_id") in sick_ids:
+                continue
+            if bucket == "needs_me":
+                thread_needs = True
+                why = "T3 等你回覆" if th.get("status") == "waiting" else f"末句 {th.get('status_tag') or '等你決定'}"
+                attention.append(_warroom_item("needs_me", p, th, reason=why, mainline_ids=main_ids))
+            elif bucket == "failed":
+                thread_needs = True
+                attention.append(_warroom_item("needs_me", p, th, reason=f"對話{th.get('status')}（異常中斷）", mainline_ids=main_ids))
+            elif bucket == "harvestable":
+                why = "末句【完成待收尾】" if th.get("status_tag") == "【完成待收尾】" else "子單已完成待收尾"
+                attention.append(_warroom_item("harvestable", p, th, reason=why, mainline_ids=main_ids))
+            elif bucket == "running":
+                running.append(_warroom_item("running", p, th, reason="執行中", mainline_ids=main_ids))
+        # NOW.md 等你決定／下一步卡你／運行態異常這類專案層理由：沒有對應的單條對話時，掛在主線上
+        other = [r for r in p.get("block_reasons") or [] if "對話" not in r]
+        if p.get("lane") == "blocked_on_me" and other and not thread_needs:
+            ml = mains.get(str(p.get("id") or "").lower()) or {}
+            main_th = next((t for t in threads if ml and t.get("thread_id") == ml.get("thread_id")), None)
+            item = _warroom_item("needs_me", p, main_th or {"thread_id": ml.get("thread_id") or ""},
+                                 reason="；".join(other[:2]), mainline_ids=main_ids)
+            if main_th is None:
+                item["title"] = p.get("name") or p.get("id") or ""
+                item["is_mainline"] = bool(ml.get("thread_id"))
+                item["updated_at"] = p.get("last_activity_at") or ""
+                item["open_url"] = safe_open_url(p.get("primary_t3_url")) or safe_open_url(ml.get("link"))
+            attention.append(item)
+    for x in sick:
+        x["open_url"] = safe_open_url(x.get("open_url"))
+        attention.append({k: x[k] for k in ("kind", "project_id", "project_name", "thread_id", "title", "is_mainline",
+                                            "status_tag", "reason", "provider_instance_id", "model", "updated_at", "open_url")})
+    attention.sort(key=lambda it: (KIND_ORDER.get(it["kind"], 9), it.get("updated_at") or "9999"))
+    running.sort(key=lambda it: it.get("updated_at") or "", reverse=True)
+    gc = threads_gov.evaluate_gc_dry_run(projects, main_ids, now=now,
+                                         log_path=log_path if log_path is not None else state_dir / "dispatch" / "log.jsonl")
+    for g in gc["proposals"]:
+        g["open_url"] = safe_open_url(g.get("open_url"))
+    return {
+        "schema_version": SNAPSHOT_SCHEMA_VERSION,
+        "attention_queue": attention,
+        "running_threads": running,
+        "sick_threads": sick,
+        "pin_drift": threads_gov.pin_drift(projects, mains),
+        "gc_proposals": gc["proposals"],
+        "gc_summary": {"excluded_mainlines": gc["excluded_mainlines"], "checked": gc["checked"], "executed": False},
+        "mainlines": {v["project_id"]: {"thread_id": v["thread_id"], "source": v["source"]} for v in mains.values()},
+    }
+
+
 def collect_overview(
     state_dir: Path | None = None,
     *,
@@ -1490,8 +1914,10 @@ def collect_overview(
     default_repo_root: Path | None = ROOT,
     t3_runner: Callable[[Path], list[dict[str, Any]] | None] | None = None,
     runtime: dict[str, Any] | None = None,
+    t3_show_runner: Callable[[str], str | None] | None = None,
+    tag_budget_s: float | None = TAG_FETCH_BUDGET_S,
 ) -> dict[str, Any]:
-    """產出跨專案指揮台完整快照。
+    """產出跨專案指揮台完整快照（schema v2：v1 全部欄位＋戰情台 attention_queue 等頂層欄位）。
 
     runtime 是運行態三軸快照（伺服器的背景巡檢會傳進來）；沒給就讀 snapshot.json 裡最新的，太舊或沒有就當場掃一輪。
     """
@@ -1504,9 +1930,23 @@ def collect_overview(
         runtime = latest_runtime(sdir, now=ref_now, default_repo_root=default_repo_root, cfg=cfg, entries=entries)
     runtime_by_id = {str(k).lower(): v for k, v in ((runtime or {}).get("projects") or {}).items() if isinstance(v, dict)}
 
+    from . import threads_gov
+
+    now_links: dict[str, str] = {}
+    for e in entries:
+        now_file = status_repo_dir(sdir) / str(e["id"]) / "NOW.md"
+        if now_file.is_file():
+            try:
+                now_links[str(e["id"])] = parse_now_md(read_utf8(now_file)).get("main_thread") or ""
+            except OSError:
+                pass
+    mains = threads_gov.mainline_map(sdir, now_links)
+    budget = {"remaining": float(tag_budget_s)} if tag_budget_s is not None else None
     projects = [
         collect_project(e, state_dir=sdir, cfg=cfg, now=ref_now, t3_runner=t3_runner,
-                        runtime_project=runtime_by_id.get(str(e["id"]).lower()))
+                        runtime_project=runtime_by_id.get(str(e["id"]).lower()),
+                        mainline=mains.get(str(e["id"]).lower()), t3_show_runner=t3_show_runner,
+                        tag_budget=budget)
         for e in entries
     ]
     projects.sort(
@@ -1535,6 +1975,7 @@ def collect_overview(
     runtime_total = {k: sum(p["runtime_counts"][k] for p in projects) for k in ("services", "ok", "warn", "bad", "idle")}
 
     return {
+        "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "generated_at": iso_utc(ref_now),
         "generated_local": fmt_local_time(ref_now),
         "state_dir": str(sdir),
@@ -1563,26 +2004,36 @@ def collect_overview(
         },
         "runtime": {k: v for k, v in runtime.items() if k != "projects"} if runtime else None,
         "projects": projects,
+        **build_warroom(projects, state_dir=sdir, overload_items=cfg["overload_items"], now=ref_now),
     }
 
 
-_SNAPSHOT_LOCK = threading.Lock()
+_SNAPSHOT_LOCK = threading.RLock()
+
+
+def _newer(a: Any, b: Any) -> bool:
+    """a 的時間是否嚴格比 b 新（解析不了的當最舊）。"""
+    da, db = parse_timestamp(a), parse_timestamp(b)
+    if da is None:
+        return False
+    return db is None or da > db
 
 
 def write_snapshot(state_dir: Path, overview: dict[str, Any] | None = None, *, runtime: dict[str, Any] | None = None) -> Path:
-    """原子寫入 ~/.omnikit/cockpit/snapshot.json（給面板以外的讀者，例如桌面小工具）。
+    """原子寫入 ~/.omnikit/cockpit/snapshot.json（給面板以外的讀者，例如桌面小工具 DeskCat）。
 
-    兩個寫入者共用這一份：開面板時的總覽（專案清單、球權分流），與背景巡檢每一輪的運行態三軸。
-    - 給 overview：整份換成新的總覽。
-    - 給 runtime：換上最新的三軸，並把各專案底下的 runtime 一起更新；沒給 overview 就保留檔案裡上一份總覽。
-    兩邊的運行態取比較新的那一份（總覽可能是拿稍早的運行態算的）。
-    最外層的 generated_at 是「這個檔案最後一次寫入」的時間，前端與看門狗靠它判斷快照有沒有凍結；
-    總覽那一部分是什麼時候採的，另外記在 overview_generated_at。大小只跟專案數與設定的服務數有關，不會越寫越大。
+    兩個寫入者共用這一份：開面板／`--write-snapshot` 時的總覽（專案清單、球權分流、戰情台 v2 欄位），與背景巡檢每一輪的運行態三軸。
+    - 整段讀改寫都在跨行程鎖（cockpit/snapshot.lock）與行程內 RLock 裡做，兩個程序同時寫不會互蓋。
+    - 給 overview：比檔案裡的 overview_generated_at 舊就不採用（保留檔案裡比較新的總覽），防並發倒退。
+    - 給 runtime：換上最新的三軸，並把各專案底下的 runtime 一起更新；比檔案裡的 runtime.generated_at 舊就保留舊的。
+    最外層的 generated_at 是「這個檔案最後一次寫入的內容時間」，前端與看門狗靠它判斷快照有沒有凍結；
+    總覽那一部分是什麼時候採的，另外記在 overview_generated_at。大小只跟專案數、對話數與設定的服務數有關，不會越寫越大。
     """
     out = cockpit_dir(state_dir) / "snapshot.json"
-    with _SNAPSHOT_LOCK:
+    with _SNAPSHOT_LOCK, snapshot_lock(state_dir):
         prev = read_snapshot(state_dir)
-        if overview is not None:
+        prev_ov_at = prev.get("overview_generated_at") or (prev.get("generated_at") if prev.get("projects") is not None else None)
+        if overview is not None and (not prev_ov_at or not _newer(prev_ov_at, overview.get("generated_at"))):
             doc = dict(overview)
             doc["overview_generated_at"] = overview.get("generated_at")
         else:
@@ -1591,17 +2042,30 @@ def write_snapshot(state_dir: Path, overview: dict[str, Any] | None = None, *, r
         kept = prev.get("runtime") if isinstance(prev.get("runtime"), dict) else None
         if kept and isinstance(kept.get("projects"), dict):
             mine = runtime if runtime is not None else (overview or {}).get("runtime") or {}
-            if str(kept.get("generated_at") or "") > str(mine.get("generated_at") or ""):
+            if _newer(kept.get("generated_at"), mine.get("generated_at")) or (
+                    str(kept.get("generated_at") or "") > str(mine.get("generated_at") or "")):
                 runtime = kept
         if runtime is not None:
             doc["runtime"] = runtime
-            doc["generated_at"] = runtime.get("generated_at") or doc.get("generated_at")
+            stamp = runtime.get("generated_at") or doc.get("generated_at")
+            if _newer(doc.get("generated_at"), stamp):
+                stamp = doc.get("generated_at")
+            doc["generated_at"] = stamp
             doc["generated_local"] = runtime.get("generated_local") or doc.get("generated_local")
             by_id = {str(k).lower(): v for k, v in (runtime.get("projects") or {}).items()}
             if isinstance(doc.get("projects"), list):
                 doc["projects"] = [{**p, "runtime": by_id.get(str(p.get("id")).lower())} if isinstance(p, dict) else p
                                    for p in doc["projects"]]
         doc["wake_grace_active"] = bool((doc.get("runtime") or {}).get("wake_grace_active"))
+        if isinstance(doc.get("projects"), list) and not isinstance(doc.get("attention_queue"), list):
+            # 舊呼叫端（只給 v1 形狀的總覽）也補上 v2 戰情台欄位，讀者只要認 schema_version 2
+            try:
+                doc.update(build_warroom(doc["projects"], state_dir=state_dir, overload_items=int(
+                    (doc.get("settings") or {}).get("overload_items") or DEFAULT_CONFIG["overload_items"])))
+            except Exception as exc:  # noqa: BLE001  戰情台欄位算不出來不能讓快照寫不進去
+                sys.stderr.write(f"[cockpit] 戰情台欄位計算失敗：{sanitize(exc)}\n")
+        if doc:
+            doc["schema_version"] = SNAPSHOT_SCHEMA_VERSION
         write_utf8_atomic(out, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
     return out
 
@@ -1781,3 +2245,50 @@ def collect_accounts(state_dir: Path | None = None, *, refresh_agy: bool = False
         "codex": codex_list,
         "alerts": doc.get("alerts") or [],
     }
+
+
+# ---------- CLI：給 DeskCat [刷新] 與 `kit.py next --refresh` 用 ----------
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="OmniKit 戰情台快照採集（寫 ~/.omnikit/cockpit/snapshot.json，schema v2）")
+    ap.add_argument("--write-snapshot", action="store_true", help="採一輪總覽並原子寫入 snapshot.json")
+    ap.add_argument("--state", help="狀態目錄（預設 ~/.omnikit 或 OMNIKIT_STATE_DIR）")
+    ap.add_argument("--json", action="store_true", help="印出寫入的快照摘要（JSON）")
+    ap.add_argument("--no-tags", action="store_true", help="這一輪不開 t3 thread show 讀末句標籤（只用快取）")
+    args = ap.parse_args(argv)
+    if not args.write_snapshot:
+        ap.print_help()
+        return 2
+    state = Path(args.state).expanduser() if args.state else default_state_dir()
+    ov = collect_overview(state, tag_budget_s=0.0 if args.no_tags else TAG_FETCH_BUDGET_S)
+    path = write_snapshot(state, ov)
+    doc = read_snapshot(state)
+    summary = {
+        "ok": True, "path": str(path), "schema_version": doc.get("schema_version"),
+        "generated_at": doc.get("generated_at"), "overview_generated_at": doc.get("overview_generated_at"),
+        "projects": len(doc.get("projects") or []), "attention": len(doc.get("attention_queue") or []),
+        "running": len(doc.get("running_threads") or []), "sick": len(doc.get("sick_threads") or []),
+        "pin_drift": len(doc.get("pin_drift") or []), "gc_proposals": len(doc.get("gc_proposals") or []),
+    }
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False))
+    else:
+        print(f"snapshot.json 已寫入（schema v{summary['schema_version']}）：{path}；"
+              f"輪到你／可收割／病態 {summary['attention']} 筆、在跑 {summary['running']} 條、掉 pin 主線 {summary['pin_drift']} 條")
+    return 0
+
+
+if __name__ == "__main__":
+    # 直接 `uv run engine/cockpit/collector.py` 時改用套件身分載入，讓 `from . import probes, threads_gov` 可用
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+        except (AttributeError, ValueError):
+            pass
+    from engine.cockpit import collector as _pkg_collector
+
+    sys.exit(_pkg_collector.main())

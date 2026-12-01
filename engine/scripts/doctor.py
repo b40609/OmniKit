@@ -696,6 +696,42 @@ def check_repo_invariants(repo: Path) -> list[dict]:
     return out
 
 
+def check_warroom(state: Path, now: datetime | None = None) -> list[dict]:
+    """M1 第 0 層入口：warroom_hook.py 有沒有接進 Claude hook、snapshot.json 是不是 schema v2 而且夠新、掉 pin 主線幾條。"""
+    out = []
+    wired = any(script == claude_allow.WARROOM and event == "SessionStart" for event, script, _ in claude_allow.HOOKS)
+    out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）", OK if wired else FAIL,
+                   "已接進 claude_allow.HOOKS（薄 plugin hooks.json 同步帶入；Codex 暫不接，避免要求重新信任 hooks）"
+                   if wired else "claude_allow.HOOKS 沒有 warroom_hook.py"))
+    snap = state / "cockpit" / "snapshot.json"
+    if not snap.is_file():
+        out.append(row("戰情台", "", "snapshot.json", OK, "還沒有快照（戰情台 hook 保持靜默）；要看就跑 uv run engine/scripts/kit.py next --refresh"))
+        return out
+    try:
+        doc = json.loads(snap.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        out.append(row("戰情台", "", "snapshot.json", WARN, f"讀不到或損毀：{type(exc).__name__}"))
+        return out
+    ver = doc.get("schema_version") if isinstance(doc, dict) else None
+    made = None
+    try:
+        made = datetime.fromisoformat(str(doc.get("overview_generated_at") or doc.get("generated_at")))
+    except (TypeError, ValueError):
+        made = None
+    ref = now or datetime.now(UTC)
+    age_h = (ref - made).total_seconds() / 3600.0 if made and made.tzinfo else None
+    if ver != 2:
+        out.append(row("戰情台", "", "snapshot.json schema", WARN, f"schema_version={ver}：重跑 collector.py --write-snapshot 升到 v2"))
+    elif age_h is None or age_h > 24:
+        out.append(row("戰情台", "", "snapshot.json", WARN, "總覽超過 24 小時沒更新：SessionStart 戰情台會保持靜默"))
+    else:
+        drift = len(doc.get("pin_drift") or [])
+        out.append(row("戰情台", "", "snapshot.json", OK if not drift else WARN,
+                       f"schema v2、{age_h:.1f} 小時前；輪到你／可收割／病態 {len(doc.get('attention_queue') or [])} 筆"
+                       + (f"；掉 pin 主線 {drift} 條（請重新釘選）" if drift else "")))
+    return out
+
+
 def check_tripwire_stats(state: Path) -> list[dict]:
     """彙總 ~/.omnikit/harness/tripwire-hits.jsonl 的護欄絆線命中紀錄（含近 30 天與累計，對話內不跨目錄讀檔）。"""
     from datetime import UTC, datetime, timedelta
@@ -772,6 +808,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_hook_e2e_and_python(env, sync.ROOT)
     rows += check_repo_invariants(sync.resolve_real_repo(env.repo, env.state))
     rows += check_tripwire_stats(env.state)
+    rows += check_warroom(env.state)
     rows += state_rows
     if pre:
         rows += preflight(run)
@@ -976,6 +1013,22 @@ def selftest() -> int:
               and iso_rows["T3（codex_isolated）"]["status"] == OK
               and iso_rows["T3（codex_dup）"]["status"] == WARN
               and iso_rows["T3（codex_rel）"]["status"] == WARN)
+
+        # 戰情台（M1）：hook 有接、沒有快照 WARN、v2 新快照 OK、掉 pin WARN、舊 schema WARN
+        wstate = base / "warroom-state"
+        w_none = check_warroom(wstate)
+        (wstate / "cockpit").mkdir(parents=True)
+        w_now = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
+        snap = {"schema_version": 2, "overview_generated_at": "2026-12-01T08:00:00+00:00", "attention_queue": [{}], "pin_drift": []}
+        (wstate / "cockpit" / "snapshot.json").write_text(json.dumps(snap), encoding="utf-8")
+        w_ok = check_warroom(wstate, now=w_now)
+        (wstate / "cockpit" / "snapshot.json").write_text(json.dumps({**snap, "pin_drift": [{"thread_id": "m"}]}), encoding="utf-8")
+        w_drift = check_warroom(wstate, now=w_now)
+        (wstate / "cockpit" / "snapshot.json").write_text(json.dumps({**snap, "schema_version": 1}), encoding="utf-8")
+        w_v1 = check_warroom(wstate, now=w_now)
+        check("戰情台：warroom_hook 已接進 HOOKS；沒快照只提示（OK）、v2 新快照 OK、掉 pin 與舊 schema WARN",
+              w_none[0]["status"] == OK and w_none[1]["status"] == OK and w_ok[1]["status"] == OK
+              and w_drift[1]["status"] == WARN and "掉 pin" in w_drift[1]["detail"] and w_v1[1]["status"] == WARN)
 
     failed = [n for n, ok in checks if not ok]
     for name, ok in checks:

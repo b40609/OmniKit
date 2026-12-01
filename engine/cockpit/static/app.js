@@ -152,22 +152,30 @@
       if (p.t3?.available) t3Available = true;
       for (const th of (p.t3?.threads || [])) {
         const st = String(th.status || "idle").toLowerCase();
+        const tag = String(th.status_tag || "");
         const item = {
           projectId: p.id,
           projectName: p.name || p.id,
           title: th.title || "未命名對話",
           status: st,
-          statusLabel: statusText[st] || st,
+          statusLabel: tag || statusText[st] || st,
           updatedAt: th.updated_at || "",
           overloaded: Boolean(th.overloaded),
           isSubagent: Boolean(th.is_subagent),
           link: safeUrl(th.link),
         };
-        if (st === "waiting" || st === "failed" || st === "interrupted") {
+        // 末句狀態標籤優先（R1-3）：等你決定／卡住 → 等你、進行中 → 工作中、完成待收尾 → 可收尾（主線永不收尾）；沒標籤才看 T3 status
+        if (tag === "【等你決定】" || tag === "【卡住】") {
+          buckets.attention.push(item);
+        } else if (tag === "【進行中】") {
+          buckets.running.push(item);
+        } else if (tag === "【完成待收尾】") {
+          if (!th.is_mainline) buckets.settle.push(item);
+        } else if (st === "waiting" || st === "failed" || st === "interrupted") {
           buckets.attention.push(item);
         } else if (st === "running" || st === "starting" || st === "preparing" || st === "queued") {
           buckets.running.push(item);
-        } else if (st === "completed" || (st === "idle" && item.isSubagent)) {
+        } else if (!th.is_mainline && (st === "completed" || (st === "idle" && item.isSubagent))) {
           buckets.settle.push(item);
         }
       }
