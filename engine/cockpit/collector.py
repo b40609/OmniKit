@@ -9,7 +9,9 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -18,11 +20,12 @@ import subprocess
 import sys
 import tempfile
 import threading
-from collections.abc import Callable
+import time
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS_DIR = ROOT / "engine" / "scripts"
@@ -209,6 +212,89 @@ def write_utf8_atomic(path: Path, content: str) -> None:
         except OSError:
             pass
         raise
+
+
+# ---------- 跨行程檔案鎖（同執行緒可重入） ----------
+
+def _file_lock_held() -> dict[str, int]:
+    """全行程共用的同執行緒鎖計數表（掛在 sys 上：`engine.cockpit.collector` 與直接執行的 __main__ 兩份載入共用）。"""
+    tl = getattr(sys, "_omnikit_cockpit_lock_local", None)
+    if tl is None:
+        tl = threading.local()
+        sys._omnikit_cockpit_lock_local = tl  # type: ignore[attr-defined]
+    held = getattr(tl, "held", None)
+    if held is None:
+        held = {}
+        tl.held = held
+    return held
+
+
+@contextlib.contextmanager
+def file_lock(lock_file: Path, *, timeout_s: float = 20.0) -> Iterator[None]:
+    """跨行程與跨執行緒排他鎖（對齊 kit.py 的 kit_lock）：Windows 用 msvcrt.locking、其他用 fcntl.flock。
+    同一執行緒重入只加計數，不會自己卡死；鎖的是旁邊的 .lock 檔，讀者（DeskCat）讀 snapshot.json 不受影響。"""
+    key = os.path.normcase(os.path.abspath(str(lock_file)))
+    held = _file_lock_held()
+    if held.get(key, 0) > 0:
+        held[key] += 1
+        try:
+            yield
+        finally:
+            held[key] -= 1
+            if held[key] <= 0:
+                held.pop(key, None)
+        return
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    f = open(lock_file, "a+b")  # noqa: SIM115  鎖要跨 yield 持有，手動關閉
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"等 {lock_file.name} 超過 {timeout_s:g} 秒") from None
+                    time.sleep(0.02)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held.pop(key, None)
+                try:
+                    f.seek(0)
+                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+        else:
+            import fcntl
+
+            deadline = time.monotonic() + timeout_s
+            while True:
+                try:
+                    fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        raise TimeoutError(f"等 {lock_file.name} 超過 {timeout_s:g} 秒") from None
+                    time.sleep(0.02)
+            held[key] = 1
+            try:
+                yield
+            finally:
+                held.pop(key, None)
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+    finally:
+        f.close()
+
+
+def snapshot_lock(state_dir: Path):
+    """snapshot.json 的讀改寫鎖：`<state>/cockpit/snapshot.lock`。"""
+    return file_lock(cockpit_dir(state_dir) / "snapshot.lock")
 
 
 # ---------- 設定與安全路徑 ----------
@@ -933,17 +1019,1060 @@ def rewrite_t3_link(original_link: str | None, t3_base_url: str) -> str:
     return link
 
 
+STATUS_TAG_RE = re.compile(r"^\s*(【(?:等你決定|卡住|進行中|完成待收尾)】)")
+NEEDS_ME_TAGS = ("【等你決定】", "【卡住】")
+IN_PROGRESS_TAG = "【進行中】"
+DONE_TAG = "【完成待收尾】"
+RUNNING_STATES = ("running", "starting", "preparing", "queued")
+FAILED_STATES = ("failed", "interrupted")
+TAG_CACHE_MAX = 1500
+TAG_CACHE_VERSION = 18  # v18 起硬停吞尾封殺懸空 \ / 與緊接硬停之非法起點外洩，且 _classify_glued_slash 跳詞不再吞越 \、//、:、../ 與尾端懸空 /
+TAG_FETCH_TIMEOUT_S = 6
+SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
+_COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
+_FORGE_DELIVERABLE_URL_RE = re.compile(
+    r"https://(?:github\.com|gitlab\.com)/[\w.-]+/[\w.-]+/(?:pull/\d+|merge_requests/\d+|commit/[0-9a-f]{7,40}|releases/tag/[^\s)\]]+)",
+    re.IGNORECASE,
+)
+# 顯式定界路徑：Markdown 連結（O(N) 單向掃描）、反引號、雙引號（限 .done 路徑且不含中文斷句標點）、尖括號（限 .done 路徑）
+_BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]+)`")
+_DQUOTE_SPAN_RE = re.compile(r'"([^\s"\r\n][^"\r\n，。；、：]*\.done)"', re.IGNORECASE)
+_ANGLE_SPAN_RE = re.compile(r"<([^\s<>\r\n][^<>\r\n]*\.done)>", re.IGNORECASE)
+# 確定性 O(N) 裸路徑詞法掃描器（預索引 URI + 單向消費、零回溯：每段起點一旦命中必整段抹除，絕不回退較短前綴或外洩尾段）
+# 硬停字元收斂為換行、反引號、雙引號與中文句間斷句標點（若硬停前尚未出現 .done，會一併吞除緊黏後方的非空白尾段防外洩）
+_HARD_STOP_CHARS = frozenset("\r\n`\"，。；、")
+_URI_STOP_CHARS = frozenset(" \t\r\n)\"`'<>|，。；、：！？（）「」『』【】*")
+_DONE_AFTER_STOP_CHARS = frozenset(")]}>([{,;'\"!*，。；、：！？（）「」『』【】|<>")
+_PUNCT_AFTER_DOT_OR_Q = frozenset(" \t\r\n,;:)]}>\"'`，。；、：！？（）「」『』【】|<>*")
+_POSIX_LB_CHARS = frozenset(" \t\r\n([<{,;)]}\"'=：，。；、！？（【「『）】」』|*`")
+_SCHEME_PREV_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
+_WIN_PREV_FORBID = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\\/.?")
+_BRACKET_OPEN_TO_CLOSE: dict[str, str] = {
+    "(": ")", "（": "）", "[": "]", "【": "】", "{": "}", "「": "」", "『": "』",
+}
+_BRACKET_CLOSE_TO_OPEN: dict[str, str] = {v: k for k, v in _BRACKET_OPEN_TO_CLOSE.items()}
+_OUTER_CLOSE_FOLLOW_CHARS = frozenset(" \t\r\n,;:.!?)]}）】」』`\"<>|，。；、：！？*")
+_WORD_SEP_CHARS = frozenset(" \t\r\n,;|<>\"'`，。；、：!！？*()[]{}（）【】「」『』")
+# 純相對 token 切分：保留括號、撇號與 ：！？*，避免把 M1：final.done、report（v2）.done、O'Brien.done 或 missing(1)final.done 切碎
+_RAW_TOKEN_SPLIT_RE = re.compile(r"[\s,;|<>\"`，。；、]+")
+_OUTER_DELIM_PAIRS: tuple[tuple[str, str], ...] = (
+    ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ("{", "}"), ("「", "」"), ("『", "』"), ("'", "'"), ("*", "*"),
+)
+_DONE_FOLLOWED_BY_OPEN_RE = re.compile(r"^(.+?\.done)([(\[（【「『：！？*].*)$", re.IGNORECASE)
+_INNER_BRACKET_DONE_RE = re.compile(
+    r"[(\[（【「『]([^()\[\]（）【】「」『』]+?\.done)[)\]）】」』]",
+    re.IGNORECASE,
+)
+
+
+_HEX_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
+
+
+def _git_commit_exists(project_path: Path | None, sha: str) -> bool:
+    """嚴格驗證 sha 在該專案 git 物件庫中對應到唯一一個 commit 物件雜湊
+    （使用 --disambiguate 只查物件雜湊前綴，絕不把同名分支／tag 如 deadbee 誤當提交）。"""
+    cand = str(sha or "").strip()
+    if project_path is None or not _HEX_SHA_RE.fullmatch(cand):
+        return False
+    try:
+        if not project_path.is_dir() or not (project_path / ".git").exists():
+            return False
+    except OSError:
+        return False
+    low = cand.lower()
+    rc, out, _err = _run_cmd(
+        ["git", "--no-replace-objects", "-C", str(project_path), "rev-parse", f"--disambiguate={low}"],
+        timeout=3,
+    )
+    if rc != 0:
+        return False
+    matches = [ln.strip().lower() for ln in out.splitlines() if ln.strip()]
+    if len(matches) != 1 or not matches[0].startswith(low) or not _HEX_SHA_RE.fullmatch(matches[0]):
+        return False
+    rc_t, out_t, _err_t = _run_cmd(
+        ["git", "--no-replace-objects", "-C", str(project_path), "cat-file", "-t", matches[0]],
+        timeout=3,
+    )
+    return rc_t == 0 and out_t.strip() == "commit"
+
+
+_WIN_DRIVE_REL_RE = re.compile(r"\A[A-Za-z]:(?![\\/])")
+_WIN_ABS_PATH_RE = re.compile(r"\A[A-Za-z]:[\\/]")
+
+
+def _is_strict_abs_path(txt: str) -> bool:
+    """嚴格判定是否為無 cwd 相依性的絕對路徑（排除 Windows 磁碟機相對路徑 C:foo、根相對 \\foo 與 UNC）。"""
+    if not txt or _WIN_DRIVE_REL_RE.match(txt) or txt.startswith(("\\\\", "//")):
+        return False
+    p = Path(txt)
+    if os.name == "nt":
+        return bool(_WIN_ABS_PATH_RE.match(txt)) and p.is_absolute()
+    return txt.startswith("/") and p.is_absolute()
+
+
+def _resolve_local_file(
+    raw_target: str, project_path: Path | None, *, allow_fragment: bool = False
+) -> Path | None:
+    """解析交付檔或 .done 路徑並回傳規範化絕對路徑：
+    - 嚴格拒絕 Windows 磁碟機相對路徑（如 C:deliver.md）、根相對（/foo、\\foo）、UNC 與逃逸出 project_path 的相對路徑；
+    - 嚴格絕對路徑／本機 file:// 直接驗證存在並回 resolve() 後的絕對路徑；
+    - 相對路徑一律只相對於 project_path.resolve() 解析並驗證 is_relative_to(proj_root)，絕不依賴行程 cwd；
+    - 預設 allow_fragment=False（.done 絕不剝離 #/?，保護 report #42.done 且杜絕 real.done#missing.done 誤放行）；
+      僅 Markdown 交付連結開啟 allow_fragment=True，並一律先查原檔名再退回剝離 #/?。"""
+    target = str(raw_target or "").strip().strip("`<>\"")
+    if len(target) >= 2 and target[0] == "'" and target[-1] == "'":
+        target = target[1:-1].strip()
+    if not target:
+        return None
+    low = target.lower()
+    if low.startswith("file://"):
+        try:
+            sp = urlsplit(target)
+        except ValueError:
+            return None
+        if sp.netloc and sp.netloc.lower() != "localhost":
+            return None
+        if not allow_fragment and (sp.fragment or sp.query or "#" in target or "?" in target):
+            return None
+        path_str = unquote(sp.path)
+        if os.name == "nt" and len(path_str) >= 3 and path_str[0] == "/" and path_str[2] == ":":
+            path_str = path_str[1:]
+        if not _is_strict_abs_path(path_str):
+            return None
+        cand = Path(path_str)
+        try:
+            if len(path_str) > 32767 or not cand.is_file():
+                return None
+            resolved = cand.resolve()
+            return resolved if resolved.is_file() else None
+        except (OSError, ValueError):
+            return None
+    if "://" in target or len(target) > 32767:
+        return None
+    # 辨識 Windows 合法擴展長路徑前綴 \\?\<Drive>:\（避免把前綴內的 ? 當成 query 截斷；\\?\UNC\ 仍拒絕）
+    if os.name == "nt" and target.startswith("\\\\?\\") and _WIN_ABS_PATH_RE.match(target[4:]):
+        ext_cands = [target]
+        if allow_fragment:
+            tail = target[4:].split("#", 1)[0].split("?", 1)[0]
+            if tail and _WIN_ABS_PATH_RE.match(tail) and f"\\\\?\\{tail}" != target:
+                ext_cands.append(f"\\\\?\\{tail}")
+        for clean_ext in ext_cands:
+            try:
+                p_ext = Path(clean_ext)
+                if not p_ext.is_file():
+                    continue
+                resolved = p_ext.resolve()
+                if resolved.is_file():
+                    return resolved
+            except (OSError, ValueError):
+                continue
+        return None
+    cands = [target]
+    if allow_fragment:
+        stripped = target.split("#", 1)[0].split("?", 1)[0]
+        if stripped and stripped != target:
+            cands.append(stripped)
+    for clean in cands:
+        if not clean or _WIN_DRIVE_REL_RE.match(clean) or clean.startswith(("\\\\", "//")):
+            continue
+        if _is_strict_abs_path(clean):
+            try:
+                p_abs = Path(clean)
+                if not p_abs.is_file():
+                    continue
+                resolved = p_abs.resolve()
+                if resolved.is_file():
+                    return resolved
+            except (OSError, ValueError):
+                continue
+            continue
+        # 純專案相對路徑：嚴格拒絕根相對前綴（Windows 的 /foo、\foo）與任何磁碟機前綴，一律限制在 project_path 內
+        if project_path is None or clean.startswith(("/", "\\")):
+            continue
+        if _WIN_DRIVE_REL_RE.match(clean) or _WIN_ABS_PATH_RE.match(clean):
+            continue
+        p_rel = Path(clean)
+        if p_rel.drive or p_rel.root:
+            continue
+        try:
+            proj_root = project_path.resolve()
+            raw_cand = proj_root / p_rel
+            if not raw_cand.is_file():
+                continue
+            cand = raw_cand.resolve()
+            if cand.is_relative_to(proj_root) and cand.is_file():
+                return cand
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def _is_existing_abs_file(raw_path: str) -> bool:
+    """只接受嚴格絕對路徑並查驗磁碟檔案存在（拒絕相對路徑、Windows 磁碟機相對路徑 C:foo 與 UNC）。"""
+    txt = str(raw_path or "").strip()
+    if not _is_strict_abs_file_str(txt):
+        return False
+    try:
+        return Path(txt).is_file()
+    except OSError:
+        return False
+
+
+def _is_strict_abs_file_str(txt: str) -> bool:
+    if not txt:
+        return False
+    if os.name == "nt" and txt.startswith("\\\\?\\") and _WIN_ABS_PATH_RE.match(txt[4:]):
+        return True
+    return _is_strict_abs_path(txt)
+
+
+def _verify_deliverable_ref(deliver_ref: str, project_path: Path | None = None) -> bool:
+    """實時重驗已記錄的可重查交付座標（commit:<sha>、GitHub/GitLab URL 或磁碟絕對路徑檔）。"""
+    ref = str(deliver_ref or "").strip()
+    if not ref:
+        return False
+    if ref.startswith("commit:"):
+        sha = ref.split(":", 1)[1].strip()
+        return bool(sha) and _git_commit_exists(project_path, sha)
+    if ref.startswith(("https://", "http://")):
+        return bool(_FORGE_DELIVERABLE_URL_RE.fullmatch(ref))
+    return _is_existing_abs_file(ref)
+
+
+def _strip_md_link_title(raw: str) -> str:
+    """嚴格 O(N) 剝除 Markdown 連結末尾可選的引號標題（如 `path "title"`），杜絕大量空白觸發正則平方回溯。"""
+    s = raw.strip()
+    if len(s) >= 3 and s.endswith('"'):
+        open_q = s.rfind('"', 0, len(s) - 1)
+        if open_q > 0 and s[open_q - 1].isspace():
+            return s[:open_q].rstrip()
+    return s
+
+
+def _extract_and_strip_md_links(text: str) -> tuple[list[str], str]:
+    """嚴格 O(N) 單向掃描 Markdown 連結 `](...)`（支援尖括號 `<...>` 與一層平衡括號如 `Program Files (x86)`），
+    回傳 (targets, stripped_text)，杜絕大量未閉合 `](` 觸發平方回溯。"""
+    if "](" not in text or ")" not in text:
+        return [], text
+    n = len(text)
+    targets: list[str] = []
+    out: list[str] = []
+    has_gt = ">" in text
+    pos = 0
+    while pos < n:
+        idx = text.find("](", pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        start = idx + 2
+        if start < n and text[start] == "<":
+            if has_gt:
+                gt = text.find(">", start + 1)
+                if gt == -1:
+                    has_gt = False
+                elif gt + 1 < n and text[gt + 1] == ")":
+                    seg = text[start + 1 : gt]
+                    if "\r" not in seg and "\n" not in seg:
+                        raw = seg.strip()
+                        if raw:
+                            targets.append(raw)
+                        out.append(text[pos:idx])
+                        out.append(" ")
+                        pos = gt + 2
+                        continue
+            out.append(text[pos : idx + 2])
+            pos = idx + 2
+            continue
+        j = start
+        depth = 0
+        closed = -1
+        while j < n:
+            ch = text[j]
+            if ch in "\r\n":
+                break
+            if ch == "(":
+                if depth >= 1:
+                    break
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    closed = j
+                    break
+                depth -= 1
+            elif ch == "]" and j + 1 < n and text[j + 1] == "(":
+                break
+            j += 1
+        if closed != -1:
+            raw = _strip_md_link_title(text[start:closed])
+            if raw:
+                targets.append(raw)
+            out.append(text[pos:idx])
+            out.append(" ")
+            pos = closed + 1
+        else:
+            adv = max(idx + 2, j)
+            out.append(text[pos:adv])
+            pos = adv
+    return targets, "".join(out)
+
+
+def _iter_md_link_targets(body: str) -> Iterator[str]:
+    targets, _ = _extract_and_strip_md_links(body)
+    yield from targets
+
+
+def _find_deliverable(body: str, project_path: Path | None = None) -> tuple[bool, str]:
+    """檢查回覆是否帶有可重查的實際交付（GitHub/GitLab PR/commit URL、磁碟存在之交付檔、或專案 git 真實存在的 commit）；
+    不放行背景參考連結（example.invalid）與不存在的 commit hash（例如 commit deadbee）。"""
+    m_url = _FORGE_DELIVERABLE_URL_RE.search(body)
+    if m_url:
+        return True, m_url.group(0)
+    for target in _iter_md_link_targets(body):
+        if _FORGE_DELIVERABLE_URL_RE.fullmatch(target):
+            return True, target
+        found = _resolve_local_file(target, project_path, allow_fragment=True)
+        if found is not None:
+            return True, str(found)
+    for m in _COMMIT_SHA_RE.finditer(body):
+        sha = m.group(1) or m.group(2) or ""
+        if sha and _git_commit_exists(project_path, sha):
+            return True, f"commit:{sha}"
+    return False, ""
+
+
+def _is_wrapped_by_pair(txt: str, left: str, right: str) -> bool:
+    if len(txt) < 2 or txt[0] != left or txt[-1] != right:
+        return False
+    if left == right:
+        return True
+    depth = 0
+    for idx, ch in enumerate(txt):
+        if ch == left:
+            depth += 1
+        elif ch == right:
+            depth -= 1
+            if depth == 0:
+                return idx == len(txt) - 1
+    return False
+
+
+def _strip_outer_delims(txt: str) -> str:
+    cur = txt.strip()
+    for _ in range(4):
+        nxt = cur.rstrip(".,;:")
+        changed = False
+        for lch, rch in _OUTER_DELIM_PAIRS:
+            if _is_wrapped_by_pair(nxt, lch, rch):
+                cur = nxt[1:-1].strip()
+                changed = True
+                break
+        if not changed:
+            return cur
+    return cur
+
+
+def _is_posix_lb(line: str, idx: int) -> bool:
+    if idx == 0:
+        return True
+    prev = line[idx - 1]
+    if prev in _POSIX_LB_CHARS:
+        return True
+    if prev == ">":
+        # 允許 HTML 標籤後如 <br>/abs，排除箭頭 ->/ 與 =>/
+        return idx < 2 or line[idx - 2] not in ("-", "=")
+    if prev == ":":
+        # 允許行首 :\、非 ASCII/非字母冒號（路徑:\）與多字母標籤冒號（path:\），排除單字母磁碟機 C:\
+        if idx == 1:
+            return True
+        p2 = line[idx - 2]
+        if not (p2.isascii() and p2.isalpha()):
+            return True
+        return idx >= 3 and line[idx - 3].isascii() and line[idx - 3].isalpha()
+    return False
+
+
+def _done_stop_next_idx(line: str, j: int, span_start: int) -> int | None:
+    """若位置 j 剛結束 .done 且此處為合法停止邊界，回傳 j；
+    若為連續 ./? 續接（如 .done..bak）回傳跳過後的下一個索引（> j，不停）；否則回傳 None。"""
+    if j < span_start + 5 or line[j - 5 : j].lower() != ".done":
+        return None
+    n = len(line)
+    c = line[j]
+    if c in _DONE_AFTER_STOP_CHARS:
+        return j
+    if c == ":" and (j + 1 == n or line[j + 1] in _PUNCT_AFTER_DOT_OR_Q or not line[j + 1].isascii()):
+        return j
+    if c in ".?":
+        m = j + 1
+        while m < n and line[m] == c:
+            m += 1
+        if m == n or line[m] in _PUNCT_AFTER_DOT_OR_Q:
+            return j
+        return m
+    return None
+
+
+def _index_uri_starts(line: str) -> dict[int, tuple[str, int]]:
+    """O(N) 預掃描整行所有 `://` 並反推最左 scheme 起點，消除逐字元重跑正則的平方退化。"""
+    if "://" not in line:
+        return {}
+    starts: dict[int, tuple[str, int]] = {}
+    n = len(line)
+    pos = 0
+    min_left = 0
+    while True:
+        sep = line.find("://", pos)
+        if sep == -1:
+            break
+        left = sep
+        while left > min_left and line[left - 1] in _SCHEME_PREV_CHARS:
+            left -= 1
+        scheme = line[left:sep]
+        after = sep + 3
+        if scheme:
+            low_s = scheme.lower()
+            glued_digit = left > 0 and line[left - 1].isdigit()
+            if low_s == "file" and not glued_digit:
+                if after < n and line[after] == "/":
+                    starts[left] = ("valid", after + 1)
+                elif line[after : after + 10].lower() == "localhost/":
+                    starts[left] = ("valid", after + 10)
+                else:
+                    starts[left] = ("invalid", after)
+            elif low_s.endswith("file"):
+                # 如 1file:///、１file:/// 或 xfile:/// 黏著畸形前綴：整段標為 invalid 抹除
+                starts[left] = ("invalid", after)
+            elif any(c.isascii() and c.isalpha() for c in scheme):
+                starts[left] = ("invalid_uri", after)
+        min_left = after
+        pos = after
+    return starts
+
+
+def _is_win_prev_glued(line: str, idx: int) -> bool:
+    if idx <= 0:
+        return False
+    prev = line[idx - 1]
+    return prev in _WIN_PREV_FORBID or prev.isdigit()
+
+
+def _match_bare_start(
+    line: str, idx: int, uri_starts: dict[int, tuple[str, int]]
+) -> tuple[str, int] | None:
+    """嚴格 O(1) 辨識游標 idx 之裸路徑／URI 起點，回傳 (kind, prefix_end)；未命中回 None。
+    kind 值：valid、invalid、invalid_uri、invalid_win_rel。"""
+    uri_hit = uri_starts.get(idx)
+    if uri_hit is not None:
+        return uri_hit
+    n = len(line)
+    if idx >= n:
+        return None
+    ch = line[idx]
+    if ch.isascii() and ch.isalpha():
+        if idx + 2 < n and line[idx + 1] == ":":
+            nxt = line[idx + 2]
+            if nxt in ("\\", "/"):
+                if _is_win_prev_glued(line, idx):
+                    return "invalid", idx + 3
+                return "valid", idx + 3
+            if not nxt.isspace():
+                if not _is_win_prev_glued(line, idx):
+                    return "invalid_win_rel", idx + 2
+                prev = line[idx - 1]
+                if not (prev.isascii() and prev.isalpha()):
+                    return "invalid", idx + 2
+        return None
+    if ch == "\\":
+        if idx + 1 < n and line[idx + 1] == "\\":
+            if idx > 0 and line[idx - 1] == "\\":
+                return None
+            if (
+                idx + 6 < n
+                and line[idx + 2] == "?"
+                and line[idx + 3] == "\\"
+                and line[idx + 4].isascii()
+                and line[idx + 4].isalpha()
+                and line[idx + 5] == ":"
+                and line[idx + 6] in ("\\", "/")
+            ):
+                if _is_win_prev_glued(line, idx):
+                    return "invalid", idx + 7
+                return "valid", idx + 7
+            return "invalid", idx + 2
+        if (
+            _is_posix_lb(line, idx)
+            and idx + 1 < n
+            and not line[idx + 1].isspace()
+            and line[idx + 1] not in _HARD_STOP_CHARS
+        ):
+            return "invalid", idx + 1
+        return None
+    if ch == "/":
+        if idx + 1 < n and line[idx + 1] == "/":
+            if idx > 0 and line[idx - 1] == "/":
+                return None
+            return "invalid", idx + 2
+        if (
+            _is_posix_lb(line, idx)
+            and idx + 1 < n
+            and not line[idx + 1].isspace()
+            and line[idx + 1] not in _HARD_STOP_CHARS
+        ):
+            return "valid", idx + 1
+        return None
+    if ch == ".":
+        if idx + 2 < n and line[idx + 1] == "." and line[idx + 2] in ("\\", "/"):
+            return "invalid", idx + 3
+        if idx + 1 < n and line[idx + 1] in ("\\", "/") and _is_posix_lb(line, idx):
+            return "valid", idx + 2
+    return None
+
+
+def _classify_glued_slash(
+    line: str, idx: int, word_start: int, uri_starts: dict[int, tuple[str, int]]
+) -> tuple[str, int, int] | None:
+    """頂層與硬停吞尾共用之單一真相判定：
+    辨識非 _is_posix_lb 的黏著單反斜線（1\\、見\\、~\\、報告\\）與黏著／相對單正斜線（1/tmp/...、->/、報告/ok.done）。
+    回傳：
+      - ("valid"|"invalid", word_start, idx + 1)：啟動跨空白 span 消費；
+      - ("skip", idx, w_end)：自然語言斜線詞（CI/CD）或全數字分數／日期（1/2、2026/12/01），一次跳至 w_end 維持 O(N)；
+      - None：非上述起點。"""
+    n = len(line)
+    ch = line[idx]
+    if (
+        ch == "\\"
+        and idx + 1 < n
+        and line[idx + 1] != "\\"
+        and not line[idx + 1].isspace()
+        and line[idx + 1] not in _HARD_STOP_CHARS
+    ):
+        prefix_word = line[word_start:idx]
+        if not prefix_word or prefix_word.isdigit() or not prefix_word[0].isalpha():
+            return "invalid", word_start, idx + 1
+        return "valid", word_start, idx + 1
+    if (
+        ch == "/"
+        and idx + 1 < n
+        and line[idx + 1] != "/"
+        and not line[idx + 1].isspace()
+        and line[idx + 1] not in _HARD_STOP_CHARS
+    ):
+        prefix_word = line[word_start:idx]
+        w_end = idx + 1
+        while (
+            w_end < n
+            and not line[w_end].isspace()
+            and line[w_end] not in _WORD_SEP_CHARS
+            and line[w_end] not in ("\\", ":")
+            and w_end not in uri_starts
+        ):
+            if line[w_end] == "/" and w_end + 1 < n and line[w_end + 1] == "/":
+                break
+            if (
+                line[w_end] == "."
+                and w_end + 2 < n
+                and line[w_end + 1] == "."
+                and line[w_end + 2] in ("\\", "/")
+            ):
+                break
+            stop_res = _done_stop_next_idx(line, w_end, word_start)
+            if stop_res == w_end:
+                break
+            if stop_res is not None:
+                w_end = stop_res
+                continue
+            w_end += 1
+        full_word = line[word_start:w_end]
+        if idx == word_start or not line[idx - 1].isalnum():
+            return "invalid", word_start, idx + 1
+        if prefix_word.isdigit():
+            if w_end > idx + 1 and all(seg.isdigit() for seg in full_word.split("/")):
+                return "skip", idx, w_end
+            return "invalid", word_start, idx + 1
+        if full_word.lower().endswith(".done"):
+            return "valid", word_start, idx + 1
+        if w_end > idx + 1 and line[w_end - 1] == "/":
+            w_end -= 1
+        if w_end == idx + 1:
+            return None
+        return "skip", idx, w_end
+    return None
+
+
+def _scan_bare_paths(
+    line: str, on_valid: Callable[[str], None], uri_starts: dict[int, tuple[str, int]] | None = None
+) -> str:
+    """嚴格 O(N) 單向詞法掃描一行裸文：
+    - 命中任何路徑／URI 起點（含跨平台黏著 / 與 \\ 前綴）時單向消費至硬停邊界並整段抹除，絕不回溯或外洩尾段；
+    - 連續空白與連續句點／問號皆單次跳躍推進，消除平方效能退化；
+    - 頂層與硬停吞尾共用 _match_bare_start 與 _classify_glued_slash，確保行為 100% 一致無規則分歧。"""
+    n = len(line)
+    if uri_starts is None:
+        uri_starts = _index_uri_starts(line)
+    out: list[str] = []
+    open_before: dict[str, int] = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
+    word_start = 0
+    word_out_idx = 0
+    i = 0
+    while i < n:
+        started = _match_bare_start(line, i, uri_starts)
+        span_start = i
+        if started is None:
+            glued = _classify_glued_slash(line, i, word_start, uri_starts)
+            if glued is not None:
+                g_kind, g_start, g_end = glued
+                if g_kind == "skip":
+                    out.append(line[i:g_end])
+                    i = g_end
+                    word_start = g_end
+                    word_out_idx = len(out)
+                    continue
+                del out[word_out_idx:]
+                span_start = g_start
+                started = (g_kind, g_end)
+        if started is None:
+            ch = line[i]
+            out.append(ch)
+            if ch in _BRACKET_OPEN_TO_CLOSE:
+                open_before[ch] += 1
+            elif ch in _BRACKET_CLOSE_TO_OPEN:
+                op = _BRACKET_CLOSE_TO_OPEN[ch]
+                if open_before[op] > 0:
+                    open_before[op] -= 1
+            i += 1
+            if ch.isspace() or ch in _WORD_SEP_CHARS or ch == ":":
+                word_start = i
+                word_out_idx = len(out)
+            continue
+        kind, prefix_end = started
+        j = prefix_end
+        if kind == "invalid_uri":
+            bdepth = 0
+            while j < n:
+                c = line[j]
+                if c == "[":
+                    bdepth += 1
+                    j += 1
+                    continue
+                if c == "]" and bdepth > 0:
+                    bdepth -= 1
+                    j += 1
+                    continue
+                if c in _URI_STOP_CHARS or (c == "]" and bdepth == 0):
+                    break
+                if c in ",;":
+                    if j >= span_start + 5 and line[j - 5 : j].lower() == ".done":
+                        break
+                    if j + 1 < n and _match_bare_start(line, j + 1, uri_starts) is not None:
+                        break
+                j += 1
+            out.append(" ")
+            i = j
+            word_start = i
+            word_out_idx = len(out)
+            continue
+        local_depth: dict[str, int] = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
+        while True:
+            hard_stopped_ch = ""
+            while j < n:
+                c = line[j]
+                if c in _HARD_STOP_CHARS:
+                    hard_stopped_ch = c
+                    break
+                stop_res = _done_stop_next_idx(line, j, span_start)
+                if stop_res == j:
+                    break
+                if stop_res is not None:
+                    j = stop_res
+                    continue
+                just_done = j >= span_start + 5 and line[j - 5 : j].lower() == ".done"
+                if c.isspace():
+                    k = j + 1
+                    while k < n and line[k].isspace():
+                        k += 1
+                    if k == n:
+                        j = n
+                        break
+                    if just_done and line[k] in "([（【「『":
+                        break
+                    nxt = _match_bare_start(line, k, uri_starts)
+                    if nxt is not None and (just_done or nxt[0] != "invalid_win_rel"):
+                        break
+                    j = k
+                    continue
+                if c in _BRACKET_OPEN_TO_CLOSE:
+                    local_depth[c] += 1
+                elif c in _BRACKET_CLOSE_TO_OPEN:
+                    op = _BRACKET_CLOSE_TO_OPEN[c]
+                    if local_depth[op] > 0:
+                        local_depth[op] -= 1
+                    elif open_before[op] > 0 and (
+                        j + 1 == n
+                        or line[j + 1] in _OUTER_CLOSE_FOLLOW_CHARS
+                        or _match_bare_start(line, j + 1, uri_starts) is not None
+                    ):
+                        break
+                j += 1
+            span_end = j
+            if kind == "valid":
+                span = line[span_start:span_end]
+                pos = span.lower().rfind(".done")
+                if pos != -1:
+                    end_pos = pos + 5
+                    tail = span[end_pos:]
+                    if not tail or tail[0].isspace():
+                        on_valid(span[:end_pos])
+            if hard_stopped_ch and hard_stopped_ch not in "\r\n":
+                ended_at_done = span_end >= span_start + 5 and line[span_end - 5 : span_end].lower() == ".done"
+                if not ended_at_done:
+                    # 路徑中段硬停且硬停點前未緊接 .done：與頂層共用 _match_bare_start / _classify_glued_slash 單向吞尾，
+                    # 遇黏著 \ 或斜線路徑即時以 invalid 重進跨空白消費；尾段含懸空 \ / 或緊接硬停之非法起點亦於空白處續以 invalid 消費
+                    j += 1
+                    t_word_start = j
+                    tail_local_depth: dict[str, int] = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
+                    reenter_span: tuple[int, int] | None = None
+                    dangling_outer = False
+                    dangling_inner = False
+                    while j < n and not line[j].isspace() and line[j] not in "\r\n":
+                        bare_hit = _match_bare_start(line, j, uri_starts)
+                        if bare_hit is not None:
+                            b_kind, b_end = bare_hit
+                            if b_kind in ("invalid", "invalid_win_rel") and b_end < n and line[b_end] in _HARD_STOP_CHARS:
+                                if any(tail_local_depth.values()):
+                                    dangling_inner = True
+                                else:
+                                    dangling_outer = True
+                                j = b_end
+                                t_word_start = j
+                                continue
+                            break
+                        c_tail = line[j]
+                        if c_tail in _BRACKET_CLOSE_TO_OPEN:
+                            op = _BRACKET_CLOSE_TO_OPEN[c_tail]
+                            if tail_local_depth[op] == 0 and open_before[op] > 0:
+                                break
+                        glued = _classify_glued_slash(line, j, t_word_start, uri_starts)
+                        if glued is not None:
+                            g_kind, g_start, g_end = glued
+                            if g_kind == "skip":
+                                j = g_end
+                                t_word_start = j
+                                continue
+                            reenter_span = (g_start, g_end)
+                            break
+                        if c_tail in ("\\", "/"):
+                            nxt_is_paired_close = False
+                            if j + 1 < n and line[j + 1] in _BRACKET_CLOSE_TO_OPEN:
+                                op_nxt = _BRACKET_CLOSE_TO_OPEN[line[j + 1]]
+                                nxt_is_paired_close = tail_local_depth[op_nxt] > 0 or open_before[op_nxt] > 0
+                            if not nxt_is_paired_close and (
+                                j + 1 == n
+                                or line[j + 1].isspace()
+                                or line[j + 1] in _HARD_STOP_CHARS
+                                or line[j + 1] in _WORD_SEP_CHARS
+                                or line[j + 1] == ":"
+                            ):
+                                if any(tail_local_depth.values()):
+                                    dangling_inner = True
+                                else:
+                                    dangling_outer = True
+                        if c_tail in _BRACKET_OPEN_TO_CLOSE:
+                            tail_local_depth[c_tail] += 1
+                        elif c_tail in _BRACKET_CLOSE_TO_OPEN:
+                            op = _BRACKET_CLOSE_TO_OPEN[c_tail]
+                            if tail_local_depth[op] > 0:
+                                tail_local_depth[op] -= 1
+                        j += 1
+                        if c_tail in _WORD_SEP_CHARS or c_tail == ":":
+                            t_word_start = j
+                    has_unclosed_tail = any(tail_local_depth.values())
+                    for bk, bv in tail_local_depth.items():
+                        if bv:
+                            open_before[bk] += bv
+                    if reenter_span is not None:
+                        kind = "invalid"
+                        span_start, j = reenter_span
+                        local_depth = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
+                        continue
+                    if j < n and line[j].isspace() and (dangling_outer or (dangling_inner and has_unclosed_tail)):
+                        kind = "invalid"
+                        span_start = j
+                        local_depth = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
+                        continue
+            break
+        out.append(" ")
+        i = j
+        word_start = i
+        word_out_idx = len(out)
+    return "".join(out)
+
+
+def _has_inner_bare_start(txt: str) -> bool:
+    """檢查雙引號內容是否為「前綴文字 + 空白 + 明確路徑起點」（如 "見 C:\\...\\ok.done"），嚴格 O(N) 避免誤抹。"""
+    uri_starts = _index_uri_starts(txt)
+    if _match_bare_start(txt, 0, uri_starts) is not None:
+        return False
+    n = len(txt)
+    idx = 0
+    while idx < n:
+        if txt[idx].isspace():
+            while idx < n and txt[idx].isspace():
+                idx += 1
+            if idx < n:
+                nxt = _match_bare_start(txt, idx, uri_starts)
+                if nxt is not None and nxt[0] != "invalid_win_rel":
+                    return True
+        else:
+            idx += 1
+    return False
+
+
+def _extract_done_candidates(body: str) -> list[str]:
+    """以完整原子單位抽出所有 .done 候選路徑：
+    - 優先以顯式定界符（Markdown 連結、反引號、雙引號 .done 路徑、尖括號 .done 路徑）完整保留含空白與特殊字元之合法檔名；
+    - 裸文階段以嚴格 O(N) 確定性單向掃描器（`_scan_bare_paths`）消費合法絕對／顯式相對路徑與非法前綴／遠端 URI，
+      零回溯絕不回退較短前綴、整段抹除絕不外洩尾段；
+    - 最後切分剩餘純相對 token（保留檔名內部括號、撇號與全形冒號，只剝成對外層定界符與 `.done` 後分隔附註）。"""
+    if ".done" not in body.lower():
+        return []
+    cands: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        v = _strip_outer_delims(val).rstrip(".,;:!！？")
+        v = _strip_outer_delims(v).rstrip(".,;:!！？")
+        if v and v.lower().endswith(".done") and v not in seen:
+            seen.add(v)
+            cands.append(v)
+
+    def _expand_raw_token(tok: str, depth: int = 0) -> None:
+        if depth > 3 or ".done" not in tok.lower():
+            return
+        cur = _strip_outer_delims(tok)
+        if not cur or ".done" not in cur.lower():
+            return
+        trimmed = cur.rstrip(".,;:!！？")
+        if trimmed.lower().endswith(".done"):
+            _add(trimmed)
+            return
+        m_follow = _DONE_FOLLOWED_BY_OPEN_RE.match(cur)
+        if m_follow:
+            _add(m_follow.group(1))
+            _expand_raw_token(m_follow.group(2), depth + 1)
+            return
+        if trimmed.endswith((")", "）", "]", "】", "}", "」", "』")):
+            for m_in in _INNER_BRACKET_DONE_RE.finditer(trimmed):
+                _add(m_in.group(1))
+
+    def _sub_dquote(m: re.Match[str]) -> str:
+        inner = m.group(1)
+        if _has_inner_bare_start(inner):
+            return m.group(0)
+        _add(inner)
+        return " "
+
+    for line in body.splitlines():
+        if ".done" not in line.lower():
+            continue
+        stripped = line
+        if "](" in stripped and ")" in stripped:
+            md_targets, stripped = _extract_and_strip_md_links(stripped)
+            for target in md_targets:
+                _add(target)
+        if "`" in stripped:
+            for m in _BACKTICK_SPAN_RE.finditer(stripped):
+                _add(m.group(1))
+            stripped = _BACKTICK_SPAN_RE.sub(" ", stripped)
+        if '"' in stripped:
+            stripped = _DQUOTE_SPAN_RE.sub(_sub_dquote, stripped)
+        if "<" in stripped and ">" in stripped:
+            for m in _ANGLE_SPAN_RE.finditer(stripped):
+                _add(m.group(1))
+            stripped = _ANGLE_SPAN_RE.sub(" ", stripped)
+        stripped = _scan_bare_paths(stripped, _add)
+        for tok in _RAW_TOKEN_SPLIT_RE.split(stripped):
+            _expand_raw_token(tok)
+    return cands
+
+
+def _find_existing_done_marker(body: str, project_path: Path | None = None) -> str:
+    """從回覆中擷取完整 .done 檔案路徑並實際查驗磁碟存在；停用 #/? 片段截斷，找不到實體檔回空字串。"""
+    for cand in _extract_done_candidates(body):
+        found = _resolve_local_file(cand, project_path, allow_fragment=False)
+        if found is not None:
+            return str(found)
+    return ""
+
+
+def parse_status_tag(text: str | None) -> str:
+    """最後一則回覆首行的狀態標籤（只認四個：等你決定、卡住、進行中、完成待收尾）；沒有回空字串。"""
+    first = next((ln for ln in str(text or "").splitlines() if ln.strip()), "")
+    m = STATUS_TAG_RE.match(first)
+    return m.group(1) if m else ""
+
+
+def _tag_record(thread_id: str, updated_at: str | None, text: str | None,
+                *, project_path: Path | None = None) -> dict[str, Any]:
+    body = str(text or "")
+    first = next((ln for ln in body.splitlines() if ln.strip()), "")
+    deliver_ok, deliver_ref = _find_deliverable(body, project_path)
+    done_path = _find_existing_done_marker(body, project_path)
+    return {
+        "v": TAG_CACHE_VERSION,
+        "thread_id": thread_id,
+        "updated_at": updated_at,
+        "status_tag": parse_status_tag(body),
+        "first_line": sanitize(first, 160),
+        "schedule_hint": bool(SCHEDULE_HINT_RE.search(body)),
+        "deliverable_hint": deliver_ok,
+        "deliverable_ref": deliver_ref,
+        "done_marker": bool(done_path),
+        "done_marker_path": done_path,
+    }
+
+
+def _default_t3_show(thread_id: str, timeout: float = TAG_FETCH_TIMEOUT_S) -> str | None:
+    """跑 `t3 thread show --messages 1 --json <id>`，回最後一則 assistant 回覆的文字；失敗或找不到 assistant 訊息回 None（未知）。"""
+    cli = _find_t3_cli()
+    if not cli:
+        return None
+    req_timeout = float(timeout)
+    if req_timeout <= 0:
+        return None
+    eff_timeout = min(float(TAG_FETCH_TIMEOUT_S), req_timeout)
+    rc, out, _err = _run_cmd([cli, "thread", "show", "--messages", "1", "--json", thread_id], timeout=eff_timeout)
+    if rc != 0:
+        return None
+    try:
+        doc = json.loads(out)
+    except ValueError:
+        return None
+    msgs = doc.get("messages") if isinstance(doc, dict) else None
+    if not isinstance(msgs, list):
+        return None
+    for msg in reversed(msgs):
+        if isinstance(msg, dict) and msg.get("role") == "assistant":
+            return str(msg.get("text") or "")
+    # 僅回傳使用者訊息或沒有任何 assistant 回覆時保留未知（None），不當成「已知無標籤」
+    return None
+
+
+def _call_show_runner(show: Callable[..., str | None], tid: str, timeout_s: float) -> str | None:
+    """支援帶 timeout 參數的預設 runner 與單參數測試注入 runner。"""
+    if show is _default_t3_show:
+        return _default_t3_show(tid, timeout=timeout_s)
+    try:
+        sig = inspect.signature(show)
+        if "timeout" in sig.parameters:
+            return show(tid, timeout=timeout_s)
+    except (TypeError, ValueError):
+        pass
+    return show(tid)
+
+
+def tag_cache_path(state_dir: Path) -> Path:
+    return cockpit_dir(state_dir) / "thread-tags-cache.json"
+
+
+def _load_tag_cache(path: Path | None) -> dict[str, dict[str, Any]]:
+    if path is None or not path.is_file():
+        return {}
+    try:
+        doc = json.loads(read_utf8(path))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict) or doc.get("version") != TAG_CACHE_VERSION:
+        return {}
+    entries = doc.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    return {str(k): v for k, v in entries.items() if isinstance(v, dict) and v.get("v") == TAG_CACHE_VERSION}
+
+
+def _save_tag_cache(path: Path | None, entries: dict[str, dict[str, Any]]) -> None:
+    if path is None:
+        return
+    try:
+        with file_lock(path.with_suffix(".lock")):
+            merged = _load_tag_cache(path)
+            merged.update(entries)
+            if len(merged) > TAG_CACHE_MAX:
+                keep = sorted(merged.items(), key=lambda kv: str(kv[1].get("updated_at") or ""), reverse=True)
+                merged = dict(keep[:TAG_CACHE_MAX])
+            write_utf8_atomic(path, json.dumps({"version": TAG_CACHE_VERSION, "entries": merged}, ensure_ascii=False) + "\n")
+    except (OSError, TimeoutError) as exc:
+        sys.stderr.write(f"[cockpit] 標籤快取寫入失敗：{sanitize(exc)}\n")
+
+
+def classify_thread(entry: dict[str, Any]) -> str:
+    """單條未結案對話的分流：needs_me / running / harvestable / failed / in_progress / idle。
+
+    末句標籤優先：【等你決定】【卡住】一律算 needs_me、【進行中】不算可收尾；主線永遠不算可收尾。
+    沒讀到標籤（測試、這台沒有 t3、時間預算用完）時退回舊規則：completed，或子代理 idle，算可收尾。
+    讀到了但沒有標籤：只有子代理 completed／idle 算可收尾，頂層對話不猜。
+    """
+    status = entry.get("status") or "idle"
+    tag = entry.get("status_tag") or ""
+    if status in RUNNING_STATES:
+        return "running"
+    if status == "waiting":
+        return "needs_me"
+    if status in FAILED_STATES:
+        return "failed"
+    if tag in NEEDS_ME_TAGS:
+        return "needs_me"
+    if tag == IN_PROGRESS_TAG:
+        return "in_progress"
+    if entry.get("is_mainline"):
+        return "idle"
+    if tag == DONE_TAG:
+        return "harvestable"
+    is_sub = bool(entry.get("is_subagent"))
+    if entry.get("tag_known"):
+        return "harvestable" if is_sub and status in ("completed", "idle") else "idle"
+    if status == "completed" or (status == "idle" and is_sub):
+        return "harvestable"
+    return "idle"
+
+
+def _extract_lineage(th: dict[str, Any]) -> tuple[str, str, bool]:
+    """解析 T3 對話的父對話與關係，精準判定是否為子代理（subagent）：
+    - 僅 creationSource='mcp' 但無父對話者為獨立頂層對話（例如 t3_thread_launch 主線），非子單；
+    - 明確標為 fork／branch 等非 subagent 關係者非子單；
+    - 支援頂層 parentThreadId/relationshipToParent 以及巢狀 lineage 物件。"""
+    lin = th.get("lineage") if isinstance(th.get("lineage"), dict) else {}
+    parent_id = str(th.get("parentThreadId") or lin.get("parentThreadId") or "").strip()
+    rel = str(
+        th.get("relationshipToParent")
+        or lin.get("relationshipToParent")
+        or lin.get("relationship")
+        or ""
+    ).strip().lower()
+    is_sub = (rel == "subagent") or (bool(parent_id) and rel == "")
+    return parent_id, rel, is_sub
+
+
 def probe_t3_threads(
     project_path: Path,
     *,
     overload_items: int = 1000,
     t3_base_url: str = "",
     t3_runner: Callable[[Path], list[dict[str, Any]] | None] | None = None,
+    mainline_ids: set[str] | None = None,
+    t3_show_runner: Callable[[str], str | None] | None = None,
+    tag_cache: Path | None = None,
+    tag_budget: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """透過官方 `t3 thread list --project <path> --json` 抓該專案對話（絕不碰 statev2.sqlite）。"""
+    """透過官方 `t3 thread list --project <path> --json` 抓該專案對話（絕不碰 statev2.sqlite）。
+
+    未結案且 completed／idle 的對話再讀最後一則回覆首行的狀態標籤（`t3 thread show --messages 1 --json`），
+    以 (thread_id, updated_at) 快取在 tag_cache；有注入 t3_runner（測試）卻沒注入 t3_show_runner 時不讀標籤，
+    絕不在單元測試叫真的 t3。tag_budget（{"remaining": 秒}）只計開子行程的時間，用完就不再開，留給下一輪補。
+    """
     raw_threads: list[dict[str, Any]] | None
     if t3_runner is not None:
         raw_threads = t3_runner(project_path)
+        show = t3_show_runner
     else:
         cli = _find_t3_cli()
         if not cli or not project_path.is_dir():
@@ -964,15 +2093,20 @@ def probe_t3_threads(
             raw_threads = parsed if isinstance(parsed, list) else []
         except ValueError:
             return {"available": False, "reason": "t3 回傳非合法 JSON", "threads": []}
+        show = t3_show_runner if t3_show_runner is not None else _default_t3_show
 
     if raw_threads is None:
         return {"available": False, "reason": "略過 T3 探測", "threads": []}
 
+    mains = {str(x) for x in (mainline_ids or set()) if x}
+    cache = _load_tag_cache(tag_cache) if show is not None else {}
+    cache_dirty: dict[str, dict[str, Any]] = {}
+    tag_fetched = 0
+    tag_deferred = 0
+
     unsettled: list[dict[str, Any]] = []
-    running_count = 0
-    waiting_count = 0
-    failed_count = 0
-    ready_to_settle_count = 0
+    counts = {"running": 0, "needs_me": 0, "failed": 0, "harvestable": 0, "in_progress": 0, "idle": 0}
+    tag_waiting_count = 0
     overloaded: list[dict[str, Any]] = []
     latest_dt: datetime | None = None
 
@@ -983,52 +2117,113 @@ def probe_t3_threads(
             continue
         status = str(th.get("status") or "idle").lower()
         items = int(th.get("itemCount") or 0)
-        is_sub = bool(th.get("parentThreadId") or str(th.get("creationSource") or "").lower() == "mcp")
+        parent_tid, rel_to_parent, is_sub = _extract_lineage(th)
         upd_dt = parse_timestamp(th.get("updatedAt"))
         if upd_dt and (latest_dt is None or upd_dt > latest_dt):
             latest_dt = upd_dt
+        tid = str(th.get("threadId") or "")
+        pinned_raw = th.get("pinned")
 
-        entry = {
-            "thread_id": str(th.get("threadId") or ""),
+        pr_raw = th.get("openPullRequestCount")
+        open_pr_count = pr_raw if isinstance(pr_raw, int) and not isinstance(pr_raw, bool) else None
+
+        entry: dict[str, Any] = {
+            "thread_id": tid,
             "title": str(th.get("title") or "未命名對話"),
             "status": status,
             "item_count": items,
             "updated_at": iso_utc(upd_dt),
+            "created_at": iso_utc(parse_timestamp(th.get("createdAt"))),
             "model": str(th.get("model") or ""),
             "provider": str(th.get("providerInstanceId") or ""),
+            "provider_instance_id": str(th.get("providerInstanceId") or ""),
             "is_subagent": is_sub,
-            "open_pr_count": int(th.get("openPullRequestCount") or 0),
+            "is_mainline": bool(tid and tid in mains),
+            "parent_thread_id": parent_tid,
+            "relationship_to_parent": rel_to_parent,
+            "pinned": bool(pinned_raw) if pinned_raw is not None else None,
+            "snoozed": bool(th.get("snoozed")),
+            "snoozed_until": str(th.get("snoozedUntil") or "") or None,
+            "pending_background_tasks": len(th.get("pendingBackgroundTasks") or []),
+            "blocked_on_thread_wait": bool(th.get("blockedOnThreadWait")),
+            "open_pr_count": open_pr_count,
             "overloaded": items >= overload_items,
             "link": rewrite_t3_link(th.get("link"), t3_base_url),
             "app_link": str(th.get("link") or ""),
+            "status_tag": "",
+            "tag_known": False,
         }
+
+        if show is not None and tid and status in ("completed", "idle"):
+            rec = cache.get(tid)
+            if rec is not None and rec.get("updated_at") != entry["updated_at"]:
+                rec = None
+            if rec is None:
+                rem = float(tag_budget.get("remaining", 0.0)) if tag_budget is not None else float(TAG_FETCH_TIMEOUT_S)
+                if tag_budget is None or rem > 0:
+                    call_timeout = min(float(TAG_FETCH_TIMEOUT_S), rem)
+                    started = time.monotonic()
+                    try:
+                        text = _call_show_runner(show, tid, call_timeout)
+                    except Exception as exc:  # noqa: BLE001  單條讀不到不能讓整個探測掛掉
+                        sys.stderr.write(f"[cockpit] 讀 {sanitize(tid, 80)} 最後一則回覆失敗：{sanitize(exc)}\n")
+                        text = None
+                    if tag_budget is not None:
+                        tag_budget["remaining"] = tag_budget.get("remaining", 0.0) - (time.monotonic() - started)
+                    tag_fetched += 1
+                    if text is not None:
+                        rec = _tag_record(tid, entry["updated_at"], text, project_path=project_path)
+                        cache_dirty[tid] = rec
+                else:
+                    tag_deferred += 1
+            if rec is not None:
+                entry["status_tag"] = str(rec.get("status_tag") or "")
+                entry["tag_known"] = True
+                entry["last_reply_first_line"] = str(rec.get("first_line") or "")
+                entry["schedule_hint"] = bool(rec.get("schedule_hint"))
+                deliver_ref = str(rec.get("deliverable_ref") or "").strip()
+                done_path = str(rec.get("done_marker_path") or "").strip()
+                # 即使命中標籤快取，仍即時重驗交付座標與磁碟 .done 檔，防止快取過期誤報
+                if deliver_ref:
+                    entry["deliverable_ref"] = deliver_ref
+                    entry["deliverable_hint"] = _verify_deliverable_ref(deliver_ref, project_path)
+                else:
+                    entry["deliverable_hint"] = False
+                if done_path:
+                    entry["done_marker_path"] = done_path
+                    entry["done_marker"] = _is_existing_abs_file(done_path)
+                else:
+                    entry["done_marker"] = False
+
+        bucket = classify_thread(entry)
+        entry["bucket"] = bucket
         unsettled.append(entry)
-
-        if status in ("running", "starting", "preparing", "queued"):
-            running_count += 1
-        elif status == "waiting":
-            waiting_count += 1
-        elif status in ("failed", "interrupted"):
-            failed_count += 1
-        elif status == "completed" or (status == "idle" and is_sub):
-            ready_to_settle_count += 1
-
+        counts[bucket] += 1
+        if bucket == "needs_me" and status != "waiting":
+            tag_waiting_count += 1
         if items >= overload_items:
             overloaded.append(entry)
+
+    if cache_dirty:
+        _save_tag_cache(tag_cache, cache_dirty)
 
     unsettled.sort(key=lambda x: x.get("updated_at") or "", reverse=True)
     return {
         "available": True,
         "total_threads": len(raw_threads),
         "unsettled_count": len(unsettled),
-        "running_count": running_count,
-        "waiting_count": waiting_count,
-        "failed_count": failed_count,
-        "ready_to_settle_count": ready_to_settle_count,
+        "running_count": counts["running"],
+        "waiting_count": counts["needs_me"],
+        "tag_waiting_count": tag_waiting_count,
+        "failed_count": counts["failed"],
+        "ready_to_settle_count": counts["harvestable"],
+        "in_progress_count": counts["in_progress"],
         "overloaded_count": len(overloaded),
         "overloaded_threads": overloaded[:5],
         "latest_updated_at": iso_utc(latest_dt),
-        "threads": unsettled[:10],
+        "tags_fetched": tag_fetched,
+        "tags_deferred": tag_deferred,
+        "threads": unsettled,
     }
 
 
@@ -1272,8 +2467,13 @@ def collect_project(
     now: datetime,
     t3_runner: Callable[[Path], list[dict[str, Any]] | None] | None = None,
     runtime_project: dict[str, Any] | None = None,
+    mainline: dict[str, Any] | None = None,
+    t3_show_runner: Callable[[str], str | None] | None = None,
+    tag_budget: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """採集並對帳單一專案的完整 4 格狀態與球權分流。
+
+    mainline 是這個專案登記的主線（threads_gov.mainline_map 的一筆：sidecar 顯式登記優先、NOW.md 保底）。
 
     runtime_project 是這個專案的運行態三軸（engine/cockpit/probes.py 掃出來的）：有服務異常就進「卡在你身上」。
     它只加進 block_reasons，不碰 stale_reasons（那是 NOW.md、Git、T3 三源對帳的契約，重新對帳靠它決定要不要開對話）。
@@ -1298,12 +2498,17 @@ def collect_project(
     remote_only = not local_available
 
     git_info = probe_git(local_path, now_updated_at=now_dt) if local_available and local_path else {"available": False, "reason": "遠端專案或未設定本機路徑"}
+    main_ids = {str(mainline["thread_id"])} if mainline and mainline.get("thread_id") else set()
     t3_info = (
         probe_t3_threads(
             local_path,
             overload_items=cfg["overload_items"],
             t3_base_url=cfg["t3_base_url"],
             t3_runner=t3_runner,
+            mainline_ids=main_ids,
+            t3_show_runner=t3_show_runner,
+            tag_cache=tag_cache_path(state_dir),
+            tag_budget=tag_budget,
         )
         if local_available and local_path
         else {"available": False, "reason": "遠端專案（無本機 T3 資訊）", "threads": []}
@@ -1343,18 +2548,19 @@ def collect_project(
     overloaded_count = int(t3_info.get("overloaded_count") or 0)
     dirty_count = int(git_info.get("dirty_count") or 0)
 
-    # 球權分流判定
+    # 球權分流判定（R1-2：不滿意待改只影響 health＝refining，不再把專案推進「卡在你身上」）
     block_reasons: list[str] = []
-    if open_critiques:
-        block_reasons.append(f"{len(open_critiques)} 條不滿意待改")
     if decisions:
         block_reasons.append(f"{len(decisions)} 件等你決定")
     if next_owner == "user":
         block_reasons.append("下一步卡在你身上")
     if waiting_count > 0:
-        block_reasons.append(f"{waiting_count} 條對話等待回覆")
+        tag_waiting = int(t3_info.get("tag_waiting_count") or 0)
+        block_reasons.append(f"{waiting_count} 條對話等待回覆" + (f"（{tag_waiting} 條末句標【等你決定】或【卡住】）" if tag_waiting else ""))
     if failed_count > 0:
         block_reasons.append(f"{failed_count} 條對話異常中斷")
+    # T3 即時訊號（等待回覆、異常中斷、末句等你決定／卡住）：手動停泊也蓋不過（P2-A5）
+    live_block = waiting_count > 0 or failed_count > 0
     runtime_counts = runtime_reasons(runtime_project, block_reasons)
 
     settle_reasons: list[str] = []
@@ -1365,10 +2571,11 @@ def collect_project(
     if stale_reasons and days_idle <= cfg["parked_days"]:
         settle_reasons.append(stale_reasons[0])
 
-    if block_reasons:
-        lane = "blocked_on_me"
-    elif entry.get("manual_parked"):
+    if entry.get("manual_parked") and not live_block:
+        # P2-A5：手動停泊優先於 NOW.md 文字類理由與收尾理由，但絕不蓋過 T3 即時 waiting／failed／末句等你決定
         lane = "parked"
+    elif block_reasons:
+        lane = "blocked_on_me"
     elif settle_reasons:
         lane = "ready_to_settle"
     elif running_count > 0 or dirty_count > 0 or days_idle <= cfg["parked_days"]:
@@ -1388,9 +2595,25 @@ def collect_project(
 
     commands = _build_commands(pid, f"{pid}/NOW.md", now_info, stale_reasons, t3_info)
 
-    # 主入口連結：優先連最新未結案對話，其次 T3 首頁
-    primary_thread = t3_info["threads"][0] if t3_info.get("threads") else None
-    primary_t3_url = (primary_thread["link"] if primary_thread else "") or cfg["t3_base_url"]
+    # 主入口連結：只有「正在等你」的是某條非主線子單時才直連它；否則指向登記的主線，再退回最新未結案對話與 T3 首頁
+    threads_list = t3_info.get("threads") or []
+    main_tid = str((mainline or {}).get("thread_id") or "")
+    main_thread = next((t for t in threads_list if main_tid and t.get("thread_id") == main_tid), None)
+    waiting_threads = [t for t in threads_list if t.get("bucket") == "needs_me"]
+    waiting_subagents = [t for t in waiting_threads if t.get("is_subagent") and not t.get("is_mainline")]
+    primary_t3_url = ""
+    primary_reason = ""
+    if waiting_subagents and not any(t.get("is_mainline") for t in waiting_threads):
+        oldest = min(waiting_subagents, key=lambda t: t.get("updated_at") or "")
+        primary_t3_url, primary_reason = oldest.get("link") or "", "waiting_thread"
+    if not primary_t3_url and main_thread:
+        primary_t3_url, primary_reason = main_thread.get("link") or "", "mainline"
+    if not primary_t3_url and mainline and str(mainline.get("link") or "").startswith(("https://", "t3-thread://", "t3://")):
+        primary_t3_url, primary_reason = str(mainline["link"]), "mainline_now_md"
+    if not primary_t3_url and threads_list:
+        primary_t3_url, primary_reason = threads_list[0].get("link") or "", "latest_thread"
+    if not primary_t3_url:
+        primary_t3_url, primary_reason = cfg["t3_base_url"], "t3_home"
 
     return {
         "id": pid,
@@ -1416,6 +2639,10 @@ def collect_project(
         "open_critiques_count": len(open_critiques),
         "commands": commands,
         "primary_t3_url": primary_t3_url,
+        "primary_t3_reason": primary_reason,
+        "mainline": ({"thread_id": main_tid, "source": (mainline or {}).get("source"),
+                      "pinned": main_thread.get("pinned") if main_thread else None,
+                      "title": main_thread.get("title") if main_thread else ""} if main_tid else None),
         "runtime": runtime_project,
         "runtime_counts": runtime_counts,
     }
@@ -1455,13 +2682,30 @@ def runtime_reasons(runtime_project: dict[str, Any] | None, block_reasons: list[
 RUNTIME_SNAPSHOT_MAX_AGE_S = 300.0   # 快照裡的運行態超過這麼久就不採信，改成當場掃一輪
 
 
+SNAPSHOT_READ_ATTEMPTS = 3
+SNAPSHOT_READ_DELAY_S = 0.04
+_SNAPSHOT_LAST_GOOD: dict[str, dict[str, Any]] = {}
+
+
 def read_snapshot(state_dir: Path) -> dict[str, Any]:
+    """讀 snapshot.json：遇到暫時的鎖檔（Windows 分享違規）、寫一半或非物件 JSON 時短暫重試 3 次；
+    都失敗就回這個行程上一次讀到的完好版本（避免畫面閃空），找不到檔回 {}。"""
     path = cockpit_dir(state_dir) / "snapshot.json"
-    try:
-        doc = json.loads(read_utf8(path)) if path.is_file() else {}
-    except (OSError, ValueError):
-        return {}
-    return doc if isinstance(doc, dict) else {}
+    key = os.path.normcase(os.path.abspath(str(path)))
+    for attempt in range(SNAPSHOT_READ_ATTEMPTS):
+        if not path.is_file():
+            _SNAPSHOT_LAST_GOOD.pop(key, None)
+            return {}
+        try:
+            doc = json.loads(path.read_bytes().decode("utf-8-sig"))
+        except (OSError, ValueError):
+            doc = None
+        if isinstance(doc, dict):
+            _SNAPSHOT_LAST_GOOD[key] = doc
+            return doc
+        if attempt + 1 < SNAPSHOT_READ_ATTEMPTS:
+            time.sleep(SNAPSHOT_READ_DELAY_S)
+    return dict(_SNAPSHOT_LAST_GOOD.get(key) or {})
 
 
 def latest_runtime(state_dir: Path, *, now: datetime, default_repo_root: Path | None = ROOT,
@@ -1482,6 +2726,170 @@ def latest_runtime(state_dir: Path, *, now: datetime, default_repo_root: Path | 
         return None
 
 
+SNAPSHOT_SCHEMA_VERSION = 2
+TAG_FETCH_BUDGET_S = 4.0   # 一次總覽最多花這麼久開 `t3 thread show` 讀末句標籤（只計子行程時間；DeskCat 刷新逾時 15 秒），沒讀完的下一輪補
+SAFE_OPEN_URL_PREFIXES = ("t3-thread://", "t3://", "https://app.t3.codes/")
+SAFE_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
+_T3_SAFE_NETLOC_RE = re.compile(r"\A[A-Za-z0-9._-]+\Z")
+KIND_ORDER = {"needs_me": 0, "harvestable": 1, "sick": 2}
+
+
+def _has_valid_port(netloc: str, parsed) -> bool:
+    if ":" in netloc:
+        if netloc.endswith("]"):
+            return True
+        _, sep, port_str = netloc.rpartition(":")
+        if sep and (not port_str or not port_str.isdigit()):
+            return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    return port is None or (1 <= port <= 65535)
+
+
+def safe_open_url(raw: Any) -> str | None:
+    """戰情台 open_url 嚴格白名單（對齊 t3-deskcat warroom.rs／warroom.mjs，並把 https 收窄到 app.t3.codes）：
+    先擋原始首尾與內嵌控制字元／反斜線，再以 urlsplit 驗證 scheme、hostname、無認證資訊、合法連接埠、
+    解碼後無控制字元與 T3 URI 結構；只放行 `t3-thread://`、`t3://`、`https://app.t3.codes/...`、`http://127.0.0.1[:port]...`、`http://localhost[:port]...`。"""
+    if raw is None:
+        return None
+    raw_str = str(raw)
+    if (not raw_str or len(raw_str) > 2048 or "\\" in raw_str
+            or any(ord(c) < 32 or ord(c) == 127 for c in raw_str)):
+        return None
+    url = raw_str.strip(" ")
+    if not url or any(c.isspace() for c in url):
+        return None
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return None
+    if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
+        return None
+    for decoded in (unquote(parsed.path), unquote(parsed.query), unquote(parsed.fragment)):
+        if "\\" in decoded or any(ord(c) < 32 or ord(c) == 127 for c in decoded):
+            return None
+    scheme = parsed.scheme.lower()
+    if scheme == "http":
+        host = (parsed.hostname or "").lower()
+        if host not in SAFE_LOOPBACK_HOSTS or not _has_valid_port(parsed.netloc, parsed):
+            return None
+        return url
+    if scheme == "https":
+        host = (parsed.hostname or "").lower()
+        if host != "app.t3.codes" or not _has_valid_port(parsed.netloc, parsed):
+            return None
+        if not parsed.path.startswith("/") or len(parsed.path) <= 1:
+            return None
+        return url
+    if scheme in ("t3", "t3-thread"):
+        if not parsed.netloc or not _T3_SAFE_NETLOC_RE.fullmatch(parsed.netloc):
+            return None
+        segs = [unquote(s) for s in parsed.path.split("/") if s]
+        if not segs or any(not s or s in (".", "..") or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in s) for s in segs):
+            return None
+        return url
+    return None
+
+
+def _warroom_item(kind: str, project: dict[str, Any], th: dict[str, Any] | None, *, reason: str,
+                  mainline_ids: set[str]) -> dict[str, Any]:
+    th = th or {}
+    tid = str(th.get("thread_id") or "")
+    return {
+        "kind": kind,
+        "project_id": project.get("id") or "",
+        "project_name": project.get("name") or project.get("id") or "",
+        "thread_id": tid,
+        "title": th.get("title") or project.get("name") or "",
+        "is_mainline": bool(tid and (tid in mainline_ids or th.get("is_mainline"))),
+        "status_tag": th.get("status_tag") or "",
+        "reason": reason,
+        "provider_instance_id": th.get("provider_instance_id") or th.get("provider") or "",
+        "model": th.get("model") or "",
+        "updated_at": th.get("updated_at") or project.get("last_activity_at") or "",
+        "open_url": safe_open_url(th.get("app_link") or th.get("link")) or safe_open_url(project.get("primary_t3_url")),
+    }
+
+
+def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_items: int = 1000,
+                  now: datetime | None = None, log_path: Path | None = None) -> dict[str, Any]:
+    """snapshot v2 的戰情台欄位：attention_queue、running_threads、sick_threads、pin_drift、gc_proposals。
+
+    attention_queue 依優先級排：輪到你（等最久的在前）→ 可收割 → 病態。
+    """
+    from . import threads_gov
+
+    now_links = {str(p.get("id")): str(((p.get("now") or {}).get("main_thread")) or "") for p in projects}
+    mains, main_ids, sidecar_err = threads_gov.resolve_mainlines(state_dir, now_links)
+    sick = threads_gov.detect_sick_threads(projects, overload_items=overload_items, now=now)
+    sick_ids = {x["thread_id"] for x in sick}
+    attention: list[dict[str, Any]] = []
+    running: list[dict[str, Any]] = []
+    for p in projects:
+        threads = (p.get("t3") or {}).get("threads") or []
+        thread_needs = False
+        for th in threads:
+            bucket = th.get("bucket")
+            if th.get("thread_id") in sick_ids:
+                continue
+            if bucket == "needs_me":
+                thread_needs = True
+                why = "T3 等你回覆" if th.get("status") == "waiting" else f"末句 {th.get('status_tag') or '等你決定'}"
+                attention.append(_warroom_item("needs_me", p, th, reason=why, mainline_ids=main_ids))
+            elif bucket == "failed":
+                thread_needs = True
+                attention.append(_warroom_item("needs_me", p, th, reason=f"對話{th.get('status')}（異常中斷）", mainline_ids=main_ids))
+            elif bucket == "harvestable":
+                why = "末句【完成待收尾】" if th.get("status_tag") == "【完成待收尾】" else "子單已完成待收尾"
+                attention.append(_warroom_item("harvestable", p, th, reason=why, mainline_ids=main_ids))
+            elif bucket == "running":
+                running.append(_warroom_item("running", p, th, reason="執行中", mainline_ids=main_ids))
+        # NOW.md 等你決定／下一步卡你／運行態異常這類專案層理由：沒有對應的單條對話時，掛在主線上
+        other = [r for r in p.get("block_reasons") or [] if "對話" not in r]
+        if p.get("lane") == "blocked_on_me" and other and not thread_needs:
+            ml = mains.get(str(p.get("id") or "").lower()) or {}
+            main_th = next((t for t in threads if ml and t.get("thread_id") == ml.get("thread_id")), None)
+            item = _warroom_item("needs_me", p, main_th or {"thread_id": ml.get("thread_id") or ""},
+                                 reason="；".join(other[:2]), mainline_ids=main_ids)
+            if main_th is None:
+                item["title"] = p.get("name") or p.get("id") or ""
+                item["is_mainline"] = bool(ml.get("thread_id"))
+                item["updated_at"] = p.get("last_activity_at") or ""
+                item["open_url"] = safe_open_url(p.get("primary_t3_url")) or safe_open_url(ml.get("link"))
+            attention.append(item)
+    for x in sick:
+        x["open_url"] = safe_open_url(x.get("open_url"))
+        attention.append({k: x[k] for k in ("kind", "project_id", "project_name", "thread_id", "title", "is_mainline",
+                                            "status_tag", "reason", "provider_instance_id", "model", "updated_at", "open_url")})
+    attention.sort(key=lambda it: (KIND_ORDER.get(it["kind"], 9), it.get("updated_at") or "9999"))
+    running.sort(key=lambda it: it.get("updated_at") or "", reverse=True)
+    gc = threads_gov.evaluate_gc_dry_run(projects, main_ids, now=now,
+                                         log_path=log_path if log_path is not None else state_dir / "dispatch" / "log.jsonl",
+                                         sidecar_error=sidecar_err)
+    for g in gc["proposals"]:
+        g["open_url"] = safe_open_url(g.get("open_url"))
+    gc_summary: dict[str, Any] = {
+        "excluded_mainlines": gc["excluded_mainlines"],
+        "checked": gc["checked"],
+        "executed": False,
+        "paused": bool(gc.get("paused")),
+        "paused_reason": gc.get("paused_reason"),
+    }
+    return {
+        "schema_version": SNAPSHOT_SCHEMA_VERSION,
+        "attention_queue": attention,
+        "running_threads": running,
+        "sick_threads": sick,
+        "pin_drift": threads_gov.pin_drift(projects, mains),
+        "gc_proposals": gc["proposals"],
+        "gc_summary": gc_summary,
+        "mainlines": {v["project_id"]: {"thread_id": v["thread_id"], "source": v["source"]} for v in mains.values()},
+        **({"sidecar_error": sidecar_err} if sidecar_err else {}),
+    }
+
+
 def collect_overview(
     state_dir: Path | None = None,
     *,
@@ -1490,8 +2898,10 @@ def collect_overview(
     default_repo_root: Path | None = ROOT,
     t3_runner: Callable[[Path], list[dict[str, Any]] | None] | None = None,
     runtime: dict[str, Any] | None = None,
+    t3_show_runner: Callable[[str], str | None] | None = None,
+    tag_budget_s: float | None = TAG_FETCH_BUDGET_S,
 ) -> dict[str, Any]:
-    """產出跨專案指揮台完整快照。
+    """產出跨專案指揮台完整快照（schema v2：v1 全部欄位＋戰情台 attention_queue 等頂層欄位）。
 
     runtime 是運行態三軸快照（伺服器的背景巡檢會傳進來）；沒給就讀 snapshot.json 裡最新的，太舊或沒有就當場掃一輪。
     """
@@ -1504,9 +2914,23 @@ def collect_overview(
         runtime = latest_runtime(sdir, now=ref_now, default_repo_root=default_repo_root, cfg=cfg, entries=entries)
     runtime_by_id = {str(k).lower(): v for k, v in ((runtime or {}).get("projects") or {}).items() if isinstance(v, dict)}
 
+    from . import threads_gov
+
+    now_links: dict[str, str] = {}
+    for e in entries:
+        now_file = status_repo_dir(sdir) / str(e["id"]) / "NOW.md"
+        if now_file.is_file():
+            try:
+                now_links[str(e["id"])] = parse_now_md(read_utf8(now_file)).get("main_thread") or ""
+            except OSError:
+                pass
+    mains = threads_gov.mainline_map(sdir, now_links)
+    budget = {"remaining": float(tag_budget_s)} if tag_budget_s is not None else None
     projects = [
         collect_project(e, state_dir=sdir, cfg=cfg, now=ref_now, t3_runner=t3_runner,
-                        runtime_project=runtime_by_id.get(str(e["id"]).lower()))
+                        runtime_project=runtime_by_id.get(str(e["id"]).lower()),
+                        mainline=mains.get(str(e["id"]).lower()), t3_show_runner=t3_show_runner,
+                        tag_budget=budget)
         for e in entries
     ]
     projects.sort(
@@ -1535,6 +2959,7 @@ def collect_overview(
     runtime_total = {k: sum(p["runtime_counts"][k] for p in projects) for k in ("services", "ok", "warn", "bad", "idle")}
 
     return {
+        "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "generated_at": iso_utc(ref_now),
         "generated_local": fmt_local_time(ref_now),
         "state_dir": str(sdir),
@@ -1561,47 +2986,130 @@ def collect_overview(
             "runtime_bad": runtime_total["bad"],
             "runtime_warn": runtime_total["warn"],
         },
-        "runtime": {k: v for k, v in runtime.items() if k != "projects"} if runtime else None,
+        "runtime": {k: v for k, v in runtime.items() if k != "projects"} if isinstance(runtime, dict) else None,
         "projects": projects,
+        **build_warroom(projects, state_dir=sdir, overload_items=cfg["overload_items"], now=ref_now),
     }
 
 
-_SNAPSHOT_LOCK = threading.Lock()
+_SNAPSHOT_LOCK = threading.RLock()
+
+
+def _newer(a: Any, b: Any) -> bool:
+    """a 的時間是否嚴格比 b 新（一律轉 UTC datetime 比較；解析不了的當最舊）。"""
+    da, db = parse_timestamp(a), parse_timestamp(b)
+    if da is None:
+        return False
+    return db is None or da > db
+
+
+def _merge_runtime(kept: dict[str, Any] | None, incoming: dict[str, Any] | None) -> dict[str, Any] | None:
+    """合併舊快照與本次寫入的 runtime：
+    - 統一以 UTC datetime 比較 generated_at（避免 +08:00 與 +00:00 字串排序倒退）；
+    - 缺合法時間戳的新物件不得覆蓋已有合法時間戳的舊物件；
+    - 同時間戳（或 incoming 為不含 projects 的部分更新，例如 overview.runtime）時保留既有 runtime.projects。"""
+    if not isinstance(kept, dict) or not kept:
+        return dict(incoming) if isinstance(incoming, dict) else None
+    if not isinstance(incoming, dict) or not incoming:
+        return dict(kept)
+    dt_k = parse_timestamp(kept.get("generated_at"))
+    dt_i = parse_timestamp(incoming.get("generated_at"))
+    if dt_k is not None and (dt_i is None or dt_k > dt_i):
+        return dict(kept)
+    if dt_k is not None and dt_i is not None and dt_k == dt_i:
+        merged = {**kept, **incoming}
+        if isinstance(kept.get("projects"), dict) and not isinstance(incoming.get("projects"), dict):
+            merged["projects"] = kept["projects"]
+        return merged
+    # incoming 嚴格較新（或 kept 缺合法時間戳）
+    return dict(incoming)
+
+
+def _ensure_v2_fields(doc: dict[str, Any], *, state_dir: Path) -> None:
+    """發布 schema_version: 2 前確保契約必要欄位全部齊全（含首次只寫 runtime 的情況）。"""
+    if not isinstance(doc.get("projects"), list):
+        doc["projects"] = []
+    if not isinstance(doc.get("summary"), dict):
+        doc["summary"] = {}
+    if not isinstance(doc.get("attention_queue"), list):
+        try:
+            doc.update(build_warroom(doc["projects"], state_dir=state_dir, overload_items=int(
+                (doc.get("settings") or {}).get("overload_items") or DEFAULT_CONFIG["overload_items"])))
+        except Exception as exc:  # noqa: BLE001  戰情台欄位算不出來不能讓快照寫不進去
+            sys.stderr.write(f"[cockpit] 戰情台欄位計算失敗：{sanitize(exc)}\n")
+    doc.setdefault("attention_queue", [])
+    doc.setdefault("running_threads", [])
+    doc.setdefault("sick_threads", [])
+    doc.setdefault("pin_drift", [])
+    doc.setdefault("gc_proposals", [])
+    doc.setdefault("gc_summary", {"excluded_mainlines": 0, "checked": 0, "executed": False,
+                                  "paused": False, "paused_reason": None})
+    doc.setdefault("mainlines", {})
+    doc["schema_version"] = SNAPSHOT_SCHEMA_VERSION
 
 
 def write_snapshot(state_dir: Path, overview: dict[str, Any] | None = None, *, runtime: dict[str, Any] | None = None) -> Path:
-    """原子寫入 ~/.omnikit/cockpit/snapshot.json（給面板以外的讀者，例如桌面小工具）。
+    """原子寫入 ~/.omnikit/cockpit/snapshot.json（給面板以外的讀者，例如桌面小工具 DeskCat）。
 
-    兩個寫入者共用這一份：開面板時的總覽（專案清單、球權分流），與背景巡檢每一輪的運行態三軸。
-    - 給 overview：整份換成新的總覽。
-    - 給 runtime：換上最新的三軸，並把各專案底下的 runtime 一起更新；沒給 overview 就保留檔案裡上一份總覽。
-    兩邊的運行態取比較新的那一份（總覽可能是拿稍早的運行態算的）。
-    最外層的 generated_at 是「這個檔案最後一次寫入」的時間，前端與看門狗靠它判斷快照有沒有凍結；
-    總覽那一部分是什麼時候採的，另外記在 overview_generated_at。大小只跟專案數與設定的服務數有關，不會越寫越大。
+    兩個寫入者共用這一份：開面板／`--write-snapshot` 時的總覽（專案清單、球權分流、戰情台 v2 欄位），與背景巡檢每一輪的運行態三軸。
+    - 整段讀改寫都在跨行程鎖（cockpit/snapshot.lock）與行程內 RLock 裡做，兩個程序同時寫不會互蓋。
+    - 給 overview：統一用 UTC 比較 overview_generated_at，較舊或缺時間戳不覆蓋既有總覽，防並發倒退。
+    - 給 runtime：統一用 UTC 比較 runtime.generated_at，同時間戳部分更新保留既有 runtime.projects，較舊或缺時間戳保留舊的。
+    - 發布 schema_version: 2 前一定補齊必要頂層欄位（含首次只寫 runtime）。
     """
     out = cockpit_dir(state_dir) / "snapshot.json"
-    with _SNAPSHOT_LOCK:
+    with _SNAPSHOT_LOCK, snapshot_lock(state_dir):
         prev = read_snapshot(state_dir)
+        prev_ov_at = prev.get("overview_generated_at") or (
+            prev.get("generated_at")
+            if prev.get("schema_version") != SNAPSHOT_SCHEMA_VERSION and prev.get("projects") is not None
+            else None
+        )
+        use_overview = False
         if overview is not None:
+            ov_at = overview.get("generated_at")
+            prev_dt = parse_timestamp(prev_ov_at)
+            ov_dt = parse_timestamp(ov_at)
+            if prev_dt is None or (ov_dt is not None and ov_dt >= prev_dt):
+                use_overview = True
+        if use_overview and overview is not None:
             doc = dict(overview)
             doc["overview_generated_at"] = overview.get("generated_at")
         else:
             doc = dict(prev)
-            doc.setdefault("overview_generated_at", prev.get("generated_at"))
+            if prev_ov_at is not None:
+                doc.setdefault("overview_generated_at", prev_ov_at)
         kept = prev.get("runtime") if isinstance(prev.get("runtime"), dict) else None
-        if kept and isinstance(kept.get("projects"), dict):
-            mine = runtime if runtime is not None else (overview or {}).get("runtime") or {}
-            if str(kept.get("generated_at") or "") > str(mine.get("generated_at") or ""):
-                runtime = kept
-        if runtime is not None:
-            doc["runtime"] = runtime
-            doc["generated_at"] = runtime.get("generated_at") or doc.get("generated_at")
-            doc["generated_local"] = runtime.get("generated_local") or doc.get("generated_local")
-            by_id = {str(k).lower(): v for k, v in (runtime.get("projects") or {}).items()}
-            if isinstance(doc.get("projects"), list):
+        incoming_rt = runtime if runtime is not None else (
+            overview.get("runtime") if (use_overview and isinstance((overview or {}).get("runtime"), dict)) else None
+        )
+        merged_rt = _merge_runtime(kept, incoming_rt)
+        if merged_rt is not None:
+            if not isinstance(merged_rt.get("projects"), dict) and isinstance(doc.get("projects"), list):
+                # collect_overview() 的回傳契約將 runtime.projects 剝離至各專案的 p["runtime"]；
+                # 寫入 snapshot.json 時還原為 dict（即使為 {} 亦保留鍵），確保 latest_runtime() 命中快取
+                rebuilt = {
+                    str(p["id"]): p["runtime"]
+                    for p in doc["projects"]
+                    if isinstance(p, dict) and p.get("id") and isinstance(p.get("runtime"), dict)
+                }
+                if rebuilt or use_overview:
+                    merged_rt["projects"] = rebuilt
+            doc["runtime"] = merged_rt
+            rt_ts = merged_rt.get("generated_at")
+            cur_ts = doc.get("generated_at")
+            if _newer(rt_ts, cur_ts) or (parse_timestamp(cur_ts) is None and rt_ts):
+                doc["generated_at"] = rt_ts
+                doc["generated_local"] = merged_rt.get("generated_local") or doc.get("generated_local")
+            elif not cur_ts and rt_ts:
+                doc["generated_at"] = rt_ts
+            if isinstance(merged_rt.get("projects"), dict) and isinstance(doc.get("projects"), list):
+                by_id = {str(k).lower(): v for k, v in merged_rt["projects"].items()}
                 doc["projects"] = [{**p, "runtime": by_id.get(str(p.get("id")).lower())} if isinstance(p, dict) else p
                                    for p in doc["projects"]]
         doc["wake_grace_active"] = bool((doc.get("runtime") or {}).get("wake_grace_active"))
+        if doc:
+            _ensure_v2_fields(doc, state_dir=state_dir)
         write_utf8_atomic(out, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
     return out
 
@@ -1781,3 +3289,50 @@ def collect_accounts(state_dir: Path | None = None, *, refresh_agy: bool = False
         "codex": codex_list,
         "alerts": doc.get("alerts") or [],
     }
+
+
+# ---------- CLI：給 DeskCat [刷新] 與 `kit.py next --refresh` 用 ----------
+
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="OmniKit 戰情台快照採集（寫 ~/.omnikit/cockpit/snapshot.json，schema v2）")
+    ap.add_argument("--write-snapshot", action="store_true", help="採一輪總覽並原子寫入 snapshot.json")
+    ap.add_argument("--state", help="狀態目錄（預設 ~/.omnikit 或 OMNIKIT_STATE_DIR）")
+    ap.add_argument("--json", action="store_true", help="印出寫入的快照摘要（JSON）")
+    ap.add_argument("--no-tags", action="store_true", help="這一輪不開 t3 thread show 讀末句標籤（只用快取）")
+    args = ap.parse_args(argv)
+    if not args.write_snapshot:
+        ap.print_help()
+        return 2
+    state = Path(args.state).expanduser() if args.state else default_state_dir()
+    ov = collect_overview(state, tag_budget_s=0.0 if args.no_tags else TAG_FETCH_BUDGET_S)
+    path = write_snapshot(state, ov)
+    doc = read_snapshot(state)
+    summary = {
+        "ok": True, "path": str(path), "schema_version": doc.get("schema_version"),
+        "generated_at": doc.get("generated_at"), "overview_generated_at": doc.get("overview_generated_at"),
+        "projects": len(doc.get("projects") or []), "attention": len(doc.get("attention_queue") or []),
+        "running": len(doc.get("running_threads") or []), "sick": len(doc.get("sick_threads") or []),
+        "pin_drift": len(doc.get("pin_drift") or []), "gc_proposals": len(doc.get("gc_proposals") or []),
+    }
+    if args.json:
+        print(json.dumps(summary, ensure_ascii=False))
+    else:
+        print(f"snapshot.json 已寫入（schema v{summary['schema_version']}）：{path}；"
+              f"輪到你／可收割／病態 {summary['attention']} 筆、在跑 {summary['running']} 條、掉 pin 主線 {summary['pin_drift']} 條")
+    return 0
+
+
+if __name__ == "__main__":
+    # 直接 `uv run engine/cockpit/collector.py` 時改用套件身分載入，讓 `from . import probes, threads_gov` 可用
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
+        except (AttributeError, ValueError):
+            pass
+    from engine.cockpit import collector as _pkg_collector
+
+    sys.exit(_pkg_collector.main())

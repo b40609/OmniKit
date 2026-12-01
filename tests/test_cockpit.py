@@ -167,12 +167,12 @@ def test_lanes_reconciliation_and_multimachine_remote(short_tmp: Path):
     state = tmp_path / "state"
     now = datetime(2026, 11, 24, 12, 0, 0, tzinfo=UTC)
 
-    # 1. Blocked 專案（有不滿意待改）
+    # 1. Blocked 專案（有等你決定；R1-2 起不滿意待改只讓 health 變 refining，不再單獨卡在你身上）
     p_blocked = tmp_path / "ProjBlocked"
     _init_git_repo(p_blocked)
     (state / "status" / "ProjBlocked").mkdir(parents=True)
     (state / "status" / "ProjBlocked" / "NOW.md").write_text(
-        f"# ProjBlocked\n- 更新時間：2026-11-24 19:50\n- 專案路徑：`{p_blocked}`\n\n## 不滿意待改\n- [ ] 首屏太擁擠\n",
+        f"# ProjBlocked\n- 更新時間：2026-11-24 19:50\n- 專案路徑：`{p_blocked}`\n\n## 不滿意待改\n- [ ] 首屏太擁擠\n\n## 等你決定\n- 首屏要不要改版\n",
         encoding="utf-8",
     )
 
@@ -208,6 +208,8 @@ def test_lanes_reconciliation_and_multimachine_remote(short_tmp: Path):
     ov = collector.collect_overview(state, now=now, default_repo_root=None, t3_runner=fake_t3)
     by_id = {p["id"]: p for p in ov["projects"]}
     assert by_id["ProjBlocked"]["lane"] == "blocked_on_me"
+    assert by_id["ProjBlocked"]["health"] == "refining" and by_id["ProjBlocked"]["open_critiques_count"] == 1
+    assert not any("不滿意待改" in r for r in by_id["ProjBlocked"]["block_reasons"])
     assert by_id["ProjSettle"]["lane"] == "ready_to_settle"
     assert by_id["RemoteOld"]["lane"] == "parked"
     assert by_id["RemoteOld"]["remote_only"] is True
