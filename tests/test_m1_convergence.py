@@ -1284,11 +1284,11 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
     assert v["gc_proposals"][0]["artifacts_verified"] is False
 
-    # 3. R6：前版 v6 快取（含 replacement blob 的 deliverable_hint=True）升級至 v7 後必失效重讀且 GC 判 False；
-    #    且即使強寫成 v7 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
+    # 3. R6：前版 v7 快取（含 replacement blob 的 deliverable_hint=True）升級至 v8 後必失效重讀且 GC 判 False；
+    #    且即使強寫成 v8 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
     cache = state / "cockpit" / "thread-tags-cache.json"
     upd = iso(NOW - timedelta(hours=1))
-    for ver, expect_reads in ((6, 1), (7, 0)):
+    for ver, expect_reads in ((7, 1), (8, 0)):
         cache.write_text(json.dumps({
             "version": ver,
             "entries": {"t-br": {
@@ -1364,11 +1364,11 @@ def test_r7_p1_relative_paths_saved_as_absolute_and_cwd_independent(short_tmp: P
     assert gc3["proposals"][0]["artifacts"] == {"log_entry": True, "deliverable": False, "done_marker": False}
     assert gc3["proposals"][0]["artifacts_verified"] is False
 
-    # 4. 舊版 v6 快取含相對路徑（即使 other_cwd 有同名檔）升級至 v7 後必失效重讀並判 False
+    # 4. 舊版 v7 快取含相對路徑（即使 other_cwd 有同名檔）升級至 v8 後必失效重讀並判 False
     cache.write_text(json.dumps({
-        "version": 6,
+        "version": 7,
         "entries": {"t-rel": {
-            "v": 6, "thread_id": "t-rel", "updated_at": iso(NOW - timedelta(hours=1)), "status_tag": "【完成待收尾】",
+            "v": 7, "thread_id": "t-rel", "updated_at": iso(NOW - timedelta(hours=1)), "status_tag": "【完成待收尾】",
             "first_line": "【完成待收尾】ok", "deliverable_hint": True, "deliverable_ref": "deliver.md",
             "done_marker": True, "done_marker_path": "job.done",
         }},
@@ -1434,3 +1434,47 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
     )
     assert gc_ok["proposals"][0]["artifacts_verified"] is True
     assert collector._resolve_local_file(r"\\?\UNC\server\share\deliver.md", ext_repo) is None
+
+    # R10：含空白的合法絕對／擴展長路徑交付檔與 .done 均須通過；非法 UNC 與磁碟機相對 .done 不得偷切尾段命中專案內 ok.done
+    spaced_dir = repo / "sub dir with spaces"
+    spaced_dir.mkdir(parents=True)
+    spaced_deliver = spaced_dir / "deliver with space.md"
+    spaced_done = spaced_dir / "done with space.done"
+    spaced_deliver.write_text("# spaced\n", encoding="utf-8")
+    spaced_done.write_text("ok\n", encoding="utf-8")
+    sp_del_str = f"\\\\?\\{spaced_deliver.resolve()}" if os.name == "nt" else str(spaced_deliver.resolve())
+    sp_done_str = f"\\\\?\\{spaced_done.resolve()}" if os.name == "nt" else str(spaced_done.resolve())
+    info_sp = collector.probe_t3_threads(
+        ext_repo,
+        t3_runner=lambda _p: raw,
+        t3_show_runner=lambda _tid: f"【完成待收尾】[交付]({sp_del_str}) {sp_done_str}",
+        tag_cache=state / "cockpit" / "cache-spaced-ok.json",
+    )
+    assert info_sp["threads"][0]["deliverable_hint"] is True and info_sp["threads"][0]["done_marker"] is True
+    gc_sp = threads_gov.evaluate_gc_dry_run(
+        [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info_sp}], set(), now=NOW, log_path=log_path
+    )
+    assert gc_sp["proposals"][0]["artifacts_verified"] is True
+
+    # 非法 UNC、磁碟機相對與不存在的含空白絕對 .done 路徑（即使專案內存在同名 ok.done）皆不得偷切尾段誤判 done_marker=True
+    for bad_done in (
+        r"\\server\share\ok.done",
+        r"\\server\share\sub dir\ok.done",
+        r"\\?\UNC\server\share\sub dir\ok.done",
+        f"{drive}ok.done",
+        f"{drive}sub dir\\ok.done",
+        "//server/share/sub dir/ok.done",
+        r"Z:\no such dir\with space\ok.done",
+    ):
+        info_bd = collector.probe_t3_threads(
+            ext_repo,
+            t3_runner=lambda _p: raw,
+            t3_show_runner=lambda _tid, _bd=bad_done: f"【完成待收尾】[交付]({ext_deliver_str}) {_bd}",
+            tag_cache=state / "cockpit" / f"cache-bd-{abs(hash(bad_done))}.json",
+        )
+        assert info_bd["threads"][0]["done_marker"] is False, bad_done
+        gc_bd = threads_gov.evaluate_gc_dry_run(
+            [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info_bd}], set(), now=NOW, log_path=log_path
+        )
+        assert gc_bd["proposals"][0]["artifacts"]["done_marker"] is False, bad_done
+        assert gc_bd["proposals"][0]["artifacts_verified"] is False, bad_done
