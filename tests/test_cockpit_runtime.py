@@ -566,3 +566,48 @@ def test_panel_ui_wires_three_axes_probe_form_and_stale_banner():
 
     # 靜態外殼有改就要換快取名，舊的 service worker 快取才會被清掉
     assert 'CACHE_NAME = "omnikit-cockpit-v6"' in sw
+
+
+def test_poller_auto_syncs_new_t3_antigravity_instance(box: Path):
+    """背景巡檢 poll_once 偵測到新加入的 T3 Antigravity 實例缺少薄 plugin 時，自動背景跑 sync.py sync 並清快取。"""
+    import hashlib
+
+    state, home = box / "state", box / "home"
+    (state / "config.json").write_text(json.dumps({"agents": ["antigravity"]}), encoding="utf-8")
+    t3s = home / ".t3" / "userdata" / "settings.json"
+    t3s.parent.mkdir(parents=True, exist_ok=True)
+    t3s.write_text(json.dumps({"providerInstances": {"antigravity_new": {"driver": "antigravity", "enabled": True}}}), encoding="utf-8")
+    inst_dir = home / ".t3" / "userdata" / "providers" / "antigravity" / hashlib.sha256(b"antigravity_new").hexdigest()
+    (inst_dir / "config").mkdir(parents=True, exist_ok=True)
+
+    calls: list[list[str]] = []
+
+    def fake_popen(cmd, **kw):
+        calls.append(list(cmd))
+
+    app = server.CockpitApp(
+        state_dir=state, home_dir=home, default_repo_root=None, t3_runner=lambda _p: [],
+        cache_ttl=0, allowed_hosts={"box.example.ts.net"}, token=TOKEN,
+        probe_system=FakeSystem(), home_watch_popen=fake_popen,
+    )
+    app._cache["doctor"] = (time.monotonic(), {"stale": True})
+    app._cache["accounts"] = (time.monotonic(), {"stale": True})
+
+    app.poll_once()
+    assert len(calls) == 1 and calls[0][-2:] == ["sync", "--background"]
+    assert "doctor" not in app._cache and "accounts" not in app._cache
+
+    # 同一組 6 小時內去重，不再重複觸發
+    app.poll_once()
+    assert len(calls) == 1
+
+    # 補齊薄 plugin 並清空去重紀錄後，不再觸發
+    (state / "home_watch.json").unlink()
+    (inst_dir / "config" / "plugins" / "omnikit").mkdir(parents=True, exist_ok=True)
+    (inst_dir / "config" / "plugins" / "omnikit" / "hooks.json").write_text("{}", encoding="utf-8")
+    app.poll_once()
+    assert len(calls) == 1
+
+    # 隔離家目錄未注入 home_watch_popen 時，絕不啟動真實背景子行程
+    app_default = make_app(box)
+    assert app_default._check_home_watch() is None

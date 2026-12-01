@@ -373,6 +373,33 @@ def check_t3_health(home: Path, agents: list[str]) -> list[dict]:
     return out
 
 
+def check_t3_codex_shadow_isolation(home: Path, agents: list[str]) -> list[dict]:
+    """T3 次要 Codex 實例（非預設 codex）若未設獨立 config.homePath，authOverlay shadow 會與 ~/.codex 共用 SQLite WAL 造成衝突。"""
+    if "codex" not in agents or not (home / ".t3").is_dir() or not homes.t3_initialized(home):
+        return []
+    default_codex = home / ".codex"
+    out = []
+    for iid, inst in homes.t3_instances(home).items():
+        if not isinstance(inst, dict) or inst.get("driver") != "codex" or iid == "codex":
+            continue
+        if inst.get("enabled") is False:
+            continue
+        cfg = inst.get("config") if isinstance(inst.get("config"), dict) else {}
+        raw_home = str(cfg.get("homePath") or "").strip()
+        lbl = f"T3（{iid}）"
+        if not raw_home or sync.same_path(homes.expand_home(raw_home, home), default_codex):
+            out.append(row(
+                "T3 健康", lbl, "Codex shadow home 隔離", WARN,
+                "未設獨立 config.homePath（會與 ~/.codex 共用 SQLite WAL，易撞 CodexShadowHomeEntryConflictError）；建議改設獨立 homePath（例如 ~/.codex-<名>）",
+            ))
+        else:
+            out.append(row(
+                "T3 健康", lbl, "Codex shadow home 隔離", OK,
+                f"獨立 homePath（{raw_home}），不與 ~/.codex 共用 SQLite WAL",
+            ))
+    return out
+
+
 _UNFINISHED_TAGS = ("【等你決定】", "【進行中】", "【卡住】")
 
 
@@ -711,6 +738,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_skills(env, agents, claude_dirs, codex_dirs)
     rows += check_permissions_and_hooks(env, agents, claude_dirs, codex_dirs)
     rows += check_t3_health(env.home, agents)
+    rows += check_t3_codex_shadow_isolation(env.home, agents)
     rows += check_t3_settlement_guard(env.home)
     rows += check_t3_privacy(env.home)
     rows += check_hook_e2e_and_python(env, sync.ROOT)
@@ -903,6 +931,19 @@ def selftest() -> int:
               any("usageAccess" in r["item"] and r["status"] == OK and r["applied"] is False
                   and "t3_privacy.py apply --yes" in r["detail"] for r in priv)
               and t3s.read_text(encoding="utf-8") == t3_text)
+
+        # T3 次要 Codex shadow home 隔離檢查：沒設獨立 homePath 警告、設獨立 homePath 通過、停用中略過
+        t3s.write_text(json.dumps({"providerInstances": {
+            "codex": {"driver": "codex", "enabled": True},
+            "codex_shared": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}},
+            "codex_isolated": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
+            "codex_off": {"driver": "codex", "enabled": False, "config": {"setupMode": "managed"}},
+        }}), encoding="utf-8")
+        iso_rows = {r["agent"]: r for r in check_t3_codex_shadow_isolation(home, ["codex"])}
+        check("T3 次要 Codex 未設獨立 homePath 判 WARN、設獨立 homePath 判 OK、主實例與停用實例不誤報",
+              set(iso_rows) == {"T3（codex_shared）", "T3（codex_isolated）"}
+              and iso_rows["T3（codex_shared）"]["status"] == WARN
+              and iso_rows["T3（codex_isolated）"]["status"] == OK)
 
     failed = [n for n, ok in checks if not ok]
     for name, ok in checks:

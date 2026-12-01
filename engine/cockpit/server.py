@@ -61,7 +61,7 @@ FORWARD_HEADERS = (
 )
 TOKEN_HEADER = "X-OmniKit-Token"
 HOSTS_ENV = "OMNIKIT_COCKPIT_HOSTS"
-SERVER_VERSION = "0.3.0"
+SERVER_VERSION = "0.3.1"
 QUERY_IN_REQ_RE = re.compile(r'(\"[A-Z]+\s+[^\s?\"]+)\?[^\s\"]*(\s+HTTP/[^\"]+\")')
 
 HABIT_CATALOG = [
@@ -279,6 +279,7 @@ class CockpitApp:
         allowed_hosts: set[str] | None = None,
         token: str | None = None,
         probe_system: probes.System | None = None,
+        home_watch_popen: Callable[..., Any] | None = None,
     ):
         self.state_dir = state_dir if state_dir is not None else collector.default_state_dir()
         self.data_dir = data_dir if data_dir is not None else (collector.ROOT / "data")
@@ -287,6 +288,7 @@ class CockpitApp:
         self.default_repo_root = default_repo_root
         self.t3_runner = t3_runner
         self.cli_runner = cli_runner
+        self.home_watch_popen = home_watch_popen
         self.cache_ttl = cache_ttl
         found = tailnet_hosts() if allowed_hosts is None else allowed_hosts
         self.remote_hosts = {host_name(h) for h in found} - LOCAL_HOSTS
@@ -414,12 +416,34 @@ class CockpitApp:
             runtime = self.refresh_runtime()
         return runtime
 
+    def _check_home_watch(self) -> str | None:
+        """偵測新加入的 T3 Antigravity／Codex／Claude 實例，背景補接薄 plugin 與規則。"""
+        iso = self._is_isolated_home()
+        if iso and self.home_watch_popen is None:
+            return None
+        try:
+            import home_watch as hw  # type: ignore
+
+            env = {} if iso else os.environ
+            msg = hw.check(
+                state=self.state_dir,
+                home=self.home_dir,
+                environ=env,
+                popen=self.home_watch_popen or subprocess.Popen,
+            )
+            if msg:
+                self.invalidate("doctor", "accounts", "overview", "bootstrap")
+            return msg
+        except Exception:  # noqa: BLE001  自動補接失敗不得拖垮背景巡檢與心跳
+            return None
+
     def poll_once(self) -> dict[str, Any]:
-        """背景巡檢的一輪：掃描、寫快照，都成功才更新自己的心跳。"""
+        """背景巡檢的一輪：掃描、寫快照，都成功才更新自己的心跳，順便補接新 T3 帳號。"""
         runtime = self.refresh_runtime(tick=True)
         if self._snapshot_error:
             raise OSError(f"snapshot.json 寫不進去：{self._snapshot_error}")
         self._write_poller_heartbeat(runtime)
+        self._check_home_watch()
         return runtime
 
     def poller_heartbeat_path(self) -> Path:
