@@ -9,6 +9,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import textwrap
 import time
 from datetime import UTC, datetime, timedelta
@@ -27,21 +28,33 @@ from engine.cockpit import collector, threads_gov
 NOW = datetime(2026, 12, 1, 9, 0, 0, tzinfo=UTC)
 DESKCAT_ITEM_KEYS = {"kind", "project_id", "project_name", "thread_id", "title", "is_mainline", "status_tag", "reason",
                      "provider_instance_id", "model", "updated_at", "open_url"}
-DESKCAT_WARROOM_RS = Path("C:/Users/user/.t3/worktrees/t3-deskcat/feat-m1-cache-quota-and-6c841815898aa73a/src-tauri/src/warroom.rs")
 
 
 def iso(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat(timespec="seconds")
 
 
+@pytest.fixture
+def short_tmp():
+    """在系統 TEMP（含 windows-ci 長路徑與中文空白）下建立簡短暫存目錄，避免 pytest 多層前綴讓 Windows git init 超出 260 字元。"""
+    with tempfile.TemporaryDirectory(prefix="m1") as d:
+        yield Path(d)
+
+
 def _git_repo(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
-    subprocess.run(["git", "init", "-q"], cwd=path, check=True, env=env)
+    for args in (
+        ["git", "-c", "core.longpaths=true", "init", "-q", "--template="],
+        ["git", "-c", "core.longpaths=true", "config", "core.longpaths", "true"],
+        ["git", "-c", "core.longpaths=true", "config", "user.name", "t"],
+        ["git", "-c", "core.longpaths=true", "config", "user.email", "t@example.invalid"],
+    ):
+        subprocess.run(args, cwd=str(path), check=True, env=env, capture_output=True)
     (path / "README.md").write_text("x\n", encoding="utf-8")
-    subprocess.run(["git", "add", "."], cwd=path, check=True, env=env)
-    subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=path, check=True, env=env)
+    subprocess.run(["git", "-c", "core.longpaths=true", "add", "README.md"], cwd=str(path), check=True, env=env, capture_output=True)
+    subprocess.run(["git", "-c", "core.longpaths=true", "commit", "-q", "-m", "init"], cwd=str(path), check=True, env=env, capture_output=True)
 
 
 def _thread(tid: str, status: str, *, updated: datetime = NOW - timedelta(hours=1), **extra) -> dict:
@@ -238,16 +251,16 @@ def test_injected_t3_runner_never_calls_real_t3_and_budget_defers(tmp_path: Path
     assert info2["tags_deferred"] == 2 and info2["tags_fetched"] == 0
 
 
-def test_collect_project_r1_blocked_parked_and_primary_url(tmp_path: Path):
-    state = tmp_path / "state"
-    _project(state, tmp_path, "Crit", now_extra="## 不滿意待改\n- [ ] 首屏太擠\n")
-    _project(state, tmp_path, "Parked", now_extra="## 等你決定\n- 要不要改版\n")
-    _project(state, tmp_path, "ParkedLive", now_extra="## 等你決定\n- x\n")
-    _project(state, tmp_path, "Main", main_thread="m-main")
-    _project(state, tmp_path, "Sub", main_thread="s-main")
+def test_collect_project_r1_blocked_parked_and_primary_url(short_tmp: Path):
+    state = short_tmp / "s"
+    _project(state, short_tmp, "Crit", now_extra="## 不滿意待改\n- [ ] 首屏太擠\n")
+    _project(state, short_tmp, "Parked", now_extra="## 等你決定\n- 要不要改版\n")
+    _project(state, short_tmp, "ParkedLive", now_extra="## 等你決定\n- x\n")
+    _project(state, short_tmp, "Main", main_thread="m-main")
+    _project(state, short_tmp, "Sub", main_thread="s-main")
     collector.save_config(state, {**collector.DEFAULT_CONFIG, "projects": [
-        {"id": "Parked", "name": "Parked", "path": str(tmp_path / "Parked"), "parked": True},
-        {"id": "ParkedLive", "name": "ParkedLive", "path": str(tmp_path / "ParkedLive"), "parked": True}]})
+        {"id": "Parked", "name": "Parked", "path": str(short_tmp / "Parked"), "parked": True},
+        {"id": "ParkedLive", "name": "ParkedLive", "path": str(short_tmp / "ParkedLive"), "parked": True}]})
     threads = {
         "ParkedLive": [_thread("pl", "completed")],
         "Main": [_thread("m-main", "idle"), _thread("m-sub", "running")],
@@ -330,10 +343,10 @@ def test_detect_sick_threads():
 
 # ---------------- snapshot v2 契約（對齊 t3-deskcat warroom.rs／warroom.mjs） ----------------
 
-def test_snapshot_v2_contract_matches_deskcat(tmp_path: Path):
-    state = tmp_path / "state"
-    _project(state, tmp_path, "Alpha", main_thread="a-main")
-    _project(state, tmp_path, "Beta")
+def test_snapshot_v2_contract_matches_deskcat(short_tmp: Path):
+    state = short_tmp / "s"
+    _project(state, short_tmp, "Alpha", main_thread="a-main")
+    _project(state, short_tmp, "Beta")
     threads = {"Alpha": [_thread("a-main", "waiting", updated=NOW - timedelta(hours=3), pinned=False),
                          _thread("a-run", "running"),
                          _thread("a-done", "completed", parentThreadId="a-main", link="javascript:alert(1)")],
@@ -360,8 +373,9 @@ def test_snapshot_v2_contract_matches_deskcat(tmp_path: Path):
     assert doc["attention_queue"][2]["open_url"] == "https://app.t3.codes/threads/env/a-main"   # javascript: 被擋，退回專案主線連結
     assert [r["thread_id"] for r in doc["running_threads"]] == ["a-run"]
     assert [d["thread_id"] for d in doc["pin_drift"]] == ["a-main"]
-    if DESKCAT_WARROOM_RS.is_file():   # 對方 repo 在這台時，直接比對 Rust struct 欄位
-        body = re.search(r"pub struct WarRoomItem \{(.*?)\}", DESKCAT_WARROOM_RS.read_text(encoding="utf-8"), re.DOTALL).group(1)
+    warroom_rs_env = os.environ.get("OMNIKIT_DESKCAT_WARROOM_RS", "").strip()
+    if warroom_rs_env and Path(warroom_rs_env).is_file():   # 明確提供對方 repo 路徑時，加驗 Rust struct 欄位
+        body = re.search(r"pub struct WarRoomItem \{(.*?)\}", Path(warroom_rs_env).read_text(encoding="utf-8"), re.DOTALL).group(1)
         assert set(re.findall(r"pub (\w+):", body)) == DESKCAT_ITEM_KEYS
 
 
