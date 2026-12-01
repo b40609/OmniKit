@@ -1038,25 +1038,32 @@ _FORGE_DELIVERABLE_URL_RE = re.compile(
 _MD_LINK_RE = re.compile(r"\]\((?:<([^>\r\n]+)>|([^)\r\n]+))\)")
 _BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]+)`")
 # 單段含空白路徑體：貪婪匹配至該段最後一個 .done，但不跨過標點、換行或下一個絕對路徑起點
-_SPAN_BODY = r"(?:(?![\s](?:file:///|\\\\|//|[A-Za-z]:[\\/]|/(?![/])))[^\r\n)\]`\"'<>，。；、])+"
-_DONE_END = r"(?=$|[\s,.;:)\]}>\"'`，。；、])"
-# 裸寫在正文裡的絕對 .done 路徑（允許內部含空白與多個 .done，絕不跨過括號／引號／中文標點，且要求前綴邊界禁止從 \\server\ 或 C: 偷切）
+_SPAN_BODY = (
+    r"(?:(?![\s](?:file://(?:localhost)?/|\\\\|//|[A-Za-z]:[\\/]|/(?![/])))"
+    r"[^\r\n)\]`\"'<>，。；、（）「」『』【】])+"
+)
+_DONE_END = r"(?=$|[\s,.;:)\]}>\"'`，。；、（）「」『』【】])"
+_DONE_SEGMENT_END_RE = re.compile(rf"\.done{_DONE_END}", re.IGNORECASE)
+_BARE_PREFIX_LB = r"(?<![A-Za-z0-9_:\\/.?~%-])"
+# 裸寫在正文裡的絕對 .done 路徑（允許內部含空白與多個 .done，絕不跨過括號／引號／中文標點，且要求 ASCII 前綴邊界禁止從 \\server\、C: 或相對目錄名偷切）
 _BARE_ABS_DONE_RE = re.compile(
-    rf"(?<![\w:\\/.?])(?:"
-    rf"file:///{_SPAN_BODY}\.done"
+    rf"{_BARE_PREFIX_LB}(?:"
+    rf"file://(?:localhost)?/{_SPAN_BODY}\.done"
     rf"|\\\\\?\\[A-Za-z]:[\\/]{_SPAN_BODY}\.done"
     rf"|[A-Za-z]:[\\/]{_SPAN_BODY}\.done"
     rf"|/(?![/]){_SPAN_BODY}\.done"
     rf"){_DONE_END}",
     re.IGNORECASE,
 )
-# 非法 UNC / \\?\UNC\ / 磁碟機相對 .done 整段（含空白與多個 .done）— 要求前綴邊界不誤吃 file:///，先從裸文抹除杜絕偷抓尾段
+# 非法 UNC / \\?\UNC\ / 遠端 file://host/ / 磁碟機相對 .done 整段及一般 http(s) URL — 先從裸文抹除杜絕偷抓尾段，且絕不誤吃本機 file:/// 或 file://localhost/
 _INVALID_DONE_SPAN_RE = re.compile(
-    rf"(?<![\w:\\/.?])(?:"
-    rf"\\\\(?!\?\\[A-Za-z]:[\\/]){_SPAN_BODY}\.done"
-    rf"|//{_SPAN_BODY}\.done"
-    rf"|[A-Za-z]:(?![\\/]){_SPAN_BODY}\.done"
-    rf"){_DONE_END}",
+    rf"(?:"
+    rf"{_BARE_PREFIX_LB}https?://(?:\[[0-9a-fA-F:%._+-]+\]|[^\s)\]`\"'<>，。；、（）「」『』【】])+"
+    rf"|(?<![\\])\\\\(?!\?\\[A-Za-z]:[\\/]){_SPAN_BODY}\.done{_DONE_END}"
+    rf"|(?<![:/])//{_SPAN_BODY}\.done{_DONE_END}"
+    rf"|{_BARE_PREFIX_LB}file://(?!localhost/|/){_SPAN_BODY}\.done{_DONE_END}"
+    rf"|{_BARE_PREFIX_LB}[A-Za-z]:(?![\\/]){_SPAN_BODY}\.done{_DONE_END}"
+    rf")",
     re.IGNORECASE,
 )
 # 以空白與常見中英文標點切分完整原子 token（保留完整 UNC 與磁碟機前綴，絕不偷切尾段）
@@ -1276,7 +1283,12 @@ def _extract_done_candidates(body: str) -> list[str]:
     stripped = _BACKTICK_SPAN_RE.sub(" ", stripped)
     stripped = _INVALID_DONE_SPAN_RE.sub(" ", stripped)
     for m in _BARE_ABS_DONE_RE.finditer(stripped):
-        _add(m.group(0))
+        span = m.group(0)
+        # 貪婪整段先抹除杜絕尾段被當專案相對檔；候選則從最長整段到較短 .done 前綴依序收錄，
+        # 兼顧真實含多個 .done 之長檔名（phase.done final.done）與同行前段真實檔（real.done 以及 ghost.done）
+        ends = [seg.end() for seg in _DONE_SEGMENT_END_RE.finditer(span)]
+        for pos in reversed(ends):
+            _add(span[:pos])
     stripped = _BARE_ABS_DONE_RE.sub(" ", stripped)
     for tok in _RAW_TOKEN_SPLIT_RE.split(stripped):
         _add(tok)
