@@ -157,21 +157,35 @@ FILE_LINE = re.compile(r"^(.*(?:\.[\w+-]{1,12}|/[^/:]+)):L?\d+(?:-L?\d+)?$", re.
 
 
 URL_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*://", re.IGNORECASE)
-# 像網址卻少了斜線（https:/x、http:x）：不能當路徑型來源收（2026-12-01 第三輪複審）
-BROKEN_SCHEME = re.compile(r"(?:https?|ftp)s?:(?!//)|[a-z][a-z0-9+.-]+:/(?!/)", re.IGNORECASE)
-# 主機名稱：英數、點、連字號、底線、%（IDN 的非 ASCII 字母也收）；空白與 <>"{}|\^` 等不收
-HOST_OK = re.compile(r"[^\s<>\"{}|\\^`/?#@:\[\]]+")
+# 像網址卻少了斜線（https:/x、http:x）：不能當路徑型來源收（2026-12-01 第三輪複審）。
+# file:/tmp/a.md 這種單斜線 file URI 合法（RFC 8089 §2），norm_source 先換成 file:/// 再判斷（第四輪複審）
+BROKEN_SCHEME = re.compile(r"(?:https?|ftp)s?:(?!//)|(?!file:)[a-z][a-z0-9+.-]+:/(?!/)", re.IGNORECASE)
+FILE_ONE_SLASH = re.compile(r"file:/(?!/)", re.IGNORECASE)
+# 主機名稱（百分比解碼後再比，照 WHATWG host parsing）：英數、點、連字號、底線（IDN 的非 ASCII 字母也收）；
+# 空白、% 與 <>"{}|\^` 等不收（2026-12-01 第四輪複審：bad%20host、bad%host 原本會被收成第二份來源）
+HOST_OK = re.compile(r"[^\s<>\"{}|\\^`/?#@:%\[\]]+")
+DEFAULT_PORTS = {"http": 80, "https": 443, "ftp": 21}
 # 不識別文件、只追蹤來源的查詢參數（其他參數像 ?id=101 會指到不同文件，要留著）
 TRACKING_PARAMS = re.compile(r"utm_\w*|fbclid|gclid|gclsrc|dclid|gbraid|wbraid|msclkid|yclid|twclid|mc_cid|mc_eid"
                              r"|igshid|_ga|_gl|_hsenc|_hsmi|ref|ref_src|ref_url", re.IGNORECASE)
 # 這些站的 ref 是分支或標籤（?ref=main），會指到不同版本的文件，不當追蹤參數
 REF_IS_VERSION = ("github.com", "githubusercontent.com", "gitlab.com")
+# 自架 GitLab 認不出網域，看路徑：/api/v4/ 是 GitLab API、/-/ 是 GitLab 網頁的 blob/raw/tree（第四輪複審）
+GITLAB_PATH = re.compile(r"/api/v4/|/-/")
 
 
-def _doc_query(query, host):
+def _is_git_host(host, path=""):
+    host = host.rstrip(".")
+    return (any(host == h or host.endswith("." + h) for h in REF_IS_VERSION)
+            or "gitlab" in host.split(".") or host.startswith("gitlab") or bool(GITLAB_PATH.search(path or "")))
+
+
+def _doc_query(query, host, path=""):
     """查詢參數只去掉追蹤參數（GitHub 另外去掉切換原始碼檢視的 plain），其餘依名稱排序，順序不同算同一份；
-    同名參數保留原本的先後（?id=101&id=202 與 ?id=202&id=101 可能是不同文件，2026-12-01 第三輪複審）。"""
-    git_host = any(host == h or host.endswith("." + h) for h in REF_IS_VERSION)
+    同名參數保留原本的先後（?id=101&id=202 與 ?id=202&id=101 可能是不同文件，2026-12-01 第三輪複審）。
+    GitHub、GitLab（含自架、網域尾端多一個點）的 ref 是分支或標籤，留著。"""
+    host = host.rstrip(".")
+    git_host = _is_git_host(host, path)
     keep = [(k, v) for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True)
             if not (TRACKING_PARAMS.fullmatch(k) and not (git_host and k.lower() == "ref"))
             and not (k.lower() == "plain" and host.endswith("github.com"))]
@@ -182,24 +196,34 @@ def norm_source(s):
     """一手來源以「文件」計：去掉 # 錨點與追蹤參數（utm_*、fbclid、gclid、ref…），repo 檔案去掉行號（x.py:10、
     x.py:10-20、x.py#L10），同一份文件的兩個錨點只算 1 個；識別文件的查詢參數（?id=101 與 ?id=202）算兩份。
     網址解析不了、少了斜線（https:/x）、主機名稱缺漏或含空白等非法字元（https://bad host/doc）丟 ValueError：
-    note 寫入前就擋掉，讀到舊帳本裡的列成缺口。"""
+    note 寫入前就擋掉，讀到舊帳本裡的列成缺口。主機名稱先百分比解碼再檢查（bad%20host、bad%host 不收），
+    並統一成小寫、去掉尾端的點、預設連接埠與帳密（ex%61mple.org、example.org.、example.org:443 都是 example.org），
+    免得同一份文件換個寫法就多算一份（2026-12-01 第四輪複審）。單斜線 file:/x 換成 file:///x。"""
     s = (s or "").strip()
+    if FILE_ONE_SLASH.match(s):
+        s = "file:///" + s[len("file:/"):]
     if BROKEN_SCHEME.match(s) and not URL_SCHEME.match(s):
         raise ValueError("網址少了 //")
     if URL_SCHEME.match(s):
         if any(ch.isspace() for ch in s):
             raise ValueError("網址裡有空白")
         u = urllib.parse.urlsplit(s)
-        _ = u.port   # 連接埠不是數字也丟 ValueError
-        host = (u.hostname or "").lower()
-        if u.scheme.lower() != "file" and not (HOST_OK.fullmatch(host) or (":" in host and "[" in u.netloc)):
+        port = u.port   # 連接埠不是數字也丟 ValueError
+        scheme = u.scheme.lower()
+        raw_host = u.hostname or ""
+        ipv6 = ":" in raw_host and "[" in u.netloc
+        host = urllib.parse.unquote(raw_host).lower().rstrip(".")
+        if scheme != "file" and not (ipv6 or HOST_OK.fullmatch(host)):
             raise ValueError("主機名稱缺漏或含非法字元")
-        base = urllib.parse.urlunsplit((u.scheme, u.netloc, FILE_LINE.sub(r"\1", u.path), "", ""))
-        query = _doc_query(u.query, host)
+        netloc = f"[{host}]" if ipv6 else host
+        if port is not None and port != DEFAULT_PORTS.get(scheme):
+            netloc += f":{port}"
+        base = urllib.parse.urlunsplit((scheme, netloc, FILE_LINE.sub(r"\1", u.path), "", ""))
+        query = _doc_query(u.query, host, u.path)
     else:
         base, _, query = s.split("#", 1)[0].partition("?")
         base = FILE_LINE.sub(r"\1", base.strip())
-        query = _doc_query(query, base.split("/", 1)[0].lower())
+        query = _doc_query(query, base.split("/", 1)[0].lower(), base)
     return base.rstrip("/").lower() + (f"?{query}" if query else "")
 
 
@@ -281,8 +305,23 @@ def _retry(fn, tries=40, wait=0.05):
 def load(path):
     p = Path(path)
     if p.exists():
-        return json.loads(_retry(lambda: p.read_text(encoding="utf-8")))
+        return migrate_v0(json.loads(_retry(lambda: p.read_text(encoding="utf-8"))))
     return {"created": dt.date.today().isoformat(), "groups": []}
+
+
+def migrate_v0(ledger):
+    """最早版（fd0c00c）帳本：channels 實際查詢只記 names 與 errors，沒有 hits、ok，跟只用 add 補記的紀錄長得一樣，
+    單看那一筆分不出來（2026-12-01 第四輪複審）。整本帳本都沒有 hits／ok 才判成最早版：程式管道補上 hits =
+    名字數並標 hits_inferred，照當時的規則把「有名字或沒錯誤」算查過（a42c8d7 的讀法）；其他版本照 _legacy_ok。"""
+    chans = [c for g in ledger.get("groups") or [] for c in (g.get("channels") or {}).values() if isinstance(c, dict)]
+    if not chans or any("hits" in c or "ok" in c for c in chans):
+        return ledger
+    for g in ledger["groups"]:
+        for ch, c in (g.get("channels") or {}).items():
+            if ch in SCRIPT_CHANNELS and isinstance(c, dict):
+                c["hits"] = len(c.get("names") or [])
+                c["hits_inferred"] = True
+    return ledger
 
 
 def save(path, ledger):
@@ -361,7 +400,8 @@ def admit(ledger, ledger_path, group, token, over_budget=False, now=None):
             live.append(r)
         else:
             ledger.setdefault("reclaimed_slots", []).append({"group": r.get("group"), "at": r.get("at"),
-                                                             "reclaimed": now})
+                                                             "reclaimed": now,
+                                                             **({"forced": r["forced"]} if r.get("forced") else {})})
     ledger["reservations"] = live
     have = {g["group"] for g in ledger.get("groups", [])}
     pending = {r.get("group") for r in live} - have
@@ -369,6 +409,11 @@ def admit(ledger, ledger_path, group, token, over_budget=False, now=None):
         return None
     slot = {"group": group, "token": token, "at": now, "pid": os.getpid()}
     if group in pending:
+        # 同組有人是 --over-budget 硬跑的：把那筆 forced 也帶上，硬跑的程序中途被強制結束、由這個程序寫回時，
+        # 帳本照樣記得這組是超支的（2026-12-01 第四輪複審）；寫回時依 group＋at 去重
+        forced = next((r["forced"] for r in live if r.get("group") == group and r.get("forced")), None)
+        if forced:
+            slot["forced"] = forced
         live.append(slot)
         return slot
     used, budget = len(have) + len(pending), budget_of(ledger)
@@ -1434,7 +1479,9 @@ def channels_run(args, slot):
             if args.all:
                 ledger.setdefault("shown", []).extend(key_of(x["name"]) for rows, _ in picked.values() for x in rows)
             if forced:
-                ledger.setdefault("over_budget_runs", []).append(forced)
+                runs = ledger.setdefault("over_budget_runs", [])
+                if not any(f.get("group") == forced["group"] and f.get("at") == forced["at"] for f in runs):
+                    runs.append(forced)
             raw = write_raw(args.ledger, args.keyword, res,
                             {key_of(x["name"]) for rows, _ in picked.values() for x in rows})
             release_slot(ledger, slot["token"])

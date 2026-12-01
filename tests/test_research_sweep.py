@@ -942,3 +942,94 @@ def test_r3_repeated_params_keep_order_and_git_ref_is_a_version(sw):
     assert n("https://api.github.com/repos/o/r/contents/x?ref=v1") != n("https://api.github.com/repos/o/r/contents/x")
     assert n("https://gitlab.com/o/r/-/raw/x?ref=main") != n("https://gitlab.com/o/r/-/raw/x")
     assert n("https://example.org/doc?ref=hn&id=1") == n("https://example.org/doc?id=1"), "一般網站的 ref 仍是追蹤參數"
+
+
+# ---------- R4（2026-12-01 第四輪複審）----------
+
+@pytest.mark.parametrize("bad", ["https://bad%20host.example/doc", "https://bad%host.example/doc",
+                                 "https://bad%3Chost%3E.example/doc"])
+def test_r4_percent_encoded_bad_hosts_are_rejected(sw, bad):
+    """主機名稱先百分比解碼再檢查（WHATWG host parsing）：解出空白、%、<> 的不收，也不能湊第二份來源。"""
+    with pytest.raises(ValueError):
+        sw.check_source(bad)
+    led = {"groups": [], "subquestions": ["第一"], "patterns": []}
+    full_group(sw, led, "g")
+    led["patterns"] = [{"pattern": "p", "source": bad, "sub": "第一", "names": [], "group": "g"},
+                       {"pattern": "q", "source": "https://example.org/ok", "sub": "第一", "names": [], "group": "g"}]
+    ans = sw.answer_state(led)
+    assert ans["sources"]["第一"] == 1 and ans["invalid"] == [bad]
+
+
+@pytest.mark.parametrize("good, same_as", [("file:/tmp/document.md", "file:///tmp/document.md"),
+                                           ("file:/C:/notes/a.md", "file:///C:/notes/a.md")])
+def test_r4_single_slash_file_uri_is_accepted(sw, good, same_as):
+    """RFC 8089 §2：file: 後面直接接絕對路徑合法；跟 file:/// 寫法算同一份。"""
+    assert sw.check_source(good) == good
+    assert sw.norm_source(good) == sw.norm_source(same_as)
+
+
+def test_r4_same_document_spelled_differently_counts_once(sw):
+    n = sw.norm_source
+    base = n("https://example.org/doc")
+    for alt in ["https://ex%61mple.org/doc", "https://example.org./doc", "https://EXAMPLE.org:443/doc",
+                "https://user@example.org/doc"]:
+        assert n(alt) == base, alt
+    assert n("https://example.org:8443/doc") != base, "非預設連接埠是不同服務"
+    assert n("http://example.org:80/doc") == n("http://example.org/doc")
+
+
+def test_r4_git_ref_kept_for_trailing_dot_and_self_hosted_gitlab(sw):
+    n = sw.norm_source
+    assert n("https://api.github.com./repos/o/r/contents/x?ref=main") != n("https://api.github.com./repos/o/r/contents/x?ref=dev")
+    assert n("https://git.corp.example/api/v4/projects/1/repository/files/x/raw?ref=main") != \
+        n("https://git.corp.example/api/v4/projects/1/repository/files/x/raw?ref=dev")
+    assert n("https://gitlab.corp.example/o/r/blob/x?ref=main") != n("https://gitlab.corp.example/o/r/blob/x?ref=dev")
+    assert n("https://code.corp.example/o/r/-/raw/x?ref=main") != n("https://code.corp.example/o/r/-/raw/x?ref=dev")
+    assert n("https://blog.example/post?ref=hn") == n("https://blog.example/post"), "一般網站的 ref 仍是追蹤參數"
+
+
+def test_r4_earliest_ledger_real_query_still_counts(sw, tmp_path):
+    """fd0c00c 的 channels 只記 names、errors：整本帳本都沒有 hits／ok 時照當時規則讀（有名字或沒錯誤算查過），
+    新版寫入後也不降成 ok=0。有 hits 的帳本仍照第三輪的嚴格規則（另一個測試管）。"""
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": [{"group": "g0", "channels": {
+        "hn": {"names": ["x/y"], "errors": []},
+        "npm": {"names": [], "errors": []},
+        "github-topic": {"names": [], "errors": ["URLError"]},
+        "web-en": {"names": ["a/b"], "errors": []}}}]})
+    led = sw.load(path)
+    g = led["groups"][0]["channels"]
+    assert sw.channel_ok(g["hn"], "hn") and sw.channel_outcome(g["hn"], "hn") == "ok"
+    assert sw.channel_ok(g["npm"], "npm"), "最早版成功零筆也算查過"
+    assert sw.channel_outcome(g["github-topic"], "github-topic") == "error"
+    assert g["hn"]["hits_inferred"] is True and "hits_inferred" not in g["web-en"]
+    sw.record(led, "g0", "hn", ["z/w"], attempt=False)
+    assert led["groups"][0]["channels"]["hn"]["ok"] == 1
+
+
+def test_r4_over_budget_record_survives_when_forced_holder_dies(sw, tmp_path, monkeypatch):
+    """預算滿了，A 以 --over-budget 硬跑 same；B 同組加入後 A 被強制結束，B 寫回時照樣記超支，而且只記一筆
+    （A 先寫回過同一筆也不重複）。"""
+    lp = tmp_path / "led.json"
+    alive = set()
+    monkeypatch.setattr(sw, "holder_alive", lambda path, token: token in alive)
+    led = {"groups": [{"group": "old", "channels": {}}], "budget": 1}
+    a, b = "a" * 16, "b" * 16
+    alive |= {a, b}
+    forced = sw.admit(led, lp, "same", a, over_budget=True)["forced"]
+    joined = sw.admit(led, lp, "same", b)
+    assert joined["forced"] == forced, "同組加入要帶上硬跑紀錄"
+
+    real = sw.holder_alive
+    monkeypatch.setattr(sw, "holder_alive", lambda p, t: True if t == a else real(p, t))
+    calls = []
+    monkeypatch.setattr(sw, "run_channels", fake_channels(calls))
+    for i, prior in enumerate(([], [dict(forced)])):
+        path = tmp_path / f"led{i}.json"
+        write_ledger(path, {"groups": [{"group": "old", "channels": {}}], "budget": 1,
+                            "reservations": [{"group": "same", "token": a, "at": forced["at"], "forced": forced}],
+                            "over_budget_runs": prior})
+        assert sw.main(["channels", "same", "--ledger", str(path)]) == 0
+        data = read_ledger(path)
+        assert [g["group"] for g in data["groups"]] == ["old", "same"]
+        assert data["over_budget_runs"] == [forced]
