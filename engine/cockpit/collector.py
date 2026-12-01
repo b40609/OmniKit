@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 6   # v6 起封鎖 Windows 磁碟機相對路徑（如 C:foo）與相對路徑逃逸，自動淘汰舊版快取
+TAG_CACHE_VERSION = 7   # v7 起支援合法 Windows \\?\<Drive>:\ 絕對路徑不被 ? 截斷，自動淘汰舊版快取
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1036,7 +1036,7 @@ _FORGE_DELIVERABLE_URL_RE = re.compile(
 )
 _MD_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
 _DONE_PATH_RE = re.compile(
-    r"(?:file:///[^\s)\]`\"']+?\.done|[A-Za-z]:[\\/][^\s)\]`\"']+?\.done|(?:[\w.~-]+[\\/])+[\w.~-]+\.done|(?<![\w/\\.-])[\w.~-]+\.done\b)",
+    r"(?:file:///[^\s)\]`\"']+?\.done|\\\\\?\\[A-Za-z]:[\\/][^\s)\]`\"']+?\.done|[A-Za-z]:[\\/][^\s)\]`\"']+?\.done|(?:[\w.~-]+[\\/])+[\w.~-]+\.done|(?<![\w/\\.-])[\w.~-]+\.done\b)",
     re.IGNORECASE,
 )
 
@@ -1115,6 +1115,17 @@ def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | No
             return None
     if "://" in target:
         return None
+    # 辨識 Windows 合法擴展長路徑前綴 \\?\<Drive>:\（避免把前綴內的 ? 當成 query 截斷；\\?\UNC\ 仍拒絕）
+    if os.name == "nt" and target.startswith("\\\\?\\") and _WIN_ABS_PATH_RE.match(target[4:]):
+        tail = target[4:].split("#", 1)[0].split("?", 1)[0]
+        clean = f"\\\\?\\{tail}"
+        if not _WIN_ABS_PATH_RE.match(tail):
+            return None
+        try:
+            resolved = Path(clean).resolve()
+            return resolved if resolved.is_file() else None
+        except OSError:
+            return None
     # 去掉錨點（如 #L10-L20）或 query
     clean = target.split("#", 1)[0].split("?", 1)[0]
     if not clean or _WIN_DRIVE_REL_RE.match(clean) or clean.startswith(("\\\\", "//")):
