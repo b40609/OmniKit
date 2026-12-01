@@ -648,6 +648,41 @@ def test_r3_same_work_id_in_two_projects_both_count():
     assert len(dispatch.dedupe_samples(a + [dict(r) for r in a])) == 5
 
 
+def test_same_work_id_in_two_projects_has_independent_reviews():
+    first = rec("high", 0, work="w1")
+    other = dict(first, project="Q", ts=_shift(first, minutes=5))
+    first_review = review_of(first, subject_pass=False, minutes=10)
+    reviews = dispatch.linked_cross_reviews([first, other, first_review], POL)
+    assert dispatch.defect_evidence([first], reviews, POL) == (1, 1)
+    assert dispatch.defect_evidence([other], reviews, POL) == (0, 0)
+    other_review = dict(review_of(other), project="Q")
+    reviews = dispatch.linked_cross_reviews([first, other, first_review, other_review], POL)
+    assert dispatch.defect_evidence([first, other], reviews, POL) == (2, 1)
+
+
+def test_effort_arms_distinguish_projects_in_logs_and_pending():
+    mine = {"effort_trials": [EFFORT]}
+    first = rec("high", 0, work="w1")
+    other = dict(rec("xhigh", 1, work="w1"), project="Q")
+    result = dispatch.effort_assignments(POL, mine, [first], [other], work_id="w1", project="P")
+    assert result[EFFORT]["thinking"] == "high"
+    result = dispatch.effort_assignments(POL, mine, [first], [other], work_id="w1", project="Q")
+    assert result[EFFORT]["thinking"] == "xhigh"
+    result = dispatch.effort_assignments(POL, mine, [first, rec("xhigh", 2)], [dict(other, thinking="high")],
+                                         work_id="w1", project="R")
+    assert result[EFFORT]["thinking"] == "xhigh"
+
+
+@pytest.mark.parametrize("work", ["x" * 800, "工" * 600, "two\nlines", "owner's-retry"])
+def test_untracked_brief_uses_track_hint_when_it_cannot_print_usable_commands(work):
+    table = dispatch.resolved(POL, GPT_ONLY, "claude")
+    b = dispatch.brief_pick(POL, GPT_ONLY, table, None, "synthesis")
+    text = dispatch.brief_text({**b, "work_id": work, "project": "P"})
+    assert len(text.encode("utf-8")) <= dispatch.BRIEF_MAX_BYTES
+    assert "--track" in text and "主路由：" in text and "備援：" in text
+    assert "log：" not in text
+
+
 def test_r3_backup_log_line_survives_brief_byte_limit():
     """P2：必要行超過 1,500 bytes 時，從說明行裁，改用備援的 log 指令行要完整（含 --verdict）。"""
     t = dispatch.resolved(POL, GPT_ONLY, "claude")

@@ -51,6 +51,7 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -1760,7 +1761,7 @@ def sample_order_key(p):
 
 
 def sample_work_key(p):
-    """去重用的工作包鍵：(專案, work_id)。work_id 只要求專案內唯一，跨專案同名不能互相吃掉（第三輪複審 P2）。"""
+    """工作包識別鍵：(專案, work_id)。缺少專案的舊紀錄獨立於有專案的紀錄。"""
     wid = p.get("work_id")
     return (p.get("project"), wid) if wid else None
 
@@ -1773,44 +1774,45 @@ def is_output_version(p):
 
 
 def linked_cross_reviews(projected, pol=None, exclude_trial=None):
-    """以 work_id 連結的審查結論：work_id → [(審查者家族, subject_pass, 審查時間)]，只收實地（origin=field）、
-    有被審物結論的 reviewer／judge 紀錄。另在 None 鍵下（work_id 不會是 None）記每個 work_id 的產出版本：
-    work_id → (排好的產出時間, 有沒有讀不懂時間的產出)，只算真的有產出的非審查紀錄（is_output_version），
+    """以 (專案, work_id) 連結實地 reviewer／judge 的被審物結論：
+    工作包 → [(審查者家族, subject_pass, 審查時間)]。另在 None 鍵下記每個工作包的產出版本：
+    工作包 → (排好的產出時間, 有沒有讀不懂時間的產出)，只算真的有產出的非審查紀錄（is_output_version），
     讓呼叫端只把審查配給它審的那一版（2026-12-01 PR #30 複審 P1：審查時間早於產出、或之後又有新一版產出，都不算）。
     是不是跨家由呼叫端對照被審那筆的家族判斷（同家或實驗審查不算真缺陷證據）。"""
     out, versions, bad = {}, {}, set()
     for p in projected:
-        if not p.get("work_id") or p.get("origin") != "field":
+        key = sample_work_key(p)
+        if key is None or p.get("origin") != "field":
             continue
         if p.get("role") in ("reviewer", "judge"):
             if p.get("subject_pass") is not None and (exclude_trial is None or p.get("effort_trial") != exclude_trial):
-                out.setdefault(p["work_id"], []).append((record_family(p, pol), p["subject_pass"], record_time(p)))
+                out.setdefault(key, []).append((record_family(p, pol), p["subject_pass"], record_time(p)))
         elif is_output_version(p):
             t = record_time(p)
             if t is None:
-                bad.add(p["work_id"])
+                bad.add(key)
             else:
-                versions.setdefault(p["work_id"], []).append(t)
+                versions.setdefault(key, []).append(t)
     out[None] = {k: (sorted(versions.get(k, ())), k in bad) for k in set(versions) | bad}
     return out
 
 
 def reviews_of_version(p, reviews):
-    """p 這一版產出的審查結論清單 [(家族, subject_pass)]：審查時間在 p 之後、早於同 work_id 的下一版。
+    """p 這一版產出的審查結論清單 [(家族, subject_pass)]：審查時間在 p 之後、早於同工作包的下一版。
     版本界線判不清就一律不配（寧可少算已審，也不把別版的審查算進來；2026-12-01 PR #30 第三輪複審 P1，log 只記到秒）：
-    p 或審查沒有可讀的時間、同 work_id 有讀不懂時間的產出、有別的產出跟 p 同一秒；審查跟 p 同一秒時，
-    只有 p 是這個 work_id 的第一版才算（不然分不出審的是 p 還是前一版）。"""
-    wid = p.get("work_id")
+    p 或審查沒有可讀的時間、同工作包有讀不懂時間的產出、有別的產出跟 p 同一秒；審查跟 p 同一秒時，
+    只有 p 是這個工作包的第一版才算（不然分不出審的是 p 還是前一版）。"""
+    key = sample_work_key(p)
     start = record_time(p)
-    if not wid or start is None:
+    if key is None or start is None:
         return []
-    times, has_bad = (reviews.get(None) or {}).get(wid, ((), False))
+    times, has_bad = (reviews.get(None) or {}).get(key, ((), False))
     if has_bad or sum(1 for v in times if v == start) > 1:
         return []
     has_prev = any(v < start for v in times)
     later = [v for v in times if v > start]
     end = later[0] if later else None
-    return [(f, ok) for f, ok, t in reviews.get(wid) or ()
+    return [(f, ok) for f, ok, t in reviews.get(key) or ()
             if t is not None and (t > start or (t == start and not has_prev)) and (end is None or t < end)]
 
 
@@ -2792,23 +2794,24 @@ def manual_candidates(rows, state_doc=None, now=None):
     return out
 
 
-def effort_assignments(pol, mine, rows=(), pendings=(), work_id=None):
+def effort_assignments(pol, mine, rows=(), pendings=(), work_id=None, *, project=None):
     """降檔閘（個人層 effort_trials 有啟用的才算）這次要用哪一臂：{名稱: {thinking, why}}。
-    以工作包為單位交替：同一個 --work 沿用上次那一臂；否則看帶標記的紀錄＋還沒記 log 的 pending，
+    以工作包為單位交替：同專案的同一個 --work 沿用上次那一臂；否則看帶標記的紀錄＋還沒記 log 的 pending，
     哪一臂的工作包少就派哪一臂；一樣多就跟最近一次相反；都沒有就從低檔（arm）開始。"""
     out = {}
+    work_key = sample_work_key({"project": project, "work_id": work_id})
     for name, tr in active_effort_trials(pol, mine).items():
         arms = (tr["arm"], tr["baseline"])
         tagged = [r for r in list(rows) + list(pendings)
                   if isinstance(r, dict) and r.get("effort_trial") == name and r.get("thinking") in arms]
         tagged.sort(key=lambda r: str(r.get("ts") or ""))
-        prev = next((r for r in reversed(tagged) if work_id and r.get("work_id") == work_id), None)
+        prev = next((r for r in reversed(tagged) if work_key and sample_work_key(r) == work_key), None)
         if prev:
             out[name] = {"thinking": prev["thinking"], "why": f"同一個工作包 {work_id} 沿用上次的 {prev['thinking']}"}
             continue
         seen, counts = set(), dict.fromkeys(arms, 0)
         for r in tagged:
-            key = r.get("work_id") or id(r)
+            key = sample_work_key(r) or id(r)
             if (r["thinking"], key) in seen:
                 continue
             seen.add((r["thinking"], key))
@@ -2995,11 +2998,15 @@ def refactor_checklist(desc):
 
 
 def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
-    """brief 的純文字輸出，UTF-8 不超過 limit bytes：必要的行一定印，選填的行（條件、前置、已跳過）照優先序放得下才加。"""
+    """brief 的純文字輸出，UTF-8 不超過 limit bytes。log 指令整行保留，放不下就提示改用 --track。"""
     p, verdict = b.get("primary"), "--verdict <pass|fail|partial|skipped>"
     rows = []  # (優先序, 文字)：0 是必要，數字越小越先保留；輸出照加入的順序
+    command_rows = set()
+    track_hint = ""
 
-    def add(text, rank=0):
+    def add(text, rank=0, *, command=False):
+        if command:
+            command_rows.add(len(rows))
         rows.append((rank, text))
 
     add(f"brief：{b['task']} → {b['level_name']}（{b['level']}）；profile {b.get('profile') or '—'}")
@@ -3053,29 +3060,32 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
         if b.get("brief_id"):
             kind_tag = "［審查］" if is_review_target else ""
             add(f"brief_id：{b['brief_id']}（已記 pending{kind_tag}；收完結果用下面這行記，欄位與耗時自動帶入）")
-            add(f"log：{runner} log --from-brief {b['brief_id']} {verdict}")
+            add(f"log：{runner} log --from-brief {b['brief_id']} {verdict}", command=True)
         else:
+            log_args = (("--work", b.get("work_id")), ("--project", b.get("project")))
+            if any(re.search(r"""['"‘’“”\x00-\x1f]""", value) for _, value in log_args if value):
+                track_hint = "工作 ID 或專案名稱含引號或控制字元，請用相同參數加上 --track。"
+            work_args = "".join(f" {flag}{'=' if value.startswith(('-', '@')) else ' '}{shlex.quote(value)}"
+                                for flag, value in log_args if value)
             where = "" if active["channel"] == "native" else f" --channel {active['channel']} --instance {active['instance']}"
             role_flag = " --role reviewer" if (is_review_target and b["task"] != "verify") else ""
             et = f" --effort-trial {active['effort_trial']}" if active.get("effort_trial") else ""
             tr = f" --trial {active['trial']}" if active.get("trial") else ""
-            wk = f" --work {b['work_id']}" if b.get("work_id") else ""
             add(f"log：{runner} log --task {b['task']} --class {active['class']} --thinking {active['thinking']}{where}{role_flag}"
-                f"{et}{tr}{wk} {verdict}")
+                f"{et}{tr}{work_args} {verdict}", command=True)
         # 備援帶試行標記時另印改用備援的記法（2026-12-01 PR #30 複審 P2：不然改用 GPT 備援的紀錄會掉 --trial）
         bk = None if is_review_target else b.get("backup")
         if bk and (bk.get("trial") or bk.get("effort_trial")):
             if b.get("brief_id"):
                 # 追蹤模式：其他欄位與試行標記由 pending 的 backup 帶入，只要指定備援類別（第三輪複審 P2：短到不會被裁掉）
-                add(f"改用備援時 log：{runner} log --from-brief {b['brief_id']} --class {bk['class']} {verdict}")
+                add(f"改用備援時 log：{runner} log --from-brief {b['brief_id']} --class {bk['class']} {verdict}", command=True)
             else:
                 where = "" if bk["channel"] == "native" else f" --channel {bk['channel']} --instance {bk['instance']}"
                 role_flag = " --role reviewer" if b["task"] == "verify" else ""
                 et = f" --effort-trial {bk['effort_trial']}" if bk.get("effort_trial") else ""
                 tr = f" --trial {bk['trial']}" if bk.get("trial") else ""
-                wk = f" --work {b['work_id']}" if b.get("work_id") else ""
                 add(f"改用備援時 log：{runner} log --task {b['task']} --class {bk['class']} --thinking {bk['thinking']}"
-                    f"{where}{role_flag}{et}{tr}{wk} {verdict}")
+                    f"{where}{role_flag}{et}{tr}{work_args} {verdict}", command=True)
 
     def render(keep):
         return "\n".join(text for i, (_, text) in enumerate(rows) if i in keep)
@@ -3084,10 +3094,11 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
     for i in sorted((i for i, (rank, _) in enumerate(rows) if rank), key=lambda i: rows[i][0]):
         if len(render(keep | {i}).encode("utf-8")) <= limit:
             keep.add(i)
-    # 必要行本身超過上限時，先從最長的說明行裁（log 指令行要能整行複製貼上，最後才動；第三輪複審 P2）
+    # 必要行本身超過上限時先裁說明，log 指令不能裁到一半。
     over = len(render(keep).encode("utf-8")) - limit
+    original = rows.copy()
     if over > 0:
-        prose = sorted((i for i in keep if "log：" not in rows[i][1]), key=lambda i: -len(rows[i][1].encode("utf-8")))
+        prose = sorted(keep - command_rows, key=lambda i: -len(rows[i][1].encode("utf-8")))
         for i in prose:
             if over <= 0:
                 break
@@ -3098,9 +3109,15 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
             over -= len(rows[i][1].encode("utf-8")) - len((s + "…").encode("utf-8"))
             rows[i] = (rank, s + "…")
     text = render(keep)
-    while len(text.encode("utf-8")) > limit:  # 保險：裁完說明行還超過時從尾端裁，不會悄悄超限
-        text = text[:-1]
-    return text
+    if not track_hint and len(text.encode("utf-8")) <= limit:
+        return text
+
+    # 完整指令放不下時，恢復原說明文字並優先保留提示。
+    if not track_hint and command_rows and not b.get("brief_id"):
+        track_hint = "log 指令超出顯示上限，請用相同參數加上 --track。"
+    rows = original
+    text = "\n".join(filter(None, (track_hint, render(keep - command_rows))))
+    return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
 
 def pending_dir(state):
@@ -3150,6 +3167,8 @@ def write_pending(state, b, now=None):
         doc["trial"] = picked["trial"]
     if b.get("work_id"):
         doc["work_id"] = b["work_id"]
+    if b.get("project"):
+        doc["project"] = b["project"]
     bk = b.get("backup") if route_target == "primary" else None
     if bk and bk.get("class"):  # 改用備援時 log --from-brief 對得上備援才沿用它的試行標記（PR #30 複審 P2）
         doc["backup"] = {k: bk[k] for k in ("class", "model", "thinking", "channel", "instance", "trial", "effort_trial")
@@ -3233,6 +3252,8 @@ def apply_pending(args, pending, pol=None, now=None):
         args.instance = "native"
     if getattr(args, "work", None) is None and isinstance(pending.get("work_id"), str) and pending["work_id"]:
         args.work = pending["work_id"]
+    if getattr(args, "project", None) is None and isinstance(pending.get("project"), str) and pending["project"]:
+        args.project = pending["project"]
     # 降檔閘：類別與思考程度都跟 brief 分到的一樣才沿用標記；改了就不算這一臂（免得錯記污染對照）
     if (getattr(args, "effort_trial", None) is None and isinstance(pending.get("effort_trial"), str)
             and getattr(args, "cls", None) == pending_cls and getattr(args, "thinking", None) == pending.get("thinking")):
@@ -3300,6 +3321,7 @@ def main(argv=None):
     p.add_argument("--agent", choices=list(AGENT_DRIVER), default="claude")
     p.add_argument("--author-class", help="被審物的作者類別或家族名（claude、gemini、codex／gpt）：加印對應的跨家（或額度到期改判的）審查選項")
     p.add_argument("--work", default=None, help="工作包 ID：降檔閘同一個工作包沿用同一臂；--track 時寫進 pending、log 自動帶入")
+    p.add_argument("--project", help="專案名稱，預設取目前 repo；從其他專案分派時可指定")
     p.add_argument("--burn", action="append", default=[], metavar="實例",
                    help="使用者明說要燒的實例（可重複），同 show --burn")
     p.add_argument("--track", action="store_true",
@@ -3314,7 +3336,8 @@ def main(argv=None):
     p.add_argument("--class", dest="cls")
     p.add_argument("--thinking")
     p.add_argument("--from-brief", metavar="brief_id",
-                   help="brief --track 印的 brief_id：沒顯式給的 --task、--class、--thinking、--channel、--instance 由 pending 檔帶入，"
+                   help="brief --track 印的 brief_id：沒顯式給的 --task、--class、--thinking、--channel、--instance、"
+                        "--project、--work 由 pending 檔帶入，"
                         "沒給 --duration-sec 就用時間差算；寫入成功後刪掉 pending 檔（--dry-run 不刪）")
     p.add_argument("--verdict", required=True)
     p.add_argument("--first-pass", choices=["yes", "no"])
@@ -3400,13 +3423,15 @@ def main(argv=None):
         return 1 if errors else 0
     if args.cmd == "brief":
         live = live_view(pol, mine, data, state, args.agent, args.burn)
+        project = args.project or project_name()
         effort = None
         if active_effort_trials(pol, mine):  # 降檔閘沒啟用就不讀紀錄，brief 行為跟原本一樣
-            effort = effort_assignments(pol, mine, read_log(log_path(state))[0], list_pending(state), args.work)
+            effort = effort_assignments(pol, mine, read_log(log_path(state))[0], list_pending(state), args.work,
+                                        project=project)
         b = brief_pick(pol, mine, live["table"], live["burn"], args.task, args.author_class,
                        manual=live.get("manual"), effort=effort)
         b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,
-                  "refactor_checklist": refactor_checklist(args.desc), "work_id": args.work})
+                  "refactor_checklist": refactor_checklist(args.desc), "work_id": args.work, "project": project})
         if args.track:
             b["brief_id"], path = write_pending(state, b)
             b["pending_file"] = str(path)

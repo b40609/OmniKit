@@ -10,7 +10,7 @@ description: 派子任務、子代理或開子對話時，照 OmniKit 分派政�
 ## 派之前：跑 brief
 
 ```
-uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別或家族>] [--work <工作包>] [--desc "<任務說明>"] [--track]
+uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別或家族>] [--work <工作包>] [--project <專案>] [--desc "<任務說明>"] [--track]
 ```
 
 每次要派都先跑它，不要每次讀整張 `show`（約 14 KB）。它套上你的實例與即時額度，只印這個任務的**主路由**（類別、模型代號、思考參數與值、推薦實例、建議管道）、最多 1 個備援、一行預填好的 `log` 樣板，輸出不超過 1,500 bytes，預設不寫任何檔。
@@ -21,7 +21,7 @@ uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別�
 - `--track`：記一筆 pending 並印 `brief_id`，收尾用 `log --from-brief` 自動帶欄位與耗時；搭配 `--author-class` 時追蹤的是該審查路由（含 `role=reviewer`；無可派審查者則報錯不寫 pending）。
 - 照主路由派；印了「條件」先確認成立，不成立或派不出去才用備援。brief 沒列的模型不要自己派（Fable 5.2 這類選配類別要 profile 的 `dispatch.md` 宣告才會出現）。
 - 任務說明必須寫明級別與思考程度（Claude 寫 `effort`，Gemini／Antigravity 寫 `thought_level`，GPT／Codex 寫 `reasoningEffort` 並一律帶 brief 印的 `serviceTier: default`），不沿用主線設定、不靠預設值。GPT 的 `max`、`ultra` 只在使用者明確指定時用。
-- 降檔閘（個人層 `effort_trials` 啟用才有）：brief 印哪一臂就照它派，同一個工作包帶同一個 `--work`；log 照樣板帶 `--effort-trial`、`--review-findings`。不要自己改 `effort_overrides`。
+- 降檔閘（個人層 `effort_trials` 啟用才有）：brief 印哪一臂就照它派。同一個專案的工作包帶同一個 `--work`，從別的 repo 操作可用 `--project` 指定專案。`--track` 會將兩個欄位帶入 log。log 照樣板帶 `--effort-trial`、`--review-findings`。不要自己改 `effort_overrides`。
 - 新開調研、新閘門、新規則類的任務，說明另寫一行「這會改變哪個可量的結果、怎麼量」；寫不出來就不派，列給使用者決定要不要記進 NOW.md 的「定了不做」。
 - 要看整張表、每個選項跳過的原因、帳號與額度時才跑 `uv run scripts/run.py show`；讀法在 `references/accounts.md`。
 - 重大架構盲審（`architecture`）與工具評測子對話必須隔離跨對話記憶注入，做法在 `references/channels.md` 的「記憶隔離」。

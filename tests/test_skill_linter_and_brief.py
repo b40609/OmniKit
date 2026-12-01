@@ -710,8 +710,8 @@ def test_brief_rejects_unknown_task_and_author(capsys: pytest.CaptureFixture):
 
 # ---------- brief --track 與 log --from-brief ----------
 
-def track(capsys: pytest.CaptureFixture, state: Path, task: str = "docs") -> tuple[dict, Path]:
-    got = json.loads(run_main(capsys, "brief", "--task", task, "--track", "--json"))
+def track(capsys: pytest.CaptureFixture, state: Path, task: str = "docs", *options: str) -> tuple[dict, Path]:
+    got = json.loads(run_main(capsys, "brief", "--task", task, "--track", "--json", *options))
     CREATED_BRIEF_IDS.add(got["brief_id"])
     path = dispatch.pending_dir(state) / f"{got['brief_id']}.json"
     assert Path(got["pending_file"]) == path and path.is_file()
@@ -769,11 +769,19 @@ def test_log_from_brief_fills_fields_computes_duration_and_cleans_up(isolated_st
 
 
 def test_log_from_brief_explicit_flags_win(isolated_state: Path, capsys: pytest.CaptureFixture):
-    got, path = track(capsys, isolated_state)
-    rec = log_record(capsys, "--from-brief", got["brief_id"], "--verdict", "pass", "--dry-run",
-                     "--task", "readonly", "--thinking", "high", "--duration-sec", "5")
+    got, path = track(capsys, isolated_state, "docs", "--project", "Source Project", "--work", "w1")
+    assert got["project"] == "Source Project"
+    pending = json.loads(path.read_text(encoding="utf-8"))
+    assert (pending["project"], pending["work_id"]) == ("Source Project", "w1")
+    args = ("log", "--from-brief", got["brief_id"], "--verdict", "pass", "--dry-run")
+    default = json.loads(run_main(capsys, *args).splitlines()[0])
+    assert (default["project"], default["work_id"]) == ("Source Project", "w1")
+    out = run_main(capsys, *args, "--task", "readonly", "--thinking", "high", "--duration-sec", "5",
+                   "--project", "Override Project")
+    rec = json.loads(out.splitlines()[0])
     assert (rec["task"], rec["thinking"], rec["duration_sec"]) == ("readonly", "high", 5.0)
     assert rec["class"] == got["primary"]["class"]     # 沒顯式給的仍由 pending 帶入
+    assert rec["project"] == "Override Project"
     assert path.is_file()
 
 
