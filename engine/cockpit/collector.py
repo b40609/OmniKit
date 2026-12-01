@@ -1026,6 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
+TAG_CACHE_VERSION = 2   # v2 起嚴格驗證真實 git commit 與磁碟 .done 檔；自動淘汰舊版 v1 快取
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1135,6 +1136,7 @@ def _tag_record(thread_id: str, updated_at: str | None, text: str | None,
     deliver_ok, deliver_ref = _find_deliverable(body, project_path)
     done_path = _find_existing_done_marker(body, project_path)
     return {
+        "v": TAG_CACHE_VERSION,
         "thread_id": thread_id,
         "updated_at": updated_at,
         "status_tag": parse_status_tag(body),
@@ -1197,10 +1199,12 @@ def _load_tag_cache(path: Path | None) -> dict[str, dict[str, Any]]:
         doc = json.loads(read_utf8(path))
     except (OSError, ValueError):
         return {}
-    entries = doc.get("entries") if isinstance(doc, dict) else None
+    if not isinstance(doc, dict) or doc.get("version") != TAG_CACHE_VERSION:
+        return {}
+    entries = doc.get("entries")
     if not isinstance(entries, dict):
         return {}
-    return {str(k): v for k, v in entries.items() if isinstance(v, dict)}
+    return {str(k): v for k, v in entries.items() if isinstance(v, dict) and v.get("v") == TAG_CACHE_VERSION}
 
 
 def _save_tag_cache(path: Path | None, entries: dict[str, dict[str, Any]]) -> None:
@@ -1213,7 +1217,7 @@ def _save_tag_cache(path: Path | None, entries: dict[str, dict[str, Any]]) -> No
             if len(merged) > TAG_CACHE_MAX:
                 keep = sorted(merged.items(), key=lambda kv: str(kv[1].get("updated_at") or ""), reverse=True)
                 merged = dict(keep[:TAG_CACHE_MAX])
-            write_utf8_atomic(path, json.dumps({"version": 1, "entries": merged}, ensure_ascii=False) + "\n")
+            write_utf8_atomic(path, json.dumps({"version": TAG_CACHE_VERSION, "entries": merged}, ensure_ascii=False) + "\n")
     except (OSError, TimeoutError) as exc:
         sys.stderr.write(f"[cockpit] 標籤快取寫入失敗：{sanitize(exc)}\n")
 
@@ -2192,7 +2196,7 @@ def collect_overview(
             "runtime_bad": runtime_total["bad"],
             "runtime_warn": runtime_total["warn"],
         },
-        "runtime": dict(runtime) if isinstance(runtime, dict) else None,
+        "runtime": {k: v for k, v in runtime.items() if k != "projects"} if isinstance(runtime, dict) else None,
         "projects": projects,
         **build_warroom(projects, state_dir=sdir, overload_items=cfg["overload_items"], now=ref_now),
     }
@@ -2292,13 +2296,14 @@ def write_snapshot(state_dir: Path, overview: dict[str, Any] | None = None, *, r
         merged_rt = _merge_runtime(kept, incoming_rt)
         if merged_rt is not None:
             if not isinstance(merged_rt.get("projects"), dict) and isinstance(doc.get("projects"), list):
-                # 若呼叫端只帶剝掉 projects 的部分 runtime，從專案列表還原已掛載的 runtime 映射，避免快照失去 runtime.projects
+                # collect_overview() 的回傳契約將 runtime.projects 剝離至各專案的 p["runtime"]；
+                # 寫入 snapshot.json 時還原為 dict（即使為 {} 亦保留鍵），確保 latest_runtime() 命中快取
                 rebuilt = {
                     str(p["id"]): p["runtime"]
                     for p in doc["projects"]
                     if isinstance(p, dict) and p.get("id") and isinstance(p.get("runtime"), dict)
                 }
-                if rebuilt:
+                if rebuilt or use_overview:
                     merged_rt["projects"] = rebuilt
             doc["runtime"] = merged_rt
             rt_ts = merged_rt.get("generated_at")
