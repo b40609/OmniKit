@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 5   # v5 起本地交付與 .done 一律存絕對路徑，不依賴重驗時的 cwd，自動淘汰舊版快取
+TAG_CACHE_VERSION = 6   # v6 起封鎖 Windows 磁碟機相對路徑（如 C:foo）與相對路徑逃逸，自動淘汰舊版快取
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1072,10 +1072,25 @@ def _git_commit_exists(project_path: Path | None, sha: str) -> bool:
     return rc_t == 0 and out_t.strip() == "commit"
 
 
+_WIN_DRIVE_REL_RE = re.compile(r"\A[A-Za-z]:(?![\\/])")
+_WIN_ABS_PATH_RE = re.compile(r"\A[A-Za-z]:[\\/]")
+
+
+def _is_strict_abs_path(txt: str) -> bool:
+    """嚴格判定是否為無 cwd 相依性的絕對路徑（排除 Windows 磁碟機相對路徑 C:foo、根相對 \\foo 與 UNC）。"""
+    if not txt or _WIN_DRIVE_REL_RE.match(txt) or txt.startswith(("\\\\", "//")):
+        return False
+    p = Path(txt)
+    if os.name == "nt":
+        return bool(_WIN_ABS_PATH_RE.match(txt)) and p.is_absolute()
+    return txt.startswith("/") and p.is_absolute()
+
+
 def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | None:
     """解析交付檔或 .done 路徑並回傳規範化絕對路徑：
-    - 絕對路徑／file:// 直接驗證存在並回 resolve() 後的絕對路徑；
-    - 相對路徑一律只相對於 project_path 解析（絕不依當前行程 cwd 解析，防切換目錄誤判）。"""
+    - 嚴格拒絕 Windows 磁碟機相對路徑（如 C:deliver.md）、UNC 與逃逸出 project_path 的相對路徑；
+    - 嚴格絕對路徑／本機 file:// 直接驗證存在並回 resolve() 後的絕對路徑；
+    - 相對路徑一律只相對於 project_path.resolve() 解析並驗證 is_relative_to(proj_root)，絕不依賴行程 cwd。"""
     target = str(raw_target or "").strip().strip("`<>\"'")
     if not target:
         return None
@@ -1085,50 +1100,80 @@ def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | No
             sp = urlsplit(target)
         except ValueError:
             return None
+        if sp.netloc and sp.netloc.lower() != "localhost":
+            return None
         path_str = unquote(sp.path)
         if os.name == "nt" and len(path_str) >= 3 and path_str[0] == "/" and path_str[2] == ":":
             path_str = path_str[1:]
+        if not _is_strict_abs_path(path_str):
+            return None
         cand = Path(path_str)
         try:
-            return cand.resolve() if cand.is_absolute() and cand.is_file() else None
+            resolved = cand.resolve()
+            return resolved if resolved.is_file() else None
         except OSError:
             return None
     if "://" in target:
         return None
     # 去掉錨點（如 #L10-L20）或 query
     clean = target.split("#", 1)[0].split("?", 1)[0]
-    if not clean:
+    if not clean or _WIN_DRIVE_REL_RE.match(clean) or clean.startswith(("\\\\", "//")):
         return None
-    p = Path(clean)
-    cands: list[Path] = []
-    if p.is_absolute():
-        cands.append(p)
-        if project_path is not None and clean.startswith("/"):
-            cands.append(project_path / clean.lstrip("/"))
-    elif project_path is not None:
-        cands.append(project_path / clean.lstrip("/\\"))
-    for c in cands:
+    if _is_strict_abs_path(clean):
         try:
-            resolved = c.resolve()
-            if resolved.is_absolute() and resolved.is_file():
+            resolved = Path(clean).resolve()
+            if resolved.is_file():
                 return resolved
         except OSError:
-            continue
+            pass
+        if project_path is not None and clean.startswith("/"):
+            # POSIX 風格的 repo 根相對連結（如 /docs/report.md）
+            try:
+                proj_root = project_path.resolve()
+                rel_part = clean.lstrip("/")
+                if not _WIN_DRIVE_REL_RE.match(rel_part):
+                    cand = (proj_root / rel_part).resolve()
+                    if cand.is_relative_to(proj_root) and cand.is_file():
+                        return cand
+            except OSError:
+                pass
+        return None
+    # 相對路徑（含 Windows 下的 /x/y.md）：禁止帶任何磁碟機前綴，一律嚴格限制在 project_path 內
+    if project_path is None:
+        return None
+    rel_clean = clean.lstrip("/\\")
+    if not rel_clean or _WIN_DRIVE_REL_RE.match(rel_clean) or _WIN_ABS_PATH_RE.match(rel_clean):
+        return None
+    p_rel = Path(rel_clean)
+    if p_rel.drive or p_rel.root:
+        return None
+    try:
+        proj_root = project_path.resolve()
+        cand = (proj_root / p_rel).resolve()
+        if cand.is_relative_to(proj_root) and cand.is_file():
+            return cand
+    except OSError:
+        return None
     return None
 
 
 def _is_existing_abs_file(raw_path: str) -> bool:
-    """只接受絕對路徑並查驗磁碟檔案存在（拒絕依賴 cwd 的相對路徑）。"""
+    """只接受嚴格絕對路徑並查驗磁碟檔案存在（拒絕相對路徑、Windows 磁碟機相對路徑 C:foo 與 UNC）。"""
     txt = str(raw_path or "").strip()
-    if not txt:
-        return False
-    p = Path(txt)
-    if not p.is_absolute():
+    if not _is_strict_abs_file_str(txt):
         return False
     try:
-        return p.is_file()
+        return Path(txt).is_file()
     except OSError:
         return False
+
+
+def _is_strict_abs_file_str(txt: str) -> bool:
+    if not txt:
+        return False
+    if os.name == "nt" and txt.startswith("\\\\?\\") and _WIN_ABS_PATH_RE.match(txt[4:]):
+        return True
+    return _is_strict_abs_path(txt)
 
 
 def _verify_deliverable_ref(deliver_ref: str, project_path: Path | None = None) -> bool:
