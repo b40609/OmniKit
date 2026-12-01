@@ -1284,11 +1284,11 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
     assert v["gc_proposals"][0]["artifacts_verified"] is False
 
-    # 3. R6/R12：前版 v9 快取（含 replacement blob 的 deliverable_hint=True）升級至 v10 後必失效重讀且 GC 判 False；
-    #    且即使強寫成 v10 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
+    # 3. R6/R13：前版 v10 快取（含 replacement blob 的 deliverable_hint=True）升級至 v11 後必失效重讀且 GC 判 False；
+    #    且即使強寫成 v11 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
     cache = state / "cockpit" / "thread-tags-cache.json"
     upd = iso(NOW - timedelta(hours=1))
-    for ver, expect_reads in ((9, 1), (10, 0)):
+    for ver, expect_reads in ((10, 1), (11, 0)):
         cache.write_text(json.dumps({
             "version": ver,
             "entries": {"t-br": {
@@ -1508,7 +1508,8 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
     )
     assert gc_rm["proposals"][0]["artifacts_verified"] is True
 
-    # 3. 裸寫 file:/// 與 file://localhost/、全形括號檔名、半形 (x86)/[v1] 檔名、以及標點或括號隔開的獨立標記皆必須通過
+    # 3. 裸寫 file:/// 與 file://localhost/、全形括號檔名、半形 (x86)/[v1]、#42、撇號 O'Brien、逗號檔名、顯式雙引號/尖括號、
+    #    以及 .done 後緊接分隔符（, ; （）與括號隔開的獨立標記皆必須通過
     file_uri_done = done_file.resolve().as_uri()
     localhost_uri = file_uri_done.replace("file:///", "file://localhost/", 1)
     fw_no_sp = repo / "report（v2）.done"
@@ -1516,17 +1517,48 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
     pf_dir = repo / "Program Files (x86)" / "app"
     pf_dir.mkdir(parents=True)
     pf_real = pf_dir / "real [v1].done"
-    for f in (fw_no_sp, fw_sp, pf_real):
+    hash_real = repo / "report #42.done"
+    apos_real = repo / "O'Brien report.done"
+    apos_rel = repo / "O'Brien.done"
+    comma_real = repo / "Q1, Q2.done"
+    pf_deliver = pf_dir / "deliver (x86).md"
+    pf_deliver.write_text("# x86\n", encoding="utf-8")
+    for f in (fw_no_sp, fw_sp, pf_real, hash_real, apos_real, apos_rel, comma_real):
         f.write_text("ok\n", encoding="utf-8")
     for body_ok, tag in (
         (f"【完成待收尾】[交付]({ext_deliver_str}) {file_uri_done}", "fu"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) 見{file_uri_done}（已完成）", "fu-cjk"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) {localhost_uri}", "fu-localhost"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()}，ghost.done", "punct-sep"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()}（ghost.done）", "fw-paren-sep"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()}(ghost.done)", "hw-paren-sep"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()} (ghost.done)", "sp-hw-paren-sep"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()},ghost.done", "comma-sep"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()};ghost.done", "semi-sep"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()}.", "trailing-period"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) {fw_no_sp.resolve()}", "cjk-fw-nosp"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) {fw_sp.resolve()}", "cjk-fw-sp"),
-        (f"【完成待收尾】[交付]({ext_deliver_str}) {pf_real.resolve()}", "paren-bracket-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) report（v2）.done", "rel-fw-nosp"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) （report（v2）.done）", "rel-fw-wrapped"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) 已完成（ok.done）", "rel-cjk-wrapped"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) ok.done（ghost.done）", "rel-fw-follow"),
+        (f"【完成待收尾】[交付]({pf_deliver.resolve()}) {pf_real.resolve()}", "paren-bracket-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {hash_real.resolve()}", "hash-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {hash_real.resolve().as_uri()}", "hash-real-uri"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {apos_real.resolve()}", "apos-abs-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) '{apos_real.resolve()}'", "apos-abs-squote-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) O'Brien.done", "apos-rel-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) 'O'Brien.done'", "apos-rel-squote-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) CI/CD 完成 ok.done", "slash-word-then-rel"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {comma_real.resolve()}", "comma-inside-real"),
+        (f'【完成待收尾】[交付]({ext_deliver_str}#L1-L2) "{hash_real.resolve()}"', "dquote-and-deliver-frag"),
+        (f'【完成待收尾】[交付]({ext_deliver_str}) 回報："已完成，見 {done_file.resolve()} 並通過"', "dquote-sentence-not-eaten"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) <{apos_real.resolve()}>", "angle-delim"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) 3 < 5 且 {done_file.resolve()} 且 5 > 3", "math-lt-gt"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) file://evilhost/share/missing.done {done_file.resolve()}", "remote-then-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()} https://example.com/missing.done", "real-then-https"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) https://example.com/missing.done,{done_file.resolve()}", "https-comma-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) ./ok.done", "dot-rel-ok"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) ({(repo / 'missing.done').resolve()}) final.done", "paren-wrapped-then-real"),
     ):
         info_ok_extra = collector.probe_t3_threads(
@@ -1540,15 +1572,43 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         )
         assert gc_ok_extra["proposals"][0]["artifacts_verified"] is True, tag
 
-    # 4. R12 fail-closed 防回歸：
-    #    - 存在短前綴但不完整之長檔名（ok.done missing-tail.done）絕不可回退核准 ok.done；
-    #    - 中文相對目錄（報告/final.done）、裸根相對（/final.done）、IPv6 URL（file/https 含區域碼與前綴冒號）、
-    #      含 (x86)/(1) 之不存在長路徑與 UNC 均不得偷抓專案內 final.done
+    # 4. R12/R13/R14 fail-closed 防回歸：
+    #    - 存在短前綴但不完整之長檔名（ok.done missing-tail.done）、副檔名續接（ok.done.bak）、# 片段偽造（ok.done#missing.done）、
+    #      含撇號／括號之不存在檔名（O'Brien final.done、O'final.done、missing(1)final.done、missing（1）final.done）、
+    #      單反斜線根相對（\missing.done final.done、路徑:\...、path:\...）、上層逃逸（../、..\、sub/../）、./missing.done final.done、
+    #      中文相對目錄（報告/final.done）、裸根相對（/final.done）、IPv6 URL、含 (x86)/(1) 之不存在長路徑與 UNC 均不得偷抓專案內檔案
     missing_prefix_full = str((repo / "ok.done missing-tail.done").resolve())
+    hash_fake = f"{done_file.resolve()}#missing.done"
+    apos_fake = str((repo / "O'Brien final.done").resolve())
     pf_missing = str((pf_dir / "missing.done final.done").resolve())
     for bad_extra, tag in (
         (missing_prefix_full, "existing-prefix-missing-full"),
+        (f"{done_file.resolve()}.bak", "ext-bak-abs"),
+        (f"{done_file.resolve()}.2026", "ext-num-abs"),
+        ("ok.done.bak", "ext-bak-rel"),
+        (hash_fake, "hash-fake-abs"),
+        ("ok.done#missing.done", "hash-fake-rel"),
+        ("[完成](ok.done#missing.done)", "hash-fake-md"),
+        (f"{file_uri_done}#missing.done", "hash-fake-uri"),
+        (f"{file_uri_done}?x=1.done", "query-fake-uri"),
+        (apos_fake, "apos-fake-abs"),
+        ("O'final.done", "apos-fake-rel"),
+        ("missing(1)final.done", "paren-fake-rel"),
+        ("missing（1）final.done", "fw-paren-fake-rel"),
+        ("missing[1]final.done", "bracket-fake-rel"),
+        (r"\missing.done final.done", "root-rel-bslash-multi"),
+        (r"\unwritten folder\missing final.done", "root-rel-bslash-dir"),
+        (r"路徑:\missing.done final.done", "cjk-label-bslash-multi"),
+        (r"path:\missing.done final.done", "ascii-label-bslash-multi"),
+        ("路徑://server/share/missing.done final.done", "cjk-label-unc-multi"),
+        (r"..\missing.done final.done", "parent-bslash-multi"),
+        ("../missing.done final.done", "parent-slash-multi"),
+        (r"見..\missing.done final.done", "cjk-parent-bslash-multi"),
+        ("見../missing.done final.done", "cjk-parent-slash-multi"),
+        ("sub/../missing.done final.done", "nested-parent-slash-multi"),
+        ("./missing.done final.done", "dot-rel-multi"),
         ("報告/final.done", "cjk-rel-dir"),
+        (r"報告\final.done", "cjk-rel-dir-bslash"),
         ("/final.done", "root-rel-slash"),
         ("見//server/share/missing.done final.done", "cjk-unc"),
         ("file://evilhost/share/missing.done final.done", "remote-file"),
@@ -1571,3 +1631,41 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
             [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info_bx}], set(), now=NOW, log_path=log_path
         )
         assert gc_bx["proposals"][0]["artifacts_verified"] is False, tag
+
+    # 5. 快取升版 v10 -> v11：舊版快取（錯誤將 ok.done#missing.done 記成 True）必須僅重讀一次並覆寫為 v11 且維持 False
+    stale_cache = state / "cockpit" / "cache-v10-upgrade.json"
+    stale_cache.parent.mkdir(parents=True, exist_ok=True)
+    stale_cache.write_text(
+        json.dumps(
+            {
+                "version": 10,
+                "entries": {
+                    "t-win": {
+                        "v": 10,
+                        "updated_at": raw[0]["updatedAt"],
+                        "status_tag": "【完成待收尾】",
+                        "deliverable_hint": True,
+                        "deliverable_ref": str(real_deliver.resolve()),
+                        "done_marker": True,
+                        "done_marker_path": str(done_file.resolve()),
+                        "has_schedule": False,
+                    }
+                },
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    show_calls = {"n": 0}
+
+    def _show_once(_tid: str) -> str:
+        show_calls["n"] += 1
+        return f"【完成待收尾】[交付]({ext_deliver_str}) {hash_fake}"
+
+    info_v11_a = collector.probe_t3_threads(ext_repo, t3_runner=lambda _p: raw, t3_show_runner=_show_once, tag_cache=stale_cache)
+    info_v11_b = collector.probe_t3_threads(ext_repo, t3_runner=lambda _p: raw, t3_show_runner=_show_once, tag_cache=stale_cache)
+    assert show_calls["n"] == 1
+    assert info_v11_a["threads"][0]["done_marker"] is False
+    assert info_v11_b["threads"][0]["done_marker"] is False
+    saved_doc = json.loads(stale_cache.read_text(encoding="utf-8"))
+    assert saved_doc["version"] == collector.TAG_CACHE_VERSION == 11

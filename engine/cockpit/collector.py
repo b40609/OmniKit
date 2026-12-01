@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 10  # v10 起單一長路徑 fail-closed 不回退短前綴、封鎖根相對 / 退回 repo、支援全形括號檔名與完整 IPv6/遠端 URI 抹除
+TAG_CACHE_VERSION = 11  # v11 起單次左到右掃描器收斂裸路徑、.done 停用 #/? 片段截斷、防 .done.bak 誤截與保護純相對括號/撇號檔名
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1034,42 +1034,59 @@ _FORGE_DELIVERABLE_URL_RE = re.compile(
     r"https://(?:github\.com|gitlab\.com)/[\w.-]+/[\w.-]+/(?:pull/\d+|merge_requests/\d+|commit/[0-9a-f]{7,40}|releases/tag/[^\s)\]]+)",
     re.IGNORECASE,
 )
-# 支援尖括號 `[t](<path with spaces>)` 與一般括號 `[t](path with spaces)`，不因路徑含空白截斷
-_MD_LINK_RE = re.compile(r"\]\((?:<([^>\r\n]+)>|([^)\r\n]+))\)")
+# 顯式定界路徑：Markdown 連結（允許一層平衡括號如 Program Files (x86)）、反引號、雙引號（限 .done 路徑且不含中文斷句標點）、尖括號（限 .done 路徑）
+_MD_LINK_RE = re.compile(r"\]\((?:<([^>\r\n]+)>|((?:[^()\r\n]|\([^()\r\n]*\))+))\)")
 _BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]+)`")
-# 單段含空白路徑體：貪婪匹配至該段最後一個 .done（允許檔名含全形括號、半形 (x86) 與 [v1]，但在 .done 後緊接 )]>/ 與換行／引號／中文斷句／下一個絕對路徑起點時停下）
-_SPAN_BODY = (
-    r"(?:(?![\s](?:file://(?:localhost)?/|\\\\|//|[A-Za-z]:[\\/]|/(?![/])))"
-    r"(?!(?<=\.done)[)\]>])"
-    r"[^\r\n`\"'<>，。；、])+"
+_DQUOTE_SPAN_RE = re.compile(r'"([^\s"\r\n][^"\r\n，。；、：]*\.done)"', re.IGNORECASE)
+_ANGLE_SPAN_RE = re.compile(r"<([^\s<>\r\n][^<>\r\n]*\.done)>", re.IGNORECASE)
+# 下一個明確路徑或 URI 的起點（用於在同一行以空白隔開兩個獨立路徑／URI 時精準切斷，避免吞併）
+_NEXT_PATH_OR_URI = (
+    r"(?:[A-Za-z][A-Za-z0-9+.-]*://|\\\\|//|[A-Za-z]:[\\/]|/(?![/])|\\(?!\\)|\.\.?[\\/])"
 )
-_DONE_END = r"(?=$|[\s,.;:)\]}>\"'`，。；、（）「」『』【】])"
+# 單段含空白路徑體：貪婪匹配至該段最後一個 .done（允許檔名含撇號 O'Brien、#42、逗號、分號、全形括號、(x86)、[v1]，
+# 僅在 .done 後緊接分隔／開閉括號、或空白接開括號／磁碟機前綴／下一個明確路徑或 URI 起點，或換行、反引號、雙引號、尖括號、中文斷句標點時停下）
+_SPAN_BODY_OPT = (
+    rf"(?:(?![\s]{_NEXT_PATH_OR_URI})"
+    r"(?!(?<=\.done)(?:[)\]}>(\[{,;:'\"，。；、（）「」『』【】]|\s+[(\[（【「『]|\s+[A-Za-z]:))"
+    r"[^\r\n`\"<>，。；、])*"
+)
+# .done 結束邊界：句尾句號 `.` 僅在緊接結尾／空白／標點時視為句點，嚴禁將 ok.done.bak 或 ok.done.2026 誤截成 ok.done
+_DONE_END = (
+    r"(?=$|[\s,;:)\]}>(\[{`\"'，。；、（）「」『』【】]"
+    r"|\.(?=$|[\s,;:)\]}>\"'`，。；、（）「」『』【】]))"
+)
 _SCHEME_PREFIX_LB = r"(?<![A-Za-z0-9+.-])"
-_POSIX_ABS_LB = r"(?:^|(?<=[\s(\[<\"'=：:，。；、！？（【「『]))"
-# 裸寫在正文裡的合法絕對 .done 路徑：單段貪婪匹配視為單一完整路徑（fail-closed 不回退短前綴），
-# POSIX `/` 嚴格要求行首或明確分隔符，杜絕從中文目錄（如 報告/final.done）或 URL 半路偷切
-_BARE_ABS_DONE_RE = re.compile(
+# 根相對 /、\ 與顯式相對 ./、../ 的左邊界：排除單字母磁碟機冒號（如 C:\ 或 \\?\C:\），同時允許標籤冒號（路徑:\、path:/、:\）
+_POSIX_ABS_LB = r"(?:^|(?<=[\s(\[<\"'=：，。；、！？（【「『'])|(?<=^:)|(?<=[^A-Za-z]:)|(?<=[A-Za-z]{2}:))"
+# 單次左到右裸路徑掃描器：將合法絕對／顯式相對路徑（valid_*）與非法前綴／遠端 URI（invalid_*）置於同一輪次依序消費，
+# 確保合法 \\?\C:\、C:\、file:/// 一次完整消費絕不被非法分支二度誤吃，非法段整段抹除絕不外洩尾段
+_BARE_PATH_SCAN_RE = re.compile(
     rf"(?:"
-    rf"{_SCHEME_PREFIX_LB}file://(?:localhost)?/{_SPAN_BODY}\.done"
-    rf"|(?<![\\])\\\\\?\\[A-Za-z]:[\\/]{_SPAN_BODY}\.done"
-    rf"|(?<![A-Za-z0-9_\\/.?])[A-Za-z]:[\\/]{_SPAN_BODY}\.done"
-    rf"|{_POSIX_ABS_LB}/(?![/]){_SPAN_BODY}\.done"
-    rf"){_DONE_END}",
-    re.IGNORECASE,
-)
-# 非法遠端 file://host/（含 IPv6）、通用非本機 URI（含 IPv6 與區域碼）、UNC、磁碟機相對 .done 整段 — 先從裸文抹除，絕不誤吃本機 file:/// 或 file://localhost/
-_INVALID_DONE_SPAN_RE = re.compile(
-    rf"(?:"
-    rf"{_SCHEME_PREFIX_LB}file://(?!localhost/|/)(?:\[[^\]\s\r\n]+\])?{_SPAN_BODY}\.done{_DONE_END}"
-    rf"|{_SCHEME_PREFIX_LB}(?!file://(?:localhost/|/))[A-Za-z][A-Za-z0-9+.-]*://[^\s)\"`'<>，。；、（）「」『』【】]+"
-    rf"|(?<![\\])\\\\(?!\?\\[A-Za-z]:[\\/]){_SPAN_BODY}\.done{_DONE_END}"
-    rf"|(?<![:/])//{_SPAN_BODY}\.done{_DONE_END}"
-    rf"|(?<![A-Za-z0-9_\\/.?])[A-Za-z]:(?![\\/]){_SPAN_BODY}\.done{_DONE_END}"
+    rf"(?P<valid_file>{_SCHEME_PREFIX_LB}file://(?:localhost)?/{_SPAN_BODY_OPT}\.done{_DONE_END})"
+    rf"|(?P<invalid_rfile>{_SCHEME_PREFIX_LB}file://(?!localhost/|/)(?:\[[^\]\s\r\n]+\])?{_SPAN_BODY_OPT}\.done{_DONE_END})"
+    rf"|(?P<invalid_uri>{_SCHEME_PREFIX_LB}(?!file://(?:localhost/|/))[A-Za-z][A-Za-z0-9+.-]*://(?:(?!(?<=\.done)[,;])(?![,;]{_NEXT_PATH_OR_URI})[^\s)\"`'<>，。；、（）「」『』【】])+)"
+    rf"|(?P<valid_win_ext>(?<![\\])\\\\\?\\[A-Za-z]:[\\/]{_SPAN_BODY_OPT}\.done{_DONE_END})"
+    rf"|(?P<invalid_unc_bs>(?<![\\])\\\\(?!\?\\[A-Za-z]:[\\/]){_SPAN_BODY_OPT}\.done{_DONE_END})"
+    rf"|(?P<invalid_unc_fs>(?<!/)(?<![A-Za-z0-9+.-]:)//{_SPAN_BODY_OPT}\.done{_DONE_END})"
+    rf"|(?P<valid_win_abs>(?<![A-Za-z0-9_\\/.?])[A-Za-z]:[\\/]{_SPAN_BODY_OPT}\.done{_DONE_END})"
+    rf"|(?P<invalid_win_rel>(?<![A-Za-z0-9_\\/.?])[A-Za-z]:(?![\\/]){_SPAN_BODY_OPT}\.done{_DONE_END})"
+    rf"|(?P<valid_posix>{_POSIX_ABS_LB}/(?![/]){_SPAN_BODY_OPT}\.done{_DONE_END})"
+    rf"|(?P<invalid_root_bs>{_POSIX_ABS_LB}\\(?!\\){_SPAN_BODY_OPT}\.done{_DONE_END})"
+    rf"|(?P<invalid_parent>(?<![A-Za-z0-9_.-])\.\.[\\/]{_SPAN_BODY_OPT}\.done{_DONE_END})"
+    rf"|(?P<valid_dot_rel>{_POSIX_ABS_LB}\.[\\/]{_SPAN_BODY_OPT}\.done{_DONE_END})"
     rf")",
     re.IGNORECASE,
 )
-# 以空白與常見中英文標點切分完整原子 token（保留完整 UNC 與磁碟機前綴，絕不偷切尾段）
-_RAW_TOKEN_SPLIT_RE = re.compile(r"[\s,;|()\[\]<>\"'`，。；、（）【】]+")
+# 純相對 token 切分：只以空白與明確句間標點切分（保留括號與撇號，避免把 report（v2）.done、O'Brien.done 或 missing(1)final.done 切碎）
+_RAW_TOKEN_SPLIT_RE = re.compile(r"[\s,;|<>\"`，。；、：]+")
+_OUTER_DELIM_PAIRS: tuple[tuple[str, str], ...] = (
+    ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ("{", "}"), ("「", "」"), ("『", "』"), ("'", "'"),
+)
+_DONE_FOLLOWED_BY_OPEN_RE = re.compile(r"^(.+?\.done)([(\[（【「『].*)$", re.IGNORECASE)
+_INNER_BRACKET_DONE_RE = re.compile(
+    r"[(\[（【「『]([^()\[\]（）【】「」『』]+?\.done)[)\]）】」』]",
+    re.IGNORECASE,
+)
 
 
 _HEX_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
@@ -1117,12 +1134,18 @@ def _is_strict_abs_path(txt: str) -> bool:
     return txt.startswith("/") and p.is_absolute()
 
 
-def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | None:
+def _resolve_local_file(
+    raw_target: str, project_path: Path | None, *, allow_fragment: bool = False
+) -> Path | None:
     """解析交付檔或 .done 路徑並回傳規範化絕對路徑：
-    - 嚴格拒絕 Windows 磁碟機相對路徑（如 C:deliver.md）、UNC 與逃逸出 project_path 的相對路徑；
+    - 嚴格拒絕 Windows 磁碟機相對路徑（如 C:deliver.md）、根相對（/foo、\\foo）、UNC 與逃逸出 project_path 的相對路徑；
     - 嚴格絕對路徑／本機 file:// 直接驗證存在並回 resolve() 後的絕對路徑；
-    - 相對路徑一律只相對於 project_path.resolve() 解析並驗證 is_relative_to(proj_root)，絕不依賴行程 cwd。"""
-    target = str(raw_target or "").strip().strip("`<>\"'")
+    - 相對路徑一律只相對於 project_path.resolve() 解析並驗證 is_relative_to(proj_root)，絕不依賴行程 cwd；
+    - 預設 allow_fragment=False（.done 絕不剝離 #/?，保護 report #42.done 且杜絕 real.done#missing.done 誤放行）；
+      僅 Markdown 交付連結開啟 allow_fragment=True，並一律先查原檔名再退回剝離 #/?。"""
+    target = str(raw_target or "").strip().strip("`<>\"")
+    if len(target) >= 2 and target[0] == "'" and target[-1] == "'":
+        target = target[1:-1].strip()
     if not target:
         return None
     low = target.lower()
@@ -1132,6 +1155,8 @@ def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | No
         except ValueError:
             return None
         if sp.netloc and sp.netloc.lower() != "localhost":
+            return None
+        if not allow_fragment and (sp.fragment or sp.query or "#" in target or "?" in target):
             return None
         path_str = unquote(sp.path)
         if os.name == "nt" and len(path_str) >= 3 and path_str[0] == "/" and path_str[2] == ":":
@@ -1148,40 +1173,50 @@ def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | No
         return None
     # 辨識 Windows 合法擴展長路徑前綴 \\?\<Drive>:\（避免把前綴內的 ? 當成 query 截斷；\\?\UNC\ 仍拒絕）
     if os.name == "nt" and target.startswith("\\\\?\\") and _WIN_ABS_PATH_RE.match(target[4:]):
-        tail = target[4:].split("#", 1)[0].split("?", 1)[0]
-        clean = f"\\\\?\\{tail}"
-        if not _WIN_ABS_PATH_RE.match(tail):
-            return None
+        ext_cands = [target]
+        if allow_fragment:
+            tail = target[4:].split("#", 1)[0].split("?", 1)[0]
+            if tail and _WIN_ABS_PATH_RE.match(tail) and f"\\\\?\\{tail}" != target:
+                ext_cands.append(f"\\\\?\\{tail}")
+        for clean_ext in ext_cands:
+            try:
+                resolved = Path(clean_ext).resolve()
+                if resolved.is_file():
+                    return resolved
+            except OSError:
+                continue
+        return None
+    cands = [target]
+    if allow_fragment:
+        stripped = target.split("#", 1)[0].split("?", 1)[0]
+        if stripped and stripped != target:
+            cands.append(stripped)
+    for clean in cands:
+        if not clean or _WIN_DRIVE_REL_RE.match(clean) or clean.startswith(("\\\\", "//")):
+            continue
+        if _is_strict_abs_path(clean):
+            try:
+                resolved = Path(clean).resolve()
+                if resolved.is_file():
+                    return resolved
+            except OSError:
+                continue
+            continue
+        # 純專案相對路徑：嚴格拒絕根相對前綴（Windows 的 /foo、\foo）與任何磁碟機前綴，一律限制在 project_path 內
+        if project_path is None or clean.startswith(("/", "\\")):
+            continue
+        if _WIN_DRIVE_REL_RE.match(clean) or _WIN_ABS_PATH_RE.match(clean):
+            continue
+        p_rel = Path(clean)
+        if p_rel.drive or p_rel.root:
+            continue
         try:
-            resolved = Path(clean).resolve()
-            return resolved if resolved.is_file() else None
+            proj_root = project_path.resolve()
+            cand = (proj_root / p_rel).resolve()
+            if cand.is_relative_to(proj_root) and cand.is_file():
+                return cand
         except OSError:
-            return None
-    # 去掉錨點（如 #L10-L20）或 query
-    clean = target.split("#", 1)[0].split("?", 1)[0]
-    if not clean or _WIN_DRIVE_REL_RE.match(clean) or clean.startswith(("\\\\", "//")):
-        return None
-    if _is_strict_abs_path(clean):
-        try:
-            resolved = Path(clean).resolve()
-            return resolved if resolved.is_file() else None
-        except OSError:
-            return None
-    # 純專案相對路徑：嚴格拒絕根相對前綴（Windows 的 /foo、\foo）與任何磁碟機前綴，一律限制在 project_path 內
-    if project_path is None or clean.startswith(("/", "\\")):
-        return None
-    if _WIN_DRIVE_REL_RE.match(clean) or _WIN_ABS_PATH_RE.match(clean):
-        return None
-    p_rel = Path(clean)
-    if p_rel.drive or p_rel.root:
-        return None
-    try:
-        proj_root = project_path.resolve()
-        cand = (proj_root / p_rel).resolve()
-        if cand.is_relative_to(proj_root) and cand.is_file():
-            return cand
-    except OSError:
-        return None
+            continue
     return None
 
 
@@ -1238,7 +1273,7 @@ def _find_deliverable(body: str, project_path: Path | None = None) -> tuple[bool
     for target in _iter_md_link_targets(body):
         if _FORGE_DELIVERABLE_URL_RE.fullmatch(target):
             return True, target
-        found = _resolve_local_file(target, project_path)
+        found = _resolve_local_file(target, project_path, allow_fragment=True)
         if found is not None:
             return True, str(found)
     for m in _COMMIT_SHA_RE.finditer(body):
@@ -1248,41 +1283,99 @@ def _find_deliverable(body: str, project_path: Path | None = None) -> tuple[bool
     return False, ""
 
 
+def _is_wrapped_by_pair(txt: str, left: str, right: str) -> bool:
+    if len(txt) < 2 or txt[0] != left or txt[-1] != right:
+        return False
+    if left == right:
+        return True
+    depth = 0
+    for idx, ch in enumerate(txt):
+        if ch == left:
+            depth += 1
+        elif ch == right:
+            depth -= 1
+            if depth == 0:
+                return idx == len(txt) - 1
+    return False
+
+
+def _strip_outer_delims(txt: str) -> str:
+    cur = txt.strip()
+    for _ in range(4):
+        nxt = cur.rstrip(".,;:")
+        changed = False
+        for lch, rch in _OUTER_DELIM_PAIRS:
+            if _is_wrapped_by_pair(nxt, lch, rch):
+                cur = nxt[1:-1].strip()
+                changed = True
+                break
+        if not changed:
+            return cur
+    return cur
+
+
 def _extract_done_candidates(body: str) -> list[str]:
     """以完整原子單位抽出所有 .done 候選路徑：
-    - 支援 markdown 連結、反引號內與裸寫之含空白絕對路徑（含 Linux `/` 與 Windows `\\\\?\\<Drive>:\\`）；
-    - 對裸 token 保留完整前綴，絕不從非法 UNC（`\\\\server\\share\\ok.done`）或磁碟機相對（`C:ok.done`）偷切尾段。"""
+    - 優先以顯式定界符（Markdown 連結、反引號、雙引號 .done 路徑、尖括號 .done 路徑）完整保留含空白與特殊字元之合法檔名；
+    - 裸文階段以單次左到右掃描器（`_BARE_PATH_SCAN_RE`）同步消費合法絕對／顯式相對路徑與非法前綴／遠端 URI，
+      確保合法路徑（如 `\\\\?\\C:\\`、`C:\\`、`file:///`）不被非法規則二度誤吃，非法段整段抹除絕不外洩尾段；
+    - 最後切分剩餘純相對 token（保留檔名內部括號與撇號，只剝成對外層定界符與 `.done` 後附註括號）。"""
+    if ".done" not in body.lower():
+        return []
     cands: list[str] = []
     seen: set[str] = set()
 
     def _add(val: str) -> None:
-        v = val.strip().rstrip(".,;:")
+        v = _strip_outer_delims(val).rstrip(".,;:")
+        v = _strip_outer_delims(v).rstrip(".,;:")
         if v and v.lower().endswith(".done") and v not in seen:
             seen.add(v)
             cands.append(v)
 
-    for target in _iter_md_link_targets(body):
-        _add(target)
-    for m in _BACKTICK_SPAN_RE.finditer(body):
-        _add(m.group(1))
-    # 剝除已處理過的 markdown link 與反引號區間後，先抹除非法跨空白路徑，再抽取完整絕對路徑並移除，
-    # 最後才切分剩餘的單純專案相對 token，徹底杜絕任何含空白路徑被切碎成尾段誤中專案同名檔
-    stripped = _MD_LINK_RE.sub(" ", body)
-    stripped = _BACKTICK_SPAN_RE.sub(" ", stripped)
-    stripped = _INVALID_DONE_SPAN_RE.sub(" ", stripped)
-    for m in _BARE_ABS_DONE_RE.finditer(stripped):
-        # 單段貪婪匹配視為單一完整路徑（fail-closed 不回退較短前綴），隨後整段抹除杜絕尾段偷中專案相對檔
-        _add(m.group(0))
-    stripped = _BARE_ABS_DONE_RE.sub(" ", stripped)
-    for tok in _RAW_TOKEN_SPLIT_RE.split(stripped):
-        _add(tok)
+    def _expand_raw_token(tok: str, depth: int = 0) -> None:
+        if depth > 3 or ".done" not in tok.lower():
+            return
+        cur = _strip_outer_delims(tok)
+        if not cur or ".done" not in cur.lower():
+            return
+        trimmed = cur.rstrip(".,;:")
+        if trimmed.lower().endswith(".done"):
+            _add(trimmed)
+            return
+        m_follow = _DONE_FOLLOWED_BY_OPEN_RE.match(cur)
+        if m_follow:
+            _add(m_follow.group(1))
+            _expand_raw_token(m_follow.group(2), depth + 1)
+            return
+        if trimmed.endswith((")", "）", "]", "】", "}", "」", "』")):
+            for m_in in _INNER_BRACKET_DONE_RE.finditer(trimmed):
+                _add(m_in.group(1))
+
+    def _consume_bare(m: re.Match[str]) -> str:
+        if (m.lastgroup or "").startswith("valid_"):
+            _add(m.group(0))
+        return " "
+
+    for line in body.splitlines():
+        if ".done" not in line.lower():
+            continue
+        for target in _iter_md_link_targets(line):
+            _add(target)
+        stripped = _MD_LINK_RE.sub(" ", line)
+        for span_re in (_BACKTICK_SPAN_RE, _DQUOTE_SPAN_RE, _ANGLE_SPAN_RE):
+            for m in span_re.finditer(stripped):
+                _add(m.group(1))
+            stripped = span_re.sub(" ", stripped)
+        stripped = _BARE_PATH_SCAN_RE.sub(_consume_bare, stripped)
+        for tok in _RAW_TOKEN_SPLIT_RE.split(stripped):
+            _expand_raw_token(tok)
     return cands
 
 
 def _find_existing_done_marker(body: str, project_path: Path | None = None) -> str:
-    """從回覆中擷取完整 .done 檔案路徑並實際查驗磁碟存在；找不到實體檔回空字串（避免誤判 'no .done yet' 或非法路徑尾段）。"""
+    """從回覆中擷取完整 .done 檔案路徑並實際查驗磁碟存在；停用 #/? 片段截斷，找不到實體檔回空字串。"""
     for cand in _extract_done_candidates(body):
-        found = _resolve_local_file(cand, project_path)
+        found = _resolve_local_file(cand, project_path, allow_fragment=False)
         if found is not None:
             return str(found)
     return ""
