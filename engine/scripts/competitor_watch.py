@@ -69,19 +69,48 @@ NON_REPO_OWNERS = frozenset({
     "site", "contact",
 })
 
-# 快車道僅認明確競品標記，避免 Telegram 順手備註（「下次去」「看一下」）繞過雜訊過濾。
-FAST_TRACK_MARKERS = ("#競品", "#watch", "重造輪子")
+# 快車道僅認明確競品／必深挖標記，避免 Telegram 順手備註（「下次去」「看一下」）繞過雜訊過濾。
+FAST_TRACK_MARKERS = ("#競品", "#watch", "重造輪子", "#必深挖", "[必深挖]", "lens:must")
+INTENT_LENS_LABELS: dict[str, str] = {
+    "method": "看方法",
+    "tool": "評工具",
+    "ui": "借介面",
+    "must": "必深挖",
+}
+INTENT_LENS_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("must", ("lens:must", "[必深挖]", "#必深挖")),
+    ("method", ("lens:method", "[看方法]", "#看方法")),
+    ("tool", ("lens:tool", "[評工具]", "#評工具")),
+    ("ui", ("lens:ui", "[借介面]", "#借介面")),
+)
+URL_RE = re.compile(r"https?://[^\s<>\"'`)\]}，。、；！？]+", re.IGNORECASE)
+FOLLOWUP_SKIP_DOMAINS = frozenset({
+    "instagram.com", "www.instagram.com", "facebook.com", "www.facebook.com",
+    "fb.watch", "threads.net", "www.threads.net", "threads.com", "www.threads.com",
+    "x.com", "www.x.com", "twitter.com", "www.twitter.com", "mobile.twitter.com",
+    "pbs.twimg.com", "video.twimg.com", "t.co",
+    "youtu.be", "youtube.com", "www.youtube.com", "m.youtube.com", "i.ytimg.com",
+})
+FOLLOWUP_MEDIA_EXTS = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".mp4", ".mov", ".m4a", ".mp3", ".svg")
+SUB_TOOL_RE = re.compile(
+    r"(?m)^[ \t]*(?:\*\*)?No\.\s*0?(\d{1,2})[ \t]+([^\n*`]{2,70}?)(?:\*\*)?[ \t]*(?:[（(:：]|$)"
+)
+_SUB_TOOL_STOPWORDS = frozenset({
+    "priority", "reason", "step", "rule", "issue", "thing", "question", "point", "option", "choice", "tip",
+})
 NOISE_CATEGORY_KEYWORDS = (
     "投資", "財經", "股票", "股市", "理財", "生活", "美食", "旅遊", "娛樂",
     "影視", "新聞", "時事", "健康", "運動", "穿搭", "房地產", "政治", "八卦",
     "finance", "lifestyle", "travel", "food", "news",
 )
 
-# 內容明確屬於工程方法論／開源工具／設計系統時，即使被分類到「生活」「投資」也不應被誤殺。
+# 內容明確屬於工程方法論／開源工具／設計系統／多代理與工作流時，即使被分類到「生活」「投資」也不應被誤殺。
 ENGINEERING_METHOD_KEYWORDS = (
     "開源", "回測", "過擬合", "mcpt", "walk-forward", "量化策略", "參數掃描",
     "設計系統", "design.md", "彈出層", "規則檔", "元件庫", "ui automation",
     "mcp", "skill", "agent", "cli", "hook", "linter", "rag", "ocr",
+    "antigravity", "多帳號", "封號", "指揮台", "任務卡", "滑動", "桌寵", "桌面貓",
+    "token", "工作流", "比稿", "提示詞", "wiki", "知識圖譜",
 )
 
 # 共用層僅內建公開產品本身之關鍵詞；任何使用者的其他專案均由 NOW.md 自動推導或透過 ~/.omnikit/watch.yaml 擴充。
@@ -274,9 +303,79 @@ def load_roster_tools(data_dir: Path) -> dict[str, dict[str, Any]]:
     return {"by_id": by_id, "by_repo": by_repo}
 
 
+def extract_now_persona(text: str, *, max_chars: int = 320) -> dict[str, Any]:
+    """從專案 NOW.md 抽出結構化即時畫像（未完路徑、不滿意待改、進行中、待決、定了不做），供 Stage 1 語意對齊。"""
+    sections: dict[str, list[str]] = {
+        "todo": [],
+        "unsatisfied": [],
+        "active": [],
+        "decisions": [],
+        "wont_do": [],
+    }
+    cur = ""
+    for raw in text.splitlines():
+        s = raw.strip()
+        if not s:
+            continue
+        if s.startswith("## "):
+            h = s[3:].strip()
+            if "完工路徑" in h and "不在" not in h:
+                cur = "todo"
+            elif "不滿意" in h:
+                cur = "unsatisfied"
+            elif "進行中" in h:
+                cur = "active"
+            elif "等" in h and "決定" in h:
+                cur = "decisions"
+            elif "定了不做" in h:
+                cur = "wont_do"
+            else:
+                cur = ""
+            continue
+        if not cur:
+            continue
+        if cur == "todo":
+            if re.match(r"^(?:[-*]|\d+\.)\s*\[\s\]", s):
+                cleaned = re.sub(r"^(?:[-*]|\d+\.)\s*\[\s\]\s*", "", s)
+                sections["todo"].append(cleaned[:90])
+        elif cur == "unsatisfied":
+            if re.match(r"^[-*]\s*\[\s\]", s):
+                cleaned = re.sub(r"^[-*]\s*\[\s\]\s*", "", s)
+                sections["unsatisfied"].append(cleaned[:90])
+        elif s.startswith(("- ", "* ")) or re.match(r"^\d+\.\s+", s):
+            cleaned = re.sub(r"^(?:[-*]|\d+\.)\s+", "", s)
+            if cleaned in ("無", "無。"):
+                continue
+            sections[cur].append(cleaned[:95])
+
+    parts: list[str] = []
+    if sections["unsatisfied"]:
+        parts.append("待改：" + "；".join(sections["unsatisfied"][:2]))
+    if sections["todo"]:
+        parts.append("未完：" + "；".join(sections["todo"][:2]))
+    if sections["decisions"]:
+        parts.append("待決：" + "；".join(sections["decisions"][:2]))
+    if sections["active"]:
+        parts.append("進行：" + "；".join(sections["active"][:2]))
+    if sections["wont_do"]:
+        parts.append("不做：" + "；".join(sections["wont_do"][:1]))
+
+    summary = " ｜ ".join(parts)
+    if len(summary) > max_chars:
+        summary = summary[: max_chars - 1] + "…"
+    return {
+        "summary": summary,
+        "todo": sections["todo"][:3],
+        "unsatisfied": sections["unsatisfied"][:2],
+        "decisions": sections["decisions"][:3],
+        "wont_do": sections["wont_do"][:2],
+    }
+
+
 def _infer_keywords_from_now_text(name: str, text: str) -> set[str]:
-    """從專案 NOW.md 前段內容自動推導領域關鍵詞（讓任何用戶開箱免設定即可配對）。"""
-    sample = "\n".join(text.splitlines()[:60]).lower()
+    """從專案 NOW.md 前段與核心結構區段自動推導領域關鍵詞（讓任何用戶開箱免設定即可配對）。"""
+    persona = extract_now_persona(text, max_chars=800)
+    sample = ("\n".join(text.splitlines()[:60]) + "\n" + persona["summary"]).lower()
     inferred: set[str] = set()
     for triggers, expanded in DOMAIN_VOCAB_CLUSTERS:
         hits = sum(1 for t in triggers if t in sample)
@@ -328,6 +427,7 @@ def load_project_profiles(
                 low_tok = token.lower()
                 if low_tok not in GENERIC_PROJECT_NAMES:
                     keywords.add(low_tok)
+            persona = extract_now_persona(text)
             if low_name not in by_name:
                 by_name[low_name] = {
                     "name": child.name,
@@ -335,10 +435,13 @@ def load_project_profiles(
                     "now_path": str(now_file),
                     "project_path": path_line,
                     "highlights": conclusions,
+                    "persona": persona,
                     "keywords": keywords,
                 }
             else:
                 by_name[low_name]["keywords"].update(keywords)
+                if persona["summary"] and not (by_name[low_name].get("persona") or {}).get("summary"):
+                    by_name[low_name]["persona"] = persona
 
     # 合併 ~/.omnikit/watch.yaml 個人專案關鍵詞設定（可追加既有專案或註冊未有 NOW.md 的專案）
     for pname, pspec in cfg_projects.items():
@@ -413,8 +516,8 @@ def fetch_recent_items(
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
         wanted = [
             "id", "url", "source_type", "category_name", "title_l1", "summary_l1",
-            "tech_tags", "is_starred", "is_read", "origin", "user_note", "agent_status",
-            "created_at", "updated_at", "deep_analysis",
+            "tech_tags", "is_starred", "is_read", "origin", "user_note", "intent",
+            "agent_status", "created_at", "updated_at", "deep_analysis", "content_raw",
         ]
         select_cols = [c for c in wanted if c in cols]
         if "id" not in select_cols or "created_at" not in select_cols:
@@ -441,6 +544,9 @@ def fetch_recent_items(
             f"ORDER BY julianday({ts_expr}) DESC LIMIT 300"
         )
         rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
+        for r in rows:
+            if "content_raw" in r and isinstance(r["content_raw"], str) and len(r["content_raw"]) > 8000:
+                r["content_raw"] = r["content_raw"][:8000]
 
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         citations_by_parent: dict[str, list[dict[str, str]]] = {}
@@ -477,12 +583,93 @@ def fetch_recent_items(
         conn.close()
 
 
+def extract_intent_lens(item: dict[str, Any]) -> list[str]:
+    """從 items.intent 與 items.user_note 萃取使用者標記的關注角度鏡頭（method / tool / ui / must）。"""
+    blob = " ".join([
+        str(item.get("intent") or ""),
+        str(item.get("user_note") or ""),
+    ]).lower()
+    if not blob.strip():
+        return []
+    found: list[str] = []
+    for lens_key, markers in INTENT_LENS_PATTERNS:
+        if any(mk.lower() in blob for mk in markers):
+            found.append(lens_key)
+    return found
+
+
+def extract_followup_urls(primary_url: str, content_raw: str) -> list[str]:
+    """從原文與留言段落抽出應追讀的外部長文／部落格／文件 URL（排除社群貼文、媒體檔與純 GitHub repo 根頁）。"""
+    if not content_raw:
+        return []
+    primary_norm = (primary_url or "").strip().rstrip("/").lower()
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in URL_RE.finditer(content_raw):
+        raw_u = m.group(0).rstrip(".,;:!?)」』》】")
+        low_u = raw_u.lower().rstrip("/")
+        if not low_u or low_u == primary_norm or low_u in seen:
+            continue
+        if any(low_u.split("#", 1)[0].split("?", 1)[0].endswith(ext) for ext in FOLLOWUP_MEDIA_EXTS):
+            continue
+        host_part = low_u.split("://", 1)[-1].split("/", 1)[0]
+        if host_part in FOLLOWUP_SKIP_DOMAINS:
+            continue
+        # 純 github.com/<owner>/<repo> 已由 repo 抽取負責，不重複列為長文
+        if host_part in ("github.com", "www.github.com"):
+            path_segs = [s for s in low_u.split("://", 1)[-1].split("/")[1:] if s]
+            if len(path_segs) <= 2:
+                continue
+        seen.add(low_u)
+        found.append(raw_u)
+        if len(found) >= 5:
+            break
+    return found
+
+
+def extract_sub_tools(content_raw: str) -> list[str]:
+    """從合集貼文（如 No.01 ... / 編號粗體清單）抽出子工具名稱清單，防止合集只看第一個標題。"""
+    if not content_raw:
+        return []
+    found: list[str] = []
+    seen: set[str] = set()
+    for m in SUB_TOOL_RE.finditer(content_raw):
+        name = re.sub(r"\s+", " ", m.group(2)).strip(" -—–:：|")
+        key = name.lower()
+        first_word = key.split(" ", 1)[0]
+        if first_word in _SUB_TOOL_STOPWORDS:
+            continue
+        if len(name) >= 2 and key not in seen:
+            seen.add(key)
+            found.append(name)
+            if len(found) >= 12:
+                return found
+    if len(found) >= 2:
+        return found
+    found = []
+    seen.clear()
+    # 備援：若內文含 >= 3 個編號粗體子項目（如 `1. **ToolName**`），亦視為合集展開
+    bullet_hits: list[str] = []
+    for m in re.finditer(r"(?m)^[ \t]*(?:\d{1,2}[.)][ \t]+|[-*][ \t]+)\*\*([A-Za-z0-9_./\u4e00-\u9fff -]{2,45})\*\*", content_raw):
+        name = re.sub(r"\s+", " ", m.group(1)).strip(" -—–:：|")
+        key = name.lower()
+        if len(name) >= 2 and key not in seen:
+            seen.add(key)
+            bullet_hits.append(name)
+            if len(bullet_hits) >= 12:
+                break
+    return bullet_hits if len(bullet_hits) >= 3 else []
+
+
 def _is_fast_track(item: dict[str, Any], extra_markers: tuple[str, ...] = ()) -> tuple[bool, list[str]]:
-    """僅備註含明確競品標記（#競品 / #watch / 重造輪子）才進必查快車道。
+    """僅備註含明確競品／必深挖標記（#競品 / #watch / 重造輪子 / #必深挖）或 intent 含 lens:must 才進必查快車道。
     一般備註與單純加星只於評分加權，不跳過分類雜訊過濾。
     """
     reasons: list[str] = []
-    note = (item.get("user_note") or "").strip()
+    intent_val = str(item.get("intent") or "").strip().lower()
+    if "lens:must" in intent_val:
+        reasons.append("意圖標記 lens:must")
+    note = str(item.get("user_note") or "").strip()
     if note:
         low_note = note.lower()
         for mk in (*FAST_TRACK_MARKERS, *extra_markers):
@@ -572,6 +759,21 @@ def verify_github_repo(repo: str, runner=None) -> dict[str, Any]:
     }
 
 
+_GENERIC_REPO_TOKENS = frozenset({
+    "app", "api", "bot", "cli", "web", "doc", "docs", "kit", "mcp", "sdk", "lib", "core", "src", "dev", "tool", "tools",
+})
+
+
+def _mention_in_raw(token: str, raw_lower: str) -> bool:
+    """檢查工具或 repo 名稱是否真的出現在原文內容裡（英文短詞加詞邊界，避開子字串誤命中）。"""
+    tok = re.sub(r"^[^\w\u4e00-\u9fff]+|[^\w\u4e00-\u9fff]+$", "", str(token or "").strip().lower())
+    if len(tok) < 3 or tok in _GENERIC_REPO_TOKENS:
+        return False
+    if tok.isascii():
+        return bool(re.search(rf"(?<![a-z0-9]){re.escape(tok)}(?![a-z0-9])", raw_lower))
+    return tok in raw_lower
+
+
 def build_scan_packet(
     items: list[dict[str, Any]],
     roster: dict[str, dict[str, Any]],
@@ -583,72 +785,142 @@ def build_scan_packet(
     verify_gh: bool = True,
     gh_verifier=None,
     watch_cfg: dict[str, Any] | None = None,
+    batch_auto: bool = False,
 ) -> dict[str, Any]:
-    """執行兩段降噪漏斗的第 1 段確定性篩選，產出含全景分組表與 Top N 深挖的結構化檢視包。"""
+    """執行兩段降噪漏斗的第 1 段確定性篩選，產出含即時畫像、全量對焦表（0 靜默漏項）與 Top N 雙軌深挖基底的結構化檢視包。"""
     cfg = watch_cfg or {}
     extra_markers = tuple(str(x) for x in (cfg.get("fast_track_markers") or []) if str(x).strip())
     extra_allow = tuple(str(x) for x in (cfg.get("extra_allow_keywords") or []) if str(x).strip())
 
     candidates: list[dict[str, Any]] = []
     filtered_out: list[dict[str, Any]] = []
+    max_item_ts = ""
 
     for item in items:
-        cit_urls = " ".join(c.get("url", "") for c in item.get("citations") or [])
-        cit_names = " ".join(f"{c.get('name', '')} {c.get('context', '')}" for c in item.get("citations") or [])
-        repos = extract_github_repos(
-            item.get("url") or "",
+        item_ts = str(item.get("updated_at") or item.get("created_at") or "").strip()
+        if item_ts and item_ts > max_item_ts:
+            max_item_ts = item_ts
+        cit_list = item.get("citations") or []
+        cit_urls = " ".join(str(c.get("url") or "") for c in cit_list)
+        cit_names = " ".join(f"{c.get('name') or ''} {c.get('context') or ''}" for c in cit_list)
+        has_raw_col = "content_raw" in item
+        raw_content = str(item.get("content_raw") or "")
+        raw_lower = raw_content.lower()
+
+        all_extracted_repos = extract_github_repos(
+            str(item.get("url") or ""),
+            raw_content,
             cit_urls,
-            item.get("title_l1") or "",
-            item.get("summary_l1") or "",
-            (item.get("deep_analysis") or "")[:4000],
+            str(item.get("title_l1") or ""),
+            str(item.get("summary_l1") or ""),
+            str(item.get("deep_analysis") or "")[:4000],
         )
+        if has_raw_col:
+            verified_repos = extract_github_repos(str(item.get("url") or ""), raw_content)
+            verified_lower = {r.lower() for r in verified_repos}
+
+            # 若 citation 對應的 repo 名或工具名實際出現在原文中（例：原文提 Archify 但沒貼網址），視為原文佐證之已驗 repo
+            cit_names_by_repo: dict[str, list[str]] = {}
+            for c in cit_list:
+                for cr in extract_github_repos(str(c.get("url") or "")):
+                    cit_names_by_repo.setdefault(cr.lower(), []).append(str(c.get("name") or ""))
+
+            inferred_repos: list[str] = []
+            for r in all_extracted_repos:
+                rl = r.lower()
+                if rl in verified_lower:
+                    continue
+                repo_slug = r.split("/", 1)[-1]
+                cand_names = [repo_slug, *cit_names_by_repo.get(rl, ())]
+                if raw_lower.strip() and any(_mention_in_raw(nm, raw_lower) for nm in cand_names):
+                    verified_repos.append(r)
+                    verified_lower.add(rl)
+                else:
+                    inferred_repos.append(r)
+            repos = verified_repos
+        else:
+            verified_repos = all_extracted_repos
+            inferred_repos = []
+            repos = all_extracted_repos
+
+        lenses = extract_intent_lens(item)
+        followup_urls = extract_followup_urls(str(item.get("url") or ""), raw_content)
+        sub_tools = extract_sub_tools(raw_content)
+
         blob = " ".join([
-            item.get("title_l1") or "",
-            item.get("summary_l1") or "",
-            item.get("category_name") or "",
-            " ".join(item.get("tech_tags") or []),
-            item.get("user_note") or "",
+            str(item.get("title_l1") or ""),
+            str(item.get("summary_l1") or ""),
+            str(item.get("category_name") or ""),
+            " ".join(str(t) for t in (item.get("tech_tags") or [])),
+            str(item.get("user_note") or ""),
+            str(item.get("intent") or ""),
             cit_names,
             " ".join(repos),
+            " ".join(sub_tools),
         ])
         proj_hits = match_projects(blob, projects)
         fast_track, ft_reasons = _is_fast_track(item, extra_markers)
         eng_hit = _has_engineering_method(item, extra_allow)
 
-        if not fast_track:
+        if not fast_track and not lenses:
             noise_reason = _is_noise_item(item, repos, proj_hits, extra_allow)
             if noise_reason:
                 filtered_out.append({
                     "id": item.get("id"),
                     "title": item.get("title_l1") or "(無標題)",
                     "category": item.get("category_name") or "",
+                    "url": item.get("url") or "",
+                    "user_note": item.get("user_note") or "",
+                    "intent_lenses": lenses,
+                    "verified_repos": verified_repos,
+                    "inferred_repos": inferred_repos,
+                    "sub_tools": sub_tools,
+                    "followup_urls": followup_urls,
                     "reason": noise_reason,
                 })
                 continue
 
+        # 名冊比對同時涵蓋已驗與推斷 repo（推斷命中標 inferred=True，避免已評估工具被重評）
         roster_hits = []
-        for r in repos:
+        seen_roster_ids: set[str] = set()
+        for r in verified_repos:
             hit = roster["by_repo"].get(r.lower())
-            if hit:
-                roster_hits.append({"repo": r, **hit})
+            if hit and hit["id"] not in seen_roster_ids:
+                seen_roster_ids.add(hit["id"])
+                roster_hits.append({"repo": r, "inferred": False, **hit})
+        for r in inferred_repos:
+            hit = roster["by_repo"].get(r.lower())
+            if hit and hit["id"] not in seen_roster_ids:
+                seen_roster_ids.add(hit["id"])
+                roster_hits.append({"repo": r, "inferred": True, **hit})
 
         score = 0
         score_reasons: list[str] = []
         if fast_track:
             score += 60
             score_reasons.append(f"快車道(+60: {', '.join(ft_reasons)})")
-        elif (item.get("user_note") or "").strip():
+        elif str(item.get("user_note") or "").strip():
             score += 10
             score_reasons.append("含一般備註(+10)")
+        if lenses:
+            lens_names = ", ".join(INTENT_LENS_LABELS.get(lv, lv) for lv in lenses)
+            score += 25
+            score_reasons.append(f"意圖鏡頭(+25: {lens_names})")
         if item.get("is_starred"):
             score += 25
             score_reasons.append("已加星(+25)")
-        if repos:
+        if verified_repos:
             score += 20
-            score_reasons.append(f"含 GitHub repo(+20: {len(repos)} 個)")
+            score_reasons.append(f"含已驗 GitHub repo(+20: {len(verified_repos)} 個)")
         elif eng_hit:
             score += 12
             score_reasons.append(f"工程方法論(+12: {eng_hit})")
+        if len(sub_tools) >= 2:
+            score += 6
+            score_reasons.append(f"合集多工具(+6: {len(sub_tools)} 個)")
+        if followup_urls:
+            score += 4
+            score_reasons.append(f"含待追讀長文(+4: {len(followup_urls)} 條)")
         if proj_hits:
             total_kw = sum(len(kws) for _, kws in proj_hits)
             pts = 8 if total_kw == 1 else min(36, total_kw * 8)
@@ -660,13 +932,20 @@ def build_scan_packet(
             score -= 15
             score_reasons.append("曾於名冊拒絕(-15)")
 
-        # 既不在快車道、沒有 GitHub repo 也沒有命中任何活躍專案 → 降噪過濾
-        if not fast_track and not repos and not proj_hits:
+        # 既不在快車道、無意圖鏡頭、沒有已驗 GitHub repo、無合集子工具、無長文也沒命中任何活躍專案 → 降噪過濾（但 Stage 1 仍完整露出）
+        if not fast_track and not lenses and not repos and not proj_hits and len(sub_tools) < 2:
             filtered_out.append({
                 "id": item.get("id"),
                 "title": item.get("title_l1") or "(無標題)",
                 "category": item.get("category_name") or "",
-                "reason": "未命中活躍專案關鍵詞且無 GitHub repo（非快車道）",
+                "url": item.get("url") or "",
+                "user_note": item.get("user_note") or "",
+                "intent_lenses": lenses,
+                "verified_repos": verified_repos,
+                "inferred_repos": inferred_repos,
+                "sub_tools": sub_tools,
+                "followup_urls": followup_urls,
+                "reason": "未命中活躍專案關鍵詞且無已驗 GitHub repo（非快車道）",
             })
             continue
 
@@ -682,10 +961,16 @@ def build_scan_packet(
             "url": item.get("url") or "",
             "summary": item.get("summary_l1") or "",
             "user_note": item.get("user_note") or "",
+            "intent": item.get("intent") or "",
+            "intent_lenses": lenses,
             "is_starred": bool(item.get("is_starred")),
             "fast_track": fast_track,
             "fast_track_reasons": ft_reasons,
             "repos": repos,
+            "verified_repos": verified_repos,
+            "inferred_repos": inferred_repos,
+            "sub_tools": sub_tools,
+            "followup_urls": followup_urls,
             "matched_projects": [{"project": p, "keywords": kws} for p, kws in proj_hits],
             "roster_matches": roster_hits,
             "score": score,
@@ -709,6 +994,44 @@ def build_scan_packet(
         else:
             overflow.append(cand)
 
+    # Stage 1 全量項目清單（0 靜默漏項：保留所有手動收錄的狀態與重點線索）
+    deep_ids = {c["id"] for c in deep_candidates}
+    all_items: list[dict[str, Any]] = []
+    for cand in candidates:
+        all_items.append({
+            "id": cand["id"],
+            "title": cand["title"],
+            "category": cand["category"],
+            "url": cand["url"],
+            "status": "deep" if cand["id"] in deep_ids else "overflow",
+            "score": cand["score"],
+            "intent_lenses": cand["intent_lenses"],
+            "user_note": cand["user_note"],
+            "matched_projects": [m["project"] for m in cand["matched_projects"][:3]],
+            "verified_repos": cand["verified_repos"],
+            "inferred_repos": cand["inferred_repos"],
+            "sub_tools": cand["sub_tools"],
+            "followup_urls": cand["followup_urls"],
+            "filter_reason": "",
+        })
+    for fo in filtered_out:
+        all_items.append({
+            "id": fo["id"],
+            "title": fo["title"],
+            "category": fo["category"],
+            "url": fo.get("url") or "",
+            "status": "low_signal",
+            "score": 0,
+            "intent_lenses": fo.get("intent_lenses") or [],
+            "user_note": fo.get("user_note") or "",
+            "matched_projects": [],
+            "verified_repos": fo.get("verified_repos") or [],
+            "inferred_repos": fo.get("inferred_repos") or [],
+            "sub_tools": fo.get("sub_tools") or [],
+            "followup_urls": fo.get("followup_urls") or [],
+            "filter_reason": fo["reason"],
+        })
+
     # Layer A：全景按專案分組（讓使用者 30 秒掃完所有相關收錄，不因 Top 3 截斷漏看全景）
     by_project: dict[str, list[dict[str, Any]]] = {}
     for cand in candidates:
@@ -720,7 +1043,10 @@ def build_scan_packet(
                 "score": cand["score"],
                 "fast_track": cand["fast_track"],
                 "merged_update": cand["merged_update"],
+                "intent_lenses": cand["intent_lenses"],
                 "repos": cand["repos"][:2],
+                "sub_tools_count": len(cand["sub_tools"]),
+                "followup_count": len(cand["followup_urls"]),
                 "roster_status": [f"{h['id']}:{h['status']}" for h in cand["roster_matches"]],
             })
 
@@ -739,9 +1065,29 @@ def build_scan_packet(
         for repo in to_check:
             gh_facts[repo] = verifier(repo)
 
+    def _persona_summary(p: dict[str, Any]) -> str:
+        raw_p = p.get("persona")
+        if isinstance(raw_p, dict):
+            s = str(raw_p.get("summary") or "").strip()
+            if s:
+                return s
+        elif isinstance(raw_p, str) and raw_p.strip():
+            return raw_p.strip()
+        return str(p.get("heading") or p["name"])
+
+    watch_persona = [
+        {
+            "project": p["name"],
+            "persona": _persona_summary(p),
+        }
+        for p in projects
+    ]
+
     return {
         "mode": "scan",
+        "batch_auto": bool(batch_auto),
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "max_item_updated_at": max_item_ts,
         "days": days,
         "since_iso": since_iso,
         "max_deep": deep_limit,
@@ -752,10 +1098,12 @@ def build_scan_packet(
             "filtered_out": len(filtered_out),
             "active_projects": len(projects),
         },
+        "watch_persona": watch_persona,
         "active_projects": [
-            {"name": p["name"], "heading": p["heading"], "now_path": p["now_path"]}
+            {"name": p["name"], "heading": p["heading"], "now_path": p["now_path"], "persona": _persona_summary(p)}
             for p in projects
         ],
+        "all_items": all_items,
         "by_project": by_project,
         "deep_candidates": deep_candidates,
         "overflow_candidates": overflow,
@@ -824,17 +1172,61 @@ def render_markdown(packet: dict[str, Any]) -> str:
     if packet["mode"] == "scan":
         c = packet["counts"]
         scope_label = f"自上次水位線 {packet['since_iso']} 以來" if packet.get("since_iso") else f"近 {packet['days']} 天"
-        lines.append(f"# 範圍 C 競品與收錄交叉檢視包（{scope_label}）")
+        mode_note = "（無人值守批次模式 `--batch-auto`）" if packet.get("batch_auto") else "（兩段式：Stage 1 全量對焦 -> Stage 2 雙軌深挖）"
+        lines.append(f"# 範圍 C 競品與收錄交叉檢視包（{scope_label}）{mode_note}")
         lines.append(f"- 產生時間：{packet['generated_at']}")
         lines.append(
-            f"- 漏斗統計：掃描 {c['scanned_items']} 筆手動收錄 → 精選深挖 **{c['deep_candidates']}** 項"
-            f"（上限 {packet['max_deep']}）、觀察備選 {c['overflow_candidates']} 項、降噪濾除 {c['filtered_out']} 項"
+            f"- 漏斗統計：掃描 {c['scanned_items']} 筆手動收錄 -> 建議深挖 **{c['deep_candidates']}** 項"
+            f"（上限 {packet['max_deep']}）、觀察備選 {c['overflow_candidates']} 項、低訊號標記 {c['filtered_out']} 項（Stage 1 全量露出、0 靜默漏項）"
         )
         lines.append(
             "- 活躍專案定位："
             + ("、".join(p["name"] for p in packet["active_projects"]) or "（未偵測到 NOW.md）")
         )
         lines.append("")
+
+        # 活躍專案即時畫像（動態從各專案 NOW.md 合成）
+        persona_list = packet.get("watch_persona") or []
+        if persona_list:
+            lines.append("## 活躍專案即時畫像（watch_persona，動態讀取 NOW.md）")
+            for wp in persona_list:
+                lines.append(f"- **{wp['project']}**：{wp['persona']}")
+            lines.append("")
+
+        # Stage 1：全量收錄對焦表（0 靜默漏項）
+        all_items = packet.get("all_items") or []
+        if all_items:
+            status_labels = {"deep": "建議深挖", "overflow": "備選", "low_signal": "低訊號"}
+            lines.append(f"## Stage 1：全量收錄對焦清單（共 {len(all_items)} 筆，0 靜默漏項）")
+            lines.append("| ID | 標題與補充線索 | 關注鏡頭／備註 | 推斷關聯專案 | 狀態 |")
+            lines.append("|---|---|---|---|---|")
+            for it in all_items:
+                title_clean = str(it["title"]).replace("|", "｜").replace("\n", " ")[:68]
+                extras = []
+                if it.get("sub_tools"):
+                    extras.append(f"合集{len(it['sub_tools'])}工具")
+                if it.get("followup_urls"):
+                    extras.append(f"長文{len(it['followup_urls'])}條")
+                if it.get("inferred_repos") and not it.get("verified_repos"):
+                    extras.append("待核實repo")
+                extra_s = f"（{'／'.join(extras)}）" if extras else ""
+                lens_bits = [INTENT_LENS_LABELS.get(lv, lv) for lv in (it.get("intent_lenses") or [])]
+                note_short = str(it.get("user_note") or "").replace("|", "｜").replace("\n", " ")[:36]
+                intent_col = "；".join(x for x in ("+".join(lens_bits), note_short) if x) or "—"
+                proj_col = "、".join(it.get("matched_projects") or []) or (it.get("filter_reason") or "待歸類")
+                proj_col = proj_col.replace("|", "｜")[:36]
+                st_col = status_labels.get(it["status"], it["status"])
+                if it["score"] > 0:
+                    st_col = f"{st_col}({it['score']})"
+                lines.append(f"| `{it['id']}` | {title_clean}{extra_s} | {intent_col} | {proj_col} | {st_col} |")
+            if not packet.get("batch_auto"):
+                lines.append("")
+                lines.append("> 互動對焦提示：執行互動 `/omnikit-watch` 時，先讓使用者掃完上方 Stage 1 清單並確認本輪重點項目與關注角度（看方法／評工具／借介面），再進 Stage 2 雙軌深挖。")
+                if packet.get("max_item_updated_at"):
+                    lines.append(
+                        f"> 結案精確水位線（不漏期間新收錄）：`--mark-seen-at \"{packet['max_item_updated_at']}\"`"
+                    )
+            lines.append("")
 
         # Layer A：全景分組表
         by_project = packet.get("by_project") or {}
@@ -847,8 +1239,14 @@ def render_markdown(packet: dict[str, Any]) -> str:
                     flags = []
                     if e["fast_track"]:
                         flags.append("快車道")
+                    if e.get("intent_lenses"):
+                        flags.append("鏡頭:" + "+".join(INTENT_LENS_LABELS.get(lv, lv) for lv in e["intent_lenses"]))
                     if e["merged_update"]:
                         flags.append("歸併更新")
+                    if e.get("sub_tools_count", 0) >= 2:
+                        flags.append(f"合集{e['sub_tools_count']}項")
+                    if e.get("followup_count", 0) >= 1:
+                        flags.append(f"長文{e['followup_count']}條")
                     if e["roster_status"]:
                         flags.append("名冊:" + ",".join(e["roster_status"]))
                     flag_str = f" [{'｜'.join(flags)}]" if flags else ""
@@ -868,6 +1266,9 @@ def render_markdown(packet: dict[str, Any]) -> str:
             lines.append(f"### {idx}. [{cand['id']}] {cand['title']}{badge}{merged}（分數 {cand['score']}）")
             lines.append(f"- 分類 / 時間：{cand['category']} | 建於 {cand['created_at']} / 動於 {cand.get('updated_at', cand['created_at'])}")
             lines.append(f"- 連結：{cand['url']}")
+            if cand.get("intent_lenses"):
+                lens_text = "、".join(INTENT_LENS_LABELS.get(lv, lv) for lv in cand["intent_lenses"])
+                lines.append(f"- 關注角度鏡頭：{lens_text}")
             if cand["user_note"]:
                 lines.append(f"- 使用者備註：{cand['user_note']}")
             if cand["matched_projects"]:
@@ -889,10 +1290,20 @@ def render_markdown(packet: dict[str, Any]) -> str:
                         repo_bits.append(f"`{r}` (gh api 查詢失敗：{gh.get('error')})")
                     else:
                         repo_bits.append(f"`{r}`")
-                lines.append("- 涉及 GitHub Repo：" + "；".join(repo_bits))
+                lines.append("- 已驗 GitHub Repo（原文出現）：" + "；".join(repo_bits))
+            if cand.get("inferred_repos"):
+                lines.append(
+                    "- 推斷待核實 Repo（僅見於摘要／引用，防錯掛汙染）："
+                    + "、".join(f"`{r}`" for r in cand["inferred_repos"])
+                )
+            if cand.get("sub_tools"):
+                lines.append(f"- 合集子工具清單（{len(cand['sub_tools'])} 項，不可只看首項）：" + "、".join(cand["sub_tools"]))
+            if cand.get("followup_urls"):
+                lines.append("- 原文／留言待追讀長文 URL：" + "；".join(cand["followup_urls"]))
             if cand["roster_matches"]:
                 rm = "；".join(
-                    f"{h['id']} ({h['status']}: {h['reason'][:60]})" for h in cand["roster_matches"]
+                    f"{h['id']}{'[待核實]' if h.get('inferred') else ''} ({h['status']}: {h['reason'][:60]})"
+                    for h in cand["roster_matches"]
                 )
                 lines.append(f"- 名冊查重命中：{rm}")
             lines.append(f"- 篩選依據：{'；'.join(cand['score_reasons'])}")
@@ -900,13 +1311,19 @@ def render_markdown(packet: dict[str, Any]) -> str:
             lines.append("")
 
         if packet["overflow_candidates"]:
-            lines.append("## 其餘候選（本期不深挖，防過度消耗）")
+            lines.append("## 其餘候選（本期未列 Top N，Stage 1 可點名追挖）")
             for ov in packet["overflow_candidates"][:10]:
-                lines.append(f"- [{ov['id']}] {ov['title']}（分數 {ov['score']}，repos: {', '.join(ov['repos']) or '無'}）")
+                extra_ov = []
+                if ov.get("sub_tools"):
+                    extra_ov.append(f"合集{len(ov['sub_tools'])}項")
+                if ov.get("followup_urls"):
+                    extra_ov.append(f"長文{len(ov['followup_urls'])}條")
+                extra_ov_s = f"，{'／'.join(extra_ov)}" if extra_ov else ""
+                lines.append(f"- [{ov['id']}] {ov['title']}（分數 {ov['score']}，repos: {', '.join(ov['repos']) or '無'}{extra_ov_s}）")
             lines.append("")
 
         if packet["filtered_out"]:
-            lines.append(f"## 降噪濾除摘要（共 {len(packet['filtered_out'])} 筆）")
+            lines.append(f"## 降噪濾除摘要（共 {len(packet['filtered_out'])} 筆，Stage 1 已完整列出供糾偏）")
             for fo in packet["filtered_out"][:8]:
                 lines.append(f"- [{fo['id']}] {fo['title']} — {fo['reason']}")
             if len(packet["filtered_out"]) > 8:
@@ -940,14 +1357,16 @@ def render_markdown(packet: dict[str, Any]) -> str:
             lines.append(f"- 關聯我方專案：{p_str}")
         lines.append("")
 
-    lines.append("## 強制深度檢視與五選一處置協定（禁建 pending 墳場）")
-    lines.append("對上方每一個深挖標的，執行 Agent 必須完成下列四點才算結案：")
-    lines.append("1. **一手原始碼驗證**：克隆或檢視實際程式碼／`SKILL.md`／tool schema，禁止只轉述貼文或 README 行銷文。")
-    lines.append("2. **防迎合反例**：至少列 1 條具體缺陷、平台限制（含 Windows 實況）或社群反例。")
-    lines.append("3. **改判條件**：明確寫出「什麼可檢驗的未來事實會推翻本結論」。")
-    lines.append("4. **五選一結案處置（必擇一，禁止留 pending）**：")
+    lines.append("## Stage 2 雙軌深度檢視與五選一處置協定（禁建 pending 墳場）")
+    lines.append("對每一個深挖標的，執行 Agent 必須同時給出雙軌分析，禁止只以「專案規模／定位不同」直接否決而不拆解方法：")
+    lines.append("- **軌 A：方法／架構解構（預設必答）**：(1) 問題定義 -> (2) 核心機制與工程取捨 -> (3) 映射到我方專案可借鑑處 -> (4) 最小可行切面；若含合集子工具或留言長文 URL，必須逐項展開或追讀全文。")
+    lines.append("- **軌 B：工具／導入判定（涉及具體工具／Repo 時必答）**：")
+    lines.append("  1. **一手原始碼驗證**：檢視實際程式碼／`SKILL.md`／tool schema，禁止只轉述貼文或 README 行銷文。")
+    lines.append("  2. **防迎合反例**：至少列 1 條具體缺陷、平台限制（含 Windows 實況）或社群反例。")
+    lines.append("  3. **改判條件**：明確寫出「什麼可檢驗的未來事實會推翻本結論」。")
+    lines.append("  4. **五選一結案處置（必擇一，禁止留 pending）**：")
     for code, desc in FIVE_DISPOSITIONS:
-        lines.append(f"   - `{code}`：{desc}")
+        lines.append(f"     - `{code}`：{desc}")
     return "\n".join(lines) + "\n"
 
 
@@ -1027,7 +1446,42 @@ def run_selftest() -> int:
         assert [f["id"] for f in pkt["filtered_out"]] == ["i3"], "美食加一般備註仍應被濾除"
         assert pkt["deep_candidates"][0]["id"] == "i1", "明確 #競品 快車道應排第一"
         assert "Fission-AI/OpenSpec" in pkt["deep_candidates"][0]["repos"]
-        assert "Layer A：各專案關聯全景" in render_markdown(pkt)
+        assert len(pkt["all_items"]) == len(items), "Stage 1 應零隱藏呈現全量項目"
+        assert len(pkt["watch_persona"]) == len(projects), "應動態合成各專案畫像"
+        md_out = render_markdown(pkt)
+        assert "Stage 1：全量收錄對焦清單" in md_out
+        assert "Layer A：各專案關聯全景" in md_out
+        assert "軌 A：方法／架構解構" in md_out
+
+        # 新能力離線驗證：F1② 錯掛 repo 隔離、意圖鏡頭加權、合集子工具與留言長文抽取
+        sample_rich = [
+            {
+                "id": "rich1",
+                "url": "https://threads.net/p/rich1",
+                "category_name": "AI",
+                "title_l1": "合集與長文測試",
+                "summary_l1": "介紹 3 款工具",
+                "tech_tags": ["Agent"],
+                "is_starred": 0,
+                "user_note": "",
+                "intent": "lens:method",
+                "created_at": now_iso,
+                "updated_at": now_iso,
+                "content_raw": (
+                    "No.01 AlphaTool（自動化分類）\n"
+                    "No.02 BetaTool（長文索引）\n"
+                    "留言完整文章：https://short.example.tw/skills-over-mcp\n"
+                ),
+                "citations": [{"name": "WrongGuess", "url": "https://github.com/wrong/guess-repo", "context": "LLM 猜測"}],
+                "deep_analysis": "",
+            },
+        ]
+        rich_pkt = build_scan_packet(sample_rich, roster, projects, days=7, max_deep=3, verify_gh=False)
+        rc = rich_pkt["deep_candidates"][0]
+        assert rc["verified_repos"] == [] and rc["inferred_repos"] == ["wrong/guess-repo"], "不可把 F1② 錯掛 repo 當已驗 repo"
+        assert rc["intent_lenses"] == ["method"]
+        assert rc["sub_tools"] == ["AlphaTool", "BetaTool"]
+        assert rc["followup_urls"] == ["https://short.example.tw/skills-over-mcp"]
 
         # 水位線增量驗證
         cursor_p = tmp / "cursor.json"
@@ -1049,7 +1503,7 @@ def run_selftest() -> int:
         assert t_pkt["roster_match"]["status"] == "rejected"
         assert "Windows 閃退" in render_markdown(t_pkt)
 
-    print("SELFTEST PASS: competitor_watch.py（降噪漏斗、動態關鍵詞、歸併更新、水位線、Layer A+B、target 模式）全部通過。")
+    print("SELFTEST PASS: competitor_watch.py（兩段式對焦、watch_persona、意圖鏡頭、防錯掛 Repo、合集展開、留言長文、水位線、target 模式）全部通過。")
     return 0
 
 
@@ -1061,7 +1515,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan", help="掃描 OmniKeep 手動收錄並產出全景＋Top N 檢視包")
     p_scan.add_argument("--days", type=int, default=7, help="回看天數（預設 7；若啟用 --since-last 且有水位線則優先用水位線）")
     p_scan.add_argument("--since-last", action="store_true", help="只掃描上次水位線之後新增或更新的收錄（無水位線時退回 --days）")
-    p_scan.add_argument("--mark-seen", action="store_true", help="掃描完畢後把本次時間與項目寫入增量水位線")
+    p_scan.add_argument("--mark-seen", action="store_true", help="掃描完畢後把本次項目最大時間戳（不吃掉期間新收錄）寫入增量水位線")
+    p_scan.add_argument("--mark-seen-at", default="", help="搭配或單獨使用：顯式指定要推進至的水位線 ISO 時間戳（例 Stage 1 的 max_item_updated_at）")
     p_scan.add_argument("--cursor", type=Path, default=DEFAULT_CURSOR_PATH, help="增量水位線檔案路徑")
     p_scan.add_argument("--config", type=Path, default=DEFAULT_WATCH_CONFIG, help="個人擴充設定檔路徑（預設 ~/.omnikit/watch.yaml）")
     p_scan.add_argument("--max-deep", type=int, default=3, help="最多深挖幾項（預設 3，上限 5）")
@@ -1069,6 +1524,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--data", type=Path, default=ROOT / "data", help="OmniKit data/ 路徑")
     p_scan.add_argument("--status-dir", type=Path, default=DEFAULT_STATUS_DIR, help="狀態板 ~/.omnikit/status 路徑")
     p_scan.add_argument("--include-radar", action="store_true", help="也納入自動雷達項目（預設僅掃手動收錄）")
+    p_scan.add_argument("--batch-auto", action="store_true", help="無人值守排程模式：略過 Stage 1 互動停等提示")
     p_scan.add_argument("--no-gh", action="store_true", help="不呼叫 gh api 查一手星數")
     p_scan.add_argument("--format", choices=["markdown", "json"], default="markdown")
 
@@ -1129,9 +1585,14 @@ def main(argv: list[str] | None = None) -> int:
             max_deep=args.max_deep,
             verify_gh=not args.no_gh,
             watch_cfg=watch_cfg,
+            batch_auto=bool(args.batch_auto),
         )
-        if args.mark_seen:
-            newest_ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if args.mark_seen or str(args.mark_seen_at or "").strip():
+            newest_ts = (
+                str(args.mark_seen_at or "").strip()
+                or str(packet.get("max_item_updated_at") or "").strip()
+                or datetime.now(timezone.utc).isoformat(timespec="seconds")
+            )
             prev_ids = list(cursor_doc.get("seen_ids") or [])
             new_ids = [str(i.get("id")) for i in items if i.get("id")]
             save_cursor(args.cursor, last_scan_at=newest_ts, seen_ids=prev_ids + new_ids)
