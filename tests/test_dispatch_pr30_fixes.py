@@ -579,3 +579,105 @@ def test_r2_truncated_cache_is_not_a_valid_snapshot(tmp_path, cut):
     assert ap.t3_usage_snapshot("cx", tmp_path) is None
     write_cache(tmp_path, "cx", full)  # 對照：完整的照常讀到
     assert ap.t3_usage_snapshot("cx", tmp_path)["five_hour"]["used_percentage"] == 100.0
+
+
+# ---------- R3（2026-12-01 GPT Sol high 第三輪複審 BLOCK：2 P1＋4 P2）----------
+
+def _shift(row, **delta):
+    return (datetime.fromisoformat(row["ts"]) + timedelta(**delta)).isoformat()
+
+
+def test_r3_same_second_or_unreadable_newer_version_unlinks_reviews():
+    """P1：log 只記到秒；新一版跟受測產出同一秒、或新一版時間讀不懂，版本界線判不清，審查一律不配。"""
+    authors = arm_rows("high", 20, dur=100, reviewed=0) + arm_rows("xhigh", 20, dur=200, reviewed=0)
+    reviews = [review_of(a) for a in authors]
+    p = effort_verdict(authors + reviews)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (20, 20) and p["recommend"]
+    same = [dict(a, effort_trial=None) for a in authors]                          # 同一秒的新一版
+    p = effort_verdict(authors + same + reviews)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (0, 0) and not p["recommend"]
+    bad = [dict(a, effort_trial=None, ts="bad-time") for a in authors]            # 新一版時間讀不懂
+    p = effort_verdict(authors + bad + reviews)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (0, 0) and not p["recommend"]
+    later = [dict(a, effort_trial=None, ts=_shift(a, seconds=1)) for a in authors]  # 晚 1 秒：審查屬於新一版
+    p = effort_verdict(authors + later + reviews)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (0, 0)
+
+
+def test_r3_review_in_same_second_as_non_first_version_is_ambiguous():
+    authors = arm_rows("high", 20, dur=100, reviewed=0) + arm_rows("xhigh", 20, dur=200, reviewed=0)
+    older = [dict(a, effort_trial=None, ts=_shift(a, hours=-1)) for a in authors]
+    same_sec = [review_of(a, minutes=0) for a in authors]
+    p = effort_verdict(older + authors + same_sec)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (0, 0)
+    p = effort_verdict(authors + same_sec)  # 第一版同一秒的審查沒有歧義
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (20, 20)
+
+
+def test_r3_skipped_redispatch_is_not_a_new_version():
+    """P2：中間插一筆跳過、沒有產出的重派（verdict=skipped、model_ok=None），不能切斷原產出的審查。"""
+    authors = arm_rows("high", 20, dur=100, reviewed=0) + arm_rows("xhigh", 20, dur=200, reviewed=0)
+    skipped = [dict(a, effort_trial=None, ts=_shift(a, minutes=10), verdict="skipped", model_ok=None,
+                    infra_issue="quota") for a in authors]
+    p = effort_verdict(authors + skipped + [review_of(a) for a in authors])
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (20, 20)
+
+
+def test_r3_dedupe_orders_by_parsed_time_not_string():
+    """P1：+08:00 與 Z 混用時要比真正的時間；09:00+08:00（=01:00Z）的失敗比 02:00Z 的成功早。"""
+    out = []
+    for k in range(3):
+        fail = dict(shadow("codex-astra", 1, 0)[0], work_id=f"w{k}", ts="2026-11-20T09:00:00+08:00")
+        ok = dict(shadow("codex-astra", 1, 1)[0], work_id=f"w{k}", ts="2026-11-20T02:00:00+00:00")
+        out += [ok, fail]
+    kept = dispatch.dedupe_samples(out)
+    assert len(kept) == 3 and all(p["model_ok"] is False for p in kept)
+    same = [dict(r, ts="2026-11-20T01:00:00+00:00") for r in out]                 # 改寫成等價的 Z，結果一樣
+    assert all(p["model_ok"] is False for p in dispatch.dedupe_samples(same))
+    tie = [dict(shadow("codex-astra", 1, 1)[0], work_id="t", ts="2026-11-20T01:00:00+00:00"),
+           dict(shadow("codex-astra", 1, 0)[0], work_id="t", ts="2026-11-20T09:00:00+08:00")]
+    assert [p["model_ok"] for p in dispatch.dedupe_samples(tie)] == [False], "同一刻先取失敗"
+    assert dispatch.dedupe_samples([dict(tie[0], ts="bad"), tie[1]])[0]["model_ok"] is False, "讀不懂時間的排最後"
+
+
+def test_r3_same_work_id_in_two_projects_both_count():
+    """P2：work_id 只要求專案內唯一；兩個專案各 5 筆同名 ID 的 Opus 基準要算 10 筆。"""
+    a = opus_baseline(5, 5)
+    b = [dict(r, project="Q") for r in opus_baseline(5, 5)]
+    assert len(dispatch.dedupe_samples(a + b)) == 10
+    assert len(dispatch.dedupe_samples(a + [dict(r) for r in a])) == 5
+
+
+def test_r3_backup_log_line_survives_brief_byte_limit():
+    """P2：必要行超過 1,500 bytes 時，從說明行裁，改用備援的 log 指令行要完整（含 --verdict）。"""
+    t = dispatch.resolved(POL, GPT_ONLY, "claude")
+    b = dispatch.brief_pick(POL, GPT_ONLY, t, None, "synthesis")
+    b = {**b, "profile": "t", "brief_id": "b20261201-000000-abcdef", "work_id": "omnikit-long-work-package-id-2026-12-01"}
+    b["backup"] = {**b["backup"], "instances": [f"codex_{'x' * 40}_{k}" for k in range(3)]}
+    full = dispatch.brief_text(b, limit=100_000)
+    line = next(s for s in full.splitlines() if s.startswith("改用備援時 log："))
+    assert line.endswith("--verdict <pass|fail|partial|skipped>") and "--class codex-astra" in line
+    for limit in (len(full.encode("utf-8")) - 200, 700):
+        text = dispatch.brief_text(b, limit=limit)
+        assert len(text.encode("utf-8")) <= limit and line in text.splitlines()
+
+
+@pytest.mark.parametrize("tail", ['"metadata":oops', '"metadata":{"items":[1,]}', '"m":NaN', '"m":"a\\qb"',
+                                  '"m":01', '"m":[1 2]'])
+def test_r3_cache_rejects_invalid_json_elsewhere(tmp_path, tail):
+    """P2：usageLimits 以外的欄位語法壞掉（裸字、尾逗號、NaN、壞跳脫、前導零、少逗號），整份都不採信。"""
+    text = '{"usageLimits": ' + json.dumps(usage_obj(session=100)) + ", " + tail + "}"
+    with pytest.raises(ValueError):
+        json.loads(text, parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
+    write_cache(tmp_path, "cx", text)
+    assert ap.t3_usage_snapshot("cx", tmp_path) is None
+
+
+def test_r3_cache_matches_escaped_equivalent_key_last_wins(tmp_path, decoded):
+    text = ('{"usageLimits": ' + json.dumps(usage_obj(session=100)) + ', "auth": ' + json.dumps(auth_obj())
+            + ', "\\u0075sageLimits": ' + json.dumps(usage_obj(session=11)) + "}")
+    assert json.loads(text)["usageLimits"]["windows"][0]["usedPercent"] == 11
+    decoded.clear()
+    write_cache(tmp_path, "cx", text)
+    assert ap.t3_usage_snapshot("cx", tmp_path)["five_hour"]["used_percentage"] == 11
+    assert AUTH_SENTINEL not in repr(decoded), "auth 欄位被解析成 Python 物件了"
