@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 16  # v16 起硬停吞尾遇黏著 \ 或斜線路徑續以 invalid 跨空白消費，封殺 15 萬筆差分模糊測出之硬停+子路徑+空白尾段外洩
+TAG_CACHE_VERSION = 17  # v17 起頂層與硬停吞尾共用 _classify_glued_slash 單一真相判定，消除硬停後非硬停分隔符（(、：、,、「）分歧與日期／分數誤吞
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1528,26 +1528,61 @@ def _match_bare_start(
     return None
 
 
-def _tail_needs_cross_space_consume(tail_seg: str) -> bool:
-    """判斷硬停吞下的無空白尾段是否含黏著相對子路徑（需續以 invalid 跨空白消費，保護 CI/CD、1/2、2026/12/01）。"""
-    if not tail_seg:
-        return False
-    if "\\" in tail_seg:
-        return True
-    if "/" not in tail_seg:
-        return False
-    # 若尾段含連續硬停標點，取最後一個硬停標點後的子段判定（例如 a，1/tmp/missing 或 a，報告/missing.done）
-    last_sep = max((tail_seg.rfind(ch) for ch in "，。；、\"`"), default=-1)
-    seg = tail_seg[last_sep + 1 :] if last_sep != -1 else tail_seg
-    sl = seg.find("/")
-    if sl == -1:
-        return False
-    if sl == 0 or not seg[sl - 1].isalnum():
-        return True
-    prefix = seg[:sl]
-    if prefix.isdigit():
-        return not all(part.isdigit() for part in seg.split("/"))
-    return seg.lower().endswith(".done")
+def _classify_glued_slash(
+    line: str, idx: int, word_start: int, uri_starts: dict[int, tuple[str, int]]
+) -> tuple[str, int, int] | None:
+    """頂層與硬停吞尾共用之單一真相判定：
+    辨識非 _is_posix_lb 的黏著單反斜線（1\\、見\\、~\\、報告\\）與黏著／相對單正斜線（1/tmp/...、->/、報告/ok.done）。
+    回傳：
+      - ("valid"|"invalid", word_start, idx + 1)：啟動跨空白 span 消費；
+      - ("skip", idx, w_end)：自然語言斜線詞（CI/CD）或全數字分數／日期（1/2、2026/12/01），一次跳至 w_end 維持 O(N)；
+      - None：非上述起點。"""
+    n = len(line)
+    ch = line[idx]
+    if (
+        ch == "\\"
+        and idx + 1 < n
+        and line[idx + 1] != "\\"
+        and not line[idx + 1].isspace()
+        and line[idx + 1] not in _HARD_STOP_CHARS
+    ):
+        prefix_word = line[word_start:idx]
+        if not prefix_word or prefix_word.isdigit() or not prefix_word[0].isalpha():
+            return "invalid", word_start, idx + 1
+        return "valid", word_start, idx + 1
+    if (
+        ch == "/"
+        and idx + 1 < n
+        and line[idx + 1] != "/"
+        and not line[idx + 1].isspace()
+        and line[idx + 1] not in _HARD_STOP_CHARS
+    ):
+        prefix_word = line[word_start:idx]
+        w_end = idx + 1
+        while (
+            w_end < n
+            and not line[w_end].isspace()
+            and line[w_end] not in _WORD_SEP_CHARS
+            and w_end not in uri_starts
+        ):
+            stop_res = _done_stop_next_idx(line, w_end, word_start)
+            if stop_res == w_end:
+                break
+            if stop_res is not None:
+                w_end = stop_res
+                continue
+            w_end += 1
+        full_word = line[word_start:w_end]
+        if idx == word_start or not line[idx - 1].isalnum():
+            return "invalid", word_start, idx + 1
+        if prefix_word.isdigit():
+            if all(seg.isdigit() for seg in full_word.split("/")):
+                return "skip", idx, w_end
+            return "invalid", word_start, idx + 1
+        if full_word.lower().endswith(".done"):
+            return "valid", word_start, idx + 1
+        return "skip", idx, w_end
+    return None
 
 
 def _scan_bare_paths(
@@ -1556,7 +1591,7 @@ def _scan_bare_paths(
     """嚴格 O(N) 單向詞法掃描一行裸文：
     - 命中任何路徑／URI 起點（含跨平台黏著 / 與 \\ 前綴）時單向消費至硬停邊界並整段抹除，絕不回溯或外洩尾段；
     - 連續空白與連續句點／問號皆單次跳躍推進，消除平方效能退化；
-    - 路徑中段 ：！？*|<> 僅於剛結束 .done 後才斷開，杜絕中文檔名中段全形冒號截斷外洩。"""
+    - 頂層與硬停吞尾共用 _match_bare_start 與 _classify_glued_slash，確保行為 100% 一致無規則分歧。"""
     n = len(line)
     if uri_starts is None:
         uri_starts = _index_uri_starts(line)
@@ -1569,72 +1604,18 @@ def _scan_bare_paths(
         started = _match_bare_start(line, i, uri_starts)
         span_start = i
         if started is None:
-            ch = line[i]
-            # 處理非 _is_posix_lb 的黏著單反斜線（1\、見\、~\、報告\）與黏著／相對正斜線（1/tmp/...、->/、報告/ok.done）
-            if (
-                ch == "\\"
-                and i + 1 < n
-                and line[i + 1] != "\\"
-                and not line[i + 1].isspace()
-                and line[i + 1] not in _HARD_STOP_CHARS
-            ):
-                prefix_word = line[word_start:i]
-                del out[word_out_idx:]
-                span_start = word_start
-                # 純數字或符號前綴（如 1\、~\、->\）必判 invalid；中文或字母子目錄（如 報告\ok.done）交磁碟驗證
-                if not prefix_word or prefix_word.isdigit() or not prefix_word[0].isalpha():
-                    started = ("invalid", i + 1)
-                else:
-                    started = ("valid", i + 1)
-            elif (
-                ch == "/"
-                and i + 1 < n
-                and line[i + 1] != "/"
-                and not line[i + 1].isspace()
-                and line[i + 1] not in _HARD_STOP_CHARS
-            ):
-                prefix_word = line[word_start:i]
-                w_end = i + 1
-                while (
-                    w_end < n
-                    and not line[w_end].isspace()
-                    and line[w_end] not in _WORD_SEP_CHARS
-                    and w_end not in uri_starts
-                ):
-                    stop_res = _done_stop_next_idx(line, w_end, word_start)
-                    if stop_res == w_end:
-                        break
-                    if stop_res is not None:
-                        w_end = stop_res
-                        continue
-                    w_end += 1
-                full_word = line[word_start:w_end]
-                if i == word_start or not line[i - 1].isalnum():
-                    del out[word_out_idx:]
-                    span_start = word_start
-                    started = ("invalid", i + 1)
-                elif prefix_word.isdigit():
-                    if all(seg.isdigit() for seg in full_word.split("/")):
-                        # 保護 1/2、2026/12/01 等全數字分數／日期不被誤吞，整段一次跳過維持 O(N)
-                        out.append(line[i:w_end])
-                        i = w_end
-                        word_start = w_end
-                        word_out_idx = len(out)
-                        continue
-                    del out[word_out_idx:]
-                    span_start = word_start
-                    started = ("invalid", i + 1)
-                elif full_word.lower().endswith(".done"):
-                    del out[word_out_idx:]
-                    span_start = word_start
-                    started = ("valid", i + 1)
-                else:
-                    # 自然語言斜線詞（CI/CD、完成/驗收、桌機/手機/平板）：整段一次跳過維持 O(N)
-                    out.append(line[i:w_end])
-                    i = w_end
-                    word_start = w_end
+            glued = _classify_glued_slash(line, i, word_start, uri_starts)
+            if glued is not None:
+                g_kind, g_start, g_end = glued
+                if g_kind == "skip":
+                    out.append(line[i:g_end])
+                    i = g_end
+                    word_start = g_end
                     word_out_idx = len(out)
                     continue
+                del out[word_out_idx:]
+                span_start = g_start
+                started = (g_kind, g_end)
         if started is None:
             ch = line[i]
             out.append(ch)
@@ -1730,19 +1711,44 @@ def _scan_bare_paths(
             if hard_stopped_ch and hard_stopped_ch not in "\r\n":
                 ended_at_done = span_end >= span_start + 5 and line[span_end - 5 : span_end].lower() == ".done"
                 if not ended_at_done:
-                    # 路徑中段硬停且硬停點前未緊接 .done：一併吞除緊黏後方的非空白尾段；
-                    # 若吞下之尾段本身為黏著子路徑（含 \ 或斜線路徑），改以 invalid 重進跨空白消費杜絕空白後 final.done 外洩
-                    tail_start = j + 1
-                    j = tail_start
+                    # 路徑中段硬停且硬停點前未緊接 .done：與頂層共用 _match_bare_start / _classify_glued_slash 單向吞尾，
+                    # 遇黏著 \ 或斜線路徑即時以 invalid 重進跨空白消費，確保與頂層 100% 一致
+                    j += 1
+                    t_word_start = j
+                    tail_local_depth: dict[str, int] = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
+                    reenter_span: tuple[int, int] | None = None
                     while j < n and not line[j].isspace() and line[j] not in "\r\n":
                         if _match_bare_start(line, j, uri_starts) is not None:
                             break
-                        if line[j] in _BRACKET_CLOSE_TO_OPEN and open_before[_BRACKET_CLOSE_TO_OPEN[line[j]]] > 0:
+                        c_tail = line[j]
+                        if c_tail in _BRACKET_CLOSE_TO_OPEN:
+                            op = _BRACKET_CLOSE_TO_OPEN[c_tail]
+                            if tail_local_depth[op] == 0 and open_before[op] > 0:
+                                break
+                        glued = _classify_glued_slash(line, j, t_word_start, uri_starts)
+                        if glued is not None:
+                            g_kind, g_start, g_end = glued
+                            if g_kind == "skip":
+                                j = g_end
+                                t_word_start = j
+                                continue
+                            reenter_span = (g_start, g_end)
                             break
+                        if c_tail in _BRACKET_OPEN_TO_CLOSE:
+                            tail_local_depth[c_tail] += 1
+                        elif c_tail in _BRACKET_CLOSE_TO_OPEN:
+                            op = _BRACKET_CLOSE_TO_OPEN[c_tail]
+                            if tail_local_depth[op] > 0:
+                                tail_local_depth[op] -= 1
                         j += 1
-                    if j < n and line[j].isspace() and _tail_needs_cross_space_consume(line[tail_start:j]):
+                        if c_tail in _WORD_SEP_CHARS or c_tail == ":":
+                            t_word_start = j
+                    for bk, bv in tail_local_depth.items():
+                        if bv:
+                            open_before[bk] += bv
+                    if reenter_span is not None:
                         kind = "invalid"
-                        span_start = tail_start
+                        span_start, j = reenter_span
                         local_depth = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
                         continue
             break
