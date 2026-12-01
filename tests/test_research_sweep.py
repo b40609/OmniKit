@@ -849,3 +849,96 @@ def test_r2_query_params_that_identify_a_document_are_kept(sw):
     sw.note(led, "p", "https://example.org/doc?id=202#top", "1")
     sw.note(led, "p", "https://example.org/doc?id=202&utm_medium=social", "1")
     assert sw.answer_state(led)["sources"]["第一"] == 2
+
+
+# ---------- R3（2026-12-01 第三輪複審）----------
+
+def test_r3_same_group_joiner_keeps_its_own_reservation(sw, tmp_path, monkeypatch):
+    """預算 1：A 保留 same，B 同組加入也記自己的保留；A 被強制結束、名額被收回後，C 開別組要被擋，
+    帳本不會因為 B 寫回變成兩組。"""
+    lp = tmp_path / "led.json"
+    alive = set()
+    monkeypatch.setattr(sw, "holder_alive", lambda path, token: token in alive)
+    led = {"groups": [], "budget": 1}
+    a, b, c = "a" * 16, "b" * 16, "c" * 16
+    alive |= {a}
+    assert sw.admit(led, lp, "same", a)["token"] == a
+    alive |= {b}
+    joined = sw.admit(led, lp, "same", b)
+    assert joined and joined["token"] == b and "forced" not in joined, "同組加入不多佔名額、不算硬跑"
+    alive.discard(a)                       # A 被強制結束
+    with pytest.raises(sw.BudgetFull):
+        sw.admit(led, lp, "other", c)
+    assert [r["token"] for r in led["reservations"]] == [b]
+    assert [r["group"] for r in led["reclaimed_slots"]] == ["same"]
+
+
+def test_r3_same_group_joiner_releases_after_merge(sw, tmp_path, monkeypatch):
+    """B 跑完照常把自己的保留拿掉，別的程序（還活著的 A）的保留留著。"""
+    path = tmp_path / "led.json"
+    a = "a" * 16
+    write_ledger(path, {"groups": [], "budget": 1,
+                        "reservations": [{"group": "same", "token": a, "at": "2026-12-01T00:00:00"}]})
+    real = sw.holder_alive
+    monkeypatch.setattr(sw, "holder_alive", lambda p, t: True if t == a else real(p, t))
+    calls = []
+    monkeypatch.setattr(sw, "run_channels", fake_channels(calls))
+    assert sw.main(["channels", "same", "--ledger", str(path)]) == 0
+    data = read_ledger(path)
+    assert [g["group"] for g in data["groups"]] == ["same"]
+    assert [r["token"] for r in data["reservations"]] == [a]
+    assert not data.get("over_budget_runs")
+
+
+def test_r3_legacy_names_only_script_channel_is_not_a_request(sw):
+    """舊帳本：程式管道只有 add 補記的名字（沒有 hits 欄位）不算查過，第一次新寫入也不能升級成 ok=1；
+    舊版 channels 寫過 hits（成功零筆也寫 hits: 0）才算；agent 管道（網頁）記過名字照舊算查過。"""
+    legacy = {"groups": [{"group": f"g{i}", "channels": {
+        "hn": {"names": ["x/y"], "errors": []},
+        "github-topic": {"names": [], "errors": [], "hits": 0},
+        "npm": {"names": [], "errors": ["URLError"], "hits": 0},
+        "web-en": {"names": ["a/b"], "errors": []},
+    }} for i in range(3)]}
+    g = legacy["groups"][0]["channels"]
+    assert not sw.channel_ok(g["hn"], "hn") and sw.channel_outcome(g["hn"], "hn") == "skipped"
+    assert sw.channel_ok(g["github-topic"], "github-topic")
+    assert not sw.channel_ok(g["npm"], "npm") and sw.channel_outcome(g["npm"], "npm") == "error"
+    assert sw.channel_ok(g["web-en"], "web-en")
+    assert "hn" in sw.once_missing_of(legacy), "只補記過名字的 HN 不能湊滿整次組數"
+    sw.record(legacy, "g0", "hn", ["z/w"], attempt=False)
+    assert legacy["groups"][0]["channels"]["hn"]["ok"] == 0, "第一次新寫入不能把補記升級成成功"
+    assert "last" not in legacy["groups"][0]["channels"]["hn"]
+    assert "hn" in sw.planned_channels(legacy)
+
+
+@pytest.mark.parametrize("bad", ["https:/broken", "http:example.org/doc", "https://bad host/doc",
+                                 "https://exa mple.org", "https:///nohost", "https://<x>/a"])
+def test_r3_invalid_urls_are_rejected_everywhere(sw, bad):
+    with pytest.raises(ValueError):
+        sw.check_source(bad)
+    with pytest.raises(ValueError):
+        sw.norm_source(bad)
+    led = {"groups": [], "subquestions": ["第一"], "patterns": []}
+    full_group(sw, led, "g")
+    led["patterns"] = [{"pattern": "p", "source": bad, "sub": "第一", "names": [], "group": "g"},
+                       {"pattern": "q", "source": "https://example.org/ok", "sub": "第一", "names": [], "group": "g"}]
+    ans = sw.answer_state(led)
+    assert ans["sources"]["第一"] == 1 and ans["invalid"] == [bad], "壞網址不能湊來源門檻"
+
+
+@pytest.mark.parametrize("good", ["https://[::1]/x", "file:///C:/notes/a.md", "arxiv:2401.00001", "src/a.ts:L5",
+                                  "a/b/y.ts:102-108", "https://例子.測試/a", "https://x.org:8443/a?id=1",
+                                  "C:/repo/x.py:10", "doi:10.1000/182"])
+def test_r3_valid_sources_still_accepted(sw, good):
+    assert sw.check_source(good) == good
+    sw.norm_source(good)
+
+
+def test_r3_repeated_params_keep_order_and_git_ref_is_a_version(sw):
+    n = sw.norm_source
+    assert n("https://x.org/d?id=101&id=202") != n("https://x.org/d?id=202&id=101")
+    assert n("https://x.org/d?b=2&a=1") == n("https://x.org/d?a=1&b=2")
+    assert n("https://github.com/o/r/tree?ref=main") != n("https://github.com/o/r/tree?ref=dev")
+    assert n("https://api.github.com/repos/o/r/contents/x?ref=v1") != n("https://api.github.com/repos/o/r/contents/x")
+    assert n("https://gitlab.com/o/r/-/raw/x?ref=main") != n("https://gitlab.com/o/r/-/raw/x")
+    assert n("https://example.org/doc?ref=hn&id=1") == n("https://example.org/doc?id=1"), "一般網站的 ref 仍是追蹤參數"

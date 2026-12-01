@@ -157,27 +157,43 @@ FILE_LINE = re.compile(r"^(.*(?:\.[\w+-]{1,12}|/[^/:]+)):L?\d+(?:-L?\d+)?$", re.
 
 
 URL_SCHEME = re.compile(r"[a-z][a-z0-9+.-]*://", re.IGNORECASE)
+# 像網址卻少了斜線（https:/x、http:x）：不能當路徑型來源收（2026-12-01 第三輪複審）
+BROKEN_SCHEME = re.compile(r"(?:https?|ftp)s?:(?!//)|[a-z][a-z0-9+.-]+:/(?!/)", re.IGNORECASE)
+# 主機名稱：英數、點、連字號、底線、%（IDN 的非 ASCII 字母也收）；空白與 <>"{}|\^` 等不收
+HOST_OK = re.compile(r"[^\s<>\"{}|\\^`/?#@:\[\]]+")
 # 不識別文件、只追蹤來源的查詢參數（其他參數像 ?id=101 會指到不同文件，要留著）
 TRACKING_PARAMS = re.compile(r"utm_\w*|fbclid|gclid|gclsrc|dclid|gbraid|wbraid|msclkid|yclid|twclid|mc_cid|mc_eid"
                              r"|igshid|_ga|_gl|_hsenc|_hsmi|ref|ref_src|ref_url", re.IGNORECASE)
+# 這些站的 ref 是分支或標籤（?ref=main），會指到不同版本的文件，不當追蹤參數
+REF_IS_VERSION = ("github.com", "githubusercontent.com", "gitlab.com")
 
 
 def _doc_query(query, host):
-    """查詢參數只去掉追蹤參數（GitHub 另外去掉切換原始碼檢視的 plain），其餘依名稱排序，順序不同算同一份。"""
+    """查詢參數只去掉追蹤參數（GitHub 另外去掉切換原始碼檢視的 plain），其餘依名稱排序，順序不同算同一份；
+    同名參數保留原本的先後（?id=101&id=202 與 ?id=202&id=101 可能是不同文件，2026-12-01 第三輪複審）。"""
+    git_host = any(host == h or host.endswith("." + h) for h in REF_IS_VERSION)
     keep = [(k, v) for k, v in urllib.parse.parse_qsl(query, keep_blank_values=True)
-            if not TRACKING_PARAMS.fullmatch(k) and not (k.lower() == "plain" and host.endswith("github.com"))]
-    return urllib.parse.urlencode(sorted(keep))
+            if not (TRACKING_PARAMS.fullmatch(k) and not (git_host and k.lower() == "ref"))
+            and not (k.lower() == "plain" and host.endswith("github.com"))]
+    return urllib.parse.urlencode(sorted(keep, key=lambda kv: kv[0]))
 
 
 def norm_source(s):
     """一手來源以「文件」計：去掉 # 錨點與追蹤參數（utm_*、fbclid、gclid、ref…），repo 檔案去掉行號（x.py:10、
     x.py:10-20、x.py#L10），同一份文件的兩個錨點只算 1 個；識別文件的查詢參數（?id=101 與 ?id=202）算兩份。
-    網址解析不了（例如 https://[x 缺閉合方括號）丟 ValueError：note 寫入前就擋掉，讀到舊帳本裡的列成缺口。"""
+    網址解析不了、少了斜線（https:/x）、主機名稱缺漏或含空白等非法字元（https://bad host/doc）丟 ValueError：
+    note 寫入前就擋掉，讀到舊帳本裡的列成缺口。"""
     s = (s or "").strip()
+    if BROKEN_SCHEME.match(s) and not URL_SCHEME.match(s):
+        raise ValueError("網址少了 //")
     if URL_SCHEME.match(s):
+        if any(ch.isspace() for ch in s):
+            raise ValueError("網址裡有空白")
         u = urllib.parse.urlsplit(s)
         _ = u.port   # 連接埠不是數字也丟 ValueError
         host = (u.hostname or "").lower()
+        if u.scheme.lower() != "file" and not (HOST_OK.fullmatch(host) or (":" in host and "[" in u.netloc)):
+            raise ValueError("主機名稱缺漏或含非法字元")
         base = urllib.parse.urlunsplit((u.scheme, u.netloc, FILE_LINE.sub(r"\1", u.path), "", ""))
         query = _doc_query(u.query, host)
     else:
@@ -334,7 +350,9 @@ def holder_alive(ledger_path, token):
 def admit(ledger, ledger_path, group, token, over_budget=False, now=None):
     """在帳本鎖內決定這組能不能連網，能就保留一格並回傳那筆保留。
     - 先收回保留者已經不在的名額，記進 reclaimed_slots。
-    - group 已經是帳本裡的組、或別的程序正在查同一組：不會多一組，不佔新名額，回 None。
+    - group 已經是帳本裡的組：不會多一組，不佔名額，回 None。
+    - 別的程序正在查同一組：名額照組算，不多佔一格，但還是記一筆自己的保留（2026-12-01 第三輪複審：不記的話，
+      先保留的程序中途被強制結束、名額被收回後，別人能拿走這格，這個程序寫回時帳本就多出一組）。
     - 已有的組加上保留中的組到了預算：丟 BudgetFull，跟停法成不成立無關；over_budget 照跑，保留帶 forced 紀錄。"""
     now = now or dt.datetime.now().isoformat(timespec="seconds")
     live = []
@@ -347,10 +365,13 @@ def admit(ledger, ledger_path, group, token, over_budget=False, now=None):
     ledger["reservations"] = live
     have = {g["group"] for g in ledger.get("groups", [])}
     pending = {r.get("group") for r in live} - have
-    if group in have or group in pending:
+    if group in have:
         return None
-    used, budget = len(have) + len(pending), budget_of(ledger)
     slot = {"group": group, "token": token, "at": now, "pid": os.getpid()}
+    if group in pending:
+        live.append(slot)
+        return slot
+    used, budget = len(have) + len(pending), budget_of(ledger)
     if used >= budget:
         if not over_budget:
             raise BudgetFull(budget, used)
@@ -458,12 +479,18 @@ def init_ledger(ledger, question, criteria=None, subs=(), level="L1", size="medi
 # - skipped：沒發出請求的原因（例如中文關鍵字轉不出 topic），只附加、不改 last
 # names 是 agent 判斷過的工具名（名字停法算這個），不代表這個管道真的查過。
 
-def _legacy_ok(c):
-    """舊帳本（沒有 ok 欄位）可辨識的成功：記過名字或原始筆數，或從來沒有錯誤（舊版每次查詢不是成功就是記錯誤）。"""
+def _legacy_ok(c, channel=None):
+    """舊帳本（沒有 ok 欄位）可辨識的成功。
+    - 程式管道（SCRIPT_CHANNELS）：舊版 channels 每次實際請求一定寫 hits（成功零筆也寫 hits: 0），add 補記名字不寫 hits；
+      所以要有 hits 欄位才算實際請求過，而且回過筆數或從來沒錯誤才算成功（2026-12-01 第三輪複審：只看 names 會把
+      只補記過的程式管道升級成 ok=1，假裝查過）。
+    - agent 管道（網頁、related、Product Hunt）：舊版只有 add 一種記法，記過名字或從來沒有錯誤就算查過。"""
+    if channel in SCRIPT_CHANNELS:
+        return "hits" in c and (bool(c.get("hits")) or not c.get("errors"))
     return bool(c.get("names") or c.get("hits")) or (not c.get("errors") and not c.get("skipped"))
 
 
-def last_request(c):
+def last_request(c, channel=None):
     """最後一次實際請求的結果：ok、error，或 None（這組這個管道從來沒有實際請求：只有補記名字或沒發請求）。
     舊帳本沒有 last：有任何錯誤就算 error（看不出先後，從嚴），沒有錯誤就是成功。7b1e3f2 版本把沒發請求也寫進
     last（"skipped"），蓋掉了前一次實際請求：有錯誤就從嚴算 error，否則看有沒有成功過。"""
@@ -472,17 +499,17 @@ def last_request(c):
         return last
     if c.get("errors"):
         return "error"
-    ok = c["ok"] > 0 if "ok" in c else _legacy_ok(c)
+    ok = c["ok"] > 0 if "ok" in c else _legacy_ok(c, channel)
     return "ok" if ok else None
 
 
-def upgrade_channel(c):
+def upgrade_channel(c, channel=None):
     """舊格式第一次被新版寫入前先換成新格式，免得追加一筆就丟掉舊的成功（2026-12-01 複審重現：舊版成功的空結果
     追加 429 後整次覆蓋不見）：ok 記成可辨識的既有成功次數（0 或 1），last 記成照舊規則算出的最後一次結果。"""
     if "ok" not in c:
-        c["ok"] = 1 if _legacy_ok(c) else 0
+        c["ok"] = 1 if _legacy_ok(c, channel) else 0
     if c.get("last") not in ("ok", "error"):
-        last = last_request(c)
+        last = last_request(c, channel)
         if last:
             c["last"] = last
         else:
@@ -499,7 +526,7 @@ def record(ledger, group, channel, names, error=None, hits=None, skipped=None, a
         g = {"group": group, "channels": {}, "at": dt.datetime.now().isoformat(timespec="seconds")}
         ledger["groups"].append(g)
     c = g["channels"].setdefault(channel, {"names": [], "errors": [], "ok": 0})
-    upgrade_channel(c)
+    upgrade_channel(c, channel)
     for n in names:
         if n and n not in c["names"]:
             c["names"].append(n)
@@ -521,15 +548,15 @@ def record(ledger, group, channel, names, error=None, hits=None, skipped=None, a
     return g
 
 
-def channel_ok(c):
+def channel_ok(c, channel=None):
     """這個管道在這組至少有一次實際請求成功。只補記名字、沒發請求的不算。舊帳本沒有 ok 欄位：照 _legacy_ok。"""
-    return c["ok"] > 0 if "ok" in c else _legacy_ok(c)
+    return c["ok"] > 0 if "ok" in c else _legacy_ok(c, channel)
 
 
-def channel_outcome(c):
+def channel_outcome(c, channel=None):
     """這個管道在這組的狀態，看最後一次實際請求：error、ok；從來沒有實際請求（只有補記名字或沒發請求）是 skipped。
     成功 → 429 → 沒發請求，還是 error（沒發請求不蓋掉限速）；先限速、同組重跑成功是 ok。"""
-    return last_request(c) or "skipped"
+    return last_request(c, channel) or "skipped"
 
 
 def note(ledger, pattern, source, sub, names=(), group=None):
@@ -611,7 +638,7 @@ def status(ledger, min_stars=None):
             if k and not seen_before(k, keys, shorts):
                 keys.add(k)
                 shorts.add(short(k))
-        outcome = {ch: channel_outcome(c) for ch, c in g["channels"].items()}
+        outcome = {ch: channel_outcome(c, ch) for ch, c in g["channels"].items()}
         failed = sorted(ch for ch, o in outcome.items() if o == "error")
         limited = [ch for ch in failed if is_rate_limited((g["channels"][ch]["errors"] or [""])[-1])
                    or ("last" not in g["channels"][ch] and (g["channels"][ch].get("rate_limited")
@@ -684,7 +711,7 @@ def advance(streak, found, complete, degraded):
 def ok_in(g, ch):
     """這組的這個管道至少成功查到一次。"""
     c = g["channels"].get(ch)
-    return c is not None and channel_ok(c)
+    return c is not None and channel_ok(c, ch)
 
 
 def once_missing_of(ledger):
@@ -1320,9 +1347,9 @@ def report(ledger, min_stars=None, ledger_path=None):
     for g in ledger["groups"]:
         for ch, c in g["channels"].items():
             d = chans.setdefault(ch, {"groups": 0, "ok": 0, "hits": 0, "names": 0, "fail": 0, "skip": 0})
-            o = channel_outcome(c)
+            o = channel_outcome(c, ch)
             d["groups"] += 1
-            d["ok"] += channel_ok(c)
+            d["ok"] += channel_ok(c, ch)
             d["hits"] += c.get("hits", 0)
             d["names"] += len(c["names"])
             d["fail"] += o == "error"
