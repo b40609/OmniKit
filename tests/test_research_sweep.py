@@ -1,13 +1,17 @@
-"""omnikit-research 的 sweep.py：PR #29 跨家審查（11-30，GPT 判 BLOCK）13 條的回歸測試。
+"""omnikit-research 的 sweep.py：PR #29 跨家審查（11-30，GPT 判 BLOCK）13 條，加上複審（12-01，GPT 再判 BLOCK）
+6 條的回歸測試。
 
-每條一組測試，對應審查編號（P0、P1-2 … P2-13）。全部不連外：gh、網路、Exa 都用替身。
+每條一組測試，對應審查編號（P0、P1-2 … P2-13；複審的是 R2-1 … R2-6）。全部不連外：gh、網路、Exa 都用替身。
+R2-5 會實際叫 powershell.exe（5.1）與 pwsh（7）跑印出來的 related 指令參數，找不到那個 shell 就跳過。
 要確認測試在修正前是紅的：把舊版 sweep.py、SKILL.md 存到別處，用環境變數指過去再跑，例如
   OMNIKIT_SWEEP_PATH=<舊 sweep.py> OMNIKIT_RESEARCH_SKILL_MD=<舊 SKILL.md> pytest tests/test_research_sweep.py
 """
+import base64
 import importlib.util
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -67,6 +71,16 @@ elif role == "hold":
         led = m.load(ledger)
         m.record(led, "held", "web-en", ["h/held"])
         m.save(ledger, led)
+elif role == "race":
+    ledger, keyword, started, go = sys.argv[3:7]
+
+    def fake(keyword, limit, topics=(), only=None, **kw):
+        Path(started).write_text("1", encoding="utf-8")
+        wait_for(go)
+        return {ch: {"rows": [], "notes": [], "error": None, "skipped": None, "rate_limited": False} for ch in only}
+
+    m.run_channels = fake
+    sys.exit(m.main(["channels", keyword, "--ledger", ledger]))
 elif role == "skills":
     stamp, gap, go, out = sys.argv[3:7]
     m.SKILLS_STAMP = Path(stamp)
@@ -325,7 +339,7 @@ def test_primary_sources_counted_per_document(sw):
     led = {"groups": [], "subquestions": ["停機條件"], "patterns": []}
     full_group(sw, led, "g1")
     for src in ("https://github.com/a/b/blob/main/x.py#L10", "https://github.com/a/b/blob/main/x.py#L20-L30",
-                "a/b/src/y.ts:102-108", "a/b/src/y.ts:5", "https://docs.example.com/p?utm=1#sec",
+                "a/b/src/y.ts:102-108", "a/b/src/y.ts:5", "https://docs.example.com/p?utm_source=news&fbclid=x#sec",
                 "https://docs.example.com/p/"):
         sw.note(led, "固定迭代上限", src, "1")
     assert sw.answer_state(led)["sources"]["停機條件"] == 3
@@ -479,7 +493,8 @@ def related_line(sw, tmp_path, monkeypatch, capsys, keyword, repo="x/awesome-a")
 
 
 def test_related_hint_quotes_user_strings(sw, tmp_path, monkeypatch, capsys):
-    kw = 'a"; echo PWNED; "b $(id) `x`'
+    # 含雙引號的關鍵字 PS 5.1 會改寫，改印固定格式（R2-5 的測試）；這裡驗其他 shell 特殊字元照字面包起來
+    kw = "a; echo PWNED; b $(id) `x` | & %PATH% > out"
     path, cmd = related_line(sw, tmp_path, monkeypatch, capsys, kw)
     tokens = shlex.split(cmd)
     assert tokens[-4:] == ["--ledger", str(path), "--group", kw], cmd
@@ -523,3 +538,314 @@ def test_skill_md_researcher_count_is_consistent():
     text = SKILL_MD.read_text(encoding="utf-8")
     assert "三家同題只用在模型實驗（agent 判斷）；L2 照下一行用兩位研究者；L0、L1 一位" in text
     assert "其他一律只依使用者實際擁有的家族挑一位研究者" not in text
+
+
+# ======================================================================
+# 複審（12-01，GPT 再判 BLOCK）：R2-1 … R2-6
+# ======================================================================
+
+def fake_channels(calls):
+    return lambda kw, limit, topics=(), only=None, **k: calls.append(kw) or fake_result(only)
+
+
+# ---------- R2-1 預算：連網前在鎖內保留名額；准入只看組數，跟停法成不成立無關 ----------
+
+def test_r2_budget_one_slot_two_processes_only_one_runs(tmp_path, helper):
+    """預算 1 組、兩個程序同時開 channels：只能有一個連網（exit 0），另一個拒絕（exit 3），帳本只多 1 組。"""
+    led, go = tmp_path / "led.json", tmp_path / "go"
+    write_ledger(led, {"groups": [], "budget": 1})
+    started = [tmp_path / "started-1", tmp_path / "started-2"]
+    procs = [spawn(helper, "race", led, f"kw-{i}", started[i - 1], go) for i in (1, 2)]
+    try:
+        deadline = time.time() + 60
+        # 每個程序都「卡在連網」或「已經結束（被拒絕）」才放行；舊版兩個都會卡在連網
+        while not all(s.exists() or p.poll() is not None for s, p in zip(started, procs, strict=True)):
+            assert time.time() < deadline, "等不到兩個程序就位"
+            time.sleep(0.02)
+        go.write_text("1", encoding="utf-8")
+        outs = [p.communicate(timeout=120) for p in procs]
+    finally:
+        for p in procs:
+            if p.poll() is None:
+                p.kill()
+    codes = sorted(p.returncode for p in procs)
+    assert codes == [0, 3], (codes, [o[1][-300:] for o in outs])
+    data = read_ledger(led)
+    assert len(data["groups"]) == 1 and not data.get("over_budget_runs")
+    assert not data.get("reservations"), "連網完要放掉自己保留的名額"
+    assert sum(s.exists() for s in started) == 1, "被拒絕的那個不能連網"
+
+
+def test_r2_live_reservation_blocks_another_run(sw, tmp_path, helper, monkeypatch):
+    """另一個程序已保留最後一格、還在連網：這邊連網前就要被拒絕。"""
+    led, started, go = tmp_path / "led.json", tmp_path / "started", tmp_path / "go"
+    write_ledger(led, {"groups": [], "budget": 1})
+    a = spawn(helper, "race", led, "kw-a", started, go)
+    try:
+        wait_file(started, a)
+        calls = []
+        monkeypatch.setattr(sw, "run_channels", fake_channels(calls))
+        assert sw.main(["channels", "kw-b", "--ledger", str(led)]) == 3 and calls == []
+        assert sw.status(read_ledger(led))["reserved"] == ["kw-a"]
+        go.write_text("1", encoding="utf-8")
+        _, err = a.communicate(timeout=120)
+    finally:
+        if a.poll() is None:
+            a.kill()
+    assert a.returncode == 0, err
+    assert [g["group"] for g in read_ledger(led)["groups"]] == ["kw-a"]
+
+
+def test_r2_budget_full_refuses_even_when_saturated(sw, tmp_path, monkeypatch, capsys):
+    """停法已成立（can_stop）而且組數到了預算：一樣不能再開第 4 組（舊版 budget_reached 依賴 not can_stop）。"""
+    path = tmp_path / "led.json"
+    led = {"groups": [], "budget": 3, "min_stars": 1000, "stars": {"x/same": {"stars": 5}}}
+    for i in range(3):
+        full_group(sw, led, f"s{i}", ["x/same"], extra=("hn", "web-zh", "related") if i == 0 else ("hn",))
+    st = sw.status(led, 1000)
+    assert st["can_stop"] and len(st["groups"]) == 3
+    write_ledger(path, led)
+    calls = []
+    monkeypatch.setattr(sw, "run_channels", fake_channels(calls))
+    assert sw.main(["channels", "after-saturation", "--ledger", str(path)]) == 3
+    assert calls == [] and len(read_ledger(path)["groups"]) == 3
+    assert "預算到了" in capsys.readouterr().err
+
+
+def test_r2_rerun_of_existing_group_needs_no_new_slot(sw, tmp_path, monkeypatch):
+    """重跑已有的組（例如限速後重查）不會多一組，不佔新名額：預算到了也照跑，不記 over_budget。"""
+    path = tmp_path / "led.json"
+    budget_ledger(sw, path)
+    calls = []
+    monkeypatch.setattr(sw, "run_channels", fake_channels(calls))
+    assert sw.main(["channels", "b2", "--ledger", str(path)]) == 0
+    data = read_ledger(path)
+    assert calls == ["b2"] and len(data["groups"]) == 3 and not data.get("over_budget_runs")
+
+
+def test_r2_interrupted_run_returns_slot(sw, tmp_path, monkeypatch):
+    """連網途中中斷（例外、Ctrl+C）：保留的名額退回、這組不記、slot 鎖檔清掉，下一個 channels 照樣能用這格。"""
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": [], "budget": 1})
+
+    def interrupted(*a, **k):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(sw, "run_channels", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        sw.main(["channels", "kw-interrupted", "--ledger", str(path)])
+    data = read_ledger(path)
+    assert data["groups"] == [] and not data.get("reservations")
+    assert not list(tmp_path.glob("*.slot-*")), "slot 鎖檔要清掉"
+    calls = []
+    monkeypatch.setattr(sw, "run_channels", fake_channels(calls))
+    assert sw.main(["channels", "kw-next", "--ledger", str(path)]) == 0
+    assert [g["group"] for g in read_ledger(path)["groups"]] == ["kw-next"]
+
+
+def test_r2_slot_of_killed_process_is_reclaimed(sw, tmp_path, monkeypatch):
+    """保留名額的程序被強制結束、沒機會放掉保留：它的 slot 鎖已被作業系統放掉，下一個 channels 收回名額並記下來。"""
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": [], "budget": 1,
+                        "reservations": [{"group": "ghost", "token": "f" * 16, "at": "2026-12-01T00:00:00"}]})
+    calls = []
+    monkeypatch.setattr(sw, "run_channels", fake_channels(calls))
+    assert sw.main(["channels", "kw-after-crash", "--ledger", str(path)]) == 0
+    data = read_ledger(path)
+    assert [g["group"] for g in data["groups"]] == ["kw-after-crash"] and not data.get("reservations")
+    assert [r["group"] for r in data["reclaimed_slots"]] == ["ghost"]
+    assert any("ghost" in g for g in sw.status(data)["gaps"])
+
+
+# ---------- R2-2 覆蓋與退化：曾成功、最後一次實際請求、未送出原因分開看 ----------
+
+def test_r2_names_only_script_channels_are_not_requests(sw, tmp_path):
+    """add 只補記程式管道的名字（或空的補記）不算查過：HN 不算進整次組數、下組照排；
+    GitHub topic 整組沒實際查詢的組維持原連續數，★ 停法不能因此成立。"""
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": [], "budget": 12, "min_stars": 1000, "stars": {}})
+    for i in range(3):
+        g = f"g{i}"
+        assert sw.main(["add", str(path), "--group", g, "--channel", "github-topic"]) == 0
+        assert sw.main(["add", str(path), "--group", g, "--channel", "hn", "--names", "SameName"]) == 0
+        with sw.locked_ledger(path) as led:
+            for ch in ("github-keyword", "exa", "web-en", "web-zh", "related"):
+                sw.record(led, g, ch, [])
+            if i == 2:
+                sw.record(led, g, "github-topic", [], skipped="no request")
+                sw.record(led, g, "github-topic", ["SameName"], attempt=False)
+    led = read_ledger(path)
+    st = sw.status(led, 1000)
+    assert "hn" in st["once_missing"], "只補記名字的 HN 不算查過"
+    assert "hn" in sw.planned_channels(led)
+    assert all(not sw.channel_ok(g["channels"]["hn"]) for g in led["groups"])
+    assert all("github-topic" in g["degraded"] for g in st["groups"]), "必要管道整組沒實際查詢"
+    assert [g["notable_streak"] for g in st["groups"]] == [0, 0, 0] and not st["stop_notable"]
+
+
+def test_r2_ok_then_rate_limit_then_skipped_stays_degraded(sw):
+    """同組：成功 → 429 → 沒發請求（再補記名字），以最後一次實際請求（429）決定，照樣 degraded。"""
+    led = base_two_groups(sw)
+    full_group(sw, led, "g3")
+    sw.record(led, "g3", "github-topic", [], hits=0)
+    sw.record(led, "g3", "github-topic", [], "HTTP Error 429: Too Many Requests", hits=0)
+    sw.record(led, "g3", "github-topic", [], skipped="關鍵字轉不出 GitHub topic")
+    sw.record(led, "g3", "github-topic", ["x/a"], attempt=False)
+    assert sw.channel_outcome(led["groups"][-1]["channels"]["github-topic"]) == "error"
+    st = sw.status(led)
+    row = st["groups"][-1]
+    assert row["degraded"] == ["github-topic"] and row["rate_limited"] == ["github-topic"]
+    assert st["streak"] == 1
+
+
+def test_r2_legacy_success_survives_first_new_write(sw):
+    """舊帳本（沒有 ok 欄位）的成功空結果，第一次用新版追加 429：那次成功要留著（整次覆蓋不掉），這組照樣 degraded。"""
+    led = {"groups": [{"group": g, "channels": {"hn": {"names": [], "errors": [], "hits": 0}}} for g in ("g1", "g2")]}
+    c = led["groups"][1]["channels"]["hn"]
+    assert sw.channel_ok(c)
+    sw.record(led, "g2", "hn", [], "HTTP Error 429: Too Many Requests", hits=0)
+    assert sw.channel_ok(c), "舊版成功的那次不能因為追加限速就不見"
+    assert sw.channel_outcome(c) == "error"
+    assert "hn" not in sw.once_missing_of(led)
+
+
+def test_r2_unsent_required_channel_holds_streak_new_names_reset_missing_still_missing(sw):
+    led = base_two_groups(sw)          # 連續 1 組
+    for ch in ("github-keyword", "exa", "web-en"):
+        sw.record(led, "g3", ch, [])
+    sw.record(led, "g3", "github-topic", [], attempt=False)      # 只有欄位，沒實際查
+    st = sw.status(led)
+    assert st["groups"][-1]["degraded"] == ["github-topic"] and st["streak"] == 1, "沒新東西：維持原連續數"
+    sw.record(led, "g3", "web-en", ["brand/new"])
+    assert sw.status(led)["streak"] == 0, "有新名字照原規則歸零"
+    del led["groups"][-1]["channels"]["github-topic"]
+    st = sw.status(led)
+    assert st["groups"][-1]["missing"] == ["github-topic"] and st["streak"] == 0, "完全缺紀錄仍列缺項"
+
+
+# ---------- R2-3 來源格式：寫入前驗證，讀到壞的列缺口 ----------
+
+def test_r2_note_rejects_malformed_source_url(sw, tmp_path, capsys):
+    path = tmp_path / "led.json"
+    assert sw.main(["init", str(path), "--question", "q", "--sub", "第一", "--sub", "第二"]) == 0
+    assert sw.main(["add", str(path), "--group", "g", "--channel", "web-en"]) == 0
+    capsys.readouterr()
+    rc = sw.main(["note", str(path), "--sub", "1", "--source", "https://[example.org/doc", "--pattern", "p"])
+    assert rc == 2 and "來源" in capsys.readouterr().err
+    assert read_ledger(path)["patterns"] == [], "格式錯的來源不能寫進帳本"
+    assert sw.main(["note", str(path), "--sub", "1", "--source", "  https://example.org/a#x  ", "--pattern", "p"]) == 0
+    assert read_ledger(path)["patterns"][0]["source"] == "https://example.org/a#x"
+    assert sw.main(["status", str(path)]) == 0
+
+
+def test_r2_existing_invalid_source_is_a_gap_not_a_crash(sw, tmp_path, capsys):
+    path = tmp_path / "led.json"
+    led = {"groups": [], "subquestions": ["第一"], "patterns": []}
+    full_group(sw, led, "g")
+    led["patterns"] = [{"pattern": "p", "source": "https://[example.org/doc", "sub": "第一", "names": [], "group": "g"},
+                       {"pattern": "q", "source": "https://example.org/ok", "sub": "第一", "names": [], "group": "g"}]
+    write_ledger(path, led)
+    assert sw.main(["status", str(path), "--json"]) == 0
+    st = json.loads(capsys.readouterr().out)
+    assert st["sources"]["第一"] == 1
+    assert any("https://[example.org/doc" in g for g in st["gaps"])
+    assert sw.main(["report", str(path)]) == 0
+
+
+# ---------- R2-4 管道隔離涵蓋必要欄位與序列化 ----------
+
+def test_r2_response_missing_envelope_is_channel_error(sw, tmp_path, monkeypatch):
+    res = sw.run_channels("architecture diagram", 5, gh=lambda a: [], fetch=lambda url: {"unexpected": True},
+                          exa=fake_exa, only=["hn", "npm", "exa"])
+    assert res["hn"]["error"] and res["npm"]["error"] and res["exa"]["error"] is None
+    assert sw.run_channels("x y", 5, fetch=lambda url: {"hits": None}, only=["hn"])["hn"]["error"] is None, \
+        "欄位在、值是 null 當成零筆，不是錯誤"
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": []})
+    real = sw.run_channels
+    monkeypatch.setattr(sw, "run_channels", lambda kw, limit, topics=(), only=None, **k: real(
+        kw, limit, topics, gh=lambda a: [], fetch=lambda url: {"unexpected": True}, exa=fake_exa, only=only))
+    assert sw.main(["channels", "architecture diagram", "--ledger", str(path)]) == 0
+    hn = read_ledger(path)["groups"][0]["channels"]["hn"]
+    assert hn["ok"] == 0 and hn["errors"] and hn["last"] == "error"
+
+
+def test_r2_unencodable_text_is_channel_error_others_committed(sw, tmp_path, monkeypatch):
+    """回應裡有孤立的 UTF-16 代理碼元：記成那個管道的錯誤，其他管道照常入帳、原始列照寫。"""
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": []})
+    real = sw.run_channels
+    bad = {"hits": [{"title": "title" + chr(0xD800), "points": 4, "url": ""}]}
+    monkeypatch.setattr(sw, "run_channels", lambda kw, limit, topics=(), only=None, **k: real(
+        kw, limit, topics, gh=lambda a: [{"fullName": "a/b", "stargazersCount": 3}], fetch=lambda url: bad,
+        exa=fake_exa, only=only))
+    assert sw.main(["channels", "architecture diagram", "--ledger", str(path)]) == 0
+    ch = read_ledger(path)["groups"][0]["channels"]
+    assert ch["hn"]["errors"] and ch["hn"]["ok"] == 0
+    assert ch["exa"]["ok"] == 1 and ch["exa"]["hits"] == 1 and ch["github-keyword"]["hits"] == 1
+    assert sw.raw_path(path, "architecture diagram").read_text(encoding="utf-8")
+
+
+# ---------- R2-5 PowerShell 5.1 會改寫的參數 ----------
+
+# (帳本路徑, 組名)：PS_MANGLED 是 PS 5.1 會改寫的（雙引號被丟掉；含空白又以 \ 結尾，結尾的 \ 吃掉 PS 自己加的引號）
+PS_MANGLED = [("C:\\Review folder\\ledger.json", 'a"b'), ("C:\\Review folder\\ledger.json", "a b\\"),
+              ('C:\\Review "x"\\ledger.json', "kw")]
+PS_SAFE = [("C:\\Review folder\\ledger.json", "$(id) `x` ; & | %PATH% ! ^ @{}[]# 中文 關鍵字"),
+           ("C:\\a b\\研究 帳本.json", "x\\ y a\u3000b"), ("C:\\a b\\ledger.json", "a\\b c"), ("led.json", "x\\y")]
+
+
+def test_r2_related_hint_falls_back_where_ps51_rewrites(sw):
+    for ledger, group in PS_MANGLED:
+        hint = sw.related_hint("team/tool", ledger, group)
+        if '"' in group or group.endswith("\\"):
+            assert "<這組關鍵字>" in hint and f"'{group}'" not in hint, hint
+        if '"' in ledger:
+            assert "<帳本路徑>" in hint and f"'{ledger}'" not in hint, hint
+    for ledger, group in PS_SAFE:
+        assert "<" not in sw.related_hint("team/tool", ledger, group)
+
+
+@pytest.mark.parametrize("shell", ["powershell.exe", "pwsh"])
+def test_r2_related_hint_args_survive_powershell(sw, tmp_path, shell):
+    """把印出來的 related 參數真的丟給 Windows PowerShell 5.1 與 PowerShell 7 跑，程式收到的要跟原字串一樣；
+    直接叫 python 與經過 uv run（PS 5.1 傳給 uv 會丟雙引號）兩種都跑。"""
+    exe = shutil.which(shell)
+    if not exe:
+        pytest.skip(f"找不到 {shell}")
+    argv_py = tmp_path / "argv.py"
+    argv_py.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
+    runners = [f"& '{sys.executable}' '{argv_py}'"]
+    uv = shutil.which("uv")
+    if uv:
+        runners.append(f"& '{uv}' run --no-project --python '{sys.executable}' '{argv_py}'")
+    lines, expected = [], []
+    for ledger, group in PS_MANGLED + PS_SAFE:
+        hint = sw.related_hint("team/tool", ledger, group)
+        if "<這組關鍵字>" in hint or "<帳本路徑>" in hint:
+            continue        # 退回固定格式：不給 shell 跑
+        args = hint.split("scripts/sweep.py related ", 1)[1]
+        for r in runners:
+            lines.append(f"{r} {args}")
+            expected.append(["team/tool", "--ledger", ledger, "--group", group])
+    assert len(expected) >= len(PS_SAFE) * len(runners)
+    enc = base64.b64encode("\n".join(lines).encode("utf-16-le")).decode()
+    out = subprocess.run([exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc], capture_output=True,
+                         text=True, encoding="utf-8", errors="replace", timeout=300, check=False)
+    got = [json.loads(x) for x in out.stdout.splitlines() if x.startswith("[")]
+    assert got == expected, out.stderr[-800:]
+
+
+# ---------- R2-6 只去掉追蹤參數與錨點，識別文件的查詢參數要留著 ----------
+
+def test_r2_query_params_that_identify_a_document_are_kept(sw):
+    a, b = sw.norm_source("https://example.org/doc?id=101"), sw.norm_source("https://example.org/doc?id=202")
+    assert a != b
+    assert sw.norm_source("https://example.org/doc?utm_source=x&id=101&fbclid=y&gclid=z&ref=hn#frag") == a
+    assert sw.norm_source("https://example.org/doc?b=2&a=1") == sw.norm_source("https://example.org/doc?a=1&b=2")
+    led = {"groups": [], "subquestions": ["第一"], "patterns": []}
+    full_group(sw, led, "g")
+    sw.note(led, "p", "https://example.org/doc?id=101", "1")
+    sw.note(led, "p", "https://example.org/doc?id=202#top", "1")
+    sw.note(led, "p", "https://example.org/doc?id=202&utm_medium=social", "1")
+    assert sw.answer_state(led)["sources"]["第一"] == 2
