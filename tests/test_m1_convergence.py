@@ -1284,11 +1284,11 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
     assert v["gc_proposals"][0]["artifacts_verified"] is False
 
-    # 3. R6：前版 v5 快取（含 replacement blob 的 deliverable_hint=True）升級至 v6 後必失效重讀且 GC 判 False；
-    #    且即使強寫成 v6 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
+    # 3. R6：前版 v6 快取（含 replacement blob 的 deliverable_hint=True）升級至 v7 後必失效重讀且 GC 判 False；
+    #    且即使強寫成 v7 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
     cache = state / "cockpit" / "thread-tags-cache.json"
     upd = iso(NOW - timedelta(hours=1))
-    for ver, expect_reads in ((5, 1), (6, 0)):
+    for ver, expect_reads in ((6, 1), (7, 0)):
         cache.write_text(json.dumps({
             "version": ver,
             "entries": {"t-br": {
@@ -1364,11 +1364,11 @@ def test_r7_p1_relative_paths_saved_as_absolute_and_cwd_independent(short_tmp: P
     assert gc3["proposals"][0]["artifacts"] == {"log_entry": True, "deliverable": False, "done_marker": False}
     assert gc3["proposals"][0]["artifacts_verified"] is False
 
-    # 4. 舊版 v5 快取含相對路徑（即使 other_cwd 有同名檔）升級至 v6 後必失效重讀並判 False
+    # 4. 舊版 v6 快取含相對路徑（即使 other_cwd 有同名檔）升級至 v7 後必失效重讀並判 False
     cache.write_text(json.dumps({
-        "version": 5,
+        "version": 6,
         "entries": {"t-rel": {
-            "v": 5, "thread_id": "t-rel", "updated_at": iso(NOW - timedelta(hours=1)), "status_tag": "【完成待收尾】",
+            "v": 6, "thread_id": "t-rel", "updated_at": iso(NOW - timedelta(hours=1)), "status_tag": "【完成待收尾】",
             "first_line": "【完成待收尾】ok", "deliverable_hint": True, "deliverable_ref": "deliver.md",
             "done_marker": True, "done_marker_path": "job.done",
         }},
@@ -1416,3 +1416,21 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
     # 重驗端同樣拒絕磁碟機相對路徑
     assert collector._is_existing_abs_file(f"{drive}deliver.md") is False
     assert collector._verify_deliverable_ref(f"{drive}deliver.md", ext_repo) is False
+
+    # R9：Windows 合法擴展長路徑絕對路徑 \\?\<Drive>:\... 不得被 ? 截斷；\\?\UNC\... 仍拒絕
+    real_deliver = repo / "real_deliver.md"
+    real_deliver.write_text("# real\n", encoding="utf-8")
+    ext_deliver_str = f"\\\\?\\{real_deliver.resolve()}" if os.name == "nt" else str(real_deliver.resolve())
+    ext_done_str = f"\\\\?\\{done_file.resolve()}" if os.name == "nt" else str(done_file.resolve())
+    info_ok = collector.probe_t3_threads(
+        ext_repo,
+        t3_runner=lambda _p: raw,
+        t3_show_runner=lambda _tid: f"【完成待收尾】[交付]({ext_deliver_str}) {ext_done_str}",
+        tag_cache=state / "cockpit" / "cache-ext-ok.json",
+    )
+    assert info_ok["threads"][0]["deliverable_hint"] is True and info_ok["threads"][0]["done_marker"] is True
+    gc_ok = threads_gov.evaluate_gc_dry_run(
+        [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info_ok}], set(), now=NOW, log_path=log_path
+    )
+    assert gc_ok["proposals"][0]["artifacts_verified"] is True
+    assert collector._resolve_local_file(r"\\?\UNC\server\share\deliver.md", ext_repo) is None
