@@ -1083,9 +1083,10 @@ def _cockpit():
     return collector, threads_gov
 
 
-def _quota_hint(state: Path, instance_id: str, *, pool_doc: dict[str, Any] | None = None) -> dict[str, Any]:
-    """對話所在實例的額度狀態（只顯示、不推薦）。
-    正交原則：只有 quota_exhausted 冷卻才算額度 known_exhausted；paused／停權／驗證鎖不誤報成額度見底。"""
+def _quota_hint(state: Path, instance_id: str, *, model: str = "", pool_doc: dict[str, Any] | None = None) -> dict[str, Any]:
+    """對話所在實例與模型對應額度桶的狀態（只顯示、不推薦）。
+    正交原則：依對話模型選對應模型桶（如 Opus → 3p、Gemini → gemini），且只有 quota_exhausted 冷卻才算額度 known_exhausted；
+    paused／停權／驗證鎖保留該桶真實額度狀態並標記不可自動派。"""
     iid = str(instance_id or "")
     if not iid:
         return {"quota_state": "unknown", "text": "沒有實例資訊"}
@@ -1094,8 +1095,9 @@ def _quota_hint(state: Path, instance_id: str, *, pool_doc: dict[str, Any] | Non
 
         doc = pool_doc if pool_doc is not None else account_pool.load_state(state)
         is_agy = iid.startswith("antigravity")
+        bkt = (account_pool.bucket_of("antigravity", model) if model else "gemini") if is_agy else None
         blk, why, code = account_pool.is_blocked(
-            doc, iid, driver=("antigravity" if is_agy else None), bucket=("gemini" if is_agy else None)
+            doc, iid, driver=("antigravity" if is_agy else None), model=(model or None), bucket=bkt
         )
         if blk and code == "quota_exhausted":
             return {"quota_state": "known_exhausted", "dispatch_allowed": False, "blocked": True,
@@ -1104,7 +1106,7 @@ def _quota_hint(state: Path, instance_id: str, *, pool_doc: dict[str, Any] | Non
         q_text = ""
         if is_agy:
             aq = account_pool.effective_agy_quota((doc.get("accounts") or {}).get(iid) or {}, iid)
-            st = account_pool._agy_bucket_status(aq, "gemini", account_pool.utc_now(None)) if aq else None
+            st = account_pool._agy_bucket_status(aq, bkt, account_pool.utc_now(None)) if aq else None
             if st:
                 q_state = st.get("quota_state") or "unknown"
                 q_text = st.get("text") or ""
@@ -1163,14 +1165,26 @@ def next_view(state: Path, *, refresh: bool = False, top: int = 3) -> dict[str, 
     else:
         pin_drift = snap.get("pin_drift") or []
 
+    thread_by_id = {
+        str(th.get("thread_id") or ""): th
+        for p in projects
+        for th in ((p.get("t3") or {}).get("threads") or [])
+        if isinstance(th, dict) and th.get("thread_id")
+    }
     orig_gc = [dict(g) for g in (snap.get("gc_proposals") or []) if isinstance(g, dict)]
     orig_summary = dict(snap.get("gc_summary") or {})
     if sidecar_err:
         gc_proposals: list[dict[str, Any]] = []
         gc_summary = {**orig_summary, "executed": False, "paused": True, "paused_reason": sidecar_err}
     else:
-        gc_proposals = [g for g in orig_gc if str(g.get("thread_id") or "") not in main_ids]
-        newly_excluded = len(orig_gc) - len(gc_proposals)
+        log_file = state / "dispatch" / "log.jsonl"
+        log_rows = tg._read_log_lines(log_file) if log_file.is_file() else None
+        kept_gc = [g for g in orig_gc if str(g.get("thread_id") or "") not in main_ids]
+        gc_proposals = [
+            tg.recheck_proposal_artifacts(g, thread_entry=thread_by_id.get(str(g.get("thread_id") or "")), log_rows=log_rows)
+            for g in kept_gc
+        ]
+        newly_excluded = len(orig_gc) - len(kept_gc)
         proj_ml_count = sum(
             1 for p in projects for th in ((p.get("t3") or {}).get("threads") or [])
             if isinstance(th, dict) and (str(th.get("thread_id") or "") in main_ids or th.get("is_mainline"))
@@ -1196,7 +1210,8 @@ def next_view(state: Path, *, refresh: bool = False, top: int = 3) -> dict[str, 
         pool_doc = None
     items = []
     for x in ordered[:max(1, top)]:
-        items.append({**x, "quota": _quota_hint(state, x.get("provider_instance_id") or "", pool_doc=pool_doc)})
+        items.append({**x, "quota": _quota_hint(state, x.get("provider_instance_id") or "",
+                                                model=str(x.get("model") or ""), pool_doc=pool_doc)})
     return {
         "ok": True,
         "schema_version": snap.get("schema_version"),

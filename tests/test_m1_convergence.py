@@ -585,15 +585,27 @@ def test_warroom_hook_is_wired_into_claude_plugin(tmp_path: Path):
     assert ("SessionStart", "warroom_hook.py", 10) in claude_allow.HOOKS
     assert claude_allow.HOOK_NAMES["warroom_hook.py"]
     assert hook_python.stdlib_only(SCRIPTS / "warroom_hook.py")
-    # P2-6：doctor 必須檢查實際安裝的 hooks.json（未同步判 WARN，同步後才判 OK）
+    # P2-6：doctor 必須檢查實際安裝並啟用於 Claude 設定目錄的 hook（空目錄即使有來源檔仍判 WARN，畸形 JSON 不拋錯）
     state = tmp_path / "state"
-    rows_uninstalled = doctor.check_warroom(state)
-    hook_row = next(r for r in rows_uninstalled if "warroom_hook.py" in r["item"])
-    assert hook_row["status"] == doctor.WARN
+    cdir = tmp_path / "claude_home"
+    cdir.mkdir(parents=True)
+    rows_uninstalled = doctor.check_warroom(state, claude_dirs=[cdir])
+    assert next(r for r in rows_uninstalled if "warroom_hook.py" in r["item"])["status"] == doctor.WARN
     sync.build_claude_marketplace(state, ROOT, {})
-    rows_installed = doctor.check_warroom(state)
-    hook_row2 = next(r for r in rows_installed if "warroom_hook.py" in r["item"])
-    assert hook_row2["status"] == doctor.OK
+    # 僅有 marketplace 來源檔、Claude 設定目錄仍空 → 必判 WARN
+    rows_src_only = doctor.check_warroom(state, claude_dirs=[cdir])
+    assert next(r for r in rows_src_only if "warroom_hook.py" in r["item"])["status"] == doctor.WARN
+    # 畸形 hooks.json（{"hooks": [1]}）不得拋 AttributeError，應判 WARN
+    plug_hooks = state / "claude-marketplace" / "plugins" / "omnikit" / "hooks" / "hooks.json"
+    orig_txt = plug_hooks.read_text(encoding="utf-8")
+    plug_hooks.write_text('{"hooks": [1]}', encoding="utf-8")
+    rows_bad = doctor.check_warroom(state, claude_dirs=[cdir])
+    assert next(r for r in rows_bad if "warroom_hook.py" in r["item"])["status"] == doctor.WARN
+    plug_hooks.write_text(orig_txt, encoding="utf-8")
+    # 在 Claude 設定目錄實際啟用薄 plugin 後判 OK
+    (cdir / "settings.json").write_text(json.dumps({"enabledPlugins": {sync.PLUGIN_ID: True}}), encoding="utf-8")
+    rows_installed = doctor.check_warroom(state, claude_dirs=[cdir])
+    assert next(r for r in rows_installed if "warroom_hook.py" in r["item"])["status"] == doctor.OK
 
 
 # ---------------- R1 跨家審查（Kai GPT-6.2-Sol high）5 P1 + 7 P2 防回歸測試 ----------------
@@ -928,3 +940,213 @@ def test_r1_p2_7_antigravity_terms_attribution_is_explicit():
     pt = (ROOT / "data" / "rules" / "provider-terms.md").read_text(encoding="utf-8")
     assert "https://antigravity.google/terms" in dp and "第 6 條" in dp and "OmniKit 自訂" in dp
     assert "https://antigravity.google/terms" in pt and "第 6 條" in pt and "OmniKit 自訂" in pt
+
+
+# ---------------- R2 跨家複審（Kai GPT-6.2-Sol high）3 P1 + 6 P2 防回歸測試 ----------------
+
+def test_r2_p1_1_invalid_sidecar_thread_id_type_blocks_overwrite_and_pauses_gc(tmp_path: Path):
+    """R2 P1-1：mainlines.P.thread_id 改成 [] 時視為 sidecar 損毀，拒絕覆寫原檔並暫停 GC 提案。"""
+    state = tmp_path / "state"
+    (state / "cockpit").mkdir(parents=True)
+    snap = {
+        "schema_version": 2, "generated_at": iso(NOW), "overview_generated_at": iso(NOW),
+        "projects": [{"id": "P", "name": "P", "path": str(tmp_path)}],
+        "attention_queue": [], "running_threads": [], "sick_threads": [], "pin_drift": [],
+        "gc_proposals": [{"kind": "gc_proposal", "project_id": "P", "thread_id": "m1", "artifacts_verified": False}],
+        "gc_summary": {"excluded_mainlines": 0, "checked": 1, "executed": False},
+    }
+    (state / "cockpit" / "snapshot.json").write_text(json.dumps(snap), encoding="utf-8")
+    sidecar = state / "cockpit" / "threads.json"
+    corrupt_doc = json.dumps({"version": 1, "mainlines": {"P": {"thread_id": []}}})
+    sidecar.write_text(corrupt_doc, encoding="utf-8")
+    kit_cmd = [sys.executable, "-X", "utf8", str(SCRIPTS / "kit.py"), "--state-dir", str(state)]
+    env = {**os.environ, "PYTHONUTF8": "1", "OMNIKIT_STATE_DIR": str(state)}
+    r_reg = subprocess.run(check=False, args=[*kit_cmd, "next", "--register-mainline", "P", "q1"],
+                           capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+    assert r_reg.returncode == 2 and sidecar.read_text(encoding="utf-8") == corrupt_doc
+    r_gc = subprocess.run(check=False, args=[*kit_cmd, "next", "--gc-dry-run", "--json"],
+                          capture_output=True, text=True, encoding="utf-8", env=env, timeout=120)
+    assert r_gc.returncode == 0
+    view = json.loads(r_gc.stdout)
+    assert view["gc_proposals"] == [] and view["gc_summary"]["paused"] is True
+
+
+def test_r2_p1_2_gc_strict_log_real_git_commit_and_live_done_recheck(short_tmp: Path):
+    """R2 P1-2：別條對話 note 含目標 ID 不算 log 命中；假 commit deadbee 不算交付；移走 .done 後重讀快照即時翻紅。"""
+    import kit
+
+    state = short_tmp / "st"
+    repo = _project(state, short_tmp, "GProj")
+    head_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    done_file = repo / "task.done"
+    done_file.write_text("ok\n", encoding="utf-8")
+
+    # 1. 別條對話的 note 提到 target-1，絕不算 target-1 的委派紀錄；commit deadbee 不在 repo 裡，絕不算交付
+    log_path = state / "dispatch" / "log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(
+        json.dumps({"ts": iso(NOW - timedelta(minutes=5)), "project": "GProj", "instance": "claudeAgent",
+                    "thread_id": "other-thread", "note": "mentions target-1 in free text"}) + "\n",
+        encoding="utf-8",
+    )
+    raw = [_thread("target-1", "completed", openPullRequestCount=0)]
+    info_fake = collector.probe_t3_threads(
+        repo, t3_runner=lambda _p: raw,
+        t3_show_runner=lambda _t: f"【完成待收尾】commit deadbee 已寫 {done_file.name}",
+    )
+    gc_fake = threads_gov.evaluate_gc_dry_run([{"id": "GProj", "name": "GProj", "t3": info_fake}], set(), now=NOW, log_path=log_path)
+    assert len(gc_fake["proposals"]) == 1
+    assert gc_fake["proposals"][0]["artifacts"] == {"log_entry": False, "deliverable": False, "done_marker": True}
+    assert gc_fake["proposals"][0]["artifacts_verified"] is False
+
+    # 2. 補齊真實 HEAD commit、精確 thread_id log 與真實 .done → 產出 snapshots 時為 True；移走 .done 後 kit next 立刻翻 False
+    log_path.write_text(
+        json.dumps({"ts": iso(NOW - timedelta(minutes=5)), "project": "GProj", "instance": "claudeAgent",
+                    "thread_id": "target-1"}) + "\n",
+        encoding="utf-8",
+    )
+    ov = collector.collect_overview(
+        state, now=NOW, default_repo_root=None,
+        t3_runner=lambda _p: raw,
+        t3_show_runner=lambda _t: f"【完成待收尾】commit {head_sha} 完成，{done_file.name}",
+    )
+    collector.write_snapshot(state, ov)
+    v1 = kit.next_view(state)
+    assert len(v1["gc_proposals"]) == 1 and v1["gc_proposals"][0]["artifacts_verified"] is True
+
+    done_file.unlink()
+    v2 = kit.next_view(state)
+    assert len(v2["gc_proposals"]) == 1 and v2["gc_proposals"][0]["artifacts_verified"] is False
+    assert v2["gc_proposals"][0]["artifacts"]["done_marker"] is False
+
+
+def test_r2_p1_4_and_p2_4_ctrl_chars_and_encoded_newlines_in_all_segments():
+    """R2 P1-4 與 P2-4：首尾控制字元、任意路徑段 %0A 解碼換行皆一律拒絕。"""
+    for bad in (
+        "\nhttp://localhost/t\r",
+        "\thttp://127.0.0.1:3773/t",
+        "t3-thread://v2/env%0A/abc",
+        "t3-thread://v2/env%0D/abc",
+        "http://localhost/a%0Ab",
+        "https://app.t3.codes/threads/env%0A/abc",
+    ):
+        assert collector.safe_open_url(bad) is None, bad
+    for bad_id in (
+        "https://app.t3.codes/threads/env%0A/abc",
+        "t3-thread://v2/env%0A/abc",
+        "\nt3-thread://v2/env/abc\r",
+    ):
+        assert threads_gov.extract_thread_id(bad_id) == "", bad_id
+
+
+def test_r2_p2_1_small_remaining_budget_not_inflated(tmp_path: Path, monkeypatch):
+    """R2 P2-1：剩餘預算 0.05s 時，排程與 _default_t3_show 皆遵守 0.05s，不抬高成 0.2s。"""
+    seen_default: list[float] = []
+    monkeypatch.setattr(collector, "_find_t3_cli", lambda: "t3")
+    monkeypatch.setattr(collector, "_run_cmd", lambda _cmd, timeout=10: (seen_default.append(timeout) or (0, '{"messages":[]}', "")))
+    assert collector._default_t3_show("t1", timeout=0.05) is None
+    assert seen_default == [0.05]
+
+    seen_probe: list[float] = []
+
+    def show(_tid: str, timeout: float = 6.0) -> str:
+        seen_probe.append(timeout)
+        return "【進行中】ok"
+
+    collector.probe_t3_threads(tmp_path, t3_runner=lambda _p: [_thread("t1", "completed")],
+                               t3_show_runner=show, tag_budget={"remaining": 0.05})
+    assert seen_probe == [0.05]
+
+
+def test_r2_p2_2_lineage_subagent_vs_mcp_and_fork(short_tmp: Path):
+    """R2 P2-2：獨立 mcp 對話與 fork 不是子單；巢狀 lineage subagent 是子單且能接管主連結。"""
+    state = short_tmp / "s"
+    _project(state, short_tmp, "NonSub", main_thread="m1")
+    _project(state, short_tmp, "NestedSub", main_thread="m2")
+    threads = {
+        "NonSub": [
+            _thread("m1", "idle", updated=NOW - timedelta(minutes=5)),
+            _thread("mcp-top", "waiting", updated=NOW - timedelta(hours=4), creationSource="mcp"),
+            _thread("fork-1", "waiting", updated=NOW - timedelta(hours=3), parentThreadId="m1", relationshipToParent="fork"),
+        ],
+        "NestedSub": [
+            _thread("m2", "idle", updated=NOW - timedelta(minutes=5)),
+            _thread("sub-lin", "waiting", updated=NOW - timedelta(hours=2),
+                    lineage={"parentThreadId": "m2", "relationship": "subagent"}),
+        ],
+    }
+    replies = {"m1": "【進行中】", "m2": "【進行中】"}
+    ov = collector.collect_overview(state, now=NOW, default_repo_root=None,
+                                    t3_runner=lambda p: threads.get(p.name, []), t3_show_runner=replies.get)
+    by = {p["id"]: p for p in ov["projects"]}
+    ns_by = {t["thread_id"]: t for t in by["NonSub"]["t3"]["threads"]}
+    assert ns_by["mcp-top"]["is_subagent"] is False and ns_by["fork-1"]["is_subagent"] is False
+    assert by["NonSub"]["primary_t3_url"].endswith("/m1") and by["NonSub"]["primary_t3_reason"] == "mainline"
+    sub_by = {t["thread_id"]: t for t in by["NestedSub"]["t3"]["threads"]}
+    assert sub_by["sub-lin"]["is_subagent"] is True
+    assert by["NestedSub"]["primary_t3_url"].endswith("/sub-lin") and by["NestedSub"]["primary_t3_reason"] == "waiting_thread"
+
+
+def test_r2_p2_5_kit_next_checks_model_bucket_for_paused_opus(tmp_path: Path):
+    """R2 P2-5：Antigravity Gemini 0%、Opus (3p) 80% 且帳號 paused 時，kit next 對 Opus 對話保留 known_available。"""
+    import account_pool
+    import kit
+
+    state = tmp_path / "state"
+    (state / "cockpit").mkdir(parents=True)
+    account_pool.set_paused(state, "antigravity_ryan", True, "手動暫停", now=NOW)
+    doc = account_pool.load_state(state)
+    doc["accounts"]["antigravity_ryan"]["quota"] = {
+        "source": "agy_usage",
+        "fetched_at": iso(datetime.now(UTC) - timedelta(minutes=5)),
+        "stale": False,
+        "buckets": {
+            "gemini": {"weekly_remaining_pct": 0.0, "five_hour_remaining_pct": 0.0},
+            "3p": {"weekly_remaining_pct": 80.0, "five_hour_remaining_pct": 80.0},
+        },
+    }
+    account_pool.save_state(state, doc)
+    snap = {
+        "schema_version": 2, "generated_at": iso(NOW), "overview_generated_at": iso(NOW),
+        "projects": [{"id": "P", "name": "P", "path": str(tmp_path)}],
+        "attention_queue": [{
+            "kind": "needs_me", "project_id": "P", "project_name": "P", "thread_id": "opus-th",
+            "title": "Opus 任務", "is_mainline": False, "status_tag": "【等你決定】", "reason": "waiting",
+            "provider_instance_id": "antigravity_ryan", "model": "claude-opus-5-5",
+            "updated_at": iso(NOW), "open_url": None,
+        }],
+        "running_threads": [], "sick_threads": [], "pin_drift": [], "gc_proposals": [], "gc_summary": {},
+    }
+    (state / "cockpit" / "snapshot.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+    view = kit.next_view(state)
+    q = view["items"][0]["quota"]
+    assert q["quota_state"] == "known_available" and q["blocked_code"] == "paused" and q["dispatch_allowed"] is False
+
+
+def test_r2_new_p2_collect_overview_preserves_fresh_runtime_projects(short_tmp: Path, monkeypatch):
+    """R2 新增 P2：舊快照 runtime 逾 6 分鐘時，collect_overview 掃出新 runtime.projects 並寫回快照後不得遺失。"""
+    from engine.cockpit import probes
+
+    state = short_tmp / "st"
+    _project(state, short_tmp, "RtProj")
+    stale_rt = {"generated_at": iso(NOW - timedelta(minutes=6)), "projects": {"RtProj": {"services": [], "v": "old"}}}
+    collector.write_snapshot(state, runtime=stale_rt)
+
+    scan_calls = 0
+
+    def fake_scan(sdir, **_kw):
+        nonlocal scan_calls
+        scan_calls += 1
+        return {"generated_at": iso(NOW), "generated_local": "now",
+                "projects": {"RtProj": {"services": [{"id": "web", "level": "ok"}], "v": "fresh"}}}
+
+    monkeypatch.setattr(probes, "scan_all", fake_scan)
+    ov = collector.collect_overview(state, now=NOW, default_repo_root=None, t3_runner=lambda _p: [])
+    collector.write_snapshot(state, ov)
+    saved = json.loads((state / "cockpit" / "snapshot.json").read_text(encoding="utf-8"))
+    assert scan_calls == 1
+    assert saved["runtime"]["projects"]["RtProj"]["v"] == "fresh"
+    # 緊接著下一輪 latest_runtime 應直接命中快取，不再重掃
+    cached = collector.latest_runtime(state, now=NOW + timedelta(seconds=10), default_repo_root=None)
+    assert scan_calls == 1 and cached["projects"]["RtProj"]["v"] == "fresh"

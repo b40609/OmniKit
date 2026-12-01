@@ -33,8 +33,12 @@ class SidecarReadError(RuntimeError):
     """threads.json 存在但無法讀取或結構損毀時拋出，避免靜默覆寫原檔或在主線不明時產出 GC 提案。"""
 
 
+def _has_ctrl_or_ws(text: str) -> bool:
+    return any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in text)
+
+
 def _valid_thread_id(cand: str) -> bool:
-    if not cand or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in cand):
+    if not cand or _has_ctrl_or_ws(cand):
         return False
     return bool(THREAD_ID_RE.fullmatch(cand))
 
@@ -87,6 +91,10 @@ def extract_thread_id(link: str | None) -> str:
         return ""
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         return ""
+    # 嚴格檢查整條 URI 解碼後的 path/query/fragment，拒絕任何路徑段中的編碼換行（如 env%0A）或控制字元
+    for decoded in (unquote(parsed.path), unquote(parsed.query), unquote(parsed.fragment)):
+        if "\\" in decoded or _has_ctrl_or_ws(decoded):
+            return ""
     scheme = parsed.scheme.lower()
     raw_path_parts = [p for p in parsed.path.split("/") if p]
     if scheme in ("http", "https"):
@@ -98,6 +106,8 @@ def extract_thread_id(link: str | None) -> str:
         if scheme == "http" and host not in _ALLOWED_HTTP_HOSTS:
             return ""
         parts = [unquote(p) for p in raw_path_parts]
+        if any(not p or p in (".", "..") or _has_ctrl_or_ws(p) for p in parts):
+            return ""
         if "threads" not in parts:
             return ""
         idx = parts.index("threads")
@@ -107,7 +117,7 @@ def extract_thread_id(link: str | None) -> str:
         if not parsed.netloc or not _T3_URI_NETLOC_RE.fullmatch(parsed.netloc) or not raw_path_parts:
             return ""
         parts = [unquote(p) for p in raw_path_parts]
-        if any(p in (".", "..") for p in parts):
+        if any(not p or p in (".", "..") or _has_ctrl_or_ws(p) for p in parts):
             return ""
         cand = parts[-1]
     else:
@@ -149,6 +159,9 @@ def load_sidecar_status(state_dir: Path) -> tuple[dict[str, Any], str | None]:
     for k, v in raw_mainlines.items():
         if not isinstance(v, dict):
             return empty, f"threads.json 項目 {k!r} 結構錯誤"
+        raw_tid = v.get("thread_id")
+        if not isinstance(raw_tid, str) or not extract_thread_id(raw_tid):
+            return empty, f"threads.json 項目 {k!r} 的 thread_id 無效（應為合法字串，實際為 {type(raw_tid).__name__}）"
         cleaned[str(k)] = v
     return {"version": SIDECAR_VERSION, "mainlines": cleaned}, None
 
@@ -274,23 +287,25 @@ def _read_log_lines(log_path: Path | None) -> list[dict[str, Any]]:
 
 
 def _log_hit(th: dict[str, Any], _project_id: str, log_rows: list[dict[str, Any]]) -> bool:
-    """嚴格以 thread_id 核對委派紀錄（絕不拿同專案其他對話紀錄充數）。"""
+    """嚴格以本條對話的結構化 thread_id 識別欄位核對委派紀錄（絕不掃 note/summary 等自由文字，避免別條對話的備註誤背書）。"""
     tid = str(th.get("thread_id") or "").strip()
     if not tid:
         return False
-    id_fields = ("thread_id", "child_thread_id", "t3_thread_id", "work_id")
-    text_fields = ("thread_link", "link", "note", "summary", "brief_id", "deliverable", "deliverables")
-    pat = re.compile(rf"(?<![\w:.\-]){re.escape(tid)}(?![\w:.\-])")
+    explicit_id_fields = ("thread_id", "child_thread_id", "t3_thread_id")
+    link_fields = ("thread_link", "link")
     for r in log_rows:
-        for k in id_fields:
-            v = r.get(k)
-            if isinstance(v, str) and v.strip() == tid:
+        explicit_vals = [r.get(k).strip() for k in explicit_id_fields if isinstance(r.get(k), str) and r.get(k).strip()]
+        if explicit_vals:
+            if tid in explicit_vals:
                 return True
-        for k in text_fields:
-            v = r.get(k)
-            if isinstance(v, str) and pat.search(v):
-                return True
-            if isinstance(v, list) and any(isinstance(x, str) and pat.search(x) for x in v):
+            # 該筆紀錄已明確屬於其他對話 ID，絕不拿它的備註或其他欄位替本條對話背書
+            continue
+        wid = r.get("work_id")
+        if isinstance(wid, str) and wid.strip() == tid:
+            return True
+        for lk in link_fields:
+            lv = r.get(lk)
+            if isinstance(lv, str) and extract_thread_id(lv) == tid:
                 return True
     return False
 
@@ -309,6 +324,54 @@ def _verify_done_artifact(th: dict[str, Any]) -> bool:
         except OSError:
             return False
     return bool(th.get("done_marker"))
+
+
+def _artifact_missing_reasons(log_ok: bool, deliver_ok: bool, done_ok: bool) -> list[str]:
+    return [name for ok, name in (
+        (log_ok, "log.jsonl 找不到這條對話（thread_id）的委派紀錄"),
+        (deliver_ok, "最後一則回覆沒有可重查的實際交付（存在檔案、已驗證 commit 或 PR URL）"),
+        (done_ok, "找不到已驗證存在的 .done 完成標記檔"),
+    ) if not ok]
+
+
+def recheck_proposal_artifacts(prop: dict[str, Any], *, thread_entry: dict[str, Any] | None = None,
+                               log_rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """讀取既有快照的 GC 提案時，實時重驗磁碟 .done 檔、本地交付檔與最新 log.jsonl，避免快照快取掩蓋已移走的工件。"""
+    out = dict(prop)
+    arts = dict(out.get("artifacts") or {}) if isinstance(out.get("artifacts"), dict) else {}
+    if not arts:
+        return out
+    th = thread_entry or {}
+    tid = str(out.get("thread_id") or th.get("thread_id") or "")
+    done_path = str(out.get("done_marker_path") or th.get("done_marker_path") or "").strip()
+    deliver_ref = str(out.get("deliverable_ref") or th.get("deliverable_ref") or "").strip()
+
+    log_ok = bool(arts.get("log_entry"))
+    if log_rows is not None and tid:
+        log_ok = _log_hit({"thread_id": tid}, str(out.get("project_id") or ""), log_rows)
+
+    deliver_ok = bool(arts.get("deliverable"))
+    if deliver_ok and deliver_ref and not deliver_ref.startswith(("https://", "http://", "commit:")):
+        try:
+            deliver_ok = Path(deliver_ref).is_file()
+        except OSError:
+            deliver_ok = False
+
+    done_ok = bool(arts.get("done_marker"))
+    if done_path:
+        try:
+            done_ok = Path(done_path).is_file()
+        except OSError:
+            done_ok = False
+    elif done_ok:
+        # 沒有實體 .done 路徑佐證時，不可在重驗時宣稱磁碟 .done 存在
+        done_ok = False
+
+    missing = _artifact_missing_reasons(log_ok, deliver_ok, done_ok)
+    out["artifacts"] = {"log_entry": log_ok, "deliverable": deliver_ok, "done_marker": done_ok}
+    out["artifacts_verified"] = not missing
+    out["artifacts_reason"] = "；".join(missing) if missing else "三件套齊全"
+    return out
 
 
 def evaluate_gc_dry_run(projects: list[dict[str, Any]], mainline_ids: set[str], *, now: datetime | None = None,
@@ -350,9 +413,7 @@ def evaluate_gc_dry_run(projects: list[dict[str, Any]], mainline_ids: set[str], 
             log_ok = _log_hit(th, pid, log_rows)
             deliver_ok = bool(th.get("deliverable_hint"))
             done_ok = _verify_done_artifact(th)
-            missing = [name for ok, name in ((log_ok, "log.jsonl 找不到這條對話（thread_id）的委派紀錄"),
-                                             (deliver_ok, "最後一則回覆沒有可重查的實際交付（存在檔案、commit 或 PR）"),
-                                             (done_ok, "找不到已驗證存在的 .done 完成標記檔")) if not ok]
+            missing = _artifact_missing_reasons(log_ok, deliver_ok, done_ok)
             proposals.append({
                 "kind": "gc_proposal",
                 "project_id": pid, "project_name": p.get("name") or pid,
@@ -364,6 +425,8 @@ def evaluate_gc_dry_run(projects: list[dict[str, Any]], mainline_ids: set[str], 
                 "artifacts": {"log_entry": log_ok, "deliverable": deliver_ok, "done_marker": done_ok},
                 "artifacts_verified": not missing,
                 "artifacts_reason": "；".join(missing) if missing else "三件套齊全",
+                "done_marker_path": str(th.get("done_marker_path") or ""),
+                "deliverable_ref": str(th.get("deliverable_ref") or ""),
                 "action": "dry_run",
             })
     proposals.sort(key=lambda x: (not x["artifacts_verified"], x.get("updated_at") or ""))
