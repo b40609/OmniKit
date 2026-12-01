@@ -1284,11 +1284,11 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
     assert v["gc_proposals"][0]["artifacts_verified"] is False
 
-    # 3. R6/R15：前版 v11 快取（含 replacement blob 的 deliverable_hint=True）升級至 v12 後必失效重讀且 GC 判 False；
-    #    且即使強寫成 v12 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
+    # 3. R6/R16：前版 v12 快取（含 replacement blob 的 deliverable_hint=True）升級至 v13 後必失效重讀且 GC 判 False；
+    #    且即使強寫成 v13 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
     cache = state / "cockpit" / "thread-tags-cache.json"
     upd = iso(NOW - timedelta(hours=1))
-    for ver, expect_reads in ((11, 1), (12, 0)):
+    for ver, expect_reads in ((12, 1), (13, 0)):
         cache.write_text(json.dumps({
             "version": ver,
             "entries": {"t-br": {
@@ -1525,6 +1525,12 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
     pf_deliver.write_text("# x86\n", encoding="utf-8")
     for f in (fw_no_sp, fw_sp, pf_real, hash_real, apos_real, apos_rel, comma_real):
         f.write_text("ok\n", encoding="utf-8")
+    fw_colon_real = repo / "M1 驗收：real.done"
+    fw_colon_real.write_text("ok\n", encoding="utf-8")
+    cjk_sub_dir = repo / "報告"
+    cjk_sub_dir.mkdir(exist_ok=True)
+    cjk_sub_done = cjk_sub_dir / "ok_sub.done"
+    cjk_sub_done.write_text("ok\n", encoding="utf-8")
     for body_ok, tag in (
         (f"【完成待收尾】[交付]({ext_deliver_str}) {file_uri_done}", "fu"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) 見{file_uri_done}（已完成）", "fu-cjk"),
@@ -1538,6 +1544,11 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()}.", "trailing-period"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()}...", "trailing-ellipsis"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()}：已驗證", "fw-colon-after-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()}: verified", "ascii-colon-space-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {fw_colon_real.resolve()}", "mid-fw-colon-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) ok.done：已驗證", "rel-fw-colon-after-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) **ok.done**", "rel-bold-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) 報告/ok_sub.done", "rel-cjk-subdir-slash-real"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) **{done_file.resolve()}**", "bold-real"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) |{done_file.resolve()}|通過|", "md-table-real"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()}<br>通過", "html-br-real"),
@@ -1555,6 +1566,7 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         (f"【完成待收尾】[交付]({ext_deliver_str}) O'Brien.done", "apos-rel-real"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) 'O'Brien.done'", "apos-rel-squote-real"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) CI/CD 完成 ok.done", "slash-word-then-rel"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) 2026/12/01 進度 1/2 完成 ok.done", "date-fraction-then-rel"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) 1 / 2 完成 A: ok.done", "math-slash-and-label-rel"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) {comma_real.resolve()}", "comma-inside-real"),
         (f'【完成待收尾】[交付]({ext_deliver_str}#L1-L2) "{hash_real.resolve()}"', "dquote-and-deliver-frag"),
@@ -1614,9 +1626,29 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         (f"{apos_fake}...", "r14-d3-ellipsis"),
         (f"1{(repo / 'missing final.done').resolve()}", "r14-d4-digit-glued"),
         (f"1{ext_done_str}", "r14-d4-digit-glued-ext"),
+        (f"１{ext_done_str}", "r15-fw-digit-glued-ext"),
         (f"1{file_uri_done}", "r14-d4-digit-glued-file"),
+        (f"１{file_uri_done}", "r15-fw-digit-glued-file"),
         ("1../missing.done final.done", "r14-d4-digit-glued-parent"),
         ("1C:missing.done final.done", "r14-d4-digit-glued-win-rel"),
+        ("1/tmp/foo/missing final.done", "r15-b1-posix-digit-glued"),
+        ("1/missing.done final.done", "r15-b1-posix-digit-glued-short"),
+        (r"1\missing.done final.done", "r15-b1-bslash-digit-glued"),
+        (r"見\missing.done final.done", "r15-b1-bslash-cjk-glued"),
+        (r"~\missing final.done", "r15-b1-bslash-tilde-glued"),
+        ("->/missing final.done", "r15-b1-slash-arrow-glued"),
+        ("~/missing final.done", "r15-b1-slash-tilde-glued"),
+        (r"報告\missing final.done", "r15-b1-cjk-subdir-bslash-multi"),
+        ("報告/missing.done final.done", "r15-b1-cjk-subdir-slash-multi"),
+        (f"{(repo / 'M1 驗收：final.done').resolve()}", "r15-b3-mid-fw-colon"),
+        (f"{(repo / 'M1 驗收！final.done').resolve()}", "r15-b3-mid-fw-bang"),
+        (f"{(repo / 'M1 驗收？final.done').resolve()}", "r15-b3-mid-fw-qmark"),
+        (f"{repo.resolve()}\\M1*final.done", "r15-b3-mid-star"),
+        (f"{repo.resolve()}\\M1|final.done", "r15-b3-mid-pipe"),
+        (f"{repo.resolve()}\\M1<final.done", "r15-b3-mid-lt"),
+        (f"{repo.resolve()}\\M1>final.done", "r15-b3-mid-gt"),
+        ("M1：final.done", "r15-b3-rel-fw-colon"),
+        (f"{done_file.resolve()}:missing.done", "r15-ntfs-ads-fake"),
         (f"{done_file.resolve()}.bak", "ext-bak-abs"),
         (f"{done_file.resolve()}..bak", "ext-double-dot-bak-abs"),
         (f"{done_file.resolve()}.2026", "ext-num-abs"),
@@ -1667,23 +1699,31 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         )
         assert gc_bx["proposals"][0]["artifacts_verified"] is False, tag
 
-    # 5. 線性效能防回歸：16KB 密集路徑起點 + .done.bak 必須在線性時間內完成（杜絕平方回溯）
+    # 5. 線性效能防回歸（B2）：16KB k:a、64KB 連續空白、32KB 全形空白、128KB 連續字母、32KB 未閉合 ]( 皆必須在線性時間內完成
     import time as _time
-    stress_line = ("k:a " * 4000) + f"{done_file.resolve()}.bak"
-    t0 = _time.perf_counter()
-    assert collector._find_existing_done_marker(stress_line, ext_repo) == ""
-    assert (_time.perf_counter() - t0) < 0.5
+    for perf_tag, stress_line in (
+        ("k-a", ("k:a " * 4000) + f"{done_file.resolve()}.bak"),
+        ("spaces-64k", f"{repo.resolve()}\\x" + (" " * 65536) + "y.done"),
+        ("ideog-spaces-32k", f"{repo.resolve()}\\x" + ("\u3000" * 32768) + "y.done"),
+        ("ascii-128k", ("a" * 131072) + " x.done"),
+        ("unclosed-md-32k", ("](" * 32768) + "a) x.done"),
+        ("deep-slash-64k", ("a/" * 32768) + "x.done"),
+        ("deep-slash-16k", ("a/" * 8192) + "x.done"),
+    ):
+        t0 = _time.perf_counter()
+        assert collector._find_existing_done_marker(stress_line, ext_repo) == "", perf_tag
+        assert (_time.perf_counter() - t0) < 0.5, perf_tag
 
-    # 6. 快取升版 v11 -> v12：舊版快取（錯誤將 ok.done#missing.done 記成 True）必須僅重讀一次並覆寫為 v12 且維持 False
-    stale_cache = state / "cockpit" / "cache-v11-upgrade.json"
+    # 6. 快取升版 v12 -> v13：舊版快取（錯誤將 ok.done#missing.done 記成 True）必須僅重讀一次並覆寫為 v13 且維持 False
+    stale_cache = state / "cockpit" / "cache-v12-upgrade.json"
     stale_cache.parent.mkdir(parents=True, exist_ok=True)
     stale_cache.write_text(
         json.dumps(
             {
-                "version": 11,
+                "version": 12,
                 "entries": {
                     "t-win": {
-                        "v": 11,
+                        "v": 12,
                         "updated_at": raw[0]["updatedAt"],
                         "status_tag": "【完成待收尾】",
                         "deliverable_hint": True,
@@ -1704,10 +1744,10 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         show_calls["n"] += 1
         return f"【完成待收尾】[交付]({ext_deliver_str}) {hash_fake}"
 
-    info_v12_a = collector.probe_t3_threads(ext_repo, t3_runner=lambda _p: raw, t3_show_runner=_show_once, tag_cache=stale_cache)
-    info_v12_b = collector.probe_t3_threads(ext_repo, t3_runner=lambda _p: raw, t3_show_runner=_show_once, tag_cache=stale_cache)
+    info_v13_a = collector.probe_t3_threads(ext_repo, t3_runner=lambda _p: raw, t3_show_runner=_show_once, tag_cache=stale_cache)
+    info_v13_b = collector.probe_t3_threads(ext_repo, t3_runner=lambda _p: raw, t3_show_runner=_show_once, tag_cache=stale_cache)
     assert show_calls["n"] == 1
-    assert info_v12_a["threads"][0]["done_marker"] is False
-    assert info_v12_b["threads"][0]["done_marker"] is False
+    assert info_v13_a["threads"][0]["done_marker"] is False
+    assert info_v13_b["threads"][0]["done_marker"] is False
     saved_doc = json.loads(stale_cache.read_text(encoding="utf-8"))
-    assert saved_doc["version"] == collector.TAG_CACHE_VERSION == 12
+    assert saved_doc["version"] == collector.TAG_CACHE_VERSION == 13

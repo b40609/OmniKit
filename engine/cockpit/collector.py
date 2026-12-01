@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 12  # v12 起改用零回溯 O(N) 確定性詞法掃描器：封殺短前綴回退、全形冒號/表格線/HTML/省略號與黏著前綴外洩，並消除平方效能風險
+TAG_CACHE_VERSION = 13  # v13 起全鏈路嚴格 O(N)（預索引 URI + 連續空白單次跳躍）、跨平台封鎖黏著 / 與 \ 前綴，且路徑中段 ：！？*|<> 僅於 .done 後斷開防 fail-open
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1034,23 +1034,16 @@ _FORGE_DELIVERABLE_URL_RE = re.compile(
     r"https://(?:github\.com|gitlab\.com)/[\w.-]+/[\w.-]+/(?:pull/\d+|merge_requests/\d+|commit/[0-9a-f]{7,40}|releases/tag/[^\s)\]]+)",
     re.IGNORECASE,
 )
-# 顯式定界路徑：Markdown 連結（允許一層平衡括號如 Program Files (x86)）、反引號、雙引號（限 .done 路徑且不含中文斷句標點）、尖括號（限 .done 路徑）
-_MD_LINK_RE = re.compile(r"\]\((?:<([^>\r\n]+)>|((?:[^()\r\n]|\([^()\r\n]*\))+))\)")
+# 顯式定界路徑：Markdown 連結（O(N) 單向掃描）、反引號、雙引號（限 .done 路徑且不含中文斷句標點）、尖括號（限 .done 路徑）
 _BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]+)`")
 _DQUOTE_SPAN_RE = re.compile(r'"([^\s"\r\n][^"\r\n，。；、：]*\.done)"', re.IGNORECASE)
 _ANGLE_SPAN_RE = re.compile(r"<([^\s<>\r\n][^<>\r\n]*\.done)>", re.IGNORECASE)
-# 確定性 O(N) 裸路徑詞法掃描器（單向消費、零回溯：每段起點一旦命中必整段抹除，絕不回退較短前綴或外洩尾段）
-_START_WIN_EXT_RE = re.compile(r"\\\\\?\\[A-Za-z]:[\\/]")
-_START_FILE_LOCAL_RE = re.compile(r"file://(?:localhost)?/", re.IGNORECASE)
-_START_URI_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://")
-_START_WIN_ABS_RE = re.compile(r"[A-Za-z]:[\\/]")
-_START_WIN_REL_RE = re.compile(r"[A-Za-z]:(?![\\/\s])")
-_START_DOT_REL_RE = re.compile(r"\.[\\/]")
-_START_PARENT_REL_RE = re.compile(r"\.\.[\\/]")
-_HARD_STOP_CHARS = frozenset("\r\n`\"<>|，。；、：！？*")
+# 確定性 O(N) 裸路徑詞法掃描器（預索引 URI + 單向消費、零回溯：每段起點一旦命中必整段抹除，絕不回退較短前綴或外洩尾段）
+# 硬停字元收斂為換行、反引號、雙引號與中文句間斷句標點（：！？*|<> 皆移至 .done 後才斷開，杜絕路徑中段截斷外洩）
+_HARD_STOP_CHARS = frozenset("\r\n`\"，。；、")
 _URI_STOP_CHARS = frozenset(" \t\r\n)\"`'<>|，。；、：！？（）「」『』【】*")
-_DONE_AFTER_STOP_CHARS = frozenset(")]}>([{,;:'\"!*，。；、：！？（）「」『』【】|<")
-_PUNCT_AFTER_DOT_OR_Q = frozenset(" \t\r\n,;:)]}>\"'`，。；、：！？（）「」『』【】|<*")
+_DONE_AFTER_STOP_CHARS = frozenset(")]}>([{,;'\"!*，。；、：！？（）「」『』【】|<>")
+_PUNCT_AFTER_DOT_OR_Q = frozenset(" \t\r\n,;:)]}>\"'`，。；、：！？（）「」『』【】|<>*")
 _POSIX_LB_CHARS = frozenset(" \t\r\n([<\"'=：，。；、！？（【「『'|*")
 _SCHEME_PREV_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+.-")
 _WIN_PREV_FORBID = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_\\/.?")
@@ -1059,12 +1052,13 @@ _BRACKET_OPEN_TO_CLOSE: dict[str, str] = {
 }
 _BRACKET_CLOSE_TO_OPEN: dict[str, str] = {v: k for k, v in _BRACKET_OPEN_TO_CLOSE.items()}
 _OUTER_CLOSE_FOLLOW_CHARS = frozenset(" \t\r\n,;:.!?)]}）】」』`\"<>|，。；、：！？*")
-# 純相對 token 切分：每個切分字元皆在上方掃描器的硬停邊界內，保留括號與撇號避免把 report（v2）.done 或 missing(1)final.done 切碎
-_RAW_TOKEN_SPLIT_RE = re.compile(r"[\s,;|<>\"`*，。；、：！？]+")
+_WORD_SEP_CHARS = frozenset(" \t\r\n,;|<>\"'`，。；、()[]{}（）【】「」『』")
+# 純相對 token 切分：保留括號、撇號與 ：！？*，避免把 M1：final.done、report（v2）.done、O'Brien.done 或 missing(1)final.done 切碎
+_RAW_TOKEN_SPLIT_RE = re.compile(r"[\s,;|<>\"`，。；、]+")
 _OUTER_DELIM_PAIRS: tuple[tuple[str, str], ...] = (
-    ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ("{", "}"), ("「", "」"), ("『", "』"), ("'", "'"),
+    ("(", ")"), ("（", "）"), ("[", "]"), ("【", "】"), ("{", "}"), ("「", "」"), ("『", "』"), ("'", "'"), ("*", "*"),
 )
-_DONE_FOLLOWED_BY_OPEN_RE = re.compile(r"^(.+?\.done)([(\[（【「『].*)$", re.IGNORECASE)
+_DONE_FOLLOWED_BY_OPEN_RE = re.compile(r"^(.+?\.done)([(\[（【「『：！？*].*)$", re.IGNORECASE)
 _INNER_BRACKET_DONE_RE = re.compile(
     r"[(\[（【「『]([^()\[\]（）【】「」『』]+?\.done)[)\]）】」』]",
     re.IGNORECASE,
@@ -1147,11 +1141,13 @@ def _resolve_local_file(
             return None
         cand = Path(path_str)
         try:
+            if len(path_str) > 32767 or not cand.is_file():
+                return None
             resolved = cand.resolve()
             return resolved if resolved.is_file() else None
-        except OSError:
+        except (OSError, ValueError):
             return None
-    if "://" in target:
+    if "://" in target or len(target) > 32767:
         return None
     # 辨識 Windows 合法擴展長路徑前綴 \\?\<Drive>:\（避免把前綴內的 ? 當成 query 截斷；\\?\UNC\ 仍拒絕）
     if os.name == "nt" and target.startswith("\\\\?\\") and _WIN_ABS_PATH_RE.match(target[4:]):
@@ -1162,10 +1158,13 @@ def _resolve_local_file(
                 ext_cands.append(f"\\\\?\\{tail}")
         for clean_ext in ext_cands:
             try:
-                resolved = Path(clean_ext).resolve()
+                p_ext = Path(clean_ext)
+                if not p_ext.is_file():
+                    continue
+                resolved = p_ext.resolve()
                 if resolved.is_file():
                     return resolved
-            except OSError:
+            except (OSError, ValueError):
                 continue
         return None
     cands = [target]
@@ -1178,10 +1177,13 @@ def _resolve_local_file(
             continue
         if _is_strict_abs_path(clean):
             try:
-                resolved = Path(clean).resolve()
+                p_abs = Path(clean)
+                if not p_abs.is_file():
+                    continue
+                resolved = p_abs.resolve()
                 if resolved.is_file():
                     return resolved
-            except OSError:
+            except (OSError, ValueError):
                 continue
             continue
         # 純專案相對路徑：嚴格拒絕根相對前綴（Windows 的 /foo、\foo）與任何磁碟機前綴，一律限制在 project_path 內
@@ -1194,10 +1196,13 @@ def _resolve_local_file(
             continue
         try:
             proj_root = project_path.resolve()
-            cand = (proj_root / p_rel).resolve()
+            raw_cand = proj_root / p_rel
+            if not raw_cand.is_file():
+                continue
+            cand = raw_cand.resolve()
             if cand.is_relative_to(proj_root) and cand.is_file():
                 return cand
-        except OSError:
+        except (OSError, ValueError):
             continue
     return None
 
@@ -1234,16 +1239,77 @@ def _verify_deliverable_ref(deliver_ref: str, project_path: Path | None = None) 
     return _is_existing_abs_file(ref)
 
 
-def _iter_md_link_targets(body: str) -> Iterator[str]:
-    for m in _MD_LINK_RE.finditer(body):
-        raw = (m.group(1) or m.group(2) or "").strip()
-        if not raw:
+def _extract_and_strip_md_links(text: str) -> tuple[list[str], str]:
+    """嚴格 O(N) 單向掃描 Markdown 連結 `](...)`（支援尖括號 `<...>` 與一層平衡括號如 `Program Files (x86)`），
+    回傳 (targets, stripped_text)，杜絕大量未閉合 `](` 觸發平方回溯。"""
+    if "](" not in text or ")" not in text:
+        return [], text
+    n = len(text)
+    targets: list[str] = []
+    out: list[str] = []
+    has_gt = ">" in text
+    pos = 0
+    while pos < n:
+        idx = text.find("](", pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        start = idx + 2
+        if start < n and text[start] == "<":
+            if has_gt:
+                gt = text.find(">", start + 1)
+                if gt == -1:
+                    has_gt = False
+                elif gt + 1 < n and text[gt + 1] == ")":
+                    seg = text[start + 1 : gt]
+                    if "\r" not in seg and "\n" not in seg:
+                        raw = seg.strip()
+                        if raw:
+                            targets.append(raw)
+                        out.append(text[pos:idx])
+                        out.append(" ")
+                        pos = gt + 2
+                        continue
+            out.append(text[pos : idx + 2])
+            pos = idx + 2
             continue
-        # 若為一般 markdown link 末尾附帶可選 title（如 `path "title"`），只剝除引號標題
-        if m.group(1) is None:
+        j = start
+        depth = 0
+        closed = -1
+        while j < n:
+            ch = text[j]
+            if ch in "\r\n":
+                break
+            if ch == "(":
+                if depth >= 1:
+                    break
+                depth += 1
+            elif ch == ")":
+                if depth == 0:
+                    closed = j
+                    break
+                depth -= 1
+            elif ch == "]" and j + 1 < n and text[j + 1] == "(":
+                break
+            j += 1
+        if closed != -1:
+            raw = text[start:closed].strip()
             raw = re.sub(r'\s+"[^"]*"\s*$', "", raw).strip()
-        if raw:
-            yield raw
+            if raw:
+                targets.append(raw)
+            out.append(text[pos:idx])
+            out.append(" ")
+            pos = closed + 1
+        else:
+            adv = max(idx + 2, j)
+            out.append(text[pos:adv])
+            pos = adv
+    return targets, "".join(out)
+
+
+def _iter_md_link_targets(body: str) -> Iterator[str]:
+    targets, _ = _extract_and_strip_md_links(body)
+    yield from targets
 
 
 def _find_deliverable(body: str, project_path: Path | None = None) -> tuple[bool, str]:
@@ -1313,45 +1379,92 @@ def _is_posix_lb(line: str, idx: int) -> bool:
     return False
 
 
-def _match_bare_start(line: str, idx: int) -> tuple[str, int] | None:
-    """在游標 idx 辨識裸路徑／URI 起點，回傳 (kind, prefix_end)；未命中回 None。
+def _index_uri_starts(line: str) -> dict[int, tuple[str, int]]:
+    """O(N) 預掃描整行所有 `://` 並反推最左 scheme 起點，消除逐字元重跑正則的平方退化。"""
+    if "://" not in line:
+        return {}
+    starts: dict[int, tuple[str, int]] = {}
+    n = len(line)
+    pos = 0
+    min_left = 0
+    while True:
+        sep = line.find("://", pos)
+        if sep == -1:
+            break
+        left = sep
+        while left > min_left and line[left - 1] in _SCHEME_PREV_CHARS:
+            left -= 1
+        scheme = line[left:sep]
+        after = sep + 3
+        if scheme:
+            low_s = scheme.lower()
+            glued_digit = left > 0 and line[left - 1].isdigit()
+            if low_s == "file" and not glued_digit:
+                if after < n and line[after] == "/":
+                    starts[left] = ("valid", after + 1)
+                elif line[after : after + 10].lower() == "localhost/":
+                    starts[left] = ("valid", after + 10)
+                else:
+                    starts[left] = ("invalid", after)
+            elif low_s.endswith("file"):
+                # 如 1file:///、１file:/// 或 xfile:/// 黏著畸形前綴：整段標為 invalid 抹除
+                starts[left] = ("invalid", after)
+            elif any(c.isascii() and c.isalpha() for c in scheme):
+                starts[left] = ("invalid_uri", after)
+        min_left = after
+        pos = after
+    return starts
+
+
+def _is_win_prev_glued(line: str, idx: int) -> bool:
+    if idx <= 0:
+        return False
+    prev = line[idx - 1]
+    return prev in _WIN_PREV_FORBID or prev.isdigit()
+
+
+def _match_bare_start(
+    line: str, idx: int, uri_starts: dict[int, tuple[str, int]]
+) -> tuple[str, int] | None:
+    """嚴格 O(1) 辨識游標 idx 之裸路徑／URI 起點，回傳 (kind, prefix_end)；未命中回 None。
     kind 值：valid、invalid、invalid_uri、invalid_win_rel。"""
+    uri_hit = uri_starts.get(idx)
+    if uri_hit is not None:
+        return uri_hit
     n = len(line)
     if idx >= n:
         return None
     ch = line[idx]
-    if ch in ("f", "F") and line[idx : idx + 7].lower() == "file://":
-        if idx > 0 and line[idx - 1] in _SCHEME_PREV_CHARS:
-            return "invalid", idx + 7
-        m_fl = _START_FILE_LOCAL_RE.match(line, idx)
-        if m_fl:
-            return "valid", m_fl.end()
-        return "invalid", idx + 7
     if ch.isascii() and ch.isalpha():
-        m_uri = _START_URI_RE.match(line, idx)
-        if m_uri:
-            return "invalid_uri", m_uri.end()
-        m_wa = _START_WIN_ABS_RE.match(line, idx)
-        if m_wa:
-            if idx > 0 and line[idx - 1] in _WIN_PREV_FORBID:
-                return "invalid", m_wa.end()
-            return "valid", m_wa.end()
-        m_wr = _START_WIN_REL_RE.match(line, idx)
-        if m_wr:
-            if idx == 0 or line[idx - 1] not in _WIN_PREV_FORBID:
-                return "invalid_win_rel", m_wr.end()
-            if not (line[idx - 1].isascii() and line[idx - 1].isalpha()):
-                return "invalid", m_wr.end()
+        if idx + 2 < n and line[idx + 1] == ":":
+            nxt = line[idx + 2]
+            if nxt in ("\\", "/"):
+                if _is_win_prev_glued(line, idx):
+                    return "invalid", idx + 3
+                return "valid", idx + 3
+            if not nxt.isspace():
+                if not _is_win_prev_glued(line, idx):
+                    return "invalid_win_rel", idx + 2
+                prev = line[idx - 1]
+                if not (prev.isascii() and prev.isalpha()):
+                    return "invalid", idx + 2
         return None
     if ch == "\\":
         if idx + 1 < n and line[idx + 1] == "\\":
             if idx > 0 and line[idx - 1] == "\\":
                 return None
-            m_ext = _START_WIN_EXT_RE.match(line, idx)
-            if m_ext:
-                if idx > 0 and line[idx - 1] in _WIN_PREV_FORBID:
-                    return "invalid", m_ext.end()
-                return "valid", m_ext.end()
+            if (
+                idx + 6 < n
+                and line[idx + 2] == "?"
+                and line[idx + 3] == "\\"
+                and line[idx + 4].isascii()
+                and line[idx + 4].isalpha()
+                and line[idx + 5] == ":"
+                and line[idx + 6] in ("\\", "/")
+            ):
+                if _is_win_prev_glued(line, idx):
+                    return "invalid", idx + 7
+                return "valid", idx + 7
             return "invalid", idx + 2
         if (
             _is_posix_lb(line, idx)
@@ -1375,34 +1488,93 @@ def _match_bare_start(line: str, idx: int) -> tuple[str, int] | None:
             return "valid", idx + 1
         return None
     if ch == ".":
-        m_par = _START_PARENT_REL_RE.match(line, idx)
-        if m_par:
-            return "invalid", m_par.end()
-        m_dot = _START_DOT_REL_RE.match(line, idx)
-        if m_dot and _is_posix_lb(line, idx):
-            return "valid", m_dot.end()
+        if idx + 2 < n and line[idx + 1] == "." and line[idx + 2] in ("\\", "/"):
+            return "invalid", idx + 3
+        if idx + 1 < n and line[idx + 1] in ("\\", "/") and _is_posix_lb(line, idx):
+            return "valid", idx + 2
     return None
 
 
-def _is_dot_or_q_terminal(line: str, idx: int) -> bool:
-    ch = line[idx]
-    n = len(line)
-    m = idx + 1
-    while m < n and line[m] == ch:
-        m += 1
-    return m == n or line[m] in _PUNCT_AFTER_DOT_OR_Q
-
-
-def _scan_bare_paths(line: str, on_valid: Callable[[str], None]) -> str:
+def _scan_bare_paths(
+    line: str, on_valid: Callable[[str], None], uri_starts: dict[int, tuple[str, int]] | None = None
+) -> str:
     """嚴格 O(N) 單向詞法掃描一行裸文：
-    - 命中任何路徑／URI 起點時單向消費至硬停邊界並整段抹除（絕不回溯、絕不外洩尾段）；
-    - 對 valid 區段僅取最後一個 .done 且要求其後為結尾或空白（絕不回退較短前綴、不截斷 .done.bak / #L1 / ?x=1）。"""
+    - 命中任何路徑／URI 起點（含跨平台黏著 / 與 \\ 前綴）時單向消費至硬停邊界並整段抹除，絕不回溯或外洩尾段；
+    - 連續空白與連續句點／問號皆單次跳躍推進，消除平方效能退化；
+    - 路徑中段 ：！？*|<> 僅於剛結束 .done 後才斷開，杜絕中文檔名中段全形冒號截斷外洩。"""
     n = len(line)
+    if uri_starts is None:
+        uri_starts = _index_uri_starts(line)
     out: list[str] = []
     open_before: dict[str, int] = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
+    word_start = 0
+    word_out_idx = 0
     i = 0
     while i < n:
-        started = _match_bare_start(line, i)
+        started = _match_bare_start(line, i, uri_starts)
+        span_start = i
+        if started is None:
+            ch = line[i]
+            # 處理非 _is_posix_lb 的黏著單反斜線（1\、見\、~\、報告\）與黏著／相對正斜線（1/tmp/...、->/、報告/ok.done）
+            if (
+                ch == "\\"
+                and i + 1 < n
+                and line[i + 1] != "\\"
+                and not line[i + 1].isspace()
+                and line[i + 1] not in _HARD_STOP_CHARS
+            ):
+                prefix_word = line[word_start:i]
+                del out[word_out_idx:]
+                span_start = word_start
+                # 純數字或符號前綴（如 1\、~\、->\）必判 invalid；中文或字母子目錄（如 報告\ok.done）交磁碟驗證
+                if not prefix_word or prefix_word.isdigit() or not prefix_word[0].isalpha():
+                    started = ("invalid", i + 1)
+                else:
+                    started = ("valid", i + 1)
+            elif (
+                ch == "/"
+                and i + 1 < n
+                and line[i + 1] != "/"
+                and not line[i + 1].isspace()
+                and line[i + 1] not in _HARD_STOP_CHARS
+            ):
+                prefix_word = line[word_start:i]
+                w_end = i + 1
+                while (
+                    w_end < n
+                    and not line[w_end].isspace()
+                    and line[w_end] not in _WORD_SEP_CHARS
+                    and line[w_end] not in "：！？*"
+                    and w_end not in uri_starts
+                ):
+                    w_end += 1
+                full_word = line[word_start:w_end]
+                if i == word_start or not line[i - 1].isalnum():
+                    del out[word_out_idx:]
+                    span_start = word_start
+                    started = ("invalid", i + 1)
+                elif prefix_word.isdigit():
+                    if all(seg.isdigit() for seg in full_word.split("/")):
+                        # 保護 1/2、2026/12/01 等全數字分數／日期不被誤吞，整段一次跳過維持 O(N)
+                        out.append(line[i:w_end])
+                        i = w_end
+                        word_start = w_end
+                        word_out_idx = len(out)
+                        continue
+                    del out[word_out_idx:]
+                    span_start = word_start
+                    started = ("invalid", i + 1)
+                elif full_word.lower().endswith(".done"):
+                    del out[word_out_idx:]
+                    span_start = word_start
+                    started = ("valid", i + 1)
+                else:
+                    # 自然語言斜線詞（CI/CD、完成/驗收、桌機/手機/平板）：整段一次跳過維持 O(N)
+                    out.append(line[i:w_end])
+                    i = w_end
+                    word_start = w_end
+                    word_out_idx = len(out)
+                    continue
         if started is None:
             ch = line[i]
             out.append(ch)
@@ -1413,6 +1585,9 @@ def _scan_bare_paths(line: str, on_valid: Callable[[str], None]) -> str:
                 if open_before[op] > 0:
                     open_before[op] -= 1
             i += 1
+            if ch.isspace() or ch in _WORD_SEP_CHARS:
+                word_start = i
+                word_out_idx = len(out)
             continue
         kind, prefix_end = started
         j = prefix_end
@@ -1431,35 +1606,49 @@ def _scan_bare_paths(line: str, on_valid: Callable[[str], None]) -> str:
                 if c in _URI_STOP_CHARS or (c == "]" and bdepth == 0):
                     break
                 if c in ",;":
-                    if j >= i + 5 and line[j - 5 : j].lower() == ".done":
+                    if j >= span_start + 5 and line[j - 5 : j].lower() == ".done":
                         break
-                    if j + 1 < n and _match_bare_start(line, j + 1) is not None:
+                    if j + 1 < n and _match_bare_start(line, j + 1, uri_starts) is not None:
                         break
                 j += 1
             out.append(" ")
             i = j
+            word_start = i
+            word_out_idx = len(out)
             continue
         local_depth: dict[str, int] = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
         while j < n:
             c = line[j]
             if c in _HARD_STOP_CHARS:
                 break
-            just_done = j >= i + 5 and line[j - 5 : j].lower() == ".done"
+            just_done = j >= span_start + 5 and line[j - 5 : j].lower() == ".done"
             if just_done:
                 if c in _DONE_AFTER_STOP_CHARS:
                     break
-                if c in ".?" and _is_dot_or_q_terminal(line, j):
+                if c == ":" and (j + 1 == n or line[j + 1] in _PUNCT_AFTER_DOT_OR_Q or not line[j + 1].isascii()):
                     break
+                if c in ".?":
+                    m = j + 1
+                    while m < n and line[m] == c:
+                        m += 1
+                    if m == n or line[m] in _PUNCT_AFTER_DOT_OR_Q:
+                        break
+                    j = m
+                    continue
             if c.isspace():
                 k = j + 1
                 while k < n and line[k].isspace():
                     k += 1
-                if k < n:
-                    if just_done and line[k] in "([（【「『":
-                        break
-                    nxt = _match_bare_start(line, k)
-                    if nxt is not None and (just_done or nxt[0] != "invalid_win_rel"):
-                        break
+                if k == n:
+                    j = n
+                    break
+                if just_done and line[k] in "([（【「『":
+                    break
+                nxt = _match_bare_start(line, k, uri_starts)
+                if nxt is not None and (just_done or nxt[0] != "invalid_win_rel"):
+                    break
+                j = k
+                continue
             if c in _BRACKET_OPEN_TO_CLOSE:
                 local_depth[c] += 1
             elif c in _BRACKET_CLOSE_TO_OPEN:
@@ -1470,7 +1659,7 @@ def _scan_bare_paths(line: str, on_valid: Callable[[str], None]) -> str:
                     break
             j += 1
         if kind == "valid":
-            span = line[i:j]
+            span = line[span_start:j]
             pos = span.lower().rfind(".done")
             if pos != -1:
                 end_pos = pos + 5
@@ -1479,19 +1668,28 @@ def _scan_bare_paths(line: str, on_valid: Callable[[str], None]) -> str:
                     on_valid(span[:end_pos])
         out.append(" ")
         i = j
+        word_start = i
+        word_out_idx = len(out)
     return "".join(out)
 
 
 def _has_inner_bare_start(txt: str) -> bool:
-    """檢查雙引號內容是否為「前綴文字 + 空白 + 明確路徑起點」（如 "見 C:\\...\\ok.done"），避免誤當單一路徑抹除。"""
-    if _match_bare_start(txt, 0) is not None:
+    """檢查雙引號內容是否為「前綴文字 + 空白 + 明確路徑起點」（如 "見 C:\\...\\ok.done"），嚴格 O(N) 避免誤抹。"""
+    uri_starts = _index_uri_starts(txt)
+    if _match_bare_start(txt, 0, uri_starts) is not None:
         return False
     n = len(txt)
-    for idx, ch in enumerate(txt):
-        if ch.isspace() and idx + 1 < n and not txt[idx + 1].isspace():
-            nxt = _match_bare_start(txt, idx + 1)
-            if nxt is not None and nxt[0] != "invalid_win_rel":
-                return True
+    idx = 0
+    while idx < n:
+        if txt[idx].isspace():
+            while idx < n and txt[idx].isspace():
+                idx += 1
+            if idx < n:
+                nxt = _match_bare_start(txt, idx, uri_starts)
+                if nxt is not None and nxt[0] != "invalid_win_rel":
+                    return True
+        else:
+            idx += 1
     return False
 
 
@@ -1500,7 +1698,7 @@ def _extract_done_candidates(body: str) -> list[str]:
     - 優先以顯式定界符（Markdown 連結、反引號、雙引號 .done 路徑、尖括號 .done 路徑）完整保留含空白與特殊字元之合法檔名；
     - 裸文階段以嚴格 O(N) 確定性單向掃描器（`_scan_bare_paths`）消費合法絕對／顯式相對路徑與非法前綴／遠端 URI，
       零回溯絕不回退較短前綴、整段抹除絕不外洩尾段；
-    - 最後切分剩餘純相對 token（保留檔名內部括號與撇號，只剝成對外層定界符與 `.done` 後附註括號）。"""
+    - 最後切分剩餘純相對 token（保留檔名內部括號、撇號與全形冒號，只剝成對外層定界符與 `.done` 後分隔附註）。"""
     if ".done" not in body.lower():
         return []
     cands: list[str] = []
@@ -1542,16 +1740,21 @@ def _extract_done_candidates(body: str) -> list[str]:
     for line in body.splitlines():
         if ".done" not in line.lower():
             continue
-        for target in _iter_md_link_targets(line):
-            _add(target)
-        stripped = _MD_LINK_RE.sub(" ", line)
-        for m in _BACKTICK_SPAN_RE.finditer(stripped):
-            _add(m.group(1))
-        stripped = _BACKTICK_SPAN_RE.sub(" ", stripped)
-        stripped = _DQUOTE_SPAN_RE.sub(_sub_dquote, stripped)
-        for m in _ANGLE_SPAN_RE.finditer(stripped):
-            _add(m.group(1))
-        stripped = _ANGLE_SPAN_RE.sub(" ", stripped)
+        stripped = line
+        if "](" in stripped and ")" in stripped:
+            md_targets, stripped = _extract_and_strip_md_links(stripped)
+            for target in md_targets:
+                _add(target)
+        if "`" in stripped:
+            for m in _BACKTICK_SPAN_RE.finditer(stripped):
+                _add(m.group(1))
+            stripped = _BACKTICK_SPAN_RE.sub(" ", stripped)
+        if '"' in stripped:
+            stripped = _DQUOTE_SPAN_RE.sub(_sub_dquote, stripped)
+        if "<" in stripped and ">" in stripped:
+            for m in _ANGLE_SPAN_RE.finditer(stripped):
+                _add(m.group(1))
+            stripped = _ANGLE_SPAN_RE.sub(" ", stripped)
         stripped = _scan_bare_paths(stripped, _add)
         for tok in _RAW_TOKEN_SPLIT_RE.split(stripped):
             _expand_raw_token(tok)
