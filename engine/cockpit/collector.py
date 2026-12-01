@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 2   # v2 起嚴格驗證真實 git commit 與磁碟 .done 檔；自動淘汰舊版 v1 快取
+TAG_CACHE_VERSION = 3   # v3 起以 git --disambiguate 嚴格驗證唯一 commit 物件雜湊，自動淘汰舊版快取
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1041,17 +1041,29 @@ _DONE_PATH_RE = re.compile(
 )
 
 
+_HEX_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
+
+
 def _git_commit_exists(project_path: Path | None, sha: str) -> bool:
-    """驗證 commit hash 在該專案的 git 倉庫中真實存在（不放行虛構的 commit deadbee）。"""
-    if project_path is None:
+    """嚴格驗證 sha 在該專案 git 物件庫中對應到唯一一個 commit 物件雜湊
+    （使用 --disambiguate 只查物件雜湊前綴，絕不把同名分支／tag 如 deadbee 誤當提交）。"""
+    cand = str(sha or "").strip()
+    if project_path is None or not _HEX_SHA_RE.fullmatch(cand):
         return False
     try:
         if not project_path.is_dir() or not (project_path / ".git").exists():
             return False
     except OSError:
         return False
-    rc, _out, _err = _run_cmd(["git", "-C", str(project_path), "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"], timeout=3)
-    return rc == 0
+    low = cand.lower()
+    rc, out, _err = _run_cmd(["git", "-C", str(project_path), "rev-parse", f"--disambiguate={low}"], timeout=3)
+    if rc != 0:
+        return False
+    matches = [ln.strip().lower() for ln in out.splitlines() if ln.strip()]
+    if len(matches) != 1 or not matches[0].startswith(low) or not _HEX_SHA_RE.fullmatch(matches[0]):
+        return False
+    rc_t, out_t, _err_t = _run_cmd(["git", "-C", str(project_path), "cat-file", "-t", matches[0]], timeout=3)
+    return rc_t == 0 and out_t.strip() == "commit"
 
 
 def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | None:
