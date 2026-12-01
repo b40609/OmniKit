@@ -22,7 +22,7 @@ uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別�
 - 照主路由派；印了「條件」先確認成立，不成立或派不出去才用備援。brief 沒列的模型不要自己派（Fable 5.2 這類選配類別要 profile 的 `dispatch.md` 宣告才會出現）。
 - 任務說明必須寫明級別與思考程度（Claude 寫 `effort`，Gemini／Antigravity 寫 `thought_level`，GPT／Codex 寫 `reasoningEffort` 並一律帶 brief 印的 `serviceTier: default`），不沿用主線設定、不靠預設值。GPT 的 `max`、`ultra` 只在使用者明確指定時用。
 - 降檔閘（個人層 `effort_trials` 啟用才有）：brief 印哪一臂就照它派。同一個專案的工作包帶同一個 `--work`，從別的 repo 操作可用 `--project` 指定專案。`--track` 會將兩個欄位帶入 log。log 照樣板帶 `--effort-trial`、`--review-findings`。不要自己改 `effort_overrides`。
-- 新開調研、新閘門、新規則類的任務，說明另寫一行「這會改變哪個可量的結果、怎麼量」；寫不出來就不派，列給使用者決定要不要記進 NOW.md 的「定了不做」。
+- 新開調研（L1 以上；L0 快查不用）、新閘門、新規則類的任務，說明另寫一行「這會改變哪個可量的結果、怎麼量」，調研另寫級別與組數預算（照 `omnikit-research`）；寫不出來就不派，列給使用者決定要不要記進 NOW.md 的「定了不做」。
 - 要看整張表、每個選項跳過的原因、帳號與額度時才跑 `uv run scripts/run.py show`；讀法在 `references/accounts.md`。
 - 重大架構盲審（`architecture`）與工具評測子對話必須隔離跨對話記憶注入，做法在 `references/channels.md` 的「記憶隔離」。
 
@@ -44,7 +44,7 @@ uv run scripts/run.py log --task <類型> --class <類別> --thinking <程度> -
 - 一次委派一行。重跑與升級記在同一行：`--retries N`、`--escalations N --final-class <最後過關的類別>`；`--class` 寫一開始派的類別。
 - `--from-brief`：沒顯式給的 `--task`、`--class`、`--thinking`、`--channel`、`--instance` 與 `role` 由 pending 帶入，耗時自動算，寫入後 pending 檔自動刪除；顯式改用 `--channel native` 或切換不同供應商 `--class` 時不殘留舊實例。
 - 審查者（`verify`）抓到被審物的真問題：記 `--verdict pass --subject-pass no`，不要記 fail。
-- 模型自己出錯：`--model-ok no --defect <缺陷類別>`。撞額度、逾時這類環境問題：`--error <種類>` 或 `--error-text <原文>`，不算模型缺陷。跑滿呼叫端給的上限：`--verdict partial --scope-capped`。交付還沒驗：`--unverified`。
+- 模型自己出錯：`--model-ok no --defect <缺陷類別>`。撞額度、逾時這類環境問題：`--error <種類>` 或 `--error-text <原文>`，不算模型缺陷。調研到組數預算交卷：`--verdict pass --scope-capped`（缺口寫在答案卡）；其他任務跑滿呼叫端給的上限、交付不完整：`--verdict partial --scope-capped`。交付還沒驗：`--unverified`。
 - 評測或探測加 `--origin eval|probe`。`--note` 只寫一句話，不寫專案細節、金鑰或 token；不確定先加 `--dry-run` 預覽。
 - 全部旗標與欄位語意在 `references/log.md`。紀錄寫在本機 `~/.omnikit/dispatch/log.jsonl`，不進 repo、不上傳。
 
