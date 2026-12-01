@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 17  # v17 起頂層與硬停吞尾共用 _classify_glued_slash 單一真相判定，消除硬停後非硬停分隔符（(、：、,、「）分歧與日期／分數誤吞
+TAG_CACHE_VERSION = 18  # v18 起硬停吞尾封殺懸空 \ / 與緊接硬停之非法起點外洩，且 _classify_glued_slash 跳詞不再吞越 \、//、:、../ 與尾端懸空 /
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1563,8 +1563,18 @@ def _classify_glued_slash(
             w_end < n
             and not line[w_end].isspace()
             and line[w_end] not in _WORD_SEP_CHARS
+            and line[w_end] not in ("\\", ":")
             and w_end not in uri_starts
         ):
+            if line[w_end] == "/" and w_end + 1 < n and line[w_end + 1] == "/":
+                break
+            if (
+                line[w_end] == "."
+                and w_end + 2 < n
+                and line[w_end + 1] == "."
+                and line[w_end + 2] in ("\\", "/")
+            ):
+                break
             stop_res = _done_stop_next_idx(line, w_end, word_start)
             if stop_res == w_end:
                 break
@@ -1576,11 +1586,15 @@ def _classify_glued_slash(
         if idx == word_start or not line[idx - 1].isalnum():
             return "invalid", word_start, idx + 1
         if prefix_word.isdigit():
-            if all(seg.isdigit() for seg in full_word.split("/")):
+            if w_end > idx + 1 and all(seg.isdigit() for seg in full_word.split("/")):
                 return "skip", idx, w_end
             return "invalid", word_start, idx + 1
         if full_word.lower().endswith(".done"):
             return "valid", word_start, idx + 1
+        if w_end > idx + 1 and line[w_end - 1] == "/":
+            w_end -= 1
+        if w_end == idx + 1:
+            return None
         return "skip", idx, w_end
     return None
 
@@ -1712,13 +1726,25 @@ def _scan_bare_paths(
                 ended_at_done = span_end >= span_start + 5 and line[span_end - 5 : span_end].lower() == ".done"
                 if not ended_at_done:
                     # 路徑中段硬停且硬停點前未緊接 .done：與頂層共用 _match_bare_start / _classify_glued_slash 單向吞尾，
-                    # 遇黏著 \ 或斜線路徑即時以 invalid 重進跨空白消費，確保與頂層 100% 一致
+                    # 遇黏著 \ 或斜線路徑即時以 invalid 重進跨空白消費；尾段含懸空 \ / 或緊接硬停之非法起點亦於空白處續以 invalid 消費
                     j += 1
                     t_word_start = j
                     tail_local_depth: dict[str, int] = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
                     reenter_span: tuple[int, int] | None = None
+                    dangling_outer = False
+                    dangling_inner = False
                     while j < n and not line[j].isspace() and line[j] not in "\r\n":
-                        if _match_bare_start(line, j, uri_starts) is not None:
+                        bare_hit = _match_bare_start(line, j, uri_starts)
+                        if bare_hit is not None:
+                            b_kind, b_end = bare_hit
+                            if b_kind in ("invalid", "invalid_win_rel") and b_end < n and line[b_end] in _HARD_STOP_CHARS:
+                                if any(tail_local_depth.values()):
+                                    dangling_inner = True
+                                else:
+                                    dangling_outer = True
+                                j = b_end
+                                t_word_start = j
+                                continue
                             break
                         c_tail = line[j]
                         if c_tail in _BRACKET_CLOSE_TO_OPEN:
@@ -1734,6 +1760,22 @@ def _scan_bare_paths(
                                 continue
                             reenter_span = (g_start, g_end)
                             break
+                        if c_tail in ("\\", "/"):
+                            nxt_is_paired_close = False
+                            if j + 1 < n and line[j + 1] in _BRACKET_CLOSE_TO_OPEN:
+                                op_nxt = _BRACKET_CLOSE_TO_OPEN[line[j + 1]]
+                                nxt_is_paired_close = tail_local_depth[op_nxt] > 0 or open_before[op_nxt] > 0
+                            if not nxt_is_paired_close and (
+                                j + 1 == n
+                                or line[j + 1].isspace()
+                                or line[j + 1] in _HARD_STOP_CHARS
+                                or line[j + 1] in _WORD_SEP_CHARS
+                                or line[j + 1] == ":"
+                            ):
+                                if any(tail_local_depth.values()):
+                                    dangling_inner = True
+                                else:
+                                    dangling_outer = True
                         if c_tail in _BRACKET_OPEN_TO_CLOSE:
                             tail_local_depth[c_tail] += 1
                         elif c_tail in _BRACKET_CLOSE_TO_OPEN:
@@ -1743,12 +1785,18 @@ def _scan_bare_paths(
                         j += 1
                         if c_tail in _WORD_SEP_CHARS or c_tail == ":":
                             t_word_start = j
+                    has_unclosed_tail = any(tail_local_depth.values())
                     for bk, bv in tail_local_depth.items():
                         if bv:
                             open_before[bk] += bv
                     if reenter_span is not None:
                         kind = "invalid"
                         span_start, j = reenter_span
+                        local_depth = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
+                        continue
+                    if j < n and line[j].isspace() and (dangling_outer or (dangling_inner and has_unclosed_tail)):
+                        kind = "invalid"
+                        span_start = j
                         local_depth = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
                         continue
             break
