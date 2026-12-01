@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 8   # v8 起完整原子擷取含空白／Linux／Windows 擴展路徑，並杜絕 UNC／磁碟機相對尾段誤切
+TAG_CACHE_VERSION = 9   # v9 起貪婪完整抽取含多個 .done 之長路徑並修補裸 file:/// 保留，自動淘汰舊版快取
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1037,22 +1037,26 @@ _FORGE_DELIVERABLE_URL_RE = re.compile(
 # 支援尖括號 `[t](<path with spaces>)` 與一般括號 `[t](path with spaces)`，不因路徑含空白截斷
 _MD_LINK_RE = re.compile(r"\]\((?:<([^>\r\n]+)>|([^)\r\n]+))\)")
 _BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]+)`")
-# 裸寫在正文裡的絕對 .done 路徑（允許內部含空白，絕不跨過括號／引號／中文標點，且要求前綴邊界禁止從 \\server\ 或 C: 偷切）
+# 單段含空白路徑體：貪婪匹配至該段最後一個 .done，但不跨過標點、換行或下一個絕對路徑起點
+_SPAN_BODY = r"(?:(?![\s](?:file:///|\\\\|//|[A-Za-z]:[\\/]|/(?![/])))[^\r\n)\]`\"'<>，。；、])+"
+_DONE_END = r"(?=$|[\s,.;:)\]}>\"'`，。；、])"
+# 裸寫在正文裡的絕對 .done 路徑（允許內部含空白與多個 .done，絕不跨過括號／引號／中文標點，且要求前綴邊界禁止從 \\server\ 或 C: 偷切）
 _BARE_ABS_DONE_RE = re.compile(
-    r"(?<![\w:\\/.?])(?:"
-    r"file:///[^\r\n)\]`\"'<>，。；、]+?\.done"
-    r"|\\\\\?\\[A-Za-z]:[\\/][^\r\n)\]`\"'<>，。；、]+?\.done"
-    r"|[A-Za-z]:[\\/][^\r\n)\]`\"'<>，。；、]+?\.done"
-    r"|/(?![/])[^\r\n)\]`\"'<>，。；、]+?\.done"
-    r")(?=$|[\s,.;:)\]}>\"'`，。；、])",
+    rf"(?<![\w:\\/.?])(?:"
+    rf"file:///{_SPAN_BODY}\.done"
+    rf"|\\\\\?\\[A-Za-z]:[\\/]{_SPAN_BODY}\.done"
+    rf"|[A-Za-z]:[\\/]{_SPAN_BODY}\.done"
+    rf"|/(?![/]){_SPAN_BODY}\.done"
+    rf"){_DONE_END}",
     re.IGNORECASE,
 )
-# 非法 UNC / \\?\UNC\ / 磁碟機相對 .done 整段（含空白）— 先從裸文抹除，杜絕後續 token 切分偷抓尾段
+# 非法 UNC / \\?\UNC\ / 磁碟機相對 .done 整段（含空白與多個 .done）— 要求前綴邊界不誤吃 file:///，先從裸文抹除杜絕偷抓尾段
 _INVALID_DONE_SPAN_RE = re.compile(
-    r"(?:\\\\(?!\?\\[A-Za-z]:[\\/])[^\r\n)\]`\"'<>，。；、]+?\.done"
-    r"|//[^\r\n)\]`\"'<>，。；、]+?\.done"
-    r"|(?<![\w:\\/.?])[A-Za-z]:(?![\\/])[^\r\n)\]`\"'<>，。；、]+?\.done"
-    r")(?=$|[\s,.;:)\]}>\"'`，。；、])",
+    rf"(?<![\w:\\/.?])(?:"
+    rf"\\\\(?!\?\\[A-Za-z]:[\\/]){_SPAN_BODY}\.done"
+    rf"|//{_SPAN_BODY}\.done"
+    rf"|[A-Za-z]:(?![\\/]){_SPAN_BODY}\.done"
+    rf"){_DONE_END}",
     re.IGNORECASE,
 )
 # 以空白與常見中英文標點切分完整原子 token（保留完整 UNC 與磁碟機前綴，絕不偷切尾段）

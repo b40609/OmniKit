@@ -1284,11 +1284,11 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
     assert v["gc_proposals"][0]["artifacts_verified"] is False
 
-    # 3. R6：前版 v7 快取（含 replacement blob 的 deliverable_hint=True）升級至 v8 後必失效重讀且 GC 判 False；
-    #    且即使強寫成 v8 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
+    # 3. R6：前版 v8 快取（含 replacement blob 的 deliverable_hint=True）升級至 v9 後必失效重讀且 GC 判 False；
+    #    且即使強寫成 v9 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
     cache = state / "cockpit" / "thread-tags-cache.json"
     upd = iso(NOW - timedelta(hours=1))
-    for ver, expect_reads in ((7, 1), (8, 0)):
+    for ver, expect_reads in ((8, 1), (9, 0)):
         cache.write_text(json.dumps({
             "version": ver,
             "entries": {"t-br": {
@@ -1364,11 +1364,11 @@ def test_r7_p1_relative_paths_saved_as_absolute_and_cwd_independent(short_tmp: P
     assert gc3["proposals"][0]["artifacts"] == {"log_entry": True, "deliverable": False, "done_marker": False}
     assert gc3["proposals"][0]["artifacts_verified"] is False
 
-    # 4. 舊版 v7 快取含相對路徑（即使 other_cwd 有同名檔）升級至 v8 後必失效重讀並判 False
+    # 4. 舊版 v8 快取含相對路徑（即使 other_cwd 有同名檔）升級至 v9 後必失效重讀並判 False
     cache.write_text(json.dumps({
-        "version": 7,
+        "version": 8,
         "entries": {"t-rel": {
-            "v": 7, "thread_id": "t-rel", "updated_at": iso(NOW - timedelta(hours=1)), "status_tag": "【完成待收尾】",
+            "v": 8, "thread_id": "t-rel", "updated_at": iso(NOW - timedelta(hours=1)), "status_tag": "【完成待收尾】",
             "first_line": "【完成待收尾】ok", "deliverable_hint": True, "deliverable_ref": "deliver.md",
             "done_marker": True, "done_marker_path": "job.done",
         }},
@@ -1478,3 +1478,45 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         )
         assert gc_bd["proposals"][0]["artifacts"]["done_marker"] is False, bad_done
         assert gc_bd["proposals"][0]["artifacts_verified"] is False, bad_done
+
+    # R11：
+    # 1. 不存在的含多個 .done 絕對路徑（missing.done final.done）不得在第一個 .done 提前截斷並把 final.done 當專案相對檔
+    (repo / "final.done").write_text("unrelated\n", encoding="utf-8")
+    missing_multi = str((repo / "missing.done final.done").resolve())
+    info_mm = collector.probe_t3_threads(
+        ext_repo, t3_runner=lambda _p: raw,
+        t3_show_runner=lambda _tid: f"【完成待收尾】[交付]({ext_deliver_str}) {missing_multi}",
+        tag_cache=state / "cockpit" / "cache-mm.json",
+    )
+    assert info_mm["threads"][0]["done_marker"] is False
+    gc_mm = threads_gov.evaluate_gc_dry_run(
+        [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info_mm}], set(), now=NOW, log_path=log_path
+    )
+    assert gc_mm["proposals"][0]["artifacts_verified"] is False
+
+    # 2. 真實存在的含多個 .done 絕對路徑（phase.done final.done）必須完整擷取並通過
+    real_multi = repo / "phase.done final.done"
+    real_multi.write_text("real\n", encoding="utf-8")
+    info_rm = collector.probe_t3_threads(
+        ext_repo, t3_runner=lambda _p: raw,
+        t3_show_runner=lambda _tid: f"【完成待收尾】[交付]({ext_deliver_str}) {real_multi.resolve()}",
+        tag_cache=state / "cockpit" / "cache-rm.json",
+    )
+    assert info_rm["threads"][0]["done_marker"] is True
+    gc_rm = threads_gov.evaluate_gc_dry_run(
+        [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info_rm}], set(), now=NOW, log_path=log_path
+    )
+    assert gc_rm["proposals"][0]["artifacts_verified"] is True
+
+    # 3. 裸寫的 file:/// URI 不可被 UNC 過濾誤吃，必須通過
+    file_uri_done = done_file.resolve().as_uri()
+    info_fu = collector.probe_t3_threads(
+        ext_repo, t3_runner=lambda _p: raw,
+        t3_show_runner=lambda _tid: f"【完成待收尾】[交付]({ext_deliver_str}) {file_uri_done}",
+        tag_cache=state / "cockpit" / "cache-fu.json",
+    )
+    assert info_fu["threads"][0]["done_marker"] is True
+    gc_fu = threads_gov.evaluate_gc_dry_run(
+        [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info_fu}], set(), now=NOW, log_path=log_path
+    )
+    assert gc_fu["proposals"][0]["artifacts_verified"] is True
