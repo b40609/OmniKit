@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 7   # v7 起支援合法 Windows \\?\<Drive>:\ 絕對路徑不被 ? 截斷，自動淘汰舊版快取
+TAG_CACHE_VERSION = 8   # v8 起完整原子擷取含空白／Linux／Windows 擴展路徑，並杜絕 UNC／磁碟機相對尾段誤切
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1034,11 +1034,29 @@ _FORGE_DELIVERABLE_URL_RE = re.compile(
     r"https://(?:github\.com|gitlab\.com)/[\w.-]+/[\w.-]+/(?:pull/\d+|merge_requests/\d+|commit/[0-9a-f]{7,40}|releases/tag/[^\s)\]]+)",
     re.IGNORECASE,
 )
-_MD_LINK_RE = re.compile(r"\]\(([^)\s]+)\)")
-_DONE_PATH_RE = re.compile(
-    r"(?:file:///[^\s)\]`\"']+?\.done|\\\\\?\\[A-Za-z]:[\\/][^\s)\]`\"']+?\.done|[A-Za-z]:[\\/][^\s)\]`\"']+?\.done|(?:[\w.~-]+[\\/])+[\w.~-]+\.done|(?<![\w/\\.-])[\w.~-]+\.done\b)",
+# 支援尖括號 `[t](<path with spaces>)` 與一般括號 `[t](path with spaces)`，不因路徑含空白截斷
+_MD_LINK_RE = re.compile(r"\]\((?:<([^>\r\n]+)>|([^)\r\n]+))\)")
+_BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]+)`")
+# 裸寫在正文裡的絕對 .done 路徑（允許內部含空白，絕不跨過括號／引號／中文標點，且要求前綴邊界禁止從 \\server\ 或 C: 偷切）
+_BARE_ABS_DONE_RE = re.compile(
+    r"(?<![\w:\\/.?])(?:"
+    r"file:///[^\r\n)\]`\"'<>，。；、]+?\.done"
+    r"|\\\\\?\\[A-Za-z]:[\\/][^\r\n)\]`\"'<>，。；、]+?\.done"
+    r"|[A-Za-z]:[\\/][^\r\n)\]`\"'<>，。；、]+?\.done"
+    r"|/(?![/])[^\r\n)\]`\"'<>，。；、]+?\.done"
+    r")(?=$|[\s,.;:)\]}>\"'`，。；、])",
     re.IGNORECASE,
 )
+# 非法 UNC / \\?\UNC\ / 磁碟機相對 .done 整段（含空白）— 先從裸文抹除，杜絕後續 token 切分偷抓尾段
+_INVALID_DONE_SPAN_RE = re.compile(
+    r"(?:\\\\(?!\?\\[A-Za-z]:[\\/])[^\r\n)\]`\"'<>，。；、]+?\.done"
+    r"|//[^\r\n)\]`\"'<>，。；、]+?\.done"
+    r"|(?<![\w:\\/.?])[A-Za-z]:(?![\\/])[^\r\n)\]`\"'<>，。；、]+?\.done"
+    r")(?=$|[\s,.;:)\]}>\"'`，。；、])",
+    re.IGNORECASE,
+)
+# 以空白與常見中英文標點切分完整原子 token（保留完整 UNC 與磁碟機前綴，絕不偷切尾段）
+_RAW_TOKEN_SPLIT_RE = re.compile(r"[\s,;|()\[\]<>\"'`，。；、（）【】]+")
 
 
 _HEX_SHA_RE = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
@@ -1200,14 +1218,25 @@ def _verify_deliverable_ref(deliver_ref: str, project_path: Path | None = None) 
     return _is_existing_abs_file(ref)
 
 
+def _iter_md_link_targets(body: str) -> Iterator[str]:
+    for m in _MD_LINK_RE.finditer(body):
+        raw = (m.group(1) or m.group(2) or "").strip()
+        if not raw:
+            continue
+        # 若為一般 markdown link 末尾附帶可選 title（如 `path "title"`），只剝除引號標題
+        if m.group(1) is None:
+            raw = re.sub(r'\s+"[^"]*"\s*$', "", raw).strip()
+        if raw:
+            yield raw
+
+
 def _find_deliverable(body: str, project_path: Path | None = None) -> tuple[bool, str]:
     """檢查回覆是否帶有可重查的實際交付（GitHub/GitLab PR/commit URL、磁碟存在之交付檔、或專案 git 真實存在的 commit）；
     不放行背景參考連結（example.invalid）與不存在的 commit hash（例如 commit deadbee）。"""
     m_url = _FORGE_DELIVERABLE_URL_RE.search(body)
     if m_url:
         return True, m_url.group(0)
-    for m in _MD_LINK_RE.finditer(body):
-        target = m.group(1)
+    for target in _iter_md_link_targets(body):
         if _FORGE_DELIVERABLE_URL_RE.fullmatch(target):
             return True, target
         found = _resolve_local_file(target, project_path)
@@ -1220,10 +1249,40 @@ def _find_deliverable(body: str, project_path: Path | None = None) -> tuple[bool
     return False, ""
 
 
+def _extract_done_candidates(body: str) -> list[str]:
+    """以完整原子單位抽出所有 .done 候選路徑：
+    - 支援 markdown 連結、反引號內與裸寫之含空白絕對路徑（含 Linux `/` 與 Windows `\\\\?\\<Drive>:\\`）；
+    - 對裸 token 保留完整前綴，絕不從非法 UNC（`\\\\server\\share\\ok.done`）或磁碟機相對（`C:ok.done`）偷切尾段。"""
+    cands: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        v = val.strip().rstrip(".,;:")
+        if v and v.lower().endswith(".done") and v not in seen:
+            seen.add(v)
+            cands.append(v)
+
+    for target in _iter_md_link_targets(body):
+        _add(target)
+    for m in _BACKTICK_SPAN_RE.finditer(body):
+        _add(m.group(1))
+    # 剝除已處理過的 markdown link 與反引號區間後，先抹除非法跨空白路徑，再抽取完整絕對路徑並移除，
+    # 最後才切分剩餘的單純專案相對 token，徹底杜絕任何含空白路徑被切碎成尾段誤中專案同名檔
+    stripped = _MD_LINK_RE.sub(" ", body)
+    stripped = _BACKTICK_SPAN_RE.sub(" ", stripped)
+    stripped = _INVALID_DONE_SPAN_RE.sub(" ", stripped)
+    for m in _BARE_ABS_DONE_RE.finditer(stripped):
+        _add(m.group(0))
+    stripped = _BARE_ABS_DONE_RE.sub(" ", stripped)
+    for tok in _RAW_TOKEN_SPLIT_RE.split(stripped):
+        _add(tok)
+    return cands
+
+
 def _find_existing_done_marker(body: str, project_path: Path | None = None) -> str:
-    """從回覆中擷取 .done 檔案路徑並實際查驗磁碟存在；找不到實體檔回空字串（避免誤判 'no .done yet'）。"""
-    for m in _DONE_PATH_RE.finditer(body):
-        found = _resolve_local_file(m.group(0), project_path)
+    """從回覆中擷取完整 .done 檔案路徑並實際查驗磁碟存在；找不到實體檔回空字串（避免誤判 'no .done yet' 或非法路徑尾段）。"""
+    for cand in _extract_done_candidates(body):
+        found = _resolve_local_file(cand, project_path)
         if found is not None:
             return str(found)
     return ""
