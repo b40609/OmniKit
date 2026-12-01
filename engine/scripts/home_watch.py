@@ -137,14 +137,17 @@ def start_sync(state: Path, popen=subprocess.Popen):
     with log_path.open("ab") as hdr:
         hdr.write(f"\n== {time.strftime('%Y-%m-%d %H:%M:%S')} sync.py sync（home_watch）\n".encode())
     log = log_path.open("ab")
-    opts = {"cwd": str(repo_root), "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
-    if os.name != "nt":
-        return popen(cmd, start_new_session=True, **opts)
-    flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
     try:
-        return popen(cmd, creationflags=flags | BREAKAWAY, **opts)
-    except OSError:
-        return popen(cmd, creationflags=flags, **opts)
+        opts = {"cwd": str(repo_root), "stdin": subprocess.DEVNULL, "stdout": log, "stderr": subprocess.STDOUT}
+        if os.name != "nt":
+            return popen(cmd, start_new_session=True, **opts)
+        flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        try:
+            return popen(cmd, creationflags=flags | BREAKAWAY, **opts)
+        except OSError:
+            return popen(cmd, creationflags=flags, **opts)
+    finally:
+        log.close()
 
 
 def hook_files(state: Path, home: Path) -> list[Path]:
@@ -154,6 +157,22 @@ def hook_files(state: Path, home: Path) -> list[Path]:
             home / ".gemini" / "config" / "plugins" / "omnikit" / "hooks.json"]
 
 
+def _save_watch_state(state: Path, keys: list[str], now: float) -> None:
+    """原子寫入 home_watch.json，避免 SessionStart hook 與 Cockpit 背景巡檢同時讀寫產生半截 JSON。"""
+    state.mkdir(parents=True, exist_ok=True)
+    target = state / "home_watch.json"
+    tmp = state / f"home_watch.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    try:
+        tmp.write_text(json.dumps({"keys": keys, "at": now}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
 def check(state=STATE, home=homes.HOME, environ=None, now=None, popen=subprocess.Popen):
     now = time.time() if now is None else now
     legacy = statedir.pending(state, environ)
@@ -161,8 +180,7 @@ def check(state=STATE, home=homes.HOME, environ=None, now=None, popen=subprocess
         keys = sorted(f"legacy:{path}" for _, path, _ in legacy)
         if not due(state, keys, now):
             return None
-        state.mkdir(parents=True, exist_ok=True)
-        (state / "home_watch.json").write_text(json.dumps({"keys": keys, "at": now}, ensure_ascii=False), encoding="utf-8")
+        _save_watch_state(state, keys, now)
         start_sync(state, popen)
         where = "、".join(str(path) for _, path, _ in legacy)
         return (f"OmniKit：狀態檔改放 {state}，已在背景把舊位置（{where}）合併過去；"
@@ -170,12 +188,12 @@ def check(state=STATE, home=homes.HOME, environ=None, now=None, popen=subprocess
     gone = hook_python.missing_pythons(hook_files(state, home))
     if gone:
         keys = sorted(f"hookpy:{p}" for p in gone)
-        if due(state, keys, now):
-            state.mkdir(parents=True, exist_ok=True)
-            (state / "home_watch.json").write_text(json.dumps({"keys": keys, "at": now}, ensure_ascii=False), encoding="utf-8")
-            start_sync(state, popen)
-            return (f"OmniKit：hook 用的 Python（{'、'.join(gone)}）不見了，這段對話的 hook 先退回 uv run 或略過，"
-                    f"已在背景重新設定；下一段對話起恢復。過程記在 {state / 'home_watch.log'}")
+        if not due(state, keys, now):
+            return None
+        _save_watch_state(state, keys, now)
+        start_sync(state, popen)
+        return (f"OmniKit：hook 用的 Python（{'、'.join(gone)}）不見了，這段對話的 hook 先退回 uv run 或略過，"
+                f"已在背景重新設定；下一段對話起恢復。過程記在 {state / 'home_watch.log'}")
     new = pending(state, homes.discover(home, environ))
     if not new:
         stale = rules_drift(state, home, environ)
@@ -184,16 +202,14 @@ def check(state=STATE, home=homes.HOME, environ=None, now=None, popen=subprocess
         keys = sorted(f"rules:{p}:{digest}" for p, digest in stale)  # 規則再改一次就是新的 key，不受 6 小時限制
         if not due(state, keys, now):
             return None
-        state.mkdir(parents=True, exist_ok=True)
-        (state / "home_watch.json").write_text(json.dumps({"keys": keys, "at": now}, ensure_ascii=False), encoding="utf-8")
+        _save_watch_state(state, keys, now)
         start_sync(state, popen)
         return (f"OmniKit：規則改過，{'、'.join(p for p, _ in stale)} 的副本還是舊的，已在背景重新接上；"
                 f"下一段對話起生效。過程記在 {state / 'home_watch.log'}")
     keys = sorted(f.key for f in new)
     if not due(state, keys, now):
         return None
-    state.mkdir(parents=True, exist_ok=True)
-    (state / "home_watch.json").write_text(json.dumps({"keys": keys, "at": now}, ensure_ascii=False), encoding="utf-8")
+    _save_watch_state(state, keys, now)
     start_sync(state, popen)
     where = "、".join(f.source if f.instance else f"{f.path}（{f.source}）" for f in new)
     return (f"OmniKit：找到還沒接上的設定目錄 {where}，已在背景接上；"
@@ -347,6 +363,12 @@ def selftest():
         ok("hook 直譯器不見了：背景跑 sync.py sync，提示一行",
            msg is not None and gone in msg and len(calls) == 1 and calls[0][-2:] == ["sync", "--background"])
         ok("同一支不見的直譯器 6 小時內不重跑", check(state, h, {}, 2000 + 60, lambda cmd, **kw: calls.append(cmd)) is None
+           and len(calls) == 1)
+        # P2-1 防護：直譯器缺失在 6 小時去重期間，不得往下掉進 pending/rules_drift 覆寫 home_watch.json 造成每輪交替重跑
+        (state / "config.json").write_text(json.dumps({"agents": ["claude-code"]}), encoding="utf-8")
+        (h / ".claude-new2").mkdir(parents=True, exist_ok=True)
+        (state / "config.json").write_text(json.dumps({"agents": ["claude-code"], "claude_homes": ["~/.claude-new2"]}), encoding="utf-8")
+        ok("直譯器缺失冷卻期不穿透至 pending 造成左右翻轉", check(state, h, {}, 2000 + 120, lambda cmd, **kw: calls.append(cmd)) is None
            and len(calls) == 1)
     print("home_watch selftest", "FAIL" if fails else "OK")
     return 1 if fails else 0
