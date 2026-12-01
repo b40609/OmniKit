@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 9   # v9 起貪婪完整抽取含多個 .done 之長路徑並修補裸 file:/// 保留，自動淘汰舊版快取
+TAG_CACHE_VERSION = 10  # v10 起單一長路徑 fail-closed 不回退短前綴、封鎖根相對 / 退回 repo、支援全形括號檔名與完整 IPv6/遠端 URI 抹除
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1037,32 +1037,34 @@ _FORGE_DELIVERABLE_URL_RE = re.compile(
 # 支援尖括號 `[t](<path with spaces>)` 與一般括號 `[t](path with spaces)`，不因路徑含空白截斷
 _MD_LINK_RE = re.compile(r"\]\((?:<([^>\r\n]+)>|([^)\r\n]+))\)")
 _BACKTICK_SPAN_RE = re.compile(r"`([^`\r\n]+)`")
-# 單段含空白路徑體：貪婪匹配至該段最後一個 .done，但不跨過標點、換行或下一個絕對路徑起點
+# 單段含空白路徑體：貪婪匹配至該段最後一個 .done（允許檔名含全形括號、半形 (x86) 與 [v1]，但在 .done 後緊接 )]>/ 與換行／引號／中文斷句／下一個絕對路徑起點時停下）
 _SPAN_BODY = (
     r"(?:(?![\s](?:file://(?:localhost)?/|\\\\|//|[A-Za-z]:[\\/]|/(?![/])))"
-    r"[^\r\n)\]`\"'<>，。；、（）「」『』【】])+"
+    r"(?!(?<=\.done)[)\]>])"
+    r"[^\r\n`\"'<>，。；、])+"
 )
 _DONE_END = r"(?=$|[\s,.;:)\]}>\"'`，。；、（）「」『』【】])"
-_DONE_SEGMENT_END_RE = re.compile(rf"\.done{_DONE_END}", re.IGNORECASE)
-_BARE_PREFIX_LB = r"(?<![A-Za-z0-9_:\\/.?~%-])"
-# 裸寫在正文裡的絕對 .done 路徑（允許內部含空白與多個 .done，絕不跨過括號／引號／中文標點，且要求 ASCII 前綴邊界禁止從 \\server\、C: 或相對目錄名偷切）
+_SCHEME_PREFIX_LB = r"(?<![A-Za-z0-9+.-])"
+_POSIX_ABS_LB = r"(?:^|(?<=[\s(\[<\"'=：:，。；、！？（【「『]))"
+# 裸寫在正文裡的合法絕對 .done 路徑：單段貪婪匹配視為單一完整路徑（fail-closed 不回退短前綴），
+# POSIX `/` 嚴格要求行首或明確分隔符，杜絕從中文目錄（如 報告/final.done）或 URL 半路偷切
 _BARE_ABS_DONE_RE = re.compile(
-    rf"{_BARE_PREFIX_LB}(?:"
-    rf"file://(?:localhost)?/{_SPAN_BODY}\.done"
-    rf"|\\\\\?\\[A-Za-z]:[\\/]{_SPAN_BODY}\.done"
-    rf"|[A-Za-z]:[\\/]{_SPAN_BODY}\.done"
-    rf"|/(?![/]){_SPAN_BODY}\.done"
+    rf"(?:"
+    rf"{_SCHEME_PREFIX_LB}file://(?:localhost)?/{_SPAN_BODY}\.done"
+    rf"|(?<![\\])\\\\\?\\[A-Za-z]:[\\/]{_SPAN_BODY}\.done"
+    rf"|(?<![A-Za-z0-9_\\/.?])[A-Za-z]:[\\/]{_SPAN_BODY}\.done"
+    rf"|{_POSIX_ABS_LB}/(?![/]){_SPAN_BODY}\.done"
     rf"){_DONE_END}",
     re.IGNORECASE,
 )
-# 非法 UNC / \\?\UNC\ / 遠端 file://host/ / 磁碟機相對 .done 整段及一般 http(s) URL — 先從裸文抹除杜絕偷抓尾段，且絕不誤吃本機 file:/// 或 file://localhost/
+# 非法遠端 file://host/（含 IPv6）、通用非本機 URI（含 IPv6 與區域碼）、UNC、磁碟機相對 .done 整段 — 先從裸文抹除，絕不誤吃本機 file:/// 或 file://localhost/
 _INVALID_DONE_SPAN_RE = re.compile(
     rf"(?:"
-    rf"{_BARE_PREFIX_LB}https?://(?:\[[0-9a-fA-F:%._+-]+\]|[^\s)\]`\"'<>，。；、（）「」『』【】])+"
+    rf"{_SCHEME_PREFIX_LB}file://(?!localhost/|/)(?:\[[^\]\s\r\n]+\])?{_SPAN_BODY}\.done{_DONE_END}"
+    rf"|{_SCHEME_PREFIX_LB}(?!file://(?:localhost/|/))[A-Za-z][A-Za-z0-9+.-]*://[^\s)\"`'<>，。；、（）「」『』【】]+"
     rf"|(?<![\\])\\\\(?!\?\\[A-Za-z]:[\\/]){_SPAN_BODY}\.done{_DONE_END}"
     rf"|(?<![:/])//{_SPAN_BODY}\.done{_DONE_END}"
-    rf"|{_BARE_PREFIX_LB}file://(?!localhost/|/){_SPAN_BODY}\.done{_DONE_END}"
-    rf"|{_BARE_PREFIX_LB}[A-Za-z]:(?![\\/]){_SPAN_BODY}\.done{_DONE_END}"
+    rf"|(?<![A-Za-z0-9_\\/.?])[A-Za-z]:(?![\\/]){_SPAN_BODY}\.done{_DONE_END}"
     rf")",
     re.IGNORECASE,
 )
@@ -1162,29 +1164,15 @@ def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | No
     if _is_strict_abs_path(clean):
         try:
             resolved = Path(clean).resolve()
-            if resolved.is_file():
-                return resolved
+            return resolved if resolved.is_file() else None
         except OSError:
-            pass
-        if project_path is not None and clean.startswith("/"):
-            # POSIX 風格的 repo 根相對連結（如 /docs/report.md）
-            try:
-                proj_root = project_path.resolve()
-                rel_part = clean.lstrip("/")
-                if not _WIN_DRIVE_REL_RE.match(rel_part):
-                    cand = (proj_root / rel_part).resolve()
-                    if cand.is_relative_to(proj_root) and cand.is_file():
-                        return cand
-            except OSError:
-                pass
+            return None
+    # 純專案相對路徑：嚴格拒絕根相對前綴（Windows 的 /foo、\foo）與任何磁碟機前綴，一律限制在 project_path 內
+    if project_path is None or clean.startswith(("/", "\\")):
         return None
-    # 相對路徑（含 Windows 下的 /x/y.md）：禁止帶任何磁碟機前綴，一律嚴格限制在 project_path 內
-    if project_path is None:
+    if _WIN_DRIVE_REL_RE.match(clean) or _WIN_ABS_PATH_RE.match(clean):
         return None
-    rel_clean = clean.lstrip("/\\")
-    if not rel_clean or _WIN_DRIVE_REL_RE.match(rel_clean) or _WIN_ABS_PATH_RE.match(rel_clean):
-        return None
-    p_rel = Path(rel_clean)
+    p_rel = Path(clean)
     if p_rel.drive or p_rel.root:
         return None
     try:
@@ -1283,12 +1271,8 @@ def _extract_done_candidates(body: str) -> list[str]:
     stripped = _BACKTICK_SPAN_RE.sub(" ", stripped)
     stripped = _INVALID_DONE_SPAN_RE.sub(" ", stripped)
     for m in _BARE_ABS_DONE_RE.finditer(stripped):
-        span = m.group(0)
-        # 貪婪整段先抹除杜絕尾段被當專案相對檔；候選則從最長整段到較短 .done 前綴依序收錄，
-        # 兼顧真實含多個 .done 之長檔名（phase.done final.done）與同行前段真實檔（real.done 以及 ghost.done）
-        ends = [seg.end() for seg in _DONE_SEGMENT_END_RE.finditer(span)]
-        for pos in reversed(ends):
-            _add(span[:pos])
+        # 單段貪婪匹配視為單一完整路徑（fail-closed 不回退較短前綴），隨後整段抹除杜絕尾段偷中專案相對檔
+        _add(m.group(0))
     stripped = _BARE_ABS_DONE_RE.sub(" ", stripped)
     for tok in _RAW_TOKEN_SPLIT_RE.split(stripped):
         _add(tok)

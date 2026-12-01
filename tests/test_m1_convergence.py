@@ -1284,11 +1284,11 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
     assert v["gc_proposals"][0]["artifacts_verified"] is False
 
-    # 3. R6：前版 v8 快取（含 replacement blob 的 deliverable_hint=True）升級至 v9 後必失效重讀且 GC 判 False；
-    #    且即使強寫成 v9 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
+    # 3. R6/R12：前版 v9 快取（含 replacement blob 的 deliverable_hint=True）升級至 v10 後必失效重讀且 GC 判 False；
+    #    且即使強寫成 v10 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
     cache = state / "cockpit" / "thread-tags-cache.json"
     upd = iso(NOW - timedelta(hours=1))
-    for ver, expect_reads in ((8, 1), (9, 0)):
+    for ver, expect_reads in ((9, 1), (10, 0)):
         cache.write_text(json.dumps({
             "version": ver,
             "entries": {"t-br": {
@@ -1508,12 +1508,26 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
     )
     assert gc_rm["proposals"][0]["artifacts_verified"] is True
 
-    # 3. 裸寫的 file:/// URI（含中文緊貼與全形括號）不可被 UNC 過濾誤吃，必須通過
+    # 3. 裸寫 file:/// 與 file://localhost/、全形括號檔名、半形 (x86)/[v1] 檔名、以及標點或括號隔開的獨立標記皆必須通過
     file_uri_done = done_file.resolve().as_uri()
+    localhost_uri = file_uri_done.replace("file:///", "file://localhost/", 1)
+    fw_no_sp = repo / "report（v2）.done"
+    fw_sp = repo / "build（v2） finish.done"
+    pf_dir = repo / "Program Files (x86)" / "app"
+    pf_dir.mkdir(parents=True)
+    pf_real = pf_dir / "real [v1].done"
+    for f in (fw_no_sp, fw_sp, pf_real):
+        f.write_text("ok\n", encoding="utf-8")
     for body_ok, tag in (
         (f"【完成待收尾】[交付]({ext_deliver_str}) {file_uri_done}", "fu"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) 見{file_uri_done}（已完成）", "fu-cjk"),
-        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()} 以及 ghost.done", "real-and-ghost"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {localhost_uri}", "fu-localhost"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()}，ghost.done", "punct-sep"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {fw_no_sp.resolve()}", "cjk-fw-nosp"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {fw_sp.resolve()}", "cjk-fw-sp"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {pf_real.resolve()}", "paren-bracket-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) file://evilhost/share/missing.done {done_file.resolve()}", "remote-then-real"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) ({(repo / 'missing.done').resolve()}) final.done", "paren-wrapped-then-real"),
     ):
         info_ok_extra = collector.probe_t3_threads(
             ext_repo, t3_runner=lambda _p: raw,
@@ -1526,11 +1540,26 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         )
         assert gc_ok_extra["proposals"][0]["artifacts_verified"] is True, tag
 
-    # 4. 中文緊貼非法 //server/、遠端 file://evilhost/、https://[::1]/final.done 均不得偷抓專案內 final.done
+    # 4. R12 fail-closed 防回歸：
+    #    - 存在短前綴但不完整之長檔名（ok.done missing-tail.done）絕不可回退核准 ok.done；
+    #    - 中文相對目錄（報告/final.done）、裸根相對（/final.done）、IPv6 URL（file/https 含區域碼與前綴冒號）、
+    #      含 (x86)/(1) 之不存在長路徑與 UNC 均不得偷抓專案內 final.done
+    missing_prefix_full = str((repo / "ok.done missing-tail.done").resolve())
+    pf_missing = str((pf_dir / "missing.done final.done").resolve())
     for bad_extra, tag in (
+        (missing_prefix_full, "existing-prefix-missing-full"),
+        ("報告/final.done", "cjk-rel-dir"),
+        ("/final.done", "root-rel-slash"),
         ("見//server/share/missing.done final.done", "cjk-unc"),
         ("file://evilhost/share/missing.done final.done", "remote-file"),
+        ("file://[::1]/final.done", "remote-file-ipv6"),
+        ("file://[::1]/missing.done final.done", "remote-file-ipv6-multi"),
         ("https://[::1]/final.done", "https-ipv6"),
+        ("網址:https://[::1]/final.done", "label-https-ipv6"),
+        ("https://[fe80::1%25eth0]/final.done", "scoped-https-ipv6"),
+        ("路徑:C:missing.done final.done", "label-drive-rel"),
+        (pf_missing, "pf-missing-multi"),
+        (r"\\server\share\dir (1)\missing.done final.done", "unc-paren-multi"),
     ):
         info_bx = collector.probe_t3_threads(
             ext_repo, t3_runner=lambda _p: raw,
