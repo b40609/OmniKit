@@ -1250,6 +1250,13 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     assert collector._git_commit_exists(repo, short_sha) is True
     assert collector._git_commit_exists(repo, full_sha) is True
 
+    # R5：替 blob 物件建立指向 commit 的 git replacement ref，加 --no-replace-objects 後仍必判 False
+    blob_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD:README.md"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    subprocess.run(["git", "-C", str(repo), "replace", "-f", blob_sha, full_sha], check=True, capture_output=True)
+    assert collector._git_commit_exists(repo, blob_sha[:7]) is False
+    assert collector._git_commit_exists(repo, blob_sha) is False
+
     done_file = repo / "r4.done"
     done_file.write_text("ok\n", encoding="utf-8")
     log_path = state / "dispatch" / "log.jsonl"
