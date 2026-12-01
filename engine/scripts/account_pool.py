@@ -95,6 +95,7 @@ BACKOFF_BASE_SEC = 30        # 無重置時間時的 429 起始冷卻秒數
 BACKOFF_MAX_SEC = 1800       # 指數退避上限：30 分鐘（參考 Subpool）
 CLAUDE_STALE_HOURS = 12      # Claude 快照超過 12 小時標 stale
 AGY_STALE_HOURS = 2          # Antigravity 快照超過 2 小時標 stale
+T3_CACHE_STALE_HOURS = 24    # T3 快取的 AG 額度超過 24 小時另外註明過期（T3 PR #43026 自 2026-11-25 停寫）
 ALERT_REPEAT_HOURS = 24      # 同一異常 24 小時內只透過 hook 提醒一次
 
 
@@ -706,18 +707,27 @@ def parse_agy_usage(raw):
 
 
 def agy_cli_target(rows, mine=None):
-    """agy CLI 登入的是本機單一帳號（2026-11-23 實測 agy -p 沒有 --gemini-dir）；找對應的實例 id。"""
+    """agy CLI 登入的是本機單一帳號（2026-11-23 實測 agy -p 沒有 --gemini-dir）；找對應的實例 id。
+    零錯帳（2026-12-01 盲審 Astra P1）：只有兩種情況才回實例 id，其他一律回 None（呼叫端要報「未綁定」、絕不寫入任何實例）：
+    1. profile 明確標了 `agy_cli: true` 的實例（只認一個；標了好幾個也回 None，不猜）；
+    2. 全系統只有一個 Antigravity 實例（T3 裡或 profile 登記的），而且它就是唯一可自動派工的那一個。
+    以前沒標時會退回清單第一個 T3 實例，多帳號時會把 agy CLI 的額度寫到別的帳號上，所以拿掉。"""
     reg = (mine or {}).get("instances") or {}
-    for iid, spec in reg.items():
-        if isinstance(spec, dict) and spec.get("agy_cli"):
-            return iid
+    marked = [iid for iid, spec in reg.items() if isinstance(spec, dict) and spec.get("agy_cli") is True]
+    if len(marked) == 1:
+        return marked[0]
+    if marked:
+        return None
+    agy_ids = {r["id"] for r in rows if r.get("driver") == "antigravity" and r.get("in_t3") is not False}
+    agy_ids |= {iid for iid, spec in reg.items() if isinstance(spec, dict) and spec.get("driver") == "antigravity"}
     autos = [r["id"] for r in rows if r.get("driver") == "antigravity" and r.get("auto", (False,))[0]]
-    if len(autos) == 1:
+    if len(autos) == 1 and agy_ids <= {autos[0]}:
         return autos[0]
-    for r in rows:
-        if r.get("driver") == "antigravity" and r.get("in_t3"):
-            return r["id"]
-    return "antigravity"
+    return None
+
+
+AGY_CLI_UNBOUND = ("agy CLI 未綁定實例：有多個 Antigravity 實例時，要在 profile dispatch.md 的那個實例加 `agy_cli: true`，"
+                   "或用 --agy-instance 指定；為了不寫錯帳，這次沒有寫入任何實例的額度")
 
 
 def refresh_agy_usage(state, instance, *, runner=None, now=None):
@@ -1507,7 +1517,9 @@ def _agy_bucket_status(q, bucket_key, now_dt):
         return None
     fetched = parse_ts(q.get("fetched_at"))
     age_h = round(max(0.0, (now_dt - fetched).total_seconds() / 3600.0), 1) if fetched else None
-    stale = bool(q.get("stale")) or (age_h is not None and age_h > AGY_STALE_HOURS)
+    # 沒有查詢時間（缺欄位或解析不了）就不知道這份數字是什麼時候的：一律當舊資料，不能拿來判定見底（Astra 重播的誤判）
+    stale = fetched is None or bool(q.get("stale")) or (age_h is not None and age_h > AGY_STALE_HOURS)
+    t3_cache_expired = q.get("source") == "t3_cache" and (fetched is None or (age_h is not None and age_h > T3_CACHE_STALE_HOURS))
     f_rem, w_rem = b.get("five_hour_remaining_pct"), b.get("weekly_remaining_pct")
     f_rst, w_rst = parse_ts(b.get("five_hour_resets_at")), parse_ts(b.get("weekly_resets_at"))
     # 查詢之後已過重置時間：那個視窗已回滿，舊數字不再代表現況（不當成見底，也不顯示舊的剩餘）
@@ -1522,11 +1534,16 @@ def _agy_bucket_status(q, bucket_key, now_dt):
         parts.append("週已重置")
     elif w_rem is not None:
         parts.append(f"週剩 {w_rem:.0f}%" + (f"（{fmt_local(w_rst)} 重置）" if w_rst else ""))
-    if stale:
-        parts.append(f"{age_h:.0f} 小時前的資料" if age_h is not None else "舊資料")
+    if t3_cache_expired:
+        parts.append("T3 快取已過期（T3 自 2026-11-25 起停寫 Antigravity 額度，數字不代表現況）"
+                     + (f"，{age_h:.0f} 小時前" if age_h is not None else "，沒有查詢時間"))
+    elif stale:
+        parts.append(f"{age_h:.0f} 小時前的資料" if age_h is not None else "舊資料（沒有查詢時間）")
     exhausted = ((not stale) and ((f_rem is not None and f_rem <= 0 and not f_passed)
                                   or (w_rem is not None and w_rem <= 0 and not w_passed)))
-    return {"text": "、".join(parts), "stale": stale, "exhausted": exhausted,
+    has_numbers = any(v is not None for v in (f_rem, w_rem)) or f_passed or w_passed
+    quota_state = ("unknown" if stale or not has_numbers else "known_exhausted" if exhausted else "known_available")
+    return {"text": "、".join(parts), "stale": stale, "exhausted": exhausted, "quota_state": quota_state,
             "source": q.get("source"), "age_hours": age_h,
             "five_hour_remaining_pct": f_rem, "weekly_remaining_pct": w_rem,
             "five_hour_reset_passed": f_passed, "weekly_reset_passed": w_passed,
@@ -1570,6 +1587,7 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
             steps.append({"step": 1, "stage": "antigravity_gemini", "instance": iid, "bucket": "gemini",
                           "models": g_models, "status": "available",
                           "why": "預設自動派工帳號" + (f"（{bstat['text']}）" if bstat and bstat["text"] else "（T3 快取與 agy /usage 都還沒有額度）")})
+        steps[-1]["quota_state"] = bstat["quota_state"] if bstat else "unknown"
 
         # 2. 同帳號 Claude & GPT 桶（只用 Opus；Sonnet 同桶已被規則 2 過濾）
         if cross_review_claude:
@@ -1589,6 +1607,7 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
                               "models": ["claude-opus-5-5"], "status": "available",
                               "why": "同帳號 Claude & GPT 桶（Opus，不算輪換；Sonnet 同桶已過濾）" + (f"；{bstat_3p['text']}" if bstat_3p and bstat_3p["text"] else "")})
+            steps[-1]["quota_state"] = bstat_3p["quota_state"] if bstat_3p else "unknown"
 
     # Step 3：三個 Claude 實例在工作包邊界依額度挑（D3）
     sel = select_claude_instance(rows, mine, quotas, state_doc, now=now_dt)
@@ -1610,6 +1629,9 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
         manual_suggestions.append({
             "instance": r["id"], "account": r.get("account") or r.get("label") or r["id"],
             "blocked": blk, "why": why if blk else (bstat["text"] if bstat and bstat["text"] else "無異常紀錄（T3 還沒查過這個帳號的額度）"),
+            # 正交欄位：額度知不知道（quota_state）與 agent 能不能自己派（dispatch_allowed）分開；手動帳號一律不給 agent 自動派
+            "quota_state": bstat["quota_state"] if bstat else "unknown",
+            "dispatch_allowed": False,
         })
     if mode == "fallback_paid_api" and paid_api:
         steps.append({"step": 4, "stage": "fallback_paid_api", "instances": [r["id"] for r in paid_api],
@@ -1624,6 +1646,11 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
                       "manual_accounts": manual_suggestions,
                       "why": f"停下來列出各帳號狀態與重置時間由你決定（{hint}；1A 手動帳號同號平行上限 2 條，換帳號接續靠交接檔）"})
 
+    for st in steps:
+        # status 維持向下相容；dispatch_allowed 只回答「這一步 agent 能不能派」，跟額度知不知道（quota_state）是兩件事
+        st["dispatch_allowed"] = st["status"] in ("available", "fallback")
+        if st.get("stage", "").startswith("antigravity_"):
+            st.setdefault("quota_state", "unknown")
     active = next((s for s in steps if s["status"] in ("available", "fallback")), steps[-1] if steps else None)
     return {"on_exhausted": mode, "purpose": purpose, "active_step": active, "steps": steps, "claude_selection": sel}
 
@@ -1779,9 +1806,13 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
             if bs or b_blk:
                 buckets[bk] = {**(bs or {}), "cooldown": b_why if b_blk else None}
         fetched = parse_ts(aq.get("fetched_at"))
+        g_state = (buckets.get("gemini") or {}).get("quota_state") or "unknown"
         agy_rows.append({
             "instance": iid, "account": r.get("account") or r.get("label") or iid,
             "usage_scope": r.get("usage_scope"), "auto": r["auto"][0],
+            # 正交欄位：quota_state 只講額度（已知可用／已知見底／未知），dispatch_allowed 只講 agent 能不能自動派
+            "quota_state": g_state,
+            "dispatch_allowed": bool(r["auto"][0]) and not blk and g_state != "known_exhausted",
             "blocked": blk, "blocked_reason": why, "blocked_code": code,
             "quota_source": aq.get("source"),
             "quota_fetched_at": aq.get("fetched_at"),
@@ -2002,6 +2033,9 @@ def main(argv=None):
         refreshed = None
         if args.refresh_agy:
             target = args.agy_instance or agy_cli_target(rows, mine)
+            if target is None:
+                print(AGY_CLI_UNBOUND, file=sys.stderr)
+                return 2
             refreshed = refresh_agy_usage(state, target)
         view = quota_view_data(state, pol, mine, rows)
         if refreshed is not None:
@@ -2246,6 +2280,21 @@ def selftest():
            and is_blocked(dm, "ag_m", driver="antigravity", model="gemini-4-neon", now=t0)[0] is False
            and is_blocked(record_ok(st, "ag_m", driver="antigravity", model="claude-opus-5-5", now=t0)[0],
                           "ag_m", driver="antigravity", model="claude-opus-5-5", now=t0)[0] is False)
+
+        # 零錯帳（2026-12-01 Astra P1）：agy_cli 未標註、多個 Antigravity 實例時不猜；缺查詢時間不判見底
+        rows_multi = [{"id": "ag_a", "driver": "antigravity", "in_t3": True, "auto": (True, "")},
+                      {"id": "ag_b", "driver": "antigravity", "in_t3": True, "auto": (False, "")}]
+        ok("agy_cli_target：多個 Antigravity 實例且沒標 agy_cli 回 None；標了就用標的；只有一個自動實例才回它",
+           agy_cli_target(rows_multi, {"instances": {}}) is None
+           and agy_cli_target(rows_multi, {"instances": {"ag_b": {"driver": "antigravity", "agy_cli": True}}}) == "ag_b"
+           and agy_cli_target(rows_multi[:1], {"instances": {}}) == "ag_a"
+           and agy_cli_target([], {"instances": {}}) is None)
+        no_ts = _agy_bucket_status({"source": "agy_usage", "buckets": {"gemini": {"weekly_remaining_pct": 0.0}}}, "gemini", t0)
+        old_t3 = _agy_bucket_status({"source": "t3_cache", "fetched_at": iso_utc(t0 - timedelta(hours=30)),
+                                     "buckets": {"gemini": {"weekly_remaining_pct": 0.0}}}, "gemini", t0)
+        ok("_agy_bucket_status：沒有查詢時間 → stale、不算見底、quota_state unknown；T3 快取逾 24 小時註明過期",
+           no_ts["stale"] is True and no_ts["exhausted"] is False and no_ts["quota_state"] == "unknown"
+           and old_t3["stale"] is True and old_t3["exhausted"] is False and "T3 快取已過期" in old_t3["text"])
 
         # Hook 警示與 24 小時去重
         record_error(st, "ag_v", "validation_required", url="https://accounts.google.com/v", now=t0)
