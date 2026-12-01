@@ -1284,11 +1284,11 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
     assert v["gc_proposals"][0]["artifacts_verified"] is False
 
-    # 3. R6：前版 v4 快取（含 replacement blob 的 deliverable_hint=True）升級至 v5 後必失效重讀且 GC 判 False；
-    #    且即使強寫成 v5 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
+    # 3. R6：前版 v5 快取（含 replacement blob 的 deliverable_hint=True）升級至 v6 後必失效重讀且 GC 判 False；
+    #    且即使強寫成 v6 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
     cache = state / "cockpit" / "thread-tags-cache.json"
     upd = iso(NOW - timedelta(hours=1))
-    for ver, expect_reads in ((4, 1), (5, 0)):
+    for ver, expect_reads in ((5, 1), (6, 0)):
         cache.write_text(json.dumps({
             "version": ver,
             "entries": {"t-br": {
@@ -1364,11 +1364,11 @@ def test_r7_p1_relative_paths_saved_as_absolute_and_cwd_independent(short_tmp: P
     assert gc3["proposals"][0]["artifacts"] == {"log_entry": True, "deliverable": False, "done_marker": False}
     assert gc3["proposals"][0]["artifacts_verified"] is False
 
-    # 4. 舊版 v4 快取含相對路徑（即使 other_cwd 有同名檔）升級至 v5 後必失效重讀並判 False
+    # 4. 舊版 v5 快取含相對路徑（即使 other_cwd 有同名檔）升級至 v6 後必失效重讀並判 False
     cache.write_text(json.dumps({
-        "version": 4,
+        "version": 5,
         "entries": {"t-rel": {
-            "v": 4, "thread_id": "t-rel", "updated_at": iso(NOW - timedelta(hours=1)), "status_tag": "【完成待收尾】",
+            "v": 5, "thread_id": "t-rel", "updated_at": iso(NOW - timedelta(hours=1)), "status_tag": "【完成待收尾】",
             "first_line": "【完成待收尾】ok", "deliverable_hint": True, "deliverable_ref": "deliver.md",
             "done_marker": True, "done_marker_path": "job.done",
         }},
@@ -1379,3 +1379,40 @@ def test_r7_p1_relative_paths_saved_as_absolute_and_cwd_independent(short_tmp: P
         tag_cache=cache,
     )
     assert reads == ["t-rel"] and info4["threads"][0]["deliverable_hint"] is False and info4["threads"][0]["done_marker"] is False
+
+
+def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, monkeypatch):
+    """R8 P1：Windows 磁碟機相對路徑（C:deliver.md）搭配 \\\\?\\ 專案路徑與 .. 逃逸路徑一律拒絕，絕不落到 cwd 假檔。"""
+    state = short_tmp / "st"
+    repo = _project(state, short_tmp, "WinDrv")
+    other_cwd = short_tmp / "other_cwd"
+    other_cwd.mkdir()
+    done_file = repo / "ok.done"
+    done_file.write_text("ok\n", encoding="utf-8")
+    (other_cwd / "deliver.md").write_text("decoy\n", encoding="utf-8")
+    log_path = state / "dispatch" / "log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(json.dumps({"ts": iso(NOW - timedelta(minutes=2)), "project": "WinDrv",
+                                    "instance": "claudeAgent", "thread_id": "t-win"}) + "\n", encoding="utf-8")
+    monkeypatch.chdir(other_cwd)
+    drive = Path(other_cwd).drive or "C:"
+    ext_repo = Path(f"\\\\?\\{repo.resolve()}") if os.name == "nt" else repo
+    raw = [_thread("t-win", "completed", openPullRequestCount=0)]
+
+    for bad_link in (f"{drive}deliver.md", "../other_cwd/deliver.md"):
+        info = collector.probe_t3_threads(
+            ext_repo,
+            t3_runner=lambda _p: raw,
+            t3_show_runner=lambda _tid, _lnk=bad_link: f"【完成待收尾】[交付]({_lnk}) {done_file.name}",
+            tag_cache=state / "cockpit" / f"cache-{abs(hash(bad_link))}.json",
+        )
+        assert info["threads"][0]["deliverable_hint"] is False, bad_link
+        gc = threads_gov.evaluate_gc_dry_run(
+            [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info}], set(), now=NOW, log_path=log_path
+        )
+        assert gc["proposals"][0]["artifacts"]["deliverable"] is False, bad_link
+        assert gc["proposals"][0]["artifacts_verified"] is False, bad_link
+
+    # 重驗端同樣拒絕磁碟機相對路徑
+    assert collector._is_existing_abs_file(f"{drive}deliver.md") is False
+    assert collector._verify_deliverable_ref(f"{drive}deliver.md", ext_repo) is False
