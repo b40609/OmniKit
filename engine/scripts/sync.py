@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
@@ -873,20 +874,53 @@ def _toml_has_table_prefix(doc: dict, prefix: tuple[str, ...]) -> bool:
     return True
 
 
+def _delete_toml_prefix(doc: dict, prefix: tuple[str, ...]) -> None:
+    """從解析後的 TOML dict 移除指定鍵路徑，並清理因此變空的父表以供語意等價比對。"""
+    if not prefix:
+        return
+    stack: list[tuple[dict, str]] = []
+    cur: object = doc
+    for seg in prefix[:-1]:
+        if isinstance(cur, dict) and seg in cur:
+            stack.append((cur, seg))
+            cur = cur[seg]
+        else:
+            return
+    if isinstance(cur, dict) and prefix[-1] in cur:
+        del cur[prefix[-1]]
+    while stack:
+        parent, seg = stack.pop()
+        if isinstance(parent.get(seg), dict) and not parent[seg]:
+            del parent[seg]
+        else:
+            break
+
+
+def _has_odd_trailing_backslashes(text: str, end_idx: int) -> bool:
+    cnt = 0
+    j = end_idx - 1
+    while j >= 0 and text[j] == "\\":
+        cnt += 1
+        j -= 1
+    return (cnt % 2) == 1
+
+
 def remove_codex_toml_tables(txt: str, targets: list[tuple[str, ...]]) -> tuple[str, list[str]]:
-    """以純文字安全移除 Codex config.toml 中指定的 table 區段（含其子表），寫回前以 tomllib 強制驗證。"""
+    """以純文字安全移除 Codex config.toml 中指定的 table 區段（含其子表），
+    寫回前以 tomllib 重新解析並強制驗證「語意上嚴格等於原檔只拿掉目標區段」；若不安全則原樣退回。"""
     if not txt.strip() or not targets:
         return txt, []
     try:
-        doc = tomllib.loads(txt)
+        orig_doc = tomllib.loads(txt)
     except tomllib.TOMLDecodeError:
         return txt, []
-    present = [t for t in targets if _toml_has_table_prefix(doc, t)]
+    present = [t for t in targets if _toml_has_table_prefix(orig_doc, t)]
     if not present:
         return txt, []
 
     lines = txt.splitlines()
     out: list[str] = []
+    removed_targets: list[tuple[str, ...]] = []
     removed: list[str] = []
     skipping = False
     ml_delim: str | None = None
@@ -900,16 +934,17 @@ def remove_codex_toml_tables(txt: str, targets: list[tuple[str, ...]]) -> tuple[
                     label = ".".join(matched)
                     if label not in removed:
                         removed.append(label)
+                        removed_targets.append(matched)
                     continue
                 skipping = False
         if not skipping:
             out.append(line)
-        # 追蹤多行字串開關（""" 或 '''），避免把多行字串內部以 [ 開頭的行誤判為 table header
+        # 追蹤多行字串開關（""" 或 '''），精確計算反斜線奇偶避免 """C:\\""" 誤判
         scan = line
         i = 0
         while i < len(scan):
             if ml_delim is not None:
-                if scan[i:i + 3] == ml_delim and (ml_delim == "'''" or (i == 0 or scan[i - 1] != "\\")):
+                if scan[i:i + 3] == ml_delim and (ml_delim == "'''" or not _has_odd_trailing_backslashes(scan, i)):
                     ml_delim = None
                     i += 3
                     continue
@@ -938,21 +973,26 @@ def remove_codex_toml_tables(txt: str, targets: list[tuple[str, ...]]) -> tuple[
 
     if not removed:
         return txt, []
-    # 收斂因移除區段遺留的連續多餘空行
-    cleaned: list[str] = []
-    blank_run = 0
-    for ln in out:
-        if not ln.strip():
-            blank_run += 1
-            if blank_run <= 2:
-                cleaned.append(ln)
-        else:
-            blank_run = 0
-            cleaned.append(ln)
-    while cleaned and not cleaned[0].strip():
-        cleaned.pop(0)
-    res = "\n".join(cleaned) + ("\n" if cleaned and (txt.endswith("\n") or cleaned) else "")
-    tomllib.loads(res)  # 強制驗證移除後仍為合法 TOML
+    # 只修剪檔案開頭與結尾因刪除區段留下的空白，絕不動其他區段（含多行字串）內部的空行
+    while out and not out[0].strip():
+        out.pop(0)
+    while out and not out[-1].strip():
+        out.pop()
+    res = ("\n".join(out) + "\n") if out else ""
+    try:
+        after_doc = tomllib.loads(res) if res.strip() else {}
+    except tomllib.TOMLDecodeError:
+        return txt, []
+    expected_doc = copy.deepcopy(orig_doc)
+    for t in removed_targets:
+        _delete_toml_prefix(expected_doc, t)
+    # 若原檔仍有保留空的父表（例如原本 [plugins] 底下只有被刪掉的子表但有空父表宣告），兩邊同以語意比對
+    if after_doc != expected_doc:
+        # 容許原本頂層父表保留為空 dict（例如原本存在獨立 [plugins] header），但除此之外不得有任何差異
+        norm_after = {k: v for k, v in after_doc.items() if not (k in {t[0] for t in removed_targets} and v == {})}
+        norm_expected = {k: v for k, v in expected_doc.items() if not (k in {t[0] for t in removed_targets} and v == {})}
+        if norm_after != norm_expected:
+            return txt, []
     return res, removed
 
 
@@ -1420,26 +1460,43 @@ def disconnect(env: Env) -> list[str]:
                     _run_cli(env, [*codex_cmd, "plugin", "marketplace", "remove", curated_mkt], {"CODEX_HOME": str(d)})
             if is_shadow_shared and d.is_dir():
                 # T3 authOverlay shadow 共用目錄不可跑 codex plugin CLI（會建立 .tmp 撞壞 shadow），
-                # 改以純文字 TOML 安全移除 OmniKit 外掛與 marketplace 區段，並明確回報快取殘留。
+                # 改以純文字 TOML 安全移除 OmniKit 外掛與 marketplace 區段，並核對實際殘留不假報。
                 removed_tbls: list[str] = []
+                remaining_tbls: list[str] = []
+                toml_err: str | None = None
+                targets_s: list[tuple[str, ...]] = [("plugins", cpid) for cpid in curated_codex_plugins]
+                targets_s.append(("marketplaces", curated_mkt))
                 if cfg_p.is_file():
-                    txt_s, nl_s = codex_hooks.read(cfg_p)
-                    targets_s: list[tuple[str, ...]] = [("plugins", cpid) for cpid in curated_codex_plugins]
-                    targets_s.append(("marketplaces", curated_mkt))
-                    new_txt_s, removed_tbls = remove_codex_toml_tables(txt_s, targets_s)
-                    if removed_tbls and new_txt_s != txt_s:
-                        codex_hooks.write(cfg_p, new_txt_s, nl_s)
-                        lines.append(
-                            f"已離線移除 Codex（{d.name}，T3 shadow 共用目錄）config.toml 區段："
-                            f"{', '.join(removed_tbls)}（已略過 codex plugin CLI 避免建立 .tmp 衝突）"
-                        )
+                    try:
+                        txt_s, nl_s = codex_hooks.read(cfg_p)
+                        new_txt_s, removed_tbls = remove_codex_toml_tables(txt_s, targets_s)
+                        if removed_tbls and new_txt_s != txt_s:
+                            codex_hooks.write(cfg_p, new_txt_s, nl_s)
+                            lines.append(
+                                f"已離線移除 Codex（{d.name}，T3 shadow 共用目錄）config.toml 區段："
+                                f"{', '.join(removed_tbls)}（已略過 codex plugin CLI 避免建立 .tmp 衝突）"
+                            )
+                        after_txt_s = new_txt_s if removed_tbls else txt_s
+                        after_doc_s = tomllib.loads(after_txt_s) if after_txt_s.strip() else {}
+                        remaining_tbls = [".".join(t) for t in targets_s if _toml_has_table_prefix(after_doc_s, t)]
+                    except (OSError, tomllib.TOMLDecodeError) as exc:
+                        toml_err = str(exc)
+                if toml_err:
+                    lines.append(
+                        f"警告：Codex（{d.name}，T3 shadow 共用目錄）無法解析 config.toml 離線清理外掛（{toml_err[:120]}），請手動檢查"
+                    )
+                elif remaining_tbls:
+                    lines.append(
+                        f"提醒：Codex（{d.name}，T3 shadow 共用目錄）config.toml 仍有無法安全自動移除的項目（例如 inline table）："
+                        f"{', '.join(remaining_tbls)}（請手動編輯 {cfg_p} 移除）"
+                    )
                 cache_dir = d / "plugins" / "cache" / curated_mkt
                 if cache_dir.exists():
                     lines.append(
                         f"提醒：Codex（{d.name}，T3 shadow 共用目錄）略過 codex plugin CLI，外掛快取目錄仍保留：{cache_dir}"
                         "（如需徹底清空請手動刪除該目錄，切勿以 CODEX_HOME 指向該目錄執行 codex plugin）"
                     )
-                elif not removed_tbls and (curated_codex_plugins or curated_mkt):
+                elif not removed_tbls and not remaining_tbls and not toml_err and (curated_codex_plugins or curated_mkt):
                     lines.append(
                         f"Codex（{d.name}，T3 shadow 共用目錄）已略過 codex plugin CLI（config.toml 與快取均無 {curated_mkt} 殘留）"
                     )

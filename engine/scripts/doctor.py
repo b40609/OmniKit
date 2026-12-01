@@ -336,11 +336,12 @@ def check_permissions_and_hooks(env: sync.Env, agents: list[str], claude_dirs: l
     return out
 
 
-def check_t3_health(home: Path, agents: list[str]) -> list[dict]:
+def check_t3_health(home: Path, agents: list[str], environ: dict | None = None) -> list[dict]:
     """T3 專屬健康檢查（Fable 第 6 節第 7 點）：列舉實例、skills junction、規則卡住比對、實例薄 plugin。"""
-    if "antigravity" not in agents or not (home / ".t3").is_dir() or not homes.t3_initialized(home):
+    t3_root = homes.t3_base_dir(home, environ)
+    if "antigravity" not in agents or not t3_root.is_dir() or not homes.t3_initialized(home, environ):
         return []
-    found_profiles, err = homes.t3_antigravity_profiles(home)
+    found_profiles, err = homes.t3_antigravity_profiles(home, environ)
     if err:
         return [row("T3 健康", "Antigravity", "實例列舉", FAIL, err)]
     out = []
@@ -452,12 +453,13 @@ def check_t3_codex_shadow_isolation(home: Path, agents: list[str], environ: dict
             continue
 
         def _conflict_row(shared_label: str, shared_path: Path, hits: list[str]) -> dict:
-            login_hint = f"CODEX_HOME={shared_label} codex login"
+            ps_hint = f"$env:CODEX_HOME='{shared_label}'; codex login"
+            posix_hint = f"CODEX_HOME={shared_label} codex login"
             return row(
                 "T3 健康", lbl, "Codex shadow home 隔離", FAIL,
                 f"偵測到 shadow 實體重疊衝突：{', '.join(hits)}（{shared_label} 與 {shadow_dir} 同時存在非 symlink 實體項目，"
                 "T3 開啟該實例將失敗）；建議移除衝突項目，或改為 direct 模式（於 T3 settings.json 移除 setupMode: managed 與 shadowHomePath，"
-                f"再以 `{login_hint}` 重新登入）",
+                f"再以 `{ps_hint}` 或 `{posix_hint}` 重新登入）",
             )
 
         if not raw_home:
@@ -524,7 +526,26 @@ def check_t3_codex_shadow_isolation(home: Path, agents: list[str], environ: dict
     return out
 
 
-def _ephemeral_marketplace_reason(raw_path: str) -> str | None:
+def _is_codex_bundled_marketplace(path_norm: str, codex_dirs: list[Path], t3_base: Path | None) -> bool:
+    """只放行位於已知 Codex home 或 T3 shadow 目錄底下的 .tmp/bundled-marketplaces，避免 TEMP 偽裝路徑被誤放行。"""
+    for cdir in codex_dirs:
+        c_norm = os.path.normcase(str(homes.canonical(cdir))).replace("\\", "/").rstrip("/")
+        prefix = c_norm + "/.tmp/bundled-marketplaces"
+        if path_norm == prefix or path_norm.startswith(prefix + "/"):
+            return True
+    if t3_base is not None:
+        prov_norm = os.path.normcase(str(homes.canonical(t3_base / "userdata" / "providers" / "codex"))).replace("\\", "/").rstrip("/")
+        if path_norm.startswith(prov_norm + "/") and "/shadow/.tmp/bundled-marketplaces" in path_norm:
+            return True
+    return False
+
+
+def _ephemeral_marketplace_reason(
+    raw_path: str,
+    *,
+    codex_dirs: list[Path] | tuple[Path, ...] = (),
+    t3_base: Path | None = None,
+) -> str | None:
     """判斷本機 marketplace 來源路徑是否落在易逝的 worktree 或系統暫存目錄底下。"""
     s = raw_path.strip()
     if not s:
@@ -532,16 +553,22 @@ def _ephemeral_marketplace_reason(raw_path: str) -> str | None:
     if s.startswith("\\\\?\\"):
         s = s[4:]
     norm = s.replace("\\", "/").lower()
-    # 排除 Codex 內建 bundled-marketplaces（位於 .codex/.tmp/bundled-marketplaces）
-    if "/.tmp/bundled-marketplaces" in norm:
+    try:
+        path_norm = os.path.normcase(str(homes.canonical(Path(s)))).replace("\\", "/")
+    except OSError:
+        path_norm = norm
+    if _is_codex_bundled_marketplace(path_norm, list(codex_dirs), t3_base):
         return None
-    if "/.t3/worktrees/" in norm or "/.claude/worktrees/" in norm:
+    if "/.t3/worktrees/" in norm or "/.claude/worktrees/" in norm or "/.codex/worktrees/" in norm:
         return "暫時 worktree"
+    if t3_base is not None:
+        wt_norm = os.path.normcase(str(homes.canonical(t3_base / "worktrees"))).replace("\\", "/").rstrip("/")
+        if path_norm == wt_norm or path_norm.startswith(wt_norm + "/"):
+            return "暫時 worktree"
     if "/appdata/local/temp/" in norm or norm.startswith("/tmp/") or norm.startswith("/var/folders/"):
         return "暫存目錄"
     try:
         tmp_norm = os.path.normcase(str(homes.canonical(Path(tempfile.gettempdir())))).replace("\\", "/").rstrip("/")
-        path_norm = os.path.normcase(str(homes.canonical(Path(s)))).replace("\\", "/")
         if tmp_norm and (path_norm == tmp_norm or path_norm.startswith(tmp_norm + "/")):
             return "暫存目錄"
     except OSError:
@@ -554,8 +581,10 @@ def check_ephemeral_marketplaces(
     agents: list[str],
     claude_dirs: list[Path],
     codex_dirs: list[Path],
+    environ: dict | None = None,
 ) -> list[dict]:
     """巡檢 Claude known_marketplaces.json 與 Codex config.toml [marketplaces.*] 是否指向暫時 worktree 或 TEMP。"""
+    t3_base = homes.t3_base_dir(home, environ)
     hits: list[str] = []
     checked = 0
     if "claude-code" in agents:
@@ -582,7 +611,7 @@ def check_ephemeral_marketplaces(
                     continue
                 checked += 1
                 for cand in candidates:
-                    reason = _ephemeral_marketplace_reason(cand)
+                    reason = _ephemeral_marketplace_reason(cand, codex_dirs=codex_dirs, t3_base=t3_base)
                     if reason:
                         hits.append(f"Claude（{cdir.name}）{mname} 指向{reason}：{cand}")
                         break
@@ -605,7 +634,7 @@ def check_ephemeral_marketplaces(
                 if not src_p:
                     continue
                 checked += 1
-                reason = _ephemeral_marketplace_reason(src_p)
+                reason = _ephemeral_marketplace_reason(src_p, codex_dirs=codex_dirs, t3_base=t3_base)
                 if reason:
                     hits.append(f"Codex（{xdir.name}）{mname} 指向{reason}：{src_p}")
     if hits:
@@ -636,9 +665,9 @@ def _has_open_pr(payload: dict) -> bool:
     return False
 
 
-def check_t3_settlement_guard(home: Path, now: datetime | None = None) -> list[dict]:
+def check_t3_settlement_guard(home: Path, now: datetime | None = None, environ: dict | None = None) -> list[dict]:
     """T3 防誤封存／漏球巡檢（純只讀）：檢查 PR 合併自動封存設定與 statev2.sqlite 異常封存。"""
-    userdata = home / ".t3" / "userdata"
+    userdata = homes.t3_userdata_dir(home, environ)
     db = userdata / "statev2.sqlite"
     if not db.is_file():
         return []
@@ -957,10 +986,10 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_rules(env, agents, claude_dirs, codex_dirs)
     rows += check_skills(env, agents, claude_dirs, codex_dirs)
     rows += check_permissions_and_hooks(env, agents, claude_dirs, codex_dirs)
-    rows += check_t3_health(env.home, agents)
+    rows += check_t3_health(env.home, agents, environ)
     rows += check_t3_codex_shadow_isolation(env.home, agents, environ)
-    rows += check_ephemeral_marketplaces(env.home, agents, claude_dirs, codex_dirs)
-    rows += check_t3_settlement_guard(env.home)
+    rows += check_ephemeral_marketplaces(env.home, agents, claude_dirs, codex_dirs, environ)
+    rows += check_t3_settlement_guard(env.home, environ=environ)
     rows += check_t3_privacy(env.home)
     rows += check_hook_e2e_and_python(env, sync.ROOT)
     rows += check_repo_invariants(sync.resolve_real_repo(env.repo, env.state))
@@ -1201,9 +1230,12 @@ def selftest() -> int:
               and iso_rows["T3（codex_dup）"]["status"] == WARN
               and iso_rows["T3（codex_rel）"]["status"] == WARN)
 
-        # marketplace 暫時路徑巡檢：抓出 .t3/worktrees 與 TEMP，放行正常固定 repo 與內建 bundled-marketplaces
+        # marketplace 暫時路徑巡檢：抓出 .t3/worktrees、.codex/worktrees、TEMP 與 TEMP 下偽裝 bundled-marketplaces，
+        # 放行正常固定 repo 與真正 codex_dir/.tmp/bundled-marketplaces
         km_dir = home / ".claude" / "plugins"
         km_dir.mkdir(parents=True, exist_ok=True)
+        real_bundled = home / ".codex" / ".tmp" / "bundled-marketplaces" / "openai-bundled"
+        fake_bundled_in_temp = base / "fake-place" / ".tmp" / "bundled-marketplaces" / "spoof"
         (km_dir / "known_marketplaces.json").write_text(json.dumps({
             "omnikit-b40609": {
                 "source": {"source": "directory", "path": r"C:\Users\user\.t3\worktrees\OmniKit\t3-abc"},
@@ -1212,9 +1244,11 @@ def selftest() -> int:
         }), encoding="utf-8")
         (home / ".codex" / "config.toml").write_text(
             '[marketplaces.openai-bundled]\nsource_type = "local"\n'
-            "source = '\\\\?\\C:\\Users\\user\\.codex\\.tmp\\bundled-marketplaces\\openai-bundled'\n\n"
-            '[marketplaces.temp-bad]\nsource_type = "local"\n'
-            f'source = {json.dumps(str(base / "ephemeral-mkt"))}\n',
+            f'source = {json.dumps(str(real_bundled))}\n\n'
+            '[marketplaces.spoof-bundled]\nsource_type = "local"\n'
+            f'source = {json.dumps(str(fake_bundled_in_temp))}\n\n'
+            '[marketplaces.codex-wt]\nsource_type = "local"\n'
+            'source = "C:\\\\Users\\\\user\\\\.codex\\\\worktrees\\\\wt-1"\n',
             encoding="utf-8",
         )
         ep_bad = check_ephemeral_marketplaces(home, ["claude-code", "codex"], [home / ".claude"], [home / ".codex"])
@@ -1226,15 +1260,18 @@ def selftest() -> int:
         }), encoding="utf-8")
         (home / ".codex" / "config.toml").write_text(
             '[marketplaces.openai-bundled]\nsource_type = "local"\n'
-            "source = '\\\\?\\C:\\Users\\user\\.codex\\.tmp\\bundled-marketplaces\\openai-bundled'\n\n"
+            f'source = {json.dumps(str(real_bundled))}\n\n'
             '[marketplaces.omnikit-b40609]\nsource_type = "local"\n'
             "source = 'C:\\Users\\user\\Desktop\\OmniKit'\n",
             encoding="utf-8",
         )
         ep_ok = check_ephemeral_marketplaces(home, ["claude-code", "codex"], [home / ".claude"], [home / ".codex"])
-        check("marketplace 暫時路徑檢查：worktree／TEMP 判 WARN，固定路徑與內建 bundled-marketplaces 判 OK",
+        check("marketplace 暫時路徑檢查：worktree／TEMP 與偽裝 bundled 判 WARN，固定路徑與真實 codex_dir/.tmp/bundled-marketplaces 判 OK",
               len(ep_bad) == 1 and ep_bad[0]["status"] == WARN
-              and "omnikit-b40609" in ep_bad[0]["detail"] and "temp-bad" in ep_bad[0]["detail"]
+              and "omnikit-b40609" in ep_bad[0]["detail"]
+              and "spoof-bundled" in ep_bad[0]["detail"]
+              and "codex-wt" in ep_bad[0]["detail"]
+              and "openai-bundled" not in ep_bad[0]["detail"]
               and len(ep_ok) == 1 and ep_ok[0]["status"] == OK)
 
     failed = [n for n, ok in checks if not ok]

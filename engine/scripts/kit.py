@@ -1007,11 +1007,38 @@ def apply_tool_toggle(
                 xkey = os.path.normcase(str(homes.canonical(xdir)))
                 if xkey in shadow_shared:
                     iids = "、".join(iid for iid, _ in shadow_shared[xkey])
-                    warnings.append(
-                        f"Codex（{xdir.name}）由 T3 authOverlay shadow 實例（{iids}）共用，已略過直接執行 codex plugin，"
-                        f"避免在 shared home 建立 .tmp 觸發 T3 CodexShadowHomeEntryConflictError"
-                        f"（建議於 T3 settings.json 移除 setupMode: managed 與 shadowHomePath 改用 direct 模式，並以 CODEX_HOME={xdir} codex login 重新登入）"
-                    )
+                    if enable:
+                        warnings.append(
+                            f"Codex（{xdir.name}）由 T3 authOverlay shadow 實例（{iids}）共用，已略過直接執行 codex plugin，"
+                            f"避免在 shared home 建立 .tmp 觸發 T3 CodexShadowHomeEntryConflictError"
+                            f"（建議於 T3 settings.json 移除 setupMode: managed 與 shadowHomePath 改用 direct 模式，"
+                            f"再執行 `$env:CODEX_HOME='{xdir}'; codex login` 或 `CODEX_HOME={xdir} codex login` 重新登入）"
+                        )
+                    else:
+                        import codex_hooks
+                        import sync
+                        import tomllib
+
+                        cfg_p = xdir / "config.toml"
+                        if not cfg_p.is_file():
+                            actions.append(f"Codex（{xdir.name}，T3 shadow 共用目錄）無 config.toml，已略過 codex plugin CLI")
+                        else:
+                            try:
+                                txt_s, nl_s = codex_hooks.read(cfg_p)
+                                doc_s = tomllib.loads(txt_s) if txt_s.strip() else {}
+                                if not sync._toml_has_table_prefix(doc_s, ("plugins", plugin_id)):
+                                    actions.append(f"Codex（{xdir.name}，T3 shadow 共用目錄）未啟用 {plugin_id}，已略過 codex plugin CLI")
+                                else:
+                                    new_txt_s, removed_s = sync.remove_codex_toml_tables(txt_s, [("plugins", plugin_id)])
+                                    if removed_s and new_txt_s != txt_s:
+                                        codex_hooks.write(cfg_p, new_txt_s, nl_s)
+                                        actions.append(f"Codex（{xdir.name}，T3 shadow 共用目錄）已離線從 config.toml 移除 {plugin_id}")
+                                    else:
+                                        warnings.append(
+                                            f"Codex（{xdir.name}，T3 shadow 共用目錄）config.toml 中 {plugin_id} 無法安全自動移除（例如 inline table），請手動編輯 {cfg_p}"
+                                        )
+                            except (OSError, tomllib.TOMLDecodeError) as exc:
+                                warnings.append(f"Codex（{xdir.name}，T3 shadow 共用目錄）離線停用 {plugin_id} 失敗：{str(exc)[:100]}")
                     continue
                 attempted_cli += 1
                 xenv = {"CODEX_HOME": str(xdir)}
