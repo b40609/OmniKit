@@ -1112,3 +1112,53 @@ def test_r5_reinit_rejects_question_change_or_subquestion_removal_without_force(
     assert forced_led["init_overrides"]
     assert any("--force" in g for g in sw.status(forced_led)["gaps"])
 
+
+# ---------- R6（2026-12-01 第六輪複審）----------
+
+@pytest.mark.parametrize("bad", [
+    "https://example.org../doc",
+    "file://bad%0Ahost.example/doc",
+    "http://[::1%GG]/doc",
+    "https://example.org%GG/doc",
+    "http://[::1%25bad space]/doc",
+])
+def test_r6_double_trailing_dot_file_bad_host_and_bad_ipv6_zone_rejected(sw, bad):
+    """R6-1：雙尾點網域、file:// 惡意主機、不完整百分比序列與非法 IPv6 zone 一律拒絕。"""
+    with pytest.raises(ValueError):
+        sw.check_source(bad)
+    with pytest.raises(ValueError):
+        sw.norm_source(bad)
+
+
+def test_r6_ipv6_canonical_and_file_localhost_count_as_one_source(sw):
+    """R6-1：[::1] 與 [0:0:0:0:0:0:0:1] 正規化為同一份來源；file://localhost/x 與 file:///x 算同一份。"""
+    n = sw.norm_source
+    assert n("http://[::1]/doc") == n("http://[0:0:0:0:0:0:0:1]/doc")
+    assert n("http://[::1%25eth0]/doc") == n("http://[0:0:0:0:0:0:0:1%25ETH0]/doc")
+    assert n("file://localhost/tmp/doc.md") == n("file:///tmp/doc.md")
+
+
+def test_r6_force_removed_subquestion_allows_later_append_and_failed_init_never_unlinks_ledger(sw, tmp_path):
+    """R6-2 & R6-3：強制移除有筆記的子問題後可合法追加新子問題；失敗的 init 絕不刪除既有帳本檔。"""
+    lp = tmp_path / "led.json"
+    assert sw.main(["init", str(lp), "--question", "q", "--sub", "a", "--sub", "b", "--level", "L1"]) == 0
+    led = sw.load(lp)
+    full_group(sw, led, "g1", ["x/y"], extra=("hn", "web-zh", "related"))
+    sw.note(led, "p1", "https://example.org/1", "b")
+    sw.save(lp, led)
+
+    # 先以 --force 移除有筆記的 b，再合法追加 c → exit 0
+    assert sw.main(["init", str(lp), "--sub", "a", "--force"]) == 0
+    assert sw.main(["init", str(lp), "--sub", "a", "--sub", "c"]) == 0
+    assert sw.load(lp)["subquestions"] == ["a", "c"]
+
+    # 失敗的 init（例如 --min-stars -1）不會刪掉既有帳本，全新路徑失敗也不建立帳本 JSON
+    saved = lp.read_bytes()
+    assert sw.main(["init", str(lp), "--min-stars", "-1"]) == 2
+    assert lp.is_file() and lp.read_bytes() == saved
+
+    fresh = tmp_path / "never_created.json"
+    assert sw.main(["init", str(fresh), "--min-stars", "-1"]) == 2
+    assert not fresh.exists()
+
+
