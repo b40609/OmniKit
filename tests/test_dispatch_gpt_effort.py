@@ -187,14 +187,15 @@ def test_carbon_cooldown_picks_codex_sol_high_with_explicit_options():
 
 @pytest.mark.parametrize("alias", ["gpt", "codex", "GPT", "codex-sol", "codex-astra"])
 def test_gpt_author_reviewed_by_opus_xhigh_or_carbon_high(alias):
-    for judge in (None, carbon_blocked_judge):
-        t = dispatch.resolved(POL, THREE, "claude", judge=judge)
-        for task in ("synthesis", "major-change", "accounting", "architecture", "verify", "hard-bug"):
-            r = dispatch.brief_pick(POL, THREE, t, None, task, alias)["review"]
-            assert fam(r["author_class"]) == "codex"
-            if r.get("class"):
-                assert (r["class"], r["thinking"]) in {("claude-opus", "xhigh"), ("gemini-carbon", "high"),
-                                                       ("claude-fable", "high")}, (task, r["class"], r["thinking"])
+    # 2026-12-01：有 Fable 的 profile 也一樣（Fable 只審 Gemini 產出，見 test_dispatch_pr30_fixes）
+    with_fable = {"instances": {**THREE["instances"], "c1": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-fable"]}}}
+    for mine in (THREE, with_fable):
+        for judge in (None, carbon_blocked_judge):
+            t = dispatch.resolved(POL, mine, "claude", judge=judge)
+            for task in ("synthesis", "major-change", "accounting", "architecture", "verify", "hard-bug"):
+                r = dispatch.brief_pick(POL, mine, t, None, task, alias)["review"]
+                assert fam(r["author_class"]) == "codex"
+                assert (r["class"], r["thinking"]) in {("claude-opus", "xhigh"), ("gemini-carbon", "high")},                     (task, r.get("class"), r.get("thinking"))
 
 
 def test_family_aliases_and_unknown_author():
@@ -257,21 +258,23 @@ def test_single_vendor_prints_same_vendor_degraded_hint():
 
 
 def test_manual_accounts_hint_when_no_auto_cross_reviewer():
+    # 2026-12-01：Gemini 手動帳號照 11-30 追加第 3 點暫停推薦（見 test_dispatch_pr30_fixes），這裡用 GPT 手動帳號驗同一套篩選
     rows = [
-        {"id": "ag_m1", "driver": "antigravity", "usage_scope": "manual_only", "registered": True, "owner": None, "in_t3": True, "enabled": True},
-        {"id": "ag_m2", "driver": "antigravity", "usage_scope": "manual_only", "registered": True, "owner": None, "in_t3": False, "enabled": True},
+        {"id": "cx_m1", "driver": "codex", "usage_scope": "manual_only", "registered": True, "owner": None, "in_t3": True, "enabled": True},
+        {"id": "cx_m2", "driver": "codex", "usage_scope": "manual_only", "registered": True, "owner": None, "in_t3": False, "enabled": True},
         {"id": "cx_other", "driver": "codex", "usage_scope": "manual_only", "registered": False, "owner": None, "in_t3": True, "enabled": True},
+        {"id": "ag_m1", "driver": "antigravity", "usage_scope": "manual_only", "registered": True, "owner": None, "in_t3": True, "enabled": True},
         {"id": "c1", "driver": "claudeAgent", "usage_scope": "auto_dispatch", "registered": True, "owner": "self", "in_t3": True, "enabled": True},
     ]
     manual = dispatch.manual_candidates(rows)
-    assert [m["instance"] for m in manual] == ["ag_m1"], "沒登記（擁有人未確認）或不在 T3 的不列"
-    mine = {"instances": {**CLAUDE_ONLY["instances"], "ag_m1": {"driver": "antigravity", "classes": []}}}
+    assert [m["instance"] for m in manual] == ["cx_m1"], "沒登記（擁有人未確認）、不在 T3、Gemini 手動帳號都不列"
+    mine = {"instances": {**CLAUDE_ONLY["instances"], "cx_m1": {"driver": "codex", "classes": []}}}
     t = dispatch.resolved(POL, mine, "claude")
     b = dispatch.brief_pick(POL, mine, t, None, "synthesis", "claude-opus", manual=manual)
     m = b["review"]["manual"]
-    assert b["review"]["source"] == "none" and (m["class"], m["thinking"], m["instances"]) == ("gemini-carbon", "high", ["ag_m1"])
+    assert b["review"]["source"] == "none" and (m["class"], m["thinking"], m["instances"]) == ("codex-sol", "high", ["cx_m1"])
     text = dispatch.brief_text({**b, "profile": "t"})
-    assert "可手動派（手動帳號，要使用者同意）：gemini-carbon" in text and "ag_m1" in text
+    assert "可手動派（手動帳號，要使用者同意）：codex-sol" in text and "cx_m1" in text and "serviceTier: default" in text
     # 沒有手動帳號時維持原本的「不做跨家審查」
     assert "manual" not in dispatch.brief_pick(POL, CLAUDE_ONLY, dispatch.resolved(POL, CLAUDE_ONLY, "claude"), None,
                                                "synthesis", "claude-opus", manual=[])["review"]
@@ -385,10 +388,11 @@ def test_effort_gate_counts_only_tagged_rows_and_linked_reviews():
     untagged = [dict(r, effort_trial=None) for r in arm_rows("high", 20)]
     assert effort_verdict(untagged + arm_rows("xhigh", 19))["arm"]["n"] == 0
     arm = arm_rows("high", 18, reviewed=0) + arm_rows("xhigh", 19, reviewed=0, dur=200.0)
+    carbon = {"class": "gemini-carbon", "model": "gemini-4-carbon", "judged_model": "gemini-4-carbon"}
     reviews = [dict(rec("high", 0), effort_trial=None, role="reviewer", subject_pass=(i != 0), work_id=r["work_id"],
-                    **{"class": "gemini-carbon"}) for i, r in enumerate(arm[:12])]
+                    **carbon) for i, r in enumerate(arm[:12])]
     reviews += [dict(rec("high", 0), effort_trial=None, role="reviewer", subject_pass=True, work_id=r["work_id"],
-                     **{"class": "gemini-carbon"}) for r in arm[20:32]]
+                     **carbon) for r in arm[20:32]]
     p = effort_verdict(arm + reviews)
     assert p["arm"]["reviewed_n"] == 12 and p["arm"]["defects"] == 1 and p["baseline"]["reviewed_n"] == 12
     assert p["recommend"]
@@ -440,7 +444,7 @@ def test_effort_trial_record_validation_and_pending_roundtrip(tmp_path):
         base.update(kw)
         return argparse.Namespace(**base)
     r = dispatch.make_record(POL, ns(effort_trial=EFFORT, review_findings=2), "v", "p", "P", T0)
-    assert list(r)[-2:] == ["effort_trial", "review_findings"] and r["effort_trial"] == EFFORT and r["review_findings"] == 2
+    assert list(r)[-3:] == ["effort_trial", "review_findings", "trial"] and r["effort_trial"] == EFFORT and r["review_findings"] == 2
     assert tuple(r) == dispatch.LOG_FIELDS == tuple(POL["log"]["fields"])
     for bad in ({"effort_trial": "nope"}, {"effort_trial": EFFORT, "thinking": "medium"},
                 {"effort_trial": EFFORT, "task": "docs"}, {"effort_trial": EFFORT, "cls": "claude-sonnet"},
@@ -471,19 +475,21 @@ def test_personal_effort_trials_validation():
 
 # ---------- 7. gpt-shadow：每個角色各自 >= 20 筆＋Wilson 才印轉正建議 ----------
 
-def shadow_rows(cls, role, n, n_ok, level="high"):
+def shadow_rows(cls, role, n, n_ok, level="high", th="high"):
+    """影子試行的假紀錄：GPT 類別帶 brief 會印的 --trial gpt-shadow（2026-12-01 起只算帶標記的紀錄）；基準 Opus 不帶。"""
     out = []
     for i in range(n):
-        r = rec("high", i, first=i < n_ok, name=None, level=level)
+        r = rec(th, i, first=i < n_ok, name=None, level=level)
         r.update({"class": cls, "model": POL["model_classes"][cls]["model"], "judged_model": POL["model_classes"][cls]["model"],
-                  "role": role, "work_id": f"{cls}-{role}-{i}"})
+                  "role": role, "work_id": f"{cls}-{role}-{i}", "task": "verify" if role == "reviewer" else "synthesis",
+                  "trial": "gpt-shadow" if fam(cls) == "codex" else None})
         out.append(r)
     return out
 
 
 def test_gpt_shadow_groups_by_class_and_role_and_promotes():
     rows = (shadow_rows("codex-astra", "author", 20, 18) + shadow_rows("claude-opus", "author", 12, 11)
-            + shadow_rows("codex-sol", "reviewer", 5, 5))
+            + shadow_rows("codex-sol", "reviewer", 5, 5, level="verify", th="xhigh"))
     per = dispatch.stats(POL, rows)["trials"]["gpt-shadow"]
     astra = next(p for p in per if p.get("group_class") == "codex-astra" and p.get("group_role") == "author")
     assert astra["promote"] and astra["verdict"].startswith("達轉正門檻，等你拍板")

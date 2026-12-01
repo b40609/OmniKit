@@ -85,6 +85,8 @@ tasks:
 # GPT（2026-11-30 Q5 選 1，暫行，照 2026-11-29 實測報告「七種工作流」）：路由選項排在現有選項之後當可選備援（標 trial: gpt-shadow），
 #   輪到它代表前面都派不出去；只訂 GPT 的人照它派。審查：Claude 或 Gemini 產出 → GPT-6.2-Sol high（排在 Carbon 與 Claude 審查者之後、
 #   Neon 備援之前；帳務、風控、下單與 architecture 用 Sol xhigh 或 Astra high）；GPT 產出 → Carbon high 或 Opus xhigh（現有項目，依作者家族自動排除同家）。
+#   Fable 的第二意見寫 author_families: [gemini]，只審 Gemini 產出；GPT 產出不派 Fable，有 Fable 的人審 GPT 產出也照樣用
+#   fallback_for: claude-fable 的 Opus xhigh（2026-12-01 PR #30 審查修正：fallback_for 的取代只套在主選項 author_families 列的家族）。
 #   GPT 審查選項掛 usage_gate（本週用量 >= 80% 自動跳過，同 Fable）。沒有 GPT 實例的人，GPT 選項全部跳過，行為跟以前一樣。
 # second_opinion 選項可寫 author_families（只審這些家族的產出），例如 Neon 只當審 Claude 的備援。
 levels:
@@ -150,8 +152,8 @@ levels:
         note: GPT 可選備援（影子試行）：GPT-6.2-Astra high；只訂 GPT 的人高級用它
     second_opinion:
       - {class: gemini-carbon, thinking: high, role: 跨家唯讀審查 Claude（Fable／Opus）的產出（Carbon high，審查者不比作者弱）}
-      - {class: claude-fable, thinking: high, role: 跨家唯讀審查 Gemini（Carbon／Neon）的重要產出（有 Fable 時用 Fable 5.2 high，不降級用 Opus 審 Carbon）}
-      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 沒有 Fable 時審 Gemini 或 GPT 重要產出的備援（Opus xhigh；回報註明審查者是備援）}
+      - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家唯讀審查 Gemini（Carbon／Neon）的重要產出（有 Fable 時用 Fable 5.2 high，不降級用 Opus 審 Carbon）}
+      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 審 GPT 產出（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 重要產出的備援（回報註明審查者是備援）}
       - {class: codex-sol, thinking: high, tasks: [synthesis, major-change, design-decision], usage_gate: below_threshold, role: GPT 可選審查者：審 Claude 或 Gemini 產出（Sol high；Carbon 或 Claude 審查者不可用時接手）}
       - {class: codex-sol, thinking: xhigh, tasks: [accounting, risk, orders], usage_gate: below_threshold, role: GPT 可選審查者：帳務、風控、下單用 Sol xhigh}
       - {class: codex-astra, thinking: high, tasks: [accounting, risk, orders], usage_gate: below_threshold, role: GPT 高風險審查備援（Astra high）}
@@ -165,8 +167,8 @@ levels:
       - {class: codex-astra, thinking: xhigh, trial: gpt-shadow, note: GPT 可選備援（影子試行）：難題用 GPT-6.2-Astra xhigh；只訂 GPT 的人用它}
     second_opinion:
       - {class: gemini-carbon, thinking: high, role: 跨家唯讀審查 Claude Opus 的修法（Carbon high）}
-      - {class: claude-fable, thinking: high, role: 跨家唯讀審查 Gemini 的修法（Fable 5.2 high）}
-      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 沒有 Fable 時審 Gemini 或 GPT 修法的備援（Opus xhigh）}
+      - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家唯讀審查 Gemini 的修法（Fable 5.2 high）}
+      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 審 GPT 修法（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 修法的備援}
       - {class: codex-sol, thinking: high, usage_gate: below_threshold, role: GPT 可選審查者：審 Claude 或 Gemini 的修法（Sol high）}
   verify:
     name: 獨立驗收
@@ -175,8 +177,8 @@ levels:
       - {class: codex-sol, thinking: xhigh, trial: gpt-shadow, role: GPT 可選備援（影子試行）：獨立驗收用 GPT-6.2-Sol xhigh；只訂 GPT 的人用它}
     second_opinion:
       - {class: gemini-carbon, thinking: high, role: 跨家唯讀第二意見（作者是 Claude 時用 Carbon high）}
-      - {class: claude-fable, thinking: high, role: 跨家唯讀第二意見（作者是 Gemini Carbon／Neon、而且有 Fable 時用 Fable 5.2 high；日常中級才允許 Opus xhigh）}
-      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 沒有 Fable 時審 Gemini 或 GPT 產出的備援（Opus xhigh；回報註明審查者是備援）}
+      - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家唯讀第二意見（作者是 Gemini Carbon／Neon、而且有 Fable 時用 Fable 5.2 high；日常中級才允許 Opus xhigh）}
+      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 審 GPT 產出（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 產出的備援（回報註明審查者是備援）}
       - {class: codex-sol, thinking: high, usage_gate: below_threshold, role: GPT 可選第二意見：審 Claude 或 Gemini 產出（Sol high）}
   architecture:
     name: 重大架構盲審
@@ -186,8 +188,8 @@ levels:
       - {class: codex-astra, thinking: xhigh, trial: gpt-shadow, role: GPT 可選備援（影子試行）：兩階段盲審用 GPT-6.2-Astra xhigh（協定與記憶隔離照 blind_review）}
     second_opinion:
       - {class: gemini-carbon, thinking: high, role: 跨家架構盲審（作者或主審是 Claude 時用 Carbon high；強制隔離記憶注入）}
-      - {class: claude-fable, thinking: high, role: 跨家架構盲審（作者或主審是 Gemini 時用 Fable 5.2 high；強制隔離記憶注入）}
-      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 沒有 Fable 時的跨家架構盲審備援（Opus xhigh；強制隔離記憶注入）}
+      - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家架構盲審（作者或主審是 Gemini 時用 Fable 5.2 high；強制隔離記憶注入）}
+      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 作者或主審是 GPT 時的跨家架構盲審（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 的備援（強制隔離記憶注入）}
       - {class: codex-sol, thinking: xhigh, usage_gate: below_threshold, role: GPT 可選跨家架構盲審（Sol xhigh；強制隔離記憶注入）}
       - {class: codex-astra, thinking: high, usage_gate: below_threshold, role: GPT 跨家架構盲審備援（Astra high；強制隔離記憶注入）}
 
@@ -441,11 +443,15 @@ trials:
     control_every: 0
   # GPT 影子試行（2026-11-30 Q5 選 1）：GPT 選項先當可選備援與審查者；照 2026-11-29 實測報告第三層，
   # 每個準備轉正的角色（級別 × 角色 × 類別）累積 >= 20 筆實地可評樣本、附 Wilson 95% 區間才判定。stats 只印建議，不自動改路由。
+  # require_tag（2026-12-01 PR #30 審查修正）：只算帶試行標記的紀錄（brief 選到標 trial: gpt-shadow 的路由時，log 樣板印 --trial，
+  # brief --track 的 pending 也會帶到 log --from-brief），而且級別、類別、檔位、任務要對得上那個路由選項，角色要是路由角色
+  # （verify 是 reviewer，其他是 author），實際模型沒換；試行外的紀錄一律不算。轉正建議另附跨家審查確認的真缺陷與額度問題筆數。
   gpt-shadow:
     class: [codex-sol, codex-astra]
     baseline: claude-opus
     group_by: [class, role]
     goal: promote
+    require_tag: true
     compare: 同一級、同一角色的去噪 model_ok，以一開始派的模型分組，基準是同級同角色的 Opus
     min_samples: 20
     min_baseline: 10
@@ -455,8 +461,9 @@ trials:
     control_every: 0
   # 降檔閘（effort trial，2026-11-30 Q5）：同一模型兩個思考檔位的實戰對照。預設關閉，個人層 dispatch.md 寫
   # effort_trials: [<名稱>] 才啟用；啟用時 brief 以工作包為單位交替兩臂並印出這次是哪一臂，log 帶 --effort-trial。
-  # 判定：兩臂各 >= min_samples 筆實地樣本、低檔一次通過率不比高檔低 max_gap_pp 個百分點以上、跨家審查確認的真缺陷率
-  # （--review-findings 或同 --work 的審查者 --subject-pass no；已審樣本各 >= min_reviewed）低檔沒有顯著較高（Wilson 區間重疊或低檔較低）、
+  # 判定：兩臂各 >= min_samples 筆實地樣本（每個 --work 只算一次）、低檔一次通過率不比高檔低 max_gap_pp 個百分點以上、
+  # 跨家審查確認的真缺陷率（--review-findings，或同 --work 的實地、不同家審查者 --subject-pass no；同家或 --origin eval 的審查不算；
+  # 已審樣本各 >= min_reviewed）兩臂的 Wilson 區間要重疊（沒重疊就不建議，低檔較低也一樣，要放寬先改這裡的門檻）、
   # 低檔中位耗時快 min_speedup_pct% 以上 → stats 印「建議降檔，等你拍板」。絕不自動改個人層 effort_overrides。
   # 同一套機制適用所有模型；只內建 Opus 一組，其他照下面的範例格式加。
   effort-opus-high-vs-xhigh:
@@ -478,7 +485,8 @@ trials:
 # 委派紀錄：每次委派結束時一行 JSONL（Schema v2，向後相容 v1 舊紀錄），存在本機，不進 repo。
 # dispatch.py check 會強制比對這裡的 log.fields 與 make_record() 實際寫出的欄位集合。
 # 2026-11-30 加 effort_trial（降檔閘名稱，沒參加是 null）與 review_findings（跨家審查確認的 P0／P1 數，沒填是 null）。
+# 2026-12-01 加 trial（路由選項的試行標記，例如 gpt-shadow；brief 選到標 trial 的路由才帶，沒有是 null）。
 log:
   path: '~/.omnikit/dispatch/log.jsonl'
-  fields: [ts, project, task, level, channel, instance, class, model, thinking, first_pass, retries, escalations, final_class, verdict, error_kind, rules_version, profile, control, note, schema_version, origin, role, infra_issue, scope, unverified, subject_pass, model_ok, defect_kind, retries_infra, retries_quality, judged_model, judged_thinking, duration_sec, work_id, eval_ref, inferred, effort_trial, review_findings]
+  fields: [ts, project, task, level, channel, instance, class, model, thinking, first_pass, retries, escalations, final_class, verdict, error_kind, rules_version, profile, control, note, schema_version, origin, role, infra_issue, scope, unverified, subject_pass, model_ok, defect_kind, retries_infra, retries_quality, judged_model, judged_thinking, duration_sec, work_id, eval_ref, inferred, effort_trial, review_findings, trial]
 ```
