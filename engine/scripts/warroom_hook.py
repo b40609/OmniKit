@@ -24,7 +24,6 @@ from __future__ import annotations
 import json
 import os
 import sys
-import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -69,12 +68,38 @@ def load_snapshot(path: Path) -> dict | None:
     return doc if isinstance(doc, dict) else None
 
 
-def project_for_cwd(doc: dict, cwd: str) -> dict | None:
+def _temp_roots(env: dict[str, str] | None = None) -> list[str]:
+    """收集所有暫存根目錄（純讀環境變數與系統常規暫存路徑，絕不呼叫會試寫磁碟的 tempfile.gettempdir()）。"""
+    e = os.environ if env is None else env
+    raw: list[str] = []
+    for k in ("TMPDIR", "TEMP", "TMP"):
+        v = str(e.get(k) or "").strip()
+        if v:
+            raw.append(v)
+    if os.name == "nt":
+        sys_root = str(e.get("SystemRoot") or e.get("WINDIR") or r"C:\Windows").strip()
+        if sys_root:
+            raw.append(os.path.join(sys_root, "Temp"))
+        local_app = str(e.get("LOCALAPPDATA") or "").strip()
+        if local_app:
+            raw.append(os.path.join(local_app, "Temp"))
+    else:
+        raw.extend(("/tmp", "/var/tmp"))
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in raw:
+        n = _norm(p)
+        if n and n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
+
+
+def project_for_cwd(doc: dict, cwd: str, *, env: dict[str, str] | None = None) -> dict | None:
     if not cwd:
         return None
     c = _norm(cwd)
-    tmp = _norm(tempfile.gettempdir())
-    if _inside(c, tmp):
+    if any(_inside(c, root) for root in _temp_roots(env)):
         return None
     best = None
     for p in doc.get("projects") or []:
@@ -151,7 +176,7 @@ def decide(stdin_text: str, *, env: dict[str, str] | None = None, now: datetime 
     if not [x for x in doc.get("attention_queue") or [] if isinstance(x, dict)]:
         return ""
     cwd = str(payload.get("cwd") or "")
-    if project_for_cwd(doc, cwd) is None:
+    if project_for_cwd(doc, cwd, env=e) is None:
         return ""
     return build_output(doc)
 
@@ -172,6 +197,8 @@ def main() -> int:
 
 
 def selftest() -> int:
+    import tempfile
+
     fails: list[str] = []
 
     def ok(label: str, cond: bool) -> None:
@@ -186,7 +213,7 @@ def selftest() -> int:
         (st / "cockpit").mkdir(parents=True)
         # 專案資料夾不能在暫存目錄底下（那會被當成 scratch 靜默），用家目錄底下不存在的路徑模擬已登記專案
         proj = Path.home() / "omnikit-warroom-selftest-proj"
-        env = {"OMNIKIT_STATE_DIR": str(st)}
+        env = {"OMNIKIT_STATE_DIR": str(st), "TEMP": str(base), "TMP": str(base)}
         stdin = json.dumps({"hook_event_name": "SessionStart", "source": "startup", "cwd": str(proj / "src")})
         ok("snapshot 不存在：靜默", decide(stdin, env=env, now=now) == "")
         snap = st / "cockpit" / "snapshot.json"

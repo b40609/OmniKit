@@ -164,8 +164,17 @@
           isSubagent: Boolean(th.is_subagent),
           link: safeUrl(th.link),
         };
-        // 末句狀態標籤優先（R1-3）：等你決定／卡住 → 等你、進行中 → 工作中、完成待收尾 → 可收尾（主線永不收尾）；沒標籤才看 T3 status
-        if (tag === "【等你決定】" || tag === "【卡住】") {
+        // 優先採用後端計算好的 bucket，避免無末句標籤的 completed 頂層對話與後端分流不一致；舊快照缺 bucket 時才回退
+        const bkt = String(th.bucket || "").toLowerCase();
+        if (bkt === "needs_me" || bkt === "failed") {
+          buckets.attention.push(item);
+        } else if (bkt === "running" || bkt === "in_progress") {
+          buckets.running.push(item);
+        } else if (bkt === "harvestable") {
+          if (!th.is_mainline) buckets.settle.push(item);
+        } else if (bkt === "idle") {
+          // 後端明確歸為 idle（例如主線或已讀末句但無標籤之頂層對話），不放進可收尾
+        } else if (tag === "【等你決定】" || tag === "【卡住】") {
           buckets.attention.push(item);
         } else if (tag === "【進行中】") {
           buckets.running.push(item);

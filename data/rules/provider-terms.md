@@ -20,15 +20,16 @@ terms:
       auto_dispatch: needs_ack
       auto_select: forbidden
       checked: "2026-12-01"
-      source: https://antigravity.google/docs/faq
+      source: https://antigravity.google/terms
       quote: "Running the unmodified Antigravity harness through its supported interfaces is permitted—including wrapping it with a third-party UI (for example, via Agent Client Protocol), calling it as a tool or subagent from another harness, using the Antigravity CLI in headless mode ... However, repurposing the Antigravity harness as a raw model proxy for an external agent loop or sharing, pooling, or reselling individual entitlements across multiple users is not permitted."
       note: >-
-        2026-12-01 重查（FAQ 與 Antigravity Terms of Service 各存一份本機擷取）：ACP 包裝（T3）、從別的 harness 當工具或子代理呼叫、
-        agy -p 無頭模式都明文允許；違規後果是停用 Antigravity 存取、可申訴，不影響 Google 主帳號。
-        Terms 同段仍禁止 (a) 把 Antigravity 發的憑證（例如 OAuth token）直接用在官方 runtime 之外的第三方軟體（OmniKit 簡稱第 6a 條）、
-        (b) 修改或繞過 runtime、把 harness 當外部迴圈或推論後端的裸模型代理（第 6b 條）、(c) 跨多位使用者共用或轉售權益（第 6c 條）。
-        「第 6 條」是 OmniKit 依擷取段落位置的簡稱，官方頁面的實際條號【待驗證】；Terms 頁面的正式網址也【待驗證】（只確認 FAQ 網址）。
-        同一人多帳號依額度自動輪換，新條款沒有明文涵蓋，維持 auto_select forbidden（不自動輪換、不依額度推薦）。
+        2026-12-01 核對 Google Antigravity Additional Terms of Service（https://antigravity.google/terms，第 6 條）與官方 FAQ
+        （https://antigravity.google/docs/faq）：ACP 包裝（T3）、從別的 harness 當工具或子代理呼叫、agy -p 無頭模式都明文允許；
+        違規處置限於停用 Antigravity 存取（可申訴），不影響 Google 主帳號。
+        第 6 條仍禁止：(a) 把 Antigravity 發的憑證（如 OAuth token）用於官方 runtime 之外的第三方軟體、
+        (b) 修改或繞過 runtime、把 harness 當外部迴圈或推論後端的裸模型代理（原始轉送）、(c) 跨多位使用者共用或轉售權益。
+        註：單次代理任務、交付檔與 .done 完成標記為 OmniKit 自訂護欄，非 Google 條款原文要求。
+        同一人多帳號依額度自動輪換未獲條款明文涵蓋，維持 auto_select forbidden（不自動輪換、不依額度推薦）。
     oauth-business:
       verdict: ok
       auto_dispatch: allowed

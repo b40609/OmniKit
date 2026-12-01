@@ -1084,7 +1084,8 @@ def _cockpit():
 
 
 def _quota_hint(state: Path, instance_id: str, *, pool_doc: dict[str, Any] | None = None) -> dict[str, Any]:
-    """對話所在實例的額度狀態（只顯示、不推薦）。Antigravity 讀 pool-state 與 T3 快取；其他只看有沒有冷卻／停權紀錄。"""
+    """對話所在實例的額度狀態（只顯示、不推薦）。
+    正交原則：只有 quota_exhausted 冷卻才算額度 known_exhausted；paused／停權／驗證鎖不誤報成額度見底。"""
     iid = str(instance_id or "")
     if not iid:
         return {"quota_state": "unknown", "text": "沒有實例資訊"}
@@ -1092,33 +1093,100 @@ def _quota_hint(state: Path, instance_id: str, *, pool_doc: dict[str, Any] | Non
         import account_pool
 
         doc = pool_doc if pool_doc is not None else account_pool.load_state(state)
-        blk, why, _code = account_pool.is_blocked(doc, iid)
-        if blk:
-            return {"quota_state": "known_exhausted", "text": f"冷卻或停用：{why}"}
-        if iid.startswith("antigravity"):
+        is_agy = iid.startswith("antigravity")
+        blk, why, code = account_pool.is_blocked(
+            doc, iid, driver=("antigravity" if is_agy else None), bucket=("gemini" if is_agy else None)
+        )
+        if blk and code == "quota_exhausted":
+            return {"quota_state": "known_exhausted", "dispatch_allowed": False, "blocked": True,
+                    "blocked_code": code, "text": f"額度冷卻：{why}"}
+        q_state = "unknown"
+        q_text = ""
+        if is_agy:
             aq = account_pool.effective_agy_quota((doc.get("accounts") or {}).get(iid) or {}, iid)
             st = account_pool._agy_bucket_status(aq, "gemini", account_pool.utc_now(None)) if aq else None
             if st:
-                return {"quota_state": st.get("quota_state") or "unknown", "text": st.get("text") or ""}
-            return {"quota_state": "unknown", "text": "還沒有額度資料"}
-        return {"quota_state": "unknown", "text": "沒有冷卻紀錄（細節看 account_pool.py usage）"}
+                q_state = st.get("quota_state") or "unknown"
+                q_text = st.get("text") or ""
+            else:
+                q_text = "還沒有額度資料"
+        else:
+            q_text = "沒有冷卻紀錄（細節看 account_pool.py usage）" if not blk else ""
+        if blk:
+            block_note = f"不可自動派：{why}"
+            full_text = f"{q_text}；{block_note}" if q_text else block_note
+            return {"quota_state": q_state, "dispatch_allowed": False, "blocked": True,
+                    "blocked_code": code, "text": full_text}
+        return {"quota_state": q_state, "blocked": False, "blocked_code": None, "text": q_text}
     except Exception as exc:  # noqa: BLE001  額度讀不到不能讓戰情台掛掉
         return {"quota_state": "unknown", "text": f"讀不到額度：{type(exc).__name__}"}
 
 
 def next_view(state: Path, *, refresh: bool = False, top: int = 3) -> dict[str, Any]:
-    """讀（或 --refresh 重產）snapshot.json，排出跨專案前幾名：輪到你 → 可收割 → 在跑。"""
-    collector, _tg = _cockpit()
+    """讀（或 --refresh 重產）snapshot.json，排出跨專案前幾名：輪到你 → 可收割 → 在跑。
+    讀取既有快照時一律以最新 threads.json sidecar 與 NOW.md 主線聯集重套排除規則；
+    sidecar 讀失敗時暫停產出 GC 提案（避免主線清單不明而建議結案）。"""
+    collector, tg = _cockpit()
     if refresh:
         collector.write_snapshot(state, collector.collect_overview(state))
     snap = collector.read_snapshot(state)
     if not snap:
         return {"ok": False, "reason": "還沒有 snapshot.json（跑 kit.py next --refresh 或開 Cockpit 面板產生）",
                 "items": [], "pin_drift": [], "sick_count": 0, "gc_count": 0}
-    queue = [x for x in snap.get("attention_queue") or [] if isinstance(x, dict)]
+    projects = [p for p in (snap.get("projects") or []) if isinstance(p, dict)]
+    now_links = {str(p.get("id")): str(((p.get("now") or {}).get("main_thread")) or "")
+                 for p in projects if p.get("id")}
+    mains, main_ids, sidecar_err = tg.resolve_mainlines(state, now_links)
+
+    raw_queue = [dict(x) for x in (snap.get("attention_queue") or []) if isinstance(x, dict)]
+    queue: list[dict[str, Any]] = []
+    for x in raw_queue:
+        tid = str(x.get("thread_id") or "")
+        is_ml = bool(x.get("is_mainline") or (tid and tid in main_ids))
+        x["is_mainline"] = is_ml
+        if is_ml and x.get("kind") == "harvestable":
+            continue
+        queue.append(x)
+
+    running: list[dict[str, Any]] = []
+    for x in (snap.get("running_threads") or []):
+        if not isinstance(x, dict):
+            continue
+        item = dict(x)
+        tid = str(item.get("thread_id") or "")
+        if tid and tid in main_ids:
+            item["is_mainline"] = True
+        running.append(item)
+
+    if any((p.get("t3") or {}).get("threads") for p in projects):
+        pin_drift = tg.pin_drift(projects, mains)
+    else:
+        pin_drift = snap.get("pin_drift") or []
+
+    orig_gc = [dict(g) for g in (snap.get("gc_proposals") or []) if isinstance(g, dict)]
+    orig_summary = dict(snap.get("gc_summary") or {})
+    if sidecar_err:
+        gc_proposals: list[dict[str, Any]] = []
+        gc_summary = {**orig_summary, "executed": False, "paused": True, "paused_reason": sidecar_err}
+    else:
+        gc_proposals = [g for g in orig_gc if str(g.get("thread_id") or "") not in main_ids]
+        newly_excluded = len(orig_gc) - len(gc_proposals)
+        proj_ml_count = sum(
+            1 for p in projects for th in ((p.get("t3") or {}).get("threads") or [])
+            if isinstance(th, dict) and (str(th.get("thread_id") or "") in main_ids or th.get("is_mainline"))
+        )
+        base_excluded = int(orig_summary.get("excluded_mainlines") or 0) + newly_excluded
+        gc_summary = {
+            **orig_summary,
+            "excluded_mainlines": max(base_excluded, proj_ml_count),
+            "executed": False,
+            "paused": False,
+            "paused_reason": None,
+        }
+
     ordered = ([x for x in queue if x.get("kind") == "needs_me"]
                + [x for x in queue if x.get("kind") == "harvestable"]
-               + [x for x in snap.get("running_threads") or [] if isinstance(x, dict)])
+               + running)
     pool_doc = None
     try:
         import account_pool
@@ -1135,14 +1203,20 @@ def next_view(state: Path, *, refresh: bool = False, top: int = 3) -> dict[str, 
         "generated_at": snap.get("generated_at"),
         "overview_generated_at": snap.get("overview_generated_at"),
         "items": items,
+        "attention_queue": {
+            "needs_me": [x for x in queue if x.get("kind") == "needs_me"],
+            "harvestable": [x for x in queue if x.get("kind") == "harvestable"],
+            "sick": [x for x in queue if x.get("kind") == "sick"],
+        },
         "total": {"needs_me": sum(1 for x in queue if x.get("kind") == "needs_me"),
                   "harvestable": sum(1 for x in queue if x.get("kind") == "harvestable"),
-                  "running": len(snap.get("running_threads") or [])},
-        "pin_drift": snap.get("pin_drift") or [],
+                  "running": len(running)},
+        "pin_drift": pin_drift,
         "sick_count": len(snap.get("sick_threads") or []),
-        "gc_count": len(snap.get("gc_proposals") or []),
-        "gc_proposals": snap.get("gc_proposals") or [],
-        "gc_summary": snap.get("gc_summary") or {},
+        "gc_count": len(gc_proposals),
+        "gc_proposals": gc_proposals,
+        "gc_summary": gc_summary,
+        **({"sidecar_error": sidecar_err} if sidecar_err else {}),
     }
 
 
@@ -1150,6 +1224,8 @@ def next_text(view: dict[str, Any], *, gc: bool = False) -> str:
     if not view.get("ok"):
         return view.get("reason") or "沒有戰情台資料"
     lines = [f"OmniKit 戰情台（快照 {view.get('generated_at') or '?'}，schema v{view.get('schema_version') or 1}）"]
+    if view.get("sidecar_error"):
+        lines.append(f"警告：主線清單讀取失敗（{view['sidecar_error']}），已暫停 GC 提案並保留原檔。")
     if not view["items"]:
         lines.append("目前沒有輪到你、可收割或在跑的對話。")
     for i, x in enumerate(view["items"], 1):
@@ -1174,10 +1250,13 @@ def next_text(view: dict[str, Any], *, gc: bool = False) -> str:
         lines.append(f"注意：病態單 {view['sick_count']} 條（失敗且超載或停滯逾 24 小時）")
     if gc:
         summ = view.get("gc_summary") or {}
-        lines.append(f"GC 預演（只提案、不執行 settle）：提案 {view.get('gc_count', 0)} 條，排除主線 {summ.get('excluded_mainlines', 0)} 條")
-        for g in view.get("gc_proposals") or []:
-            mark = "工件齊全" if g.get("artifacts_verified") else f"工件不齊：{g.get('artifacts_reason')}"
-            lines.append(f"  - {g.get('project_name')}｜{g.get('title')}（{g.get('thread_id')}）— {mark}")
+        if summ.get("paused"):
+            lines.append(f"GC 預演已暫停：{summ.get('paused_reason') or 'sidecar 異常'}（不產出任何提案）")
+        else:
+            lines.append(f"GC 預演（只提案、不執行 settle）：提案 {view.get('gc_count', 0)} 條，排除主線 {summ.get('excluded_mainlines', 0)} 條")
+            for g in view.get("gc_proposals") or []:
+                mark = "工件齊全" if g.get("artifacts_verified") else f"工件不齊：{g.get('artifacts_reason')}"
+                lines.append(f"  - {g.get('project_name')}｜{g.get('title')}（{g.get('thread_id')}）— {mark}")
     elif view.get("gc_count"):
         lines.append(f"GC 預演提案 {view['gc_count']} 條（kit.py next --gc-dry-run 看明細）")
     return "\n".join(lines)
@@ -1440,7 +1519,7 @@ def main(argv: list[str] | None = None) -> int:
             _col, tg = _cockpit()
             try:
                 ent = tg.register_mainline(state, args.register_mainline[0], args.register_mainline[1])
-            except ValueError as exc:
+            except (ValueError, tg.SidecarReadError) as exc:
                 print(f"登記失敗：{exc}", file=sys.stderr)
                 return 2
             print(json.dumps(ent, ensure_ascii=False) if args.json else

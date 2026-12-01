@@ -696,13 +696,51 @@ def check_repo_invariants(repo: Path) -> list[dict]:
     return out
 
 
-def check_warroom(state: Path, now: datetime | None = None) -> list[dict]:
-    """M1 第 0 層入口：warroom_hook.py 有沒有接進 Claude hook、snapshot.json 是不是 schema v2 而且夠新、掉 pin 主線幾條。"""
+def _warroom_hook_installed(state: Path, claude_dirs: list[Path] | None = None) -> tuple[bool, str]:
+    """實際檢查已安裝的 Claude 薄 plugin hooks.json（或 settings.json 備案）是否真的含有 SessionStart warroom_hook.py。"""
+    plug_hooks = state / "claude-marketplace" / "plugins" / "omnikit" / "hooks" / "hooks.json"
+    if plug_hooks.is_file():
+        try:
+            hdoc = json.loads(plug_hooks.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            return False, f"薄 plugin hooks.json 損毀或讀不到（{plug_hooks}）"
+        groups = (hdoc.get("hooks") or {}).get("SessionStart") if isinstance(hdoc, dict) else None
+        if isinstance(groups, list) and any(
+            claude_allow.is_ours(h, claude_allow.WARROOM)
+            for g in groups if isinstance(g, dict)
+            for h in (g.get("hooks") or []) if isinstance(h, dict)
+        ):
+            return True, f"已同步至薄 plugin hooks.json（{plug_hooks.name}）；Codex 暫不接，避免要求重新信任 hooks"
+        return False, "薄 plugin hooks.json 尚未包含 warroom_hook.py：跑 uv run engine/scripts/sync.py sync"
+    for d in (claude_dirs or []):
+        sp = d / "settings.json"
+        if not sp.is_file():
+            continue
+        try:
+            sdoc = claude_allow.load(sp)
+        except (OSError, ValueError):
+            continue
+        groups = (sdoc.get("hooks") or {}).get("SessionStart") if isinstance(sdoc, dict) else None
+        if isinstance(groups, list) and any(
+            claude_allow.is_ours(h, claude_allow.WARROOM)
+            for g in groups if isinstance(g, dict)
+            for h in (g.get("hooks") or []) if isinstance(h, dict)
+        ):
+            return True, f"已同步至 {sp.name} SessionStart 備案；Codex 暫不接"
+    return False, "尚未安裝到薄 plugin hooks.json 或 settings.json：跑 uv run engine/scripts/sync.py sync"
+
+
+def check_warroom(state: Path, now: datetime | None = None, *, claude_dirs: list[Path] | None = None) -> list[dict]:
+    """M1 第 0 層入口：驗證 warroom_hook.py 的定義與實際安裝狀態、snapshot.json 結構與 schema v2、掉 pin 主線。"""
     out = []
     wired = any(script == claude_allow.WARROOM and event == "SessionStart" for event, script, _ in claude_allow.HOOKS)
-    out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）", OK if wired else FAIL,
-                   "已接進 claude_allow.HOOKS（薄 plugin hooks.json 同步帶入；Codex 暫不接，避免要求重新信任 hooks）"
-                   if wired else "claude_allow.HOOKS 沒有 warroom_hook.py"))
+    if not wired:
+        out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）", FAIL,
+                       "claude_allow.HOOKS 沒有 warroom_hook.py"))
+    else:
+        inst_ok, inst_detail = _warroom_hook_installed(state, claude_dirs=claude_dirs)
+        out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）",
+                       OK if inst_ok else WARN, inst_detail))
     snap = state / "cockpit" / "snapshot.json"
     if not snap.is_file():
         out.append(row("戰情台", "", "snapshot.json", OK, "還沒有快照（戰情台 hook 保持靜默）；要看就跑 uv run engine/scripts/kit.py next --refresh"))
@@ -712,10 +750,14 @@ def check_warroom(state: Path, now: datetime | None = None) -> list[dict]:
     except (OSError, ValueError) as exc:
         out.append(row("戰情台", "", "snapshot.json", WARN, f"讀不到或損毀：{type(exc).__name__}"))
         return out
-    ver = doc.get("schema_version") if isinstance(doc, dict) else None
+    if not isinstance(doc, dict):
+        out.append(row("戰情台", "", "snapshot.json", WARN, f"結構錯誤：頂層應為物件，實際為 {type(doc).__name__}"))
+        return out
+    ver = doc.get("schema_version")
     made = None
     try:
-        made = datetime.fromisoformat(str(doc.get("overview_generated_at") or doc.get("generated_at")))
+        raw_ts = doc.get("overview_generated_at") or doc.get("generated_at")
+        made = datetime.fromisoformat(str(raw_ts)) if raw_ts else None
     except (TypeError, ValueError):
         made = None
     ref = now or datetime.now(UTC)
@@ -808,7 +850,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_hook_e2e_and_python(env, sync.ROOT)
     rows += check_repo_invariants(sync.resolve_real_repo(env.repo, env.state))
     rows += check_tripwire_stats(env.state)
-    rows += check_warroom(env.state)
+    rows += check_warroom(env.state, claude_dirs=claude_dirs)
     rows += state_rows
     if pre:
         rows += preflight(run)
@@ -1014,9 +1056,10 @@ def selftest() -> int:
               and iso_rows["T3（codex_dup）"]["status"] == WARN
               and iso_rows["T3（codex_rel）"]["status"] == WARN)
 
-        # 戰情台（M1）：hook 有接、沒有快照 WARN、v2 新快照 OK、掉 pin WARN、舊 schema WARN
+        # 戰情台（M1）：未安裝 hooks.json 判 WARN、安裝後 OK；沒快照 OK、v2 新快照 OK、掉 pin／舊 schema／非物件 JSON 判 WARN
         wstate = base / "warroom-state"
         w_none = check_warroom(wstate)
+        sync.build_claude_marketplace(wstate, repo, {})
         (wstate / "cockpit").mkdir(parents=True)
         w_now = datetime(2026, 12, 1, 9, 0, tzinfo=UTC)
         snap = {"schema_version": 2, "overview_generated_at": "2026-12-01T08:00:00+00:00", "attention_queue": [{}], "pin_drift": []}
@@ -1026,9 +1069,13 @@ def selftest() -> int:
         w_drift = check_warroom(wstate, now=w_now)
         (wstate / "cockpit" / "snapshot.json").write_text(json.dumps({**snap, "schema_version": 1}), encoding="utf-8")
         w_v1 = check_warroom(wstate, now=w_now)
-        check("戰情台：warroom_hook 已接進 HOOKS；沒快照只提示（OK）、v2 新快照 OK、掉 pin 與舊 schema WARN",
-              w_none[0]["status"] == OK and w_none[1]["status"] == OK and w_ok[1]["status"] == OK
-              and w_drift[1]["status"] == WARN and "掉 pin" in w_drift[1]["detail"] and w_v1[1]["status"] == WARN)
+        (wstate / "cockpit" / "snapshot.json").write_text("[]", encoding="utf-8")
+        w_list = check_warroom(wstate, now=w_now)
+        check("戰情台：warroom_hook 驗實際安裝（未裝 WARN、安裝後 OK）；沒快照 OK、v2 新快照 OK、掉 pin／舊 schema／非物件 WARN",
+              w_none[0]["status"] == WARN and w_none[1]["status"] == OK
+              and w_ok[0]["status"] == OK and w_ok[1]["status"] == OK
+              and w_drift[1]["status"] == WARN and "掉 pin" in w_drift[1]["detail"]
+              and w_v1[1]["status"] == WARN and w_list[1]["status"] == WARN and "結構錯誤" in w_list[1]["detail"])
 
     failed = [n for n, ok in checks if not ok]
     for name, ok in checks:

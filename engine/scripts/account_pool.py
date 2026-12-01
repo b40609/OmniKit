@@ -706,24 +706,52 @@ def parse_agy_usage(raw):
     return {"ok": True, "buckets": buckets, "description": data.get("description") or "", "error": None}
 
 
-def agy_cli_target(rows, mine=None):
-    """agy CLI 登入的是本機單一帳號（2026-11-23 實測 agy -p 沒有 --gemini-dir）；找對應的實例 id。
-    零錯帳（2026-12-01 盲審 Astra P1）：只有兩種情況才回實例 id，其他一律回 None（呼叫端要報「未綁定」、絕不寫入任何實例）：
-    1. profile 明確標了 `agy_cli: true` 的實例（只認一個；標了好幾個也回 None，不猜）；
-    2. 全系統只有一個 Antigravity 實例（T3 裡或 profile 登記的），而且它就是唯一可自動派工的那一個。
-    以前沒標時會退回清單第一個 T3 實例，多帳號時會把 agy CLI 的額度寫到別的帳號上，所以拿掉。"""
-    reg = (mine or {}).get("instances") or {}
-    marked = [iid for iid, spec in reg.items() if isinstance(spec, dict) and spec.get("agy_cli") is True]
-    if len(marked) == 1:
-        return marked[0]
-    if marked:
-        return None
-    agy_ids = {r["id"] for r in rows if r.get("driver") == "antigravity" and r.get("in_t3") is not False}
-    agy_ids |= {iid for iid, spec in reg.items() if isinstance(spec, dict) and spec.get("driver") == "antigravity"}
-    autos = [r["id"] for r in rows if r.get("driver") == "antigravity" and r.get("auto", (False,))[0]]
-    if len(autos) == 1 and agy_ids <= {autos[0]}:
-        return autos[0]
+def _validate_agy_instance(iid, by_id, reg):
+    """驗證單一實例是否可作為 agy CLI 額度刷新目標：須存在於名冊、driver=antigravity 且 owner=self。"""
+    row = by_id.get(iid)
+    if row is None:
+        return f"實例 {iid} 不在帳號名冊內，拒絕寫入 agy /usage 額度"
+    if row.get("driver") != "antigravity":
+        return f"實例 {iid} 不是 Antigravity（driver={row.get('driver')}），拒絕寫入 agy /usage 額度"
+    spec = reg.get(iid) if isinstance(reg.get(iid), dict) else {}
+    owner = row.get("owner") if row.get("owner") is not None else spec.get("owner")
+    if owner != "self":
+        return f"Antigravity 實例 {iid} 沒有登記 owner: self（目前 {owner!r}），拒絕寫入 agy /usage 額度"
     return None
+
+
+def resolve_agy_cli_target(rows, mine=None, *, explicit=None):
+    """統一解析並驗證 agy CLI 額度刷新目標（自動綁定與 --agy-instance 共用）。
+    回傳 (instance_id, None) 或 (None, error_message)。
+    零錯帳：
+    - 顯式傳入 explicit：驗證存在於名冊、driver=antigravity、owner=self；
+    - 自動綁定：只認單一 `agy_cli: true`（且通過同一套驗證），或全系統唯一 1 筆合法 Antigravity 自動實例。"""
+    by_id = {r["id"]: r for r in (rows or []) if isinstance(r, dict) and r.get("id")}
+    reg = (mine or {}).get("instances") or {}
+    if explicit:
+        iid = str(explicit).strip()
+        err = _validate_agy_instance(iid, by_id, reg)
+        return (None, err) if err else (iid, None)
+    marked = [iid for iid, spec in reg.items() if isinstance(spec, dict) and spec.get("agy_cli") is True]
+    if len(marked) > 1:
+        return None, AGY_CLI_UNBOUND
+    if len(marked) == 1:
+        iid = marked[0]
+        err = _validate_agy_instance(iid, by_id, reg)
+        return (None, err) if err else (iid, None)
+    agy_ids = {r["id"] for r in (rows or []) if isinstance(r, dict) and r.get("driver") == "antigravity" and r.get("in_t3") is not False}
+    agy_ids |= {iid for iid, spec in reg.items() if isinstance(spec, dict) and spec.get("driver") == "antigravity"}
+    autos = [r["id"] for r in (rows or []) if isinstance(r, dict) and r.get("driver") == "antigravity" and r.get("auto", (False,))[0]]
+    if len(autos) == 1 and agy_ids <= {autos[0]}:
+        err = _validate_agy_instance(autos[0], by_id, reg)
+        return (None, err) if err else (autos[0], None)
+    return None, AGY_CLI_UNBOUND
+
+
+def agy_cli_target(rows, mine=None):
+    """agy CLI 登入的是本機單一帳號（2026-11-23 實測 agy -p 沒有 --gemini-dir）；找對應的合法實例 id，無則回 None。"""
+    target, _err = resolve_agy_cli_target(rows, mine)
+    return target
 
 
 AGY_CLI_UNBOUND = ("agy CLI 未綁定實例：有多個 Antigravity 實例時，要在 profile dispatch.md 的那個實例加 `agy_cli: true`，"
@@ -1516,10 +1544,11 @@ def _agy_bucket_status(q, bucket_key, now_dt):
     if not isinstance(b, dict):
         return None
     fetched = parse_ts(q.get("fetched_at"))
-    age_h = round(max(0.0, (now_dt - fetched).total_seconds() / 3600.0), 1) if fetched else None
-    # 沒有查詢時間（缺欄位或解析不了）就不知道這份數字是什麼時候的：一律當舊資料，不能拿來判定見底（Astra 重播的誤判）
-    stale = fetched is None or bool(q.get("stale")) or (age_h is not None and age_h > AGY_STALE_HOURS)
-    t3_cache_expired = q.get("source") == "t3_cache" and (fetched is None or (age_h is not None and age_h > T3_CACHE_STALE_HOURS))
+    age_sec = max(0.0, (now_dt - fetched).total_seconds()) if fetched else None
+    age_h = round(age_sec / 3600.0, 1) if age_sec is not None else None
+    # 用未四捨五入的秒數判斷過期（修 121 分鐘／24h01m 邊界）；沒有查詢時間一律當舊資料，不能判定見底
+    stale = fetched is None or bool(q.get("stale")) or (age_sec is not None and age_sec > AGY_STALE_HOURS * 3600)
+    t3_cache_expired = q.get("source") == "t3_cache" and (fetched is None or (age_sec is not None and age_sec > T3_CACHE_STALE_HOURS * 3600))
     f_rem, w_rem = b.get("five_hour_remaining_pct"), b.get("weekly_remaining_pct")
     f_rst, w_rst = parse_ts(b.get("five_hour_resets_at")), parse_ts(b.get("weekly_resets_at"))
     # 查詢之後已過重置時間：那個視窗已回滿，舊數字不再代表現況（不當成見底，也不顯示舊的剩餘）
@@ -1550,6 +1579,28 @@ def _agy_bucket_status(q, bucket_key, now_dt):
             "five_hour_resets_at": b.get("five_hour_resets_at"), "weekly_resets_at": b.get("weekly_resets_at")}
 
 
+def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=None):
+    """顯示視圖（quota_view_data）與接手計畫（failover_plan）共用的 Antigravity 模型桶派工資格判定。
+    正交回傳：quota_state（僅額度面）與 dispatch_allowed（自動派工資格，含帳號／桶阻斷與額度見底）。"""
+    iid = row["id"]
+    blk, why, code = is_blocked(state_doc, iid, driver="antigravity", model=model, bucket=bucket_key, now=now_dt)
+    bstat = _agy_bucket_status(aq, bucket_key, now_dt)
+    if blk and code == "quota_exhausted":
+        q_state = "known_exhausted"
+    else:
+        q_state = (bstat or {}).get("quota_state") or "unknown"
+    auto_ok = bool(row.get("auto", (False,))[0])
+    dispatch_allowed = auto_ok and (not blk) and (not bool(bstat and bstat.get("exhausted")))
+    return {
+        "blocked": blk,
+        "blocked_reason": why,
+        "blocked_code": code,
+        "bucket_status": bstat,
+        "quota_state": q_state,
+        "dispatch_allowed": dispatch_allowed,
+    }
+
+
 def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=None, home=None):
     """計算額度用完的接手順序（提案第四節 D1/D2）。
     purpose: 'general'、'cross_review_claude'（審 Claude 寫的東西時跳過換成 Claude）或 'cross_review_gemini'（審 Gemini 寫的東西時跳過換回 Gemini）。"""
@@ -1570,24 +1621,25 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
         iid = r["id"]
         aq = effective_agy_quota((state_doc or {}).get("accounts", {}).get(iid), iid, home)
         # 1. Gemini Models 桶（Neon、Hydrogen、Carbon、Orchestrator）
-        blk, why, _ = is_blocked(state_doc, iid, driver="antigravity", bucket="gemini", now=now_dt)
-        bstat = _agy_bucket_status(aq, "gemini", now_dt)
+        ev_g = _agy_bucket_dispatch_eval(r, state_doc, aq, "gemini", now_dt)
+        bstat = ev_g["bucket_status"]
         g_models = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]
         if cross_review_gemini:
             steps.append({"step": 1, "stage": "antigravity_gemini", "instance": iid, "bucket": "gemini",
                           "models": g_models, "status": "skipped",
                           "why": "跨家審查 Gemini 寫的東西：跳過換回 Gemini，優先走 Claude 實例（有 Fable 用 Fable 5.2 high，沒有用 Opus xhigh）"})
-        elif blk:
+        elif ev_g["blocked"]:
             steps.append({"step": 1, "stage": "antigravity_gemini", "instance": iid, "bucket": "gemini",
-                          "models": g_models, "status": "skipped", "why": why})
-        elif bstat and bstat["exhausted"]:
+                          "models": g_models, "status": "skipped", "why": ev_g["blocked_reason"]})
+        elif not ev_g["dispatch_allowed"]:
             steps.append({"step": 1, "stage": "antigravity_gemini", "instance": iid, "bucket": "gemini",
-                          "models": g_models, "status": "skipped", "why": f"額度見底（{bstat['text']}）"})
+                          "models": g_models, "status": "skipped",
+                          "why": f"額度見底（{bstat['text']}）" if bstat else "不可自動派工"})
         else:
             steps.append({"step": 1, "stage": "antigravity_gemini", "instance": iid, "bucket": "gemini",
                           "models": g_models, "status": "available",
                           "why": "預設自動派工帳號" + (f"（{bstat['text']}）" if bstat and bstat["text"] else "（T3 快取與 agy /usage 都還沒有額度）")})
-        steps[-1]["quota_state"] = bstat["quota_state"] if bstat else "unknown"
+        steps[-1]["quota_state"] = ev_g["quota_state"]
 
         # 2. 同帳號 Claude & GPT 桶（只用 Opus；Sonnet 同桶已被規則 2 過濾）
         if cross_review_claude:
@@ -1595,19 +1647,20 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
                           "models": ["claude-opus-5-5"], "status": "skipped",
                           "why": "跨家審查 Claude 寫的東西：跳過換成 Claude，避免失去跨家審查意義"})
         else:
-            blk_3p, why_3p, _ = is_blocked(state_doc, iid, driver="antigravity", model="claude-opus-5-5", bucket="3p", now=now_dt)
-            bstat_3p = _agy_bucket_status(aq, "3p", now_dt)
-            if blk_3p:
+            ev_3p = _agy_bucket_dispatch_eval(r, state_doc, aq, "3p", now_dt, model="claude-opus-5-5")
+            bstat_3p = ev_3p["bucket_status"]
+            if ev_3p["blocked"]:
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
-                              "models": ["claude-opus-5-5"], "status": "skipped", "why": why_3p})
-            elif bstat_3p and bstat_3p["exhausted"]:
+                              "models": ["claude-opus-5-5"], "status": "skipped", "why": ev_3p["blocked_reason"]})
+            elif not ev_3p["dispatch_allowed"]:
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
-                              "models": ["claude-opus-5-5"], "status": "skipped", "why": f"Claude & GPT 桶額度見底（{bstat_3p['text']}）"})
+                              "models": ["claude-opus-5-5"], "status": "skipped",
+                              "why": f"Claude & GPT 桶額度見底（{bstat_3p['text']}）" if bstat_3p else "不可自動派工"})
             else:
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
                               "models": ["claude-opus-5-5"], "status": "available",
                               "why": "同帳號 Claude & GPT 桶（Opus，不算輪換；Sonnet 同桶已過濾）" + (f"；{bstat_3p['text']}" if bstat_3p and bstat_3p["text"] else "")})
-            steps[-1]["quota_state"] = bstat_3p["quota_state"] if bstat_3p else "unknown"
+            steps[-1]["quota_state"] = ev_3p["quota_state"]
 
     # Step 3：三個 Claude 實例在工作包邊界依額度挑（D3）
     sel = select_claude_instance(rows, mine, quotas, state_doc, now=now_dt)
@@ -1623,14 +1676,15 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
     # Step 4：最後防線（依 on_exhausted）
     manual_suggestions = []
     for r in manual_agy:
-        blk, why, _ = is_blocked(state_doc, r["id"], driver="antigravity", bucket="gemini", now=now_dt)
         aq = effective_agy_quota((state_doc or {}).get("accounts", {}).get(r["id"]), r["id"], home)
-        bstat = _agy_bucket_status(aq, "gemini", now_dt)
+        ev = _agy_bucket_dispatch_eval(r, state_doc, aq, "gemini", now_dt)
+        bstat = ev["bucket_status"]
         manual_suggestions.append({
             "instance": r["id"], "account": r.get("account") or r.get("label") or r["id"],
-            "blocked": blk, "why": why if blk else (bstat["text"] if bstat and bstat["text"] else "無異常紀錄（T3 還沒查過這個帳號的額度）"),
-            # 正交欄位：額度知不知道（quota_state）與 agent 能不能自己派（dispatch_allowed）分開；手動帳號一律不給 agent 自動派
-            "quota_state": bstat["quota_state"] if bstat else "unknown",
+            "blocked": ev["blocked"],
+            "why": ev["blocked_reason"] if ev["blocked"] else (bstat["text"] if bstat and bstat["text"] else "無異常紀錄（T3 還沒查過這個帳號的額度）"),
+            # 正交欄位（與 quota_view_data 共用模型桶判定）：手動帳號一律不給 agent 自動派
+            "quota_state": ev["quota_state"],
             "dispatch_allowed": False,
         })
     if mode == "fallback_paid_api" and paid_api:
@@ -1798,22 +1852,29 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
             continue
         iid = r["id"]
         aq = effective_agy_quota(doc["accounts"].get(iid) or {}, iid, home) or {}
-        blk, why, code = is_blocked(doc, iid, driver="antigravity", now=now_dt)
+        acct_blk, acct_why, acct_code = is_blocked(doc, iid, driver="antigravity", now=now_dt)
         buckets = {}
+        ev_by_bucket = {}
         for bk in ("gemini", "argon", "3p"):
-            bs = _agy_bucket_status(aq, bk, now_dt)
-            b_blk, b_why, _ = is_blocked(doc, iid, driver="antigravity", bucket=bk, now=now_dt)
-            if bs or b_blk:
-                buckets[bk] = {**(bs or {}), "cooldown": b_why if b_blk else None}
+            ev = _agy_bucket_dispatch_eval(r, doc, aq, bk, now_dt, model=("claude-opus-5-5" if bk == "3p" else None))
+            ev_by_bucket[bk] = ev
+            bs = ev["bucket_status"]
+            if bs or ev["blocked"]:
+                buckets[bk] = {
+                    **(bs or {}),
+                    "quota_state": ev["quota_state"],
+                    "dispatch_allowed": ev["dispatch_allowed"],
+                    "cooldown": ev["blocked_reason"] if ev["blocked"] else None,
+                }
         fetched = parse_ts(aq.get("fetched_at"))
-        g_state = (buckets.get("gemini") or {}).get("quota_state") or "unknown"
+        ev_g = ev_by_bucket["gemini"]
         agy_rows.append({
             "instance": iid, "account": r.get("account") or r.get("label") or iid,
             "usage_scope": r.get("usage_scope"), "auto": r["auto"][0],
-            # 正交欄位：quota_state 只講額度（已知可用／已知見底／未知），dispatch_allowed 只講 agent 能不能自動派
-            "quota_state": g_state,
-            "dispatch_allowed": bool(r["auto"][0]) and not blk and g_state != "known_exhausted",
-            "blocked": blk, "blocked_reason": why, "blocked_code": code,
+            # 正交欄位（與 failover_plan 共用模型桶評估）：quota_state 只講額度，dispatch_allowed 只講 agent 能不能自動派
+            "quota_state": ev_g["quota_state"],
+            "dispatch_allowed": ev_g["dispatch_allowed"],
+            "blocked": acct_blk, "blocked_reason": acct_why, "blocked_code": acct_code,
             "quota_source": aq.get("source"),
             "quota_fetched_at": aq.get("fetched_at"),
             "quota_age_hours": round(max(0.0, (now_dt - fetched).total_seconds() / 3600.0), 1) if fetched else None,
@@ -2032,9 +2093,9 @@ def main(argv=None):
     if args.cmd == "usage":
         refreshed = None
         if args.refresh_agy:
-            target = args.agy_instance or agy_cli_target(rows, mine)
+            target, err = resolve_agy_cli_target(rows, mine, explicit=args.agy_instance)
             if target is None:
-                print(AGY_CLI_UNBOUND, file=sys.stderr)
+                print(err or AGY_CLI_UNBOUND, file=sys.stderr)
                 return 2
             refreshed = refresh_agy_usage(state, target)
         view = quota_view_data(state, pol, mine, rows)
@@ -2282,11 +2343,14 @@ def selftest():
                           "ag_m", driver="antigravity", model="claude-opus-5-5", now=t0)[0] is False)
 
         # 零錯帳（2026-12-01 Astra P1）：agy_cli 未標註、多個 Antigravity 實例時不猜；缺查詢時間不判見底
-        rows_multi = [{"id": "ag_a", "driver": "antigravity", "in_t3": True, "auto": (True, "")},
-                      {"id": "ag_b", "driver": "antigravity", "in_t3": True, "auto": (False, "")}]
-        ok("agy_cli_target：多個 Antigravity 實例且沒標 agy_cli 回 None；標了就用標的；只有一個自動實例才回它",
+        rows_multi = [{"id": "ag_a", "driver": "antigravity", "owner": "self", "in_t3": True, "auto": (True, "")},
+                      {"id": "ag_b", "driver": "antigravity", "owner": "self", "in_t3": True, "auto": (False, "")},
+                      {"id": "claude_a", "driver": "claudeAgent", "owner": "self", "in_t3": True, "auto": (True, "")}]
+        ok("agy_cli_target：多個 Antigravity 實例且沒標 agy_cli 回 None；標了合法實例才回；標在 Claude 或非本人實例拒用",
            agy_cli_target(rows_multi, {"instances": {}}) is None
-           and agy_cli_target(rows_multi, {"instances": {"ag_b": {"driver": "antigravity", "agy_cli": True}}}) == "ag_b"
+           and agy_cli_target(rows_multi, {"instances": {"ag_b": {"driver": "antigravity", "owner": "self", "agy_cli": True}}}) == "ag_b"
+           and agy_cli_target(rows_multi, {"instances": {"claude_a": {"driver": "claudeAgent", "agy_cli": True}}}) is None
+           and resolve_agy_cli_target(rows_multi, {"instances": {}}, explicit="claude_a")[0] is None
            and agy_cli_target(rows_multi[:1], {"instances": {}}) == "ag_a"
            and agy_cli_target([], {"instances": {}}) is None)
         no_ts = _agy_bucket_status({"source": "agy_usage", "buckets": {"gemini": {"weekly_remaining_pct": 0.0}}}, "gemini", t0)

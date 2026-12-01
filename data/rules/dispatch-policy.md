@@ -305,9 +305,10 @@ channels:
   agy_cli:
     use: >-
       用 agy 無頭模式派給 Antigravity 的模型：在背景跑、比較省事，但 T3 看不到這條對話，使用者看不到 prompt 和過程。
-      僅限有交付檔與完成標記的單次代理任務（antigravity_turns.brief 的四件事）；禁止當迴圈評審、批次評測或批次摘要的推論後端
-      （Antigravity 條款第 6b 條：不得把 harness 當外部迴圈或推論後端的裸模型代理；2026-12-01 新條款明文允許 agy -p 但保留這條紅線）。
-      LLM 評審與批次評測改走 Claude 或 GPT 的官方管道；agy -p /usage 這類官方斜線指令不受此限。
+      Google Antigravity 條款第 6 條（https://antigravity.google/terms）明文允許透過支援介面跨代理呼叫與 agy -p 無頭模式，
+      但禁止把 harness 當成外部迴圈或推論後端的裸模型代理（原始轉送）。
+      在此紅線之上，OmniKit 另設自訂護欄：只用於單次代理任務並要求交付檔與 .done 完成標記（antigravity_turns.brief 的四件事，
+      屬 OmniKit 自訂要求、非 Google 條款原文）；迴圈評審、批次評測或批次摘要一律改走 Claude 或 GPT 官方管道（agy -p /usage 等官方斜線指令不受此限）。
       visibility 是 headless 的使用者預設用它；visible 的使用者只在 T3 沒在跑、或使用者同意時用（見 visibility.modes.visible.fallback），
       用了要在回報裡寫明「這次走無頭模式，T3 看不到」與原因。
       用 omnikit-dispatch skill 的 run.py agy --class <類別> --thinking <程度> --brief-file <任務說明>；
