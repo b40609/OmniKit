@@ -1028,7 +1028,7 @@ FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
-_CODE_COMMIT_RE = re.compile(r"`[0-9a-f]{7,40}`|\bcommit\s+[0-9a-f]{7,40}\b|\bPR\s*#\d+\b", re.IGNORECASE)
+_COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
 _FORGE_DELIVERABLE_URL_RE = re.compile(
     r"https://(?:github\.com|gitlab\.com)/[\w.-]+/[\w.-]+/(?:pull/\d+|merge_requests/\d+|commit/[0-9a-f]{7,40}|releases/tag/[^\s)\]]+)",
     re.IGNORECASE,
@@ -1038,6 +1038,19 @@ _DONE_PATH_RE = re.compile(
     r"(?:file:///[^\s)\]`\"']+?\.done|[A-Za-z]:[\\/][^\s)\]`\"']+?\.done|(?:[\w.~-]+[\\/])+[\w.~-]+\.done|(?<![\w/\\.-])[\w.~-]+\.done\b)",
     re.IGNORECASE,
 )
+
+
+def _git_commit_exists(project_path: Path | None, sha: str) -> bool:
+    """驗證 commit hash 在該專案的 git 倉庫中真實存在（不放行虛構的 commit deadbee）。"""
+    if project_path is None:
+        return False
+    try:
+        if not project_path.is_dir() or not (project_path / ".git").exists():
+            return False
+    except OSError:
+        return False
+    rc, _out, _err = _run_cmd(["git", "-C", str(project_path), "rev-parse", "--verify", "--quiet", f"{sha}^{{commit}}"], timeout=3)
+    return rc == 0
 
 
 def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | None:
@@ -1079,18 +1092,24 @@ def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | No
     return None
 
 
-def _has_deliverable(body: str, project_path: Path | None = None) -> bool:
-    """檢查回覆是否帶有可重查的實際交付（真實 PR/commit URL、commit hash、PR 號或磁碟存在之交付檔）；
-    不把純背景參考連結（例如 https://example.invalid/）當成交付。"""
-    if _CODE_COMMIT_RE.search(body) or _FORGE_DELIVERABLE_URL_RE.search(body):
-        return True
+def _find_deliverable(body: str, project_path: Path | None = None) -> tuple[bool, str]:
+    """檢查回覆是否帶有可重查的實際交付（GitHub/GitLab PR/commit URL、磁碟存在之交付檔、或專案 git 真實存在的 commit）；
+    不放行背景參考連結（example.invalid）與不存在的 commit hash（例如 commit deadbee）。"""
+    m_url = _FORGE_DELIVERABLE_URL_RE.search(body)
+    if m_url:
+        return True, m_url.group(0)
     for m in _MD_LINK_RE.finditer(body):
         target = m.group(1)
         if _FORGE_DELIVERABLE_URL_RE.fullmatch(target):
-            return True
-        if _resolve_local_file(target, project_path) is not None:
-            return True
-    return False
+            return True, target
+        found = _resolve_local_file(target, project_path)
+        if found is not None:
+            return True, str(found)
+    for m in _COMMIT_SHA_RE.finditer(body):
+        sha = m.group(1) or m.group(2) or ""
+        if sha and _git_commit_exists(project_path, sha):
+            return True, f"commit:{sha}"
+    return False, ""
 
 
 def _find_existing_done_marker(body: str, project_path: Path | None = None) -> str:
@@ -1113,6 +1132,7 @@ def _tag_record(thread_id: str, updated_at: str | None, text: str | None,
                 *, project_path: Path | None = None) -> dict[str, Any]:
     body = str(text or "")
     first = next((ln for ln in body.splitlines() if ln.strip()), "")
+    deliver_ok, deliver_ref = _find_deliverable(body, project_path)
     done_path = _find_existing_done_marker(body, project_path)
     return {
         "thread_id": thread_id,
@@ -1120,7 +1140,8 @@ def _tag_record(thread_id: str, updated_at: str | None, text: str | None,
         "status_tag": parse_status_tag(body),
         "first_line": sanitize(first, 160),
         "schedule_hint": bool(SCHEDULE_HINT_RE.search(body)),
-        "deliverable_hint": _has_deliverable(body, project_path),
+        "deliverable_hint": deliver_ok,
+        "deliverable_ref": deliver_ref,
         "done_marker": bool(done_path),
         "done_marker_path": done_path,
     }
@@ -1131,7 +1152,10 @@ def _default_t3_show(thread_id: str, timeout: float = TAG_FETCH_TIMEOUT_S) -> st
     cli = _find_t3_cli()
     if not cli:
         return None
-    eff_timeout = max(0.2, min(float(TAG_FETCH_TIMEOUT_S), float(timeout)))
+    req_timeout = float(timeout)
+    if req_timeout <= 0:
+        return None
+    eff_timeout = min(float(TAG_FETCH_TIMEOUT_S), req_timeout)
     rc, out, _err = _run_cmd([cli, "thread", "show", "--messages", "1", "--json", thread_id], timeout=eff_timeout)
     if rc != 0:
         return None
@@ -1225,6 +1249,23 @@ def classify_thread(entry: dict[str, Any]) -> str:
     return "idle"
 
 
+def _extract_lineage(th: dict[str, Any]) -> tuple[str, str, bool]:
+    """解析 T3 對話的父對話與關係，精準判定是否為子代理（subagent）：
+    - 僅 creationSource='mcp' 但無父對話者為獨立頂層對話（例如 t3_thread_launch 主線），非子單；
+    - 明確標為 fork／branch 等非 subagent 關係者非子單；
+    - 支援頂層 parentThreadId/relationshipToParent 以及巢狀 lineage 物件。"""
+    lin = th.get("lineage") if isinstance(th.get("lineage"), dict) else {}
+    parent_id = str(th.get("parentThreadId") or lin.get("parentThreadId") or "").strip()
+    rel = str(
+        th.get("relationshipToParent")
+        or lin.get("relationshipToParent")
+        or lin.get("relationship")
+        or ""
+    ).strip().lower()
+    is_sub = (rel == "subagent") or (bool(parent_id) and rel == "")
+    return parent_id, rel, is_sub
+
+
 def probe_t3_threads(
     project_path: Path,
     *,
@@ -1290,7 +1331,7 @@ def probe_t3_threads(
             continue
         status = str(th.get("status") or "idle").lower()
         items = int(th.get("itemCount") or 0)
-        is_sub = bool(th.get("parentThreadId") or str(th.get("creationSource") or "").lower() == "mcp")
+        parent_tid, rel_to_parent, is_sub = _extract_lineage(th)
         upd_dt = parse_timestamp(th.get("updatedAt"))
         if upd_dt and (latest_dt is None or upd_dt > latest_dt):
             latest_dt = upd_dt
@@ -1312,7 +1353,8 @@ def probe_t3_threads(
             "provider_instance_id": str(th.get("providerInstanceId") or ""),
             "is_subagent": is_sub,
             "is_mainline": bool(tid and tid in mains),
-            "parent_thread_id": str(th.get("parentThreadId") or ""),
+            "parent_thread_id": parent_tid,
+            "relationship_to_parent": rel_to_parent,
             "pinned": bool(pinned_raw) if pinned_raw is not None else None,
             "snoozed": bool(th.get("snoozed")),
             "snoozed_until": str(th.get("snoozedUntil") or "") or None,
@@ -1333,7 +1375,7 @@ def probe_t3_threads(
             if rec is None:
                 rem = float(tag_budget.get("remaining", 0.0)) if tag_budget is not None else float(TAG_FETCH_TIMEOUT_S)
                 if tag_budget is None or rem > 0:
-                    call_timeout = min(float(TAG_FETCH_TIMEOUT_S), max(0.2, rem))
+                    call_timeout = min(float(TAG_FETCH_TIMEOUT_S), rem)
                     started = time.monotonic()
                     try:
                         text = _call_show_runner(show, tid, call_timeout)
@@ -1356,6 +1398,8 @@ def probe_t3_threads(
                     entry[k] = bool(rec.get(k))
                 if rec.get("done_marker_path"):
                     entry["done_marker_path"] = str(rec["done_marker_path"])
+                if rec.get("deliverable_ref"):
+                    entry["deliverable_ref"] = str(rec["deliverable_ref"])
 
         bucket = classify_thread(entry)
         entry["bucket"] = bucket
@@ -1912,11 +1956,16 @@ def _has_valid_port(netloc: str, parsed) -> bool:
 
 def safe_open_url(raw: Any) -> str | None:
     """戰情台 open_url 嚴格白名單（對齊 t3-deskcat warroom.rs／warroom.mjs，並把 https 收窄到 app.t3.codes）：
-    以 urlsplit 驗證 scheme、hostname、無認證資訊、合法連接埠、無控制字元與反斜線及 T3 URI 結構；
-    只放行 `t3-thread://`、`t3://`、`https://app.t3.codes/...`、`http://127.0.0.1[:port]...`、`http://localhost[:port]...`。"""
-    url = str(raw or "").strip()
-    if (not url or len(url) > 2048 or "\\" in url
-            or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url)):
+    先擋原始首尾與內嵌控制字元／反斜線，再以 urlsplit 驗證 scheme、hostname、無認證資訊、合法連接埠、
+    解碼後無控制字元與 T3 URI 結構；只放行 `t3-thread://`、`t3://`、`https://app.t3.codes/...`、`http://127.0.0.1[:port]...`、`http://localhost[:port]...`。"""
+    if raw is None:
+        return None
+    raw_str = str(raw)
+    if (not raw_str or len(raw_str) > 2048 or "\\" in raw_str
+            or any(ord(c) < 32 or ord(c) == 127 for c in raw_str)):
+        return None
+    url = raw_str.strip(" ")
+    if not url or any(c.isspace() for c in url):
         return None
     try:
         parsed = urlsplit(url)
@@ -1924,6 +1973,9 @@ def safe_open_url(raw: Any) -> str | None:
         return None
     if "@" in parsed.netloc or parsed.username is not None or parsed.password is not None:
         return None
+    for decoded in (unquote(parsed.path), unquote(parsed.query), unquote(parsed.fragment)):
+        if "\\" in decoded or any(ord(c) < 32 or ord(c) == 127 for c in decoded):
+            return None
     scheme = parsed.scheme.lower()
     if scheme == "http":
         host = (parsed.hostname or "").lower()
@@ -1940,8 +1992,8 @@ def safe_open_url(raw: Any) -> str | None:
     if scheme in ("t3", "t3-thread"):
         if not parsed.netloc or not _T3_SAFE_NETLOC_RE.fullmatch(parsed.netloc):
             return None
-        segs = [s for s in parsed.path.split("/") if s]
-        if not segs or any(s in (".", "..") for s in segs):
+        segs = [unquote(s) for s in parsed.path.split("/") if s]
+        if not segs or any(not s or s in (".", "..") or any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in s) for s in segs):
             return None
         return url
     return None
@@ -2140,7 +2192,7 @@ def collect_overview(
             "runtime_bad": runtime_total["bad"],
             "runtime_warn": runtime_total["warn"],
         },
-        "runtime": {k: v for k, v in runtime.items() if k != "projects"} if runtime else None,
+        "runtime": dict(runtime) if isinstance(runtime, dict) else None,
         "projects": projects,
         **build_warroom(projects, state_dir=sdir, overload_items=cfg["overload_items"], now=ref_now),
     }
@@ -2239,6 +2291,15 @@ def write_snapshot(state_dir: Path, overview: dict[str, Any] | None = None, *, r
         )
         merged_rt = _merge_runtime(kept, incoming_rt)
         if merged_rt is not None:
+            if not isinstance(merged_rt.get("projects"), dict) and isinstance(doc.get("projects"), list):
+                # 若呼叫端只帶剝掉 projects 的部分 runtime，從專案列表還原已掛載的 runtime 映射，避免快照失去 runtime.projects
+                rebuilt = {
+                    str(p["id"]): p["runtime"]
+                    for p in doc["projects"]
+                    if isinstance(p, dict) and p.get("id") and isinstance(p.get("runtime"), dict)
+                }
+                if rebuilt:
+                    merged_rt["projects"] = rebuilt
             doc["runtime"] = merged_rt
             rt_ts = merged_rt.get("generated_at")
             cur_ts = doc.get("generated_at")
