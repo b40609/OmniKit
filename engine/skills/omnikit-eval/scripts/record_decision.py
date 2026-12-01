@@ -278,6 +278,16 @@ def _upsert_rejected_history(history_path, entry):
     os.replace(tmp, history_path)
 
 
+# 舊處置（watch_with_trigger、steal_pattern、replace_or_retire）留下的欄位；拍板改寫處置時一律清掉
+STALE_DISPOSITION_FIELDS = ("recheck_on", "recheck_when", "pending_since", "pattern_taken", "replaces")
+
+
+def _drop_stale_disposition_fields(card):
+    for key in STALE_DISPOSITION_FIELDS:
+        card.pop(key, None)
+    return card
+
+
 def _error_response(message, decision="", tool_id=""):
     return {
         "schema_version": SCHEMA_VERSION,
@@ -434,6 +444,9 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
             card["url"] = url
         # on_demand 嚴格維持 0 token 常駐：不掛 plugin，不進 marketplace、規則或 MCP
         card.pop("trial_until", None)
+        # 工具決定帳（Q4）：處置跟著新 status 改寫，清掉舊處置留下的欄位（沿用舊卡時不然會寫出 status／處置對不上的卡）
+        card["disposition"] = "adopt_or_integrate"
+        _drop_stale_disposition_fields(card)
         card["notes"] = _append_note(
             card.get("notes"),
             f"{decided_date} OmniKeep 收為按需備案{meta_suffix}；觸發條件：{effective_trigger}",
@@ -474,6 +487,8 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
         card["url"] = url
     card.pop("trial_until", None)
     card.pop("trigger_when", None)
+    card["disposition"] = "dismiss_with_evidence"
+    _drop_stale_disposition_fields(card)
     repo_hint = f"repo: {parsed_repo}。" if parsed_repo else ""
     card["notes"] = _append_note(
         card.get("notes"),

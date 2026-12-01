@@ -9,6 +9,7 @@
 - [設定自己的帳號對應](#設定自己的帳號對應)
 - [選配模型：Fable 5.2](#選配模型fable-52)
 - [委派紀錄與 Sonnet 試行](#委派紀錄與-sonnet-試行)
+- [降檔閘（effort trial）](#降檔閘effort-trial)
 - [本週 Claude 用量](#本週-claude-用量給高級的-80-條件)
 
 ## 兩層設定
@@ -22,7 +23,7 @@
 
 派之前跑 `uv run engine/scripts/dispatch.py show`（或 skill 裡的 `run.py show`），會印出套上你的實例之後每一級依序能用的選項；沒有實例的、選配沒宣告的、已有更好選項的備援，都會標明跳過的原因。
 
-整張表約 14 KB。平常只要知道「這個任務現在該派給誰」時，改跑 `uv run engine/scripts/dispatch.py brief --task <任務類型>`（或 skill 裡的 `run.py brief`）：用同一份資料，只印這個任務的主路由、最多 1 個備援與一行預填好的 `log` 指令，輸出不超過 1,500 bytes，預設不寫任何檔。加 `--author-class <類別>` 多印審查選項；加 `--track` 會記一筆 `~/.omnikit/dispatch/pending/<brief_id>.json`，收尾用 `log --from-brief <brief_id>` 自動帶入欄位與耗時。
+整張表約 14 KB。平常只要知道「這個任務現在該派給誰」時，改跑 `uv run engine/scripts/dispatch.py brief --task <任務類型>`（或 skill 裡的 `run.py brief`）：用同一份資料，只印這個任務的主路由、最多 1 個備援與一行預填好的 `log` 指令，輸出不超過 1,500 bytes，預設不寫任何檔。加 `--author-class <類別>` 多印審查選項（找不到能自動派的跨家審查者時改印可手動派的帳號，要你同意才派；Gemini 手動帳號依 2026-11-30 的決定暫不列，帳號登記照留）；加 `--track` 會記一筆 `~/.omnikit/dispatch/pending/<brief_id>.json`，收尾用 `log --from-brief <brief_id>` 自動帶入欄位與耗時。
 
 ## 每一級用什麼
 
@@ -39,6 +40,8 @@
 沒有第二家模型時，跨家第二意見全部跳過，不會出現同模型自己審自己；「本週用量 80% 改派 Antigravity」那條也不會用到。只有其他 Claude 帳號要給 T3 的 `delegate_task` 指定時，才需要寫 `claudeAgent` 類的實例。
 
 有 Gemini（Antigravity）實例時，中級改由 Gemini 4 Hydrogen／Neon（thought_level xhigh）先接，高級加入 Gemini 4 Carbon（thought_level high），並啟用雙向跨家審查：Claude 的重要產出給 Carbon 審，Gemini 的重要產出給 Claude 審，審查者不比作者弱。完整路由見 `dispatch-policy.md`。
+
+有 GPT（Codex）實例時（2026-11-30 起），GPT-6.2-Sol／Astra 先當**可選**的備援與審查者，不搶現有第一順位：各級路由排在現有選項之後（標 `gpt-shadow` 影子試行，每個角色累積 20 筆以上、附 Wilson 95% 區間才印轉正建議）；審 Claude 或 Gemini 產出時排在 Carbon 與 Claude 審查者之後（帳務、風控、下單與重大架構用 Sol xhigh 或 Astra high），GPT 的產出由 Opus xhigh 或 Carbon high 審（Fable 5.2 只審 Gemini 產出，有 Fable 的人審 GPT 產出也用 Opus xhigh）。影子試行的紀錄要帶 brief 印的 `--trial gpt-shadow`（`--track` 會自動帶），沒帶的不算轉正樣本。5 小時或每週額度已見底的實例，主路由與審查都不會選它。派 GPT 一律顯式帶 `reasoningEffort` 與 `serviceTier: default`（T3 預設 priority 會加倍耗額）；`max`、`ultra` 只在使用者明確指定時用。只訂 GPT 的人照 GPT 選項派，只有一家時 `brief` 會印「同家降級」的不同模型唯讀審查提示。`brief --author-class` 也可以直接寫家族名 `claude`、`gemini`、`codex`（`gpt`）。
 
 ## 設定自己的帳號對應
 
@@ -90,6 +93,10 @@ uv run engine/scripts/dispatch.py stats     # 依級別與模型類別的一次�
 
 **Sonnet 試行。** 中級要用 Claude 時可改派 Sonnet（effort medium）。品質保護：Sonnet 的產出照常驗收，不過就用 Opus、同一級 effort 重跑，記成升級；Sonnet 累積 20 筆後，跟 Opus 同級的一次通過率比，低 10 個百分點以上就退回 Opus。`stats` 會照這條判定，但不會自己改規則。
 
+## 降檔閘（effort trial）
+
+同一個模型降一檔思考程度省不省得到、品質掉不掉，要用實戰紀錄判斷，不憑印象。共用層 `trials` 裡 `kind: effort` 的項目（內建 `effort-opus-high-vs-xhigh`：高級的 Opus high 對 xhigh；Neon、Hydrogen、GPT 的寫法在政策裡有範例）預設關閉，個人層 `dispatch.md` 寫 `effort_trials: [<名稱>]` 才啟用。啟用後 `brief` 以工作包為單位交替兩個檔位並印出這次是哪一臂（同一個 `--work` 沿用同一臂），`log` 帶 `--effort-trial`，審查確認的 P0／P1 數記 `--review-findings`。`stats` 印兩臂的一次通過率、真缺陷率、升級次數與中位耗時（附 Wilson 95% 區間）；兩臂各 20 筆以上、一次通過率差不到 10 個百分點、真缺陷率 Wilson 區間重疊、中位耗時快 30% 以上，才印「建議降檔，等你拍板」（每個 `--work` 只算一次；真缺陷只採計 `--review-findings` 或同一個 `--work` 的實地跨家審查）。它不會自己改 `effort_overrides`；任一臂被你的 `forbid_thinking` 禁用時，`brief` 暫停這個閘、沿用合規的檔位並印提示。
+
 ## 本週 Claude 用量（給高級的 80% 條件）
 
 官方的來源是 Claude Code 狀態列的 JSON 輸入 `rate_limits.seven_day.used_percentage`（只有 Pro、Max、Ultra 訂閱，而且要對話第一個回應之後才有）。要讓 OmniKit 讀得到，把狀態列設成 `dispatch.py statusline`；原本有狀態列的，用 `--then` 串在前面，原本的輸出照樣顯示。在 `~/.claude/settings.json`（或你的 `CLAUDE_CONFIG_DIR`）加：
@@ -98,4 +105,4 @@ uv run engine/scripts/dispatch.py stats     # 依級別與模型類別的一次�
 "statusLine": { "type": "command", "command": "uv run --quiet <OmniKit 路徑>/engine/scripts/dispatch.py statusline --then \"<原本的指令>\"" }
 ```
 
-快照存在 `~/.omnikit/dispatch/claude-usage.json`，依帳號的設定資料夾分開；`uv run engine/scripts/dispatch.py usage` 讀它。沒有快照、快照的這一週已經重置，就回報「未知」，agent 不會假設已達 80%。在 T3 裡跑 Claude 時狀態列不會觸發，改讀 T3 供應商快取 `~/.t3/caches/<實例>.json` 的 `usageLimits`（只讀額度數字，不讀 auth 欄位）。
+快照存在 `~/.omnikit/dispatch/claude-usage.json`，依帳號的設定資料夾分開；`uv run engine/scripts/dispatch.py usage` 讀它。沒有快照、快照的這一週已經重置，就回報「未知」，agent 不會假設已達 80%。在 T3 裡跑 Claude 時狀態列不會觸發，改讀 T3 供應商快取 `~/.t3/caches/<實例>.json` 的 `usageLimits`（只讀額度數字，不讀 auth 欄位）。GPT（Codex）實例同樣讀 T3 快取的 `usageLimits.windows`（session 是 5 小時窗、weekly 是週窗）；週用量 80% 以上時 GPT 審查選項自動跳過。`usage --all` 會列出全部 Claude、Codex 與 Antigravity 帳號。
