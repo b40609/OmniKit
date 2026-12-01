@@ -568,9 +568,10 @@ def test_panel_ui_wires_three_axes_probe_form_and_stale_banner():
     assert 'CACHE_NAME = "omnikit-cockpit-v6"' in sw
 
 
-def test_poller_auto_syncs_new_t3_antigravity_instance(box: Path):
+def test_poller_auto_syncs_new_t3_antigravity_instance(box: Path, monkeypatch: pytest.MonkeyPatch):
     """背景巡檢 poll_once 偵測到新加入的 T3 Antigravity 實例缺少薄 plugin 時，自動背景跑 sync.py sync 並清快取。"""
     import hashlib
+    import subprocess
 
     state, home = box / "state", box / "home"
     (state / "config.json").write_text(json.dumps({"agents": ["antigravity"]}), encoding="utf-8")
@@ -579,6 +580,14 @@ def test_poller_auto_syncs_new_t3_antigravity_instance(box: Path):
     t3s.write_text(json.dumps({"providerInstances": {"antigravity_new": {"driver": "antigravity", "enabled": True}}}), encoding="utf-8")
     inst_dir = home / ".t3" / "userdata" / "providers" / "antigravity" / hashlib.sha256(b"antigravity_new").hexdigest()
     (inst_dir / "config").mkdir(parents=True, exist_ok=True)
+
+    # 先在「真的會觸發」的缺 plugin 狀態下證明：隔離家目錄未注入 home_watch_popen 絕不起真實 subprocess.Popen
+    def boom(*_a, **_kw):
+        raise AssertionError("隔離家目錄未注入 home_watch_popen 不得啟動真實子行程")
+
+    monkeypatch.setattr(subprocess, "Popen", boom)
+    app_default = make_app(box)
+    assert app_default._check_home_watch() is None
 
     calls: list[list[str]] = []
 
@@ -595,7 +604,10 @@ def test_poller_auto_syncs_new_t3_antigravity_instance(box: Path):
 
     app.poll_once()
     assert len(calls) == 1 and calls[0][-2:] == ["sync", "--background"]
+    assert app._last_home_watch is not None and "antigravity_new" in app._last_home_watch
     assert "doctor" not in app._cache and "accounts" not in app._cache
+    hb = json.loads(app.poller_heartbeat_path().read_text(encoding="utf-8"))
+    assert "antigravity_new" in hb.get("last_home_watch", "")
 
     # 同一組 6 小時內去重，不再重複觸發
     app.poll_once()
@@ -607,7 +619,3 @@ def test_poller_auto_syncs_new_t3_antigravity_instance(box: Path):
     (inst_dir / "config" / "plugins" / "omnikit" / "hooks.json").write_text("{}", encoding="utf-8")
     app.poll_once()
     assert len(calls) == 1
-
-    # 隔離家目錄未注入 home_watch_popen 時，絕不啟動真實背景子行程
-    app_default = make_app(box)
-    assert app_default._check_home_watch() is None

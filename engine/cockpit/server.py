@@ -289,6 +289,7 @@ class CockpitApp:
         self.t3_runner = t3_runner
         self.cli_runner = cli_runner
         self.home_watch_popen = home_watch_popen
+        self._last_home_watch: str | None = None
         self.cache_ttl = cache_ttl
         found = tailnet_hosts() if allowed_hosts is None else allowed_hosts
         self.remote_hosts = {host_name(h) for h in found} - LOCAL_HOSTS
@@ -417,7 +418,10 @@ class CockpitApp:
         return runtime
 
     def _check_home_watch(self) -> str | None:
-        """偵測新加入的 T3 Antigravity／Codex／Claude 實例，背景補接薄 plugin 與規則。"""
+        """偵測新加入的 T3 Antigravity／Codex／Claude 實例，背景補接薄 plugin 與規則。
+
+        隔離家目錄（測試）下未注入 home_watch_popen 一律跳過；測試端只應注入假的 popen 攔截呼叫，切勿傳真實 subprocess.Popen。
+        """
         iso = self._is_isolated_home()
         if iso and self.home_watch_popen is None:
             return None
@@ -432,18 +436,19 @@ class CockpitApp:
                 popen=self.home_watch_popen or subprocess.Popen,
             )
             if msg:
+                self._last_home_watch = collector.sanitize(msg, 200)
                 self.invalidate("doctor", "accounts", "overview", "bootstrap")
             return msg
         except Exception:  # noqa: BLE001  自動補接失敗不得拖垮背景巡檢與心跳
             return None
 
     def poll_once(self) -> dict[str, Any]:
-        """背景巡檢的一輪：掃描、寫快照，都成功才更新自己的心跳，順便補接新 T3 帳號。"""
+        """背景巡檢的一輪：掃描、寫快照，順便補接新 T3 帳號，並更新自己的心跳。"""
         runtime = self.refresh_runtime(tick=True)
         if self._snapshot_error:
             raise OSError(f"snapshot.json 寫不進去：{self._snapshot_error}")
-        self._write_poller_heartbeat(runtime)
         self._check_home_watch()
+        self._write_poller_heartbeat(runtime)
         return runtime
 
     def poller_heartbeat_path(self) -> Path:
@@ -456,6 +461,8 @@ class CockpitApp:
             "build": self.version,
             "progress": {"items_out": int(runtime["summary"]["services"]), "errors_last_run": int(self.poller.errors if self.poller else 0)},
         }
+        if self._last_home_watch:
+            extra["last_home_watch"] = self._last_home_watch
         _state, started, _note = probes.stale_check.process_info(os.getpid())
         if started is not None:
             extra.update(pid=os.getpid(), pid_start_ts=started.isoformat(timespec="seconds"))
