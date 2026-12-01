@@ -324,13 +324,10 @@ def _verify_deliverable_artifact(th: dict[str, Any], project_path: Path | None =
 
 
 def _verify_done_artifact(th: dict[str, Any]) -> bool:
-    """若有明確 .done 檔案路徑，實際檢查磁碟檔案存在；否則採 collector 驗證過的 done_marker 結果。"""
+    """若有明確 .done 檔案路徑，必須為絕對路徑且磁碟檔案存在（拒絕依賴 cwd 的相對路徑）；否則採已驗證結果。"""
     dpath = str(th.get("done_marker_path") or "").strip()
     if dpath:
-        try:
-            return Path(dpath).is_file()
-        except OSError:
-            return False
+        return _collector()._is_existing_abs_file(dpath)
     return bool(th.get("done_marker"))
 
 
@@ -366,12 +363,9 @@ def recheck_proposal_artifacts(prop: dict[str, Any], *, thread_entry: dict[str, 
 
     done_ok = bool(arts.get("done_marker"))
     if done_path:
-        try:
-            done_ok = Path(done_path).is_file()
-        except OSError:
-            done_ok = False
+        done_ok = _collector()._is_existing_abs_file(done_path)
     elif done_ok:
-        # 沒有實體 .done 路徑佐證時，不可在重驗時宣稱磁碟 .done 存在
+        # 沒有實體 .done 絕對路徑佐證時，不可在重驗時宣稱磁碟 .done 存在
         done_ok = False
 
     missing = _artifact_missing_reasons(log_ok, deliver_ok, done_ok)

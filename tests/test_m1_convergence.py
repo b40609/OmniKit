@@ -1284,18 +1284,18 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
     assert v["gc_proposals"][0]["artifacts_verified"] is False
 
-    # 3. R6：前版 v3 快取（含 replacement blob 的 deliverable_hint=True）升級至 v4 後必失效重讀且 GC 判 False；
-    #    且即使強寫成 v4 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
+    # 3. R6：前版 v4 快取（含 replacement blob 的 deliverable_hint=True）升級至 v5 後必失效重讀且 GC 判 False；
+    #    且即使強寫成 v5 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
     cache = state / "cockpit" / "thread-tags-cache.json"
     upd = iso(NOW - timedelta(hours=1))
-    for ver, expect_reads in ((3, 1), (4, 0)):
+    for ver, expect_reads in ((4, 1), (5, 0)):
         cache.write_text(json.dumps({
             "version": ver,
             "entries": {"t-br": {
                 "v": ver, "thread_id": "t-br", "updated_at": upd, "status_tag": "【完成待收尾】",
                 "first_line": f"【完成待收尾】commit {blob_sha[:7]}",
                 "deliverable_hint": True, "deliverable_ref": f"commit:{blob_sha[:7]}",
-                "done_marker": True, "done_marker_path": str(done_file),
+                "done_marker": True, "done_marker_path": str(done_file.resolve()),
             }},
         }), encoding="utf-8")
         reads: list[str] = []
@@ -1312,3 +1312,70 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
         )
         assert gc["proposals"][0]["artifacts"]["deliverable"] is False
         assert gc["proposals"][0]["artifacts_verified"] is False
+
+
+def test_r7_p1_relative_paths_saved_as_absolute_and_cwd_independent(short_tmp: Path, monkeypatch):
+    """R7 P1：相對路徑交付檔與 .done 一律存為絕對路徑；切換 cwd 既不把別處同名檔誤判 True，也不把原檔仍在誤判 False。"""
+    state = short_tmp / "st"
+    repo = _project(state, short_tmp, "RelProj")
+    other_cwd = short_tmp / "other_cwd"
+    other_cwd.mkdir()
+    report_file = repo / "deliver.md"
+    done_file = repo / "job.done"
+    report_file.write_text("# ok\n", encoding="utf-8")
+    done_file.write_text("ok\n", encoding="utf-8")
+    log_path = state / "dispatch" / "log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(json.dumps({"ts": iso(NOW - timedelta(minutes=2)), "project": "RelProj",
+                                    "instance": "claudeAgent", "thread_id": "t-rel"}) + "\n", encoding="utf-8")
+    cache = state / "cockpit" / "thread-tags-cache.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    raw = [_thread("t-rel", "completed", updated=NOW - timedelta(hours=1), openPullRequestCount=0)]
+
+    # 1. 先切到 repo 目錄跑一次（模擬從專案目錄首次採集），確認快取與 entry 存的都是絕對路徑
+    monkeypatch.chdir(repo)
+    reads: list[str] = []
+    info1 = collector.probe_t3_threads(
+        repo, t3_runner=lambda _p: raw,
+        t3_show_runner=lambda tid: (reads.append(tid) or "[交付](deliver.md)\njob.done\n").replace("[交付]", "【完成待收尾】[交付]"),
+        tag_cache=cache,
+    )
+    th1 = info1["threads"][0]
+    assert reads == ["t-rel"]
+    assert Path(th1["deliverable_ref"]).is_absolute() and Path(th1["done_marker_path"]).is_absolute()
+    assert th1["deliverable_hint"] is True and th1["done_marker"] is True
+
+    # 2. 原檔仍在，切換到空目錄 other_cwd，快取命中且仍判 True
+    monkeypatch.chdir(other_cwd)
+    reads.clear()
+    info2 = collector.probe_t3_threads(repo, t3_runner=lambda _p: raw, t3_show_runner=lambda tid: reads.append(tid) or "", tag_cache=cache)
+    assert reads == [] and info2["threads"][0]["deliverable_hint"] is True and info2["threads"][0]["done_marker"] is True
+    gc2 = threads_gov.evaluate_gc_dry_run([{"id": "RelProj", "name": "RelProj", "path": str(repo), "t3": info2}], set(), now=NOW, log_path=log_path)
+    assert gc2["proposals"][0]["artifacts_verified"] is True
+
+    # 3. 移走專案內原檔，在 other_cwd 放同名假檔 → 仍必須翻 False（絕不看 cwd！）
+    report_file.unlink()
+    done_file.unlink()
+    (other_cwd / "deliver.md").write_text("decoy\n", encoding="utf-8")
+    (other_cwd / "job.done").write_text("decoy\n", encoding="utf-8")
+    info3 = collector.probe_t3_threads(repo, t3_runner=lambda _p: raw, t3_show_runner=lambda tid: reads.append(tid) or "", tag_cache=cache)
+    assert reads == [] and info3["threads"][0]["deliverable_hint"] is False and info3["threads"][0]["done_marker"] is False
+    gc3 = threads_gov.evaluate_gc_dry_run([{"id": "RelProj", "name": "RelProj", "path": str(repo), "t3": info3}], set(), now=NOW, log_path=log_path)
+    assert gc3["proposals"][0]["artifacts"] == {"log_entry": True, "deliverable": False, "done_marker": False}
+    assert gc3["proposals"][0]["artifacts_verified"] is False
+
+    # 4. 舊版 v4 快取含相對路徑（即使 other_cwd 有同名檔）升級至 v5 後必失效重讀並判 False
+    cache.write_text(json.dumps({
+        "version": 4,
+        "entries": {"t-rel": {
+            "v": 4, "thread_id": "t-rel", "updated_at": iso(NOW - timedelta(hours=1)), "status_tag": "【完成待收尾】",
+            "first_line": "【完成待收尾】ok", "deliverable_hint": True, "deliverable_ref": "deliver.md",
+            "done_marker": True, "done_marker_path": "job.done",
+        }},
+    }), encoding="utf-8")
+    info4 = collector.probe_t3_threads(
+        repo, t3_runner=lambda _p: raw,
+        t3_show_runner=lambda tid: (reads.append(tid) or "【完成待收尾】[交付](deliver.md) job.done"),
+        tag_cache=cache,
+    )
+    assert reads == ["t-rel"] and info4["threads"][0]["deliverable_hint"] is False and info4["threads"][0]["done_marker"] is False

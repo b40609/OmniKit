@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 4   # v4 起搭配 --no-replace-objects 嚴格驗唯一 commit，並於快取命中時即時重驗交付與 .done
+TAG_CACHE_VERSION = 5   # v5 起本地交付與 .done 一律存絕對路徑，不依賴重驗時的 cwd，自動淘汰舊版快取
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1073,6 +1073,9 @@ def _git_commit_exists(project_path: Path | None, sha: str) -> bool:
 
 
 def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | None:
+    """解析交付檔或 .done 路徑並回傳規範化絕對路徑：
+    - 絕對路徑／file:// 直接驗證存在並回 resolve() 後的絕對路徑；
+    - 相對路徑一律只相對於 project_path 解析（絕不依當前行程 cwd 解析，防切換目錄誤判）。"""
     target = str(raw_target or "").strip().strip("`<>\"'")
     if not target:
         return None
@@ -1087,7 +1090,7 @@ def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | No
             path_str = path_str[1:]
         cand = Path(path_str)
         try:
-            return cand if cand.is_file() else None
+            return cand.resolve() if cand.is_absolute() and cand.is_file() else None
         except OSError:
             return None
     if "://" in target:
@@ -1097,22 +1100,39 @@ def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | No
     if not clean:
         return None
     p = Path(clean)
-    cands = [p]
-    if project_path is not None and not p.is_absolute():
+    cands: list[Path] = []
+    if p.is_absolute():
+        cands.append(p)
+        if project_path is not None and clean.startswith("/"):
+            cands.append(project_path / clean.lstrip("/"))
+    elif project_path is not None:
         cands.append(project_path / clean.lstrip("/\\"))
-    elif project_path is not None and clean.startswith("/") and not p.is_file():
-        cands.append(project_path / clean.lstrip("/"))
     for c in cands:
         try:
-            if c.is_file():
-                return c
+            resolved = c.resolve()
+            if resolved.is_absolute() and resolved.is_file():
+                return resolved
         except OSError:
             continue
     return None
 
 
+def _is_existing_abs_file(raw_path: str) -> bool:
+    """只接受絕對路徑並查驗磁碟檔案存在（拒絕依賴 cwd 的相對路徑）。"""
+    txt = str(raw_path or "").strip()
+    if not txt:
+        return False
+    p = Path(txt)
+    if not p.is_absolute():
+        return False
+    try:
+        return p.is_file()
+    except OSError:
+        return False
+
+
 def _verify_deliverable_ref(deliver_ref: str, project_path: Path | None = None) -> bool:
-    """實時重驗已記錄的可重查交付座標（commit:<sha>、GitHub/GitLab URL 或磁碟本地檔）。"""
+    """實時重驗已記錄的可重查交付座標（commit:<sha>、GitHub/GitLab URL 或磁碟絕對路徑檔）。"""
     ref = str(deliver_ref or "").strip()
     if not ref:
         return False
@@ -1121,10 +1141,7 @@ def _verify_deliverable_ref(deliver_ref: str, project_path: Path | None = None) 
         return bool(sha) and _git_commit_exists(project_path, sha)
     if ref.startswith(("https://", "http://")):
         return bool(_FORGE_DELIVERABLE_URL_RE.fullmatch(ref))
-    try:
-        return Path(ref).is_file()
-    except OSError:
-        return False
+    return _is_existing_abs_file(ref)
 
 
 def _find_deliverable(body: str, project_path: Path | None = None) -> tuple[bool, str]:
@@ -1443,10 +1460,7 @@ def probe_t3_threads(
                     entry["deliverable_hint"] = False
                 if done_path:
                     entry["done_marker_path"] = done_path
-                    try:
-                        entry["done_marker"] = Path(done_path).is_file()
-                    except OSError:
-                        entry["done_marker"] = False
+                    entry["done_marker"] = _is_existing_abs_file(done_path)
                 else:
                     entry["done_marker"] = False
 
