@@ -47,7 +47,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 ERROR_KINDS = (
@@ -102,10 +102,10 @@ ALERT_REPEAT_HOURS = 24      # 同一異常 24 小時內只透過 hook 提醒一
 
 def utc_now(now=None):
     if now is None:
-        return datetime.now(timezone.utc)
+        return datetime.now(UTC)
     if isinstance(now, (int, float)):
-        return datetime.fromtimestamp(now, timezone.utc)
-    return now.astimezone(timezone.utc) if now.tzinfo else now.replace(tzinfo=timezone.utc)
+        return datetime.fromtimestamp(now, UTC)
+    return now.astimezone(UTC) if now.tzinfo else now.replace(tzinfo=UTC)
 
 
 def iso_utc(dt):
@@ -118,7 +118,7 @@ def parse_ts(val):
         return None
     if isinstance(val, (int, float)):
         try:
-            return datetime.fromtimestamp(float(val), timezone.utc)
+            return datetime.fromtimestamp(float(val), UTC)
         except (OSError, OverflowError, ValueError):
             return None
     s = str(val).strip()
@@ -128,7 +128,7 @@ def parse_ts(val):
         s = s[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(s)
-        return dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -759,7 +759,7 @@ def refresh_agy_usage(state, instance, *, runner=None, now=None):
             r = subprocess.run(
                 [exe, "-p", "/usage", "--output-format", "json"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace",
-                stdin=subprocess.DEVNULL, env=env, timeout=20,
+                stdin=subprocess.DEVNULL, env=env, timeout=20, check=False,
             )
             raw = (r.stdout or "") + "\n" + (r.stderr or "")
         except (OSError, subprocess.TimeoutExpired) as e:
@@ -836,34 +836,196 @@ def claude_instance_dirs(home=None, mine=None, t3_raw=None):
     return out
 
 
-def t3_usage_snapshot(iid, home=None):
-    """T3 Code 的供應商快取 ~/.t3/caches/<實例 id>.json 裡的 usageLimits（T3 自己定時查的 5 小時與每週額度）。
-    2026-11-24 實測：T3 在 Claude 實例的快取寫 usageLimits.windows[{id: five_hour|seven_day, usedPercent, resetsAt}]
-    與 checkedAt；同一個檔案也有 auth 區塊，這裡只取 usageLimits.windows 的數字與時間，絕不讀、不回傳其他欄位。
-    回傳跟狀態列快照同形狀的 {five_hour, seven_day, recorded_at, source}；沒有就 None。"""
+WINDOW_KINDS = {"session": "five_hour", "weekly": "seven_day"}  # Codex 快取的視窗種類 → 跟 Claude 同形狀的鍵
+QUOTA_DRIVERS = ("claudeAgent", "codex")  # 用 T3 快取的 5 小時＋週額度、能依 weekly-first 排序的 driver
+T3_CACHE_MAX_BYTES = 4 * 1024 * 1024  # 供應商快取正常只有幾 KB；超過就不讀
+_JSON_WS = " \t\r\n"
+
+
+class CacheFormatError(ValueError):
+    """T3 快取格式不對。訊息固定、不含檔案內容（auth 區塊不能經由例外帶出去）。"""
+
+
+def _skip_ws(text, i):
+    while i < len(text) and text[i] in _JSON_WS:
+        i += 1
+    return i
+
+
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_JSON_ESCAPES = '"\\/bfnrt'
+_JSON_HEX = "0123456789abcdefABCDEF"
+_JSON_MAX_DEPTH = 256
+
+
+def _skip_json_string(text, i):
+    """嚴格驗一個 JSON 字串（跳脫序列、不能有未跳脫的控制字元），回傳結束後的位置。不建立物件。"""
+    n = len(text)
+    i += 1
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            return i + 1
+        if ch == "\\":
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt == "u":
+                if len(text[i + 2:i + 6]) != 4 or any(h not in _JSON_HEX for h in text[i + 2:i + 6]):
+                    raise CacheFormatError("快取裡有不合法的 \\u 跳脫")
+                i += 6
+                continue
+            if not nxt or nxt not in _JSON_ESCAPES:
+                raise CacheFormatError("快取裡有不合法的跳脫字元")
+            i += 2
+            continue
+        if ord(ch) < 0x20:
+            raise CacheFormatError("快取的字串裡有未跳脫的控制字元")
+        i += 1
+    raise CacheFormatError("快取裡有沒結束的字串")
+
+
+def _skip_json_value(text, i, depth=0):
+    """從 text[i] 嚴格驗並跳過一個 JSON 值，回傳它結束後的位置。只掃字元、不建立任何物件，所以 auth 之類的欄位
+    不會被解析；語法不對（尾逗號、裸字、壞數字等）一律丟 CacheFormatError（2026-12-01 PR #30 第三輪複審 P2）。"""
+    n = len(text)
+    if depth > _JSON_MAX_DEPTH:
+        raise CacheFormatError("快取的巢狀層數太深")
+    if i >= n:
+        raise CacheFormatError("快取在值的位置提早結束")
+    c = text[i]
+    if c == '"':
+        return _skip_json_string(text, i)
+    if c in "{[":
+        close = "}" if c == "{" else "]"
+        i = _skip_ws(text, i + 1)
+        if i < n and text[i] == close:
+            return i + 1
+        while True:
+            if c == "{":
+                if i >= n or text[i] != '"':
+                    raise CacheFormatError("快取的鍵不是字串")
+                i = _skip_ws(text, _skip_json_string(text, i))
+                if i >= n or text[i] != ":":
+                    raise CacheFormatError("快取的鍵後面少了冒號")
+                i = _skip_ws(text, i + 1)
+            i = _skip_ws(text, _skip_json_value(text, i, depth + 1))
+            if i < n and text[i] == ",":
+                i = _skip_ws(text, i + 1)
+                continue
+            if i < n and text[i] == close:
+                return i + 1
+            raise CacheFormatError("快取裡有沒結束的物件或陣列")
+    for lit in ("true", "false", "null"):
+        if text.startswith(lit, i):
+            return i + len(lit)
+    m = _JSON_NUMBER_RE.match(text, i)
+    if not m:
+        raise CacheFormatError("快取裡有看不懂的值")
+    return m.end()
+
+
+def _json_key_name(token):
+    """頂層鍵的解碼後名稱（等價的 \\u 跳脫寫法也要認得）。鍵本身已驗過語法；沒有跳脫就直接去引號。"""
+    if "\\" not in token:
+        return token[1:-1]
+    bad, name = False, None
+    try:
+        name = json.loads(token)
+    except ValueError:
+        bad = True
+    if bad:
+        raise CacheFormatError("快取的鍵不是合法的 JSON 字串")
+    return name
+
+
+def t3_cache_usage_limits(path):
+    """只解析 T3 供應商快取頂層的 usageLimits 物件（2026-12-01 PR #30 審查 P1）：頂層其他欄位（auth 等）只掃過字元、
+    不解碼成 Python 物件。沒有 usageLimits 或頂層不是物件回 None；格式壞了丟 CacheFormatError（訊息不含內容，
+    也不串接 JSONDecodeError，它的 .doc 會帶整份檔案）。"""
+    path = Path(path)
+    if path.stat().st_size > T3_CACHE_MAX_BYTES:
+        raise CacheFormatError("快取檔太大，不讀")
+    text = path.read_text(encoding="utf-8")
+    i = _skip_ws(text, 0)
+    if i >= len(text) or text[i] != "{":
+        return None
+    i = _skip_ws(text, i + 1)
+    if i < len(text) and text[i] == "}":
+        return None
+    dec = json.JSONDecoder()
+    found, have = None, False
+    while True:
+        if i >= len(text) or text[i] != '"':
+            raise CacheFormatError("快取的鍵不是字串")
+        key_end = _skip_json_string(text, i)
+        # 鍵依解碼後名稱比對（"\u0075sageLimits" 跟 "usageLimits" 是同一個鍵，2026-12-01 PR #30 第三輪複審 P2）
+        is_usage = _json_key_name(text[i:key_end]) == "usageLimits"
+        i = _skip_ws(text, key_end)
+        if i >= len(text) or text[i] != ":":
+            raise CacheFormatError("快取的鍵後面少了冒號")
+        i = _skip_ws(text, i + 1)
+        if is_usage:
+            end = _skip_json_value(text, i)  # 先嚴格驗語法（json 預設收 NaN／Infinity）
+            bad = False
+            try:
+                found, used = dec.raw_decode(text[:end], i)
+            except ValueError:
+                bad = True  # 不在 except 區塊裡丟新的例外，免得 __context__ 留著帶整份檔案的 JSONDecodeError
+            if bad or used != end:
+                raise CacheFormatError("快取的 usageLimits 不是合法的 JSON")
+            have = True  # 重複的鍵跟 json.loads 一樣取最後一個
+            i = _skip_ws(text, end)
+        else:
+            i = _skip_ws(text, _skip_json_value(text, i))
+        if i < len(text) and text[i] == ",":
+            i = _skip_ws(text, i + 1)
+            continue
+        if i < len(text) and text[i] == "}":
+            # 整份要是完整的 JSON 才採信（2026-12-01 PR #30 複審 P2：截斷或尾端多東西的快取不能當有效額度快照）
+            if _skip_ws(text, i + 1) != len(text):
+                raise CacheFormatError("快取的頂層物件後面還有多餘內容")
+            return found if have else None
+        raise CacheFormatError("快取的頂層物件格式不對")
+
+
+def _t3_cache_limits(iid, home=None):
+    """~/.t3/caches/<實例 id>.json 的 usageLimits（dict，含 windows 清單）；讀不到、格式不對都回 None，不帶出任何內容。"""
     import homes
     base = Path(home) if home else homes.HOME
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
         return None
     try:
-        raw = json.loads((base / ".t3" / "caches" / f"{iid}.json").read_text(encoding="utf-8"))
+        lim = t3_cache_usage_limits(base / ".t3" / "caches" / f"{iid}.json")
     except (OSError, ValueError):
         return None
-    lim = raw.get("usageLimits") if isinstance(raw, dict) else None
     if not isinstance(lim, dict) or not isinstance(lim.get("windows"), list):
+        return None
+    return lim
+
+
+def t3_usage_snapshot(iid, home=None):
+    """T3 Code 的供應商快取 ~/.t3/caches/<實例 id>.json 裡的 usageLimits（T3 自己定時查的 5 小時與每週額度）。
+    2026-11-24 實測：T3 在 Claude 實例的快取寫 usageLimits.windows[{id: five_hour|seven_day, usedPercent, resetsAt}]
+    與 checkedAt；2026-11-30 實測 Codex 實例寫 windows[{id: primary|secondary, kind: session|weekly, usedPercent, resetsAt}]，
+    kind session 當 5 小時窗、weekly 當週窗。同一個檔案也有 auth 區塊：只解析頂層的 usageLimits（t3_cache_usage_limits），
+    auth 不解碼、不回傳。回傳跟狀態列快照同形狀的 {five_hour, seven_day, recorded_at, source}；沒有就 None。"""
+    lim = _t3_cache_limits(iid, home)
+    if lim is None:
         return None
     snap = {}
     for w in lim["windows"]:
-        if not isinstance(w, dict) or w.get("id") not in ("five_hour", "seven_day"):
+        if not isinstance(w, dict):
+            continue
+        key = w.get("id") if w.get("id") in ("five_hour", "seven_day") else WINDOW_KINDS.get(w.get("kind"))
+        if not key or key in snap:
             continue
         used = w.get("usedPercent")
-        if not isinstance(used, (int, float)):
+        if not isinstance(used, (int, float)) or isinstance(used, bool):
             continue
         ent = {"used_percentage": float(used)}
         rst = parse_ts(w.get("resetsAt"))
         if rst:
             ent["resets_at"] = int(rst.timestamp())
-        snap[w["id"]] = ent
+        snap[key] = ent
     if "seven_day" not in snap:
         return None
     chk = parse_ts(lim.get("checkedAt"))
@@ -983,18 +1145,22 @@ def _pick_snapshot(cands, now_ts):
     return live[0][3]
 
 
-def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, now=None, state_doc=None):
-    """全部 Claude 實例（含三個設定目錄）的額度快照列表。
-    來源依序：Claude Code 狀態列快照（dispatch.py statusline）、T3 Code 的供應商快取（~/.t3/caches/<id>.json，
-    在 T3 裡跑 Claude 不會觸發狀態列時靠它）、使用者手動登記（set-claude-quota）。同時有多個時取最新的。"""
+def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, now=None, state_doc=None,
+                  driver="claudeAgent"):
+    """全部 Claude 實例（含三個設定目錄）的額度快照列表；driver="codex" 時改看 Codex 實例（codex_quotas）。
+    來源依序：Claude Code 狀態列快照（dispatch.py statusline，只有 Claude）、T3 Code 的供應商快取（~/.t3/caches/<id>.json，
+    在 T3 裡跑不會觸發狀態列時靠它）、使用者手動登記（set-claude-quota）。同時有多個時取最新的。"""
     now_dt = utc_now(now)
     now_ts = now_dt.timestamp()
-    snaps = load_claude_snapshots(state)
-    dirs = claude_instance_dirs(home, mine, t3_raw)
+    is_claude = driver == "claudeAgent"
+    snaps = load_claude_snapshots(state) if is_claude else {}
+    dirs = claude_instance_dirs(home, mine, t3_raw) if is_claude else {}
     doc = state_doc if state_doc is not None else load_state(state)
+    none_why = ("沒有快照：狀態列、T3 快取（~/.t3/caches）都沒有，也沒手動登記（account_pool.py set-claude-quota）" if is_claude
+                else "沒有快照：T3 快取（~/.t3/caches/<實例>.json 的 usageLimits.windows）沒有週視窗，也沒手動登記")
     out = []
     for r in rows:
-        if r.get("driver") != "claudeAgent":
+        if r.get("driver") != driver:
             continue
         iid = r["id"]
         cdir = dirs.get(iid)
@@ -1017,7 +1183,8 @@ def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, 
             "over_threshold": None,
             "age_hours": None,
             "source": None,
-            "why": "沒有快照：狀態列、T3 快取（~/.t3/caches）都沒有，也沒手動登記（account_pool.py set-claude-quota）",
+            "driver": driver,
+            "why": none_why,
         }
         if not hit:
             out.append(base)
@@ -1062,22 +1229,38 @@ def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, 
     return out
 
 
+def codex_quotas(state, rows, mine=None, threshold=80, home=None, now=None, state_doc=None):
+    """Codex（GPT）實例的 5 小時（session）與週（weekly）額度：只讀 T3 快取的 usageLimits.windows 與手動登記。"""
+    return claude_quotas(state, rows, mine, threshold, home=home, now=now, state_doc=state_doc, driver="codex")
+
+
+def depleted_instances(*selections):
+    """select_claude_instance 結果裡額度已見底（5 小時或每週用量 100%）的實例 → 原因；給 dispatch.resolved 的派工資格篩選用。"""
+    out = {}
+    for sel in selections:
+        for c in (sel or {}).get("candidates") or []:
+            if c.get("depleted"):
+                out[c["instance"]] = c.get("depleted_why") or "快照顯示額度已見底"
+    return out
+
+
 # ---------- Claude 多帳號選擇器（weekly-first＋黏著＋防震盪） ----------
 
-def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=None, persist_state=None):
-    """依策略從允許自動挑（auto_select）且沒被狀態檔擋住的 Claude 實例挑出推薦順序。
-    只在工作包邊界挑，同一條對話不中途換。"""
+def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=None, persist_state=None,
+                           driver="claudeAgent"):
+    """依策略從允許自動挑（auto_select）且沒被狀態檔擋住的 Claude 實例挑出推薦順序；driver="codex" 時挑 Codex 實例
+    （同一套 weekly-first，黏著狀態分開記）。只在工作包邊界挑，同一條對話不中途換。"""
     import accounts
     now_dt = utc_now(now)
     qmap = {q["instance"]: q for q in quotas}
     order = {iid: idx for idx, iid in enumerate(((mine or {}).get("instances") or {}).keys())}
     cands = []
     for r in rows:
-        if r.get("driver") != "claudeAgent":
+        if r.get("driver") != driver:
             continue
         iid = r["id"]
         sel_ok, sel_why = accounts.can_auto(r, "auto_select", now=now_dt)
-        blk, blk_why, blk_code = is_blocked(state_doc, iid, driver="claudeAgent", now=now_dt)
+        blk, blk_why, _blk_code = is_blocked(state_doc, iid, driver=driver, now=now_dt)
         q = qmap.get(iid) or {}
         w_rem = q.get("weekly_remaining_pct") if q.get("status") in ("ok", "stale") else None
         h_rem = q.get("five_hour_remaining_pct") if q.get("status") == "ok" else None
@@ -1087,7 +1270,13 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
             h_rem = None  # 5 小時窗口已過，不算見底
         if w_reset and w_reset <= now_dt:
             w_rem = None
-        depleted = (h_rem is not None and h_rem <= 0) or (w_rem is not None and w_rem <= 0)
+        h_out, w_out = h_rem is not None and h_rem <= 0, w_rem is not None and w_rem <= 0
+        depleted = h_out or w_out
+        depleted_why = None
+        if depleted:  # 派工資格篩選（dispatch.resolved 的 depleted）也照這個擋，主路由與審查都不派
+            parts = ([f"5 小時額度已見底（重置 {fmt_local(f_reset)}）" if f_reset else "5 小時額度已見底"] if h_out else []) + (
+                [f"每週額度已見底（重置 {fmt_local(w_reset)}）" if w_reset else "每週額度已見底"] if w_out else [])
+            depleted_why = "快照顯示" + "、".join(parts)
         end = accounts.access_end(r)  # profile 的 access_ends：訂閱到期後額度整個作廢
         if end is not None and end <= now_dt:
             sel_ok, sel_why = False, f"訂閱已到期（access_ends {fmt_local(end)}）"
@@ -1097,7 +1286,7 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
         elif blk:
             why = blk_why
         elif depleted:
-            why = "快照顯示 5 小時或每週額度已見底"
+            why = depleted_why
         elif q.get("status") == "ok":
             reset_part = f"，週重置 {fmt_local(w_reset)}" if w_reset else ""
             why = f"週剩 {w_rem:.0f}%" + (f"、5h 剩 {h_rem:.0f}%" if h_rem is not None else "") + reset_part
@@ -1118,7 +1307,7 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
             "eligible": eligible, "w_rem": w_rem, "h_rem": h_rem, "expiring_soon": expiring,
             "w_reset_ts": eff_reset.timestamp() if eff_reset else None,
             "has_fresh": q.get("status") == "ok" and w_rem is not None,
-            "order": order.get(iid, 999), "why": why,
+            "order": order.get(iid, 999), "why": why, "depleted": depleted, "depleted_why": depleted_why,
         })
 
     elig = [c for c in cands if c["eligible"]]
@@ -1126,7 +1315,8 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
     if strat not in ACCOUNT_STRATEGIES:
         strat = "weekly-first"
     if not elig:
-        return {"chosen": None, "strategy": strat, "reason": "沒有可自動挑的 Claude 實例", "ordered": [], "candidates": cands}
+        vendor = "Claude" if driver == "claudeAgent" else "Codex"
+        return {"chosen": None, "strategy": strat, "reason": f"沒有可自動挑的 {vendor} 實例", "ordered": [], "candidates": cands}
 
     def sort_key(c):
         if strat == "priority":
@@ -1146,7 +1336,7 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
 
     ranked = sorted(elig, key=sort_key)
     best = ranked[0]
-    sticky = ((state_doc or {}).get("sticky") or {}).get("claudeAgent") or {}
+    sticky = ((state_doc or {}).get("sticky") or {}).get(driver) or {}
     cur = next((c for c in elig if c["instance"] == sticky.get("instance")), None)
     chosen = best
     reason = f"策略 {strat}：{best['why']}"
@@ -1179,7 +1369,7 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
     if persist_state is not None and chosen["instance"] != sticky.get("instance"):
         with state_lock(persist_state):
             doc = load_state(persist_state)
-            doc["sticky"]["claudeAgent"] = {"instance": chosen["instance"], "switched_at": iso_utc(now_dt), "reason": reason}
+            doc.setdefault("sticky", {})[driver] = {"instance": chosen["instance"], "switched_at": iso_utc(now_dt), "reason": reason}
             save_state(persist_state, doc, now_dt)
     return {"chosen": chosen["instance"], "strategy": strat, "reason": reason, "ordered": ordered, "candidates": cands}
 
@@ -1189,7 +1379,8 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
 def burn_candidates(rows, mine, quotas, state_doc, *, within_hours=None, min_remaining_pct=20.0,
                     forced=(), now=None, home=None):
     """每家（driver）值得先燒的帳號：距週重置不到 within_hours、週剩 >= min_remaining_pct、可自動派、沒被狀態檔擋住。
-    Claude 讀 claude_quotas（狀態列、T3 快取、手動登記，跟 weekly-first 同一個來源）；Antigravity 讀 effective_agy_quota 的各額度桶。
+    Claude 讀 claude_quotas、Codex 讀 codex_quotas（呼叫端把兩家的 quotas 合在一起傳，跟 weekly-first 同一個來源）；
+    Antigravity 讀 effective_agy_quota 的各額度桶。
     forced：使用者明說要燒的實例，不看門檻直接列入（仍要可自動派、沒被擋）。
     回傳 {driver: [{instance, weekly_remaining_pct, weekly_resets_at, bucket, forced, why}]}。"""
     import accounts
@@ -1227,7 +1418,7 @@ def burn_candidates(rows, mine, quotas, state_doc, *, within_hours=None, min_rem
 
     for r in rows or []:
         iid, drv = r.get("id"), r.get("driver")
-        if drv not in ("claudeAgent", "antigravity") or not classes.get(iid):
+        if drv not in ("claudeAgent", "codex", "antigravity") or not classes.get(iid):
             continue
         if not accounts.can_auto(r, "auto_dispatch", now=now_dt)[0]:
             continue
@@ -1236,10 +1427,10 @@ def burn_candidates(rows, mine, quotas, state_doc, *, within_hours=None, min_rem
             continue  # 訂閱已到期
         if is_blocked(state_doc, iid, driver=drv, now=now_dt)[0]:
             continue
-        if drv == "claudeAgent":
+        if drv in QUOTA_DRIVERS:
             q = qmap.get(iid) or {}
             fresh = q.get("status") == "ok"
-            consider(drv, iid, "claude", q.get("weekly_remaining_pct") if fresh else None,
+            consider(drv, iid, "claude" if drv == "claudeAgent" else "codex", q.get("weekly_remaining_pct") if fresh else None,
                      parse_ts(q.get("weekly_resets_at")) if fresh else None, end)
         else:
             acc = ((state_doc or {}).get("accounts") or {}).get(iid)
@@ -1261,18 +1452,10 @@ def t3_agy_quota(iid, home=None):
     """T3 Code 的供應商快取 ~/.t3/caches/<實例 id>.json 裡的 usageLimits：T3 會替每個登入的 Antigravity 帳號查額度，
     agy CLI 只看得到它自己登入的那一個帳號，所以多帳號以這份為主。
     2026-11-26 實測 windows 的 id：gemini-5h、gemini-weekly、3p-5h、3p-weekly、gemini-argon-wtu-weekly，
-    欄位 usedPercent、resetsAt（視窗還沒開始時沒有）、checkedAt。只取這些數字與時間，絕不讀、不回傳 auth 等其他欄位。
-    回傳跟 pool-state 的 quota 同形狀的 dict；沒有就 None。"""
-    import homes
-    base = Path(home) if home else homes.HOME
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
-        return None
-    try:
-        raw = json.loads((base / ".t3" / "caches" / f"{iid}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    lim = raw.get("usageLimits") if isinstance(raw, dict) else None
-    if not isinstance(lim, dict) or not isinstance(lim.get("windows"), list):
+    欄位 usedPercent、resetsAt（視窗還沒開始時沒有）、checkedAt。只解析頂層的 usageLimits（t3_cache_usage_limits），
+    auth 等其他欄位不解碼、不回傳。回傳跟 pool-state 的 quota 同形狀的 dict；沒有就 None。"""
+    lim = _t3_cache_limits(iid, home)
+    if lim is None:
         return None
     buckets = {}
     for w in lim["windows"]:
@@ -1353,7 +1536,6 @@ def _agy_bucket_status(q, bucket_key, now_dt):
 def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=None, home=None):
     """計算額度用完的接手順序（提案第四節 D1/D2）。
     purpose: 'general'、'cross_review_claude'（審 Claude 寫的東西時跳過換成 Claude）或 'cross_review_gemini'（審 Gemini 寫的東西時跳過換回 Gemini）。"""
-    import accounts
     now_dt = utc_now(now)
     mode = (mine or {}).get("on_exhausted") or "prompt_manual_switch"
     if mode not in ON_EXHAUSTED_MODES:
@@ -1365,8 +1547,6 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
     auto_agy = [r for r in rows if r["driver"] == "antigravity" and r["auto"][0]]
     manual_agy = [r for r in rows if r["driver"] == "antigravity" and r["usage_scope"] == "manual_only" and r.get("in_t3") is not False]
     paid_api = [r for r in rows if r["terms"].get("verdict") == "ok" and r["auto"][0]]
-    rates = accounts.rates_index()
-    agy_roles = accounts.role_models(pol, "antigravity")
 
     # Step 1–2：自動派工 Antigravity 實例的兩個桶（Gemini Models → Claude & GPT 桶 Opus；agy 1.5.16 起 Argon 已併入 Gemini 大桶）
     for r in auto_agy:
@@ -1545,7 +1725,7 @@ def send_notification(alerts, mode="hook", *, env=None, runner=None, poster=None
             ok = runner(script)
             return {"sent": bool(ok), "mode": mode, "reason": None if ok else "桌面通知執行失敗"}
         try:
-            r = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, timeout=10,
+            r = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, timeout=10, check=False,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             return {"sent": r.returncode == 0, "mode": mode, "reason": None if r.returncode == 0 else f"exit {r.returncode}"}
         except (OSError, subprocess.SubprocessError) as e:
@@ -1554,7 +1734,7 @@ def send_notification(alerts, mode="hook", *, env=None, runner=None, poster=None
         url = (env.get("OMNIKIT_NOTIFY_WEBHOOK_URL") or "").strip()
         if not url:
             return {"sent": False, "mode": mode, "reason": "未設定環境變數 OMNIKIT_NOTIFY_WEBHOOK_URL"}
-        if not (url.startswith("https://") or url.startswith("http://127.0.0.1") or url.startswith("http://localhost")):
+        if not url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
             return {"sent": False, "mode": mode, "reason": "Webhook 網址必須是 https://（或本機 127.0.0.1）"}
         payload = json.dumps({"title": "OmniKit 帳號警示", "message": body, "count": len(alerts)}, ensure_ascii=False).encode("utf-8")
         if poster is not None:
@@ -1572,12 +1752,19 @@ def send_notification(alerts, mode="hook", *, env=None, runner=None, poster=None
 # ---------- 文字格式化 ----------
 
 def quota_view_data(state, pol, mine, rows, home=None, now=None):
-    """整理所有 Claude 與 Antigravity 實例的整合額度與狀態視圖。"""
+    """整理所有 Claude、Codex（GPT）與 Antigravity 實例的整合額度與狀態視圖。"""
     now_dt = utc_now(now)
     doc = load_state(state)
-    th = ((pol or {}).get("usage_signal") or {}).get("claude_weekly_threshold_pct", 80)
+    sig = (pol or {}).get("usage_signal") or {}
+    th = sig.get("claude_weekly_threshold_pct", 80)
     c_quotas = claude_quotas(state, rows, mine, th, home=home, now=now_dt)
     sel = select_claude_instance(rows, mine, c_quotas, doc, now=now_dt)
+    x_th = sig.get("codex_weekly_threshold_pct", th)
+    x_quotas = codex_quotas(state, rows, mine, x_th, home=home, now=now_dt, state_doc=doc)
+    auto = {r["id"]: r["auto"][0] for r in rows}
+    for q in x_quotas:
+        q["auto"] = auto.get(q["instance"], False)
+    x_sel = select_claude_instance(rows, mine, x_quotas, doc, now=now_dt, driver="codex")
     agy_rows = []
     for r in rows:
         if r.get("driver") != "antigravity":
@@ -1603,7 +1790,8 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
             "quota_error": aq.get("error"),
             "buckets": buckets,
         })
-    return {"claude": c_quotas, "claude_selection": sel, "antigravity": agy_rows, "alerts": pending_alerts(doc, rows, now_dt)}
+    return {"claude": c_quotas, "claude_selection": sel, "codex": x_quotas, "codex_selection": x_sel,
+            "antigravity": agy_rows, "alerts": pending_alerts(doc, rows, now_dt)}
 
 
 def usage_view_text(view):
@@ -1622,6 +1810,25 @@ def usage_view_text(view):
     sel = view["claude_selection"]
     if sel.get("chosen"):
         lines.append(f"  推薦下一個工作包用：{sel['chosen']}（{sel['reason']}）")
+
+    if view.get("codex"):
+        lines.append("\nCodex（GPT）帳號額度（T3 快取 usageLimits.windows：session 5 小時、weekly 每週）：")
+        for q in view["codex"]:
+            tag = "自動派" if q.get("auto") else "手動"
+            if q["status"] == "unknown":
+                lines.append(f"  {q['instance']}（{q['account']}，{tag}）：未知（{q['why']}）")
+                continue
+            f_part = f"5h 已用 {q['five_hour_used_pct']:.0f}%" if q["five_hour_used_pct"] is not None else "5h 未知"
+            w_part = (f"週已用 {q['weekly_used_pct']:.0f}%（剩 {q['weekly_remaining_pct']:.0f}%，門檻 {q['threshold']}%）"
+                      if q["weekly_used_pct"] is not None else "週未知")
+            rst = parse_ts(q.get("weekly_resets_at"))
+            r_part = f"，週重置 {fmt_local(rst)}" if rst else ""
+            stale = f"【舊資料：{q['why']}】" if q["status"] == "stale" else ""
+            src = {"t3_cache": "T3 快取", "manual": "手動登記"}.get(q.get("source"), q.get("source") or "?")
+            lines.append(f"  {q['instance']}（{q['account']}，{tag}）：{w_part}、{f_part}{r_part}（來源：{src}）{stale}")
+        x_sel = view.get("codex_selection") or {}
+        if x_sel.get("chosen"):
+            lines.append(f"  推薦下一個工作包用：{x_sel['chosen']}（{x_sel['reason']}）")
 
     lines.append("\nAntigravity 帳號額度（T3 快取為主，agy -p /usage 較新時用它）：")
     for a in view["antigravity"]:
@@ -1899,7 +2106,7 @@ def selftest():
         if not cond:
             failures.append(label)
 
-    t0 = datetime(2026, 11, 23, 6, 0, 0, tzinfo=timezone.utc)
+    t0 = datetime(2026, 11, 23, 6, 0, 0, tzinfo=UTC)
 
     # 1. 錯誤分類器與敏感資訊遮罩
     c_rate = classify_error("HTTP 429 Too Many Requests: rate limit exceeded, try again in 5 seconds", 429, now=t0)
@@ -2150,7 +2357,7 @@ def selftest():
         m_state = st / "mstate"
         set_claude_quota(m_state, "claudeAgent_2", weekly_used=30, weekday="wed", hour_utc=21, now=t0)
         msnap = manual_claude_snapshot(load_state(m_state), "claudeAgent_2", t0)
-        nxt = datetime.fromtimestamp(msnap["seven_day"]["resets_at"], timezone.utc)
+        nxt = datetime.fromtimestamp(msnap["seven_day"]["resets_at"], UTC)
         ok("手動登記：weekday＋hour 推出下一次重置（未來 7 天內、週三 21:00 UTC）",
            nxt > t0 and (nxt - t0) <= timedelta(days=7) and nxt.weekday() == 2 and nxt.hour == 21
            and msnap["seven_day"]["used_percentage"] == 30.0)
