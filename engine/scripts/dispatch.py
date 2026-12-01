@@ -2973,9 +2973,10 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
 
 
 def _runner():
-    """log 樣板開頭的指令：從 skill 的 run.py 進來就印 run.py 的寫法，直接跑這支就印這支的。"""
-    return ("uv run engine/scripts/dispatch.py" if Path(sys.argv[0]).name == Path(__file__).name
-            else "uv run scripts/run.py")
+    """保留 skill 或直接執行的入口，用絕對路徑讓 log 樣板在外部專案也能執行。"""
+    invoked = Path(sys.argv[0])
+    entry = invoked if invoked.name == "run.py" else Path(__file__)
+    return f"uv run {shlex.quote(entry.resolve().as_posix())}"
 
 
 def _clip(text, limit):
@@ -3063,8 +3064,11 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
             add(f"log：{runner} log --from-brief {b['brief_id']} {verdict}", command=True)
         else:
             log_args = (("--work", b.get("work_id")), ("--project", b.get("project")))
-            if any(re.search(r"""['"‘’“”\x00-\x1f]""", value) for _, value in log_args if value):
-                track_hint = "工作 ID 或專案名稱含引號或控制字元，請用相同參數加上 --track。"
+            # Windows PowerShell 5.1 傳原生 argv 時，會吃掉含空白且以反斜線結尾的參數之結束引號。
+            if any(re.search(r"""['"‘’“”\x00-\x1f]""", value)
+                   or (value.endswith("\\") and any(ch.isspace() for ch in value))
+                   for _, value in log_args if value):
+                track_hint = "工作 ID 或專案名稱無法可靠貼入指令。"
             work_args = "".join(f" {flag}{'=' if value.startswith(('-', '@')) else ' '}{shlex.quote(value)}"
                                 for flag, value in log_args if value)
             where = "" if active["channel"] == "native" else f" --channel {active['channel']} --instance {active['instance']}"
@@ -3113,8 +3117,10 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
         return text
 
     # 完整指令放不下時，恢復原說明文字並優先保留提示。
-    if not track_hint and command_rows and not b.get("brief_id"):
-        track_hint = "log 指令超出顯示上限，請用相同參數加上 --track。"
+    if command_rows and not b.get("brief_id"):
+        reason = track_hint or "log 指令超出顯示上限。"
+        retry = "要記錄主路由，請移除 --author-class 並加上 --track。" if r is not None and not is_review_target else "請用相同參數加上 --track。"
+        track_hint = reason + retry
     rows = original
     text = "\n".join(filter(None, (track_hint, render(keep - command_rows))))
     return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")

@@ -2,6 +2,7 @@
 實例名、帳號名、快取內容都是假的；絕不讀真實的 ~/.t3/caches/*.json。"""
 import argparse
 import json
+import shlex
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -673,7 +674,7 @@ def test_effort_arms_distinguish_projects_in_logs_and_pending():
     assert result[EFFORT]["thinking"] == "xhigh"
 
 
-@pytest.mark.parametrize("work", ["x" * 800, "工" * 600, "two\nlines", "owner's-retry"])
+@pytest.mark.parametrize("work", ["x" * 800, "工" * 600, "two\nlines", "owner's-retry", "資料 夾\\"])
 def test_untracked_brief_uses_track_hint_when_it_cannot_print_usable_commands(work):
     table = dispatch.resolved(POL, GPT_ONLY, "claude")
     b = dispatch.brief_pick(POL, GPT_ONLY, table, None, "synthesis")
@@ -681,6 +682,33 @@ def test_untracked_brief_uses_track_hint_when_it_cannot_print_usable_commands(wo
     assert len(text.encode("utf-8")) <= dispatch.BRIEF_MAX_BYTES
     assert "--track" in text and "主路由：" in text and "備援：" in text
     assert "log：" not in text
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+@pytest.mark.parametrize("entry", ["engine/scripts/dispatch.py", "engine/skills/omnikit-dispatch/scripts/run.py"])
+def test_brief_log_template_uses_invoked_entry_from_another_project(monkeypatch, tmp_path, entry, tracked):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", [str(ROOT / entry)])
+    table = dispatch.resolved(POL, GPT_ONLY, "claude")
+    b = dispatch.brief_pick(POL, GPT_ONLY, table, None, "synthesis")
+    b.update(project="另一個專案", work_id="w1", brief_id="b20261201-000000-abcdef" if tracked else None)
+    text = dispatch.brief_text(b, runner=dispatch._runner())
+    argv = shlex.split(next(line.removeprefix("log：") for line in text.splitlines() if line.startswith("log：")))
+    assert Path(argv[2]).samefile(ROOT / entry)
+    assert ("--from-brief" in argv) is tracked
+
+
+def test_brief_with_no_review_route_gives_usable_primary_track_hint(tmp_path):
+    table = dispatch.resolved(POL, None, "claude")
+    b = dispatch.brief_pick(POL, None, table, None, "synthesis", "claude-opus")
+    b.update(project="另一個專案", work_id="工" * 600)
+    assert b["review"]["source"] == "none"
+    text = dispatch.brief_text(b)
+    assert "移除 --author-class 並加上 --track" in text and "log：" not in text
+    primary = dispatch.brief_pick(POL, None, table, None, "synthesis")
+    _, path = dispatch.write_pending(tmp_path, dict(primary, work_id=b["work_id"], project=b["project"]), now=T0)
+    pending = json.loads(path.read_text(encoding="utf-8"))
+    assert pending["target"] == "primary" and pending["work_id"] == b["work_id"]
 
 
 def test_r3_backup_log_line_survives_brief_byte_limit():
