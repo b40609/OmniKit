@@ -1284,11 +1284,11 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
     assert v["gc_proposals"][0]["artifacts_verified"] is False
 
-    # 3. R6/R19：前版 v15 快取（含 replacement blob 的 deliverable_hint=True）升級至 v16 後必失效重讀且 GC 判 False；
-    #    且即使強寫成 v16 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
+    # 3. R6/R20：前版 v16 快取（含 replacement blob 的 deliverable_hint=True）升級至 v17 後必失效重讀且 GC 判 False；
+    #    且即使強寫成 v17 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
     cache = state / "cockpit" / "thread-tags-cache.json"
     upd = iso(NOW - timedelta(hours=1))
-    for ver, expect_reads in ((15, 1), (16, 0)):
+    for ver, expect_reads in ((16, 1), (17, 0)):
         cache.write_text(json.dumps({
             "version": ver,
             "entries": {"t-br": {
@@ -1583,6 +1583,9 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         (f"【完成待收尾】[交付]({ext_deliver_str}) 見 {(repo / 'docs').resolve()}，另外 ok.done", "cjk-comma-then-space-rel"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) 見 {(repo / 'docs').resolve()}，CI/CD ok.done", "cjk-comma-then-cicd-rel"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) 見 {(repo / 'docs').resolve()}，2026/12/01 ok.done", "cjk-comma-then-date-rel"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) 見 {(repo / 'docs').resolve()}，2026/12/01：完成 ok.done", "r19-d2-date-fwcolon-rel"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) 見 {(repo / 'docs').resolve()}，1/2（附註） ok.done", "r19-d2-frac-fwparen-rel"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) 見 {(repo / 'docs').resolve()}，(1/tmp/foo/missing) ok.done", "r19-paren-glued-then-ok"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) 見 {(repo / 'docs').resolve()}，{done_file.resolve()}", "cjk-comma-then-abs-direct"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) 見 {(repo / 'docs').resolve()}，見：{done_file.resolve()}", "cjk-comma-then-fwcolon-abs"),
         (f"【完成待收尾】[交付]({ext_deliver_str}) 見 {(repo / 'docs').resolve()}，見 {done_file.resolve()}", "cjk-comma-then-space-abs"),
@@ -1674,6 +1677,11 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         (f"{(repo / 'M1，報告').resolve()}\\missing final.done", "r18-n1-plain-comma-bslash"),
         (f"{(repo / 'x.done.bak' / 'M1，報告').resolve()}\\missing，final.done", "r18-n1-chained-hardstop"),
         (f"{(repo / 'M1，1').resolve()}/tmp/foo/missing final.done", "r18-n1-comma-digit-posix"),
+        (f"{(repo / 'M1').resolve()}，(1/tmp/foo/missing final.done", "r19-d1-paren-digit-posix"),
+        (f"{(repo / 'M1').resolve()}，說明：1/tmp/foo/missing final.done", "r19-d1-fwcolon-digit-posix"),
+        (f"{(repo / 'x.done.bak' / 'M1').resolve()}，a,1/tmp/missing final.done", "r19-d1-comma-digit-posix"),
+        (f"{(repo / 'missing.done').resolve()} 說明，「1/tmp/missing final.done", "r19-d1-quote-digit-posix"),
+        (f"{(repo / 'M1').resolve()}，(a)final.done", "r19-local-paren-tail-closed"),
         ("=>/missing final.done", "r16-d1-fat-arrow-glued"),
         ("M1：final.done", "r15-b3-rel-fw-colon"),
         (f"{done_file.resolve()}:missing.done", "r15-ntfs-ads-fake"),
@@ -1773,16 +1781,16 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         assert collector._find_existing_done_marker(stress_line, ext_repo) == "", perf_tag
         assert (_time.perf_counter() - t0) < 0.5, perf_tag
 
-    # 6. 快取升版 v15 -> v16：舊版快取（錯誤將 ok.done#missing.done 記成 True）必須僅重讀一次並覆寫為 v16 且維持 False
-    stale_cache = state / "cockpit" / "cache-v15-upgrade.json"
+    # 6. 快取升版 v16 -> v17：舊版快取（錯誤將 ok.done#missing.done 記成 True）必須僅重讀一次並覆寫為 v17 且維持 False
+    stale_cache = state / "cockpit" / "cache-v16-upgrade.json"
     stale_cache.parent.mkdir(parents=True, exist_ok=True)
     stale_cache.write_text(
         json.dumps(
             {
-                "version": 15,
+                "version": 16,
                 "entries": {
                     "t-win": {
-                        "v": 15,
+                        "v": 16,
                         "updated_at": raw[0]["updatedAt"],
                         "status_tag": "【完成待收尾】",
                         "deliverable_hint": True,
@@ -1803,10 +1811,10 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
         show_calls["n"] += 1
         return f"【完成待收尾】[交付]({ext_deliver_str}) {hash_fake}"
 
-    info_v16_a = collector.probe_t3_threads(ext_repo, t3_runner=lambda _p: raw, t3_show_runner=_show_once, tag_cache=stale_cache)
-    info_v16_b = collector.probe_t3_threads(ext_repo, t3_runner=lambda _p: raw, t3_show_runner=_show_once, tag_cache=stale_cache)
+    info_v17_a = collector.probe_t3_threads(ext_repo, t3_runner=lambda _p: raw, t3_show_runner=_show_once, tag_cache=stale_cache)
+    info_v17_b = collector.probe_t3_threads(ext_repo, t3_runner=lambda _p: raw, t3_show_runner=_show_once, tag_cache=stale_cache)
     assert show_calls["n"] == 1
-    assert info_v16_a["threads"][0]["done_marker"] is False
-    assert info_v16_b["threads"][0]["done_marker"] is False
+    assert info_v17_a["threads"][0]["done_marker"] is False
+    assert info_v17_b["threads"][0]["done_marker"] is False
     saved_doc = json.loads(stale_cache.read_text(encoding="utf-8"))
-    assert saved_doc["version"] == collector.TAG_CACHE_VERSION == 16
+    assert saved_doc["version"] == collector.TAG_CACHE_VERSION == 17
