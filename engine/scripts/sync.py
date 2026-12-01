@@ -873,11 +873,13 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                 opts.pop("default_tools_approval_mode", None)
         wanted[name] = {"command": s["command"], "args": list(s.get("args") or []), **opts}
 
+    shadow_shared = homes.t3_codex_shadow_shared_keys(env.home)
     codex_cmd = codex_cli_cmd(env)
     for cdir in codex_dirs:
         cenv = {"CODEX_HOME": str(cdir)}
         cfg_path = cdir / "config.toml"
-        if codex_cmd:
+        is_shadow_shared = os.path.normcase(str(homes.canonical(cdir))) in shadow_shared
+        if codex_cmd and not is_shadow_shared:
             rc_l, out_l, _ = _run_cli(env, [*codex_cmd, "mcp", "list", "--json"], cenv)
             parsed_l = parse_json_output(out_l) if rc_l == 0 else None
             cur = {item["name"]: item for item in parsed_l if isinstance(item, dict) and "name" in item} if isinstance(parsed_l, list) else {}
@@ -1260,6 +1262,7 @@ def disconnect(env: Env) -> list[str]:
                 if "codex" in pspec_d:
                     curated_codex_plugins.append(pid_d)
 
+    shadow_shared = homes.t3_codex_shadow_shared_keys(env.home)
     for d in [*claude_dirs, *codex_dirs, env.home / ".agents"]:
         sdir = d / "skills"
         if sdir.is_dir():
@@ -1275,7 +1278,8 @@ def disconnect(env: Env) -> list[str]:
                 if cleaned != txt:
                     codex_hooks.write(cfg_p, cleaned, nl)
             codex_cmd = codex_cli_cmd(env)
-            if codex_cmd and d.is_dir():
+            is_shadow_shared = os.path.normcase(str(homes.canonical(d))) in shadow_shared
+            if codex_cmd and d.is_dir() and not is_shadow_shared:
                 for name in set(servers) | retired_mcp:
                     _run_cli(env, [*codex_cmd, "mcp", "remove", name], {"CODEX_HOME": str(d)})
                 for cpid in curated_codex_plugins:
@@ -1392,7 +1396,7 @@ def selftest() -> int:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         base = Path(tmp)
         home, repo, state = base / "home", base / "repo", base / "state"
-        for d in (home / ".claude", home / ".claude-kai", home / ".codex", home / ".gemini" / "config"):
+        for d in (home / ".claude", home / ".claude-kai", home / ".codex", home / ".codex-shadow", home / ".gemini" / "config"):
             d.mkdir(parents=True)
         # 放入使用者自己的檔案與 .claude-mem，驗證絕不誤觸 .claude-mem 且自訂 skill 會鏡像至 .claude-kai
         (home / ".claude-mem").mkdir()
@@ -1402,6 +1406,7 @@ def selftest() -> int:
         t3_s.parent.mkdir(parents=True)
         t3_s.write_text(json.dumps({"providerInstances": {
             "kai": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-kai"}},
+            "codex_shadow": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-shadow"}},
             "antigravity_ryan": {"driver": "antigravity"},
         }}), encoding="utf-8")
         agy_inst = homes.t3_antigravity_dir(home, "antigravity_ryan")
@@ -1429,6 +1434,7 @@ def selftest() -> int:
         edition.record(state, "devtools", True)
 
         cli_calls = []
+        codex_cli_homes: list[str] = []
         installed_plugins: dict[str, dict] = {}
         codex_mcps: dict[str, dict] = {}
 
@@ -1460,6 +1466,7 @@ def selftest() -> int:
                     return 0, "", ""
             if cmd[0] == "codex":
                 ch = env_map.get("CODEX_HOME") or str(home / ".codex")
+                codex_cli_homes.append(os.path.normcase(str(homes.canonical(Path(ch)))))
                 if cmd[1:3] == ["mcp", "list"]:
                     items = [{"name": k, "enabled": True, "transport": v} for k, v in codex_mcps.get(ch, {}).items()]
                     return 0, json.dumps(items), ""
@@ -1492,9 +1499,14 @@ def selftest() -> int:
               and is_link(home / ".claude-kai" / "skills" / "my-own-skill")
               and not (home / ".claude-mem" / "CLAUDE.md").exists())
         codex_cfg = tomllib.loads((home / ".codex" / "config.toml").read_text("utf-8"))
+        shadow_cfg = tomllib.loads((home / ".codex-shadow" / "config.toml").read_text("utf-8"))
+        shadow_norm = os.path.normcase(str(homes.canonical(home / ".codex-shadow")))
         check("B6 Codex：skills junction 與 MCP CLI 就位，且 default_tools_approval_mode 合法寫入 TOML",
               is_link(home / ".codex" / "skills" / "omnikit-handoff")
               and codex_cfg["mcp_servers"]["devtools"].get("default_tools_approval_mode") == "approve")
+        check("T3 authOverlay shadow 共用目錄不啟動 codex CLI，改由離線純文字 TOML 安全同步 MCP",
+              shadow_norm not in codex_cli_homes
+              and shadow_cfg["mcp_servers"]["devtools"].get("default_tools_approval_mode") == "approve")
 
         # 測試撤回與重開個人免問核准時，B6 能乾淨移除 default_tools_approval_mode 且不產生重複鍵
         approvals_cmd(env, revoke=["devtools"])
@@ -1552,14 +1564,16 @@ def selftest() -> int:
         )
 
         # disconnect 乾淨移除，.claude-kai 鏡像連結移除且 ~/.claude 使用者自己的 skill 本尊完好無損
+        codex_cli_homes.clear()
         disconnect(env)
-        check("disconnect：移除所有 OmniKit 連結、鏡像連結與薄 plugin，~/.claude 使用者自訂 skill 本尊完好保留",
+        check("disconnect：移除所有 OmniKit 連結、鏡像連結與薄 plugin，~/.claude 使用者自訂 skill 本尊完好保留，且不對 T3 shadow 目錄啟動 codex CLI",
               not is_link(home / ".claude" / "skills" / "omnikit-handoff")
               and not is_link(home / ".claude-kai" / "skills" / "my-own-skill")
               and not is_link(home / ".codex" / "skills" / "omnikit-handoff")
               and not (agy_inst / "config" / "plugins" / "omnikit").exists()
               and not (state / "claude-marketplace").exists()
-              and (home / ".claude" / "skills" / "my-own-skill" / "SKILL.md").is_file())
+              and (home / ".claude" / "skills" / "my-own-skill" / "SKILL.md").is_file()
+              and shadow_norm not in codex_cli_homes)
 
         # Windows npm shim：codex.cmd 應繞過 cmd.exe 直接改用 [node, codex.js]，避免 %APPDATA% 被展開
         if os.name == "nt":

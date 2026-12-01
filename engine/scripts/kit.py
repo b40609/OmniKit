@@ -939,6 +939,8 @@ def apply_tool_toggle(
         except (OSError, subprocess.SubprocessError) as exc:
             return 127, "", str(exc)
 
+    shadow_shared = homes.t3_codex_shadow_shared_keys(h)
+
     # 1. 若是 servers.yaml 管理的內建 MCP（如 chrome-devtools-mcp -> chrome_devtools），同步免問核准與實際 MCP server 啟停
     if tool_id == "chrome-devtools-mcp":
         edition.record(base, "chrome_devtools", enable)
@@ -949,6 +951,9 @@ def apply_tool_toggle(
                 found_homes_m = homes.discover(h)
                 for xdir in [h / ".codex", *[f.path for f in found_homes_m if f.agent == "codex" and f.writable]]:
                     if xdir.is_dir():
+                        if os.path.normcase(str(homes.canonical(xdir))) in shadow_shared:
+                            warnings.append(f"Codex（{xdir.name}）由 T3 authOverlay shadow 實例共用，略過直接執行 codex mcp remove（避免寫出暫存檔撞壞 shadow）")
+                            continue
                         _exec([codex_exe_m, "mcp", "remove", "chrome_devtools"], {"CODEX_HOME": str(xdir)})
 
     # 2. 若工具卡帶有 plugin 宣告，透過本機鎖定版本目錄（~/.omnikit/current 或 repo_root）對全部設定目錄啟停
@@ -993,6 +998,14 @@ def apply_tool_toggle(
             for xdir in xdirs:
                 if not xdir.is_dir():
                     continue
+                xkey = os.path.normcase(str(homes.canonical(xdir)))
+                if xkey in shadow_shared:
+                    iids = "、".join(iid for iid, _ in shadow_shared[xkey])
+                    warnings.append(
+                        f"Codex（{xdir.name}）由 T3 authOverlay shadow 實例（{iids}）共用，已略過直接執行 codex plugin，"
+                        "避免在 shared home 建立 .tmp 觸發 T3 CodexShadowHomeEntryConflictError（建議於 T3 settings.json 移除 setupMode: managed 改用 direct 模式）"
+                    )
+                    continue
                 attempted_cli += 1
                 xenv = {"CODEX_HOME": str(xdir)}
                 if enable:
@@ -1029,7 +1042,13 @@ def apply_tool_toggle(
     }
 
 
-def init_workbench(state: Path | None = None, *, repo_root: Path = ROOT) -> list[str]:
+def init_workbench(
+    state: Path | None = None,
+    *,
+    home: Path | None = None,
+    repo_root: Path = ROOT,
+    runner=None,
+) -> list[str]:
     """安裝時初始化或刷新 kit.yaml 與預設免金鑰精選工具，且在未選 profile 時保留首次破冰引導狀態。"""
     base = state if state is not None else statedir.state_dir()
     warns: list[str] = []
@@ -1038,11 +1057,11 @@ def init_workbench(state: Path | None = None, *, repo_root: Path = ROOT) -> list
         patch(base, active_profile=prof, onboarding_completed=(prof != "default"))
         for tid in DEFAULT_ENABLED_TOOLS:
             try:
-                res = apply_tool_toggle(tid, "resident", state=base, repo_root=repo_root)
+                res = apply_tool_toggle(tid, "resident", state=base, home=home, repo_root=repo_root, runner=runner)
                 warns.extend(res.get("warnings") or [])
             except Exception as exc:  # noqa: BLE001
                 warns.append(f"{tid}: {exc}")
-    record_applied_snapshot(base)
+    record_applied_snapshot(base, home)
     return warns
 
 
@@ -1092,17 +1111,45 @@ def selftest() -> int:
         check("load() 在 kit.yaml 不存在時純讀取不寫檔、rev=0",
               not kit_path(state).exists() and d0["rev"] == 0 and d0["active_profile"] == "default")
 
-        # 1b. init_workbench 在全新環境建立 kit.yaml 但不誤寫 profile.json，確保首次破冰引導不被鎖死
+        # 1b. init_workbench 在全新環境建立 kit.yaml 但不誤寫 profile.json，且嚴格隔離家目錄與保護 T3 shadow home
         init_state = root / "init_state"
         init_state.mkdir(parents=True)
         (init_state / "config.json").write_text(json.dumps({"agents": []}), encoding="utf-8")
-        init_workbench(init_state, repo_root=ROOT)
+        init_home = root / "init_home"
+        for dname in (".codex", ".codex-anne-shadow", ".codex-anne-direct"):
+            (init_home / dname).mkdir(parents=True)
+        init_t3 = init_home / ".t3" / "userdata" / "settings.json"
+        init_t3.parent.mkdir(parents=True)
+        init_t3.write_text(json.dumps({"providerInstances": {
+            "codex": {"driver": "codex", "enabled": True},
+            "codex_shadow": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne-shadow"}},
+            "codex_direct": {"driver": "codex", "enabled": True, "config": {"homePath": "~/.codex-anne-direct"}},
+        }}), encoding="utf-8")
+        init_cli_calls: list[tuple[list[str], dict[str, str]]] = []
+
+        def fake_init_run(cmd: list[str], env_map: dict[str, str]):
+            init_cli_calls.append((list(cmd), dict(env_map)))
+            return 0, "ok", ""
+
+        init_warns = init_workbench(init_state, home=init_home, repo_root=ROOT, runner=fake_init_run)
         d_init = load(init_state)
+        init_home_norm = os.path.normcase(str(homes.canonical(init_home)))
+        init_codex_targets = {
+            os.path.normcase(str(homes.canonical(Path(env_map["CODEX_HOME"]))))
+            for _, env_map in init_cli_calls
+            if env_map.get("CODEX_HOME")
+        }
         check("init_workbench 建立預設 kit.yaml（onboarding_completed=False）且不誤寫 profile.json",
               kit_path(init_state).is_file()
               and d_init["onboarding_completed"] is False
               and not (init_state / "profile.json").exists()
               and profiles.onboarding_active(init_state, "default") is True)
+        check("init_workbench 傳入隔離 home 與 runner 時所有 CLI 目標皆落在隔離 home 內，且跳過 T3 authOverlay shadow 共用目錄（保留 direct 模式）",
+              bool(init_codex_targets)
+              and all(t.startswith(init_home_norm + os.sep) for t in init_codex_targets)
+              and os.path.normcase(str(homes.canonical(init_home / ".codex-anne-shadow"))) not in init_codex_targets
+              and os.path.normcase(str(homes.canonical(init_home / ".codex-anne-direct"))) in init_codex_targets
+              and any("authOverlay shadow" in w and ".codex-anne-shadow" in w for w in init_warns))
 
         # 2. patch 寫入、鏡像 profile.json、保留未知鍵與樂觀鎖
         d1 = patch(state, active_profile="alice", onboarding_completed=True, profile_patch={"custom_unknown_flag": 42})
