@@ -840,7 +840,6 @@ WINDOW_KINDS = {"session": "five_hour", "weekly": "seven_day"}  # Codex 快取�
 QUOTA_DRIVERS = ("claudeAgent", "codex")  # 用 T3 快取的 5 小時＋週額度、能依 weekly-first 排序的 driver
 T3_CACHE_MAX_BYTES = 4 * 1024 * 1024  # 供應商快取正常只有幾 KB；超過就不讀
 _JSON_WS = " \t\r\n"
-_USAGE_KEY_TOKEN = '"usageLimits"'
 
 
 class CacheFormatError(ValueError):
@@ -853,44 +852,89 @@ def _skip_ws(text, i):
     return i
 
 
-def _skip_json_value(text, i):
-    """從 text[i] 跳過一個 JSON 值，回傳它結束後的位置。只掃字元、不建立任何物件，所以 auth 之類的欄位不會被解析。"""
+_JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_JSON_ESCAPES = '"\\/bfnrt'
+_JSON_HEX = "0123456789abcdefABCDEF"
+_JSON_MAX_DEPTH = 256
+
+
+def _skip_json_string(text, i):
+    """嚴格驗一個 JSON 字串（跳脫序列、不能有未跳脫的控制字元），回傳結束後的位置。不建立物件。"""
     n = len(text)
+    i += 1
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            return i + 1
+        if ch == "\\":
+            nxt = text[i + 1] if i + 1 < n else ""
+            if nxt == "u":
+                if len(text[i + 2:i + 6]) != 4 or any(h not in _JSON_HEX for h in text[i + 2:i + 6]):
+                    raise CacheFormatError("快取裡有不合法的 \\u 跳脫")
+                i += 6
+                continue
+            if not nxt or nxt not in _JSON_ESCAPES:
+                raise CacheFormatError("快取裡有不合法的跳脫字元")
+            i += 2
+            continue
+        if ord(ch) < 0x20:
+            raise CacheFormatError("快取的字串裡有未跳脫的控制字元")
+        i += 1
+    raise CacheFormatError("快取裡有沒結束的字串")
+
+
+def _skip_json_value(text, i, depth=0):
+    """從 text[i] 嚴格驗並跳過一個 JSON 值，回傳它結束後的位置。只掃字元、不建立任何物件，所以 auth 之類的欄位
+    不會被解析；語法不對（尾逗號、裸字、壞數字等）一律丟 CacheFormatError（2026-12-01 PR #30 第三輪複審 P2）。"""
+    n = len(text)
+    if depth > _JSON_MAX_DEPTH:
+        raise CacheFormatError("快取的巢狀層數太深")
     if i >= n:
         raise CacheFormatError("快取在值的位置提早結束")
     c = text[i]
     if c == '"':
-        i += 1
-        while i < n:
-            ch = text[i]
-            if ch == "\\":
-                i += 2
-                continue
-            if ch == '"':
-                return i + 1
-            i += 1
-        raise CacheFormatError("快取裡有沒結束的字串")
+        return _skip_json_string(text, i)
     if c in "{[":
-        depth = 0
-        while i < n:
-            ch = text[i]
-            if ch == '"':
-                i = _skip_json_value(text, i)
+        close = "}" if c == "{" else "]"
+        i = _skip_ws(text, i + 1)
+        if i < n and text[i] == close:
+            return i + 1
+        while True:
+            if c == "{":
+                if i >= n or text[i] != '"':
+                    raise CacheFormatError("快取的鍵不是字串")
+                i = _skip_ws(text, _skip_json_string(text, i))
+                if i >= n or text[i] != ":":
+                    raise CacheFormatError("快取的鍵後面少了冒號")
+                i = _skip_ws(text, i + 1)
+            i = _skip_ws(text, _skip_json_value(text, i, depth + 1))
+            if i < n and text[i] == ",":
+                i = _skip_ws(text, i + 1)
                 continue
-            if ch in "{[":
-                depth += 1
-            elif ch in "}]":
-                depth -= 1
-                if depth == 0:
-                    return i + 1
-            i += 1
-        raise CacheFormatError("快取裡有沒結束的物件或陣列")
-    j = i
-    while j < n and text[j] not in ",}]" + _JSON_WS:
-        j += 1
-    if j == i:
+            if i < n and text[i] == close:
+                return i + 1
+            raise CacheFormatError("快取裡有沒結束的物件或陣列")
+    for lit in ("true", "false", "null"):
+        if text.startswith(lit, i):
+            return i + len(lit)
+    m = _JSON_NUMBER_RE.match(text, i)
+    if not m:
         raise CacheFormatError("快取裡有看不懂的值")
-    return j
+    return m.end()
+
+
+def _json_key_name(token):
+    """頂層鍵的解碼後名稱（等價的 \\u 跳脫寫法也要認得）。鍵本身已驗過語法；沒有跳脫就直接去引號。"""
+    if "\\" not in token:
+        return token[1:-1]
+    bad, name = False, None
+    try:
+        name = json.loads(token)
+    except ValueError:
+        bad = True
+    if bad:
+        raise CacheFormatError("快取的鍵不是合法的 JSON 字串")
+    return name
 
 
 def t3_cache_usage_limits(path):
@@ -912,19 +956,21 @@ def t3_cache_usage_limits(path):
     while True:
         if i >= len(text) or text[i] != '"':
             raise CacheFormatError("快取的鍵不是字串")
-        key_end = _skip_json_value(text, i)
-        is_usage = text[i:key_end] == _USAGE_KEY_TOKEN  # 只比對原文，不解碼鍵
+        key_end = _skip_json_string(text, i)
+        # 鍵依解碼後名稱比對（"\u0075sageLimits" 跟 "usageLimits" 是同一個鍵，2026-12-01 PR #30 第三輪複審 P2）
+        is_usage = _json_key_name(text[i:key_end]) == "usageLimits"
         i = _skip_ws(text, key_end)
         if i >= len(text) or text[i] != ":":
             raise CacheFormatError("快取的鍵後面少了冒號")
         i = _skip_ws(text, i + 1)
         if is_usage:
+            end = _skip_json_value(text, i)  # 先嚴格驗語法（json 預設收 NaN／Infinity）
             bad = False
             try:
-                found, end = dec.raw_decode(text, i)
+                found, used = dec.raw_decode(text[:end], i)
             except ValueError:
                 bad = True  # 不在 except 區塊裡丟新的例外，免得 __context__ 留著帶整份檔案的 JSONDecodeError
-            if bad:
+            if bad or used != end:
                 raise CacheFormatError("快取的 usageLimits 不是合法的 JSON")
             have = True  # 重複的鍵跟 json.loads 一樣取最後一個
             i = _skip_ws(text, end)

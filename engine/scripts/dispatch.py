@@ -1746,36 +1746,72 @@ def record_time(p):
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
+_TIME_FLOOR = datetime.min.replace(tzinfo=UTC)
+_OK_ORDER = {False: 0, None: 1, True: 2}
+
+
+def sample_order_key(p):
+    """試行樣本「最早一筆」的排序鍵（2026-12-01 PR #30 第三輪複審 P1：不能用 ts 字串排序，+08:00 與 Z 混用會選錯）：
+    ts 解析成有時區的時間比；讀不懂時間的排最後；同一刻的多筆先取失敗（model_ok False → None → True），
+    寧可保守少算通過，也不讓同秒的成功把失敗蓋掉；最後以內容排序讓結果固定。"""
+    t = record_time(p)
+    return (t is None, t or _TIME_FLOOR, _OK_ORDER.get(p.get("model_ok"), 1),
+            json.dumps(p, sort_keys=True, ensure_ascii=False, default=str))
+
+
+def sample_work_key(p):
+    """去重用的工作包鍵：(專案, work_id)。work_id 只要求專案內唯一，跨專案同名不能互相吃掉（第三輪複審 P2）。"""
+    wid = p.get("work_id")
+    return (p.get("project"), wid) if wid else None
+
+
+def is_output_version(p):
+    """這筆紀錄有沒有產出一版：跳過（verdict=skipped）又沒有缺陷證據（model_ok 是 None，例如撞額度沒做出東西）的重派
+    不算新版，不能拿來切斷前一版的審查（第三輪複審 P2）。其他判不清的（未驗證、基礎設施問題）照樣當新版，
+    寧可少配審查也不把新版的審查算給舊版。"""
+    return not (p.get("verdict") == "skipped" and p.get("model_ok") is None)
+
+
 def linked_cross_reviews(projected, pol=None, exclude_trial=None):
     """以 work_id 連結的審查結論：work_id → [(審查者家族, subject_pass, 審查時間)]，只收實地（origin=field）、
-    有被審物結論的 reviewer／judge 紀錄。另在 None 鍵下（work_id 不會是 None）記每個 work_id 所有實地產出（非審查角色）的時間，
+    有被審物結論的 reviewer／judge 紀錄。另在 None 鍵下（work_id 不會是 None）記每個 work_id 的產出版本：
+    work_id → (排好的產出時間, 有沒有讀不懂時間的產出)，只算真的有產出的非審查紀錄（is_output_version），
     讓呼叫端只把審查配給它審的那一版（2026-12-01 PR #30 複審 P1：審查時間早於產出、或之後又有新一版產出，都不算）。
     是不是跨家由呼叫端對照被審那筆的家族判斷（同家或實驗審查不算真缺陷證據）。"""
-    out, versions = {}, {}
+    out, versions, bad = {}, {}, set()
     for p in projected:
         if not p.get("work_id") or p.get("origin") != "field":
             continue
         if p.get("role") in ("reviewer", "judge"):
             if p.get("subject_pass") is not None and (exclude_trial is None or p.get("effort_trial") != exclude_trial):
                 out.setdefault(p["work_id"], []).append((record_family(p, pol), p["subject_pass"], record_time(p)))
-        else:
+        elif is_output_version(p):
             t = record_time(p)
-            if t is not None:
+            if t is None:
+                bad.add(p["work_id"])
+            else:
                 versions.setdefault(p["work_id"], []).append(t)
-    out[None] = {k: sorted(v) for k, v in versions.items()}
+    out[None] = {k: (sorted(versions.get(k, ())), k in bad) for k in set(versions) | bad}
     return out
 
 
 def reviews_of_version(p, reviews):
-    """p 這一版產出的審查結論清單 [(家族, subject_pass)]：審查時間在 p 之後（含同一刻），而且中間沒有同 work_id 的新一版。
-    p 或審查沒有可讀的時間就不配（寧可少算已審，也不把別版的審查算進來）。"""
+    """p 這一版產出的審查結論清單 [(家族, subject_pass)]：審查時間在 p 之後、早於同 work_id 的下一版。
+    版本界線判不清就一律不配（寧可少算已審，也不把別版的審查算進來；2026-12-01 PR #30 第三輪複審 P1，log 只記到秒）：
+    p 或審查沒有可讀的時間、同 work_id 有讀不懂時間的產出、有別的產出跟 p 同一秒；審查跟 p 同一秒時，
+    只有 p 是這個 work_id 的第一版才算（不然分不出審的是 p 還是前一版）。"""
     wid = p.get("work_id")
     start = record_time(p)
     if not wid or start is None:
         return []
-    later = [v for v in (reviews.get(None) or {}).get(wid, ()) if v > start]
+    times, has_bad = (reviews.get(None) or {}).get(wid, ((), False))
+    if has_bad or sum(1 for v in times if v == start) > 1:
+        return []
+    has_prev = any(v < start for v in times)
+    later = [v for v in times if v > start]
     end = later[0] if later else None
-    return [(f, ok) for f, ok, t in reviews.get(wid) or () if t is not None and t >= start and (end is None or t < end)]
+    return [(f, ok) for f, ok, t in reviews.get(wid) or ()
+            if t is not None and (t > start or (t == start and not has_prev)) and (end is None or t < end)]
 
 
 def defect_evidence(rows, reviews, pol=None):
@@ -1805,10 +1841,10 @@ def effort_trial_stats(name, tr, projected, pol=None):
     tagged = [p for p in projected if p.get("effort_trial") == name and p.get("origin", "field") == "field"
               and p.get("verdict") != "skipped" and p.get("class") == tr.get("class")
               and p.get("thinking") in (arm, base) and p.get("model_ok") is not None]
-    tagged.sort(key=lambda p: str(p.get("ts") or ""))
+    tagged.sort(key=sample_order_key)
     seen_work, unique, dropped = set(), [], dict.fromkeys((arm, base), 0)
     for p in tagged:
-        wid = p.get("work_id")
+        wid = sample_work_key(p)
         if wid and wid in seen_work:
             dropped[p["thinking"]] += 1
             continue
@@ -1867,12 +1903,12 @@ def effort_trial_stats(name, tr, projected, pol=None):
 
 
 def dedupe_samples(rows, by_work=True):
-    """試行樣本去重（2026-12-01 PR #30 複審 P1：同一筆紀錄重放 20 次不能湊滿門檻）：照時間排，
-    by_work 時每個 work_id 只留最早一筆；沒有 work_id 的只去掉內容完全相同的重複紀錄。"""
+    """試行樣本去重（2026-12-01 PR #30 複審 P1：同一筆紀錄重放 20 次不能湊滿門檻）：照 sample_order_key 排
+    （解析後的時間，同一刻先取失敗），by_work 時每個 (專案, work_id) 只留最早一筆；沒有 work_id 的只去掉內容完全相同的重複紀錄。"""
     seen, out = set(), []
-    for p in sorted(rows, key=lambda p: str(p.get("ts") or "")):
-        wid = p.get("work_id") if by_work else None
-        key = ("w", wid) if wid else ("r", json.dumps(p, sort_keys=True, ensure_ascii=False, default=str))
+    for p in sorted(rows, key=sample_order_key):
+        wk = sample_work_key(p) if by_work else None
+        key = ("w", wk) if wk else ("r", json.dumps(p, sort_keys=True, ensure_ascii=False, default=str))
         if key in seen:
             continue
         seen.add(key)
@@ -3029,14 +3065,17 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
         # 備援帶試行標記時另印改用備援的記法（2026-12-01 PR #30 複審 P2：不然改用 GPT 備援的紀錄會掉 --trial）
         bk = None if is_review_target else b.get("backup")
         if bk and (bk.get("trial") or bk.get("effort_trial")):
-            where = "" if bk["channel"] == "native" else f" --channel {bk['channel']} --instance {bk['instance']}"
-            role_flag = " --role reviewer" if b["task"] == "verify" else ""
-            et = f" --effort-trial {bk['effort_trial']}" if bk.get("effort_trial") else ""
-            tr = f" --trial {bk['trial']}" if bk.get("trial") else ""
-            wk = f" --work {b['work_id']}" if b.get("work_id") and not b.get("brief_id") else ""
-            head = f"log --from-brief {b['brief_id']}" if b.get("brief_id") else f"log --task {b['task']}"
-            add(f"改用備援時 log：{runner} {head} --class {bk['class']} --thinking {bk['thinking']}{where}{role_flag}"
-                f"{et}{tr}{wk} {verdict}")
+            if b.get("brief_id"):
+                # 追蹤模式：其他欄位與試行標記由 pending 的 backup 帶入，只要指定備援類別（第三輪複審 P2：短到不會被裁掉）
+                add(f"改用備援時 log：{runner} log --from-brief {b['brief_id']} --class {bk['class']} {verdict}")
+            else:
+                where = "" if bk["channel"] == "native" else f" --channel {bk['channel']} --instance {bk['instance']}"
+                role_flag = " --role reviewer" if b["task"] == "verify" else ""
+                et = f" --effort-trial {bk['effort_trial']}" if bk.get("effort_trial") else ""
+                tr = f" --trial {bk['trial']}" if bk.get("trial") else ""
+                wk = f" --work {b['work_id']}" if b.get("work_id") else ""
+                add(f"改用備援時 log：{runner} log --task {b['task']} --class {bk['class']} --thinking {bk['thinking']}"
+                    f"{where}{role_flag}{et}{tr}{wk} {verdict}")
 
     def render(keep):
         return "\n".join(text for i, (_, text) in enumerate(rows) if i in keep)
@@ -3045,8 +3084,21 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
     for i in sorted((i for i, (rank, _) in enumerate(rows) if rank), key=lambda i: rows[i][0]):
         if len(render(keep | {i}).encode("utf-8")) <= limit:
             keep.add(i)
+    # 必要行本身超過上限時，先從最長的說明行裁（log 指令行要能整行複製貼上，最後才動；第三輪複審 P2）
+    over = len(render(keep).encode("utf-8")) - limit
+    if over > 0:
+        prose = sorted((i for i in keep if "log：" not in rows[i][1]), key=lambda i: -len(rows[i][1].encode("utf-8")))
+        for i in prose:
+            if over <= 0:
+                break
+            rank, s = rows[i]
+            target = max(24, len(s.encode("utf-8")) - over - 3)
+            while len(s.encode("utf-8")) > target and len(s) > 1:
+                s = s[:-1]
+            over -= len(rows[i][1].encode("utf-8")) - len((s + "…").encode("utf-8"))
+            rows[i] = (rank, s + "…")
     text = render(keep)
-    while len(text.encode("utf-8")) > limit:  # 保險：必要行本身超過上限時從尾端裁，不會悄悄超限
+    while len(text.encode("utf-8")) > limit:  # 保險：裁完說明行還超過時從尾端裁，不會悄悄超限
         text = text[:-1]
     return text
 
