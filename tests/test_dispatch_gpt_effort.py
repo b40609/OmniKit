@@ -419,7 +419,7 @@ def test_effort_gate_alternates_arms_per_work_package():
     assert dispatch.effort_assignments(POL, mine)[EFFORT]["thinking"] == "high", "沒有紀錄從低檔開始"
     log = [rec("high", 1, work="w1")]
     assert dispatch.effort_assignments(POL, mine, log)[EFFORT]["thinking"] == "xhigh"
-    assert dispatch.effort_assignments(POL, mine, log, work_id="w1")[EFFORT]["thinking"] == "high"
+    assert dispatch.effort_assignments(POL, mine, log, work_id="w1", project="P")[EFFORT]["thinking"] == "high"
     log2 = log + [rec("xhigh", 2, work="w2")]
     assert dispatch.effort_assignments(POL, mine, log2)[EFFORT]["thinking"] == "high", "一樣多就跟最近一次相反"
     pend = [{"effort_trial": EFFORT, "thinking": "high", "ts": "2026-11-30T00:00:00+00:00", "work_id": "w3"}]
