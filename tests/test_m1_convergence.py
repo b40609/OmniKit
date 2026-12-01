@@ -1508,15 +1508,37 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
     )
     assert gc_rm["proposals"][0]["artifacts_verified"] is True
 
-    # 3. 裸寫的 file:/// URI 不可被 UNC 過濾誤吃，必須通過
+    # 3. 裸寫的 file:/// URI（含中文緊貼與全形括號）不可被 UNC 過濾誤吃，必須通過
     file_uri_done = done_file.resolve().as_uri()
-    info_fu = collector.probe_t3_threads(
-        ext_repo, t3_runner=lambda _p: raw,
-        t3_show_runner=lambda _tid: f"【完成待收尾】[交付]({ext_deliver_str}) {file_uri_done}",
-        tag_cache=state / "cockpit" / "cache-fu.json",
-    )
-    assert info_fu["threads"][0]["done_marker"] is True
-    gc_fu = threads_gov.evaluate_gc_dry_run(
-        [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info_fu}], set(), now=NOW, log_path=log_path
-    )
-    assert gc_fu["proposals"][0]["artifacts_verified"] is True
+    for body_ok, tag in (
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {file_uri_done}", "fu"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) 見{file_uri_done}（已完成）", "fu-cjk"),
+        (f"【完成待收尾】[交付]({ext_deliver_str}) {done_file.resolve()} 以及 ghost.done", "real-and-ghost"),
+    ):
+        info_ok_extra = collector.probe_t3_threads(
+            ext_repo, t3_runner=lambda _p: raw,
+            t3_show_runner=lambda _tid, _b=body_ok: _b,
+            tag_cache=state / "cockpit" / f"cache-{tag}.json",
+        )
+        assert info_ok_extra["threads"][0]["done_marker"] is True, tag
+        gc_ok_extra = threads_gov.evaluate_gc_dry_run(
+            [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info_ok_extra}], set(), now=NOW, log_path=log_path
+        )
+        assert gc_ok_extra["proposals"][0]["artifacts_verified"] is True, tag
+
+    # 4. 中文緊貼非法 //server/、遠端 file://evilhost/、https://[::1]/final.done 均不得偷抓專案內 final.done
+    for bad_extra, tag in (
+        ("見//server/share/missing.done final.done", "cjk-unc"),
+        ("file://evilhost/share/missing.done final.done", "remote-file"),
+        ("https://[::1]/final.done", "https-ipv6"),
+    ):
+        info_bx = collector.probe_t3_threads(
+            ext_repo, t3_runner=lambda _p: raw,
+            t3_show_runner=lambda _tid, _b=bad_extra: f"【完成待收尾】[交付]({ext_deliver_str}) {_b}",
+            tag_cache=state / "cockpit" / f"cache-{tag}.json",
+        )
+        assert info_bx["threads"][0]["done_marker"] is False, tag
+        gc_bx = threads_gov.evaluate_gc_dry_run(
+            [{"id": "WinDrv", "name": "WinDrv", "path": str(ext_repo), "t3": info_bx}], set(), now=NOW, log_path=log_path
+        )
+        assert gc_bx["proposals"][0]["artifacts_verified"] is False, tag
