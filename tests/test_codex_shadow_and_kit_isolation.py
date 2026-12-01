@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -28,16 +29,42 @@ def work_tmp():
         yield Path(d)
 
 
-def test_kit_selftest_does_not_touch_empty_real_home_without_runner(work_tmp: Path):
-    """不依賴 monkeypatch 或 fake runner：將子行程 HOME/USERPROFILE 指向空目錄跑 kit.py --selftest，
-    執行完畢後該家目錄仍必須完全為空，防範回歸污染真實 ~/.codex* 或 ~/.claude*。"""
-    empty_home = work_tmp / "empty_real_home"
-    empty_home.mkdir()
+def test_kit_selftest_does_not_invoke_real_cli_or_touch_preexisting_home(work_tmp: Path):
+    """不依賴 monkeypatch 或 fake runner，真正能攔截舊版 bug：
+    假家目錄預先建立 .codex 與 .claude，並在 PATH 最前面放會寫入呼叫日誌的假 codex/claude CLI；
+    跑完 kit.py --selftest 後，假 CLI 呼叫日誌必須完全為空，且預建家目錄內容零變動。"""
+    fake_home = work_tmp / "fake_real_home"
+    (fake_home / ".codex").mkdir(parents=True)
+    (fake_home / ".claude").mkdir(parents=True)
+    (fake_home / ".codex" / "config.toml").write_text('model = "sentinel"\n', encoding="utf-8")
+    (fake_home / ".claude" / "settings.json").write_text('{"sentinel": true}\n', encoding="utf-8")
+
+    fake_bin = work_tmp / "fake_bin"
+    fake_bin.mkdir()
+    call_log = work_tmp / "cli_calls.log"
+    if os.name == "nt":
+        for tool in ("codex", "claude"):
+            shim = fake_bin / f"{tool}.cmd"
+            shim.write_text(
+                f"@echo off\r\necho {tool} %*>>\"{call_log}\"\r\nexit /b 0\r\n",
+                encoding="utf-8",
+            )
+    else:
+        for tool in ("codex", "claude"):
+            shim = fake_bin / tool
+            shim.write_text(
+                f"#!/bin/sh\necho \"{tool} $*\" >> \"{call_log}\"\nexit 0\n",
+                encoding="utf-8",
+            )
+            shim.chmod(shim.stat().st_mode | stat.S_IEXEC)
+
     env = dict(os.environ)
     for var in ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME", "OMNIKIT_STATE_DIR"):
         env.pop(var, None)
-    env["HOME"] = str(empty_home)
-    env["USERPROFILE"] = str(empty_home)
+    env["HOME"] = str(fake_home)
+    env["USERPROFILE"] = str(fake_home)
+    env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS / "kit.py"), "--selftest"],
         cwd=str(ROOT),
@@ -50,7 +77,12 @@ def test_kit_selftest_does_not_touch_empty_real_home_without_runner(work_tmp: Pa
         check=False,
     )
     assert proc.returncode == 0, f"kit.py --selftest 失敗：\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
-    assert list(empty_home.iterdir()) == [], f"kit.py --selftest 意外寫入真實家目錄：{list(empty_home.iterdir())}"
+    logged = call_log.read_text(encoding="utf-8") if call_log.is_file() else ""
+    assert logged == "", f"kit.py --selftest 意外對真實家目錄呼叫外部 CLI：\n{logged}"
+    assert sorted(p.name for p in (fake_home / ".codex").iterdir()) == ["config.toml"]
+    assert (fake_home / ".codex" / "config.toml").read_text(encoding="utf-8") == 'model = "sentinel"\n'
+    assert sorted(p.name for p in (fake_home / ".claude").iterdir()) == ["settings.json"]
+    assert (fake_home / ".claude" / "settings.json").read_text(encoding="utf-8") == '{"sentinel": true}\n'
 
 
 def test_init_workbench_never_touches_poison_home(work_tmp: Path, monkeypatch: pytest.MonkeyPatch):
@@ -82,13 +114,14 @@ def test_init_workbench_never_touches_poison_home(work_tmp: Path, monkeypatch: p
     assert list((poison_home / ".claude").iterdir()) == []
 
 
-def test_codex_shadow_conflicts_matrix_and_t3code_home(work_tmp: Path):
-    """驗證 T3 Codex shadow 衝突偵測完整矩陣與 T3CODE_HOME 搬家支援。"""
+def test_codex_shadow_conflicts_matrix_and_t3code_home_full_support(work_tmp: Path):
+    """驗證 T3 Codex shadow 衝突矩陣、environment.CODEX_HOME 與 T3CODE_HOME 全線支援（含 discover 與 doctor）。"""
     h = work_tmp / "home"
     t3_alt = work_tmp / "custom-t3"
     shared = h / ".codex-anne"
     shadow = t3_alt / "userdata" / "providers" / "codex" / "codex_anne" / "shadow"
     for p in (
+        h / ".codex",
         shared / ".tmp",
         shared / "tmp",
         shared / "skills",
@@ -116,43 +149,147 @@ def test_codex_shadow_conflicts_matrix_and_t3code_home(work_tmp: Path):
     t3_settings.write_text(json.dumps({"providerInstances": {
         "codex": {"driver": "codex", "enabled": True},
         "codex_anne": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
+        "codex_managed_env": {
+            "driver": "codex", "enabled": True,
+            "config": {"setupMode": "managed"},
+            "environment": {"CODEX_HOME": "~/.codex-should-ignore"},
+        },
     }}), encoding="utf-8")
 
     env_alt = {"T3CODE_HOME": str(t3_alt)}
-    overlays = homes.t3_codex_shadow_overlays(h, environ=env_alt)
-    assert len(overlays) == 1 and overlays[0][0] == "codex_anne"
+    discovered = homes.discover(h, environ=env_alt)
+    assert any(f.agent == "codex" and homes.canonical(f.path) == homes.canonical(shared) for f in discovered)
+
+    overlays = {iid: sh for iid, sh, _ in homes.t3_codex_shadow_overlays(h, environ=env_alt)}
+    assert overlays["codex_anne"] == homes.canonical(shared)
+    # managed 實例未設 homePath 時忽略 environment.CODEX_HOME，共用 ~/.codex
+    assert overlays["codex_managed_env"] == homes.canonical(h / ".codex")
     assert homes.t3_codex_shadow_conflicts(shared, shadow) == [".tmp", "goals_1.sqlite-shm", "plugins"]
 
-    rows = doctor.check_t3_codex_shadow_isolation(h, ["codex"], environ=env_alt)
-    assert len(rows) == 1 and rows[0]["status"] == doctor.FAIL
-    assert "goals_1.sqlite-shm" in rows[0]["detail"] and "plugins" in rows[0]["detail"]
+    rows = {r["agent"]: r for r in doctor.check_t3_codex_shadow_isolation(h, ["codex"], environ=env_alt)}
+    assert rows["T3（codex_anne）"]["status"] == doctor.FAIL
+    assert "$env:CODEX_HOME=" in rows["T3（codex_anne）"]["detail"]
+    assert "goals_1.sqlite-shm" in rows["T3（codex_anne）"]["detail"] and "plugins" in rows["T3（codex_anne）"]["detail"]
+    assert rows["T3（codex_managed_env）"]["status"] == doctor.WARN
+
+    # 驗證 custom T3CODE_HOME 底下的 worktrees 亦會被 marketplace 檢查攔截
+    (h / ".codex" / "config.toml").write_text(
+        '[marketplaces.custom-wt]\nsource_type = "local"\n'
+        f'source = {json.dumps(str(t3_alt / "worktrees" / "OmniKit" / "wt-1"))}\n',
+        encoding="utf-8",
+    )
+    ep = doctor.check_ephemeral_marketplaces(h, ["codex"], [], [h / ".codex"], environ=env_alt)
+    assert len(ep) == 1 and ep[0]["status"] == doctor.WARN and "custom-wt" in ep[0]["detail"]
 
 
-def test_remove_codex_toml_tables_preserves_multiline_and_unrelated():
-    """驗證 remove_codex_toml_tables 只刪指定 table 與子表，保留多行字串與其他設定且通過 tomllib 驗證。"""
-    raw = (
+def test_remove_codex_toml_tables_semantic_safety_and_edge_cases():
+    """驗證 remove_codex_toml_tables 處理反斜線結尾多行字串、保留其他區段空行、並對巢狀陣列／inline table 安全退回。"""
+    # 1. 跳脫反斜線結尾的多行字串（"""C:\\"""）絕不能誤刪後面的 [other]；其他區段多行字串空行必須完整保留
+    raw_bs = (
         'model = "gpt-6.2-sol"\n\n'
         '[notes]\n'
         'body = """\n'
+        'line1\n'
+        '\n'
+        '\n'
+        '\n'
         '[marketplaces.omnikit-b40609]\n'
-        'not_a_table = true\n'
+        'line2\n'
         '"""\n\n'
         '[marketplaces.omnikit-b40609]\n'
-        'source_type = "local"\n'
-        "source = 'C:\\\\Users\\\\user\\\\Desktop\\\\OmniKit'\n\n"
+        'note = """C:\\\\"""\n'
+        'source_type = "local"\n\n'
+        '[other]\n'
+        'keep = true\n'
+    )
+    cleaned_bs, removed_bs = sync.remove_codex_toml_tables(raw_bs, [("marketplaces", "omnikit-b40609")])
+    assert removed_bs == ["marketplaces.omnikit-b40609"]
+    doc_bs = tomllib.loads(cleaned_bs)
+    assert doc_bs["other"]["keep"] is True
+    assert "line1\n\n\n\n[marketplaces.omnikit-b40609]\nline2\n" == doc_bs["notes"]["body"]
+    assert "omnikit-b40609" not in doc_bs.get("marketplaces", {})
+
+    # 2. 區段內含獨立以 ["a"] 開頭（無尾隨逗號，單行可被 tomllib 誤解為 table header）的巢狀陣列：
+    #    不得拋出 TOMLDecodeError，應觸發語意防線原樣退回
+    raw_arr = (
+        '[marketplaces.omnikit-b40609]\n'
+        'matrix = [\n'
+        '  ["x"],\n'
+        '  ["a"]\n'
+        ']\n\n'
+        '[other]\n'
+        'keep = true\n'
+    )
+    cleaned_arr, removed_arr = sync.remove_codex_toml_tables(raw_arr, [("marketplaces", "omnikit-b40609")])
+    assert cleaned_arr == raw_arr and removed_arr == []
+
+    # 3. inline table 格式不支援安全文字刪除時，回傳原字串且 disconnect 不得假報「均無殘留」
+    raw_inline = '[marketplaces]\nomnikit-b40609 = { source_type = "local", source = "C:\\\\repo" }\n'
+    cleaned_in, removed_in = sync.remove_codex_toml_tables(raw_inline, [("marketplaces", "omnikit-b40609")])
+    assert cleaned_in == raw_inline and removed_in == []
+    assert sync._toml_has_table_prefix(tomllib.loads(cleaned_in), ("marketplaces", "omnikit-b40609"))
+
+
+def test_disconnect_reports_inline_table_remnant_without_false_clean(work_tmp: Path):
+    """驗證 shadow 共用目錄含 inline table 時，disconnect 明確回報無法自動移除殘留，絕不假報均無殘留。"""
+    h, repo, state = work_tmp / "home", work_tmp / "repo", work_tmp / "state"
+    for p in (h / ".codex", h / ".codex-shadow", h / ".claude", h / ".gemini" / "config", state):
+        p.mkdir(parents=True)
+    (h / ".codex-shadow" / "config.toml").write_text(
+        '[marketplaces]\nomnikit-b40609 = { source_type = "local", source = "C:\\\\repo" }\n',
+        encoding="utf-8",
+    )
+    t3s = h / ".t3" / "userdata" / "settings.json"
+    t3s.parent.mkdir(parents=True)
+    t3s.write_text(json.dumps({"providerInstances": {
+        "codex_shadow": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-shadow"}},
+    }}), encoding="utf-8")
+    (repo / "data" / "mcp").mkdir(parents=True)
+    (repo / "data" / "omnikit.yaml").write_text("marketplace: omnikit-b40609\n", encoding="utf-8")
+    (repo / "data" / "mcp" / "servers.yaml").write_text("servers: {}\n", encoding="utf-8")
+    (state / "config.json").write_text(json.dumps({"agents": ["codex"]}), encoding="utf-8")
+
+    env = sync.Env(home=h, repo=repo, state=state, which=lambda n: "codex" if n == "codex" else None,
+                   runner=lambda cmd, em: (0, "", ""), environ={})
+    lines = sync.disconnect(env)
+    assert any("無法安全自動移除" in ln and "marketplaces.omnikit-b40609" in ln for ln in lines)
+    assert not any("均無 omnikit-b40609 殘留" in ln for ln in lines)
+
+
+def test_kit_disable_plugin_on_shadow_shared_cleans_config_offline(work_tmp: Path):
+    """驗證 kit.apply_tool_toggle 停用外掛時，對 T3 shadow 共用目錄改為離線移除 config.toml 區段而非只發警告留殘留。"""
+    h = work_tmp / "home"
+    state = work_tmp / "state"
+    state.mkdir()
+    (state / "config.json").write_text(json.dumps({"agents": ["codex"]}), encoding="utf-8")
+    (h / ".codex").mkdir(parents=True)
+    (h / ".codex-anne").mkdir(parents=True)
+    (h / ".codex-anne" / "config.toml").write_text(
+        'model = "gpt-6.2-sol"\n\n'
         '[plugins."frontend-design@omnikit-b40609"]\n'
         'enabled = true\n\n'
         '[plugins."other@keep"]\n'
-        'enabled = true\n'
+        'enabled = true\n',
+        encoding="utf-8",
     )
-    cleaned, removed = sync.remove_codex_toml_tables(
-        raw,
-        [("plugins", "frontend-design@omnikit-b40609"), ("marketplaces", "omnikit-b40609")],
-    )
-    assert set(removed) == {"marketplaces.omnikit-b40609", "plugins.frontend-design@omnikit-b40609"}
-    doc = tomllib.loads(cleaned)
-    assert doc["model"] == "gpt-6.2-sol"
-    assert "[marketplaces.omnikit-b40609]" in doc["notes"]["body"]
-    assert "omnikit-b40609" not in doc.get("marketplaces", {})
-    assert "frontend-design@omnikit-b40609" not in doc.get("plugins", {})
-    assert doc["plugins"]["other@keep"]["enabled"] is True
+    t3s = h / ".t3" / "userdata" / "settings.json"
+    t3s.parent.mkdir(parents=True)
+    t3s.write_text(json.dumps({"providerInstances": {
+        "codex": {"driver": "codex", "enabled": True},
+        "codex_anne": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
+    }}), encoding="utf-8")
+
+    cli_calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_runner(cmd: list[str], env_map: dict[str, str]):
+        cli_calls.append((list(cmd), dict(env_map)))
+        return 0, "ok", ""
+
+    res = kit.apply_tool_toggle("frontend-design", "disabled", state=state, home=h, repo_root=ROOT, runner=fake_runner)
+    anne_norm = os.path.normcase(str(homes.canonical(h / ".codex-anne")))
+    anne_calls = [cmd for cmd, em in cli_calls if em.get("CODEX_HOME") and os.path.normcase(str(homes.canonical(Path(em["CODEX_HOME"])))) == anne_norm]
+    assert anne_calls == []
+    after_doc = tomllib.loads((h / ".codex-anne" / "config.toml").read_text(encoding="utf-8"))
+    assert "frontend-design@omnikit-b40609" not in after_doc.get("plugins", {})
+    assert after_doc["plugins"]["other@keep"]["enabled"] is True
+    assert any("已離線從 config.toml 移除" in a for a in res["actions"])
