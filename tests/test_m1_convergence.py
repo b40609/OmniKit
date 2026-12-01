@@ -1283,3 +1283,32 @@ def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
     v = kit.next_view(state)
     assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
     assert v["gc_proposals"][0]["artifacts_verified"] is False
+
+    # 3. R6：前版 v3 快取（含 replacement blob 的 deliverable_hint=True）升級至 v4 後必失效重讀且 GC 判 False；
+    #    且即使強寫成 v4 快取，快取命中時仍會即時重驗 deliverable_ref 並翻 False
+    cache = state / "cockpit" / "thread-tags-cache.json"
+    upd = iso(NOW - timedelta(hours=1))
+    for ver, expect_reads in ((3, 1), (4, 0)):
+        cache.write_text(json.dumps({
+            "version": ver,
+            "entries": {"t-br": {
+                "v": ver, "thread_id": "t-br", "updated_at": upd, "status_tag": "【完成待收尾】",
+                "first_line": f"【完成待收尾】commit {blob_sha[:7]}",
+                "deliverable_hint": True, "deliverable_ref": f"commit:{blob_sha[:7]}",
+                "done_marker": True, "done_marker_path": str(done_file),
+            }},
+        }), encoding="utf-8")
+        reads: list[str] = []
+        info = collector.probe_t3_threads(
+            repo,
+            t3_runner=lambda _p: [_thread("t-br", "completed", updated=NOW - timedelta(hours=1), openPullRequestCount=0)],
+            t3_show_runner=lambda tid, _r=reads: (_r.append(tid) or f"【完成待收尾】commit {blob_sha[:7]}，{done_file.name}"),
+            tag_cache=cache,
+        )
+        assert len(reads) == expect_reads
+        assert info["threads"][0]["deliverable_hint"] is False
+        gc = threads_gov.evaluate_gc_dry_run(
+            [{"id": "BrProj", "name": "BrProj", "path": str(repo), "t3": info}], set(), now=NOW, log_path=log_path
+        )
+        assert gc["proposals"][0]["artifacts"]["deliverable"] is False
+        assert gc["proposals"][0]["artifacts_verified"] is False

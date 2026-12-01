@@ -315,6 +315,14 @@ def _known_zero_open_prs(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val == 0
 
 
+def _verify_deliverable_artifact(th: dict[str, Any], project_path: Path | None = None) -> bool:
+    """若有明確 deliverable_ref，即時重驗交付來源（git commit／PR URL／本機檔）；否則採已驗證之 deliverable_hint。"""
+    ref = str(th.get("deliverable_ref") or "").strip()
+    if ref:
+        return _collector()._verify_deliverable_ref(ref, project_path)
+    return bool(th.get("deliverable_hint"))
+
+
 def _verify_done_artifact(th: dict[str, Any]) -> bool:
     """若有明確 .done 檔案路徑，實際檢查磁碟檔案存在；否則採 collector 驗證過的 done_marker 結果。"""
     dpath = str(th.get("done_marker_path") or "").strip()
@@ -354,19 +362,7 @@ def recheck_proposal_artifacts(prop: dict[str, Any], *, thread_entry: dict[str, 
 
     deliver_ok = bool(arts.get("deliverable"))
     if deliver_ok:
-        col = _collector()
-        if not deliver_ref:
-            deliver_ok = False
-        elif deliver_ref.startswith("commit:"):
-            sha = deliver_ref.split(":", 1)[1].strip()
-            deliver_ok = bool(sha) and col._git_commit_exists(project_path, sha)
-        elif deliver_ref.startswith(("https://", "http://")):
-            deliver_ok = bool(col._FORGE_DELIVERABLE_URL_RE.fullmatch(deliver_ref))
-        else:
-            try:
-                deliver_ok = Path(deliver_ref).is_file()
-            except OSError:
-                deliver_ok = False
+        deliver_ok = bool(deliver_ref) and _collector()._verify_deliverable_ref(deliver_ref, project_path)
 
     done_ok = bool(arts.get("done_marker"))
     if done_path:
@@ -405,6 +401,7 @@ def evaluate_gc_dry_run(projects: list[dict[str, Any]], mainline_ids: set[str], 
     checked = 0
     for p in projects:
         pid = str(p.get("id") or "")
+        proj_path = Path(str(p["path"])) if p.get("path") else None
         for th in (p.get("t3") or {}).get("threads") or []:
             tid = str(th.get("thread_id") or "")
             if not tid:
@@ -422,7 +419,7 @@ def evaluate_gc_dry_run(projects: list[dict[str, Any]], mainline_ids: set[str], 
             if th.get("status_tag") != DONE_TAG:
                 continue
             log_ok = _log_hit(th, pid, log_rows)
-            deliver_ok = bool(th.get("deliverable_hint"))
+            deliver_ok = _verify_deliverable_artifact(th, proj_path)
             done_ok = _verify_done_artifact(th)
             missing = _artifact_missing_reasons(log_ok, deliver_ok, done_ok)
             proposals.append({

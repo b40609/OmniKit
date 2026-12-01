@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 3   # v3 起以 git --disambiguate 嚴格驗證唯一 commit 物件雜湊，自動淘汰舊版快取
+TAG_CACHE_VERSION = 4   # v4 起搭配 --no-replace-objects 嚴格驗唯一 commit，並於快取命中時即時重驗交付與 .done
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1109,6 +1109,22 @@ def _resolve_local_file(raw_target: str, project_path: Path | None) -> Path | No
         except OSError:
             continue
     return None
+
+
+def _verify_deliverable_ref(deliver_ref: str, project_path: Path | None = None) -> bool:
+    """實時重驗已記錄的可重查交付座標（commit:<sha>、GitHub/GitLab URL 或磁碟本地檔）。"""
+    ref = str(deliver_ref or "").strip()
+    if not ref:
+        return False
+    if ref.startswith("commit:"):
+        sha = ref.split(":", 1)[1].strip()
+        return bool(sha) and _git_commit_exists(project_path, sha)
+    if ref.startswith(("https://", "http://")):
+        return bool(_FORGE_DELIVERABLE_URL_RE.fullmatch(ref))
+    try:
+        return Path(ref).is_file()
+    except OSError:
+        return False
 
 
 def _find_deliverable(body: str, project_path: Path | None = None) -> tuple[bool, str]:
@@ -1416,12 +1432,23 @@ def probe_t3_threads(
                 entry["status_tag"] = str(rec.get("status_tag") or "")
                 entry["tag_known"] = True
                 entry["last_reply_first_line"] = str(rec.get("first_line") or "")
-                for k in ("schedule_hint", "deliverable_hint", "done_marker"):
-                    entry[k] = bool(rec.get(k))
-                if rec.get("done_marker_path"):
-                    entry["done_marker_path"] = str(rec["done_marker_path"])
-                if rec.get("deliverable_ref"):
-                    entry["deliverable_ref"] = str(rec["deliverable_ref"])
+                entry["schedule_hint"] = bool(rec.get("schedule_hint"))
+                deliver_ref = str(rec.get("deliverable_ref") or "").strip()
+                done_path = str(rec.get("done_marker_path") or "").strip()
+                # 即使命中標籤快取，仍即時重驗交付座標與磁碟 .done 檔，防止快取過期誤報
+                if deliver_ref:
+                    entry["deliverable_ref"] = deliver_ref
+                    entry["deliverable_hint"] = _verify_deliverable_ref(deliver_ref, project_path)
+                else:
+                    entry["deliverable_hint"] = False
+                if done_path:
+                    entry["done_marker_path"] = done_path
+                    try:
+                        entry["done_marker"] = Path(done_path).is_file()
+                    except OSError:
+                        entry["done_marker"] = False
+                else:
+                    entry["done_marker"] = False
 
         bucket = classify_thread(entry)
         entry["bucket"] = bucket
