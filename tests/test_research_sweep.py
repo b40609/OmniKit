@@ -1127,6 +1127,10 @@ def test_r5_reinit_rejects_question_change_or_subquestion_removal_without_force(
     "https://example.org/doc%FF",
     "https://example.org/doc%0A",
     "http://[::1%25bad space]/doc",
+    "file://[::1]:445/doc",
+    "file://user@[::1]/doc",
+    "file://example.org:445/doc",
+    "file://user@example.org/doc",
 ])
 def test_r6_double_trailing_dot_file_bad_host_and_bad_ipv6_zone_rejected(sw, bad):
     """R6-1 & R7：雙尾點網域、file:// 惡意主機、任何段落不完整或控制字元百分比序列與非法 IPv6 zone 一律拒絕。"""
