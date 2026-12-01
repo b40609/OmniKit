@@ -951,10 +951,16 @@ def apply_tool_toggle(
                 found_homes_m = homes.discover(h)
                 for xdir in [h / ".codex", *[f.path for f in found_homes_m if f.agent == "codex" and f.writable]]:
                     if xdir.is_dir():
-                        if os.path.normcase(str(homes.canonical(xdir))) in shadow_shared:
-                            warnings.append(f"Codex（{xdir.name}）由 T3 authOverlay shadow 實例共用，略過直接執行 codex mcp remove（避免寫出暫存檔撞壞 shadow）")
-                            continue
+                        is_shadow = os.path.normcase(str(homes.canonical(xdir))) in shadow_shared
+                        before_top = homes.t3_codex_top_entries(xdir) if is_shadow else set()
                         _exec([codex_exe_m, "mcp", "remove", "chrome_devtools"], {"CODEX_HOME": str(xdir)})
+                        if is_shadow:
+                            unexpected = homes.t3_codex_unexpected_shadow_entries(before_top, homes.t3_codex_top_entries(xdir))
+                            if unexpected:
+                                warnings.append(
+                                    f"Codex（{xdir.name}）由 T3 authOverlay shadow 實例共用，執行 codex mcp remove 後新增頂層項目："
+                                    f"{', '.join(unexpected)}（請檢查是否與 shadow 重疊）"
+                                )
 
     # 2. 若工具卡帶有 plugin 宣告，透過本機鎖定版本目錄（~/.omnikit/current 或 repo_root）對全部設定目錄啟停
     plug_spec = tdoc.get("plugin") or {}
@@ -1003,7 +1009,8 @@ def apply_tool_toggle(
                     iids = "、".join(iid for iid, _ in shadow_shared[xkey])
                     warnings.append(
                         f"Codex（{xdir.name}）由 T3 authOverlay shadow 實例（{iids}）共用，已略過直接執行 codex plugin，"
-                        "避免在 shared home 建立 .tmp 觸發 T3 CodexShadowHomeEntryConflictError（建議於 T3 settings.json 移除 setupMode: managed 改用 direct 模式）"
+                        f"避免在 shared home 建立 .tmp 觸發 T3 CodexShadowHomeEntryConflictError"
+                        f"（建議於 T3 settings.json 移除 setupMode: managed 與 shadowHomePath 改用 direct 模式，並以 CODEX_HOME={xdir} codex login 重新登入）"
                     )
                     continue
                 attempted_cli += 1
@@ -1149,7 +1156,17 @@ def selftest() -> int:
               and all(t.startswith(init_home_norm + os.sep) for t in init_codex_targets)
               and os.path.normcase(str(homes.canonical(init_home / ".codex-anne-shadow"))) not in init_codex_targets
               and os.path.normcase(str(homes.canonical(init_home / ".codex-anne-direct"))) in init_codex_targets
-              and any("authOverlay shadow" in w and ".codex-anne-shadow" in w for w in init_warns))
+              and any("authOverlay shadow" in w and "shadowHomePath" in w and "codex login" in w for w in init_warns))
+        init_cli_calls.clear()
+        apply_tool_toggle("chrome-devtools-mcp", "disabled", state=init_state, home=init_home, repo_root=ROOT, runner=fake_init_run)
+        shadow_mcp_removed = any(
+            cmd[1:4] == ["mcp", "remove", "chrome_devtools"]
+            and os.path.normcase(str(homes.canonical(Path(env_map.get("CODEX_HOME", "")))))
+            == os.path.normcase(str(homes.canonical(init_home / ".codex-anne-shadow")))
+            for cmd, env_map in init_cli_calls
+            if env_map.get("CODEX_HOME")
+        )
+        check("apply_tool_toggle 停用 chrome-devtools-mcp 時，對 T3 shadow 共用目錄仍照常執行 codex mcp remove（不跳過）", shadow_mcp_removed)
 
         # 2. patch 寫入、鏡像 profile.json、保留未知鍵與樂觀鎖
         d1 = patch(state, active_profile="alice", onboarding_completed=True, profile_patch={"custom_unknown_flag": 42})
