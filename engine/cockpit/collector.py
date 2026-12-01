@@ -1056,13 +1056,19 @@ def _git_commit_exists(project_path: Path | None, sha: str) -> bool:
     except OSError:
         return False
     low = cand.lower()
-    rc, out, _err = _run_cmd(["git", "-C", str(project_path), "rev-parse", f"--disambiguate={low}"], timeout=3)
+    rc, out, _err = _run_cmd(
+        ["git", "--no-replace-objects", "-C", str(project_path), "rev-parse", f"--disambiguate={low}"],
+        timeout=3,
+    )
     if rc != 0:
         return False
     matches = [ln.strip().lower() for ln in out.splitlines() if ln.strip()]
     if len(matches) != 1 or not matches[0].startswith(low) or not _HEX_SHA_RE.fullmatch(matches[0]):
         return False
-    rc_t, out_t, _err_t = _run_cmd(["git", "-C", str(project_path), "cat-file", "-t", matches[0]], timeout=3)
+    rc_t, out_t, _err_t = _run_cmd(
+        ["git", "--no-replace-objects", "-C", str(project_path), "cat-file", "-t", matches[0]],
+        timeout=3,
+    )
     return rc_t == 0 and out_t.strip() == "commit"
 
 
