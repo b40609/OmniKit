@@ -281,9 +281,11 @@ def effort_verdict(rows):
     return dispatch.stats(POL, rows)["trials"][EFFORT][0]
 
 
-def review_of(row, *, cls="gemini-carbon", origin="field", subject_pass=True):
+def review_of(row, *, cls="gemini-carbon", origin="field", subject_pass=True, minutes=30):
+    """審 row 這一版的審查紀錄：時間預設在產出後 30 分鐘（複審 R2：審查要在產出之後才配得上）。"""
     r = rec("high", 0, name=None, cls=cls, work=row["work_id"])
-    r.update({"role": "reviewer", "origin": origin, "subject_pass": subject_pass})
+    ts = datetime.fromisoformat(row["ts"]) + timedelta(minutes=minutes)
+    r.update({"role": "reviewer", "origin": origin, "subject_pass": subject_pass, "ts": ts.isoformat()})
     return r
 
 
@@ -476,3 +478,104 @@ def test_manual_hint_skips_gemini_accounts_but_keeps_gpt():
     assert r["source"] == "none" and "manual" not in r
     r = dispatch.brief_pick(POL, mine, t, None, "synthesis", "claude-opus", manual=dispatch.manual_candidates(rows))["review"]
     assert (r["manual"]["class"], r["manual"]["instances"]) == ("codex-sol", ["cx_m"])
+
+
+# ---------- R2（2026-12-01 GPT Sol high 第二輪複審 BLOCK：2 P1＋3 P2）----------
+
+def test_r2_review_before_output_is_not_counted():
+    """P1：審查時間早於受測產出（審的是舊版）不能算已審，也不能因此建議降檔。"""
+    authors = arm_rows("high", 20, dur=100, reviewed=0) + arm_rows("xhigh", 20, dur=200, reviewed=0)
+    reviews = [review_of(a, minutes=-24 * 60) for a in authors]
+    p = effort_verdict(authors + reviews)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (0, 0)
+    assert not p["recommend"] and "審查樣本不足" in p["verdict"]
+
+
+def test_r2_review_after_newer_version_belongs_to_newer_version():
+    """P1：同一個 work_id 之後又有新一版產出，新一版之後的審查不算到最早那筆受測產出。"""
+    authors = arm_rows("high", 20, dur=100, reviewed=0) + arm_rows("xhigh", 20, dur=200, reviewed=0)
+    newer = [dict(a, ts=(datetime.fromisoformat(a["ts"]) + timedelta(hours=1)).isoformat(), effort_trial=None)
+             for a in authors]
+    late = [review_of(a, minutes=90, subject_pass=False) for a in authors]   # 新一版之後才審
+    p = effort_verdict(authors + newer + late)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (0, 0)
+    early = [review_of(a, minutes=30) for a in authors]                       # 新一版之前審的才算
+    p = effort_verdict(authors + newer + early)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (20, 20)
+
+
+def test_r2_reviews_without_readable_time_are_not_linked():
+    authors = arm_rows("high", 20, dur=100, reviewed=0) + arm_rows("xhigh", 20, dur=200, reviewed=0)
+    reviews = [dict(review_of(a), ts="not-a-time") for a in authors]
+    p = effort_verdict(authors + reviews)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (0, 0)
+
+
+def test_r2_replayed_gpt_shadow_record_counts_once():
+    """P1：同一筆有效紀錄重放 20 次只算 1 筆，不能轉正；沒有 work_id 的完全相同紀錄也只算 1 筆。"""
+    one = shadow("codex-astra", 1, 1)[0]
+    g = next(x for x in shadow_groups([dict(one) for _ in range(20)] + opus_baseline(20, 20))
+             if x.get("group_class") == "codex-astra")
+    assert g["trial_n"] == 1 and not g["promote"] and "樣本不足" in g["verdict"]
+    bare = dict(one, work_id=None)
+    g = next(x for x in shadow_groups([dict(bare) for _ in range(20)] + opus_baseline(20, 20))
+             if x.get("group_class") == "codex-astra")
+    assert g["trial_n"] == 1 and not g["promote"]
+    # 基準也去重：同一筆 Opus 重放不能湊滿 min_baseline
+    base_one = opus_baseline(1, 1)[0]
+    g = next(x for x in shadow_groups(shadow("codex-astra", 20, 20) + [dict(base_one) for _ in range(20)])
+             if x.get("group_class") == "codex-astra")
+    assert g["baseline_n"] == 1 and not g["promote"] and "基準不足" in g["verdict"]
+
+
+def test_r2_off_route_quota_rows_are_not_counted():
+    """P2：帶 gpt-shadow 但檔位不在路由（Astra low）的額度失敗不算進轉正報告的額度問題。"""
+    rows = shadow("codex-astra", 20, 20) + opus_baseline(20, 20)
+    bad = dict(shadow("codex-astra", 1, 0, th="low")[0], work_id="q-low", model_ok=None, infra_issue="quota")
+    good = dict(shadow("codex-astra", 1, 0)[0], work_id="q-high", model_ok=None, infra_issue="quota",
+                judged_model="claude-opus-5-5")  # 撞額度換手、實際模型改掉的仍算
+    g = next(x for x in shadow_groups(rows + [bad]) if x.get("group_class") == "codex-astra")
+    assert g["quota_issues"] == 0
+    g = next(x for x in shadow_groups(rows + [bad, good]) if x.get("group_class") == "codex-astra")
+    assert g["quota_issues"] == 1
+
+
+def test_r2_gpt_backup_keeps_trial_tag_in_text_pending_and_log(tmp_path):
+    """P2：Opus 主路由、Astra 備援時，改用備援的 log 樣板帶 --trial；pending 記備援，--from-brief 填備援也帶標記。"""
+    t = dispatch.resolved(POL, GPT_ONLY, "claude")
+    b = dispatch.brief_pick(POL, GPT_ONLY, t, None, "synthesis")
+    bk = b["backup"]
+    assert b["primary"]["class"] == "claude-opus" and bk["class"] == "codex-astra" and bk["trial"] == "gpt-shadow"
+    text = dispatch.brief_text({**b, "profile": "t"})
+    assert "改用備援時 log" in text and "--trial gpt-shadow" in text
+    _, path = dispatch.write_pending(tmp_path, b, now=T0)
+    pend = json.loads(path.read_text(encoding="utf-8"))
+    assert not pend.get("trial") and pend["backup"]["trial"] == "gpt-shadow"
+    text2 = dispatch.brief_text({**b, "profile": "t", "brief_id": "b20261201-000000-abcdef"})
+    assert "改用備援時 log：uv run scripts/run.py log --from-brief b20261201-000000-abcdef --class codex-astra" in text2
+    # 只給 --class（其他由 pending 的備援帶入）或全部顯式給，都帶到試行標記
+    for kw in ({"thinking": None, "channel": None, "instance": None},
+               {"thinking": bk["thinking"], "channel": bk["channel"], "instance": bk["instance"]}):
+        a = dispatch.apply_pending(ns(task=None, cls=bk["class"], **kw), pend, pol=POL, now=T0)
+        assert (a.thinking, a.channel, a.instance, a.trial) == (bk["thinking"], bk["channel"], bk["instance"], "gpt-shadow")
+        assert dispatch.make_record(POL, a, "v", "p", "P", T0)["trial"] == "gpt-shadow"
+    a = dispatch.apply_pending(ns(task=None, cls=bk["class"], thinking="low", channel=None, instance=None),
+                               pend, pol=POL, now=T0)
+    assert a.trial is None, "換了思考程度就不算試行樣本"
+    a = dispatch.apply_pending(ns(task=None, cls=None, thinking=None, channel=None, instance=None), pend, pol=POL, now=T0)
+    assert a.cls == "claude-opus" and a.trial is None, "照主路由記就不帶備援的標記"
+
+
+@pytest.mark.parametrize("cut", ["drop_last_brace", "trailing_garbage", "missing_after_usage"])
+def test_r2_truncated_cache_is_not_a_valid_snapshot(tmp_path, cut):
+    """P2：缺最外層右大括號、尾端多東西、usageLimits 後面截斷的快取，都不能當有效額度快照（完整 JSON 才採信）。"""
+    full = json.dumps({"usageLimits": usage_obj(session=100), "auth": auth_obj()})
+    text = {"drop_last_brace": json.dumps({"usageLimits": usage_obj(session=100)})[:-1],
+            "trailing_garbage": full + ' {"x": 1}',
+            "missing_after_usage": full[:full.index('"auth"') + 12]}[cut]
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(text)
+    write_cache(tmp_path, "cx", text)
+    assert ap.t3_usage_snapshot("cx", tmp_path) is None
+    write_cache(tmp_path, "cx", full)  # 對照：完整的照常讀到
+    assert ap.t3_usage_snapshot("cx", tmp_path)["five_hour"]["used_percentage"] == 100.0

@@ -389,10 +389,13 @@ def test_effort_gate_counts_only_tagged_rows_and_linked_reviews():
     assert effort_verdict(untagged + arm_rows("xhigh", 19))["arm"]["n"] == 0
     arm = arm_rows("high", 18, reviewed=0) + arm_rows("xhigh", 19, reviewed=0, dur=200.0)
     carbon = {"class": "gemini-carbon", "model": "gemini-4-carbon", "judged_model": "gemini-4-carbon"}
+    # 審查要在被審那一版之後（PR #30 複審：早於產出的審查不配給它）
+    def after(r):
+        return r["ts"].replace(":00:00+", ":30:00+")
     reviews = [dict(rec("high", 0), effort_trial=None, role="reviewer", subject_pass=(i != 0), work_id=r["work_id"],
-                    **carbon) for i, r in enumerate(arm[:12])]
+                    ts=after(r), **carbon) for i, r in enumerate(arm[:12])]
     reviews += [dict(rec("high", 0), effort_trial=None, role="reviewer", subject_pass=True, work_id=r["work_id"],
-                     **carbon) for r in arm[20:32]]
+                     ts=after(r), **carbon) for r in arm[20:32]]
     p = effort_verdict(arm + reviews)
     assert p["arm"]["reviewed_n"] == 12 and p["arm"]["defects"] == 1 and p["baseline"]["reviewed_n"] == 12
     assert p["recommend"]
