@@ -1171,6 +1171,11 @@ def next_view(state: Path, *, refresh: bool = False, top: int = 3) -> dict[str, 
         for th in ((p.get("t3") or {}).get("threads") or [])
         if isinstance(th, dict) and th.get("thread_id")
     }
+    project_path_by_id = {
+        str(p.get("id") or "").lower(): Path(str(p["path"]))
+        for p in projects
+        if p.get("id") and p.get("path")
+    }
     orig_gc = [dict(g) for g in (snap.get("gc_proposals") or []) if isinstance(g, dict)]
     orig_summary = dict(snap.get("gc_summary") or {})
     if sidecar_err:
@@ -1178,10 +1183,16 @@ def next_view(state: Path, *, refresh: bool = False, top: int = 3) -> dict[str, 
         gc_summary = {**orig_summary, "executed": False, "paused": True, "paused_reason": sidecar_err}
     else:
         log_file = state / "dispatch" / "log.jsonl"
-        log_rows = tg._read_log_lines(log_file) if log_file.is_file() else None
+        # 無論 log.jsonl 存在與否都即時重驗（檔案被移走時 _read_log_lines 回 []，絕不沿用舊的 log_entry=true）
+        log_rows = tg._read_log_lines(log_file)
         kept_gc = [g for g in orig_gc if str(g.get("thread_id") or "") not in main_ids]
         gc_proposals = [
-            tg.recheck_proposal_artifacts(g, thread_entry=thread_by_id.get(str(g.get("thread_id") or "")), log_rows=log_rows)
+            tg.recheck_proposal_artifacts(
+                g,
+                thread_entry=thread_by_id.get(str(g.get("thread_id") or "")),
+                log_rows=log_rows,
+                project_path=project_path_by_id.get(str(g.get("project_id") or "").lower()),
+            )
             for g in kept_gc
         ]
         newly_excluded = len(orig_gc) - len(kept_gc)

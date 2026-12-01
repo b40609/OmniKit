@@ -335,8 +335,10 @@ def _artifact_missing_reasons(log_ok: bool, deliver_ok: bool, done_ok: bool) -> 
 
 
 def recheck_proposal_artifacts(prop: dict[str, Any], *, thread_entry: dict[str, Any] | None = None,
-                               log_rows: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    """讀取既有快照的 GC 提案時，實時重驗磁碟 .done 檔、本地交付檔與最新 log.jsonl，避免快照快取掩蓋已移走的工件。"""
+                               log_rows: list[dict[str, Any]] | None = None,
+                               project_path: Path | None = None) -> dict[str, Any]:
+    """讀取既有快照的 GC 提案時，實時重驗磁碟 .done 檔、可重查交付（含 git commit／本地檔）與最新 log.jsonl，
+    避免移走 log.jsonl 或 .done 後快照快取繼續回報 artifacts_verified=true。"""
     out = dict(prop)
     arts = dict(out.get("artifacts") or {}) if isinstance(out.get("artifacts"), dict) else {}
     if not arts:
@@ -351,11 +353,20 @@ def recheck_proposal_artifacts(prop: dict[str, Any], *, thread_entry: dict[str, 
         log_ok = _log_hit({"thread_id": tid}, str(out.get("project_id") or ""), log_rows)
 
     deliver_ok = bool(arts.get("deliverable"))
-    if deliver_ok and deliver_ref and not deliver_ref.startswith(("https://", "http://", "commit:")):
-        try:
-            deliver_ok = Path(deliver_ref).is_file()
-        except OSError:
+    if deliver_ok:
+        col = _collector()
+        if not deliver_ref:
             deliver_ok = False
+        elif deliver_ref.startswith("commit:"):
+            sha = deliver_ref.split(":", 1)[1].strip()
+            deliver_ok = bool(sha) and col._git_commit_exists(project_path, sha)
+        elif deliver_ref.startswith(("https://", "http://")):
+            deliver_ok = bool(col._FORGE_DELIVERABLE_URL_RE.fullmatch(deliver_ref))
+        else:
+            try:
+                deliver_ok = Path(deliver_ref).is_file()
+            except OSError:
+                deliver_ok = False
 
     done_ok = bool(arts.get("done_marker"))
     if done_path:

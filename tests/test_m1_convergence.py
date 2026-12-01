@@ -1143,6 +1143,7 @@ def test_r2_new_p2_collect_overview_preserves_fresh_runtime_projects(short_tmp: 
 
     monkeypatch.setattr(probes, "scan_all", fake_scan)
     ov = collector.collect_overview(state, now=NOW, default_repo_root=None, t3_runner=lambda _p: [])
+    assert "projects" not in ov["runtime"]
     collector.write_snapshot(state, ov)
     saved = json.loads((state / "cockpit" / "snapshot.json").read_text(encoding="utf-8"))
     assert scan_calls == 1
@@ -1150,3 +1151,85 @@ def test_r2_new_p2_collect_overview_preserves_fresh_runtime_projects(short_tmp: 
     # 緊接著下一輪 latest_runtime 應直接命中快取，不再重掃
     cached = collector.latest_runtime(state, now=NOW + timedelta(seconds=10), default_repo_root=None)
     assert scan_calls == 1 and cached["projects"]["RtProj"]["v"] == "fresh"
+
+
+# ---------------- R3 跨家複審（Kai GPT-6.2-Sol high）防回歸測試 ----------------
+
+def test_r3_p1_gc_rechecks_removed_log_and_invalidates_v1_tag_cache(short_tmp: Path):
+    """R3 P1：移走 log.jsonl 後重讀快照立刻翻 False；舊版 v1 標籤快取必失效重讀不沿用假 deadbee。"""
+    import kit
+
+    state = short_tmp / "st"
+    repo = _project(state, short_tmp, "R3Proj")
+    head_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    done_file = repo / "ok.done"
+    done_file.write_text("ok\n", encoding="utf-8")
+    log_path = state / "dispatch" / "log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(json.dumps({"ts": iso(NOW - timedelta(minutes=5)), "project": "R3Proj",
+                                    "instance": "claudeAgent", "thread_id": "t-live"}) + "\n", encoding="utf-8")
+    raw = [_thread("t-live", "completed", openPullRequestCount=0)]
+    ov = collector.collect_overview(
+        state, now=NOW, default_repo_root=None,
+        t3_runner=lambda _p: raw,
+        t3_show_runner=lambda _t: f"【完成待收尾】commit {head_sha}，{done_file.name}",
+    )
+    collector.write_snapshot(state, ov)
+    v1 = kit.next_view(state)
+    assert v1["gc_proposals"][0]["artifacts_verified"] is True
+
+    # 移走 dispatch/log.jsonl → 立刻重驗翻為 False
+    log_path.unlink()
+    v2 = kit.next_view(state)
+    assert v2["gc_proposals"][0]["artifacts"]["log_entry"] is False
+    assert v2["gc_proposals"][0]["artifacts_verified"] is False
+
+    # 舊版 v1 標籤快取（把不存在的 commit deadbee 標成 deliverable_hint=True）升級後必失效重讀
+    cache = state / "cockpit" / "thread-tags-cache.json"
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    upd = iso(NOW - timedelta(hours=1))
+    cache.write_text(json.dumps({
+        "version": 1,
+        "entries": {"t-old": {"thread_id": "t-old", "updated_at": upd, "status_tag": "【完成待收尾】",
+                              "first_line": "【完成待收尾】commit deadbee", "deliverable_hint": True, "done_marker": True}},
+    }), encoding="utf-8")
+    read_calls: list[str] = []
+
+    def show(tid: str) -> str:
+        read_calls.append(tid)
+        return f"【完成待收尾】commit deadbee，{done_file.name}"
+
+    info = collector.probe_t3_threads(repo, t3_runner=lambda _p: [_thread("t-old", "completed", updated=NOW - timedelta(hours=1), openPullRequestCount=0)],
+                                      t3_show_runner=show, tag_cache=cache)
+    assert read_calls == ["t-old"]
+    assert info["threads"][0]["deliverable_hint"] is False
+
+
+def test_r3_p2_doctor_offline_disabled_plugin_and_fallback_hook_priority(tmp_path: Path):
+    """R3 P2：enabledPlugins 明確 False 即使 installed_plugins 仍登錄也判 WARN；
+    settings.json 有效備案存在時，不因損壞的 plugin hooks.json 提前誤判 WARN。"""
+    import claude_allow
+    import doctor
+    import sync
+
+    state = tmp_path / "state"
+    cdir = tmp_path / "claude"
+    (cdir / "plugins").mkdir(parents=True)
+    sync.build_claude_marketplace(state, ROOT, {})
+
+    # 1. installed_plugins 保留登錄，但 settings.json enabledPlugins 明確設為 False → 必須 WARN
+    (cdir / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {sync.PLUGIN_ID: {"version": "1.0.0"}}}), encoding="utf-8")
+    (cdir / "settings.json").write_text(json.dumps({"enabledPlugins": {sync.PLUGIN_ID: False}}), encoding="utf-8")
+    rows_disabled = doctor.check_warroom(state, claude_dirs=[cdir])
+    assert next(r for r in rows_disabled if "warroom_hook.py" in r["item"])["status"] == doctor.WARN
+
+    # 2. marketplace hooks.json 損壞，但 settings.json 有有效的 SessionStart warroom_hook.py 備案 → 必須 OK
+    plug_hooks = state / "claude-marketplace" / "plugins" / "omnikit" / "hooks" / "hooks.json"
+    plug_hooks.write_text('{"hooks": [1]}', encoding="utf-8")
+    (cdir / "settings.json").write_text(json.dumps({
+        "enabledPlugins": {sync.PLUGIN_ID: False},
+        "hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": f"uv run {claude_allow.WARROOM}", "timeout": 10}]}]},
+    }), encoding="utf-8")
+    rows_fb = doctor.check_warroom(state, claude_dirs=[cdir])
+    assert next(r for r in rows_fb if "warroom_hook.py" in r["item"])["status"] == doctor.OK

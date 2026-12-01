@@ -730,7 +730,8 @@ def _hooks_file_has_warroom(path: Path) -> tuple[bool, str | None]:
 
 
 def _dir_has_enabled_plugin_disk(cdir: Path) -> bool:
-    """離線檢查單一 Claude 設定目錄是否已啟用或安裝 omnikit@omnikit-local。"""
+    """離線檢查單一 Claude 設定目錄是否已啟用 omnikit@omnikit-local。
+    enabledPlugins 明確設為 False 時視為停用，絕不因 installed_plugins.json 殘留登錄而誤判啟用。"""
     sp = cdir / "settings.json"
     if sp.is_file():
         try:
@@ -738,8 +739,8 @@ def _dir_has_enabled_plugin_disk(cdir: Path) -> bool:
         except (OSError, ValueError):
             sdoc = {}
         ep = sdoc.get("enabledPlugins") if isinstance(sdoc, dict) else None
-        if isinstance(ep, dict) and ep.get(sync.PLUGIN_ID) is True:
-            return True
+        if isinstance(ep, dict) and sync.PLUGIN_ID in ep:
+            return ep.get(sync.PLUGIN_ID) is True
     inst = cdir / "plugins" / "installed_plugins.json"
     if inst.is_file():
         try:
@@ -758,18 +759,19 @@ def _dir_has_enabled_plugin_disk(cdir: Path) -> bool:
 def _warroom_hook_installed(state: Path, *, env: sync.Env | None = None,
                             claude_dirs: list[Path] | None = None) -> tuple[bool, str]:
     """驗證 warroom_hook.py 是否已實際安裝並啟用於 Claude 設定目錄（薄 plugin 或 settings.json 備案），
-    不會只看到 marketplace 來源檔存在就判通過，也不因畸形 hooks.json（如 {\"hooks\": [1]}）拋錯。"""
+    不會只看到 marketplace 來源檔存在就判通過，也不因畸形 hooks.json（如 {\"hooks\": [1]}）拋錯；
+    若某目錄已配置有效的 settings.json 備案 hook，不因損壞的 plugin hooks.json 而誤提前判失敗。"""
     plug_folder = state / "claude-marketplace" / "plugins" / "omnikit"
     plug_hooks = plug_folder / "hooks" / "hooks.json"
     src_ok = False
     src_err: str | None = None
     if plug_hooks.is_file():
         src_ok, src_err = _hooks_file_has_warroom(plug_hooks)
-        if src_err:
-            return False, f"薄 plugin hooks.json 結構錯誤或損毀：{src_err}"
 
     dirs = list(claude_dirs or [])
     if not dirs:
+        if src_err:
+            return False, f"薄 plugin hooks.json 結構錯誤或損毀：{src_err}"
         if src_ok:
             return False, "僅有 marketplace 來源 hooks.json，尚未驗證任何 Claude 設定目錄是否安裝啟用：跑 uv run engine/scripts/sync.py sync"
         return False, "尚未安裝到薄 plugin 或 Claude 設定目錄：跑 uv run engine/scripts/sync.py sync"
@@ -777,6 +779,7 @@ def _warroom_hook_installed(state: Path, *, env: sync.Env | None = None,
     can_query_cli = env is not None and bool(env.which("claude") or env.runner is not None)
     claude_exe = (env.which("claude") or "claude") if env is not None else "claude"
     missing_dirs: list[str] = []
+    plugin_errs: list[str] = []
     modes: set[str] = set()
     for d in dirs:
         installed_here = False
@@ -788,13 +791,16 @@ def _warroom_hook_installed(state: Path, *, env: sync.Env | None = None,
                 cand_hooks = read_dir / "hooks" / "hooks.json" if str(read_dir) else plug_hooks
                 ok_here, err_here = _hooks_file_has_warroom(cand_hooks)
                 if err_here:
-                    return False, f"{d.name} 薄 plugin hooks.json 異常：{err_here}"
-                if ok_here:
+                    plugin_errs.append(f"{d.name} 薄 plugin hooks.json 異常：{err_here}")
+                elif ok_here:
                     installed_here = True
                     modes.add("薄 plugin")
         elif src_ok and _dir_has_enabled_plugin_disk(d):
             installed_here = True
             modes.add("薄 plugin")
+        elif src_err and _dir_has_enabled_plugin_disk(d):
+            plugin_errs.append(f"{d.name} 薄 plugin hooks.json 結構錯誤或損毀：{src_err}")
+
         if not installed_here:
             sp = d / "settings.json"
             if sp.is_file():
@@ -810,6 +816,10 @@ def _warroom_hook_installed(state: Path, *, env: sync.Env | None = None,
             missing_dirs.append(d.name or str(d))
 
     if missing_dirs:
+        if plugin_errs:
+            return False, "；".join(plugin_errs)
+        if src_err:
+            return False, f"薄 plugin hooks.json 結構錯誤或損毀：{src_err}"
         return False, f"Claude 設定目錄（{'、'.join(missing_dirs)}）尚未安裝啟用 warroom_hook.py：跑 uv run engine/scripts/sync.py sync"
     return True, f"已實際安裝並啟用（{'＋'.join(sorted(modes))}）；Codex 暫不接，避免要求重新信任 hooks"
 
