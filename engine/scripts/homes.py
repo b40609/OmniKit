@@ -22,6 +22,7 @@ T3 Code 的 Antigravity 實例：
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -35,6 +36,13 @@ ENV_VARS = {"claude-code": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
 CONFIG_ENV_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME")
 T3_DRIVERS = {"claudeAgent": "claude-code", "codex": "codex", "antigravity": "antigravity"}
 T3_DEFAULT_ANTIGRAVITY = "antigravity"
+# T3 Code CodexHomeLayout.ts 一手實證（2026-12-01，server.asar）：
+# SHADOW_LOCAL_ENTRY_NAMES 僅排除 log/memories/tmp/.DS_Store（漏列 .tmp、.sandbox、*.sqlite*），
+# 只要 sharedHomePath 出現這些頂層項目，與 shadow/ 的同名實體檔／目錄重疊就會炸 CodexShadowHomeEntryConflictError。
+T3_CODEX_SHADOW_LOCAL = frozenset({"log", "memories", "tmp", ".DS_Store"})
+T3_CODEX_PRIVATE_ENTRIES = frozenset({"auth.json", "auth.lock", "models_cache.json"})
+T3_CODEX_REPLACEABLE_ENTRIES = frozenset({"mcp-oauth-locks", "thread-writer-locks", ".sqlite-maintenance.lock"})
+T3_CODEX_MODELS_CACHE_RE = re.compile(r"^models_cache\.[^.]+\.json$")
 
 
 @dataclass(frozen=True)
@@ -129,6 +137,95 @@ def t3_instances(home):
 
 def t3_antigravity_dir(home, iid):
     return home / ".t3" / "userdata" / "providers" / "antigravity" / hashlib.sha256(str(iid).encode("utf-8")).hexdigest()
+
+
+def t3_codex_shadow_overlays(home):
+    """列舉啟用中且處於 T3 authOverlay shadow 模式的 Codex 實例：(instance_id, shared_home, shadow_home)。
+
+    依 T3 CodexManagedHome.ts 與 CodexHomeLayout.ts：
+    - setupMode == 'managed' 且 instanceId != 'codex' 一律強制啟用 authOverlay shadow home；
+    - 或 config.shadowHomePath 非空時亦啟用 authOverlay。
+    - 其餘（例如移除 setupMode 或 setupMode == 'existing' 且未設 shadowHomePath）屬 direct 模式，不走 shadow。
+    """
+    out = []
+    if not (home / ".t3").is_dir() or not t3_initialized(home):
+        return out
+    for iid, inst in t3_instances(home).items():
+        if not isinstance(inst, dict) or inst.get("driver") != "codex" or inst.get("enabled") is False:
+            continue
+        cfg = inst.get("config") if isinstance(inst.get("config"), dict) else {}
+        raw_shadow = str(cfg.get("shadowHomePath") or "").strip()
+        is_managed_overlay = cfg.get("setupMode") == "managed" and str(iid) != "codex"
+        if not (raw_shadow or is_managed_overlay):
+            continue
+        raw_home = str(cfg.get("homePath") or "").strip()
+        if raw_home:
+            expanded_home = expand_home(raw_home, home)
+            if not expanded_home.is_absolute():
+                continue
+            shared = canonical(expanded_home)
+        else:
+            shared = canonical(home / ".codex")
+        if raw_shadow:
+            expanded_shadow = expand_home(raw_shadow, home)
+            if not expanded_shadow.is_absolute():
+                continue
+            shadow = canonical(expanded_shadow)
+        else:
+            shadow = canonical(home / ".t3" / "userdata" / "providers" / "codex" / str(iid) / "shadow")
+        out.append((str(iid), shared, shadow))
+    return out
+
+
+def t3_codex_shadow_shared_keys(home, *, exclude_default=True):
+    """回傳處於 T3 authOverlay 模式的 sharedHomePath 正規化索引：{normcase_path: [(iid, shadow_path), ...]}。
+
+    預設 exclude_default=True 排除 ~/.codex 主目錄（主帳號本身就會讀寫 ~/.codex，真正須防外部 CLI
+    寫出 .tmp 撞死 shadow 的是獨立的次要 sharedHomePath，例如 ~/.codex-anne）。
+    """
+    default_key = os.path.normcase(str(canonical(home / ".codex")))
+    mapping = {}
+    for iid, shared, shadow in t3_codex_shadow_overlays(home):
+        k = os.path.normcase(str(shared))
+        if exclude_default and k == default_key:
+            continue
+        mapping.setdefault(k, []).append((iid, shadow))
+    return mapping
+
+
+def _is_t3_codex_private_entry(name):
+    return name in T3_CODEX_PRIVATE_ENTRIES or bool(T3_CODEX_MODELS_CACHE_RE.match(name))
+
+
+def _is_symlink_or_junction(path):
+    try:
+        os.readlink(path)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def t3_codex_shadow_conflicts(shared, shadow):
+    """對照 T3 CodexHomeLayout.ts materializeCodexShadowHome，找出 shared 與 shadow 間會觸發
+    CodexShadowHomeEntryConflictError 的實體重疊頂層項目（例如 .tmp、.sandbox、*.sqlite-shm）。"""
+    if not shared.is_dir() or not shadow.is_dir():
+        return []
+    conflicts = []
+    try:
+        shared_names = [p.name for p in shared.iterdir()]
+    except OSError:
+        return []
+    for name in shared_names:
+        if (
+            name in T3_CODEX_SHADOW_LOCAL
+            or name in T3_CODEX_REPLACEABLE_ENTRIES
+            or _is_t3_codex_private_entry(name)
+        ):
+            continue
+        shadow_item = shadow / name
+        if os.path.lexists(shadow_item) and not _is_symlink_or_junction(shadow_item):
+            conflicts.append(name)
+    return sorted(conflicts)
 
 
 def t3_antigravity_profiles(home):
@@ -271,6 +368,30 @@ def selftest():
                   ("antigravity", agy0, False),
               ])
         check("T3 Antigravity 實例列舉正常且無錯誤", t3_antigravity_profiles(h)[1] is None)
+
+        # T3 Codex authOverlay shadow 偵測與實體重疊衝突檢查
+        (h / ".codex-anne" / ".tmp").mkdir(parents=True)
+        (h / ".codex-anne" / "tmp").mkdir(parents=True)
+        (h / ".codex-direct" / ".tmp").mkdir(parents=True)
+        anne_shadow = h / ".t3" / "userdata" / "providers" / "codex" / "codex_anne" / "shadow"
+        (anne_shadow / ".tmp").mkdir(parents=True)
+        (anne_shadow / "tmp").mkdir(parents=True)
+        t3.write_text(json.dumps({"providerInstances": {
+            "codex": {"driver": "codex", "enabled": True},
+            "codex_anne": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
+            "codex_direct": {"driver": "codex", "enabled": True, "config": {"homePath": "~/.codex-direct"}},
+            "codex_off": {"driver": "codex", "enabled": False, "config": {"setupMode": "managed", "homePath": "~/.codex-off"}},
+        }}), encoding="utf-8")
+        overlays = t3_codex_shadow_overlays(h)
+        shared_keys = t3_codex_shadow_shared_keys(h)
+        anne_key = os.path.normcase(str(canonical(h / ".codex-anne")))
+        direct_key = os.path.normcase(str(canonical(h / ".codex-direct")))
+        conflicts = t3_codex_shadow_conflicts(h / ".codex-anne", anne_shadow)
+        check("T3 Codex authOverlay 只收錄啟用中 managed 次要實例，排除 direct，且精準抓出 .tmp 衝突而不誤報 tmp",
+              len(overlays) == 1 and overlays[0][0] == "codex_anne"
+              and anne_key in shared_keys and direct_key not in shared_keys
+              and conflicts == [".tmp"])
+
         t3.write_text("{壞掉", encoding="utf-8")
         agy.rmdir()
         (h / ".t3" / "userdata" / "providers" / "antigravity").rmdir()

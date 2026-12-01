@@ -374,12 +374,14 @@ def check_t3_health(home: Path, agents: list[str]) -> list[dict]:
 
 
 def check_t3_codex_shadow_isolation(home: Path, agents: list[str]) -> list[dict]:
-    """T3 次要 Codex 實例（非預設 codex）的 homePath 隔離檢查。
+    """T3 次要 Codex 實例（非預設 codex）的 homePath 隔離與 shadow 實體重疊檢查。
 
-    一手查證（2026-12-01，T3 Nightly resources/server.asar）：
-    - `CodexManagedHome.ts` (`resolveManagedCodexHomeLayout`) 對 `instanceId !== "codex"` 啟用 `authOverlay` shadow home；
-    - `CodexHomeLayout.ts` (`SHADOW_LOCAL_ENTRY_NAMES` 僅含 log/memories/tmp/.DS_Store) 未排除 SQLite WAL 副檔（`*.sqlite-shm`、`*.sqlite-wal`）；
-    - 本機 `~/.t3/userdata/logs/server.trace.ndjson.7` 實測重現 `CodexShadowHomeEntryConflictError`（`goals_1.sqlite-shm`）。
+    一手查證（2026-12-01/02，T3 Nightly resources/server.asar）：
+    - `CodexManagedHome.ts` (`resolveManagedCodexHomeLayout`) 僅對 `setupMode === "managed"` 且 `instanceId !== "codex"`
+      （或明確設 `shadowHomePath`）啟用 `authOverlay` shadow home；未設 `setupMode` 或設 `existing` 屬 `direct` 模式。
+    - `CodexHomeLayout.ts` (`SHADOW_LOCAL_ENTRY_NAMES` 僅含 log/memories/tmp/.DS_Store) 漏列 `.tmp`、`.sandbox`
+      與 SQLite WAL 副檔（`*.sqlite-shm`、`*.sqlite-wal`）；一旦 shared home 出現同名實體項目與 `shadow/` 重疊，
+      T3 開啟 session 會直接炸 `CodexShadowHomeEntryConflictError`。
     """
     if "codex" not in agents or not (home / ".t3").is_dir() or not homes.t3_initialized(home):
         return []
@@ -393,11 +395,13 @@ def check_t3_codex_shadow_isolation(home: Path, agents: list[str]) -> list[dict]
             continue
         cfg = inst.get("config") if isinstance(inst.get("config"), dict) else {}
         raw_home = str(cfg.get("homePath") or "").strip()
+        raw_shadow = str(cfg.get("shadowHomePath") or "").strip()
+        is_overlay = bool(raw_shadow) or cfg.get("setupMode") == "managed"
         lbl = f"T3（{iid}）"
         if not raw_home:
             out.append(row(
                 "T3 健康", lbl, "Codex shadow home 隔離", WARN,
-                "未設獨立 config.homePath（會與 ~/.codex 共用 SQLite WAL，易撞 CodexShadowHomeEntryConflictError）；建議改設獨立 homePath（例如 ~/.codex-<名>）",
+                "未設獨立 config.homePath（會與 ~/.codex 共用設定與 SQLite WAL，易撞 CodexShadowHomeEntryConflictError）；建議改設獨立 homePath（例如 ~/.codex-<名>）",
             ))
             continue
         expanded = homes.expand_home(raw_home, home)
@@ -421,9 +425,28 @@ def check_t3_codex_shadow_isolation(home: Path, agents: list[str]) -> list[dict]
             ))
             continue
         seen_homes[norm_key] = iid
+        if not is_overlay:
+            out.append(row(
+                "T3 健康", lbl, "Codex shadow home 隔離", OK,
+                f"直接模式（{raw_home}），不使用 T3 shadow home，無 symlink 衝突風險",
+            ))
+            continue
+        shadow_dir = (
+            homes.expand_home(raw_shadow, home)
+            if raw_shadow
+            else home / ".t3" / "userdata" / "providers" / "codex" / str(iid) / "shadow"
+        )
+        conflicts = homes.t3_codex_shadow_conflicts(expanded, shadow_dir) if shadow_dir.is_absolute() else []
+        if conflicts:
+            out.append(row(
+                "T3 健康", lbl, "Codex shadow home 隔離", FAIL,
+                f"偵測到 shadow 實體重疊衝突：{', '.join(conflicts)}（{raw_home} 與 {shadow_dir} 同時存在非 symlink 實體項目，"
+                "T3 開啟該實例將失敗）；建議移除衝突項目或改為 direct 模式（移除 setupMode: managed 並改用 codex login）",
+            ))
+            continue
         out.append(row(
             "T3 健康", lbl, "Codex shadow home 隔離", OK,
-            f"獨立 homePath（{raw_home}），不與 ~/.codex 共用 SQLite WAL",
+            f"獨立 homePath（{raw_home}，authOverlay shadow 模式，目前無實體重疊衝突；避免直接以 CODEX_HOME={raw_home} 跑 codex plugin）",
         ))
     return out
 
@@ -960,20 +983,35 @@ def selftest() -> int:
                   and "t3_privacy.py apply --yes" in r["detail"] for r in priv)
               and t3s.read_text(encoding="utf-8") == t3_text)
 
-        # T3 次要 Codex shadow home 隔離檢查：沒設、相對路徑或重複 homePath 判 WARN、獨立 homePath 判 OK、主實例與停用實例不誤報
+        # T3 次要 Codex shadow home 隔離與實體重疊檢查：沒設、相對路徑或重複 homePath 判 WARN、shadow 出現 .tmp 重疊判 FAIL、
+        # 獨立 direct 或無衝突 shadow 判 OK、主實例與停用實例不誤報
+        (home / ".codex-conflict" / ".tmp").mkdir(parents=True)
+        (home / ".codex-conflict" / "tmp").mkdir(parents=True)
+        conflict_shadow = home / ".t3" / "userdata" / "providers" / "codex" / "codex_conflict" / "shadow"
+        (conflict_shadow / ".tmp").mkdir(parents=True)
+        (conflict_shadow / "tmp").mkdir(parents=True)
+        (home / ".codex-anne" / "tmp").mkdir(parents=True)
+        anne_shadow = home / ".t3" / "userdata" / "providers" / "codex" / "codex_isolated" / "shadow"
+        (anne_shadow / "tmp").mkdir(parents=True)
         t3s.write_text(json.dumps({"providerInstances": {
             "codex": {"driver": "codex", "enabled": True},
             "codex_shared": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}},
             "codex_isolated": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
+            "codex_direct": {"driver": "codex", "enabled": True, "config": {"homePath": "~/.codex-direct"}},
+            "codex_conflict": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-conflict"}},
             "codex_dup": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
             "codex_rel": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": ".codex-rel"}},
             "codex_off": {"driver": "codex", "enabled": False, "config": {"setupMode": "managed"}},
         }}), encoding="utf-8")
         iso_rows = {r["agent"]: r for r in check_t3_codex_shadow_isolation(home, ["codex"])}
-        check("T3 次要 Codex 未設／重複／相對 homePath 判 WARN、獨立 homePath 判 OK、主實例與停用實例不誤報",
-              set(iso_rows) == {"T3（codex_shared）", "T3（codex_isolated）", "T3（codex_dup）", "T3（codex_rel）"}
+        check("T3 次要 Codex 隔離與衝突檢查：未設／重複／相對判 WARN、.tmp 重疊判 FAIL、direct 與無衝突 shadow（含 tmp）判 OK、主實例與停用不誤報",
+              set(iso_rows) == {"T3（codex_shared）", "T3（codex_isolated）", "T3（codex_direct）", "T3（codex_conflict）", "T3（codex_dup）", "T3（codex_rel）"}
               and iso_rows["T3（codex_shared）"]["status"] == WARN
               and iso_rows["T3（codex_isolated）"]["status"] == OK
+              and iso_rows["T3（codex_direct）"]["status"] == OK
+              and "直接模式" in iso_rows["T3（codex_direct）"]["detail"]
+              and iso_rows["T3（codex_conflict）"]["status"] == FAIL
+              and ".tmp" in iso_rows["T3（codex_conflict）"]["detail"]
               and iso_rows["T3（codex_dup）"]["status"] == WARN
               and iso_rows["T3（codex_rel）"]["status"] == WARN)
 
