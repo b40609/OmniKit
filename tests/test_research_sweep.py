@@ -1119,11 +1119,17 @@ def test_r5_reinit_rejects_question_change_or_subquestion_removal_without_force(
     "https://example.org../doc",
     "file://bad%0Ahost.example/doc",
     "http://[::1%GG]/doc",
+    "http://[fe80::1%61]/doc",
     "https://example.org%GG/doc",
+    "https://example.org/doc%GG",
+    "https://example.org/doc?id=%GG",
+    "https://example.org/doc#sec%GG",
+    "https://example.org/doc%FF",
+    "https://example.org/doc%0A",
     "http://[::1%25bad space]/doc",
 ])
 def test_r6_double_trailing_dot_file_bad_host_and_bad_ipv6_zone_rejected(sw, bad):
-    """R6-1：雙尾點網域、file:// 惡意主機、不完整百分比序列與非法 IPv6 zone 一律拒絕。"""
+    """R6-1 & R7：雙尾點網域、file:// 惡意主機、任何段落不完整或控制字元百分比序列與非法 IPv6 zone 一律拒絕。"""
     with pytest.raises(ValueError):
         sw.check_source(bad)
     with pytest.raises(ValueError):
@@ -1131,11 +1137,24 @@ def test_r6_double_trailing_dot_file_bad_host_and_bad_ipv6_zone_rejected(sw, bad
 
 
 def test_r6_ipv6_canonical_and_file_localhost_count_as_one_source(sw):
-    """R6-1：[::1] 與 [0:0:0:0:0:0:0:1] 正規化為同一份來源；file://localhost/x 與 file:///x 算同一份。"""
+    """R6-1 & R7：[::1] 與 [0:0:0:0:0:0:0:1] 正規化為同一份來源且冪等；file 支援合法 IPv6 主機。"""
     n = sw.norm_source
+    for sample in [
+        "http://[::1]/doc",
+        "http://[fe80::1%25eth0]/doc",
+        "file://[2001:db8::1]/share/doc",
+        "file://localhost/tmp/doc.md",
+        "https://example.org/a%20b?id=1",
+        "C:/notes/100%_done.md",
+    ]:
+        first = n(sample)
+        assert n(first) == first, f"norm_source 必須冪等：{sample} -> {first}"
     assert n("http://[::1]/doc") == n("http://[0:0:0:0:0:0:0:1]/doc")
-    assert n("http://[::1%25eth0]/doc") == n("http://[0:0:0:0:0:0:0:1%25ETH0]/doc")
+    assert n("http://[fe80::1%25eth0]/doc") == n("http://[fe80:0:0:0:0:0:0:1%25ETH0]/doc")
+    assert sw.check_source("file://[2001:db8::1]/share/doc") == "file://[2001:db8::1]/share/doc"
+    assert n("file://[2001:db8::1]/share/doc") == n("file://[2001:0db8:0:0:0:0:0:1]/share/doc")
     assert n("file://localhost/tmp/doc.md") == n("file:///tmp/doc.md")
+    assert sw.check_source("C:/notes/100%_done.md") == "C:/notes/100%_done.md"
 
 
 def test_r6_force_removed_subquestion_allows_later_append_and_failed_init_never_unlinks_ledger(sw, tmp_path):
