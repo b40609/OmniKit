@@ -1033,3 +1033,82 @@ def test_r4_over_budget_record_survives_when_forced_holder_dies(sw, tmp_path, mo
         data = read_ledger(path)
         assert [g["group"] for g in data["groups"]] == ["old", "same"]
         assert data["over_budget_runs"] == [forced]
+
+
+# ---------- R5（2026-12-01 第五輪複審）----------
+
+@pytest.mark.parametrize("bad", [
+    "https://bad%00host.example/doc",
+    "https://bad%0Ahost.example/doc",
+    "https://bad%7Fhost.example/doc",
+    "https://bad%FFhost.example/doc",
+    "https://example.org/doc%00",
+    "https://example..org/doc",
+    "https://-bad.example.org/doc",
+    "https://[bad%00]/doc",
+])
+def test_r5_percent_encoded_control_or_invalid_hosts_never_advance_answer_stop(sw, tmp_path, bad):
+    """R5-1：百分比編碼的控制字元（%00/%0A/%7F）、無效 UTF-8（%FF）與非法點分標籤一律拒絕，不湊滿第 2 份來源。"""
+    with pytest.raises(ValueError):
+        sw.check_source(bad)
+    with pytest.raises(ValueError):
+        sw.norm_source(bad)
+    lp = tmp_path / "led.json"
+    assert sw.main(["init", str(lp), "--question", "q", "--sub", "first", "--level", "L1", "--size", "small"]) == 0
+    led = sw.load(lp)
+    full_group(sw, led, "g1", ["a/b"], extra=("hn", "web-zh", "related"))
+    sw.note(led, "p1", "https://example.org/ok", "first")
+    full_group(sw, led, "g2", [], extra=("hn",))
+    full_group(sw, led, "g3", [])
+    sw.save(lp, led)
+    assert sw.main(["note", str(lp), "--pattern", "p1", "--source", bad, "--sub", "first"]) == 2
+    after = sw.load(lp)
+    assert sw.status(after)["sources"]["first"] == 1
+    assert not sw.status(after)["stop_answer"]
+
+
+def test_r5_reinit_rejects_question_change_or_subquestion_removal_without_force(sw, tmp_path):
+    """R5-2：既有帳本重跑 init 預設禁止改題目、移除尚未找齊來源的子問題或降為 L0；只調預算或追加子問題則放行。"""
+    lp = tmp_path / "led.json"
+    assert sw.main(["init", str(lp), "--question", "orig", "--sub", "first", "--sub", "second",
+                    "--level", "L2", "--size", "small"]) == 0
+    led = sw.load(lp)
+    full_group(sw, led, "g1", ["a/b"], extra=("hn", "web-zh", "related"))
+    sw.note(led, "p1", "https://example.org/1", "first")
+    sw.note(led, "p1", "https://docs.example.org/2", "first")
+    full_group(sw, led, "g2", [], extra=("hn",))
+    full_group(sw, led, "g3", [])
+    sw.save(lp, led)
+    assert not sw.status(sw.load(lp))["stop_answer"]
+
+    before = lp.read_bytes()
+    # 試圖改題目並刪掉尚未找齊來源的 second → exit 2，帳本位元組不變，stop_answer 仍為 False
+    assert sw.main(["init", str(lp), "--question", "replacement", "--sub", "first", "--budget", "7"]) == 2
+    assert lp.read_bytes() == before
+    # 試圖只刪掉 second → exit 2
+    assert sw.main(["init", str(lp), "--question", "orig", "--sub", "first"]) == 2
+    assert lp.read_bytes() == before
+    # 試圖降成 L0 繞過子問題 → exit 2
+    assert sw.main(["init", str(lp), "--level", "L0"]) == 2
+    assert lp.read_bytes() == before
+
+    # 合法調高預算（不重傳 --question 與 --level 也不洗掉既有設定）→ exit 0
+    assert sw.main(["init", str(lp), "--budget", "8"]) == 0
+    updated = sw.load(lp)
+    assert updated["question"] == "orig"
+    assert updated["subquestions"] == ["first", "second"]
+    assert updated["level"] == "L2"
+    assert updated["budget"] == 8
+    assert not sw.status(updated)["stop_answer"]
+
+    # 合法追加第三個子問題 → exit 0
+    assert sw.main(["init", str(lp), "--sub", "first", "--sub", "second", "--sub", "third"]) == 0
+    assert sw.load(lp)["subquestions"] == ["first", "second", "third"]
+
+    # 顯式帶 --force 才允許覆寫，且寫入 init_overrides 並列進 gaps
+    assert sw.main(["init", str(lp), "--question", "replacement", "--sub", "first", "--force"]) == 0
+    forced_led = sw.load(lp)
+    assert forced_led["question"] == "replacement"
+    assert forced_led["init_overrides"]
+    assert any("--force" in g for g in sw.status(forced_led)["gaps"])
+

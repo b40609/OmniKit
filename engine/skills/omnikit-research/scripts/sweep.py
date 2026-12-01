@@ -45,6 +45,7 @@ import base64
 import contextlib
 import datetime as dt
 import hashlib
+import ipaddress
 import itertools
 import json
 import math
@@ -192,14 +193,22 @@ def _doc_query(query, host, path=""):
     return urllib.parse.urlencode(sorted(keep, key=lambda kv: kv[0]))
 
 
+def _bad_chars(text):
+    return any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs") for ch in text)
+
+
 def norm_source(s):
     """一手來源以「文件」計：去掉 # 錨點與追蹤參數（utm_*、fbclid、gclid、ref…），repo 檔案去掉行號（x.py:10、
     x.py:10-20、x.py#L10），同一份文件的兩個錨點只算 1 個；識別文件的查詢參數（?id=101 與 ?id=202）算兩份。
-    網址解析不了、少了斜線（https:/x）、主機名稱缺漏或含空白等非法字元（https://bad host/doc）丟 ValueError：
-    note 寫入前就擋掉，讀到舊帳本裡的列成缺口。主機名稱先百分比解碼再檢查（bad%20host、bad%host 不收），
+    網址解析不了、少了斜線（https:/x）、主機名稱缺漏或含空白／控制字元／非法百分比編碼（https://bad%00host.example/doc）
+    丟 ValueError：note 寫入前就擋掉，讀到舊帳本裡的列成缺口。主機名稱先以 strict 百分比解碼再檢查控制字元與點分標籤，
     並統一成小寫、去掉尾端的點、預設連接埠與帳密（ex%61mple.org、example.org.、example.org:443 都是 example.org），
-    免得同一份文件換個寫法就多算一份（2026-12-01 第四輪複審）。單斜線 file:/x 換成 file:///x。"""
+    免得同一份文件換個寫法就多算一份（2026-12-01 第四、五輪複審）。單斜線 file:/x 換成 file:///x。"""
     s = (s or "").strip()
+    if not s or any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs") for ch in s):
+        raise ValueError("來源含空字串或控制字元")
+    if "%00" in s.lower():
+        raise ValueError("來源含空位元組 %00")
     if FILE_ONE_SLASH.match(s):
         s = "file:///" + s[len("file:/"):]
     if BROKEN_SCHEME.match(s) and not URL_SCHEME.match(s):
@@ -211,10 +220,20 @@ def norm_source(s):
         port = u.port   # 連接埠不是數字也丟 ValueError
         scheme = u.scheme.lower()
         raw_host = u.hostname or ""
+        try:
+            host_decoded = urllib.parse.unquote(raw_host, errors="strict")
+        except UnicodeDecodeError:
+            raise ValueError("主機名稱含無效百分比編碼") from None
         ipv6 = ":" in raw_host and "[" in u.netloc
-        host = urllib.parse.unquote(raw_host).lower().rstrip(".")
-        if scheme != "file" and not (ipv6 or HOST_OK.fullmatch(host)):
-            raise ValueError("主機名稱缺漏或含非法字元")
+        host = host_decoded.lower().rstrip(".")
+        if scheme != "file":
+            if ipv6:
+                if not host or _bad_chars(host):
+                    raise ValueError("IPv6 主機名稱缺漏或含非法字元")
+                ipaddress.ip_address(host.split("%", 1)[0])
+            elif (not host or _bad_chars(host) or raw_host.startswith(".") or not HOST_OK.fullmatch(host)
+                  or any(not lbl or lbl.startswith("-") or lbl.endswith("-") for lbl in host.split("."))):
+                raise ValueError("主機名稱缺漏或含非法字元")
         netloc = f"[{host}]" if ipv6 else host
         if port is not None and port != DEFAULT_PORTS.get(scheme):
             netloc += f":{port}"
@@ -482,37 +501,79 @@ def budget_of(ledger):
     return b if isinstance(b, int) and b > 0 else MAX_GROUPS
 
 
-def init_ledger(ledger, question, criteria=None, subs=(), level="L1", size="medium", budget=None, kinds=(),
-                min_stars=1000):
-    """寫入（或改）帳本的題目設定；已記的組、模式、星數都保留。min_stars 存進帳本，之後 status、add、note
-    不給 --min-stars 也照它算 ★ 停法（2026-11-30 L1 實跑：只跑不帶門檻的 status，★ 停法第 8 組就成立卻多跑 1 組）。
-    回傳警告清單。"""
-    if level not in LEVELS:
-        raise ValueError(f"級別要是 {LEVELS} 之一：{level}")
-    if size not in SIZES:
-        raise ValueError(f"題目大小要是 {SIZES} 之一：{size}")
+def init_ledger(ledger, question=None, criteria=None, subs=(), level=None, size=None, budget=None, kinds=(),
+                min_stars=None, *, force=False):
+    """寫入（或擴充）帳本設定；已記的組、模式、星數都保留。預設拒絕覆寫既有題目、移除既有子問題或將 L1／L2 降為 L0
+    （2026-12-01 第五輪複審：避免重跑 init 刪掉尚未找齊來源的子問題讓 stop_answer 提早成立）；刻意重設須顯式帶 force=True
+    （CLI 為 --force），帳本與報告會留下記錄。回傳警告清單。"""
+    old_q = ledger.get("question")
+    q = old_q if question is None else (question or "").strip()
+    if not q:
+        raise ValueError("--question 不能空白")
+    eff_level = (ledger.get("level") or "L1") if level is None else level
+    eff_size = (ledger.get("size") or "medium") if size is None else size
+    eff_min_stars = ledger.get("min_stars", 1000) if min_stars is None else min_stars
+    if eff_level not in LEVELS:
+        raise ValueError(f"級別要是 {LEVELS} 之一：{eff_level}")
+    if eff_size not in SIZES:
+        raise ValueError(f"題目大小要是 {SIZES} 之一：{eff_size}")
     bad = [k for k in kinds if k not in KIND_CHANNELS]
     if bad:
         raise ValueError(f"題目類型要是 {KINDS} 之一：{', '.join(bad)}")
     if budget is not None and (isinstance(budget, bool) or not isinstance(budget, int) or budget < 1):
         raise ValueError(f"--budget 要是正整數：{budget}")
+    if isinstance(eff_min_stars, bool) or not isinstance(eff_min_stars, int) or eff_min_stars < 0:
+        raise ValueError(f"--min-stars 要是非負整數：{eff_min_stars}")
+
+    old_subs = list(ledger.get("subquestions") or [])
+    pattern_subs = [p.get("sub") for p in ledger.get("patterns", []) if p.get("sub")]
+    protected_subs = list(dict.fromkeys([*old_subs, *pattern_subs]))
+    has_subs_arg = bool(subs)
+    new_subs = list(dict.fromkeys(s.strip() for s in subs if s and s.strip())) if has_subs_arg else None
+    old_level = ledger.get("level")
+
+    changed_q = bool(old_q and q != old_q)
+    removed_subs = [s for s in protected_subs if s not in new_subs] if has_subs_arg else []
+    downgraded_l0 = bool(old_level in ("L1", "L2") and eff_level == "L0")
+    if (changed_q or removed_subs or downgraded_l0) and not force:
+        reasons = []
+        if changed_q:
+            reasons.append(f"題目已設為「{old_q}」，不能改成「{q}」")
+        if removed_subs:
+            reasons.append("不能移除既有子問題：" + "、".join(removed_subs))
+        if downgraded_l0:
+            reasons.append(f"級別已設為 {old_level}，不能降為 L0 跳過子問題停法")
+        raise ValueError("重跑 init 拒絕縮減或改題（" + "；".join(reasons) + "）；新題目請換新帳本檔，刻意重設加 --force")
+
     warns = []
-    ledger["question"] = question
+    if changed_q or removed_subs or downgraded_l0:
+        ledger.setdefault("init_overrides", []).append({
+            "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+            **({"old_question": old_q, "new_question": q} if changed_q else {}),
+            **({"removed_subs": removed_subs} if removed_subs else {}),
+            **({"old_level": old_level, "new_level": eff_level} if downgraded_l0 else {}),
+        })
+        if removed_subs:
+            warns.append("已強制移除子問題（報告將列缺口提醒）：" + "、".join(removed_subs))
+        if changed_q:
+            warns.append(f"已強制改動題目（原為「{old_q}」）")
+        if downgraded_l0:
+            warns.append(f"已強制將級別由 {old_level} 降為 L0")
+
+    ledger["question"] = q
     if criteria is not None:
         ledger["criteria"] = criteria
-    if subs:
-        old = {p.get("sub") for p in ledger.get("patterns", [])}
-        ledger["subquestions"] = list(dict.fromkeys(s.strip() for s in subs if s.strip()))
-        gone = sorted(s for s in old if s and s not in ledger["subquestions"])
-        if gone:
-            warns.append("這些子問題已經有模式、但新設定沒有：" + "、".join(gone))
+    if has_subs_arg:
+        ledger["subquestions"] = new_subs
     ledger.setdefault("subquestions", [])
-    if level != "L0" and not ledger["subquestions"]:
+    if eff_level != "L0" and not ledger["subquestions"]:
         warns.append("L1、L2 要用 --sub 寫 2 到 5 個子問題，答案停法才算得出來")
-    ledger["level"], ledger["size"] = level, size
-    ledger["budget"] = budget or BUDGETS[level][size]
-    ledger["kinds"] = list(dict.fromkeys(kinds)) or ["general"]
-    ledger["min_stars"] = min_stars
+    keep_budget = (budget is None and level is None and size is None
+                   and isinstance(ledger.get("budget"), int) and ledger["budget"] > 0)
+    ledger["level"], ledger["size"] = eff_level, eff_size
+    ledger["budget"] = budget if budget is not None else (ledger["budget"] if keep_budget else BUDGETS[eff_level][eff_size])
+    ledger["kinds"] = list(dict.fromkeys(kinds)) if kinds else (list(ledger.get("kinds") or []) or ["general"])
+    ledger["min_stars"] = eff_min_stars
     ledger.setdefault("patterns", [])
     ledger.setdefault("groups", [])
     return warns
@@ -734,6 +795,8 @@ def status(ledger, min_stars=None):
     forced = ledger.get("over_budget_runs") or []
     if forced:
         gaps.append("預算到了還硬跑（--over-budget）的組：" + "、".join(dict.fromkeys(f["group"] for f in forced)))
+    if ledger.get("init_overrides"):
+        gaps.append("曾以 --force 覆寫題目、刪減子問題或降級")
     lost = [r.get("group") for r in ledger.get("reclaimed_slots") or [] if r.get("group") not in have]
     if lost:
         gaps.append("channels 中途被強制結束、沒記進帳本的組（名額已收回，要的話重查）：" + "、".join(dict.fromkeys(lost)))
@@ -1540,14 +1603,15 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     i = sub.add_parser("init")
     i.add_argument("ledger")
-    i.add_argument("--question", required=True)
+    i.add_argument("--question", help="要回答的問題（新帳本必填；既有帳本調預算或追加子問題時可省略沿用）")
     i.add_argument("--criteria")
-    i.add_argument("--sub", action="append", default=[], help="子問題，2 到 5 個")
-    i.add_argument("--level", default="L1", choices=LEVELS)
-    i.add_argument("--size", default="medium", choices=SIZES)
+    i.add_argument("--sub", action="append", default=[], help="子問題，2 到 5 個（重跑時只能保留或追加）")
+    i.add_argument("--level", default=None, choices=LEVELS)
+    i.add_argument("--size", default=None, choices=SIZES)
     i.add_argument("--budget", type=positive_int, help="組數預算（正整數）；不給就照級別與題目大小")
     i.add_argument("--kind", action="append", default=[], choices=KINDS)
-    i.add_argument("--min-stars", type=int, default=1000, help="★ 停法的門檻，存進帳本（預設 1000）")
+    i.add_argument("--min-stars", type=int, default=None, help="★ 停法的門檻，存進帳本（新帳本預設 1000）")
+    i.add_argument("--force", action="store_true", help="允許覆寫既有題目、移除既有子問題或降為 L0（帳本與報告會留紀錄）")
     c = sub.add_parser("channels")
     c.add_argument("keyword")
     c.add_argument("--ledger", help="L0 快查可以不給；給了才記帳本、寫原始列、跨組去重")
@@ -1601,11 +1665,15 @@ def main(argv=None):
                           file=sys.stderr)
                     return 2
     if args.cmd == "init":
+        p_led = Path(args.ledger)
+        before_bytes = p_led.read_bytes() if p_led.exists() else None
         try:
             with locked_ledger(args.ledger) as ledger:
                 warns = init_ledger(ledger, args.question, args.criteria, args.sub, args.level, args.size,
-                                    args.budget, args.kind, args.min_stars)
+                                    args.budget, args.kind, args.min_stars, force=args.force)
         except ValueError as e:
+            if before_bytes is None and p_led.exists():
+                p_led.unlink(missing_ok=True)
             print(e, file=sys.stderr)
             return 2
         print(f"帳本 {args.ledger}：{ledger['level']}，預算 {ledger['budget']} 組，題目類型 {'、'.join(ledger['kinds'])}；"
