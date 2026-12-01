@@ -193,17 +193,28 @@ def _doc_query(query, host, path=""):
     return urllib.parse.urlencode(sorted(keep, key=lambda kv: kv[0]))
 
 
+PCT_BAD = re.compile(r"%(?![0-9A-Fa-f]{2})")
+ZONE_OK = re.compile(r"[A-Za-z0-9._-]+")
+
+
 def _bad_chars(text):
     return any(ch.isspace() or unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs") for ch in text)
+
+
+def _check_domain_host(raw_decoded):
+    host = raw_decoded[:-1] if raw_decoded.endswith(".") else raw_decoded
+    if (not host or _bad_chars(host) or raw_decoded.startswith(".") or not HOST_OK.fullmatch(host)
+            or any(not lbl or lbl.startswith("-") or lbl.endswith("-") for lbl in host.split("."))):
+        raise ValueError("主機名稱缺漏或含非法字元")
+    return host.lower()
 
 
 def norm_source(s):
     """一手來源以「文件」計：去掉 # 錨點與追蹤參數（utm_*、fbclid、gclid、ref…），repo 檔案去掉行號（x.py:10、
     x.py:10-20、x.py#L10），同一份文件的兩個錨點只算 1 個；識別文件的查詢參數（?id=101 與 ?id=202）算兩份。
-    網址解析不了、少了斜線（https:/x）、主機名稱缺漏或含空白／控制字元／非法百分比編碼（https://bad%00host.example/doc）
-    丟 ValueError：note 寫入前就擋掉，讀到舊帳本裡的列成缺口。主機名稱先以 strict 百分比解碼再檢查控制字元與點分標籤，
-    並統一成小寫、去掉尾端的點、預設連接埠與帳密（ex%61mple.org、example.org.、example.org:443 都是 example.org），
-    免得同一份文件換個寫法就多算一份（2026-12-01 第四、五輪複審）。單斜線 file:/x 換成 file:///x。"""
+    網址解析不了、少了斜線（https:/x）、含不完整 % 序列、主機名稱缺漏或含空白／控制字元／雙尾點（example.org..）
+    丟 ValueError：note 寫入前就擋掉，讀到舊帳本裡的列成缺口。IPv6 正規化為壓縮標準形（[::1] 與 [0:0:0:0:0:0:0:1]
+    算同一份），file://localhost/x 與 file:///x 算同一份（2026-12-01 第四至六輪複審）。"""
     s = (s or "").strip()
     if not s or any(unicodedata.category(ch) in ("Cc", "Cf", "Zl", "Zp", "Cs") for ch in s):
         raise ValueError("來源含空字串或控制字元")
@@ -220,20 +231,34 @@ def norm_source(s):
         port = u.port   # 連接埠不是數字也丟 ValueError
         scheme = u.scheme.lower()
         raw_host = u.hostname or ""
+        if PCT_BAD.search(u.netloc):
+            raise ValueError("網址主機段含無效百分比編碼")
         try:
             host_decoded = urllib.parse.unquote(raw_host, errors="strict")
         except UnicodeDecodeError:
             raise ValueError("主機名稱含無效百分比編碼") from None
         ipv6 = ":" in raw_host and "[" in u.netloc
-        host = host_decoded.lower().rstrip(".")
-        if scheme != "file":
-            if ipv6:
-                if not host or _bad_chars(host):
-                    raise ValueError("IPv6 主機名稱缺漏或含非法字元")
-                ipaddress.ip_address(host.split("%", 1)[0])
-            elif (not host or _bad_chars(host) or raw_host.startswith(".") or not HOST_OK.fullmatch(host)
-                  or any(not lbl or lbl.startswith("-") or lbl.endswith("-") for lbl in host.split("."))):
-                raise ValueError("主機名稱缺漏或含非法字元")
+        if scheme == "file":
+            if not raw_host:
+                host = ""
+            elif ipv6:
+                raise ValueError("file 網址不支援 IPv6 主機")
+            else:
+                checked = _check_domain_host(host_decoded)
+                host = "" if checked == "localhost" else checked
+        elif ipv6:
+            if not host_decoded or _bad_chars(host_decoded):
+                raise ValueError("IPv6 主機名稱缺漏或含非法字元")
+            addr_part, sep, zone = host_decoded.partition("%")
+            canon_ip = str(ipaddress.IPv6Address(addr_part))
+            if sep:
+                if not zone or not ZONE_OK.fullmatch(zone):
+                    raise ValueError("IPv6 zone id 不合法")
+                host = f"{canon_ip}%{zone.lower()}"
+            else:
+                host = canon_ip
+        else:
+            host = _check_domain_host(host_decoded)
         netloc = f"[{host}]" if ipv6 else host
         if port is not None and port != DEFAULT_PORTS.get(scheme):
             netloc += f":{port}"
@@ -526,7 +551,10 @@ def init_ledger(ledger, question=None, criteria=None, subs=(), level=None, size=
         raise ValueError(f"--min-stars 要是非負整數：{eff_min_stars}")
 
     old_subs = list(ledger.get("subquestions") or [])
-    pattern_subs = [p.get("sub") for p in ledger.get("patterns", []) if p.get("sub")]
+    force_removed = {s for ov in (ledger.get("init_overrides") or []) if isinstance(ov, dict)
+                     for s in (ov.get("removed_subs") or []) if s not in old_subs}
+    pattern_subs = [p.get("sub") for p in ledger.get("patterns", [])
+                    if p.get("sub") and p.get("sub") not in force_removed]
     protected_subs = list(dict.fromkeys([*old_subs, *pattern_subs]))
     has_subs_arg = bool(subs)
     new_subs = list(dict.fromkeys(s.strip() for s in subs if s and s.strip())) if has_subs_arg else None
@@ -1665,15 +1693,11 @@ def main(argv=None):
                           file=sys.stderr)
                     return 2
     if args.cmd == "init":
-        p_led = Path(args.ledger)
-        before_bytes = p_led.read_bytes() if p_led.exists() else None
         try:
             with locked_ledger(args.ledger) as ledger:
                 warns = init_ledger(ledger, args.question, args.criteria, args.sub, args.level, args.size,
                                     args.budget, args.kind, args.min_stars, force=args.force)
         except ValueError as e:
-            if before_bytes is None and p_led.exists():
-                p_led.unlink(missing_ok=True)
             print(e, file=sys.stderr)
             return 2
         print(f"帳本 {args.ledger}：{ledger['level']}，預算 {ledger['budget']} 組，題目類型 {'、'.join(ledger['kinds'])}；"
