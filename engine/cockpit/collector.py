@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 14  # v14 起補齊 POSIX 分隔符後絕對路徑（,/;/<br>/括號）、統一 .done 停點消滅斜線預掃與 md title 平方退化，並封鎖中段硬停緊貼尾段外洩
+TAG_CACHE_VERSION = 15  # v15 起硬停吞尾改判硬停前是否緊接 .done，封殺前段含 .done.bak 或早期 .done 繞過吞尾之 fail-open
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1695,25 +1695,27 @@ def _scan_bare_paths(
                 ):
                     break
             j += 1
-        if hard_stopped_ch and hard_stopped_ch not in "\r\n" and ".done" not in line[span_start:j].lower():
-            # 路徑中段硬停且前面尚無 .done：一併吞除緊黏後方的非空白尾段（遇空白／換行／外層閉括號／新起點即停）並判無效，
-            # 杜絕 <R>\M1 驗收，final.done 偷切尾段，同時保護「見 <R>\docs，另外 ok.done」
-            j += 1
-            while j < n and not line[j].isspace() and line[j] not in "\r\n":
-                if _match_bare_start(line, j, uri_starts) is not None:
-                    break
-                if line[j] in _BRACKET_CLOSE_TO_OPEN and open_before[_BRACKET_CLOSE_TO_OPEN[line[j]]] > 0:
-                    break
-                j += 1
-            kind = "invalid"
+        span_end = j
         if kind == "valid":
-            span = line[span_start:j]
+            span = line[span_start:span_end]
             pos = span.lower().rfind(".done")
             if pos != -1:
                 end_pos = pos + 5
                 tail = span[end_pos:]
                 if not tail or tail[0].isspace():
                     on_valid(span[:end_pos])
+        if hard_stopped_ch and hard_stopped_ch not in "\r\n":
+            ended_at_done = span_end >= span_start + 5 and line[span_end - 5 : span_end].lower() == ".done"
+            if not ended_at_done:
+                # 路徑中段硬停且硬停點前未緊接 .done：一併吞除緊黏後方的非空白尾段（遇空白／換行／外層閉括號／新起點即停），
+                # 杜絕 <R>\M1 驗收，final.done、<R>\x.done.bak\M1，final.done 與 <R>\missing.done 說明 M1，final.done 外洩
+                j += 1
+                while j < n and not line[j].isspace() and line[j] not in "\r\n":
+                    if _match_bare_start(line, j, uri_starts) is not None:
+                        break
+                    if line[j] in _BRACKET_CLOSE_TO_OPEN and open_before[_BRACKET_CLOSE_TO_OPEN[line[j]]] > 0:
+                        break
+                    j += 1
         out.append(" ")
         i = j
         word_start = i
