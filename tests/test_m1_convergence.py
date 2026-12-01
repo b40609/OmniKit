@@ -1233,3 +1233,46 @@ def test_r3_p2_doctor_offline_disabled_plugin_and_fallback_hook_priority(tmp_pat
     }), encoding="utf-8")
     rows_fb = doctor.check_warroom(state, claude_dirs=[cdir])
     assert next(r for r in rows_fb if "warroom_hook.py" in r["item"])["status"] == doctor.OK
+
+
+def test_r4_p1_branch_named_like_sha_not_treated_as_commit(short_tmp: Path):
+    """R4 P1：建立名為 deadbee 的分支後，不得把分支名誤認為提交物件雜湊；僅真實唯一的 commit SHA（短／長）才通過。"""
+    import kit
+
+    state = short_tmp / "st"
+    repo = _project(state, short_tmp, "BrProj")
+    subprocess.run(["git", "-C", str(repo), "branch", "deadbee"], check=True, capture_output=True)
+    short_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "--short", "HEAD"],
+                               capture_output=True, text=True, check=True).stdout.strip()
+    full_sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
+                              capture_output=True, text=True, check=True).stdout.strip()
+    assert collector._git_commit_exists(repo, "deadbee") is False
+    assert collector._git_commit_exists(repo, short_sha) is True
+    assert collector._git_commit_exists(repo, full_sha) is True
+
+    done_file = repo / "r4.done"
+    done_file.write_text("ok\n", encoding="utf-8")
+    log_path = state / "dispatch" / "log.jsonl"
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    log_path.write_text(json.dumps({"ts": iso(NOW - timedelta(minutes=2)), "project": "BrProj",
+                                    "instance": "claudeAgent", "thread_id": "t-br"}) + "\n", encoding="utf-8")
+    raw = [_thread("t-br", "completed", openPullRequestCount=0)]
+
+    # 1. probe_t3_threads 遇到 commit deadbee（雖有同名分支）必判 deliverable_hint=False
+    ov = collector.collect_overview(
+        state, now=NOW, default_repo_root=None,
+        t3_runner=lambda _p: raw,
+        t3_show_runner=lambda _t: f"【完成待收尾】commit deadbee，{done_file.name}",
+    )
+    assert ov["projects"][0]["t3"]["threads"][0]["deliverable_hint"] is False
+    assert ov["gc_proposals"][0]["artifacts"]["deliverable"] is False
+    assert ov["gc_proposals"][0]["artifacts_verified"] is False
+
+    # 2. 既有快照若強塞 deliverable_ref='commit:deadbee'，kit next 重驗亦必翻 False
+    ov["gc_proposals"][0]["deliverable_ref"] = "commit:deadbee"
+    ov["gc_proposals"][0]["artifacts"]["deliverable"] = True
+    ov["gc_proposals"][0]["artifacts_verified"] = True
+    collector.write_snapshot(state, ov)
+    v = kit.next_view(state)
+    assert v["gc_proposals"][0]["artifacts"]["deliverable"] is False
+    assert v["gc_proposals"][0]["artifacts_verified"] is False
