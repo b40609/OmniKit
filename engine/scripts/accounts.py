@@ -168,8 +168,8 @@ def registry(t3, mine, terms, now=None):
             r["problems"].append(f"access_ends 要是 ISO 8601 時刻（例如 2026-11-28T00:00:00+08:00）：{spec.get('access_ends')}")
         if t3 is not None and live is None:
             r["problems"].append("T3 裡沒有這個實例（登記了但沒接上，或改名了）")
-        if live is not None and iid not in reg:
-            r["problems"].append("profile 沒登記：預設只給手動（manual_only）")
+        # T3 裡有、但 profile 沒寫進 dispatch.md 的實例預設為 manual_only（registered=False），
+        # 不當作問題：純手動備用帳號在 T3 登入即可用，不必為了消警告手改 dispatch.md。
         if live is not None and not live.get("enabled", True):
             r["problems"].append("T3 裡停用")
         if scope not in SCOPES:
@@ -602,7 +602,7 @@ def selftest():
     assert not r2["ag_main"]["auto"][0] and "tos_ack" in r2["ag_main"]["auto"][1]
     r3 = by_id(registry(None, mine, terms))  # 這台沒有 T3（CI、只用 Claude Code 的人）：照 profile 判斷
     assert r3["ag_main"]["auto"][0] and r3["ag_main"]["in_t3"] is None and not r3["ag_main"]["problems"]
-    assert "profile 沒登記" in " ".join(r2["ag_spare"]["problems"])
+    assert not r2["ag_spare"]["registered"] and r2["ag_spare"]["usage_scope"] == "manual_only" and not r2["ag_spare"]["problems"]
     # 單價表的過濾
     rates = {"gemini-3.8-flash": [("github_copilot/gemini-3.8-flash", "gemini-4-hydrogen", None)],
              "gpt-oss-120b": [("azure_ai/gpt-oss-120b", "gpt-6.1-terra", "2027-09-15")],
