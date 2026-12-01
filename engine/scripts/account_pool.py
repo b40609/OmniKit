@@ -908,6 +908,7 @@ def t3_cache_usage_limits(path):
     if i < len(text) and text[i] == "}":
         return None
     dec = json.JSONDecoder()
+    found, have = None, False
     while True:
         if i >= len(text) or text[i] != '"':
             raise CacheFormatError("快取的鍵不是字串")
@@ -920,18 +921,23 @@ def t3_cache_usage_limits(path):
         if is_usage:
             bad = False
             try:
-                value, _ = dec.raw_decode(text, i)
+                found, end = dec.raw_decode(text, i)
             except ValueError:
                 bad = True  # 不在 except 區塊裡丟新的例外，免得 __context__ 留著帶整份檔案的 JSONDecodeError
             if bad:
                 raise CacheFormatError("快取的 usageLimits 不是合法的 JSON")
-            return value
-        i = _skip_ws(text, _skip_json_value(text, i))
+            have = True  # 重複的鍵跟 json.loads 一樣取最後一個
+            i = _skip_ws(text, end)
+        else:
+            i = _skip_ws(text, _skip_json_value(text, i))
         if i < len(text) and text[i] == ",":
             i = _skip_ws(text, i + 1)
             continue
         if i < len(text) and text[i] == "}":
-            return None
+            # 整份要是完整的 JSON 才採信（2026-12-01 PR #30 複審 P2：截斷或尾端多東西的快取不能當有效額度快照）
+            if _skip_ws(text, i + 1) != len(text):
+                raise CacheFormatError("快取的頂層物件後面還有多餘內容")
+            return found if have else None
         raise CacheFormatError("快取的頂層物件格式不對")
 
 

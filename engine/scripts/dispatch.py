@@ -1737,25 +1737,55 @@ def record_family(p, pol=None):
     return class_family({"model": p.get("judged_model") or p.get("model") or cls.get("model"), "driver": cls.get("driver")})
 
 
+def record_time(p):
+    """紀錄的 ts 轉成有時區的 datetime；沒有或讀不懂回 None（沒時區的當 UTC）。"""
+    try:
+        dt = datetime.fromisoformat(str(p.get("ts") or ""))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
 def linked_cross_reviews(projected, pol=None, exclude_trial=None):
-    """以 work_id 連結的審查結論：work_id → [(審查者家族, subject_pass)]，只收實地（origin=field）、有被審物結論的
-    reviewer／judge 紀錄。是不是跨家由呼叫端對照被審那筆的家族判斷（同家或實驗審查不算真缺陷證據）。"""
-    out = {}
+    """以 work_id 連結的審查結論：work_id → [(審查者家族, subject_pass, 審查時間)]，只收實地（origin=field）、
+    有被審物結論的 reviewer／judge 紀錄。另在 None 鍵下（work_id 不會是 None）記每個 work_id 所有實地產出（非審查角色）的時間，
+    讓呼叫端只把審查配給它審的那一版（2026-12-01 PR #30 複審 P1：審查時間早於產出、或之後又有新一版產出，都不算）。
+    是不是跨家由呼叫端對照被審那筆的家族判斷（同家或實驗審查不算真缺陷證據）。"""
+    out, versions = {}, {}
     for p in projected:
-        if (p.get("role") in ("reviewer", "judge") and p.get("work_id") and p.get("subject_pass") is not None
-                and p.get("origin") == "field" and (exclude_trial is None or p.get("effort_trial") != exclude_trial)):
-            out.setdefault(p["work_id"], []).append((record_family(p, pol), p["subject_pass"]))
+        if not p.get("work_id") or p.get("origin") != "field":
+            continue
+        if p.get("role") in ("reviewer", "judge"):
+            if p.get("subject_pass") is not None and (exclude_trial is None or p.get("effort_trial") != exclude_trial):
+                out.setdefault(p["work_id"], []).append((record_family(p, pol), p["subject_pass"], record_time(p)))
+        else:
+            t = record_time(p)
+            if t is not None:
+                versions.setdefault(p["work_id"], []).append(t)
+    out[None] = {k: sorted(v) for k, v in versions.items()}
     return out
 
 
+def reviews_of_version(p, reviews):
+    """p 這一版產出的審查結論清單 [(家族, subject_pass)]：審查時間在 p 之後（含同一刻），而且中間沒有同 work_id 的新一版。
+    p 或審查沒有可讀的時間就不配（寧可少算已審，也不把別版的審查算進來）。"""
+    wid = p.get("work_id")
+    start = record_time(p)
+    if not wid or start is None:
+        return []
+    later = [v for v in (reviews.get(None) or {}).get(wid, ()) if v > start]
+    end = later[0] if later else None
+    return [(f, ok) for f, ok, t in reviews.get(wid) or () if t is not None and t >= start and (end is None or t < end)]
+
+
 def defect_evidence(rows, reviews, pol=None):
-    """跨家審查確認的真缺陷：每筆被審物看 review_findings（審查確認的 P0／P1 數）或同 work_id 的實地跨家審查；
-    回 (已審筆數, 有真缺陷的筆數)。"""
+    """跨家審查確認的真缺陷：每筆被審物看 review_findings（審查確認的 P0／P1 數）或審這一版的實地跨家審查
+    （reviews_of_version）；回 (已審筆數, 有真缺陷的筆數)。"""
     reviewed, defects = 0, 0
     for p in rows:
         rf = p.get("review_findings")
         fam = record_family(p, pol)
-        linked = [ok for f, ok in (reviews.get(p.get("work_id")) or []) if f != fam] if p.get("work_id") else []
+        linked = [ok for f, ok in reviews_of_version(p, reviews) if f != fam]
         if rf is None and not linked:
             continue
         reviewed += 1
@@ -1836,19 +1866,38 @@ def effort_trial_stats(name, tr, projected, pol=None):
              "raw_trial_rate": a["first_pass_rate"], "wilson_ci": a["wilson_ci"]}]
 
 
-def trial_sample_ok(pol, name, r):
+def dedupe_samples(rows, by_work=True):
+    """試行樣本去重（2026-12-01 PR #30 複審 P1：同一筆紀錄重放 20 次不能湊滿門檻）：照時間排，
+    by_work 時每個 work_id 只留最早一筆；沒有 work_id 的只去掉內容完全相同的重複紀錄。"""
+    seen, out = set(), []
+    for p in sorted(rows, key=lambda p: str(p.get("ts") or "")):
+        wid = p.get("work_id") if by_work else None
+        key = ("w", wid) if wid else ("r", json.dumps(p, sort_keys=True, ensure_ascii=False, default=str))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
+def trial_sample_ok(pol, name, r, check_model=True):
     """require_tag 的試行（gpt-shadow）只收這種紀錄：帶這個試行標記（brief → pending → log 帶入，或 log --trial）、
     那一級有同類別、同檔位、標這個試行而且接這個任務的路由選項、角色跟路由角色一樣（verify 是 reviewer，其他是 author）、
-    實際模型（judged_model）就是這個類別的模型。試行外的紀錄（沒標記、檔位或角色不對、中途換模型）一律不算。"""
+    實際模型（judged_model）就是這個類別的模型。試行外的紀錄（沒標記、檔位或角色不對、中途換模型）一律不算。
+    check_model=False 給額度統計用：撞額度後換手、judged_model 改掉的派送仍算，但路由、檔位、角色照樣要對得上。"""
     if r.get("trial") != name:
         return False
     lv = (pol.get("levels") or {}).get(r.get("level")) or {}
     th = r.get("judged_thinking") or r.get("thinking")
+    if not check_model:
+        th = r.get("thinking") or th
     if not any(o.get("trial") == name and o.get("class") == r.get("class") and o.get("thinking") == th
                and (not o.get("tasks") or r.get("task") in o["tasks"]) for o in lv.get("route") or []):
         return False
     if r.get("role") != ("reviewer" if r.get("task") == "verify" else "author"):
         return False
+    if not check_model:
+        return True
     model = ((pol.get("model_classes") or {}).get(r.get("class")) or {}).get("model")
     return (r.get("judged_model") or r.get("model")) == model
 
@@ -1957,8 +2006,10 @@ def stats(pol, rows, annotations=None):
             return not tagged_only or trial_sample_ok(pol, name, r)
         clean_mine = [p for p in clean_field if p.get("class") in tcls and in_trial(p)]
         raw_mine = [r for r in judged if r.get("class") in tcls and in_trial(r)]
-        # 額度證據看這個試行標記的所有實地派送（撞額度後換手給別的類別、judged_model 改掉的也算，所以不套 in_trial）
-        quota_rows = [p for p in projected if p.get("origin") == "field" and p.get("class") in tcls and p.get("trial") == name]
+        # 額度證據看這個試行標記、而且派送時路由、檔位、角色對得上的實地派送（撞額度後換手給別的類別、judged_model
+        # 改掉的也算，所以不比對實際模型；試行外檔位帶標記也不算，2026-12-01 PR #30 複審 P2）
+        quota_rows = dedupe_samples([p for p in projected if p.get("origin") == "field" and p.get("class") in tcls
+                                     and trial_sample_ok(pol, name, p, check_model=False)], by_work=False)
         reviews = linked_cross_reviews(projected, pol) if tagged_only else {}
         keys = sorted({(p.get("level"),) + tuple(p.get(g) for g in group_by) for p in (clean_mine or raw_mine)}, key=str)
         per = []
@@ -1971,10 +2022,13 @@ def stats(pol, rows, annotations=None):
             def mine_cls(r, sub=sub):
                 return "class" not in sub or r.get("class") == sub["class"]
             label = sub.get("class") or label_all
+            # 樣本去重：每個 work_id 只算最早一筆、完全相同的重複紀錄只算一筆（require_tag 的試行與基準都套）
             a = [p for p in clean_mine if match(p) and mine_cls(p)]
             b = [p for p in clean_field if p.get("class") == tr["baseline"] and match(p)]
             raw_a = [r for r in raw_mine if match(r) and mine_cls(r)]
             raw_b = [r for r in judged if r.get("class") == tr["baseline"] and match(r)]
+            if tagged_only:
+                a, b, raw_a, raw_b = (dedupe_samples(x) for x in (a, b, raw_a, raw_b))
             ok_a = sum(1 for p in a if p.get("model_ok") is True)
             ok_b = sum(1 for p in b if p.get("model_ok") is True)
             ra = (ok_a / len(a)) if a else None
@@ -2972,6 +3026,17 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
             wk = f" --work {b['work_id']}" if b.get("work_id") else ""
             add(f"log：{runner} log --task {b['task']} --class {active['class']} --thinking {active['thinking']}{where}{role_flag}"
                 f"{et}{tr}{wk} {verdict}")
+        # 備援帶試行標記時另印改用備援的記法（2026-12-01 PR #30 複審 P2：不然改用 GPT 備援的紀錄會掉 --trial）
+        bk = None if is_review_target else b.get("backup")
+        if bk and (bk.get("trial") or bk.get("effort_trial")):
+            where = "" if bk["channel"] == "native" else f" --channel {bk['channel']} --instance {bk['instance']}"
+            role_flag = " --role reviewer" if b["task"] == "verify" else ""
+            et = f" --effort-trial {bk['effort_trial']}" if bk.get("effort_trial") else ""
+            tr = f" --trial {bk['trial']}" if bk.get("trial") else ""
+            wk = f" --work {b['work_id']}" if b.get("work_id") and not b.get("brief_id") else ""
+            head = f"log --from-brief {b['brief_id']}" if b.get("brief_id") else f"log --task {b['task']}"
+            add(f"改用備援時 log：{runner} {head} --class {bk['class']} --thinking {bk['thinking']}{where}{role_flag}"
+                f"{et}{tr}{wk} {verdict}")
 
     def render(keep):
         return "\n".join(text for i, (_, text) in enumerate(rows) if i in keep)
@@ -3033,6 +3098,10 @@ def write_pending(state, b, now=None):
         doc["trial"] = picked["trial"]
     if b.get("work_id"):
         doc["work_id"] = b["work_id"]
+    bk = b.get("backup") if route_target == "primary" else None
+    if bk and bk.get("class"):  # 改用備援時 log --from-brief 對得上備援才沿用它的試行標記（PR #30 複審 P2）
+        doc["backup"] = {k: bk[k] for k in ("class", "model", "thinking", "channel", "instance", "trial", "effort_trial")
+                         if bk.get(k)}
     pdir = pending_dir(state)
     pdir.mkdir(parents=True, exist_ok=True)
     _prune_stale_pending(pdir, now)
@@ -3082,6 +3151,12 @@ def apply_pending(args, pending, pol=None, now=None):
     explicit_cls = getattr(args, "cls", None)
     explicit_channel = getattr(args, "channel", None)
     explicit_inst = getattr(args, "instance", None)
+    # 顯式改用 brief 印的備援（--class 等於 pending 的 backup.class）：備援的欄位與試行標記取代主路由的（PR #30 複審 P2）
+    bk = pending.get("backup") if isinstance(pending.get("backup"), dict) else None
+    if bk and explicit_cls and explicit_cls != pending.get("class") and explicit_cls == bk.get("class"):
+        pending = {**{k: v for k, v in pending.items() if k not in ("effort_trial", "trial")},
+                   **{k: bk[k] for k in ("class", "model", "thinking", "channel", "instance", "trial", "effort_trial")
+                      if isinstance(bk.get(k), str) and bk[k]}}
     pending_cls = pending.get("class")
     driver_changed = False
     if pol and explicit_cls and pending_cls and explicit_cls != pending_cls:
