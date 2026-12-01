@@ -838,24 +838,126 @@ def claude_instance_dirs(home=None, mine=None, t3_raw=None):
 
 WINDOW_KINDS = {"session": "five_hour", "weekly": "seven_day"}  # Codex 快取的視窗種類 → 跟 Claude 同形狀的鍵
 QUOTA_DRIVERS = ("claudeAgent", "codex")  # 用 T3 快取的 5 小時＋週額度、能依 weekly-first 排序的 driver
+T3_CACHE_MAX_BYTES = 4 * 1024 * 1024  # 供應商快取正常只有幾 KB；超過就不讀
+_JSON_WS = " \t\r\n"
+_USAGE_KEY_TOKEN = '"usageLimits"'
+
+
+class CacheFormatError(ValueError):
+    """T3 快取格式不對。訊息固定、不含檔案內容（auth 區塊不能經由例外帶出去）。"""
+
+
+def _skip_ws(text, i):
+    while i < len(text) and text[i] in _JSON_WS:
+        i += 1
+    return i
+
+
+def _skip_json_value(text, i):
+    """從 text[i] 跳過一個 JSON 值，回傳它結束後的位置。只掃字元、不建立任何物件，所以 auth 之類的欄位不會被解析。"""
+    n = len(text)
+    if i >= n:
+        raise CacheFormatError("快取在值的位置提早結束")
+    c = text[i]
+    if c == '"':
+        i += 1
+        while i < n:
+            ch = text[i]
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                return i + 1
+            i += 1
+        raise CacheFormatError("快取裡有沒結束的字串")
+    if c in "{[":
+        depth = 0
+        while i < n:
+            ch = text[i]
+            if ch == '"':
+                i = _skip_json_value(text, i)
+                continue
+            if ch in "{[":
+                depth += 1
+            elif ch in "}]":
+                depth -= 1
+                if depth == 0:
+                    return i + 1
+            i += 1
+        raise CacheFormatError("快取裡有沒結束的物件或陣列")
+    j = i
+    while j < n and text[j] not in ",}]" + _JSON_WS:
+        j += 1
+    if j == i:
+        raise CacheFormatError("快取裡有看不懂的值")
+    return j
+
+
+def t3_cache_usage_limits(path):
+    """只解析 T3 供應商快取頂層的 usageLimits 物件（2026-12-01 PR #30 審查 P1）：頂層其他欄位（auth 等）只掃過字元、
+    不解碼成 Python 物件。沒有 usageLimits 或頂層不是物件回 None；格式壞了丟 CacheFormatError（訊息不含內容，
+    也不串接 JSONDecodeError，它的 .doc 會帶整份檔案）。"""
+    path = Path(path)
+    if path.stat().st_size > T3_CACHE_MAX_BYTES:
+        raise CacheFormatError("快取檔太大，不讀")
+    text = path.read_text(encoding="utf-8")
+    i = _skip_ws(text, 0)
+    if i >= len(text) or text[i] != "{":
+        return None
+    i = _skip_ws(text, i + 1)
+    if i < len(text) and text[i] == "}":
+        return None
+    dec = json.JSONDecoder()
+    while True:
+        if i >= len(text) or text[i] != '"':
+            raise CacheFormatError("快取的鍵不是字串")
+        key_end = _skip_json_value(text, i)
+        is_usage = text[i:key_end] == _USAGE_KEY_TOKEN  # 只比對原文，不解碼鍵
+        i = _skip_ws(text, key_end)
+        if i >= len(text) or text[i] != ":":
+            raise CacheFormatError("快取的鍵後面少了冒號")
+        i = _skip_ws(text, i + 1)
+        if is_usage:
+            bad = False
+            try:
+                value, _ = dec.raw_decode(text, i)
+            except ValueError:
+                bad = True  # 不在 except 區塊裡丟新的例外，免得 __context__ 留著帶整份檔案的 JSONDecodeError
+            if bad:
+                raise CacheFormatError("快取的 usageLimits 不是合法的 JSON")
+            return value
+        i = _skip_ws(text, _skip_json_value(text, i))
+        if i < len(text) and text[i] == ",":
+            i = _skip_ws(text, i + 1)
+            continue
+        if i < len(text) and text[i] == "}":
+            return None
+        raise CacheFormatError("快取的頂層物件格式不對")
+
+
+def _t3_cache_limits(iid, home=None):
+    """~/.t3/caches/<實例 id>.json 的 usageLimits（dict，含 windows 清單）；讀不到、格式不對都回 None，不帶出任何內容。"""
+    import homes
+    base = Path(home) if home else homes.HOME
+    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
+        return None
+    try:
+        lim = t3_cache_usage_limits(base / ".t3" / "caches" / f"{iid}.json")
+    except (OSError, ValueError):
+        return None
+    if not isinstance(lim, dict) or not isinstance(lim.get("windows"), list):
+        return None
+    return lim
 
 
 def t3_usage_snapshot(iid, home=None):
     """T3 Code 的供應商快取 ~/.t3/caches/<實例 id>.json 裡的 usageLimits（T3 自己定時查的 5 小時與每週額度）。
     2026-11-24 實測：T3 在 Claude 實例的快取寫 usageLimits.windows[{id: five_hour|seven_day, usedPercent, resetsAt}]
     與 checkedAt；2026-11-30 實測 Codex 實例寫 windows[{id: primary|secondary, kind: session|weekly, usedPercent, resetsAt}]，
-    kind session 當 5 小時窗、weekly 當週窗。同一個檔案也有 auth 區塊，這裡只取 usageLimits.windows 的數字與時間與 checkedAt，
-    絕不讀、不回傳其他欄位。回傳跟狀態列快照同形狀的 {five_hour, seven_day, recorded_at, source}；沒有就 None。"""
-    import homes
-    base = Path(home) if home else homes.HOME
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
-        return None
-    try:
-        raw = json.loads((base / ".t3" / "caches" / f"{iid}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    lim = raw.get("usageLimits") if isinstance(raw, dict) else None
-    if not isinstance(lim, dict) or not isinstance(lim.get("windows"), list):
+    kind session 當 5 小時窗、weekly 當週窗。同一個檔案也有 auth 區塊：只解析頂層的 usageLimits（t3_cache_usage_limits），
+    auth 不解碼、不回傳。回傳跟狀態列快照同形狀的 {five_hour, seven_day, recorded_at, source}；沒有就 None。"""
+    lim = _t3_cache_limits(iid, home)
+    if lim is None:
         return None
     snap = {}
     for w in lim["windows"]:
@@ -1080,6 +1182,16 @@ def codex_quotas(state, rows, mine=None, threshold=80, home=None, now=None, stat
     return claude_quotas(state, rows, mine, threshold, home=home, now=now, state_doc=state_doc, driver="codex")
 
 
+def depleted_instances(*selections):
+    """select_claude_instance 結果裡額度已見底（5 小時或每週用量 100%）的實例 → 原因；給 dispatch.resolved 的派工資格篩選用。"""
+    out = {}
+    for sel in selections:
+        for c in (sel or {}).get("candidates") or []:
+            if c.get("depleted"):
+                out[c["instance"]] = c.get("depleted_why") or "快照顯示額度已見底"
+    return out
+
+
 # ---------- Claude 多帳號選擇器（weekly-first＋黏著＋防震盪） ----------
 
 def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=None, persist_state=None,
@@ -1106,7 +1218,13 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
             h_rem = None  # 5 小時窗口已過，不算見底
         if w_reset and w_reset <= now_dt:
             w_rem = None
-        depleted = (h_rem is not None and h_rem <= 0) or (w_rem is not None and w_rem <= 0)
+        h_out, w_out = h_rem is not None and h_rem <= 0, w_rem is not None and w_rem <= 0
+        depleted = h_out or w_out
+        depleted_why = None
+        if depleted:  # 派工資格篩選（dispatch.resolved 的 depleted）也照這個擋，主路由與審查都不派
+            parts = ([f"5 小時額度已見底（重置 {fmt_local(f_reset)}）" if f_reset else "5 小時額度已見底"] if h_out else []) + (
+                [f"每週額度已見底（重置 {fmt_local(w_reset)}）" if w_reset else "每週額度已見底"] if w_out else [])
+            depleted_why = "快照顯示" + "、".join(parts)
         end = accounts.access_end(r)  # profile 的 access_ends：訂閱到期後額度整個作廢
         if end is not None and end <= now_dt:
             sel_ok, sel_why = False, f"訂閱已到期（access_ends {fmt_local(end)}）"
@@ -1116,7 +1234,7 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
         elif blk:
             why = blk_why
         elif depleted:
-            why = "快照顯示 5 小時或每週額度已見底"
+            why = depleted_why
         elif q.get("status") == "ok":
             reset_part = f"，週重置 {fmt_local(w_reset)}" if w_reset else ""
             why = f"週剩 {w_rem:.0f}%" + (f"、5h 剩 {h_rem:.0f}%" if h_rem is not None else "") + reset_part
@@ -1137,7 +1255,7 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
             "eligible": eligible, "w_rem": w_rem, "h_rem": h_rem, "expiring_soon": expiring,
             "w_reset_ts": eff_reset.timestamp() if eff_reset else None,
             "has_fresh": q.get("status") == "ok" and w_rem is not None,
-            "order": order.get(iid, 999), "why": why,
+            "order": order.get(iid, 999), "why": why, "depleted": depleted, "depleted_why": depleted_why,
         })
 
     elig = [c for c in cands if c["eligible"]]
@@ -1282,18 +1400,10 @@ def t3_agy_quota(iid, home=None):
     """T3 Code 的供應商快取 ~/.t3/caches/<實例 id>.json 裡的 usageLimits：T3 會替每個登入的 Antigravity 帳號查額度，
     agy CLI 只看得到它自己登入的那一個帳號，所以多帳號以這份為主。
     2026-11-26 實測 windows 的 id：gemini-5h、gemini-weekly、3p-5h、3p-weekly、gemini-argon-wtu-weekly，
-    欄位 usedPercent、resetsAt（視窗還沒開始時沒有）、checkedAt。只取這些數字與時間，絕不讀、不回傳 auth 等其他欄位。
-    回傳跟 pool-state 的 quota 同形狀的 dict；沒有就 None。"""
-    import homes
-    base = Path(home) if home else homes.HOME
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
-        return None
-    try:
-        raw = json.loads((base / ".t3" / "caches" / f"{iid}.json").read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    lim = raw.get("usageLimits") if isinstance(raw, dict) else None
-    if not isinstance(lim, dict) or not isinstance(lim.get("windows"), list):
+    欄位 usedPercent、resetsAt（視窗還沒開始時沒有）、checkedAt。只解析頂層的 usageLimits（t3_cache_usage_limits），
+    auth 等其他欄位不解碼、不回傳。回傳跟 pool-state 的 quota 同形狀的 dict；沒有就 None。"""
+    lim = _t3_cache_limits(iid, home)
+    if lim is None:
         return None
     buckets = {}
     for w in lim["windows"]:

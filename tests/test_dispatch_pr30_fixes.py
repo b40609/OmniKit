@@ -1,0 +1,478 @@
+"""PR #30 跨家審查（GPT Sol high，2026-12-01 BLOCK）9 項的回歸測試。
+實例名、帳號名、快取內容都是假的；絕不讀真實的 ~/.t3/caches/*.json。"""
+import argparse
+import json
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "engine" / "scripts"))
+import account_pool as ap
+import dispatch
+
+T0 = datetime(2026, 11, 30, 12, 0, tzinfo=UTC)
+POL = dispatch.policy(ROOT / "data")
+GPT_CLASSES = ["codex-sol", "codex-astra", "codex-terra", "codex-luna"]
+EFFORT = "effort-opus-high-vs-xhigh"
+AUTH_SENTINEL = "FAKE-AUTH-SENTINEL-7f3a"  # 假的 auth 值：只用來確認不會被解析或帶出
+
+
+def fam(cls):
+    return dispatch.model_family(POL, cls)
+
+
+# ---------- 1. Codex／Antigravity 快取：只解析 usageLimits，不建立 auth 物件 ----------
+
+def usage_obj(weekly=71, session=14):
+    return {"checkedAt": ap.iso_utc(T0), "windows": [
+        {"id": "primary", "kind": "session", "usedPercent": session, "resetsAt": ap.iso_utc(T0 + timedelta(hours=2))},
+        {"id": "secondary", "kind": "weekly", "usedPercent": weekly, "resetsAt": ap.iso_utc(T0 + timedelta(days=5))}]}
+
+
+def auth_obj():
+    # 誘餌：auth 裡藏一個巢狀的 usageLimits 與一段長得像鍵的字串，頂層掃描不能被騙
+    return {"token": AUTH_SENTINEL, "nested": {"usageLimits": usage_obj(weekly=99, session=99)},
+            "s": '"usageLimits": {"windows": []}', "esc": 'a\\"b{[', "n": [1, 2.5, True, None]}
+
+
+def write_cache(home, iid, text):
+    d = home / ".t3" / "caches"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{iid}.json").write_text(text, encoding="utf-8")
+
+
+@pytest.fixture
+def decoded(monkeypatch):
+    """記下所有 json 解碼出來的物件（json.loads 與 raw_decode 都會經過 JSONDecoder.raw_decode）。"""
+    seen = []
+    orig = json.JSONDecoder.raw_decode
+
+    def spy(self, s, idx=0):
+        obj, end = orig(self, s, idx)
+        seen.append(obj)
+        return obj, end
+    monkeypatch.setattr(json.JSONDecoder, "raw_decode", spy)
+    return seen
+
+
+@pytest.mark.parametrize("order", ["auth_first", "usage_first"])
+def test_codex_cache_parses_only_usage_limits(tmp_path, decoded, order):
+    parts = [f'"auth": {json.dumps(auth_obj())}', f'"usageLimits": {json.dumps(usage_obj())}']
+    if order == "usage_first":
+        parts.reverse()
+    write_cache(tmp_path, "cx", "{\n  " + ",\n  ".join(parts) + ', "tail": {"x": [1, {"y": "}"}]}\n}')
+    snap = ap.t3_usage_snapshot("cx", tmp_path)
+    assert snap["seven_day"]["used_percentage"] == 71 and snap["five_hour"]["used_percentage"] == 14
+    leaked = AUTH_SENTINEL in repr(decoded)  # 先算成布林，失敗時 pytest 才不會把解出的內容印出來
+    auth_dict = any(isinstance(o, dict) and "auth" in o for o in decoded)
+    assert not leaked and not auth_dict, "auth 欄位被解析成 Python 物件了"
+    assert AUTH_SENTINEL not in json.dumps(snap)
+
+
+def test_agy_cache_parses_only_usage_limits(tmp_path, decoded):
+    usage = {"checkedAt": ap.iso_utc(T0), "windows": [
+        {"id": "gemini-weekly", "usedPercent": 30, "resetsAt": ap.iso_utc(T0 + timedelta(days=3))}]}
+    write_cache(tmp_path, "ag", json.dumps({"auth": auth_obj(), "usageLimits": usage}))
+    q = ap.t3_agy_quota("ag", tmp_path)
+    assert q and q["buckets"]["gemini"]["weekly_remaining_pct"] == 70.0
+    leaked = AUTH_SENTINEL in repr(decoded) or AUTH_SENTINEL in json.dumps(q)
+    assert not leaked
+
+
+@pytest.mark.parametrize("text", [
+    '{"auth": {"token": "' + AUTH_SENTINEL + '"}, "usageLimits": {"windows": [ {"kind": "weekly", "usedPercent": ',
+    '{"auth": {"token": "' + AUTH_SENTINEL + '"}, "usageLimits": {"windows": [}' + "}",
+    '{"auth": {"token": "' + AUTH_SENTINEL + '", "usageLimits": ',
+    '["' + AUTH_SENTINEL + '"]',
+    '{"auth": "' + AUTH_SENTINEL + '"}',
+])
+def test_broken_cache_returns_none_without_leaking_auth(tmp_path, capsys, text):
+    write_cache(tmp_path, "cx", text)
+    assert ap.t3_usage_snapshot("cx", tmp_path) is None
+    assert ap.t3_agy_quota("cx", tmp_path) is None
+    path = tmp_path / ".t3" / "caches" / "cx.json"
+    try:
+        ap.t3_cache_usage_limits(path)
+    except ValueError as e:
+        # 例外訊息、參數與串接的例外都不帶檔案內容（JSONDecodeError.doc 會帶整份檔案，不能留在 __context__）
+        assert AUTH_SENTINEL not in str(e) and AUTH_SENTINEL not in repr(e.args)
+        assert e.__context__ is None and e.__cause__ is None
+    out = capsys.readouterr()
+    assert AUTH_SENTINEL not in out.out and AUTH_SENTINEL not in out.err
+
+
+def test_cache_reader_rejects_oversized_file(tmp_path, monkeypatch):
+    write_cache(tmp_path, "cx", json.dumps({"usageLimits": usage_obj()}))
+    monkeypatch.setattr(ap, "T3_CACHE_MAX_BYTES", 10)
+    assert ap.t3_usage_snapshot("cx", tmp_path) is None
+
+
+# ---------- 2. 額度到期改判：brief 的審查要帶 swap 的 options（serviceTier: default） ----------
+
+BURN_MINE = {"instances": {
+    "cx_a": {"driver": "codex", "classes": GPT_CLASSES},
+    "cx_b": {"driver": "codex", "classes": GPT_CLASSES},
+    "c1": {"driver": "claudeAgent", "classes": ["claude-opus"]}}}
+
+
+def test_burn_review_in_brief_carries_service_tier():
+    cands = {"codex": [{"instance": "cx_a", "why": "距週重置 20 小時（測試）"}]}
+    burn = dispatch.burn_decision(POL, BURN_MINE, cands, "claude")
+    assert burn["triggered"]
+    sw = next(s for s in burn["swaps"] if s["author_class"] == "codex-sol")
+    assert sw["options"] == {"serviceTier": "default"}
+    t = dispatch.resolved(POL, BURN_MINE, "claude")
+    b = dispatch.brief_pick(POL, BURN_MINE, t, burn, "verify", "gpt")
+    r = b["review"]
+    assert (r["source"], r["class"]) == ("burn", "codex-astra")
+    assert r["options"] == {"serviceTier": "default"}
+    assert '"serviceTier": "default"' in json.dumps(r)
+    text = dispatch.brief_text({**b, "profile": "t"})
+    assert "codex-astra（gpt-6.2-astra）reasoningEffort high、serviceTier: default" in text
+    assert "任務說明寫明：級別 verify、reasoningEffort high、serviceTier: default（審查路由）" in text
+
+
+# ---------- 3. GPT 作者不能派給 Fable 審；有 Fable 時 Opus 備援仍要審 GPT ----------
+
+FABLE_GPT = {"instances": {
+    "c_f": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-fable"]},
+    "cx": {"driver": "codex", "classes": GPT_CLASSES}}}
+
+
+def test_fable_review_options_only_review_gemini_output():
+    for lv_name, lv in POL["levels"].items():
+        for o in lv.get("second_opinion") or []:
+            if o["class"] == "claude-fable":
+                assert o.get("author_families") == ["gemini"], lv_name
+
+
+@pytest.mark.parametrize("task", ["synthesis", "accounting", "hard-bug", "verify", "architecture"])
+def test_gpt_author_with_fable_and_no_carbon_gets_opus_xhigh(task):
+    t = dispatch.resolved(POL, FABLE_GPT, "claude")
+    b = dispatch.brief_pick(POL, FABLE_GPT, t, None, task, "gpt")
+    r = b["review"]
+    assert (r["source"], r["class"], r["thinking"]) == ("cross_vendor", "claude-opus", "xhigh"), (task, r)
+    assert r["instance"] == "native" and "c_f" in r["instances"]
+    assert "審查（作者 codex-sol）：claude-opus（claude-opus-5-5）effort xhigh" in dispatch.brief_text({**b, "profile": "t"})
+    # Gemini 作者照舊由 Fable 審（有 Fable 時不退回 Opus）
+    g = dispatch.brief_pick(POL, FABLE_GPT, t, None, task, "gemini")["review"]
+    assert (g["class"], g["thinking"]) == ("claude-fable", "high")
+
+
+def test_show_marks_opus_backup_still_used_for_other_authors():
+    t = dispatch.resolved(POL, FABLE_GPT, "claude")
+    opus = next(o for o in t["verify"]["options"] if o["class"] == "claude-opus" and o["kind"] == "second_opinion")
+    assert opus["skip"] and opus["superseded"] == "claude-fable" and opus["superseded_for"] == ["gemini"]
+    text = dispatch.show_text(t, "t", True, pol=POL, mine=FABLE_GPT)
+    assert "審 gemini 產出時已有 claude-fable；審其他家產出仍用這個備援：實例 native、c_f" in text
+
+
+# ---------- 4. 已耗盡（5 小時或每週 100%）的實例不進主路由與審查候選 ----------
+
+def codex_account(classes=GPT_CLASSES):
+    return {"driver": "codex", "classes": list(classes), "owner": "self", "tos_ack": "測試"}
+
+
+def codex_usage(home, iid, weekly, session):
+    write_cache(home, iid, json.dumps({"auth": {"token": AUTH_SENTINEL}, "usageLimits": {
+        "checkedAt": datetime.now(UTC).isoformat(), "windows": [
+            {"kind": "weekly", "usedPercent": weekly, "resetsAt": (datetime.now(UTC) + timedelta(days=4)).isoformat()},
+            {"kind": "session", "usedPercent": session, "resetsAt": (datetime.now(UTC) + timedelta(hours=1)).isoformat()}]}}))
+
+
+@pytest.fixture
+def synthetic_home(tmp_path, monkeypatch):
+    """隔離的家目錄：T3 設定、快取、狀態都在 tmp_path，不碰真實的 ~/.t3 與 ~/.omnikit。"""
+    import homes
+    home = tmp_path / "home"
+    (home / ".t3" / "userdata").mkdir(parents=True)
+    monkeypatch.setattr(homes, "HOME", home)
+    monkeypatch.setenv("T3CODE_HOME", str(home / ".t3"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    return home
+
+
+def live(home, instances, agent="codex"):
+    (home / ".t3" / "userdata" / "settings.json").write_text(json.dumps({"providerInstances": {
+        k: {"driver": v["driver"], "enabled": True} for k, v in instances.items()}}), encoding="utf-8")
+    mine = {"instances": instances}
+    return mine, dispatch.live_view(POL, mine, ROOT / "data", home / "state", agent)
+
+
+def test_depleted_codex_is_excluded_from_route_and_review(synthetic_home):
+    codex_usage(synthetic_home, "cx_a", 30, 100)   # 5 小時用完、週還有
+    codex_usage(synthetic_home, "cx_b", 50, 10)
+    mine, lv = live(synthetic_home, {"cx_a": codex_account(), "cx_b": codex_account()})
+    assert "cx_a" not in lv["codex_selection"]["ordered"]
+    b = dispatch.brief_pick(POL, mine, lv["table"], lv["burn"], "verify", None, manual=lv["manual"])
+    assert b["primary"]["class"] == "codex-sol" and b["primary"]["instances"] == ["cx_b"]
+    sol = next(o for o in lv["table"]["verify"]["options"] if o["class"] == "codex-sol" and o["kind"] == "route")
+    assert any(x["instance"] == "cx_a" and "見底" in x["why"] for x in sol["blocked"])
+    # 主控是 Claude（原生子代理）時，審 Claude 產出的 GPT 審查者也不能選到見底的 cx_a
+    _, lc = live(synthetic_home, {"cx_a": codex_account(), "cx_b": codex_account()}, agent="claude")
+    r = dispatch.brief_pick(POL, mine, lc["table"], lc["burn"], "verify", "claude", manual=lc["manual"])["review"]
+    assert r["class"] == "codex-sol" and r["instances"] == ["cx_b"]
+
+
+def test_only_depleted_codex_leaves_no_route_or_review(synthetic_home):
+    codex_usage(synthetic_home, "cx_a", 30, 100)
+    mine, lv = live(synthetic_home, {"cx_a": codex_account()})
+    b = dispatch.brief_pick(POL, mine, lv["table"], lv["burn"], "verify", None, manual=lv["manual"])
+    assert b["primary"] is None
+    _, lc = live(synthetic_home, {"cx_a": codex_account()}, agent="claude")
+    r = dispatch.brief_pick(POL, mine, lc["table"], lc["burn"], "verify", "claude", manual=lc["manual"])["review"]
+    assert r["source"] == "none" and not r.get("class")
+    sol = next(o for o in lc["table"]["verify"]["options"] if o["class"] == "codex-sol" and o["kind"] == "second_opinion")
+    assert sol["skip"] and sol["blocked"][0]["instance"] == "cx_a" and "5 小時額度已見底" in sol["blocked"][0]["why"]
+
+
+def test_depleted_instances_excluded_from_burn_swaps():
+    burn = dispatch.burn_decision(POL, BURN_MINE, {"codex": [{"instance": "cx_a", "why": "x"}]}, "claude",
+                                  depleted={"cx_b": "5 小時額度已見底"})
+    for s in burn["swaps"]:
+        assert "cx_b" not in s["instances"]
+
+
+def test_resolved_blocks_depleted_claude_and_codex_instances():
+    mine = {"instances": {"c1": {"driver": "claudeAgent", "classes": ["claude-opus"]},
+                          "cx": {"driver": "codex", "classes": GPT_CLASSES}}}
+    t = dispatch.resolved(POL, mine, "codex", depleted={"c1": "見底（測試）", "cx": "見底（測試）"})
+    for lv in t.values():
+        for o in lv["options"]:
+            assert "c1" not in o["instances"] and "cx" not in o["instances"]
+
+
+def test_depleted_fable_does_not_supersede_opus_backup():
+    mine = {"instances": {"c_f": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-fable"]},
+                          "c_o": {"driver": "claudeAgent", "classes": ["claude-opus"]},
+                          "ag": {"driver": "antigravity", "classes": ["gemini-pro"]}}}
+    t = dispatch.resolved(POL, mine, "codex", depleted={"c_f": "見底（測試）"})
+    opus = next(o for o in t["verify"]["options"] if o["class"] == "claude-opus" and o["kind"] == "second_opinion")
+    assert not opus["superseded"] and opus["instances"] == ["c_o"]
+    r = dispatch.brief_pick(POL, mine, t, None, "verify", "gemini")["review"]
+    assert (r["class"], r["thinking"], r["instances"]) == ("claude-opus", "xhigh", ["c_o"])
+
+
+# ---------- 5. 降檔閘：每個 work_id 只計一次；只採計實地、跨家的連結審查 ----------
+
+def rec(th, i, first=True, dur=100.0, findings=None, work=None, name=EFFORT, level="high", cls="claude-opus"):
+    model = POL["model_classes"][cls]["model"]
+    return {"schema_version": 2, "ts": f"2026-11-{10 + i // 10:02d}T{i % 10:02d}:00:00+00:00", "project": "P",
+            "task": "synthesis", "level": level, "channel": "native", "instance": "native", "class": cls, "model": model,
+            "thinking": th, "first_pass": first, "retries": 0 if first else 1, "escalations": 0, "final_class": cls,
+            "verdict": "pass", "error_kind": None, "origin": "field", "role": "author", "infra_issue": None,
+            "scope": "complete", "unverified": False, "subject_pass": None, "model_ok": first,
+            "defect_kind": None if first else "other", "retries_infra": 0, "retries_quality": 0 if first else 1,
+            "judged_model": model, "judged_thinking": th, "duration_sec": dur, "work_id": work or f"w-{th}-{i}",
+            "eval_ref": None, "inferred": [], "effort_trial": name, "review_findings": findings, "trial": None}
+
+
+def arm_rows(th, n_pass, n=20, dur=100.0, defects=1, reviewed=12):
+    return [rec(th, i, first=i < n_pass, dur=dur, findings=(1 if i < defects else 0) if i < reviewed else None)
+            for i in range(n)]
+
+
+def effort_verdict(rows):
+    return dispatch.stats(POL, rows)["trials"][EFFORT][0]
+
+
+def review_of(row, *, cls="gemini-carbon", origin="field", subject_pass=True):
+    r = rec("high", 0, name=None, cls=cls, work=row["work_id"])
+    r.update({"role": "reviewer", "origin": origin, "subject_pass": subject_pass})
+    return r
+
+
+def test_effort_gate_counts_each_work_id_once():
+    rows = ([dict(r, work_id="one-high") for r in arm_rows("high", 20, dur=60, defects=0, reviewed=20)]
+            + [dict(r, work_id="one-xhigh") for r in arm_rows("xhigh", 20, dur=100, defects=0, reviewed=20)])
+    p = effort_verdict(rows)
+    assert (p["arm"]["n"], p["baseline"]["n"]) == (1, 1)
+    assert not p["recommend"] and "樣本不足" in p["verdict"]
+    assert p["arm"]["duplicates_dropped"] == 19
+
+
+def test_effort_gate_work_id_in_both_arms_counts_once():
+    rows = arm_rows("high", 20) + arm_rows("xhigh", 20, dur=200.0)
+    clash = dict(rows[0], thinking="xhigh", judged_thinking="xhigh", ts="2026-12-01T00:00:00+00:00")
+    p = effort_verdict(rows + [clash])
+    assert (p["arm"]["n"], p["baseline"]["n"]) == (20, 20)
+
+
+@pytest.mark.parametrize("cls,origin", [("claude-opus", "eval"), ("claude-opus", "field"), ("gemini-carbon", "eval"),
+                                        ("antigravity-opus", "field")])
+def test_effort_gate_ignores_same_family_or_non_field_reviews(cls, origin):
+    authors = arm_rows("high", 18, dur=60, reviewed=0) + arm_rows("xhigh", 19, dur=100, reviewed=0)
+    reviews = [review_of(r, cls=cls, origin=origin) for r in authors]
+    p = effort_verdict(authors + reviews)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (0, 0)
+    assert not p["recommend"] and "審查樣本不足" in p["verdict"]
+
+
+def test_effort_gate_counts_field_cross_family_reviews():
+    authors = arm_rows("high", 18, dur=60, reviewed=0) + arm_rows("xhigh", 19, dur=100, reviewed=0)
+    reviews = [review_of(r, cls=c) for r, c in zip(authors, ["gemini-carbon", "codex-sol"] * 20, strict=False)]
+    p = effort_verdict(authors + reviews)
+    assert (p["arm"]["reviewed_n"], p["baseline"]["reviewed_n"]) == (20, 20) and p["recommend"]
+
+
+# ---------- 6. gpt-shadow：只算 brief 帶標記、角色／模型／檔位對得上路由的紀錄 ----------
+
+def shadow(cls, n, n_ok, *, th="high", role="author", level="high", task="synthesis", trial="gpt-shadow"):
+    out = []
+    for i in range(n):
+        r = rec(th, i, first=i < n_ok, name=None, level=level, cls=cls)
+        r.update({"role": role, "task": task, "work_id": f"{cls}-{role}-{th}-{i}", "trial": trial})
+        out.append(r)
+    return out
+
+
+def opus_baseline(n=12, ok=11, level="high", role="author", task="synthesis"):
+    return shadow("claude-opus", n, ok, level=level, role=role, task=task, trial=None)
+
+
+def shadow_groups(rows):
+    return dispatch.stats(POL, rows)["trials"]["gpt-shadow"]
+
+
+def test_gpt_shadow_ignores_untagged_and_mismatched_rows():
+    untagged_low = shadow("codex-astra", 20, 20, th="low", trial=None)
+    p = shadow_groups(untagged_low + opus_baseline(20, 20))
+    assert not any(g["promote"] for g in p) and all(g.get("trial_n", 0) == 0 for g in p)
+    for bad in (shadow("codex-astra", 20, 20, th="low"),                          # 檔位不是路由的 high
+                shadow("codex-astra", 20, 20, role="reviewer"),                   # synthesis 的路由角色是 author
+                shadow("codex-sol", 20, 20, th="medium"),                         # high 級沒有 Sol 路由
+                [dict(r, judged_model="claude-opus-5-5") for r in shadow("codex-astra", 20, 20)],  # 實際模型換了
+                shadow("codex-astra", 20, 20, trial="sonnet-trial")):
+        p = shadow_groups(bad + opus_baseline(20, 20))
+        assert not any(g["promote"] for g in p) and all(g.get("trial_n", 0) == 0 for g in p)
+
+
+def test_gpt_shadow_promotes_tagged_rows_with_defect_and_quota_evidence():
+    rows = shadow("codex-astra", 20, 18) + opus_baseline()
+    rows[0]["review_findings"] = 0
+    rows[1]["review_findings"] = 2
+    rows.append(dict(shadow("codex-astra", 1, 0)[0], work_id="q1", infra_issue="quota", model_ok=None, first_pass=False))
+    g = next(x for x in shadow_groups(rows) if x.get("group_class") == "codex-astra")
+    assert g["promote"] and g["trial_n"] == 20
+    assert (g["reviewed_n"], g["defects"], g["quota_issues"]) == (2, 1, 1)
+    assert "真缺陷：已審 2 筆、確認 1 筆" in g["verdict"] and "額度或限速問題 1 筆" in g["verdict"]
+    # verify 級的 Sol xhigh 路由角色是 reviewer
+    v = shadow("codex-sol", 20, 19, th="xhigh", role="reviewer", level="verify", task="verify")
+    v += opus_baseline(level="verify", role="reviewer", task="verify")
+    g = next(x for x in shadow_groups(v) if x.get("group_class") == "codex-sol")
+    assert g["promote"] and g["group_role"] == "reviewer"
+
+
+GPT_ONLY = {"instances": {"cx": {"driver": "codex", "classes": GPT_CLASSES}}}
+
+
+def ns(**kw):
+    base = {"task": "synthesis", "cls": "codex-astra", "thinking": "high", "verdict": "pass", "first_pass": None,
+            "retries": 0, "retries_infra": None, "retries_quality": None, "escalations": 0, "final_class": None,
+            "origin": None, "role": None, "infra": None, "scope": None, "scope_capped": False, "unverified": False,
+            "subject_pass": None, "model_ok": None, "defect": None, "duration_sec": None, "work": None,
+            "eval_ref_json": None, "channel": "delegate_task", "instance": "cx", "level": None, "project": "P",
+            "control": False, "error": None, "error_text": None, "note": None, "effort_trial": None,
+            "review_findings": None, "trial": None}
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_gpt_shadow_tag_flows_from_brief_to_pending_to_log(tmp_path):
+    t = dispatch.resolved(POL, GPT_ONLY, "codex")
+    b = dispatch.brief_pick(POL, GPT_ONLY, t, None, "synthesis")
+    assert (b["primary"]["class"], b["primary"]["thinking"], b["primary"]["trial"]) == ("codex-astra", "high", "gpt-shadow")
+    text = dispatch.brief_text({**b, "profile": "t"})
+    assert "--trial gpt-shadow" in text
+    _, path = dispatch.write_pending(tmp_path, b, now=T0)
+    pend = json.loads(path.read_text(encoding="utf-8"))
+    assert pend["trial"] == "gpt-shadow"
+    a = dispatch.apply_pending(ns(task=None, cls=None, thinking=None, channel=None, instance=None), pend, pol=POL, now=T0)
+    assert a.trial == "gpt-shadow"
+    r = dispatch.make_record(POL, a, "v", "p", "P", T0)
+    assert r["trial"] == "gpt-shadow" and tuple(r) == dispatch.LOG_FIELDS == tuple(POL["log"]["fields"])
+    a = dispatch.apply_pending(ns(task=None, cls=None, thinking="low", channel=None, instance=None), pend, pol=POL, now=T0)
+    assert a.trial is None, "換了思考程度就不算試行樣本"
+    # Claude 主路由沒有試行標記
+    t2 = dispatch.resolved(POL, {"instances": {}}, "claude")
+    assert not dispatch.brief_pick(POL, None, t2, None, "synthesis")["primary"].get("trial")
+
+
+@pytest.mark.parametrize("bad", [{"trial": "nope"}, {"trial": EFFORT}, {"trial": "gpt-shadow", "cls": "claude-opus"}])
+def test_log_trial_flag_validation(bad):
+    with pytest.raises(SystemExit):
+        dispatch.make_record(POL, ns(**bad), "v", "p", "P", T0)
+
+
+def test_cli_log_accepts_codex_reviewer_and_trial_dry_run(tmp_path, monkeypatch, capsys):
+    import profiles
+    monkeypatch.setenv("OMNIKIT_STATE_DIR", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / ".claude"))
+    monkeypatch.setattr(profiles, "STATE", tmp_path)
+    rc = dispatch.main(["log", "--task", "synthesis", "--class", "codex-sol", "--thinking", "high", "--role", "reviewer",
+                        "--channel", "delegate_task", "--instance", "cx", "--verdict", "pass", "--subject-pass", "yes",
+                        "--dry-run", "--project", "P"])
+    out = capsys.readouterr().out
+    assert rc == 0 and "（預覽，沒有寫入）" in out
+    rec_ = json.loads(out.splitlines()[0])
+    assert (rec_["class"], rec_["role"], rec_["trial"]) == ("codex-sol", "reviewer", None)
+    rc = dispatch.main(["log", "--task", "synthesis", "--class", "codex-astra", "--thinking", "high", "--trial", "gpt-shadow",
+                        "--channel", "delegate_task", "--instance", "cx", "--verdict", "pass", "--dry-run", "--project", "P"])
+    assert rc == 0 and json.loads(capsys.readouterr().out.splitlines()[0])["trial"] == "gpt-shadow"
+    assert not dispatch.log_path(tmp_path).exists()
+
+
+# ---------- 7. 降檔閘：真缺陷率 Wilson 區間要重疊 ----------
+
+def test_effort_gate_requires_overlapping_defect_intervals():
+    p = effort_verdict(arm_rows("high", 20, dur=60, defects=0, reviewed=20)
+                       + arm_rows("xhigh", 20, dur=100, defects=20, reviewed=20))
+    assert p["arm"]["defect_wilson_ci"] == [0.0, 0.1611] and p["baseline"]["defect_wilson_ci"] == [0.8389, 1.0]
+    assert not p["recommend"] and "沒有重疊" in p["verdict"]
+
+
+# ---------- 8. brief 不能輸出被 forbid_thinking 禁用的降檔閘檔位 ----------
+
+def test_brief_skips_effort_arm_forbidden_by_personal_layer(tmp_path):
+    mine = {"instances": {"c1": {"driver": "claudeAgent", "classes": ["claude-opus"]}},
+            "effort_trials": [EFFORT], "forbid_thinking": {"claude-opus": ["high"]}}
+    assert any("forbid_thinking 禁用" in e for e in dispatch.check(POL, mine))
+    t = dispatch.resolved(POL, mine, "claude")
+    eff = dispatch.effort_assignments(POL, mine)
+    assert eff[EFFORT]["thinking"] == "high"
+    b = dispatch.brief_pick(POL, mine, t, None, "synthesis", effort=eff)
+    p = b["primary"]
+    assert (p["class"], p["thinking"]) == ("claude-opus", "xhigh") and not p.get("effort_trial")
+    assert not b.get("effort_trial") and "forbid_thinking" in p["effort_conflict"]
+    text = dispatch.brief_text({**b, "profile": "t"})
+    assert "--effort-trial" not in text and "降檔閘 effort-opus-high-vs-xhigh 暫停" in text
+    b["work_id"] = "w1"
+    _, path = dispatch.write_pending(tmp_path, b, now=T0)
+    assert "effort_trial" not in json.loads(path.read_text(encoding="utf-8"))
+
+
+# ---------- 9. 11-30 追加：Gemini 手動帳號暫不列進 review.manual（登記保留） ----------
+
+def test_manual_hint_skips_gemini_accounts_but_keeps_gpt():
+    rows = [
+        {"id": "ag_m1", "driver": "antigravity", "usage_scope": "manual_only", "registered": True, "owner": None,
+         "in_t3": True, "enabled": True},
+        {"id": "cx_m", "driver": "codex", "usage_scope": "manual_only", "registered": True, "owner": "self",
+         "in_t3": True, "enabled": True},
+    ]
+    assert [m["instance"] for m in dispatch.manual_candidates(rows)] == ["cx_m"]
+    mine = {"instances": {"c1": {"driver": "claudeAgent", "classes": ["claude-opus"]},
+                          "ag_m1": {"driver": "antigravity", "classes": []}}}
+    t = dispatch.resolved(POL, mine, "claude")
+    only_gemini = dispatch.manual_candidates(rows[:1])
+    r = dispatch.brief_pick(POL, mine, t, None, "synthesis", "claude-opus", manual=only_gemini)["review"]
+    assert r["source"] == "none" and "manual" not in r
+    r = dispatch.brief_pick(POL, mine, t, None, "synthesis", "claude-opus", manual=dispatch.manual_candidates(rows))["review"]
+    assert (r["manual"]["class"], r["manual"]["instances"]) == ("codex-sol", ["cx_m"])
