@@ -1026,7 +1026,7 @@ DONE_TAG = "【完成待收尾】"
 RUNNING_STATES = ("running", "starting", "preparing", "queued")
 FAILED_STATES = ("failed", "interrupted")
 TAG_CACHE_MAX = 1500
-TAG_CACHE_VERSION = 15  # v15 起硬停吞尾改判硬停前是否緊接 .done，封殺前段含 .done.bak 或早期 .done 繞過吞尾之 fail-open
+TAG_CACHE_VERSION = 16  # v16 起硬停吞尾遇黏著 \ 或斜線路徑續以 invalid 跨空白消費，封殺 15 萬筆差分模糊測出之硬停+子路徑+空白尾段外洩
 TAG_FETCH_TIMEOUT_S = 6
 SCHEDULE_HINT_RE = re.compile(r"排程|回查|schedule|cron", re.IGNORECASE)
 _COMMIT_SHA_RE = re.compile(r"`([0-9a-f]{7,40})`|\bcommit\s+([0-9a-f]{7,40})\b", re.IGNORECASE)
@@ -1528,6 +1528,28 @@ def _match_bare_start(
     return None
 
 
+def _tail_needs_cross_space_consume(tail_seg: str) -> bool:
+    """判斷硬停吞下的無空白尾段是否含黏著相對子路徑（需續以 invalid 跨空白消費，保護 CI/CD、1/2、2026/12/01）。"""
+    if not tail_seg:
+        return False
+    if "\\" in tail_seg:
+        return True
+    if "/" not in tail_seg:
+        return False
+    # 若尾段含連續硬停標點，取最後一個硬停標點後的子段判定（例如 a，1/tmp/missing 或 a，報告/missing.done）
+    last_sep = max((tail_seg.rfind(ch) for ch in "，。；、\"`"), default=-1)
+    seg = tail_seg[last_sep + 1 :] if last_sep != -1 else tail_seg
+    sl = seg.find("/")
+    if sl == -1:
+        return False
+    if sl == 0 or not seg[sl - 1].isalnum():
+        return True
+    prefix = seg[:sl]
+    if prefix.isdigit():
+        return not all(part.isdigit() for part in seg.split("/"))
+    return seg.lower().endswith(".done")
+
+
 def _scan_bare_paths(
     line: str, on_valid: Callable[[str], None], uri_starts: dict[int, tuple[str, int]] | None = None
 ) -> str:
@@ -1655,67 +1677,75 @@ def _scan_bare_paths(
             word_out_idx = len(out)
             continue
         local_depth: dict[str, int] = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
-        hard_stopped_ch = ""
-        while j < n:
-            c = line[j]
-            if c in _HARD_STOP_CHARS:
-                hard_stopped_ch = c
-                break
-            stop_res = _done_stop_next_idx(line, j, span_start)
-            if stop_res == j:
-                break
-            if stop_res is not None:
-                j = stop_res
-                continue
-            just_done = j >= span_start + 5 and line[j - 5 : j].lower() == ".done"
-            if c.isspace():
-                k = j + 1
-                while k < n and line[k].isspace():
-                    k += 1
-                if k == n:
-                    j = n
+        while True:
+            hard_stopped_ch = ""
+            while j < n:
+                c = line[j]
+                if c in _HARD_STOP_CHARS:
+                    hard_stopped_ch = c
                     break
-                if just_done and line[k] in "([（【「『":
+                stop_res = _done_stop_next_idx(line, j, span_start)
+                if stop_res == j:
                     break
-                nxt = _match_bare_start(line, k, uri_starts)
-                if nxt is not None and (just_done or nxt[0] != "invalid_win_rel"):
-                    break
-                j = k
-                continue
-            if c in _BRACKET_OPEN_TO_CLOSE:
-                local_depth[c] += 1
-            elif c in _BRACKET_CLOSE_TO_OPEN:
-                op = _BRACKET_CLOSE_TO_OPEN[c]
-                if local_depth[op] > 0:
-                    local_depth[op] -= 1
-                elif open_before[op] > 0 and (
-                    j + 1 == n
-                    or line[j + 1] in _OUTER_CLOSE_FOLLOW_CHARS
-                    or _match_bare_start(line, j + 1, uri_starts) is not None
-                ):
-                    break
-            j += 1
-        span_end = j
-        if kind == "valid":
-            span = line[span_start:span_end]
-            pos = span.lower().rfind(".done")
-            if pos != -1:
-                end_pos = pos + 5
-                tail = span[end_pos:]
-                if not tail or tail[0].isspace():
-                    on_valid(span[:end_pos])
-        if hard_stopped_ch and hard_stopped_ch not in "\r\n":
-            ended_at_done = span_end >= span_start + 5 and line[span_end - 5 : span_end].lower() == ".done"
-            if not ended_at_done:
-                # 路徑中段硬停且硬停點前未緊接 .done：一併吞除緊黏後方的非空白尾段（遇空白／換行／外層閉括號／新起點即停），
-                # 杜絕 <R>\M1 驗收，final.done、<R>\x.done.bak\M1，final.done 與 <R>\missing.done 說明 M1，final.done 外洩
+                if stop_res is not None:
+                    j = stop_res
+                    continue
+                just_done = j >= span_start + 5 and line[j - 5 : j].lower() == ".done"
+                if c.isspace():
+                    k = j + 1
+                    while k < n and line[k].isspace():
+                        k += 1
+                    if k == n:
+                        j = n
+                        break
+                    if just_done and line[k] in "([（【「『":
+                        break
+                    nxt = _match_bare_start(line, k, uri_starts)
+                    if nxt is not None and (just_done or nxt[0] != "invalid_win_rel"):
+                        break
+                    j = k
+                    continue
+                if c in _BRACKET_OPEN_TO_CLOSE:
+                    local_depth[c] += 1
+                elif c in _BRACKET_CLOSE_TO_OPEN:
+                    op = _BRACKET_CLOSE_TO_OPEN[c]
+                    if local_depth[op] > 0:
+                        local_depth[op] -= 1
+                    elif open_before[op] > 0 and (
+                        j + 1 == n
+                        or line[j + 1] in _OUTER_CLOSE_FOLLOW_CHARS
+                        or _match_bare_start(line, j + 1, uri_starts) is not None
+                    ):
+                        break
                 j += 1
-                while j < n and not line[j].isspace() and line[j] not in "\r\n":
-                    if _match_bare_start(line, j, uri_starts) is not None:
-                        break
-                    if line[j] in _BRACKET_CLOSE_TO_OPEN and open_before[_BRACKET_CLOSE_TO_OPEN[line[j]]] > 0:
-                        break
-                    j += 1
+            span_end = j
+            if kind == "valid":
+                span = line[span_start:span_end]
+                pos = span.lower().rfind(".done")
+                if pos != -1:
+                    end_pos = pos + 5
+                    tail = span[end_pos:]
+                    if not tail or tail[0].isspace():
+                        on_valid(span[:end_pos])
+            if hard_stopped_ch and hard_stopped_ch not in "\r\n":
+                ended_at_done = span_end >= span_start + 5 and line[span_end - 5 : span_end].lower() == ".done"
+                if not ended_at_done:
+                    # 路徑中段硬停且硬停點前未緊接 .done：一併吞除緊黏後方的非空白尾段；
+                    # 若吞下之尾段本身為黏著子路徑（含 \ 或斜線路徑），改以 invalid 重進跨空白消費杜絕空白後 final.done 外洩
+                    tail_start = j + 1
+                    j = tail_start
+                    while j < n and not line[j].isspace() and line[j] not in "\r\n":
+                        if _match_bare_start(line, j, uri_starts) is not None:
+                            break
+                        if line[j] in _BRACKET_CLOSE_TO_OPEN and open_before[_BRACKET_CLOSE_TO_OPEN[line[j]]] > 0:
+                            break
+                        j += 1
+                    if j < n and line[j].isspace() and _tail_needs_cross_space_consume(line[tail_start:j]):
+                        kind = "invalid"
+                        span_start = tail_start
+                        local_depth = {k: 0 for k in _BRACKET_OPEN_TO_CLOSE}
+                        continue
+            break
         out.append(" ")
         i = j
         word_start = i
