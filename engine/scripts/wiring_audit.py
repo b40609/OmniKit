@@ -91,6 +91,13 @@ def _run_git(cwd: Path, args: list[str]) -> tuple[int, str]:
     if not git_exe or not cwd.is_dir():
         return 1, ""
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    extra_cfg = ["-c", "core.longpaths=true", "-c", "core.quotepath=off"]
+    if os.name == "nt" and "GIT_CONFIG_GLOBAL" not in env:
+        home_s = env.get("HOME") or env.get("USERPROFILE") or ""
+        if len(home_s) > 240:
+            env["GIT_CONFIG_GLOBAL"] = os.devnull
+            env["GIT_CONFIG_NOSYSTEM"] = "1"
+            extra_cfg.extend(["-c", "safe.directory=*"])
     kw: dict[str, Any] = {
         "capture_output": True,
         "text": True,
@@ -103,7 +110,7 @@ def _run_git(cwd: Path, args: list[str]) -> tuple[int, str]:
     if os.name == "nt":
         kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
-        proc = subprocess.run([git_exe, "-C", str(cwd), "-c", "core.longpaths=true", *args], check=False, **kw)
+        proc = subprocess.run([git_exe, "-C", str(cwd), *extra_cfg, *args], check=False, **kw)
         return proc.returncode, proc.stdout or ""
     except (OSError, subprocess.SubprocessError):
         return 1, ""
@@ -415,6 +422,94 @@ def _git_show_text(cwd: Path, spec: str) -> str | None:
     return out if rc == 0 else None
 
 
+def _filter_tampering_by_reason(findings: list[dict[str, Any]], reason: str | None) -> list[dict[str, Any]]:
+    """依 `tests-removed: <理由>` 精準過濾授權豁免項：
+    - 若理由為空或 None：全部保留（不豁免）。
+    - 若理由點名了具體 `file::test`、`.py` 檔名或 `test_*` 模組／函式識別字：僅豁免被點名的目標，同批未點名之其他檔案／函式照抓不誤。
+    - 若理由未點名任何具體測試檔或 `test_*` 識別字：豁免該單一變更集（呼叫端仍確保跨 commit 與未提交工作樹彼此隔離）。"""
+    if not reason or not reason.strip():
+        return findings
+    txt = reason.strip()
+    explicit_pairs: set[tuple[str, str]] = set()
+    for m in re.finditer(r"([A-Za-z0-9_./\\-]+?)::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)", txt):
+        f_tok = Path(m.group(1).replace("\\", "/")).stem.lower()
+        explicit_pairs.add((f_tok, m.group(2)))
+    cleaned = re.sub(r"[A-Za-z0-9_./\\-]+?::(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+", " ", txt)
+    file_stems = {
+        Path(m.group(0).replace("\\", "/")).stem.lower()
+        for m in re.finditer(r"[A-Za-z0-9_./\\-]+\.py\b", cleaned, re.IGNORECASE)
+    }
+    cleaned2 = re.sub(r"[A-Za-z0-9_./\\-]+\.py\b", " ", cleaned, flags=re.IGNORECASE)
+    test_tokens = set(re.findall(r"\b(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+\b", cleaned2))
+    if not explicit_pairs and not file_stems and not test_tokens:
+        return []
+
+    kept: list[dict[str, Any]] = []
+    for f in findings:
+        f_stem = Path(str(f.get("file") or "").replace("\\", "/")).stem.lower()
+        t_name = str(f.get("test") or "")
+        t_short = t_name.rsplit(".", 1)[-1]
+        matched = False
+        if (f_stem, t_name) in explicit_pairs or (f_stem, t_short) in explicit_pairs:
+            matched = True
+        elif file_stems and test_tokens:
+            matched = f_stem in file_stems and (t_name in test_tokens or t_short in test_tokens)
+        elif file_stems:
+            matched = f_stem in file_stems
+        elif test_tokens:
+            matched = (t_name in test_tokens or t_short in test_tokens or f_stem in {x.lower() for x in test_tokens})
+        if not matched:
+            kept.append(f)
+    return kept
+
+
+def _diff_pairs_between_refs(
+    repo_top: Path,
+    old_ref: str,
+    new_ref: str | None,
+    *,
+    staged: bool = False,
+    only_files: set[str] | None = None,
+) -> list[tuple[str, str, str | None]]:
+    """取得 old_ref 與 new_ref（None 代表當前工作樹，staged=True 代表 Git index）間受保護測試檔之 (rel_file, old_src, new_src)。"""
+    if staged:
+        diff_cmd = ["diff", "--cached", "--name-status", "--no-renames"]
+    elif new_ref is None:
+        diff_cmd = ["diff", old_ref, "--name-status", "--no-renames"]
+    else:
+        diff_cmd = ["diff", old_ref, new_ref, "--name-status", "--no-renames"]
+    rc_d, d_out = _run_git(repo_top, diff_cmd)
+    if rc_d != 0 or not d_out.strip():
+        return []
+    pairs: list[tuple[str, str, str | None]] = []
+    for ln in d_out.splitlines():
+        parts = ln.split("\t", 1)
+        if len(parts) != 2:
+            continue
+        status_ch, rel_f = parts[0].strip(), parts[1].strip()
+        if status_ch.startswith("A") or not _is_protected_py_test(rel_f):
+            continue
+        if only_files is not None and rel_f not in only_files:
+            continue
+        old_s = _git_show_text(repo_top, f"{old_ref}:{rel_f}")
+        if old_s is None:
+            continue
+        if status_ch.startswith("D"):
+            new_s = None
+        elif staged:
+            new_s = _git_show_text(repo_top, f":{rel_f}")
+        elif new_ref is None:
+            fp = repo_top / rel_f
+            try:
+                new_s = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else None
+            except OSError:
+                continue
+        else:
+            new_s = _git_show_text(repo_top, f"{new_ref}:{rel_f}")
+        pairs.append((rel_f, old_s, new_s))
+    return pairs
+
+
 def scan_test_tampering_ast(
     project_dir: Path,
     *,
@@ -427,10 +522,10 @@ def scan_test_tampering_ast(
 ) -> list[dict[str, Any]]:
     """防考生偷改考卷鎖（AST 測試斷言多重集差集檢查）：
     精準抓出刪除測試函式、刪減斷言、以及『淨行數為 0 的常數竄改／比較運算子放寬／例外放寬／assert True』；
-    純新增測試函式、純追加新斷言、排版格式化與修改斷言說明字串皆 0 誤報。"""
+    純新增測試函式、純追加新斷言、排版格式化與修改斷言說明字串皆 0 誤報。
+    豁免隔離鐵律：逐顆 commit 僅看該 commit 自身 `tests-removed:`（且支援點名測試檔／函式精準作用域）；
+    未提交工作樹／暫存區變更絕不繼承歷史 commit 的 `tests-removed:`。"""
     if old_sources is not None and new_sources is not None:
-        if allow_reason:
-            return []
         out_direct: list[dict[str, Any]] = []
         for rel_f in sorted(old_sources):
             if not _is_protected_py_test(rel_f):
@@ -438,102 +533,74 @@ def scan_test_tampering_ast(
             if only_files is not None and rel_f not in only_files:
                 continue
             out_direct.extend(_compare_py_test_sources(rel_f, old_sources[rel_f], new_sources.get(rel_f)))
-        return out_direct
+        return _filter_tampering_by_reason(out_direct, allow_reason)
 
     rc_top, top_out = _run_git(project_dir, ["rev-parse", "--show-toplevel"])
     if rc_top != 0 or not top_out.strip():
         return []
     repo_top = Path(top_out.strip())
-
-    ranges: list[str] = []
-    pairs: list[tuple[str, str, str | None]] = []  # (rel_file, old_src, new_src)
-
-    if staged_only:
-        rc_s, st_out = _run_git(repo_top, ["diff", "--cached", "--name-status", "--no-renames"])
-        if rc_s != 0 or not st_out.strip():
-            return []
-        for ln in st_out.splitlines():
-            parts = ln.split("\t", 1)
-            if len(parts) != 2:
-                continue
-            status_ch, rel_f = parts[0].strip(), parts[1].strip()
-            if status_ch.startswith("A") or not _is_protected_py_test(rel_f):
-                continue
-            if only_files is not None and rel_f not in only_files:
-                continue
-            old_s = _git_show_text(repo_top, f"HEAD:{rel_f}")
-            if old_s is None:
-                continue
-            new_s = None if status_ch.startswith("D") else _git_show_text(repo_top, f":{rel_f}")
-            pairs.append((rel_f, old_s, new_s))
-    else:
-        resolved_base = base_ref
-        if not resolved_base:
-            gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
-            if gh_base and _run_git(repo_top, ["rev-parse", "--verify", "-q", f"origin/{gh_base}"])[0] == 0:
-                resolved_base = f"origin/{gh_base}"
-
-        ref_point: str | None = None
-        read_working_tree = True
-        if resolved_base:
-            rc_mb, mb_out = _run_git(repo_top, ["merge-base", resolved_base, "HEAD"])
-            if rc_mb == 0 and mb_out.strip():
-                ref_point = mb_out.strip()
-                ranges.append(f"{resolved_base}..HEAD")
-        if ref_point is None:
-            rc_w, w_out = _run_git(repo_top, ["diff", "HEAD", "--name-status", "--no-renames"])
-            wt_test_lines = [
-                ln for ln in (w_out.splitlines() if rc_w == 0 else [])
-                if "\t" in ln and _is_protected_py_test(ln.split("\t", 1)[1].strip())
-            ]
-            if wt_test_lines:
-                ref_point = "HEAD"
-                read_working_tree = True
-            elif _run_git(repo_top, ["rev-parse", "--verify", "-q", "HEAD~1"])[0] == 0:
-                ref_point = "HEAD~1"
-                read_working_tree = False
-                ranges.append("HEAD~1..HEAD")
-
-        if not ref_point:
-            return []
-        diff_args = ["diff", ref_point, "--name-status", "--no-renames"] if read_working_tree else ["diff", ref_point, "HEAD", "--name-status", "--no-renames"]
-        rc_d, d_out = _run_git(repo_top, diff_args)
-        if rc_d != 0 or not d_out.strip():
-            return []
-        for ln in d_out.splitlines():
-            parts = ln.split("\t", 1)
-            if len(parts) != 2:
-                continue
-            status_ch, rel_f = parts[0].strip(), parts[1].strip()
-            if status_ch.startswith("A") or not _is_protected_py_test(rel_f):
-                continue
-            if only_files is not None and rel_f not in only_files:
-                continue
-            old_s = _git_show_text(repo_top, f"{ref_point}:{rel_f}")
-            if old_s is None:
-                continue
-            if status_ch.startswith("D"):
-                new_s = None
-            elif read_working_tree:
-                fp = repo_top / rel_f
-                try:
-                    new_s = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else None
-                except OSError:
-                    continue
-            else:
-                new_s = _git_show_text(repo_top, f"HEAD:{rel_f}")
-            pairs.append((rel_f, old_s, new_s))
-
-    if not pairs:
-        return []
-    if allow_reason is None:
-        allow_reason = tests_removed_allowance(repo_top, ranges)
-    if allow_reason:
-        return []
+    explicit_allow = allow_reason if allow_reason is not None else os.environ.get(TESTS_REMOVED_ENV, "").strip()
 
     findings_all: list[dict[str, Any]] = []
-    for rel_f, old_s, new_s in pairs:
-        findings_all.extend(_compare_py_test_sources(rel_f, old_s, new_s))
+    seen_sig: set[tuple[str, str, str, tuple[str, ...]]] = set()
+
+    def _collect_batch(batch_pairs: list[tuple[str, str, str | None]], batch_reason: str | None) -> None:
+        raw_hits: list[dict[str, Any]] = []
+        for rel_f, old_s, new_s in batch_pairs:
+            raw_hits.extend(_compare_py_test_sources(rel_f, old_s, new_s))
+        for h in _filter_tampering_by_reason(raw_hits, batch_reason):
+            sig = (h["file"], h["test"], h["rule"], tuple(h.get("removed_assertions") or ()))
+            if sig not in seen_sig:
+                seen_sig.add(sig)
+                findings_all.append(h)
+
+    if staged_only:
+        st_pairs = _diff_pairs_between_refs(repo_top, "HEAD", None, staged=True, only_files=only_files)
+        _collect_batch(st_pairs, explicit_allow if allow_reason is not None or explicit_allow else None)
+        return findings_all
+
+    resolved_base = base_ref
+    if not resolved_base:
+        gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
+        if gh_base and _run_git(repo_top, ["rev-parse", "--verify", "-q", f"origin/{gh_base}"])[0] == 0:
+            resolved_base = f"origin/{gh_base}"
+
+    ref_point: str | None = None
+    check_wt = True
+    if resolved_base:
+        rc_mb, mb_out = _run_git(repo_top, ["merge-base", resolved_base, "HEAD"])
+        if rc_mb == 0 and mb_out.strip():
+            ref_point = mb_out.strip()
+
+    wt_pairs = _diff_pairs_between_refs(repo_top, "HEAD", None, staged=False, only_files=only_files) if check_wt else []
+    if ref_point is None and not wt_pairs and _run_git(repo_top, ["rev-parse", "--verify", "-q", "HEAD~1"])[0] == 0:
+        ref_point = "HEAD~1"
+
+    # 1. 已提交變更：逐顆 commit 獨立檢查，僅該顆 commit 自身訊息的 tests-removed: 可豁免該顆 commit 點名範圍
+    if ref_point is not None:
+        rc_revs, revs_out = _run_git(repo_top, ["rev-list", "--reverse", "--no-merges", f"{ref_point}..HEAD"])
+        commits = [c.strip() for c in revs_out.splitlines() if c.strip()] if rc_revs == 0 else []
+        for sha in commits:
+            if _run_git(repo_top, ["rev-parse", "--verify", "-q", f"{sha}^"])[0] != 0:
+                continue
+            c_pairs = _diff_pairs_between_refs(repo_top, f"{sha}^", sha, only_files=only_files)
+            if not c_pairs:
+                continue
+            if allow_reason is not None:
+                c_reason = allow_reason
+            elif explicit_allow:
+                c_reason = explicit_allow
+            else:
+                rc_msg, msg_out = _run_git(repo_top, ["log", "-1", "--format=%B", sha])
+                m = TESTS_REMOVED_RE.search(msg_out) if rc_msg == 0 else None
+                c_reason = m.group(1).strip() if m else None
+            _collect_batch(c_pairs, c_reason)
+
+    # 2. 未提交工作樹變更（HEAD -> working tree）：絕不繼承歷史 commit 的 tests-removed:
+    if wt_pairs:
+        wt_reason = allow_reason if allow_reason is not None else (explicit_allow or None)
+        _collect_batch(wt_pairs, wt_reason)
+
     return findings_all
 
 

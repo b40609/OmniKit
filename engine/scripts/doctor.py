@@ -1262,10 +1262,17 @@ def check_startup_token_audit(
         if mname in HEAVY_EAGER_MCPS:
             enabled_heavy_mcps.append((mname, HEAVY_EAGER_MCPS[mname]))
 
+    # 專案根目錄常駐規則負載（Claude 展開專案 CLAUDE.md 的 @import；Codex 與 Antigravity 讀取專案 AGENTS.md）
+    proj_c_rb, proj_c_rtok = _expand_claude_md_bytes(real_repo / "CLAUDE.md")
+    proj_ag_md = real_repo / "AGENTS.md"
+    proj_ag_txt = profiles.text(proj_ag_md) if proj_ag_md.is_file() else ""
+    proj_ag_rb, proj_ag_rtok = len(proj_ag_txt.encode("utf-8")), _est_tokens_str(proj_ag_txt)
+
     # 1. Claude Code 真實開局總預算
     if "claude-code" in agents and claude_dirs:
         cdir = claude_dirs[0]
-        rb, rtok = _expand_claude_md_bytes(cdir / "CLAUDE.md")
+        g_c_rb, g_c_rtok = _expand_claude_md_bytes(cdir / "CLAUDE.md")
+        rb, rtok = g_c_rb + proj_c_rb, g_c_rtok + proj_c_rtok
         sb, stok, ok_n, ext_n = _scan_skill_dir_frontmatter(cdir / "skills", dialect="claude")
         ext_plugins: list[str] = []
         sp = cdir / "settings.json"
@@ -1279,7 +1286,7 @@ def check_startup_token_audit(
                 pass
         total_tok = rtok + stok
         c_detail = (
-            f"估算 ~{total_tok:,} tok（規則展開 {rb:,} B / ~{rtok:,} tok；"
+            f"估算 ~{total_tok:,} tok（規則展開 {rb:,} B / ~{rtok:,} tok［全域 {g_c_rtok:,}＋專案 {proj_c_rtok:,}］；"
             f"開場 Skills {ok_n + ext_n} 個［內建 {ok_n}、外部 {ext_n}］{sb:,} B / ~{stok:,} tok；"
             f"外部啟用外掛 {len(ext_plugins)} 個）"
         )
@@ -1290,7 +1297,8 @@ def check_startup_token_audit(
         xdir = codex_dirs[0]
         ag_md = xdir / "AGENTS.md"
         x_txt = profiles.text(ag_md) if ag_md.is_file() else ""
-        x_rb, x_rtok = len(x_txt.encode("utf-8")), _est_tokens_str(x_txt)
+        g_x_rb, g_x_rtok = len(x_txt.encode("utf-8")), _est_tokens_str(x_txt)
+        x_rb, x_rtok = g_x_rb + proj_ag_rb, g_x_rtok + proj_ag_rtok
         sb1, stok1, ok1, ext1 = _scan_skill_dir_frontmatter(xdir / "skills", dialect="codex")
         sb2, stok2, ok2, ext2 = _scan_skill_dir_frontmatter(env.home / ".agents" / "skills", dialect="codex")
         mcp_cnt = 0
@@ -1305,19 +1313,20 @@ def check_startup_token_audit(
                 pass
         x_total = x_rtok + stok1 + stok2
         x_detail = (
-            f"估算 ~{x_total:,} tok（規則 {x_rb:,} B / ~{x_rtok:,} tok；"
+            f"估算 ~{x_total:,} tok（規則 {x_rb:,} B / ~{x_rtok:,} tok［全域 {g_x_rtok:,}＋專案 {proj_ag_rtok:,}］；"
             f"開場 Skills {ok1 + ok2 + ext1 + ext2} 個［內建 {ok1 + ok2}、外部 {ext1 + ext2}］"
             f"{sb1 + sb2:,} B / ~{stok1 + stok2:,} tok；啟用 MCP {mcp_cnt} 個）"
         )
         out.append(row("開局預算審計", "Codex", "真實開局常駐總量", OK, x_detail))
 
-    # 3. Antigravity（含 T3 實例外部 config/skills 與重型 Eager MCP）真實開局總預算
+    # 3. Antigravity（含 T3 實例獨立外部 config/skills 與重型 Eager MCP）真實開局總預算
     if "antigravity" in agents:
         gem_dir = env.home / ".gemini"
         g_ag = profiles.text(gem_dir / "AGENTS.md") if (gem_dir / "AGENTS.md").is_file() else ""
         g_pe = profiles.text(gem_dir / "GEMINI.md") if (gem_dir / "GEMINI.md").is_file() else ""
-        g_rb = len((g_ag + g_pe).encode("utf-8"))
-        g_rtok = _est_tokens_str(g_ag + g_pe)
+        g_g_rb = len((g_ag + g_pe).encode("utf-8"))
+        g_g_rtok = _est_tokens_str(g_ag + g_pe)
+        g_rb, g_rtok = g_g_rb + proj_ag_rb, g_g_rtok + proj_ag_rtok
         g_sb, g_stok, g_ok_n, g_ext_n = _scan_skill_dir_frontmatter(gem_dir / "config" / "skills", dialect="antigravity")
         # 補掃 T3 Antigravity 實例獨立目錄下未連結到 ~/.gemini 的外部 config/skills（取最大實例代表最差開局）
         max_inst_ext_b, max_inst_ext_tok, max_inst_ext_n = 0, 0, 0
@@ -1348,7 +1357,7 @@ def check_startup_token_audit(
             if enabled_heavy_mcps else f"；T3 啟用 MCP {len(enabled_t3_mcp_names)} 個"
         )
         ag_detail = (
-            f"估算 ~{ag_total:,} tok（規則 {g_rb:,} B / ~{g_rtok:,} tok；"
+            f"估算 ~{ag_total:,} tok（規則 {g_rb:,} B / ~{g_rtok:,} tok［全域 {g_g_rtok:,}＋專案 {proj_ag_rtok:,}］；"
             f"開場 Skills {g_ok_n + g_ext_n + max_inst_ext_n} 個［內建 {g_ok_n}、外部 {g_ext_n + max_inst_ext_n}］"
             f"{g_sb + max_inst_ext_b:,} B / ~{g_stok + max_inst_ext_tok:,} tok{heavy_note}）"
         )
@@ -1356,10 +1365,12 @@ def check_startup_token_audit(
 
     # 4. 殭屍／孤兒帳號殘留與廢棄 .claude/worktrees 磁碟膨脹檢查
     bloat_notes: list[str] = []
-    if t3_doc:
-        live_insts = t3_doc.get("providerInstances") if isinstance(t3_doc.get("providerInstances"), dict) else {}
+    has_t3_cfg = t3_settings.is_file()
+    live_insts = homes.t3_instances(env.home, environ) if has_t3_cfg else None
+    valid_t3_ids = (set(live_insts or {}) | {"antigravity", "claudeAgent", "codex"}) if has_t3_cfg else set()
+    if t3_doc and has_t3_cfg:
         prefs = t3_doc.get("providerModelPreferences") if isinstance(t3_doc.get("providerModelPreferences"), dict) else {}
-        orphan_prefs = sorted(k for k in prefs if k not in live_insts)
+        orphan_prefs = sorted(k for k in prefs if k not in valid_t3_ids)
         if orphan_prefs:
             bloat_notes.append(f"T3 settings.json providerModelPreferences 殘留已刪除實例鍵：{'、'.join(orphan_prefs[:4])}")
         favs = t3_doc.get("favorites") if isinstance(t3_doc.get("favorites"), list) else []
@@ -1367,7 +1378,7 @@ def check_startup_token_audit(
             str(f.get("providerInstanceId") or f.get("provider") or "")
             for f in favs if isinstance(f, dict)
             and (f.get("providerInstanceId") or f.get("provider"))
-            and str(f.get("providerInstanceId") or f.get("provider")) not in live_insts
+            and str(f.get("providerInstanceId") or f.get("provider")) not in valid_t3_ids
         })
         if orphan_favs:
             bloat_notes.append(f"T3 settings.json favorites 殘留已刪除實例鍵：{'、'.join(orphan_favs[:4])}")
@@ -1376,26 +1387,32 @@ def check_startup_token_audit(
             try:
                 pdoc = json.loads(pool_f.read_text("utf-8-sig", errors="replace"))
                 paccts = pdoc.get("accounts") if isinstance(pdoc, dict) and isinstance(pdoc.get("accounts"), dict) else {}
-                orphan_pool = sorted(k for k in paccts if k not in live_insts and k != "claudeAgent")
+                orphan_pool = sorted(k for k in paccts if k not in valid_t3_ids)
                 if orphan_pool:
                     bloat_notes.append(f"pool-state.json 殘留已不在 T3 之實例：{'、'.join(orphan_pool[:4])}")
             except (OSError, ValueError):
                 pass
-        try:
-            import accounts as _acc_mod
-            import dispatch as _disp_mod
-            pname, pfolder = profiles.resolve(real_repo / "data", env.state)
-            mine_d = _disp_mod.personal(pfolder)
-            if mine_d:
-                reg_rows = _acc_mod.registry(live_insts, mine_d, _acc_mod.load_terms(real_repo / "data"))
-                bad_insts = [
-                    r["id"] for r in reg_rows
-                    if r["registered"] and (r["in_t3"] is False and r["id"] != "claudeAgent" or any("訂閱已到期" in p for p in r["problems"]))
-                ]
-                if bad_insts:
-                    bloat_notes.append(f"profile({pname})/dispatch.md 含已過期或不在 T3 之殭屍實例：{'、'.join(bad_insts[:4])}")
-        except Exception:
-            pass
+    import yaml as _yaml_mod
+    try:
+        import accounts as _acc_mod
+        import dispatch as _disp_mod
+        pname, _ = profiles.resolve(real_repo / "data", env.state)
+        pfolder = profiles.folder(real_repo / "data", env.state, pname)
+        mine_d = _disp_mod.personal(pfolder) if pfolder else None
+        if mine_d:
+            reg_rows = _acc_mod.registry(live_insts, mine_d, _acc_mod.load_terms(real_repo / "data"))
+            bad_insts = [
+                r["id"] for r in reg_rows
+                if r["registered"] and (
+                    (r["in_t3"] is False and r["id"] != "claudeAgent")
+                    or any("訂閱已到期" in p for p in r["problems"])
+                    or "訂閱已到期" in str((r.get("auto") or (None, ""))[1])
+                )
+            ]
+            if bad_insts:
+                bloat_notes.append(f"profile({pname})/dispatch.md 含已過期或不在 T3 之殭屍實例：{'、'.join(bad_insts[:4])}")
+    except (OSError, ValueError, _yaml_mod.YAMLError, SystemExit):
+        pass
 
     claude_wt_dir = real_repo / ".claude" / "worktrees"
     if claude_wt_dir.is_dir():

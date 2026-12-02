@@ -202,9 +202,11 @@ def can_auto(row, what="auto_dispatch", now=None):
         # P1-C3：Antigravity 不接受「沒寫就當本人」；缺填 owner 一樣拒用，避免把別人的帳號排進派工
         return False, f"Antigravity 實例沒有登記 owner: self（目前 {row.get('owner')!r}）；本人持有確認前拒用"
     if row["in_t3"] is False:
-        has_own_cli_dir = isinstance(row.get("config_dir"), str) and bool(row["config_dir"].strip())
-        if row["driver"] != "claudeAgent" or (row["id"] != "claudeAgent" and not has_own_cli_dir):
+        if row["driver"] != "claudeAgent" or row["id"] != "claudeAgent":
             return False, "T3 裡沒有這個實例"
+        cdir = row.get("config_dir")
+        if isinstance(cdir, str) and cdir.strip() and not Path(cdir).expanduser().is_dir():
+            return False, f"Claude 設定目錄不存在：{cdir}"
     perm = row["terms"].get(what, "needs_ack")
     if perm == "forbidden":
         return False, f"規約不允許（{row['driver']} {row['auth_mode']}：{what} forbidden）"

@@ -300,31 +300,179 @@ def test_review_circuit_breaker_and_brief_block_trial():
         )
 
 
-def test_ast_test_protection_guard_git_and_done_check_hints(tmp_path: Path):
-    proj = tmp_path / "user_repo"
-    (proj / "tests").mkdir(parents=True)
-    env_g = {"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "NUL" if sys.platform == "win32" else "/dev/null"}
-    subprocess.run(["git", "init", "-q", "-b", "main", str(proj)], check=True, env={**dict(__import__("os").environ), **env_g})
-    test_f = proj / "tests" / "test_math.py"
-    test_f.write_text("def test_core():\n    assert 2 + 2 == 4\n    assert 'ok' in 'ok!'\n", encoding="utf-8")
-    ev_f = proj / "evidence.log"
-    ev_f.write_text("pytest passed\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(proj), "-c", "user.name=t", "-c", "user.email=t@e", "add", "."], check=True)
-    subprocess.run(["git", "-C", str(proj), "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "init"], check=True)
+def test_ast_test_protection_guard_git_and_done_check_hints():
+    # 使用短暫存基底與 core.longpaths=true，防止 Windows CI 將 $TEMP / --basetemp 設超過 260 字元時 Git SetCurrentDirectory / Filename too long
+    os_mod = __import__("os")
+    tf_mod = __import__("tempfile")
+    env_g = {
+        **dict(os_mod.environ),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "NUL" if sys.platform == "win32" else "/dev/null",
+    }
+    short_parent: str | None = None
+    if sys.platform == "win32" and len(tf_mod.gettempdir()) > 160:
+        local_app = os_mod.environ.get("LOCALAPPDATA") or ""
+        if local_app and len(local_app) < 120 and Path(local_app).is_dir():
+            cand_tmp = Path(local_app) / "Temp"
+            if cand_tmp.is_dir():
+                short_parent = str(cand_tmp)
+    with tf_mod.TemporaryDirectory(prefix="tp", dir=short_parent) as short_base:
+        proj = Path(short_base) / "p"
+        (proj / "tests").mkdir(parents=True)
+        subprocess.run(["git", "-c", "core.longpaths=true", "init", "-q", "-b", "main", str(proj)], check=True, env=env_g)
+        test_f = proj / "tests" / "test_math.py"
+        test_f.write_text("def test_core():\n    assert 2 + 2 == 4\n    assert 'ok' in 'ok!'\n", encoding="utf-8")
+        other_f = proj / "tests" / "test_other.py"
+        other_f.write_text("def test_keep():\n    assert 'x' == 'x'\n", encoding="utf-8")
+        ev_f = proj / "evidence.log"
+        ev_f.write_text("pytest passed\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(proj), "-c", "core.longpaths=true", "-c", "user.name=t", "-c", "user.email=t@e", "add", "."], check=True, env=env_g)
+        subprocess.run(["git", "-C", str(proj), "-c", "core.longpaths=true", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-m", "init"], check=True, env=env_g)
 
-    # 考生偷把期望值 4 改成 5（淨行數 0、斷言數沒減）-> wiring_audit --check-tests 硬阻斷，done_check 列入 hints 但不改 problems 主判定
-    test_f.write_text("def test_core():\n    assert 2 + 2 == 5\n    assert 'ok' in 'ok!'\n", encoding="utf-8")
-    res_strict = wiring_audit.audit_user_project(proj, check_tests=True)
-    assert res_strict["ok"] is False
-    assert any(p["kind"] == "test_tampering" and p["rule"] == "assertion_modified_or_relaxed" for p in res_strict["problems"])
+        # 考生偷把期望值 4 改成 5（淨行數 0、斷言數沒減）-> wiring_audit --check-tests 硬阻斷，done_check 列入 hints 但不改 problems 主判定
+        test_f.write_text("def test_core():\n    assert 2 + 2 == 5\n    assert 'ok' in 'ok!'\n", encoding="utf-8")
+        res_strict = wiring_audit.audit_user_project(proj, check_tests=True)
+        assert res_strict["ok"] is False
+        assert any(p["kind"] == "test_tampering" and p["rule"] == "assertion_modified_or_relaxed" for p in res_strict["problems"])
 
-    msg = (
-        "【完成待收尾】已完成檢查（只在這台）。\n\n"
-        "| 需求項目 | 驗證層級 | 結果 | 證據位置 |\n"
-        "|---|---|---|---|\n"
-        "| 核心檢查 | 實跑觀察 | 通過 | `evidence.log` |\n\n"
-        "沒驗的範圍：無\n"
+        msg = (
+            "【完成待收尾】已完成檢查（只在這台）。\n\n"
+            "| 需求項目 | 驗證層級 | 結果 | 證據位置 |\n"
+            "|---|---|---|---|\n"
+            "| 核心檢查 | 實跑觀察 | 通過 | `evidence.log` |\n\n"
+            "沒驗的範圍：無\n"
+        )
+        dc = done_check.check(msg, cwd=str(proj), touched_files={"tests/test_math.py"}, session_scoped=True)
+        assert any(code == "test-protection" for code, _ in dc.hints)
+        assert not any(code == "test-protection" for code, _ in dc.problems)
+
+        # R1 審查 P1-1 回歸鎖：commit 點名豁免 test_math 後，未提交工作樹竄改或同批無關檔案 test_other 竄改絕不被一併放行
+        subprocess.run(
+            ["git", "-C", str(proj), "-c", "core.longpaths=true", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-q", "-am", "chore: update math\n\ntests-removed: test_math 規格調整"],
+            check=True,
+            env=env_g,
+        )
+        assert wiring_audit.scan_test_tampering_ast(proj, base_ref="HEAD~1") == []
+        other_f.write_text("def test_keep():\n    assert True\n", encoding="utf-8")
+        wt_hits = wiring_audit.scan_test_tampering_ast(proj, base_ref="HEAD~1")
+        assert len(wt_hits) == 1 and wt_hits[0]["rule"] == "assertion_tautology"
+        # 即使同一顆 commit 同時偷改未點名的 test_other，點名過濾仍精準攔截 test_other
+        scoped_hits = wiring_audit.scan_test_tampering_ast(
+            proj,
+            old_sources={"tests/test_math.py": "def test_core():\n    assert 1 == 1\n", "tests/test_other.py": "def test_keep():\n    assert 2 == 2\n"},
+            new_sources={"tests/test_math.py": "def test_core():\n    assert 1 == 2\n", "tests/test_other.py": "def test_keep():\n    assert True\n"},
+            allow_reason="更新 test_math::test_core 期望值",
+        )
+        assert len(scoped_hits) == 1 and scoped_hits[0]["file"] == "tests/test_other.py"
+
+
+def test_r1_cross_review_regressions(tmp_path: Path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    pol = dispatch.policy(ROOT / "data")
+    sample = dispatch.personal(dispatch.SAMPLE_PROFILE)
+    table = dispatch.resolved(pol, sample, "claude")
+
+    # 1. R1 P1-2：並行 --track 不得雙雙穿過第 3 輪，且同專案已有滿額工作包時省略 --work 必硬攔截
+    st_dir = tmp_path / "conc_state"
+    (st_dir / "dispatch").mkdir(parents=True)
+    log_f = dispatch.log_path(st_dir)
+    two_revs = [
+        {"schema_version": 2, "origin": "field", "project": "P", "work_id": "w", "role": "reviewer", "verdict": "pass", "subject_pass": True, "model_ok": True}
+        for _ in range(2)
+    ]
+    log_f.write_text("\n".join(json.dumps(r) for r in two_revs) + "\n", encoding="utf-8")
+
+    start_gate = Barrier(2)
+
+    def _run_concurrent_brief():
+        start_gate.wait(timeout=10)
+        try:
+            return dispatch.main(["brief", "--task", "major-change", "--author-class", "gemini-carbon", "--project", "P", "--work", "w", "--track", "--json"])
+        except SystemExit as exc:
+            return str(exc)
+
+    from unittest.mock import patch
+    with patch.object(dispatch, "context", return_value=(ROOT / "data", st_dir, "sample", dispatch.SAMPLE_PROFILE)), \
+         patch.object(dispatch, "live_view", return_value={"table": table, "burn": None}), \
+         patch.object(dispatch, "test_tampering_alert_for", return_value=None):
+        with ThreadPoolExecutor(2) as pool:
+            f1, f2 = pool.submit(_run_concurrent_brief), pool.submit(_run_concurrent_brief)
+            r1, r2 = f1.result(), f2.result()
+        assert sum(1 for x in (r1, r2) if x == 0) == 1
+        assert sum(1 for x in (r1, r2) if isinstance(x, str) and "審查斷路器觸發" in x) == 1
+        # 此時 w 已達 3/3 輪（2 log + 1 pending），省略 --work 企圖繞過必被硬攔截
+        with pytest.raises(SystemExit, match="審查斷路器防繞過"):
+            dispatch.main(["brief", "--task", "major-change", "--author-class", "gemini-carbon", "--project", "P", "--json"])
+
+    # 2. R1 P1-3：缺 work_id 的重複紀錄重播 20 次不得計入 ambitious-brief 湊滿轉正門檻
+    no_work_row = {
+        "schema_version": 2, "origin": "field", "project": "P", "task": "design-decision", "level": "high",
+        "class": "gemini-carbon", "thinking": "high", "role": "author", "verdict": "pass", "first_pass": True,
+        "model_ok": True, "trial": "ambitious-brief", "review_findings": 0, "duration_sec": 110.0,
+    }
+    st_replay = dispatch.stats(pol, [no_work_row] * 20 + [{**no_work_row, "control": True, "review_findings": 1}] * 20)["trials"]["ambitious-brief"][0]
+    assert st_replay["arm"]["n"] == 0 and st_replay["baseline"]["n"] == 0 and st_replay["promote"] is False
+
+    # 3. R1 P1-4：已從 T3 移除之 Claude 副實例（即使殘留 config_dir 字串）一律拒用，不污染審查路由
+    missing_dir = tmp_path / "missing_claude_sub"
+    mine_sub = {"instances": {"claudeAgent_sub_removed": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23", "config_dir": str(missing_dir)}}}
+    rr, judge, model_n = accounts.annotate(pol, mine_sub, ROOT / "data", tmp_path / "s4", t3={}, rates={}, pool_doc={})
+    assert rr[0]["in_t3"] is False and rr[0]["auto"][0] is False
+    pick_sub = dispatch.brief_pick(pol, mine_sub, dispatch.resolved(pol, mine_sub, "codex", judge, model_n), None, "verify", "gemini-carbon")
+    assert not (pick_sub["review"] or {}).get("instance")
+
+    # 4. R1 P1-5 ＋ Opus P1：doctor 開局審計納入專案規則，且正確偵測 profile/dispatch.md 殭屍實例、不誤報預設 antigravity
+    doc_home = tmp_path / "doc_home"
+    doc_state = doc_home / ".omnikit"
+    prof_z = doc_state / "profiles" / "zz"
+    prof_z.mkdir(parents=True)
+    (prof_z / "AGENTS.md").write_text("# Profile zz\n", encoding="utf-8")
+    (prof_z / "dispatch.md").write_text(
+        "```yaml\ninstances:\n"
+        "  claudeAgent_old:\n    driver: claudeAgent\n    classes: [claude-opus]\n    owner: self\n    tos_ack: '2026-11-23'\n    access_ends: '2026-11-28T00:00:00+08:00'\n"
+        "  claudeAgent_expired_in_t3:\n    driver: claudeAgent\n    classes: [claude-opus]\n    owner: self\n    tos_ack: '2026-11-23'\n    access_ends: '2026-11-28T00:00:00+08:00'\n"
+        "```\n",
+        encoding="utf-8",
     )
-    dc = done_check.check(msg, cwd=str(proj), touched_files={"tests/test_math.py"}, session_scoped=True)
-    assert any(code == "test-protection" for code, _ in dc.hints)
-    assert not any(code == "test-protection" for code, _ in dc.problems)
+    (doc_state / "profile.json").write_text(json.dumps({"profile": "zz"}), encoding="utf-8")
+    t3_set = doc_home / ".t3" / "userdata" / "settings.json"
+    t3_set.parent.mkdir(parents=True)
+    t3_set.write_text(
+        json.dumps({
+            "providerInstances": {"codex": {"driver": "codex"}, "claudeAgent_expired_in_t3": {"driver": "claudeAgent"}},
+            "providerModelPreferences": {"antigravity": "gemini-4-carbon"},
+            "favorites": [{"providerInstanceId": "antigravity", "model": "gemini-4-carbon"}],
+        }),
+        encoding="utf-8",
+    )
+    doc_env = sync.Env(home=doc_home, repo=ROOT, state=doc_state, environ={})
+    aud = doctor.check_startup_token_audit(doc_env, ["claude-code", "codex", "antigravity"], [doc_home / ".claude"], [doc_home / ".codex"], {})
+    c_row = next(r for r in aud if r["agent"] == "Claude Code")
+    x_row = next(r for r in aud if r["agent"] == "Codex")
+    g_row = next(r for r in aud if r["agent"] == "Antigravity")
+    z_row = next(r for r in aud if r["item"] == "孤兒帳號與廢棄 worktree")
+    assert not c_row["detail"].startswith("估算 ~0 tok") and "專案 " in c_row["detail"] and "專案 0］" not in c_row["detail"]
+    assert not x_row["detail"].startswith("估算 ~0 tok") and "專案 " in x_row["detail"] and "專案 0］" not in x_row["detail"]
+    assert not g_row["detail"].startswith("估算 ~0 tok") and "專案 " in g_row["detail"] and "專案 0］" not in g_row["detail"]
+    assert z_row["status"] == doctor.WARN and "claudeAgent_old" in z_row["detail"] and "claudeAgent_expired_in_t3" in z_row["detail"]
+    assert "antigravity" not in z_row["detail"]
+
+    # 5. R1 P1-6：DB Zero 帳本同 URL 重新收錄換 item_id 時自動淘汰舊處置，且活表帶尾斜線 URL 正確與帳本去重
+    prep = _load_ambitious_prep()
+    l_file = tmp_path / "re_ledger.jsonl"
+    l_file.write_text(
+        json.dumps({"item_id": "old", "canonical_url": "https://example.test/widget", "title": "Widget", "target_project": "P", "disposition": "dismissed"}) + "\n"
+        + json.dumps({"item_id": "new", "canonical_url": "https://example.test/widget", "title": "Widget", "target_project": "P", "disposition": "internalized"}) + "\n",
+        encoding="utf-8",
+    )
+    db_file = tmp_path / "slash_omnikeep.db"
+    import sqlite3
+    con = sqlite3.connect(db_file)
+    con.execute("CREATE TABLE items (id TEXT PRIMARY KEY, title_l1 TEXT, url TEXT, summary_l1 TEXT)")
+    con.execute("INSERT INTO items VALUES ('live_dup', 'Widget', 'https://example.test/widget/', 'dup')")
+    con.commit()
+    con.close()
+    l_hits = prep.search_omnikeep(db_file, "Widget", ledger_path=l_file)["hits"]
+    assert [(h["id"], h["disposition"]) for h in l_hits] == [("new", "internalized")]
