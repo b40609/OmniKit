@@ -27,7 +27,9 @@ from __future__ import annotations
 
 import argparse
 import ast
+import functools
 import json
+import operator
 import os
 import re
 import shutil
@@ -438,28 +440,70 @@ def _match_test_file_spec(kind: str, val: str, norm_hit_file: str, hit_stem: str
 def _filter_tampering_by_reason(findings: list[dict[str, Any]], reason: str | None) -> list[dict[str, Any]]:
     """依 `tests-removed: <理由>` 精準過濾授權豁免項：
     - 若理由為空或 None：全部保留（不豁免）。
-    - 若理由點名含目錄路徑之 `dir/test_x.py::fn` 或 `dir/test_x.py`：嚴格比對完整相對路徑（或尾端完整目錄段），絕不退化成裸檔名避免跨目錄碰撞。
+    - 若理由點名含目錄路徑之 `dir/test_x.py::fn` 或 `dir/test_x.py`（支援單／雙／反引號包住含空白或 Unicode 路徑）：嚴格比對完整相對路徑（或尾端完整目錄段），絕不退化成裸檔名避免跨目錄碰撞。
     - 若理由點名不含路徑之裸檔名／`test_*` 識別字：僅豁免對應檔名或函式，同批未點名目標照抓不誤。
     - 若理由未點名任何具體測試檔或 `test_*` 識別字：豁免該單一變更集（呼叫端仍確保跨 commit 與未提交工作樹彼此隔離）。"""
     if not reason or not reason.strip():
         return findings
     txt = reason.strip()
     explicit_pairs: set[tuple[str, str, str]] = set()
-    for m in re.finditer(r"([A-Za-z0-9_./\\-]+?)::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)", txt):
-        raw_p = _norm_test_rel_path(m.group(1))
-        if "/" in raw_p:
-            explicit_pairs.add(("path", raw_p, m.group(2)))
-        else:
-            explicit_pairs.add(("stem", Path(raw_p).stem.lower(), m.group(2)))
-    cleaned = re.sub(r"[A-Za-z0-9_./\\-]+?::(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+", " ", txt)
     file_specs: set[tuple[str, str]] = set()
-    for m in re.finditer(r"[A-Za-z0-9_./\\-]+\.py\b", cleaned, re.IGNORECASE):
-        raw_p = _norm_test_rel_path(m.group(0))
+
+    def _add_pair(raw_path: str, test_name: str) -> None:
+        raw_p = _norm_test_rel_path(raw_path)
+        if not raw_p:
+            return
+        if "/" in raw_p:
+            explicit_pairs.add(("path", raw_p, test_name))
+        else:
+            explicit_pairs.add(("stem", Path(raw_p).stem.lower(), test_name))
+
+    def _add_file(raw_path: str) -> None:
+        raw_p = _norm_test_rel_path(raw_path)
+        if not raw_p:
+            return
         if "/" in raw_p:
             file_specs.add(("path", raw_p))
         else:
             file_specs.add(("stem", Path(raw_p).stem.lower()))
-    cleaned2 = re.sub(r"[A-Za-z0-9_./\\-]+\.py\b", " ", cleaned, flags=re.IGNORECASE)
+
+    # 先抽取帶引號的含空白／Unicode 路徑，避免空白把完整相對路徑截斷成後段目錄
+    def _sub_quoted_pair(m: re.Match[str]) -> str:
+        _add_pair(m.group(2), m.group(3))
+        return " "
+
+    cleaned = re.sub(
+        r"""(["'`])([^"'`\r\n]+?\.py)::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)\1""",
+        _sub_quoted_pair,
+        txt,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(
+        r"""(["'`])([^"'`\r\n]+?\.py)\1::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)""",
+        _sub_quoted_pair,
+        cleaned,
+        flags=re.IGNORECASE,
+    )
+
+    def _sub_quoted_file(m: re.Match[str]) -> str:
+        candidate = m.group(2).strip()
+        if any(ch in candidate for ch in ("：", "；", "，", "、", ";", ",")):
+            return m.group(0)
+        _add_file(candidate)
+        return " "
+
+    cleaned = re.sub(r"""(["'`])([^"'`\r\n]+?\.py)\1""", _sub_quoted_file, cleaned, flags=re.IGNORECASE)
+
+    # 再抽取未帶引號的路徑與測試點名
+    unquoted_path = r"""[^\s"'`,;()[\]{}:：；，、（）【】]+?"""
+    for m in re.finditer(rf"({unquoted_path})::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)", cleaned):
+        _add_pair(m.group(1), m.group(2))
+    cleaned = re.sub(rf"{unquoted_path}::(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+", " ", cleaned)
+
+    unquoted_py = r"""[^\s"'`,;()[\]{}:：；，、（）【】]+\.py(?=$|[\s"'`,;()[\]{}:：；，、（）【】])"""
+    for m in re.finditer(unquoted_py, cleaned, re.IGNORECASE):
+        _add_file(m.group(0))
+    cleaned2 = re.sub(unquoted_py, " ", cleaned, flags=re.IGNORECASE)
     test_tokens = set(re.findall(r"\b(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+\b", cleaned2))
     if not explicit_pairs and not file_specs and not test_tokens:
         return []
@@ -627,30 +671,78 @@ def scan_test_tampering_ast(
                     continue
                 _collect_batch(c_pairs, _commit_reason(sha))
             else:
-                # 合併 commit（evil merge 偵測）：僅當對所有 parent 都成立的測試竄改（憑空引入或解衝突偷改）才記為命中，正常合併零誤報
-                per_parent_hits: list[list[dict[str, Any]]] = []
-                per_parent_keys: list[set[tuple[str, str]]] = []
+                # 合併 commit（evil merge 偵測）：僅當對所有 parent 都成立的檔案刪除／函式移除／相同斷言被刪改（斷言級多重集交集）
+                # 才記為命中，消除兩分支各自合法改同測試不同斷言後乾淨 ort 合併的誤攔。
+                per_parent_pairs: list[dict[str, tuple[str, str | None]]] = []
                 short_circuit = False
                 for p_sha in parents:
                     p_pairs = _diff_pairs_between_refs(repo_top, p_sha, sha, only_files=only_files)
                     if not p_pairs:
                         short_circuit = True
                         break
-                    p_hits: list[dict[str, Any]] = []
-                    for rel_f, old_s, new_s in p_pairs:
-                        p_hits.extend(_compare_py_test_sources(rel_f, old_s, new_s))
-                    if not p_hits:
-                        short_circuit = True
-                        break
-                    per_parent_hits.append(p_hits)
-                    per_parent_keys.append({(h["file"], h["test"]) for h in p_hits})
-                if short_circuit or not per_parent_keys:
+                    per_parent_pairs.append({rel_f: (old_s, new_s) for rel_f, old_s, new_s in p_pairs})
+                if short_circuit or not per_parent_pairs:
                     continue
-                common_keys = set.intersection(*per_parent_keys)
-                if not common_keys:
+                common_files = set.intersection(*(set(m.keys()) for m in per_parent_pairs))
+                if not common_files:
                     continue
-                evil_hits = [h for h in per_parent_hits[0] if (h["file"], h["test"]) in common_keys]
-                _append_hits(evil_hits, _commit_reason(sha))
+                evil_hits: list[dict[str, Any]] = []
+                for rel_f in sorted(common_files):
+                    per_parent_file_hits: list[dict[str, dict[str, Any]]] = []
+                    for p_map in per_parent_pairs:
+                        old_s, new_s = p_map[rel_f]
+                        fhits = _compare_py_test_sources(rel_f, old_s, new_s)
+                        if not fhits:
+                            per_parent_file_hits = []
+                            break
+                        per_parent_file_hits.append({h["test"]: h for h in fhits})
+                    if not per_parent_file_hits:
+                        continue
+                    common_tests = set.intersection(*(set(m.keys()) for m in per_parent_file_hits))
+                    if not common_tests:
+                        continue
+                    new_src_common = per_parent_pairs[0][rel_f][1]
+                    new_ast_map = _extract_py_test_assertions(new_src_common) if new_src_common is not None else None
+                    old_ast_maps: list[dict[str, Counter[str]] | None] | None = None
+                    for t_name in sorted(common_tests):
+                        hits_for_t = [m[t_name] for m in per_parent_file_hits]
+                        rules_for_t = {h["rule"] for h in hits_for_t}
+                        if t_name == "*" or rules_for_t == {"test_function_removed"}:
+                            evil_hits.append(hits_for_t[0])
+                            continue
+                        if new_ast_map is None or t_name not in new_ast_map:
+                            continue
+                        if old_ast_maps is None:
+                            old_ast_maps = [_extract_py_test_assertions(p_map[rel_f][0]) for p_map in per_parent_pairs]
+                        missing_counters: list[Counter[str]] = []
+                        valid_all = True
+                        for omap in old_ast_maps:
+                            if omap is None or t_name not in omap:
+                                valid_all = False
+                                break
+                            diff_c = omap[t_name] - new_ast_map[t_name]
+                            if not diff_c:
+                                valid_all = False
+                                break
+                            missing_counters.append(diff_c)
+                        if not valid_all or not missing_counters:
+                            continue
+                        common_missing = functools.reduce(operator.and_, missing_counters)
+                        if not common_missing:
+                            continue
+                        rem_list = list(common_missing.elements())
+                        base_h = dict(hits_for_t[0])
+                        base_h["removed_assertions"] = rem_list[:3]
+                        preview_old = "；".join(s[:80] for s in rem_list[:2])
+                        add_list = list(base_h.get("added_assertions") or ())
+                        preview_new = (" -> 新寫法：" + "；".join(s[:80] for s in add_list[:2])) if add_list else ""
+                        base_h["detail"] = (
+                            f"`{t_name}` 在合併提交中刪改所有分支共同既有斷言（共 {len(rem_list)} 條）：原斷言 `{preview_old}`{preview_new}；"
+                            "嚴禁藉合併提交偷改考卷（合法規格變更請於合併 commit 寫明 `tests-removed: <理由>`）"
+                        )
+                        evil_hits.append(base_h)
+                if evil_hits:
+                    _append_hits(evil_hits, _commit_reason(sha))
 
     # 2. 未提交工作樹變更（HEAD -> working tree）：絕不繼承歷史 commit 的 tests-removed:
     if wt_pairs:

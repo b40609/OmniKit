@@ -146,11 +146,50 @@ def access_end(row):
     return dt if dt.tzinfo else dt.astimezone()
 
 
-def _expand_dir(raw: str) -> Path:
+def _expand_dir(raw: str, home: Path | None = None) -> Path:
     s = raw.strip()
+    base = Path(home) if home is not None else Path.home()
     if s == "~" or s.startswith(("~/", "~\\")):
-        return Path.home() / s[2:] if len(s) > 1 else Path.home()
+        return base / s[2:] if len(s) > 1 else base
     return Path(os.path.expandvars(s))
+
+
+def _canonical_dir(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path.absolute()
+
+
+def _is_default_claude_dir(path: Path, home: Path | None = None) -> bool:
+    base = Path(home) if home is not None else Path.home()
+    return os.path.normcase(str(_canonical_dir(path))) == os.path.normcase(str(_canonical_dir(base / ".claude")))
+
+
+def _claude_dir_problem(iid, cdir, in_t3, home_path_checked, hpath, *, home: Path | None = None) -> str | None:
+    """驗證 Claude 實例設定目錄：拒用非字串／空白 config_dir、不存在目錄，以及副實例指向主目錄 ~/.claude。
+    保留純 CLI（in_t3 is None）副實例使用獨立存在目錄（如 ~/.claude-alt）的合法能力。"""
+    if cdir is not None:
+        if not (isinstance(cdir, str) and cdir.strip()):
+            return f"Claude config_dir 格式無效（須為非空路徑字串）：{cdir!r}"
+        exp_c = _expand_dir(cdir, home)
+        if not exp_c.is_dir():
+            return f"Claude 設定目錄不存在：{cdir}"
+        if iid != "claudeAgent" and _is_default_claude_dir(exp_c, home):
+            return f"Claude 副實例 config_dir 不可指向主目錄 ~/.claude：{cdir}"
+        return None
+    if iid != "claudeAgent":
+        if in_t3 is None:
+            return "沒有 T3 設定檔且未設定有效 config_dir，拒用 Claude 副實例以免誤綁 ~/.claude"
+        if in_t3 is True and home_path_checked:
+            if not (isinstance(hpath, str) and hpath.strip()):
+                return "T3 裡的 Claude 副實例未設定 homePath 或 config_dir，拒用以免誤綁 ~/.claude"
+            exp_h = _expand_dir(hpath, home)
+            if not exp_h.is_dir():
+                return f"T3 Claude 副實例 homePath 目錄不存在：{hpath}"
+            if _is_default_claude_dir(exp_h, home):
+                return f"T3 Claude 副實例 homePath 不可指向主目錄 ~/.claude：{hpath}"
+    return None
 
 
 def registry(t3, mine, terms, now=None):
@@ -187,15 +226,9 @@ def registry(t3, mine, terms, now=None):
         if live is not None and not live.get("enabled", True):
             r["problems"].append("T3 裡停用")
         if driver == "claudeAgent":
-            cdir = spec.get("config_dir")
-            has_cdir = isinstance(cdir, str) and bool(cdir.strip())
-            if has_cdir and not _expand_dir(cdir).is_dir():
-                r["problems"].append(f"Claude 設定目錄不存在：{cdir}")
-            elif iid != "claudeAgent" and live_has_hp and not has_cdir:
-                if not (isinstance(hpath, str) and hpath.strip()):
-                    r["problems"].append("T3 裡的 Claude 副實例未設定 homePath 或 config_dir，拒用以免誤綁 ~/.claude")
-                elif not _expand_dir(hpath).is_dir():
-                    r["problems"].append(f"T3 Claude 副實例 homePath 目錄不存在：{hpath}")
+            c_prob = _claude_dir_problem(iid, spec.get("config_dir"), r["in_t3"], live_has_hp, hpath)
+            if c_prob:
+                r["problems"].append(c_prob)
         if scope not in SCOPES:
             r["problems"].append(f"usage_scope 要是 {list(SCOPES)} 之一：{scope}")
         if driver == "antigravity" and iid in reg and spec.get("owner") != "self":
@@ -222,21 +255,13 @@ def can_auto(row, what="auto_dispatch", now=None):
         # P1-C3：Antigravity 不接受「沒寫就當本人」；缺填 owner 一樣拒用，避免把別人的帳號排進派工
         return False, f"Antigravity 實例沒有登記 owner: self（目前 {row.get('owner')!r}）；本人持有確認前拒用"
     if row["driver"] == "claudeAgent":
-        cdir = row.get("config_dir")
-        has_cdir = isinstance(cdir, str) and bool(cdir.strip())
-        if has_cdir and not _expand_dir(cdir).is_dir():
-            return False, f"Claude 設定目錄不存在：{cdir}"
-        if row["id"] != "claudeAgent":
-            if row["in_t3"] is False:
-                return False, "T3 裡沒有這個實例"
-            if row["in_t3"] is None and not has_cdir:
-                return False, "沒有 T3 設定檔且未設定有效 config_dir，拒用 Claude 副實例以免誤綁 ~/.claude"
-            if row["in_t3"] is True and row.get("home_path_checked") and not has_cdir:
-                hpath = row.get("home_path")
-                if not (isinstance(hpath, str) and hpath.strip()):
-                    return False, "T3 裡的 Claude 副實例未設定 homePath 或 config_dir，拒用以免誤綁 ~/.claude"
-                if not _expand_dir(hpath).is_dir():
-                    return False, f"T3 Claude 副實例 homePath 目錄不存在：{hpath}"
+        if row["id"] != "claudeAgent" and row["in_t3"] is False:
+            return False, "T3 裡沒有這個實例"
+        c_prob = _claude_dir_problem(
+            row["id"], row.get("config_dir"), row["in_t3"], bool(row.get("home_path_checked")), row.get("home_path")
+        )
+        if c_prob:
+            return False, c_prob
     elif row["in_t3"] is False:
         return False, "T3 裡沒有這個實例"
     perm = row["terms"].get(what, "needs_ack")

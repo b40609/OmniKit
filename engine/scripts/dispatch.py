@@ -1338,7 +1338,9 @@ def make_record(pol, args, version, profile, project, now=None):
     else:
         duration_sec = None
 
-    work_id = getattr(args, "work", None) or None
+    work_id = str(getattr(args, "work", None) or "").strip() or None
+    if work_id is None and origin == "field" and role in ("reviewer", "judge"):
+        work_id = UNSCOPED_REVIEW_WORK_ID
     eval_raw = getattr(args, "eval_ref_json", None)
     if eval_raw is not None:
         if isinstance(eval_raw, dict):
@@ -1824,9 +1826,11 @@ def sample_order_key(p):
 
 
 def sample_work_key(p):
-    """工作包識別鍵：(專案, work_id)。缺少專案的舊紀錄獨立於有專案的紀錄。"""
+    """工作包識別鍵：(專案, work_id)。缺少專案的舊紀錄獨立於有專案的紀錄；斷路器佔位符 __unscoped__ 不視為具名工作包。"""
     wid = p.get("work_id")
-    return (p.get("project"), wid) if wid else None
+    if not wid or wid == UNSCOPED_REVIEW_WORK_ID:
+        return None
+    return (p.get("project"), wid)
 
 
 def is_output_version(p):
@@ -2880,19 +2884,12 @@ _MEMORY_TRACKED_REVIEWS: dict[int, list[dict]] = {}
 @contextlib.contextmanager
 def _file_breaker_lock(state: Path, timeout_sec: float = 30.0, *, create: bool = True):
     """跨行程排他檔案鎖（序列化 brief 審查斷路器檢查、write_pending 與 log 結案寫入／刪 pending 的原子性）；
-    create=False 用於純唯讀查詢（僅鎖定既有鎖檔、絕不在空狀態目錄建檔）；搶鎖逾時採 fail-closed 拒絕放行。"""
+    create=False 用於純唯讀查詢（鎖檔不存在時零建檔放行；鎖檔已存在但開啟失敗或搶鎖逾時一律 fail-closed 拒絕放行）。"""
     pdir = Path(state) / "dispatch"
     lock_file = pdir / ".breaker.lock"
-    if not create:
-        try:
-            if not lock_file.is_file() or lock_file.stat().st_size == 0:
-                yield
-                return
-        except OSError:
-            yield
-            return
     fh = None
     locked = False
+    missing_ok = False
     try:
         if create:
             pdir.mkdir(parents=True, exist_ok=True)
@@ -2903,14 +2900,19 @@ def _file_breaker_lock(state: Path, timeout_sec: float = 30.0, *, create: bool =
                 fh.flush()
         else:
             fh = open(lock_file, "r+b")
+    except FileNotFoundError:
+        if not create:
+            missing_ok = True
+        else:
+            raise SystemExit(f"【審查斷路器】無法開啟跨程序鎖定檔：{lock_file}")
     except OSError as exc:
         if fh is not None:
             with contextlib.suppress(OSError):
                 fh.close()
-        if not create:
-            yield
-            return
         raise SystemExit(f"【審查斷路器】無法開啟跨程序鎖定檔：{exc}")
+    if missing_ok:
+        yield
+        return
     try:
         fh.seek(0)
         if os.name == "nt":
