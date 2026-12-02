@@ -1146,7 +1146,7 @@ def _quota_hint(state: Path, instance_id: str, *, model: str = "", pool_doc: dic
     try:
         import account_pool
 
-        doc = pool_doc if pool_doc is not None else account_pool.load_state(state)
+        doc = pool_doc if pool_doc is not None else account_pool.load_dispatch_state(state)
         is_agy = iid.startswith("antigravity")
         bkt = (account_pool.bucket_of("antigravity", model) if model else "gemini") if is_agy else None
         blk, why, code = account_pool.is_blocked(
@@ -1269,7 +1269,7 @@ def next_view(state: Path, *, refresh: bool = False, top: int = 3) -> dict[str, 
     try:
         import account_pool
 
-        pool_doc = account_pool.load_state(state)
+        pool_doc = account_pool.load_dispatch_state(state)
     except Exception:  # noqa: BLE001
         pool_doc = None
     items = []

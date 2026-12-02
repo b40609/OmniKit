@@ -3101,7 +3101,7 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     """show 與 brief 共用的即時分派資料：帳號名冊、額度、依策略排好的實例、分派表與第二意見改判。只讀不寫。"""
     import account_pool
     import accounts  # 帳號名冊與模型過濾；accounts 也 import 這支，所以在這裡才載入
-    pdoc = account_pool.load_state(state)
+    pdoc = account_pool.load_dispatch_state(state)
     rows, judge, model_note = accounts.annotate(pol, mine, data, state, pool_doc=pdoc)
     filtered, hints = accounts.filtered_summary(pol, mine, state, accounts.rates_index())
     th = pol["usage_signal"]["claude_weekly_threshold_pct"]
