@@ -40,6 +40,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -493,7 +495,10 @@ def record_error(state, instance, kind, *, driver=None, model=None, bucket=None,
         acc = _acct(doc, instance)
 
         if kind == "quota_exhausted":
-            b = bucket or bucket_of(driver, model)
+            # Antigravity 拒絕訊息（如 T3 的 Individual quota reached）沒帶模型也沒指定桶：不猜是哪個桶，
+            # 記在 default 桶（is_blocked 對每個桶都會檢查 default），scope 標 unconfirmed，畫面顯示「範圍待確認」。
+            unscoped = driver == "antigravity" and not bucket and not norm_model(model)
+            b = "default" if unscoped else (bucket or bucket_of(driver, model))
             prev = acc["cooldowns"].get(b) or {}
             streak = int(prev.get("streak", 0)) + 1 if prev.get("kind") == "quota_exhausted" else 1
             until_dt = parse_ts(resets_at)
@@ -506,6 +511,8 @@ def record_error(state, instance, kind, *, driver=None, model=None, bucket=None,
             acc["cooldowns"][b] = {
                 "kind": "quota_exhausted", "since": ts, "until": iso_utc(until_dt),
                 "streak": streak, "reason": clean_reason or source,
+                "scope": "unconfirmed" if unscoped else "bucket",
+                "resets_at_source": "message" if parse_ts(resets_at) and parse_ts(resets_at) > now_dt else "backoff",
             }
             doc = save_state(state, doc, now_dt)
             return doc, f"{instance}（{BUCKET_NAMES.get(b, b)}）：額度冷卻到 {fmt_local(until_dt)}（{source}）"
@@ -621,11 +628,62 @@ def clear_state(state, instance, *, dimension=None, force=False, now=None):
         return doc, msg
 
 
+def load_dispatch_state(state, *, home=None, now=None):
+    """合併 T3 已落盤的用量拒絕；唯讀投影不寫回 pool-state。"""
+    import homes
+
+    doc = load_state(state)
+    db = homes.t3_userdata_dir(Path(home) if home else Path.home()) / "statev2.sqlite"
+    if not db.is_file():
+        return doc
+    query = """
+        SELECT coalesce(a.provider_instance_id,r.provider_instance_id), i.updated_at,
+               json_extract(i.payload_json,'$.failure.resetAt'),
+               CASE WHEN json_valid(r.payload_json) THEN CASE WHEN coalesce(a.provider_instance_id,r.provider_instance_id)
+                         =json_extract(r.payload_json,'$.modelSelection.instanceId')
+                    THEN json_extract(r.payload_json,'$.modelSelection.model') END END
+        FROM orchestration_v2_projection_turn_items i
+        JOIN orchestration_v2_projection_runs r ON r.run_id=i.run_id
+        LEFT JOIN orchestration_v2_projection_provider_turns t ON t.provider_turn_id=i.provider_turn_id
+        LEFT JOIN orchestration_v2_projection_run_attempts a ON a.attempt_id=t.run_attempt_id
+        WHERE i.type='error' AND i.status='failed'
+          AND CASE WHEN json_valid(i.payload_json)
+                   THEN json_extract(i.payload_json,'$.failure.class')='usage_limit' ELSE 0 END
+          AND i.provider_thread_id LIKE 'provider-thread:provider:antigravity:%'
+        ORDER BY i.updated_at
+    """
+    now_dt = utc_now(now)
+    try:
+        with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
+            for iid, observed, reset, model in conn.execute(query):
+                at, until = parse_ts(observed), parse_ts(reset)
+                if not iid or not at or at > now_dt:
+                    continue
+                model = norm_model(model)
+                bucket = bucket_of("antigravity", model) if model.startswith(("gemini-", "claude-", "gpt-")) else "default"
+                cds = doc["accounts"].setdefault(iid, {}).setdefault("cooldowns", {})
+                prior = cds.get(bucket) or {}
+                expiry = until or at + timedelta(seconds=BACKOFF_BASE_SEC)
+                prior_end = parse_ts(prior.get("until"))
+                prior_at = parse_ts(prior.get("since"))
+                # T3 對同桶的新版重置提示可取代舊提示；另外登記的本機冷卻仍生效。
+                if prior.get("source") != "t3_failure" and prior_end and prior_end > max(now_dt, expiry):
+                    continue
+                if prior_at and prior_at > at and expiry <= now_dt:
+                    continue
+                cds[bucket] = {"kind": "quota_exhausted", "since": iso_utc(at), "until": iso_utc(expiry),
+                               "resets_at_source": "message" if until else "backoff", "source": "t3_failure",
+                               "model": model or None, "scope": "unconfirmed" if bucket == "default" else "bucket"}
+    except sqlite3.Error as exc:
+        doc["t3_rejections_error"] = getattr(exc, "sqlite_errorname", "sqlite_error")
+    return doc
+
+
 def is_blocked(doc, instance, *, driver=None, model=None, bucket=None, now=None):
     """這個實例（或它底下的某個模型／額度桶）現在是否被狀態檔擋住：(blocked, 原因, 代碼)。"""
     acc = (doc or {}).get("accounts", {}).get(instance)
     if not isinstance(acc, dict):
-        return False, "", None
+        acc = {}
     now_dt = utc_now(now)
     if acc.get("paused"):
         why = f"已手動暫停（{acc['paused_reason']}）" if acc.get("paused_reason") else "已手動暫停"
@@ -657,6 +715,8 @@ def is_blocked(doc, instance, *, driver=None, model=None, bucket=None, now=None)
         until = parse_ts(cd.get("until"))
         if until and until > now_dt:
             return True, f"{BUCKET_NAMES.get(b, b)} 冷卻中，{fmt_remain(until, now_dt)}後重置（{fmt_local(until)}）", "quota_exhausted"
+    if driver == "antigravity" and (doc or {}).get("t3_rejections_error"):
+        return True, "T3 拒絕紀錄讀取失敗，稍後重試", "quota_evidence_unavailable"
     return False, "", None
 
 
@@ -1633,7 +1693,7 @@ def _agy_bucket_status(q, bucket_key, now_dt):
     t3_cache_expired = q.get("source") == "t3_cache" and (fetched is None or (age_sec is not None and age_sec > T3_CACHE_STALE_HOURS * 3600))
     f_rem, w_rem = b.get("five_hour_remaining_pct"), b.get("weekly_remaining_pct")
     f_rst, w_rst = parse_ts(b.get("five_hour_resets_at")), parse_ts(b.get("weekly_resets_at"))
-    # 查詢之後已過重置時間：那個視窗已回滿，舊數字不再代表現況（不當成見底，也不顯示舊的剩餘）
+    # 重置後要等新觀測才知道目前餘額。
     f_passed = bool(f_rst and f_rst <= now_dt)
     w_passed = bool(w_rst and w_rst <= now_dt)
     parts = []
@@ -1650,15 +1710,53 @@ def _agy_bucket_status(q, bucket_key, now_dt):
                      + (f"，{age_h:.0f} 小時前" if age_h is not None else "，沒有查詢時間"))
     elif stale:
         parts.append(f"{age_h:.0f} 小時前的資料" if age_h is not None else "舊資料（沒有查詢時間）")
-    exhausted = ((not stale) and ((f_rem is not None and f_rem <= 0 and not f_passed)
-                                  or (w_rem is not None and w_rem <= 0 and not w_passed)))
-    has_numbers = any(v is not None for v in (f_rem, w_rem)) or f_passed or w_passed
-    quota_state = ("unknown" if stale or not has_numbers else "known_exhausted" if exhausted else "known_available")
+    fresh_zero = (not stale) and ((f_rem is not None and f_rem <= 0 and not f_passed)
+                                  or (w_rem is not None and w_rem <= 0 and not w_passed))
+    # 舊觀測但已見底：剩餘只會在重置時回升，所以「0% 且重置時間已知、尚未到」即使過期仍算見底。沒有重置時間的舊 0% 不能推斷，仍是 unknown。
+    stale_zero = stale and ((f_rem is not None and f_rem <= 0 and f_rst is not None and not f_passed)
+                            or (w_rem is not None and w_rem <= 0 and w_rst is not None and not w_passed))
+    exhausted = fresh_zero or stale_zero
+    has_numbers = any(v is not None for v in (f_rem, w_rem))
+    quota_state = ("known_exhausted" if exhausted else "unknown" if stale or f_passed or w_passed or not has_numbers else "known_available")
+    # 觀測之後已跨過某個視窗的重置：舊數字不代表現況，顯示待更新直到有新觀測
+    pending_refresh = f_passed or w_passed
+    if pending_refresh:
+        parts.append("跨過重置時間，待更新")
     return {"text": "、".join(parts), "stale": stale, "exhausted": exhausted, "quota_state": quota_state,
-            "source": q.get("source"), "age_hours": age_h,
+            "source": q.get("source"), "age_hours": age_h, "observed_at": q.get("fetched_at"),
+            "pending_refresh": pending_refresh,
             "five_hour_remaining_pct": f_rem, "weekly_remaining_pct": w_rem,
             "five_hour_reset_passed": f_passed, "weekly_reset_passed": w_passed,
             "five_hour_resets_at": b.get("five_hour_resets_at"), "weekly_resets_at": b.get("weekly_resets_at")}
+
+
+def agy_last_rejection(state_doc, iid, now_dt):
+    """被動拒絕事件：pool-state 冷卻紀錄裡最近一筆 quota_exhausted（由 record-error 寫入，例如 T3 回報的
+    Individual quota reached）。不探測供應商。沒有就 None。bucket 為 None 表示訊息沒標桶、範圍待確認。"""
+    acc = ((state_doc or {}).get("accounts") or {}).get(iid)
+    best = None
+    for b, cd in ((acc or {}).get("cooldowns") or {}).items() if isinstance(acc, dict) else ():
+        if not isinstance(cd, dict) or cd.get("kind") != "quota_exhausted":
+            continue
+        at = parse_ts(cd.get("since"))
+        if at is None or (best is not None and at <= best[0]):
+            continue
+        best = (at, b, cd)
+    if best is None:
+        return None
+    at, b, cd = best
+    until = parse_ts(cd.get("until"))
+    unconfirmed = b == "default" or cd.get("scope") == "unconfirmed"
+    return {
+        "at": iso_utc(at),
+        "resets_at": iso_utc(until) if until else None,
+        "resets_at_source": cd.get("resets_at_source"),
+        "bucket": None if unconfirmed else b,
+        "scope": "unconfirmed" if unconfirmed else "bucket",
+        "active": bool(until and until > now_dt),
+        "reason": cd.get("reason"),
+        **{key: cd[key] for key in ("source", "model") if cd.get(key)},
+    }
 
 
 def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=None):
@@ -1917,7 +2015,7 @@ def send_notification(alerts, mode="hook", *, env=None, runner=None, poster=None
 def quota_view_data(state, pol, mine, rows, home=None, now=None):
     """整理所有 Claude、Codex（GPT）與 Antigravity 實例的整合額度與狀態視圖。"""
     now_dt = utc_now(now)
-    doc = load_state(state)
+    doc = load_dispatch_state(state, home=home, now=now_dt)
     sig = (pol or {}).get("usage_signal") or {}
     th = sig.get("claude_weekly_threshold_pct", 80)
     c_quotas = claude_quotas(state, rows, mine, th, home=home, now=now_dt)
@@ -1964,6 +2062,8 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
             "quota_age_hours": round(max(0.0, (now_dt - fetched).total_seconds() / 3600.0), 1) if fetched else None,
             "quota_stale": aq.get("stale"),
             "quota_error": aq.get("error"),
+            "observed_at": aq.get("fetched_at"),
+            "rejection": agy_last_rejection(doc, iid, now_dt),
             "buckets": buckets,
         })
     return {"claude": c_quotas, "claude_selection": sel, "codex": x_quotas, "codex_selection": x_sel,
@@ -2167,7 +2267,7 @@ def main(argv=None):
     rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data))
 
     if args.cmd == "status":
-        doc = load_state(state)
+        doc = load_dispatch_state(state)
         if args.json:
             print(json.dumps({"state": doc, "alerts": pending_alerts(doc, rows)}, ensure_ascii=False, indent=2))
         else:
@@ -2185,7 +2285,7 @@ def main(argv=None):
         return 0
 
     if args.cmd == "failover":
-        doc = load_state(state)
+        doc = load_dispatch_state(state)
         th = pol["usage_signal"]["claude_weekly_threshold_pct"]
         quotas = claude_quotas(state, rows, mine, th)
         plan = failover_plan(pol, mine, rows, doc, quotas, purpose=args.purpose)

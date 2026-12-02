@@ -34,6 +34,8 @@
 """
 from __future__ import annotations
 
+from collections import Counter
+
 import argparse
 import json
 import os
@@ -1159,12 +1161,15 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
     elif age_h is None or age_h > 24:
         out.append(row("戰情台", "", "snapshot.json", WARN, "總覽超過 24 小時沒更新：SessionStart 戰情台會保持靜默"))
     else:
-        drift = len(doc.get("pin_drift") or [])
+        drift_rows = [r for r in doc.get("pin_drift") or [] if isinstance(r, dict)]
+        drift = len(drift_rows)
+        drift_names = "、".join(str(r.get("title") or r.get("project_name") or r.get("thread_id") or "名稱未知") for r in drift_rows)
+        queue = Counter(r.get("kind") for r in doc.get("attention_queue") or [] if isinstance(r, dict))
         cv = str(doc.get("contract_version") or "")
         out.append(row("戰情台", "", "snapshot.json", OK if not drift else WARN,
                        f"schema v2" + (f" / contract {cv}" if cv else "") + f"、{age_h:.1f} 小時前；"
-                       f"輪到你／可收割／病態 {len(doc.get('attention_queue') or [])} 筆"
-                       + (f"；掉 pin 主線 {drift} 條（請重新釘選）" if drift else "")))
+                       f"待處理 {queue['needs_me']}、可收尾 {queue['harvestable']}、異常 {queue['sick']} 筆（見總覽戰情佇列）"
+                       + (f"；掉 pin 主線 {drift} 條：{drift_names}（請核對釘選狀態）" if drift else "")))
         if _ver_tuple(cv) < (2, 1):
             out.append(row("戰情台", "", "snapshot.json 契約版本", WARN,
                            f"contract_version={cv or '缺失'}（< 2.1）：重跑 collector.py --write-snapshot 升級 B2 契約"))
@@ -1524,7 +1529,7 @@ def check_startup_token_audit(
         prefs = t3_doc.get("providerModelPreferences") if isinstance(t3_doc.get("providerModelPreferences"), dict) else {}
         orphan_prefs = sorted(k for k in prefs if k not in valid_t3_ids)
         if orphan_prefs:
-            bloat_notes.append(f"T3 settings.json providerModelPreferences 殘留已刪除實例鍵：{'、'.join(orphan_prefs[:4])}")
+            bloat_notes.append(f"T3 settings.json providerModelPreferences 含目前名冊未列的偏好鍵：{'、'.join(orphan_prefs[:4])}")
         favs = t3_doc.get("favorites") if isinstance(t3_doc.get("favorites"), list) else []
         orphan_favs = sorted({
             str(f.get("providerInstanceId") or f.get("provider") or "")
@@ -1533,7 +1538,7 @@ def check_startup_token_audit(
             and str(f.get("providerInstanceId") or f.get("provider")) not in valid_t3_ids
         })
         if orphan_favs:
-            bloat_notes.append(f"T3 settings.json favorites 殘留已刪除實例鍵：{'、'.join(orphan_favs[:4])}")
+            bloat_notes.append(f"T3 settings.json favorites 含目前名冊未列的偏好鍵：{'、'.join(orphan_favs[:4])}")
         pool_f = env.state / "dispatch" / "pool-state.json"
         if pool_f.is_file():
             try:
@@ -1570,12 +1575,12 @@ def check_startup_token_audit(
     if claude_wt_dir.is_dir():
         wt_subs = [p for p in sorted(claude_wt_dir.iterdir()) if p.is_dir()]
         if wt_subs:
-            bloat_notes.append(f"{claude_wt_dir} 殘留 {len(wt_subs)} 個廢棄 Claude worktree 子目錄，建議備份後用 git worktree prune 清理")
+            bloat_notes.append(f"{claude_wt_dir} 有 {len(wt_subs)} 個工作目錄：{'、'.join(p.name for p in wt_subs[:4])}；請對照 git worktree list 及執行中工作核對用途")
 
     if bloat_notes:
-        out.append(row("開局預算審計", "", "孤兒帳號與廢棄 worktree", WARN, "；".join(bloat_notes)))
+        out.append(row("開局預算審計", "", "帳號設定與工作目錄對帳", WARN, "；".join(bloat_notes)))
     else:
-        out.append(row("開局預算審計", "", "孤兒帳號與廢棄 worktree", OK, "無過期孤兒帳號殘留，亦無廢棄 .claude/worktrees 堆積"))
+        out.append(row("開局預算審計", "", "帳號設定與工作目錄對帳", OK, "無過期孤兒帳號殘留，亦無廢棄 .claude/worktrees 堆積"))
     return out
 
 
@@ -1954,7 +1959,7 @@ def selftest() -> int:
             env, ["claude-code", "codex", "antigravity"], [home / ".claude"], [home / ".codex"], {}
         )
         ag_audit = next(r for r in audit_rows if r["agent"] == "Antigravity")
-        bloat_audit = next(r for r in audit_rows if r["item"] == "孤兒帳號與廢棄 worktree")
+        bloat_audit = next(r for r in audit_rows if r["item"] == "帳號設定與工作目錄對帳")
         check("三家真實開局 Token 審計：抓出重型 Eager MCP（rea）、孤兒偏好鍵與廢棄 .claude/worktrees 並判 WARN",
               ag_audit["status"] == WARN and "rea" in ag_audit["detail"]
               and bloat_audit["status"] == WARN
