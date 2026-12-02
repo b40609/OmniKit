@@ -330,7 +330,8 @@ def test_status_now_length_gate_and_archive_equivalence(tmp_path: Path) -> None:
     now_f.write_text(big_now, encoding="utf-8")
 
     # B5：預設 save 超過 6,144 B 必回 exit 1（包含目錄與 ./ 寫法皆不可繞過）
-    assert status_mod.main(["--state-dir", str(state), "save", "-m", "oversize test", "--path", "DemoProj/NOW.md"]) == 1
+    rc_reject = status_mod.main(["--state-dir", str(state), "save", "-m", "oversize test", "--path", "DemoProj/NOW.md"])
+    assert rc_reject == 1
     assert status_mod.main(["--state-dir", str(state), "save", "-m", "oversize dir", "--path", "DemoProj"]) == 1
     assert status_mod.main(["--state-dir", str(state), "save", "-m", "oversize dot", "--path", "./DemoProj/NOW.md"]) == 1
     # 加 --allow-oversize 缺 --reason 仍拒
