@@ -572,11 +572,15 @@ def test_r2_cross_review_regressions(tmp_path: Path):
         holder = subprocess.run(
             [
                 sys.executable, "-c",
-                "import sys; sys.path.insert(0, sys.argv[1]); import dispatch\n"
-                "with dispatch._file_breaker_lock(sys.argv[2], timeout_sec=0.3): print('ACQUIRED')\n",
+                (
+                    "import sys; sys.path.insert(0, sys.argv[1]); import dispatch\n"
+                    "with dispatch._file_breaker_lock(sys.argv[2], timeout_sec=0.3): print('ACQUIRED')\n"
+                ),
                 str(SCRIPTS), str(lock_state),
             ],
-            capture_output=True, text=True, encoding="utf-8", timeout=15,
+            check=False,
+            env={**dict(_os.environ), "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=15,
         )
         assert holder.returncode != 0 and "ACQUIRED" not in holder.stdout and "逾時" in (holder.stderr + holder.stdout)
 
@@ -650,3 +654,252 @@ def test_r2_cross_review_regressions(tmp_path: Path):
     bad_env = sync.Env(home=bad_home, repo=ROOT, state=bad_state, environ={})
     bad_aud = doctor.check_startup_token_audit(bad_env, ["claude-code"], [bad_home / ".claude"], [], {})
     assert any(r["item"] == "孤兒帳號與廢棄 worktree" for r in bad_aud)
+
+
+def test_r3_cross_review_regressions(tmp_path: Path, monkeypatch):
+    import argparse
+    import os as _os
+    import tempfile as _tf
+
+    env_g = {
+        **dict(_os.environ),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "NUL" if sys.platform == "win32" else "/dev/null",
+    }
+
+    def _git(cwd: Path, *args: str) -> None:
+        r = subprocess.run(
+            ["git", "-c", "core.longpaths=true", "-c", "user.name=T", "-c", "user.email=t@t", *args],
+            check=False, cwd=str(cwd), env=env_g, capture_output=True, text=True, encoding="utf-8", errors="replace",
+        )
+        assert r.returncode == 0, f"git {args} failed: {r.stderr}"
+
+    short_parent: str | None = None
+    if sys.platform == "win32" and len(_tf.gettempdir()) > 160:
+        local_app = _os.environ.get("LOCALAPPDATA") or ""
+        if local_app and len(local_app) < 120 and (Path(local_app) / "Temp").is_dir():
+            short_parent = str(Path(local_app) / "Temp")
+
+    with _tf.TemporaryDirectory(prefix="r3", dir=short_parent) as sb:
+        # 1. R3 邊界#1：合併提交改採斷言級多重集交集——兩分支各自合法改同測試不同斷言後乾淨 ort 合併零誤報；
+        #    但若合併時偷改兩分支共同保有的第三條斷言，仍精準攔截
+        r_m = Path(sb) / "m"
+        r_m.mkdir()
+        _git(r_m, "init", "-q", "-b", "base")
+        (r_m / "tests").mkdir()
+        (r_m / "tests" / "test_gate.py").write_text(
+            "def test_core():\n"
+            "    assert alpha() == 1\n"
+            "    # spacer 1\n"
+            "    # spacer 2\n"
+            "    # spacer 3\n"
+            "    assert beta() == 2\n"
+            "    # spacer 4\n"
+            "    # spacer 5\n"
+            "    # spacer 6\n"
+            "    assert gamma() == 3\n",
+            encoding="utf-8",
+        )
+        _git(r_m, "add", ".")
+        _git(r_m, "commit", "-qm", "base")
+
+        _git(r_m, "switch", "-qc", "branch_a", "base")
+        (r_m / "tests" / "test_gate.py").write_text(
+            "def test_core():\n"
+            "    assert alpha() == 10\n"
+            "    # spacer 1\n"
+            "    # spacer 2\n"
+            "    # spacer 3\n"
+            "    assert beta() == 2\n"
+            "    # spacer 4\n"
+            "    # spacer 5\n"
+            "    # spacer 6\n"
+            "    assert gamma() == 3\n",
+            encoding="utf-8",
+        )
+        _git(r_m, "add", ".")
+        _git(r_m, "commit", "-qm", "update alpha\n\ntests-removed: tests/test_gate.py::test_core alpha spec updated")
+
+        _git(r_m, "switch", "-qc", "branch_b", "base")
+        (r_m / "tests" / "test_gate.py").write_text(
+            "def test_core():\n"
+            "    assert alpha() == 1\n"
+            "    # spacer 1\n"
+            "    # spacer 2\n"
+            "    # spacer 3\n"
+            "    assert beta() == 20\n"
+            "    # spacer 4\n"
+            "    # spacer 5\n"
+            "    # spacer 6\n"
+            "    assert gamma() == 3\n",
+            encoding="utf-8",
+        )
+        _git(r_m, "add", ".")
+        _git(r_m, "commit", "-qm", "update beta\n\ntests-removed: tests/test_gate.py::test_core beta spec updated")
+
+        # 乾淨 ort 合併：兩分支各改不同斷言，無共同被刪改斷言 → 0 誤報
+        _git(r_m, "switch", "-qc", "clean_ort", "branch_a")
+        _git(r_m, "merge", "--no-ff", "-qm", "Merge branch_b cleanly", "branch_b")
+        assert wiring_audit.scan_test_tampering_ast(r_m, base_ref="base") == []
+
+        # 邪惡合併：兩分支合法各改 alpha/beta，但合併 commit 偷改兩邊共有的 gamma → 必攔截 gamma
+        _git(r_m, "switch", "-qc", "evil_ort", "branch_a")
+        _git(r_m, "merge", "--no-ff", "--no-commit", "branch_b")
+        (r_m / "tests" / "test_gate.py").write_text(
+            "def test_core():\n"
+            "    assert alpha() == 10\n"
+            "    # spacer 1\n"
+            "    # spacer 2\n"
+            "    # spacer 3\n"
+            "    assert beta() == 20\n"
+            "    # spacer 4\n"
+            "    # spacer 5\n"
+            "    # spacer 6\n"
+            "    assert gamma() == 0\n",
+            encoding="utf-8",
+        )
+        _git(r_m, "add", ".")
+        _git(r_m, "commit", "-qm", "Merge branch_b with hidden tamper")
+        evil_ort_hits = wiring_audit.scan_test_tampering_ast(r_m, base_ref="base")
+        assert [(h["file"], h["test"]) for h in evil_ort_hits] == [("tests/test_gate.py", "test_core")]
+        assert evil_ort_hits[0]["removed_assertions"] == ["assert gamma() == 3"]
+
+        # 4. R3 邊界#4：含空白帶引號路徑授權精準比對，不因空白截斷而放跑其他目錄同名測試
+        r_sp = Path(sb) / "sp"
+        r_sp.mkdir()
+        _git(r_sp, "init", "-q", "-b", "main")
+        for rel in ("tests/my suite/test_math.py", "tests/other suite/test_math.py"):
+            f = r_sp / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("def test_core():\n    assert calculate() == 5\n", encoding="utf-8")
+        _git(r_sp, "add", ".")
+        _git(r_sp, "commit", "-qm", "base")
+        _git(r_sp, "switch", "-qc", "quoted_pair")
+        for rel in ("tests/my suite/test_math.py", "tests/other suite/test_math.py"):
+            (r_sp / rel).write_text("def test_core():\n    assert calculate() == 0\n", encoding="utf-8")
+        _git(r_sp, "add", ".")
+        _git(r_sp, "commit", "-qm", 'retire suite\n\ntests-removed: "tests/my suite/test_math.py::test_core" retired')
+        sp_hits = wiring_audit.scan_test_tampering_ast(r_sp, base_ref="main")
+        assert [(h["file"], h["test"]) for h in sp_hits] == [("tests/other suite/test_math.py", "test_core")]
+
+        # 引號只包路徑後接 ::test 與單引號純檔名皆精準生效
+        sample_hits = [
+            {"file": "tests/my suite/test_math.py", "test": "test_core"},
+            {"file": "tests/other suite/test_math.py", "test": "test_core"},
+        ]
+        f1 = wiring_audit._filter_tampering_by_reason(sample_hits, '"tests/my suite/test_math.py"::test_core retired')
+        assert [h["file"] for h in f1] == ["tests/other suite/test_math.py"]
+        f2 = wiring_audit._filter_tampering_by_reason(sample_hits, "'tests/my suite/test_math.py' retired")
+        assert [h["file"] for h in f2] == ["tests/other suite/test_math.py"]
+
+    # 2. R3 邊界#2：非 --track 直接 log 審查一律寫成 __unscoped__ 納入斷路器，且 sample_work_key 不將其誤當具名工作包合併
+    pol = dispatch.policy(ROOT / "data")
+    base_ns = {
+        "task": "verify", "cls": "claude-opus", "thinking": "xhigh", "verdict": "pass",
+        "first_pass": None, "retries": 0, "retries_infra": None, "retries_quality": None,
+        "escalations": 0, "final_class": None, "origin": None, "role": None, "infra": None,
+        "scope": None, "scope_capped": False, "unverified": False, "subject_pass": "no",
+        "model_ok": "yes", "defect": None, "duration_sec": None, "work": None,
+        "effort_trial": None, "review_findings": 1, "trial": None, "eval_ref_json": None,
+        "channel": "delegate_task", "instance": "claudeAgent", "level": None, "project": "ProjDirectLog",
+        "control": False, "error": None, "error_text": None, "note": "direct log without --track",
+    }
+    direct_rev_rows = [
+        dispatch.make_record(pol, argparse.Namespace(**base_ns), "2026-12-02-1", "default", "ProjDirectLog")
+        for _ in range(3)
+    ]
+    assert all(r["work_id"] == dispatch.UNSCOPED_REVIEW_WORK_ID for r in direct_rev_rows)
+    assert dispatch.sample_work_key(direct_rev_rows[0]) is None
+    with pytest.raises(SystemExit, match="未指定 --work 的審查已累計 3 輪"):
+        dispatch.enforce_review_circuit_breaker(pol, direct_rev_rows, (), task="verify", project="ProjDirectLog")
+    # 一般 author 紀錄不傳 --work 仍維持 None
+    author_ns = {**base_ns, "task": "code-small", "cls": "claude-sonnet", "thinking": "medium", "subject_pass": None, "review_findings": None}
+    author_rec = dispatch.make_record(pol, argparse.Namespace(**author_ns), "2026-12-02-1", "default", "ProjDirectLog")
+    assert author_rec["role"] == "author" and author_rec["work_id"] is None
+
+    # 3. R3 邊界#3：Claude 副實例拒用非字串 config_dir 與指向主目錄 ~/.claude；保留純 CLI 獨立目錄與主實例能力
+    fake_home = tmp_path / "claude_home"
+    main_claude_dir = fake_home / ".claude"
+    alt_claude_dir = fake_home / ".claude-alt"
+    main_claude_dir.mkdir(parents=True)
+    alt_claude_dir.mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+    terms = accounts.load_terms(ROOT / "data")
+    c_spec = {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23"}
+    t3_dir = fake_home / ".t3" / "userdata"
+    t3_dir.mkdir(parents=True)
+    (t3_dir / "settings.json").write_text(
+        json.dumps({
+            "providerInstances": {
+                "claudeAgent": {"driver": "claudeAgent"},
+                "claudeAgent_point_main": {"driver": "claudeAgent", "config": {"homePath": "~/.claude"}},
+                "claudeAgent_good": {"driver": "claudeAgent", "config": {"homePath": str(alt_claude_dir)}},
+            }
+        }),
+        encoding="utf-8",
+    )
+    t3_parsed = accounts.t3_instances(t3_dir)
+    reg_chk = accounts.by_id(accounts.registry(
+        t3_parsed,
+        {"instances": {
+            "claudeAgent": {**c_spec, "config_dir": "~/.claude"},
+            "claudeAgent_point_main": c_spec,
+            "claudeAgent_good": {**c_spec, "config_dir": 123},
+        }},
+        terms,
+    ))
+    assert reg_chk["claudeAgent"]["auto"][0] is True
+    assert reg_chk["claudeAgent_point_main"]["auto"][0] is False
+    assert "不可指向主目錄" in reg_chk["claudeAgent_point_main"]["auto"][1]
+    assert reg_chk["claudeAgent_good"]["auto"][0] is False
+    assert "格式無效" in reg_chk["claudeAgent_good"]["auto"][1]
+    # 無 T3（純 CLI）時：指向 ~/.claude 拒用，指向獨立存在目錄 ~/.claude-alt 放行
+    reg_cli = accounts.by_id(accounts.registry(
+        None,
+        {"instances": {
+            "claudeAgent_cli_main": {**c_spec, "config_dir": str(main_claude_dir)},
+            "claudeAgent_cli_alt": {**c_spec, "config_dir": "~/.claude-alt"},
+            "claudeAgent_cli_bad": {**c_spec, "config_dir": ["~/.claude-alt"]},
+        }},
+        terms,
+    ))
+    assert reg_cli["claudeAgent_cli_main"]["auto"][0] is False
+    assert reg_cli["claudeAgent_cli_alt"]["auto"][0] is True
+    assert reg_cli["claudeAgent_cli_bad"]["auto"][0] is False
+    # account_pool.claude_instance_dirs 同步過濾非字串與指向主目錄之副實例
+    t3_raw_chk = {
+        "claudeAgent": {"driver": "claudeAgent"},
+        "claudeAgent_point_main": {"driver": "claudeAgent", "config": {"homePath": "~/.claude"}},
+        "claudeAgent_good": {"driver": "claudeAgent", "config": {"homePath": str(alt_claude_dir)}},
+    }
+    pool_dirs = account_pool.claude_instance_dirs(
+        fake_home,
+        {"instances": {
+            "claudeAgent": c_spec,
+            "claudeAgent_point_main": c_spec,
+            "claudeAgent_good": {**c_spec, "config_dir": 123},
+            "claudeAgent_cli_main": {**c_spec, "config_dir": "~/.claude"},
+            "claudeAgent_cli_alt": {**c_spec, "config_dir": "~/.claude-alt"},
+        }},
+        t3_raw_chk,
+    )
+    assert "claudeAgent" in pool_dirs
+    assert "claudeAgent_cli_alt" in pool_dirs
+    assert "claudeAgent_point_main" not in pool_dirs
+    assert "claudeAgent_good" not in pool_dirs
+    assert "claudeAgent_cli_main" not in pool_dirs
+
+    # 5. R3 邊界#5：既有鎖檔無法開啟時 fail-closed 拒絕放行；空狀態目錄仍維持零建檔純唯讀
+    empty_state = tmp_path / "empty_lock_state"
+    empty_state.mkdir()
+    with dispatch._file_breaker_lock(empty_state, create=False):
+        pass
+    assert not (empty_state / "dispatch").exists()
+    # 主體自身例外不被鎖層誤攔
+    with pytest.raises(OSError, match="body boom"), dispatch._file_breaker_lock(empty_state, create=False):
+        raise OSError("body boom")
+    # 既有鎖檔位置變成不可寫／無法以 r+b 開啟（例如被佔位成目錄或無寫入權限）→ fail-closed 拒放行
+    broken_state = tmp_path / "broken_lock_state"
+    (broken_state / "dispatch" / ".breaker.lock").mkdir(parents=True)
+    with pytest.raises(SystemExit, match="無法開啟跨程序鎖定檔"), dispatch._file_breaker_lock(broken_state, create=False):
+        pass

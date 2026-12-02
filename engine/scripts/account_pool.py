@@ -849,12 +849,15 @@ def load_claude_snapshots(state):
 
 def claude_instance_dirs(home=None, mine=None, t3_raw=None):
     """每個 Claude 實例對應的設定目錄：{instance_id: Path}。
-    來源：T3 settings.json 的 homePath（沒設就是 ~/.claude）、profile 的 config_dir。"""
+    來源：T3 settings.json 的 homePath（僅主實例沒設才用 ~/.claude）、profile 的 config_dir；
+    拒收非字串／空白 config_dir 與指向主目錄 ~/.claude 的副實例。"""
     import homes
     home = Path(home) if home else homes.HOME
     if t3_raw is None:
         t3_raw = homes.t3_instances(home)
     reg = (mine or {}).get("instances") or {}
+    default_dir = homes.canonical(home / ".claude")
+    default_norm = os.path.normcase(str(default_dir))
     out = {}
     for iid, inst in (t3_raw or {}).items():
         if not isinstance(inst, dict) or inst.get("driver") != "claudeAgent":
@@ -862,17 +865,27 @@ def claude_instance_dirs(home=None, mine=None, t3_raw=None):
         cfg = inst.get("config") if isinstance(inst.get("config"), dict) else {}
         hp = cfg.get("homePath")
         if isinstance(hp, str) and hp.strip():
-            out[iid] = homes.canonical(homes.expand_home(hp, home))
+            cand = homes.canonical(homes.expand_home(hp, home))
+            if iid != "claudeAgent" and os.path.normcase(str(cand)) == default_norm:
+                continue
+            out[iid] = cand
         elif iid == "claudeAgent":
-            out[iid] = homes.canonical(home / ".claude")
+            out[iid] = default_dir
     for iid, spec in reg.items():
         if not isinstance(spec, dict) or spec.get("driver") != "claudeAgent":
             continue
-        cd = spec.get("config_dir")
-        if isinstance(cd, str) and cd.strip():
-            out[iid] = homes.canonical(homes.expand_home(cd, home))
+        if "config_dir" in spec and spec.get("config_dir") is not None:
+            cd = spec.get("config_dir")
+            if not (isinstance(cd, str) and cd.strip()):
+                out.pop(iid, None)
+                continue
+            cand = homes.canonical(homes.expand_home(cd, home))
+            if iid != "claudeAgent" and os.path.normcase(str(cand)) == default_norm:
+                out.pop(iid, None)
+                continue
+            out[iid] = cand
         elif iid not in out and iid == "claudeAgent":
-            out[iid] = homes.canonical(home / ".claude")
+            out[iid] = default_dir
     return out
 
 
