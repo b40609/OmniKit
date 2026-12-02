@@ -244,7 +244,7 @@ def test_zombie_account_filtering_and_rea_on_demand_roster(tmp_path: Path):
     env = sync.Env(home=home, repo=ROOT, state=tmp_path / "state", environ={})
     audit_rows = doctor.check_startup_token_audit(env, ["antigravity"], [], [], {})
     assert any(r["agent"] == "Antigravity" and r["status"] == doctor.WARN and "rea" in r["detail"] for r in audit_rows)
-    assert any(r["item"] == "孤兒帳號與廢棄 worktree" and r["status"] == doctor.WARN and "claudeAgent_retired_sub" in r["detail"] for r in audit_rows)
+    assert any(r["item"] == "帳號設定與工作目錄對帳" and r["status"] == doctor.WARN and "claudeAgent_retired_sub" in r["detail"] for r in audit_rows)
 
 
 def test_review_circuit_breaker_and_brief_block_trial():
@@ -452,7 +452,7 @@ def test_r1_cross_review_regressions(tmp_path: Path):
     c_row = next(r for r in aud if r["agent"] == "Claude Code")
     x_row = next(r for r in aud if r["agent"] == "Codex")
     g_row = next(r for r in aud if r["agent"] == "Antigravity")
-    z_row = next(r for r in aud if r["item"] == "孤兒帳號與廢棄 worktree")
+    z_row = next(r for r in aud if r["item"] == "帳號設定與工作目錄對帳")
     assert not c_row["detail"].startswith("估算 ~0 tok") and "專案 " in c_row["detail"] and "專案 0］" not in c_row["detail"]
     assert not x_row["detail"].startswith("估算 ~0 tok") and "專案 " in x_row["detail"] and "專案 0］" not in x_row["detail"]
     assert not g_row["detail"].startswith("估算 ~0 tok") and "專案 " in g_row["detail"] and "專案 0］" not in g_row["detail"]
@@ -653,7 +653,7 @@ def test_r2_cross_review_regressions(tmp_path: Path):
     (bad_state / "profile.json").write_text(json.dumps({"profile": "broken"}), encoding="utf-8")
     bad_env = sync.Env(home=bad_home, repo=ROOT, state=bad_state, environ={})
     bad_aud = doctor.check_startup_token_audit(bad_env, ["claude-code"], [bad_home / ".claude"], [], {})
-    assert any(r["item"] == "孤兒帳號與廢棄 worktree" for r in bad_aud)
+    assert any(r["item"] == "帳號設定與工作目錄對帳" for r in bad_aud)
 
 
 def test_r3_cross_review_regressions(tmp_path: Path, monkeypatch):

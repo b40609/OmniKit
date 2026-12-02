@@ -3100,23 +3100,68 @@ def _collect_accounts_summary_b2(
         buckets = item.get("buckets") if isinstance(item.get("buckets"), dict) else {}
         best_pct: float | None = None
         best_rst: str | None = None
-        for bval in buckets.values():
-            if not isinstance(bval, dict):
+        partial_evidence = False
+        out_buckets: dict[str, dict[str, Any]] = {}
+        for bkey in AGY_B2_BUCKETS:
+            bval = buckets.get(bkey) if isinstance(buckets.get(bkey), dict) else {}
+            q_state = str(bval.get("quota_state") or "unknown")
+            stale = bval.get("stale") is not False
+            out_buckets[bkey] = {
+                "five_hour_remaining_pct": _num_or_none(bval.get("five_hour_remaining_pct")),
+                "weekly_remaining_pct": _num_or_none(bval.get("weekly_remaining_pct")),
+                "five_hour_resets_at": bval.get("five_hour_resets_at"),
+                "weekly_resets_at": bval.get("weekly_resets_at"),
+                "quota_state": q_state if q_state in AGY_QUOTA_STATES else "unknown",
+                "stale": stale,
+            }
+            if stale or q_state == "unknown" or bval.get("pending_refresh"):
+                partial_evidence = True
+            # 過期觀測不再折成「剩餘 N%」（2026-12-02 驗收：18:52 的 54% 在 22:48 仍顯示成可用餘額）
+            if stale or bval.get("pending_refresh") or not bval:
                 continue
             bp, br = _pick_used_and_reset(bval)
             if bp is not None and (best_pct is None or bp > best_pct):
                 best_pct, best_rst = bp, br
             elif best_rst is None and br is not None:
                 best_rst = br
-        if best_pct is None and str(item.get("quota_state") or "") == "known_exhausted":
-            best_pct = 100.0
+        rejection = _agy_rejection_b2(item.get("rejection"))
+        if partial_evidence or (rejection and rejection["active"]):
+            best_pct, best_rst = None, None
         accounts.append({
             "instance": str(item["instance"]),
             "provider": "agy",
+            "source": item.get("quota_source"),
             "used_pct": best_pct,
             "resets_at": best_rst,
+            "observed_at": item.get("observed_at") or item.get("quota_fetched_at"),
+            "buckets": out_buckets,
+            "rejection": rejection,
         })
     return {"status": "ok", "reason": None, "accounts": accounts}
+
+
+AGY_B2_BUCKETS = ("gemini", "3p")
+AGY_QUOTA_STATES = ("known_available", "known_exhausted", "unknown")
+
+
+def _num_or_none(v: Any) -> float | None:
+    return float(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else None
+
+
+def _agy_rejection_b2(raw: Any) -> dict[str, Any] | None:
+    """被動拒絕事件（account_pool 的 pool-state 冷卻紀錄）→ b2 契約：None 或 {at, resets_at, bucket, scope, active}。"""
+    if not isinstance(raw, dict) or not raw.get("at"):
+        return None
+    scope = "bucket" if raw.get("scope") == "bucket" and raw.get("bucket") else "unconfirmed"
+    return {
+        "at": raw.get("at"),
+        "resets_at": raw.get("resets_at"),
+        "resets_at_source": raw.get("resets_at_source"),
+        "bucket": raw.get("bucket") if scope == "bucket" else None,
+        "scope": scope,
+        "active": bool(raw.get("active")),
+        **{key: raw[key] for key in ("source", "model") if raw.get(key)},
+    }
 
 
 def collect_b2_section(

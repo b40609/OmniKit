@@ -1907,9 +1907,19 @@ def test_deskcat_agy_snapshot_is_authoritative_and_preserves_history(tmp_path: P
     summary = collector._collect_accounts_summary_b2(
         state, accounts_collector=lambda *_args, **_kwargs: {**view, "available": True},
     )
+    # 2026-12-02 驗收 P0：過期（stale）觀測不再折成可用餘額；逐桶數字、觀測時間與 stale 原樣帶給前端
     assert summary["accounts"] == [{
-        "instance": iid, "provider": "agy", "used_pct": 63.0,
-        "resets_at": iso(now + timedelta(hours=1)),
+        "instance": iid, "provider": "agy", "source": "deskcat", "used_pct": None, "resets_at": None,
+        "observed_at": iso(now),
+        "buckets": {
+            "gemini": {"five_hour_remaining_pct": 37.0, "weekly_remaining_pct": None,
+                       "five_hour_resets_at": iso(now + timedelta(hours=1)), "weekly_resets_at": None,
+                       "quota_state": "unknown", "stale": True},
+            "3p": {"five_hour_remaining_pct": None, "weekly_remaining_pct": None,
+                   "five_hour_resets_at": None, "weekly_resets_at": None,
+                   "quota_state": "unknown", "stale": True},
+        },
+        "rejection": None,
     }]
 
     entry["windows"] = []
