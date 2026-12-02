@@ -2732,6 +2732,9 @@ def latest_runtime(state_dir: Path, *, now: datetime, default_repo_root: Path | 
 
 
 SNAPSHOT_SCHEMA_VERSION = 2
+SNAPSHOT_CONTRACT_VERSION = "2.1"
+B2_OMNIKEEP_BUDGET_S = 1.0
+B2_PROJECTS_BUDGET_S = 1.0
 TAG_FETCH_BUDGET_S = 4.0   # 一次總覽最多花這麼久開 `t3 thread show` 讀末句標籤（只計子行程時間；DeskCat 刷新逾時 15 秒），沒讀完的下一輪補
 SAFE_OPEN_URL_PREFIXES = ("t3-thread://", "t3://", "https://app.t3.codes/")
 SAFE_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost"})
@@ -2895,6 +2898,294 @@ def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_i
     }
 
 
+def _git_head_short(repo_root: Path | None = None) -> str:
+    """取得目前程式碼的短 commit hash，供 snapshot.json writer.code_rev 與 doctor W5 漂移比對。"""
+    target = repo_root if repo_root is not None else ROOT
+    if not target.is_dir():
+        return "unknown"
+    kwargs: dict[str, Any] = {
+        "capture_output": True,
+        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
+        "timeout": 2.0,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(["git", "-C", str(target), "rev-parse", "--short", "HEAD"], check=False, **kwargs)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    rev = (proc.stdout or "").strip()
+    return rev if proc.returncode == 0 and rev else "unknown"
+
+
+def _collect_project_rules_bridge(local_path: Path | None) -> dict[str, Any]:
+    """檢查單一專案根目錄之 AGENTS.md / CLAUDE.md 單一真源橋接五態（synced|missing_claude_bridge|legacy_claude_only|dual_drift|none）。"""
+    if local_path is None or not local_path.is_dir():
+        return {
+            "status": "unavailable",
+            "reason": "無本機專案目錄",
+            "state": "none",
+            "agents_bytes": 0,
+            "claude_bytes": 0,
+        }
+    agents_f = local_path / "AGENTS.md"
+    claude_f = local_path / "CLAUDE.md"
+    has_agents = agents_f.is_file()
+    has_claude = claude_f.is_file()
+    agents_bytes = agents_f.stat().st_size if has_agents else 0
+    claude_bytes = claude_f.stat().st_size if has_claude else 0
+    if not has_agents and not has_claude:
+        state = "none"
+    elif has_claude and not has_agents:
+        state = "legacy_claude_only"
+    elif has_agents and not has_claude:
+        state = "missing_claude_bridge"
+    else:
+        ctext = claude_f.read_text(encoding="utf-8-sig", errors="replace")
+        has_bridge = any(ln.strip() == "@AGENTS.md" for ln in ctext.splitlines())
+        state = "synced" if has_bridge else "dual_drift"
+    return {
+        "status": "ok",
+        "reason": None,
+        "state": state,
+        "agents_bytes": agents_bytes,
+        "claude_bytes": claude_bytes,
+    }
+
+
+def _collect_project_now_b2(state_dir: Path, project_id: str) -> dict[str, Any]:
+    """採集單一專案 NOW.md 長度閘、受管區標記狀態與封存檔數量。"""
+    import mem as mem_mod  # type: ignore
+    import status as status_mod  # type: ignore
+
+    pdir = status_repo_dir(state_dir) / project_id
+    now_f = pdir / "NOW.md"
+    archive_dir = pdir / "archive"
+    archive_count = len(list(archive_dir.glob("NOW-*.md"))) if archive_dir.is_dir() else 0
+    limit = int(getattr(status_mod, "NOW_MAX_BYTES", 6144))
+    if not now_f.is_file():
+        return {
+            "status": "unavailable",
+            "reason": "找不到 NOW.md",
+            "bytes": 0,
+            "limit": limit,
+            "over": False,
+            "managed_block": "missing",
+            "archive_count": archive_count,
+        }
+    raw = now_f.read_bytes()
+    text = raw.decode("utf-8-sig", errors="replace")
+    b_cnt = text.count(mem_mod.NOW_BEGIN)
+    e_cnt = text.count(mem_mod.NOW_END)
+    if b_cnt == 0 and e_cnt == 0:
+        managed = "missing"
+    elif b_cnt == 1 and e_cnt == 1 and text.index(mem_mod.NOW_BEGIN) < text.index(mem_mod.NOW_END):
+        managed = "ok"
+    else:
+        managed = "duplicate"
+    return {
+        "status": "ok",
+        "reason": None,
+        "bytes": len(raw),
+        "limit": limit,
+        "over": len(raw) > limit,
+        "managed_block": managed,
+        "archive_count": archive_count,
+    }
+
+
+def _collect_project_mem_b2(state_dir: Path, project_id: str, *, local_path: Path | None = None) -> dict[str, Any]:
+    """採集單一專案記憶健康度（零寫檔：直接複用 mem.doctor_status）。"""
+    import mem as mem_mod  # type: ignore
+
+    info = mem_mod.doctor_status(state_dir, project_id, repo_root=local_path)
+    return {
+        "status": "ok",
+        "reason": None,
+        "decisions_active": int(info["decisions_active"]),
+        "decisions_proposed": int(info["decisions_proposed"]),
+        "lint_errors": int(info["lint_errors"]),
+        "source_digest": info["source_digest"],
+        "hot_bytes": int(info["hot_bytes"]),
+        "index_present": bool(info["index_present"]),
+        "index_stale": bool(info["index_stale"]),
+    }
+
+
+def _norm_resets_at(raw: Any) -> str | None:
+    if not raw:
+        return None
+    dt = parse_timestamp(raw)
+    return iso_utc(dt) if dt is not None else None
+
+
+def _pick_used_and_reset(entry: dict[str, Any]) -> tuple[float | None, str | None]:
+    pairs: list[tuple[float, str | None]] = []
+    for pct_k, rst_k in (("weekly_used_pct", "weekly_resets_at"), ("five_hour_used_pct", "five_hour_resets_at")):
+        val = entry.get(pct_k)
+        if isinstance(val, (int, float)):
+            pairs.append((float(val), _norm_resets_at(entry.get(rst_k))))
+    if not pairs:
+        rem = entry.get("remaining_pct")
+        if isinstance(rem, (int, float)):
+            pairs.append((max(0.0, min(100.0, 100.0 - float(rem))), _norm_resets_at(entry.get("resets_at"))))
+    if not pairs:
+        return None, _norm_resets_at(entry.get("weekly_resets_at") or entry.get("five_hour_resets_at") or entry.get("resets_at"))
+    best_pct, best_rst = max(pairs, key=lambda x: x[0])
+    return round(best_pct, 1), best_rst
+
+
+def _collect_accounts_summary_b2(
+    state_dir: Path,
+    *,
+    accounts_collector: Callable[..., dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """複用 collect_accounts(refresh_agy=False) 產出 B2 accounts_summary（遵守 P2-9 不另開路徑）。"""
+    fn = accounts_collector if accounts_collector is not None else collect_accounts
+    doc = fn(state_dir, refresh_agy=False)
+    if not isinstance(doc, dict):
+        return {"status": "error", "reason": "collect_accounts 回傳非物件", "accounts": []}
+    if not doc.get("available"):
+        return {
+            "status": "unavailable",
+            "reason": str(doc.get("error") or "帳號額度資料不可用"),
+            "accounts": [],
+        }
+    accounts: list[dict[str, Any]] = []
+    for item in doc.get("claude") or []:
+        if not isinstance(item, dict) or not item.get("instance"):
+            continue
+        used_pct, resets_at = _pick_used_and_reset(item)
+        accounts.append({
+            "instance": str(item["instance"]),
+            "provider": "claude",
+            "used_pct": used_pct,
+            "resets_at": resets_at,
+        })
+    codex_usage = doc.get("codex_usage") if isinstance(doc.get("codex_usage"), list) else []
+    if codex_usage:
+        for item in codex_usage:
+            if not isinstance(item, dict) or not item.get("instance"):
+                continue
+            used_pct, resets_at = _pick_used_and_reset(item)
+            accounts.append({
+                "instance": str(item["instance"]),
+                "provider": "codex",
+                "used_pct": used_pct,
+                "resets_at": resets_at,
+            })
+    else:
+        for item in doc.get("codex") or []:
+            if not isinstance(item, dict):
+                continue
+            inst = str(item.get("instance") or item.get("id") or "").strip()
+            if not inst:
+                continue
+            used_pct, resets_at = _pick_used_and_reset(item)
+            accounts.append({
+                "instance": inst,
+                "provider": "codex",
+                "used_pct": used_pct,
+                "resets_at": resets_at,
+            })
+    for item in doc.get("antigravity") or []:
+        if not isinstance(item, dict) or not item.get("instance"):
+            continue
+        buckets = item.get("buckets") if isinstance(item.get("buckets"), dict) else {}
+        best_pct: float | None = None
+        best_rst: str | None = None
+        for bval in buckets.values():
+            if not isinstance(bval, dict):
+                continue
+            bp, br = _pick_used_and_reset(bval)
+            if bp is not None and (best_pct is None or bp > best_pct):
+                best_pct, best_rst = bp, br
+            elif best_rst is None and br is not None:
+                best_rst = br
+        if best_pct is None and str(item.get("quota_state") or "") == "known_exhausted":
+            best_pct = 100.0
+        accounts.append({
+            "instance": str(item["instance"]),
+            "provider": "agy",
+            "used_pct": best_pct,
+            "resets_at": best_rst,
+        })
+    return {"status": "ok", "reason": None, "accounts": accounts}
+
+
+def collect_b2_section(
+    projects: list[dict[str, Any]],
+    *,
+    state_dir: Path,
+    now: datetime,
+    omnikeep_db: Path | None = None,
+    omnikeep_ledger: Path | None = None,
+    accounts_collector: Callable[..., dict[str, Any]] | None = None,
+    projects_budget_s: float = B2_PROJECTS_BUDGET_S,
+    omnikeep_budget_s: float = B2_OMNIKEEP_BUDGET_S,
+) -> dict[str, Any]:
+    """產出 snapshot.json contract_version 2.1 之獨立頂層 b2 命名空間（嚴守盲審 §5 W1–W3）。"""
+    import inbox as inbox_mod  # type: ignore
+
+    b2_projects: dict[str, dict[str, Any]] = {}
+    t_proj_start = time.monotonic()
+    for p in projects:
+        pid = str(p.get("id") or "").strip()
+        if not pid:
+            continue
+        pid_key = pid.casefold()
+        local_path = Path(p["path"]) if p.get("local_available") and p.get("path") else None
+        if (time.monotonic() - t_proj_start) > projects_budget_s:
+            budget_err = {"status": "error", "reason": f"超過 specs/now/mem 採集時間預算（{projects_budget_s:.1f}s）"}
+            b2_projects[pid_key] = {
+                "specs": dict(budget_err),
+                "now": dict(budget_err),
+                "mem": dict(budget_err),
+                "rules_bridge": dict(budget_err),
+                "considered": dict(budget_err),
+            }
+            continue
+        entry: dict[str, Any] = {}
+        for key, fn in (
+            ("specs", lambda _pid=pid: inbox_mod.collect_project_specs(state_dir, _pid)),
+            ("now", lambda _pid=pid: _collect_project_now_b2(state_dir, _pid)),
+            ("mem", lambda _pid=pid, _lp=local_path: _collect_project_mem_b2(state_dir, _pid, local_path=_lp)),
+            ("rules_bridge", lambda _lp=local_path: _collect_project_rules_bridge(_lp)),
+            ("considered", lambda _pid=pid: inbox_mod.collect_project_considered(state_dir, _pid)),
+        ):
+            try:
+                entry[key] = fn()
+            except Exception as exc:  # noqa: BLE001
+                # W3：單區段失敗回 status=error 絕不補空集合
+                entry[key] = {"status": "error", "reason": sanitize(exc)}
+        b2_projects[pid_key] = entry
+
+    try:
+        omnikeep_inbox = inbox_mod.collect_omnikeep_inbox(
+            db_path=omnikeep_db,
+            ledger_path=omnikeep_ledger,
+            timeout_s=omnikeep_budget_s,
+        )
+    except Exception as exc:  # noqa: BLE001
+        # W3：OmniKeep 採集例外只記 error 與 reason
+        omnikeep_inbox = {"status": "error", "reason": sanitize(exc)}
+
+    try:
+        accounts_summary = _collect_accounts_summary_b2(state_dir, accounts_collector=accounts_collector)
+    except Exception as exc:  # noqa: BLE001
+        # W3：帳號摘要例外只記 error 與 reason
+        accounts_summary = {"status": "error", "reason": sanitize(exc)}
+
+    return {
+        "generated_at": iso_utc(now),
+        "projects": b2_projects,
+        "omnikeep_inbox": omnikeep_inbox,
+        "accounts_summary": accounts_summary,
+    }
+
+
 def collect_overview(
     state_dir: Path | None = None,
     *,
@@ -2905,6 +3196,9 @@ def collect_overview(
     runtime: dict[str, Any] | None = None,
     t3_show_runner: Callable[[str], str | None] | None = None,
     tag_budget_s: float | None = TAG_FETCH_BUDGET_S,
+    accounts_collector: Callable[..., dict[str, Any]] | None = None,
+    omnikeep_db: Path | None = None,
+    omnikeep_ledger: Path | None = None,
 ) -> dict[str, Any]:
     """產出跨專案指揮台完整快照（schema v2：v1 全部欄位＋戰情台 attention_queue 等頂層欄位）。
 
@@ -2963,8 +3257,23 @@ def collect_overview(
         open_critiques_total += p["open_critiques_count"]
     runtime_total = {k: sum(p["runtime_counts"][k] for p in projects) for k in ("services", "ok", "warn", "bad", "idle")}
 
+    b2_section = collect_b2_section(
+        projects,
+        state_dir=sdir,
+        now=ref_now,
+        omnikeep_db=omnikeep_db,
+        omnikeep_ledger=omnikeep_ledger,
+        accounts_collector=accounts_collector,
+    )
+    code_rev = _git_head_short(default_repo_root if default_repo_root is not None else ROOT)
     return {
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
+        "contract_version": SNAPSHOT_CONTRACT_VERSION,
+        "writer": {
+            "name": "collector",
+            "code_rev": code_rev,
+            "contract_version": SNAPSHOT_CONTRACT_VERSION,
+        },
         "generated_at": iso_utc(ref_now),
         "generated_local": fmt_local_time(ref_now),
         "state_dir": str(sdir),
@@ -2993,6 +3302,7 @@ def collect_overview(
         },
         "runtime": {k: v for k, v in runtime.items() if k != "projects"} if isinstance(runtime, dict) else None,
         "projects": projects,
+        "b2": b2_section,
         **build_warroom(projects, state_dir=sdir, overload_items=cfg["overload_items"], now=ref_now),
     }
 
@@ -3051,6 +3361,8 @@ def _ensure_v2_fields(doc: dict[str, Any], *, state_dir: Path) -> None:
                                   "paused": False, "paused_reason": None})
     doc.setdefault("mainlines", {})
     doc["schema_version"] = SNAPSHOT_SCHEMA_VERSION
+    # W2：僅於缺值時補 2.0，絕不補 b2，也絕不覆蓋成 2.1（防止舊碼／純 runtime 寫入偽裝成已計算 B2）
+    doc.setdefault("contract_version", "2.0")
 
 
 def write_snapshot(state_dir: Path, overview: dict[str, Any] | None = None, *, runtime: dict[str, Any] | None = None) -> Path:
@@ -3292,6 +3604,7 @@ def collect_accounts(state_dir: Path | None = None, *, refresh_agy: bool = False
         "claude_selection": doc.get("claude_selection"),
         "antigravity": doc.get("antigravity") or [],
         "codex": codex_list,
+        "codex_usage": doc.get("codex") or [],
         "alerts": doc.get("alerts") or [],
     }
 
@@ -3316,6 +3629,8 @@ def main(argv: list[str] | None = None) -> int:
     doc = read_snapshot(state)
     summary = {
         "ok": True, "path": str(path), "schema_version": doc.get("schema_version"),
+        "contract_version": doc.get("contract_version"),
+        "writer_code_rev": (doc.get("writer") or {}).get("code_rev") if isinstance(doc.get("writer"), dict) else None,
         "generated_at": doc.get("generated_at"), "overview_generated_at": doc.get("overview_generated_at"),
         "projects": len(doc.get("projects") or []), "attention": len(doc.get("attention_queue") or []),
         "running": len(doc.get("running_threads") or []), "sick": len(doc.get("sick_threads") or []),
@@ -3324,7 +3639,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(summary, ensure_ascii=False))
     else:
-        print(f"snapshot.json 已寫入（schema v{summary['schema_version']}）：{path}；"
+        print(f"snapshot.json 已寫入（schema v{summary['schema_version']} / contract {summary['contract_version']}）：{path}；"
               f"輪到你／可收割／病態 {summary['attention']} 筆、在跑 {summary['running']} 條、掉 pin 主線 {summary['pin_drift']} 條")
     return 0
 

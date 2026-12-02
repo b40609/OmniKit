@@ -225,65 +225,8 @@ def reason_for(result: Result) -> str:
 
 
 # ---- 讀 hook 輸入；沒有 last_assistant_message 的舊版本從對話紀錄找最後一則回覆 ----
-
-def last_message(data: dict) -> str:
-    msg = data.get("last_assistant_message")
-    if isinstance(msg, str):
-        return msg
-    path = data.get("transcript_path")
-    if not path or not Path(path).exists():
-        return ""
-    messages = final_messages(read_jsonl(path))
-    return messages[-1] if messages else ""
-
-
-def read_jsonl(path) -> list:
-    entries = []
-    with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
-            try:
-                entries.append(json.loads(line))
-            except ValueError:
-                continue
-    return entries
-
-
-def _text(content) -> str:
-    if isinstance(content, str):
-        return content
-    return "\n".join(b.get("text", "") for b in content or [] if isinstance(b, dict) and b.get("type") in ("text", "output_text"))
-
-
-def final_messages(entries: list) -> list:
-    """每一回合最後一則回覆的文字。Claude Code 的對話紀錄：同一則回覆拆成好幾行（同一個 message.id），
-    回合以使用者送出的訊息分隔。Codex 的 rollout：task_complete 的 last_agent_message。"""
-    if entries and entries[0].get("type") == "session_meta":
-        return [p.get("last_agent_message") for e in entries
-                if isinstance(p := e.get("payload"), dict) and p.get("type") == "task_complete" and p.get("last_agent_message")]
-    out, last_id, parts = [], None, []
-
-    def flush():
-        if parts and any(p.strip() for p in parts):
-            out.append("\n".join(parts))
-
-    for e in entries:
-        msg = e.get("message") or {}
-        if e.get("type") == "user" and not e.get("isMeta") and not e.get("isSidechain"):
-            content = msg.get("content")
-            if isinstance(content, str) or any(isinstance(b, dict) and b.get("type") == "text" for b in content or []):
-                flush()  # 使用者的新訊息：上一回合結束
-                last_id, parts = None, []
-        elif e.get("type") == "assistant" and not e.get("isSidechain"):
-            mid = msg.get("id")
-            text = _text(msg.get("content"))
-            if mid != last_id:
-                has_text = bool(text.strip())
-                if has_text or any(isinstance(b, dict) and b.get("type") == "tool_use" for b in msg.get("content") or []):
-                    last_id, parts = mid, []
-            if text.strip():
-                parts.append(text)
-    flush()
-    return out
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from transcript_parser import _text, final_messages, last_message, read_jsonl  # noqa: E402, F401
 
 
 def _record_tripwire(rule: str, session_id: str) -> None:

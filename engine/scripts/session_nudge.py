@@ -330,6 +330,16 @@ def main() -> int:
         msgs += insights(entries, msgs)
         msgs += account_alerts(entries)
         msgs += notice(entries)
+        try:
+            import inbox
+            import transcript_parser
+            reply = transcript_parser.last_message(data)
+            if reply:
+                inbox.capture_considered_from_hook(
+                    data, reply, provider="codex" if is_codex(entries) else "claude", state_dir=sdir
+                )
+        except Exception:  # noqa: BLE001, S110  捕捉收件匣失敗不得阻斷 Stop hook
+            pass
     except Exception:
         return 0
     if msgs:

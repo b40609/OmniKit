@@ -49,6 +49,16 @@ WIN_RESERVED = frozenset(
 SAFE_REV = re.compile(r"^[0-9a-fA-F]{4,40}$")
 GITATTRIBUTES = "* text=auto eol=lf\n*/handoffs/** merge=union\nhandoffs/** merge=union\n"
 GITIGNORE = ".omnikit-tmp-*\n*.bak*\n"
+NOW_MAX_BYTES = 6144
+NOW_MAX_LINE_CHARS = 500
+MEM_DECISIONS_BEGIN = "<!-- omnikit-mem:decisions:begin -->"
+MEM_DECISIONS_END = "<!-- omnikit-mem:decisions:end -->"
+_H2_RE = re.compile(r"^##\s+(.+?)\s*$")
+_H23_RE = re.compile(r"^(#{2,3})\s+(.+?)\s*$")
+_CHECKBOX_OPEN_RE = re.compile(r"^\s*[-*+]\s*\[\s\]\s+")
+_CHECKBOX_ANY_RE = re.compile(r"^\s*[-*+]\s*\[([ xX])\]\s*(.+?)\s*$")
+_BULLET_ANY_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
+_NOW_REL_RE = re.compile(r"^([^/\\]+)/NOW\.md$", re.IGNORECASE)
 
 
 def validate_project_id(project_id: str) -> str:
@@ -322,12 +332,83 @@ def project_now_path(
     return {"ok": True, "project_id": pid, "path": str(target), "exists": target.is_file(), "created": created}
 
 
+def now_section_sizes(text: str) -> list[tuple[str, int]]:
+    """回傳 NOW.md 各 ## 區段（含開頭標頭）依 UTF-8 bytes 降冪排序之清單。"""
+    sections: list[tuple[str, list[str]]] = [("（開頭標頭）", [])]
+    for ln in text.replace("\r\n", "\n").splitlines():
+        m = _H2_RE.match(ln)
+        if m:
+            sections.append((m.group(1).strip(), [ln]))
+        else:
+            sections[-1][1].append(ln)
+    sized = [(name, len("\n".join(lines).encode("utf-8"))) for name, lines in sections if lines]
+    sized.sort(key=lambda pair: (-pair[1], pair[0]))
+    return sized
+
+
+def inspect_now_file(path: Path) -> dict[str, Any]:
+    """檢查單份 NOW.md 之大小、最大 3 個區段與單行超長提醒。"""
+    if not path.is_file():
+        return {"exists": False, "bytes": 0, "limit": NOW_MAX_BYTES, "over": False, "top_sections": [], "long_lines": 0}
+    raw = path.read_bytes()
+    txt = raw.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+    long_lines = sum(1 for ln in txt.splitlines() if len(ln) > NOW_MAX_LINE_CHARS)
+    b_cnt, e_cnt = txt.count(MEM_DECISIONS_BEGIN), txt.count(MEM_DECISIONS_END)
+    managed = "ok" if (b_cnt == 1 and e_cnt == 1 and txt.index(MEM_DECISIONS_BEGIN) < txt.index(MEM_DECISIONS_END)) else (
+        "missing" if (b_cnt == 0 and e_cnt == 0) else "duplicate"
+    )
+    return {
+        "exists": True,
+        "bytes": len(raw),
+        "limit": NOW_MAX_BYTES,
+        "over": len(raw) > NOW_MAX_BYTES,
+        "top_sections": now_section_sizes(txt)[:3],
+        "long_lines": long_lines,
+        "managed_block": managed,
+    }
+
+
+def _candidate_now_rels(sdir: Path, rel_paths: list[str] | None, extra_env: dict[str, str] | None) -> list[str]:
+    if rel_paths:
+        found: list[str] = []
+        for raw in rel_paths:
+            norm = os.path.normpath(str(raw)).replace("\\", "/").lstrip("/")
+            if norm in (".", ""):
+                for nf in sorted(sdir.glob("*/NOW.md")):
+                    found.append(f"{nf.parent.name}/NOW.md")
+            elif _NOW_REL_RE.match(norm):
+                found.append(norm)
+            else:
+                target = sdir / norm
+                if target.is_dir():
+                    cand = target / "NOW.md"
+                    if cand.is_file():
+                        found.append(f"{target.relative_to(sdir).as_posix()}/NOW.md")
+        return list(dict.fromkeys(found))
+    rc, out, _ = _run_git(sdir, ["status", "--porcelain"], extra_env=extra_env)
+    if rc != 0:
+        return []
+    rels: list[str] = []
+    for ln in out.splitlines():
+        if len(ln) < 4:
+            continue
+        raw_p = ln[3:].strip().strip('"').replace("\\", "/")
+        if " -> " in raw_p:
+            raw_p = raw_p.split(" -> ", 1)[1].strip().strip('"')
+        norm_p = os.path.normpath(raw_p).replace("\\", "/").lstrip("/")
+        if _NOW_REL_RE.match(norm_p):
+            rels.append(norm_p)
+    return list(dict.fromkeys(rels))
+
+
 def save_status(
     *,
     state: Path | None = None,
     message: str = "status: 更新狀態板",
     rel_paths: list[str] | None = None,
     push: bool = False,
+    allow_oversize: bool = False,
+    oversize_reason: str = "",
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     base_state = state if state is not None else statedir.state_dir()
@@ -347,6 +428,49 @@ def save_status(
                 "mode": info["mode"],
                 "note": f"狀態板鎖定檔殘留（{sdir / '.git' / 'index.lock'}），請確認無 git 執行後移除該鎖檔",
             }
+        # B5 硬閘：NOW.md 超過 6,144 B 預設拒絕 commit；僅 --allow-oversize 搭配 --reason 放行並留痕
+        warnings: list[str] = []
+        oversize_hits: list[dict[str, Any]] = []
+        for rel in _candidate_now_rels(sdir, rel_paths, extra_env):
+            fp = sdir / rel
+            if not fp.is_file():
+                continue
+            insp = inspect_now_file(fp)
+            if insp["long_lines"] > 0:
+                warnings.append(f"{rel} 有 {insp['long_lines']} 行超過 {NOW_MAX_LINE_CHARS} 字元")
+            if insp["over"]:
+                oversize_hits.append({"rel": rel, **insp})
+        if oversize_hits:
+            if not allow_oversize or not str(oversize_reason or "").strip():
+                details = []
+                for h in oversize_hits:
+                    top3 = "、".join(f"{n}({b} B)" for n, b in h["top_sections"])
+                    details.append(f"{h['rel']}={h['bytes']} B > {NOW_MAX_BYTES} B［最大 3 段：{top3}］")
+                return {
+                    "ok": False,
+                    "committed": False,
+                    "pushed": False,
+                    "mode": info["mode"],
+                    "oversize": oversize_hits,
+                    "warnings": warnings,
+                    "note": "NOW.md 超過 6 KB 硬上限，已拒絕 commit：" + "；".join(details)
+                    + "。請先執行 status.py now-archive --project <代號> 歸檔瘦身（或於例外時同時傳 --allow-oversize 與 --reason）",
+                }
+            # 記錄特批超標放行
+            for h in oversize_hits:
+                pid = h["rel"].split("/", 1)[0]
+                audit_f = sdir / pid / "oversize-audit.jsonl"
+                audit_row = {
+                    "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+                    "rel": h["rel"],
+                    "bytes": h["bytes"],
+                    "limit": NOW_MAX_BYTES,
+                    "reason": str(oversize_reason).strip(),
+                }
+                with audit_f.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(audit_row, ensure_ascii=False) + "\n")
+                warnings.append(f"已依 --allow-oversize 記錄超標放行：{h['rel']}（{h['bytes']} B）")
+
         add_args = ["add", "--", *rel_paths] if rel_paths else ["add", "-A"]
         rc_add, _, err_add = _run_git(sdir, add_args, extra_env=extra_env)
         if rc_add != 0:
@@ -355,7 +479,7 @@ def save_status(
         diff_args = ["diff", "--cached", "--quiet", "--", *(rel_paths or [])]
         rc_diff, _, _ = _run_git(sdir, diff_args, extra_env=extra_env)
         if rc_diff == 0:
-            return {"ok": True, "committed": False, "pushed": False, "mode": info["mode"], "note": "內容無變更，無須新增歷史紀錄"}
+            return {"ok": True, "committed": False, "pushed": False, "mode": info["mode"], "warnings": warnings, "note": "內容無變更，無須新增歷史紀錄"}
 
         commit_args = ["commit", "-m", message]
         if rel_paths:
@@ -374,6 +498,7 @@ def save_status(
                     "committed": False,
                     "pushed": False,
                     "mode": info["mode"],
+                    "warnings": warnings,
                     "note": f"已寫入檔案，但建立本機歷史紀錄失敗：{err_c}",
                 }
 
@@ -417,7 +542,194 @@ def save_status(
                     else:
                         push_failed = True
                         note = f"已記錄本機歷史，但遠端推送未完成：{err_p}"
-        return {"ok": not push_failed, "committed": True, "pushed": pushed, "mode": info["mode"], "note": note}
+        return {"ok": not push_failed, "committed": True, "pushed": pushed, "mode": info["mode"], "warnings": warnings, "note": note}
+
+
+def _split_now_sections(text: str) -> tuple[list[str], list[tuple[str, list[str]]]]:
+    header: list[str] = []
+    sections: list[tuple[str, list[str]]] = []
+    for ln in text.replace("\r\n", "\n").splitlines():
+        m = _H2_RE.match(ln)
+        if m:
+            sections.append((m.group(1).strip(), []))
+        elif not sections:
+            header.append(ln)
+        else:
+            sections[-1][1].append(ln)
+    return header, sections
+
+
+def _compact_lines(lines: list[str], *, limit_items: int, max_chars: int = 220) -> list[str]:
+    out: list[str] = []
+    for ln in lines:
+        s = ln.strip()
+        if not s:
+            continue
+        if len(s) > max_chars:
+            s = s[: max_chars - 1].rstrip() + "…"
+        out.append(s)
+        if len(out) >= limit_items:
+            break
+    return out
+
+
+def _classify_now_heading(title: str) -> str | None:
+    """對齊 engine/cockpit/collector.py::_classify_section，確保歸檔前後 parse_now_md 四格完全保真。"""
+    t = title.strip().lower()
+    if any(k in t for k in ("不滿意", "驗收差距", "critique", "待改")):
+        return "critiques"
+    if any(k in t for k in ("完工路徑", "里程碑", "roadmap", "完成度", "進度")):
+        return "roadmap"
+    if any(k in t for k in ("目前結論", "現行定案", "已定案", "現行結論", "結論")):
+        return "conclusions"
+    if any(k in t for k in ("等使用者", "等你決定", "待拍板", "等待決定", "需你決定")):
+        return "decisions"
+    if any(k in t for k in ("下一步", "next action", "next step")):
+        return "next_actions"
+    if any(k in t for k in ("進行中", "活躍", "active lane")):
+        return "active_lines"
+    if any(k in t for k in ("定了不做", "不做")):
+        return "wont_do"
+    return None
+
+
+def archive_project_now(
+    project_id: str,
+    *,
+    state: Path | None = None,
+    dry_run: bool = False,
+    max_bytes: int = NOW_MAX_BYTES,
+) -> dict[str, Any]:
+    """將 NOW.md 全文原樣歸檔至 archive/NOW-<YYYYMMDD>.md，產出 <= 6 KB 且保留四格與受管區之精簡熱板。"""
+    base_state = state if state is not None else statedir.state_dir()
+    pid = validate_project_id(project_id)
+    sdir = status_dir(base_state)
+    proj_dir = sdir / pid
+    now_f = proj_dir / "NOW.md"
+    if not now_f.is_file():
+        return {"ok": False, "error": f"找不到 {now_f}"}
+
+    raw_bytes = now_f.read_bytes()
+    raw_text = raw_bytes.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+    day = datetime.now().astimezone().strftime("%Y%m%d")
+    arch_dir = proj_dir / "archive"
+    arch_f = arch_dir / f"NOW-{day}.md"
+    seq = 2
+    while arch_f.is_file():
+        arch_f = arch_dir / f"NOW-{day}-{seq}.md"
+        seq += 1
+    arch_rel = f"archive/{arch_f.name}"
+
+    # 依 collector.parse_now_md 完全相同的 ## / ### 分類規則收集各段落，防止跨子標題的 roadmap 步驟流失
+    header: list[str] = []
+    buckets: dict[str, list[str]] = {
+        "roadmap": [], "critiques": [], "decisions": [], "next_actions": [], "active_lines": [], "wont_do": [],
+    }
+    cur_bucket: str | None = None
+    seen_heading = False
+    for ln in raw_text.splitlines():
+        hm = _H23_RE.match(ln)
+        if hm:
+            seen_heading = True
+            cur_bucket = _classify_now_heading(hm.group(2))
+            continue
+        if not seen_heading:
+            header.append(ln)
+        elif cur_bucket in buckets:
+            buckets[cur_bucket].append(ln)
+
+    # 保留開頭標題與 meta（更新時間、專案路徑、分支、主線對話），裁掉過長括號註記但不丟主線連結
+    clean_header: list[str] = []
+    for ln in header:
+        s = ln.rstrip()
+        if not s:
+            continue
+        if s.startswith("# ") or any(k in s for k in ("更新時間", "專案路徑", "本機路徑", "分支", "主線對話")):
+            if "分支" in s and len(s) > 180:
+                s = re.split(r"[（(]", s, maxsplit=1)[0].strip()
+            clean_header.append(s)
+
+    # 完工路徑：原樣保留進度摘要句與「全部」會被 parse_now_md 算進 progress.steps 的項目（絕不截斷或砍條數）
+    roadmap_lines: list[str] = []
+    got_summary = False
+    for ln in buckets["roadmap"]:
+        s = ln.strip()
+        if not s:
+            continue
+        if _CHECKBOX_ANY_RE.match(ln) or _BULLET_ANY_RE.match(ln):
+            roadmap_lines.append(ln.rstrip())
+        elif not got_summary and not s.startswith(("-", "*", "#")):
+            roadmap_lines.append(s)
+            got_summary = True
+        elif any(k in s for k in ("上坡", "下坡", "⛰", "🛷")):
+            roadmap_lines.append(s)
+
+    open_critiques = [ln.strip() for ln in buckets["critiques"] if _CHECKBOX_OPEN_RE.match(ln)]
+    decisions_wait = [ln.rstrip() for ln in buckets["decisions"] if ln.strip()]
+    next_raw = [ln.rstrip() for ln in buckets["next_actions"] if ln.strip()]
+    active_raw = [ln.strip() for ln in buckets["active_lines"] if ln.strip()]
+    wont_raw = [ln.strip() for ln in buckets["wont_do"] if ln.strip()]
+
+    # 若原檔已有受管區內容則原樣保留
+    managed_inner = "- （由 `mem.py render` 自動編譯現役定案）"
+    if MEM_DECISIONS_BEGIN in raw_text and MEM_DECISIONS_END in raw_text:
+        b_i = raw_text.index(MEM_DECISIONS_BEGIN) + len(MEM_DECISIONS_BEGIN)
+        e_i = raw_text.index(MEM_DECISIONS_END)
+        if e_i > b_i and raw_text[b_i:e_i].strip():
+            managed_inner = raw_text[b_i:e_i].strip()
+
+    def _assemble(act_n: int, wd_n: int, max_c: int, *, compact_managed: bool = False) -> str:
+        act_body = "\n".join(_compact_lines(active_raw, limit_items=act_n, max_chars=max_c)) if act_n > 0 else ""
+        wd_body = "\n".join(_compact_lines(wont_raw, limit_items=wd_n, max_chars=max_c)) if wd_n > 0 else ""
+        m_body = "- （由 `mem.py render` 自動編譯現役定案）" if compact_managed else managed_inner
+        parts = [
+            "\n".join(clean_header),
+            "\n## 完工路徑\n\n" + ("\n".join(roadmap_lines) if roadmap_lines else "- （無）"),
+            f"\n## 目前結論\n\n{MEM_DECISIONS_BEGIN}\n{m_body}\n{MEM_DECISIONS_END}",
+            "\n## 不滿意待改\n\n" + ("\n".join(open_critiques) if open_critiques else "- 無"),
+            "\n## 進行中的線\n\n" + (act_body or f"- 詳見 [{arch_f.name}]({arch_rel})"),
+            "\n## 等使用者決定的事\n\n" + ("\n".join(decisions_wait) if decisions_wait else "- 無"),
+            "\n## 定了不做\n\n" + (wd_body or f"- 詳見 [{arch_f.name}]({arch_rel})"),
+            "\n## 下一步\n\n" + ("\n".join(next_raw) if next_raw else "- 無"),
+            f"\n## 封存\n\n- 完整歷史紀錄已歸檔至 [{arch_f.name}]({arch_rel})（歸檔前 {len(raw_bytes):,} bytes）\n",
+        ]
+        return "\n".join(parts).rstrip() + "\n"
+
+    rendered = _assemble(3, 6, 220)
+    for act_n, wd_n, max_c, cm in (
+        (3, 4, 160, False),
+        (2, 2, 120, False),
+        (1, 1, 90, False),
+        (1, 0, 80, False),
+        (0, 0, 80, False),
+        (0, 0, 80, True),
+    ):
+        if len(rendered.encode("utf-8")) <= max_bytes:
+            break
+        rendered = _assemble(act_n, wd_n, max_c, compact_managed=cm)
+
+    new_bytes = len(rendered.encode("utf-8"))
+    within_limit = new_bytes <= max_bytes
+    if not dry_run and within_limit:
+        with status_lock(base_state):
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            retry(arch_f.write_bytes, raw_bytes)
+            _write_text_lf(now_f, rendered)
+    return {
+        "ok": within_limit,
+        "project_id": pid,
+        "dry_run": dry_run,
+        "archive_path": str(arch_f),
+        "archive_rel": arch_rel,
+        "before_bytes": len(raw_bytes),
+        "after_bytes": new_bytes,
+        "limit": max_bytes,
+        "note": (
+            f"NOW.md 冷熱歸檔完成：{len(raw_bytes):,} B → {new_bytes:,} B（封存於 {arch_rel}）"
+            if within_limit
+            else f"NOW.md 保留全部進度步驟後仍超過上限（{new_bytes:,} B > {max_bytes:,} B），未覆寫原檔"
+        ),
+    }
 
 
 def bind_remote(remote_url: str, *, state: Path | None = None, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -665,6 +977,25 @@ def selftest() -> int:
             f"remote_commits={rem_cnt}",
         )
 
+        # B5：NOW.md > 6,144 B 硬閘拒存；--allow-oversize 必配 --reason 才放行；now-archive 壓回 <= 6 KB
+        big_body = now_f.read_text("utf-8") + "\n## 進行中的線\n" + ("\n".join(f"- 紀錄 {i}：" + "甲" * 120 for i in range(40))) + "\n"
+        _write_text_lf(now_f, big_body)
+        r_block = save_status(state=state, message="status(DemoApp): 超標測試", rel_paths=["DemoApp/NOW.md"], extra_env=isolated_env)
+        r_no_reason = save_status(state=state, message="status(DemoApp): 缺理由", rel_paths=["DemoApp/NOW.md"],
+                                  allow_oversize=True, oversize_reason="", extra_env=isolated_env)
+        r_allow = save_status(state=state, message="status(DemoApp): 特批放行", rel_paths=["DemoApp/NOW.md"],
+                              allow_oversize=True, oversize_reason="測試例外留痕", extra_env=isolated_env)
+        audit_f = status_dir(state) / "DemoApp" / "oversize-audit.jsonl"
+        r_arch = archive_project_now("DemoApp", state=state)
+        check(
+            "NOW.md > 6 KB 預設拒存、缺理由拒存、--allow-oversize+--reason 放行留痕、now-archive 壓回 <= 6 KB",
+            r_block["ok"] is False and r_block["committed"] is False
+            and r_no_reason["ok"] is False
+            and r_allow["ok"] is True and r_allow["committed"] is True and audit_f.is_file()
+            and r_arch["ok"] is True and r_arch["after_bytes"] <= NOW_MAX_BYTES and Path(r_arch["archive_path"]).is_file(),
+            f"block={r_block['ok']} arch={r_arch.get('after_bytes')}",
+        )
+
     print(f"\n{'status.py selftest：全部通過' if not fails else f'status.py selftest：{len(fails)} 項失敗'}")
     return 1 if fails else 0
 
@@ -693,7 +1024,14 @@ def main(argv: list[str] | None = None) -> int:
     p_save.add_argument("-m", "--message", default="status: 更新狀態板")
     p_save.add_argument("--path", dest="paths", action="append", default=None)
     p_save.add_argument("--push", action="store_true")
+    p_save.add_argument("--allow-oversize", action="store_true", help="例外放行超過 6 KB 之 NOW.md（須配 --reason）")
+    p_save.add_argument("--reason", default="", help="搭配 --allow-oversize 使用之放行理由")
     p_save.add_argument("--json", action="store_true")
+
+    p_arch = sub.add_parser("now-archive", help="將過長 NOW.md 原樣歸檔至 archive/ 並產出 <= 6 KB 熱板")
+    p_arch.add_argument("--project", required=True)
+    p_arch.add_argument("--dry-run", action="store_true")
+    p_arch.add_argument("--json", action="store_true")
 
     p_hist = sub.add_parser("history", help="列出專案狀態板本機歷史版本")
     p_hist.add_argument("project_id")
@@ -724,7 +1062,16 @@ def main(argv: list[str] | None = None) -> int:
             print(res["path"])
             return 0
     elif args.cmd == "save":
-        res = save_status(state=st, message=args.message, rel_paths=args.paths, push=args.push)
+        res = save_status(
+            state=st,
+            message=args.message,
+            rel_paths=args.paths,
+            push=args.push,
+            allow_oversize=args.allow_oversize,
+            oversize_reason=args.reason,
+        )
+    elif args.cmd == "now-archive":
+        res = archive_project_now(args.project, state=st, dry_run=args.dry_run)
     elif args.cmd == "history":
         res = project_history(args.project_id, state=st, limit=args.limit)
     elif args.cmd == "restore":
