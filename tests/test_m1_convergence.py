@@ -1869,3 +1869,21 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
     assert info_v18_b["threads"][0]["done_marker"] is False
     saved_doc = json.loads(stale_cache.read_text(encoding="utf-8"))
     assert saved_doc["version"] == collector.TAG_CACHE_VERSION == 18
+
+
+def test_long_running_thread_keeps_active_lane_and_registered_mobile_link(short_tmp: Path, monkeypatch):
+    monkeypatch.setenv("GIT_COMMITTER_DATE", "2026-11-30T00:00:00Z")
+    monkeypatch.setenv("GIT_AUTHOR_DATE", "2026-11-30T00:00:00Z")
+    state = short_tmp / "s"
+    _project(state, short_tmp, "Project", main_thread="main-active")
+    threads_gov.register_mainline(state, "Project", "main-active")
+    ov = collector.collect_overview(
+        state, now=NOW, default_repo_root=None,
+        t3_runner=lambda _: [_thread("worker", "running", itemCount=1000)],
+    )
+    project = ov["projects"][0]
+    assert project["t3"]["overloaded_count"] == 1
+    assert project["lane"] == "active"
+    assert project["mainline"]["link"].endswith("/threads/env/main-active")
+    assert project["primary_t3_url"] == project["mainline"]["link"]
+    assert "交接" not in project["commands"]["reconcile_prompt"]
