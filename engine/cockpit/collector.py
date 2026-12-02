@@ -3023,10 +3023,14 @@ def _norm_resets_at(raw: Any) -> str | None:
 
 def _pick_used_and_reset(entry: dict[str, Any]) -> tuple[float | None, str | None]:
     pairs: list[tuple[float, str | None]] = []
-    for pct_k, rst_k in (("weekly_used_pct", "weekly_resets_at"), ("five_hour_used_pct", "five_hour_resets_at")):
-        val = entry.get(pct_k)
+    for span in ("weekly", "five_hour"):
+        val = entry.get(f"{span}_used_pct")
+        if val is None and not entry.get(f"{span}_reset_passed"):
+            remaining = entry.get(f"{span}_remaining_pct")
+            if type(remaining) in (int, float) and 0 <= remaining <= 100:
+                val = 100.0 - remaining
         if isinstance(val, (int, float)):
-            pairs.append((float(val), _norm_resets_at(entry.get(rst_k))))
+            pairs.append((float(val), _norm_resets_at(entry.get(f"{span}_resets_at"))))
     if not pairs:
         rem = entry.get("remaining_pct")
         if isinstance(rem, (int, float)):
@@ -3558,6 +3562,17 @@ def _collect_codex_status(home: Path | None = None) -> list[dict[str, Any]]:
     return out
 
 
+def _deskcat_port(home=None):
+    appdata = os.environ.get("APPDATA") if home is None or Path(home) == Path.home() else None
+    base = Path(appdata) if appdata else (Path(home) if home is not None else Path.home()) / ".config"
+    try:
+        settings = json.loads((base / "t3-deskcat" / "settings.json").read_text(encoding="utf-8-sig"))
+        port = int(settings.get("mobilePort", 8765))
+    except (OSError, ValueError, TypeError, AttributeError):
+        port = 8765
+    return port if 1024 <= port <= 65535 else 8765
+
+
 def collect_accounts(state_dir: Path | None = None, *, refresh_agy: bool = False, home: Path | None = None) -> dict[str, Any]:
     """透過 account_pool.py 讀取 Claude + Antigravity 多帳號額度，並整合 Codex 連線狀態（不存不印任何 token）。"""
     sdir = state_dir if state_dir is not None else default_state_dir()
@@ -3570,15 +3585,12 @@ def collect_accounts(state_dir: Path | None = None, *, refresh_agy: bool = False
     env["OMNIKIT_STATE_DIR"] = str(sdir)
     env["PYTHONUTF8"] = "1"
     cmd = [sys.executable, str(script), "usage", "--json"]
-    if refresh_agy:
-        cmd.insert(-1, "--refresh-agy")
-
     kwargs: dict[str, Any] = {
         "capture_output": True,
         "text": True,
         "encoding": "utf-8",
         "errors": "replace",
-        "timeout": 25 if refresh_agy else 12,
+        "timeout": 12,
         "env": env,
     }
     if os.name == "nt":
@@ -3598,7 +3610,8 @@ def collect_accounts(state_dir: Path | None = None, *, refresh_agy: bool = False
     # 去除本機敏感絕對設定目錄不必要資訊，保留乾淨展示欄位
     return {
         "available": True,
-        "refreshed_agy": refresh_agy,
+        "refreshed_agy": False,
+        "deskcat_web_port": _deskcat_port(home),
         "generated_at": iso_utc(utc_now()),
         "claude": doc.get("claude") or [],
         "claude_selection": doc.get("claude_selection"),

@@ -3857,7 +3857,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("usage")
     p.add_argument("--all", action="store_true", help="列出全部 Claude 設定目錄與 Antigravity 帳號的額度視圖")
-    p.add_argument("--refresh-agy", action="store_true", help="呼叫 agy -p /usage 更新本機 agy 帳號額度（搭配 --all 或單獨用）")
+    p.add_argument("--refresh-agy", action="store_true", help="舊參數，與 --all 相同，唯讀額度快照")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("statusline")
     p.add_argument("--dir", help="這個 Claude Code 的設定目錄（沒給就看 CLAUDE_CONFIG_DIR 或 ~/.claude）")
@@ -4072,16 +4072,7 @@ def main(argv=None):
             import account_pool
             import accounts
             rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data))
-            refreshed = None
-            if args.refresh_agy:
-                target = account_pool.agy_cli_target(rows, mine)
-                if target is None:  # 零錯帳：沒綁定就報錯，絕不寫進任何實例
-                    print(account_pool.AGY_CLI_UNBOUND, file=sys.stderr)
-                    return 2
-                refreshed = account_pool.refresh_agy_usage(state, target)
             view = account_pool.quota_view_data(state, pol, mine, rows)
-            if refreshed is not None:
-                view["refreshed_agy"] = refreshed
             print(json.dumps(view, ensure_ascii=False, indent=2) if args.json else account_pool.usage_view_text(view))
             return 0
         u = weekly_usage(state, pol["usage_signal"]["claude_weekly_threshold_pct"])
