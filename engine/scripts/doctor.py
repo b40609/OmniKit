@@ -1411,7 +1411,7 @@ def check_startup_token_audit(
             ]
             if bad_insts:
                 bloat_notes.append(f"profile({pname})/dispatch.md 含已過期或不在 T3 之殭屍實例：{'、'.join(bad_insts[:4])}")
-    except (OSError, ValueError, _yaml_mod.YAMLError, SystemExit):
+    except (OSError, ValueError, KeyError, AttributeError, TypeError, _yaml_mod.YAMLError, SystemExit):
         pass
 
     claude_wt_dir = real_repo / ".claude" / "worktrees"
