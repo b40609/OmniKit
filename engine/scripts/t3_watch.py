@@ -223,12 +223,42 @@ def selftest() -> int:
     return 1 if fails else 0
 
 
-def run(fn=check):
+def _mem_hot_for_codex(stdin_text: str, *, env: dict[str, str] | None = None, state_dir: Path | None = None,
+                       home: Path | None = None) -> str:
+    """零信任摩擦附掛（僅對 Codex SessionStart；Claude Code 已有獨立 mem_hook.py 避免重複注入）。"""
+    if not stdin_text or not stdin_text.strip():
+        return ""
+    try:
+        payload = json.loads(stdin_text)
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    e = os.environ if env is None else env
+    tpath = str(payload.get("transcript_path") or "").lower()
+    is_claude = bool(
+        e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") or e.get("CLAUDE_CONFIG_DIR") or ".claude" in tpath
+    )
+    if is_claude and not (e.get("CODEX_HOME") or e.get("CODEX_THREAD_ID") or ".codex" in tpath):
+        return ""
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import mem_hook
+        return mem_hook.render_context(payload, env=e, state_dir=state_dir, home=home)
+    except Exception:  # noqa: BLE001
+        # 熱頭讀取異常絕不影響 t3_watch
+        return ""
+
+
+def run(fn=check, stdin_text: str = ""):
     """跑一次 hook；回傳（exit code, 輸出）。"""
     try:
         msg = fn()
-        return 0, output(msg) if msg else ""
-    except Exception:  # noqa: BLE001  檢查壞掉不能干擾對話
+        hot = _mem_hot_for_codex(stdin_text)
+        combined = "\n\n".join(part for part in (msg, hot) if part)
+        return 0, output(combined) if combined else ""
+    except Exception:  # noqa: BLE001
+        # 檢查壞掉不能干擾對話
         return 0, ""
 
 
@@ -236,11 +266,12 @@ def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     if "--selftest" in sys.argv:
         return selftest()
+    raw = ""
     try:
-        sys.stdin.read()  # hook 輸入用不到，讀掉就好
+        raw = sys.stdin.read()
     except Exception:  # noqa: BLE001
-        pass
-    code, text = run()
+        raw = ""
+    code, text = run(stdin_text=raw)
     if text:
         print(text)
     return code
