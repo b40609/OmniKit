@@ -1574,6 +1574,20 @@
     return Boolean(d && !Number.isNaN(d.getTime()) && d.getTime() <= Date.now());
   };
 
+  function openDeskCatConnect(instance, viewQuota = false) {
+    const dialog = $("#deskcat-connect-dialog");
+    const frame = $("#deskcat-connect-frame");
+    const port = Number(state.accounts?.deskcat_web_port);
+    if (!state.session.writable || !/^[a-zA-Z0-9_-]{1,120}$/.test(instance) ||
+        !Number.isInteger(port) || port < 1024 || port > 65535) return;
+    const url = new URL("http://127.0.0.1:" + port + "/panel.html");
+    url.searchParams.set("connect-agy", "ag:" + instance);
+    url.searchParams.set("embed-agy", "1");
+    if (viewQuota) url.searchParams.set("view-agy", "1");
+    frame.src = url.href;
+    dialog.showModal();
+  }
+
   function renderAccounts() {
     const data = state.accounts;
     if (!data) return;
@@ -1637,28 +1651,32 @@
         </div>`;
     }).join("");
 
+    const mayConnect = state.session.writable && ["127.0.0.1", "localhost"].includes(location.hostname) && data.deskcat_web_port;
     const agyRows = (data.antigravity || []).map((a) => {
       const b = a.buckets || {};
       const g = b.gemini || {};
       const t = b["3p"] || {};
       const tWeekly = t.weekly_remaining_pct != null || t.weekly_reset_passed;
       const sub = [a.auto ? "自動派工" : "手動"];
-      if (a.quota_source) sub.push(`來自 ${a.quota_source === "t3_cache" ? "T3" : "agy CLI"}`);
+      if (a.quota_source) sub.push(`來自 ${a.quota_source === "deskcat" ? "DeskCat 共用快照" : a.quota_source === "t3_cache" ? "T3" : "agy CLI"}`);
       if (a.quota_age_hours != null) sub.push(a.quota_stale || a.quota_age_hours > 2 ? `<span class="is-warn">${fmtAge(a.quota_age_hours)}</span>` : fmtAge(a.quota_age_hours));
       if (a.blocked) sub.push(`<span class="is-alert">${esc(a.blocked_reason)}</span>`);
       else if (!a.quota_source && a.quota_error) sub.push(`<span class="is-warn">${esc(a.quota_error)}</span>`);
       return `
         <div class="acct-row ${a.blocked ? "is-blocked" : ""}">
           <div>
-            <div class="acct-name"><span>${esc(a.account || a.instance)}</span></div>
+            <div class="acct-name"><span>${esc(a.account || a.instance)}</span>
+              ${a.agy_connected ? `<span class="tag tag-accent">已連結</span>` : ""}
+              ${mayConnect ? `<button class="btn btn-sm" type="button" data-agy-connect="${esc(a.instance)}" data-agy-action="${a.agy_connected ? "view" : "connect"}">${a.agy_connected ? "查看官方額度" : "連結 Google"}</button>` : ""}
+            </div>
             <div class="acct-sub" title="${esc(a.instance)}">${sub.join(" · ")}</div>
           </div>
           <div class="meters" style="--cols:3">
-            ${meter("Gemini 5h", g.five_hour_remaining_pct, g.five_hour_resets_at, g.five_hour_reset_passed)}
-            ${meter("Gemini 週", g.weekly_remaining_pct, g.weekly_resets_at, g.weekly_reset_passed)}
+            ${meter("Gemini 5h", g.five_hour_remaining_pct, g.five_hour_resets_at, a.quota_source !== "deskcat" && g.five_hour_reset_passed)}
+            ${meter("Gemini 週", g.weekly_remaining_pct, g.weekly_resets_at, a.quota_source !== "deskcat" && g.weekly_reset_passed)}
             ${tWeekly
-              ? meter("Claude/GPT 週", t.weekly_remaining_pct, t.weekly_resets_at, t.weekly_reset_passed)
-              : meter("Claude/GPT 5h", t.five_hour_remaining_pct, t.five_hour_resets_at, t.five_hour_reset_passed)}
+              ? meter("Claude/GPT 週", t.weekly_remaining_pct, t.weekly_resets_at, a.quota_source !== "deskcat" && t.weekly_reset_passed)
+              : meter("Claude/GPT 5h", t.five_hour_remaining_pct, t.five_hour_resets_at, a.quota_source !== "deskcat" && t.five_hour_reset_passed)}
           </div>
         </div>`;
     }).join("");
@@ -2453,6 +2471,22 @@
     $("#btn-run-doctor").addEventListener("click", () => loadDoctor(true));
     $("#btn-fix-doctor").addEventListener("click", fixDoctor);
     $("#btn-refresh-agy").addEventListener("click", () => loadAccounts(true));
+    $("#accounts-root").addEventListener("click", (event) => {
+      const button = event.target.closest("[data-agy-connect]");
+      if (button) openDeskCatConnect(button.dataset.agyConnect, button.dataset.agyAction === "view");
+    });
+    const connectDialog = $("#deskcat-connect-dialog");
+    const connectFrame = $("#deskcat-connect-frame");
+    $("#deskcat-connect-close").addEventListener("click", () => connectDialog.close());
+    connectDialog.addEventListener("close", () => { connectFrame.removeAttribute("src"); });
+    window.addEventListener("message", (event) => {
+      if (!connectDialog.open || event.source !== connectFrame.contentWindow ||
+          !connectFrame.getAttribute("src") || event.origin !== new URL(connectFrame.src).origin) return;
+      if (event.data?.type === "deskcat-agy-ready") connectFrame.contentWindow.postMessage({ type: "deskcat-agy-start" }, event.origin);
+      if (event.data?.type === "deskcat-agy-close") connectDialog.close();
+      if (event.data?.type === "deskcat-agy-connected") void loadAccounts(true);
+    });
+
 
     // 匯出／匯入設定包
     $("#btn-export-bundle").addEventListener("click", async () => {

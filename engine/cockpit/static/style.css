@@ -1681,3 +1681,17 @@ body.is-stale .rt-dot { opacity: 0.35; }
 @media (hover: none) {
   .proj-row, .tool-card, .preset-card, .stat-box { transition: none; }
 }
+
+.deskcat-connect-dialog {
+  width: min(420px, calc(100% - 32px));
+  padding: 14px;
+  color: var(--text-1);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+.deskcat-connect-dialog:not([open]) { display: none; }
+.deskcat-connect-dialog::backdrop { background: rgb(0 0 0 / 50%); }
+.deskcat-connect-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.deskcat-connect-head .btn { min-height: 44px; }
+.deskcat-connect-dialog iframe { display: block; width: 100%; min-height: 290px; border: 0; }

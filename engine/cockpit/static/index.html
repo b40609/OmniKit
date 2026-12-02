@@ -179,7 +179,7 @@
           <div class="head-btn-row">
             <button type="button" class="btn btn-sm" id="btn-run-doctor">執行健康檢查</button>
             <button type="button" class="btn btn-sm btn-primary" id="btn-fix-doctor">一鍵修復同步</button>
-            <button type="button" class="btn btn-sm" id="btn-refresh-agy">刷新額度</button>
+            <button type="button" class="btn btn-sm" id="btn-refresh-agy">重新讀取額度</button>
           </div>
         </div>
 
@@ -308,5 +308,12 @@
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/app.js" defer></script>
+  <dialog id="deskcat-connect-dialog" class="deskcat-connect-dialog" aria-label="連結 Google">
+    <div class="deskcat-connect-head">
+      <strong>連結 Google</strong>
+      <button type="button" class="btn btn-sm" id="deskcat-connect-close">關閉</button>
+    </div>
+    <iframe title="DeskCat Google 連結" id="deskcat-connect-frame" sandbox="allow-scripts allow-same-origin allow-popups allow-popups-to-escape-sandbox"></iframe>
+  </dialog>
 </body>
 </html>
