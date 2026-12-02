@@ -66,7 +66,8 @@ _REL_TIME_RE = re.compile(
     re.IGNORECASE,
 )
 _ABS_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
-_TIME_HHMM_RE = re.compile(r"\b\d{1,2}:\d{2}\b")
+_TIME_HHMM_RE = re.compile(r"(?<!\d)\d{1,2}:\d{2}(?::\d{2})?(?!\d)")
+_CONTRACT_TIME_RE = re.compile(r"\d{1,2}:\d{2}")
 _CJK_RUN_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]+")
 _EN_TOK_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 _SLUG_RE = re.compile(r"[^\w-]+")
@@ -310,7 +311,7 @@ def render_hot_header(
         sup_tag = f"［取代 {sup[0]}］" if isinstance(sup, list) and sup else ""
         items.append(f"- {m['id']}（{str(m.get('valid_from') or '')[:10]}）：{title}{sup_tag}（revisit：{rv}）")
     while items:
-        cand = "\n".join([head, *items, footer])
+        cand = _CONTRACT_TIME_RE.sub("", "\n".join([head, *items, footer]))
         if len(cand.encode("utf-8")) <= HOT_MAX_BYTES:
             return cand
         items.pop()
@@ -859,7 +860,7 @@ def main(argv: list[str] | None = None) -> int:
             res = decide(st, "Demo", title="採用中文 bigram 分詞", why="trigram 搜 2 字中文 0 命中", revisit_when="超過 50000 筆", domain="personal")
             assert res["ok"] and recall(st, "Demo", "中文", domain="personal")["results"][0]["doc_id"] == res["id"]
             hot = read_hot_header_readonly(st, "Demo", "personal")
-            assert len(hot.encode("utf-8")) <= HOT_MAX_BYTES and not _TIME_HHMM_RE.search(hot)
+            assert len(hot.encode("utf-8")) <= HOT_MAX_BYTES and not _CONTRACT_TIME_RE.search(hot)
         print("mem.py selftest：全部通過")
         return 0
     st = state_root(args.state_dir)

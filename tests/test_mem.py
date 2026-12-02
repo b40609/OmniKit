@@ -8,6 +8,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "engine" / "scripts"
 if str(SCRIPTS) not in sys.path:
@@ -16,10 +18,20 @@ if str(SCRIPTS) not in sys.path:
 import claim_check
 import done_check
 import mem
+import mem_gate
 import mem_hook
 import sync
 import t3_watch
 import transcript_parser
+
+
+@pytest.fixture(autouse=True)
+def _isolate_sys_temp_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Linux CI 的 pytest tmp_path 位於 /tmp 下；將測試的 _temp_roots 隔離至 tmp_path/sys_temp，不放寬生產 G3 規則。"""
+    fake_temp = tmp_path / "sys_temp"
+    fake_temp.mkdir(exist_ok=True)
+    roots = [mem_gate._norm_raw(fake_temp), mem_gate._norm_real(fake_temp)]
+    monkeypatch.setattr(mem_gate, "_temp_roots", lambda _env: roots)
 
 
 def _setup_demo_env(tmp_path: Path, project_id: str = "DemoProj", domain: str = "personal"):
@@ -101,7 +113,12 @@ def test_blind_isolation_g1_to_g7_matrix(tmp_path: Path) -> None:
     assert out_eval != ""
     assert "採用中文 bigram 分詞" in json.loads(out_eval)["hookSpecificOutput"]["additionalContext"]
 
-    # 7. G1 環境變數與 G2 子代理／compact／缺 cwd 全數 0 byte
+    # 7. G3 系統暫存根目錄攔截（含註冊於 sys_temp 下之專案路徑）
+    temp_proj = tmp_path / "sys_temp" / "temp_proj"
+    temp_proj.mkdir(parents=True)
+    assert mem_hook.handle_start(json.dumps({"cwd": str(temp_proj)}), env={}, state_dir=state, home=home) == ""
+
+    # 8. G1 環境變數與 G2 子代理／compact／缺 cwd 全數 0 byte
     for env_override in (
         {"OMNIKIT_MEM": "off"},
         {"OMNIKIT_MEM": "0"},
@@ -124,6 +141,24 @@ def test_hot_header_r2_inplace_edit_and_determinism(tmp_path: Path) -> None:
     assert hashlib.sha256(hot_a.encode()).hexdigest() == hashlib.sha256(hot_b.encode()).hexdigest()
     assert len(hot_a.encode("utf-8")) <= 1000
     assert not re.search(r"\d{1,2}:\d{2}", hot_a)
+
+    # 必修 1 回歸：中文緊連時分（如「早上9:30開會」「下午3:15再看」）亦必完全剝除，契約正則 \d{1,2}:\d{2} 0 命中
+    res_cjk_time = mem.decide(
+        state,
+        "DemoProj",
+        title="每天早上9:30開會同步進度",
+        why="確保中文相連時間不殘留於凍結熱頭",
+        revisit_when="下午3:15再看會議效率",
+        domain="personal",
+        valid_from="2026-12-02",
+    )
+    assert res_cjk_time["ok"] is True
+    hot_cjk = mem.render_hot_header(state, "DemoProj", "personal")
+    assert not re.search(r"\d{1,2}:\d{2}", hot_cjk), f"熱頭殘留時間字樣：{hot_cjk}"
+    assert "9:30" not in hot_cjk and "3:15" not in hot_cjk
+    # 撤回剛加的測試決策以不影響後續 R2 驗證原決策 did
+    assert mem.retract(state, "DemoProj", res_cjk_time["id"])["ok"] is True
+    d1_digest = mem.compute_source_digest(state, "DemoProj", "personal")
 
     # 驗證 hook 呼叫 Claude 與 Antigravity 皆 <= 1400 B
     claude_json = mem_hook.handle_start(json.dumps({"cwd": str(proj_root)}), env={}, state_dir=state, home=home)
