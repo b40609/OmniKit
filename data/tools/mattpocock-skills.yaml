@@ -36,6 +36,10 @@ notes: >-
   確認 implement/SKILL.md:9 為靜態正則誤判且 6 檔均無提示詞注入；其餘 21 個 plugin 隨附 skill 尚未全數逐行人工讀完。
   開場成本實算：plugin 含 27 個 skill，其中 16 個具 disable-model-invocation: true，11 個會載入開場（含 pr 與 domain-modeling，frontmatter 合計 2,676 字元約 670 tokens；
   Codex／Antigravity 是否認 disable-model-invocation 待驗證，保守以全 27 個估算約 1,380 tokens）。
+  2026-12-03 實機落地啟動試用：依釘選 sha bbadaa631c37af594e5a05c9cefacd9956136b18 補審 skills/productivity/grilling/SKILL.md（2,107 B，純設計樹訪談，無外部傳輸或注入）後，
+  僅安裝 6 個已完成原文審查之精選技能（grill-with-docs、grilling、domain-modeling、improve-codebase-architecture、pr、retro）至 Claude、Codex、Antigravity 本機技能目錄；
+  經 SHA-256 核對 30/30 一致、Codex debug prompt-input 實測自動 3 項可見且手動 3 項（具 disable-model-invocation: true 與 allow_implicit_invocation: false）未進常駐清單，
+  doctor.py 開局預算審計實測三家各增約 +89 tokens。
   評估紀錄見 data/evals/2026-11-29-mattpocock-skills-v1-3-eval.md。
   免責：靜態掃描召回率約 8%（廠商自測），中文自然語言指令無法偵測；通過不代表安全。
 added: '2026-11-04'
