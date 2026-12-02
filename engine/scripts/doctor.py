@@ -188,6 +188,34 @@ def check_project_bridges(env: sync.Env) -> list[dict]:
     return out
 
 
+_SKILL_FM_NAME_RE = re.compile(r"^name\s*:\s*['\"]?([A-Za-z0-9._-]+)['\"]?\s*$", re.MULTILINE)
+
+
+def _find_duplicate_skill_names(sdir: Path) -> list[tuple[str, list[str]]]:
+    """掃描單一 skills 目錄，找出不同子資料夾卻宣告相同 frontmatter name 的衝突。"""
+    if not sdir.is_dir():
+        return []
+    by_name: dict[str, list[str]] = {}
+    for child in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+        sm = child / "SKILL.md"
+        if not child.is_dir() or not sm.is_file():
+            continue
+        try:
+            head = sm.read_bytes()[:4096].decode("utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        if not head.startswith("---"):
+            continue
+        parts = head.split("---", 2)
+        if len(parts) < 3:
+            continue
+        m = _SKILL_FM_NAME_RE.search(parts[1])
+        if m:
+            sname = m.group(1).strip()
+            by_name.setdefault(sname, []).append(child.name)
+    return [(k, v) for k, v in sorted(by_name.items()) if len(v) > 1]
+
+
 def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], codex_dirs: list[Path]) -> list[dict]:
     out = []
     troot = env.target_root()
@@ -211,6 +239,10 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
             if stale:
                 detail.append(f"多餘未清：{', '.join(stale[:5])}")
             out.append(row("skills", lbl, "junction 對帳", FAIL, "；".join(detail) + "（跑 sync.py sync）"))
+        dups = _find_duplicate_skill_names(sdir)
+        if dups:
+            desc = "；".join(f"{nm}（{', '.join(dirs)}）" for nm, dirs in dups[:5])
+            out.append(row("skills", lbl, "同名 skill 衝突", WARN, f"偵測到不同資料夾宣告相同 name：{desc}"))
     if "antigravity" in agents:
         sj = env.home / ".gemini" / "config" / "skills.json"
         want_p = sync.agy_posix_skills_path(src_root)
@@ -220,6 +252,10 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
             out.append(row("skills", "Antigravity", "config/skills.json", OK, f"參照 {want_p}"))
         else:
             out.append(row("skills", "Antigravity", "config/skills.json", FAIL, f"未正確參照 {want_p}：跑 sync.py sync"))
+        ag_dups = _find_duplicate_skill_names(env.home / ".gemini" / "config" / "skills")
+        if ag_dups:
+            desc = "；".join(f"{nm}（{', '.join(dirs)}）" for nm, dirs in ag_dups[:5])
+            out.append(row("skills", "Antigravity", "同名 skill 衝突", WARN, f"偵測到不同資料夾宣告相同 name：{desc}"))
     return out
 
 
@@ -1066,8 +1102,27 @@ def _warroom_hook_installed(state: Path, *, env: sync.Env | None = None,
     return True, f"已實際安裝並啟用（{'＋'.join(sorted(modes))}）；Codex 暫不接，避免要求重新信任 hooks"
 
 
+def _git_head_short(repo_dir: Path | None) -> str:
+    if repo_dir is None or not repo_dir.is_dir():
+        return "unknown"
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(repo_dir), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    rev = (proc.stdout or "").strip()
+    return rev if proc.returncode == 0 and rev else "unknown"
+
+
+def _ver_tuple(raw: str) -> tuple[int, ...]:
+    nums = [int(p) for p in re.findall(r"\d+", str(raw or ""))]
+    return tuple(nums) if nums else (0,)
+
+
 def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | None = None,
-                  claude_dirs: list[Path] | None = None) -> list[dict]:
+                  claude_dirs: list[Path] | None = None, head_rev: str | None = None) -> list[dict]:
     """M1 第 0 層入口：驗證 warroom_hook.py 的定義與實際安裝狀態、snapshot.json 結構與 schema v2、掉 pin 主線。"""
     out = []
     wired = any(script == claude_allow.WARROOM and event == "SessionStart" for event, script, _ in claude_allow.HOOKS)
@@ -1105,9 +1160,106 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
         out.append(row("戰情台", "", "snapshot.json", WARN, "總覽超過 24 小時沒更新：SessionStart 戰情台會保持靜默"))
     else:
         drift = len(doc.get("pin_drift") or [])
+        cv = str(doc.get("contract_version") or "")
         out.append(row("戰情台", "", "snapshot.json", OK if not drift else WARN,
-                       f"schema v2、{age_h:.1f} 小時前；輪到你／可收割／病態 {len(doc.get('attention_queue') or [])} 筆"
+                       f"schema v2" + (f" / contract {cv}" if cv else "") + f"、{age_h:.1f} 小時前；"
+                       f"輪到你／可收割／病態 {len(doc.get('attention_queue') or [])} 筆"
                        + (f"；掉 pin 主線 {drift} 條（請重新釘選）" if drift else "")))
+        if _ver_tuple(cv) < (2, 1):
+            out.append(row("戰情台", "", "snapshot.json 契約版本", WARN,
+                           f"contract_version={cv or '缺失'}（< 2.1）：重跑 collector.py --write-snapshot 升級 B2 契約"))
+        writer = doc.get("writer")
+        writer_rev = str(writer.get("code_rev") or "").strip() if isinstance(writer, dict) else ""
+        cur_rev = head_rev if head_rev is not None else (
+            _git_head_short(sync.resolve_real_repo(env.repo, env.state)) if env is not None else "unknown"
+        )
+        if cur_rev != "unknown" and writer_rev and writer_rev != "unknown" and writer_rev != cur_rev:
+            out.append(row("戰情台", "", "cockpit server 版本對帳", WARN,
+                           f"server 跑的是舊碼（writer.code_rev={writer_rev} != HEAD {cur_rev}）："
+                           "請重啟 cockpit server 並重跑 collector.py --write-snapshot"))
+    return out
+
+
+def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], codex_dirs: list[Path]) -> list[dict]:
+    """記憶引擎健康檢查：三家 mem_hook 接線、盲審 0-byte 可重跑金絲雀、NOW.md 長度閘與 decisions lint。"""
+    import mem as mem_mod
+    import mem_hook as mem_hook_mod
+    import status as status_mod
+
+    out: list[dict] = []
+    # 1. 三家 hook 接線檢查
+    missing_wire: list[str] = []
+    if "claude-code" in agents:
+        has_ss = any(ev == "SessionStart" and sc == claude_allow.MEM for ev, sc, _ in claude_allow.HOOKS)
+        has_st = any(ev == "Stop" and sc == claude_allow.MEM for ev, sc, _ in claude_allow.HOOKS)
+        if not (has_ss and has_st):
+            missing_wire.append("Claude（claude_allow.HOOKS 缺 mem_hook.py）")
+    if "antigravity" in agents:
+        gp = env.home / ".gemini" / "config" / "plugins" / "omnikit" / "hooks.json"
+        if not gp.is_file() or "mem_hook.py" not in gp.read_text("utf-8", errors="replace"):
+            missing_wire.append("Antigravity（薄 plugin 缺 mem_hook.py）")
+    if "codex" in agents:
+        real_repo = sync.resolve_real_repo(env.repo, env.state)
+        tw = real_repo / "engine" / "scripts" / "t3_watch.py"
+        sn = real_repo / "engine" / "scripts" / "session_nudge.py"
+        if (tw.is_file() and "mem_hook" not in tw.read_text("utf-8", errors="replace")) or (
+            sn.is_file() and "capture_considered_from_hook" not in sn.read_text("utf-8", errors="replace")
+        ):
+            missing_wire.append("Codex（t3_watch/session_nudge 未掛記憶或 considered 捕捉）")
+    out.append(row("記憶核心", "", "三家 Hook 接線", OK if not missing_wire else WARN,
+                   "Claude / Codex / Antigravity 接線完整" if not missing_wire else "；".join(missing_wire)))
+
+    # 2. 盲審 0-byte 金絲雀（純記憶體／隔離查詢，絕不寫檔）
+    try:
+        c_scratch = mem_hook_mod.render_context(
+            {"cwd": str(env.home / ".t3" / "scratch" / "wt-omnikit-canary")},
+            state_dir=env.state, home=env.home, env={},
+        )
+        c_off = mem_hook_mod.render_context(
+            {"cwd": str(env.repo)},
+            state_dir=env.state, home=env.home, env={"OMNIKIT_MEM": "off"},
+        )
+        c_recall = mem_mod.recall(env.state, "OmniKit", "決策", env={"OMNIKIT_BLIND": "1"})
+        canary_ok = (c_scratch == "" and c_off == "" and c_recall.get("results") == [])
+        canary_detail = "scratch / OMNIKIT_MEM=off / OMNIKIT_BLIND=1 皆為 0 bytes" if canary_ok else (
+            f"偵測到盲審外洩（scratch={len(c_scratch)}B, off={len(c_off)}B, recall={len(c_recall.get('results') or [])}）"
+        )
+        out.append(row("記憶核心", "", "盲審 0-byte 隔離金絲雀", OK if canary_ok else FAIL, canary_detail))
+    except Exception as exc:  # noqa: BLE001
+        out.append(row("記憶核心", "", "盲審 0-byte 隔離金絲雀", FAIL, f"金絲雀執行失敗：{exc}"))
+
+    # 3. 活躍專案 NOW.md 長度閘與 decisions lint
+    status_root = env.state / "status"
+    over_now: list[str] = []
+    lint_bad: list[str] = []
+    checked_projs = 0
+    if status_root.is_dir():
+        for pdir in sorted(status_root.iterdir(), key=lambda p: p.name.lower()):
+            if not pdir.is_dir() or pdir.name.startswith("."):
+                continue
+            now_f = pdir / "NOW.md"
+            dec_d = pdir / "decisions"
+            if not now_f.is_file() and not dec_d.is_dir():
+                continue
+            checked_projs += 1
+            if now_f.is_file():
+                sz = now_f.stat().st_size
+                if sz > status_mod.NOW_MAX_BYTES:
+                    over_now.append(f"{pdir.name}({sz:,}B > {status_mod.NOW_MAX_BYTES:,}B)")
+            if dec_d.is_dir():
+                errs = mem_mod.lint_decisions(env.state, pdir.name)
+                if errs:
+                    lint_bad.append(f"{pdir.name}({len(errs)} 項)")
+    if over_now:
+        out.append(row("記憶核心", "", "NOW.md 長度閘（<= 6 KB）", WARN,
+                       f"超標：{'、'.join(over_now[:5])}（跑 uv run engine/scripts/status.py now-archive --project <專案>）"))
+    else:
+        out.append(row("記憶核心", "", "NOW.md 長度閘（<= 6 KB）", OK,
+                       f"已檢 {checked_projs} 個專案皆 <= 6,144 B" if checked_projs else "尚無專案狀態檔"))
+    if lint_bad:
+        out.append(row("記憶核心", "", "決策檔 lint", WARN, f"格式異常：{'、'.join(lint_bad[:5])}"))
+    else:
+        out.append(row("記憶核心", "", "決策檔 lint", OK, "0 錯誤"))
     return out
 
 
@@ -1478,6 +1630,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_startup_token_audit(env, agents, claude_dirs, codex_dirs, environ)
     rows += check_tripwire_stats(env.state)
     rows += check_warroom(env.state, env=env, claude_dirs=claude_dirs)
+    rows += check_mem_health(env, agents, claude_dirs, codex_dirs)
     rows += state_rows
     if pre:
         rows += preflight(run)

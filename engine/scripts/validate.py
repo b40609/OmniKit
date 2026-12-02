@@ -389,6 +389,7 @@ def check_baseline_eval_docs(data: Path) -> list[str]:
 
 
 SKILL_DESC_MAX_CHARS = 1024
+SKILL_COMPAT_MAX_CHARS = 500
 SKILL_BODY_MAX_LINES = 500
 SKILL_NAME_MAX_CHARS = 64
 SKILL_COLLISION_THRESHOLD = 0.45
@@ -631,11 +632,15 @@ def resolve_subcommands(script: Path, engine_scripts: Path | None) -> set[str] |
 
 
 def _lint_skill_refs(sd: Path, md: Path, text: str, prose: list[tuple[int, str]], skills_root: Path,
-                     engine_scripts: Path | None, cache: dict) -> list[str]:
+                     engine_scripts: Path | None, cache: dict) -> tuple[list[str], list[str]]:
     """SKL-004：本地相對連結、scripts/ references/ contracts/ 引用要真的存在、非空、不穿出 skills 根目錄；
-    `uv run scripts/<檔>.py <子指令>` 的子指令要真的定義在腳本（或它轉發的 engine/scripts 腳本）裡。"""
-    errors = []
+    `uv run scripts/<檔>.py <子指令>` 的子指令要真的定義在腳本（或它轉發的 engine/scripts 腳本）裡；
+    額外檢查 agentskills 引用深度 > 1（軟警告）。"""
+    errors: list[str] = []
+    warnings: list[str] = []
     root = skills_root.resolve()
+    sd_res = sd.resolve()
+    is_root_md = md.resolve() == (sd_res / "SKILL.md")
     where = show(md)
 
     def subs_of(script: Path):
@@ -658,6 +663,10 @@ def _lint_skill_refs(sd: Path, md: Path, text: str, prose: list[tuple[int, str]]
                 errors.append(f"{where}:{no}: [SKL-004] 相對連結指向不存在的檔案（{target}）")
             elif resolved.is_file() and resolved.stat().st_size == 0:
                 errors.append(f"{where}:{no}: [SKL-004] 相對連結指向空檔（{target}）")
+            elif resolved.is_relative_to(sd_res):
+                rel_parts = resolved.relative_to(sd_res).parts
+                if (is_root_md and len(rel_parts) > 2) or (not is_root_md and resolved.suffix.lower() == ".md" and resolved != sd_res / "SKILL.md"):
+                    warnings.append(f"{sd.name}: {md.name}:{no} 相對引用（{target}）深度超過 1 層（建議從 SKILL.md 直接一層引用）")
     seen = set()
     for no, line in enumerate(text.splitlines(), 1):
         for kind, fname in _SKILL_REF_RE.findall(line):
@@ -685,7 +694,7 @@ def _lint_skill_refs(sd: Path, md: Path, text: str, prose: list[tuple[int, str]]
             if known is not None and m.group("sub") not in known:
                 errors.append(f"{where}:{no}: [SKL-004] {label} 沒有定義子指令「{m.group('sub')}」"
                               f"（ast 讀到的子指令：{'、'.join(sorted(known)) or '無'}）")
-    return errors
+    return errors, warnings
 
 
 def check_skills(
@@ -745,7 +754,9 @@ def check_skills(
             if f.suffix.lower() != ".md":
                 continue
             prose, blocks = _split_fences(text)
-            errors += _lint_skill_refs(sd, f, text, prose, skills_root, engine_scripts, sub_cache)
+            ref_errs, ref_warns = _lint_skill_refs(sd, f, text, prose, skills_root, engine_scripts, sub_cache)
+            errors += ref_errs
+            warnings += ref_warns
             for no, para in _paragraphs(prose):
                 hit = _RETRY_RE.search(para)
                 if hit and not _RETRY_BOUND_RE.search(para):
@@ -800,6 +811,20 @@ def check_skills(
             continue
         if len(desc) > SKILL_DESC_MAX_CHARS:
             errors.append(f"{where}: [SKL-003] description 長度 {len(desc)} 字元超過上限 {SKILL_DESC_MAX_CHARS}")
+        # agentskills 規格補強（4 點）：compatibility、metadata、allowed-tools（軟）、引用深度（已在 _lint_skill_refs 處理）
+        if "compatibility" in fm:
+            compat = fm.get("compatibility")
+            if not isinstance(compat, str) or not (1 <= len(compat.strip()) <= SKILL_COMPAT_MAX_CHARS):
+                errors.append(
+                    f"{where}: [SKL-001] compatibility 必須為 1 到 {SKILL_COMPAT_MAX_CHARS} 字元的非空字串"
+                )
+        if "metadata" in fm:
+            meta_v = fm.get("metadata")
+            if (not isinstance(meta_v, dict)
+                    or not all(isinstance(k, str) and isinstance(v, str) for k, v in meta_v.items())):
+                errors.append(f"{where}: [SKL-001] metadata 必須為字串對字串對應表（string-to-string map）")
+        if "allowed-tools" in fm and not isinstance(fm.get("allowed-tools"), str):
+            warnings.append(f"{sd.name}: allowed-tools 建議為空白分隔字串（目前為 {type(fm.get('allowed-tools')).__name__}）")
 
         openai_cfg = sd / "agents" / "openai.yaml"
         is_manual_only = fm.get("disable-model-invocation") is True

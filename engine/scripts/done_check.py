@@ -62,6 +62,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from claim_check import last_message, read_jsonl
+from transcript_parser import _agy_arg, _epoch, _parse_ts, normalize  # noqa: F401
 
 OFF = ("0", "off", "false", "no")
 GIT_TIMEOUT = 4  # 每個 git 指令的逾時（秒）；hook 本身的逾時在註冊時設 15 秒
@@ -538,18 +539,6 @@ class SessionScan:
     turn_started: float | None = None  # 這一回合（最後一則使用者訊息）的時間；改法 1.2 拿它判 .done 是不是這一回合寫的
 
 
-def _agy_arg(v) -> str:
-    """Antigravity 的工具參數值：本機紀錄約一半是 JSON 字串（前後帶引號、反斜線跳脫），一半是原字串。"""
-    s = v if isinstance(v, str) else ("" if v is None else str(v))
-    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
-        try:
-            loaded = json.loads(s)
-        except ValueError:
-            return s
-        return loaded if isinstance(loaded, str) else s
-    return s
-
-
 def session_edit_summary(path: str | None, cwd: str | None = None, subagent: bool = False) -> tuple[bool, bool, set[str], bool]:
     """回傳（是否有讀到對話紀錄, 本回合是否改過應用程式碼, 整個對話在 cwd 內碰過的相對路徑集合, 整個對話是否執行過 git commit）。"""
     s = session_scan(path, cwd, subagent)
@@ -849,24 +838,7 @@ def reason_for(r: Result) -> str:
     return "\n".join(lines)
 
 
-# ---- 讀 hook 輸入 ----
-
-def _parse_ts(ts):
-    if not isinstance(ts, str) or not ts:
-        return None
-    try:
-        return datetime.fromisoformat(ts)
-    except ValueError:
-        return None
-
-
-def _epoch(ts) -> float | None:
-    """ISO 8601 轉 epoch。沒帶時區的回傳 None：不知道是本機時間還是 UTC，不拿來判斷（硬套 UTC 在 UTC+8 會差 8 小時）。"""
-    dt = _parse_ts(ts)
-    if dt is None or dt.tzinfo is None or dt.utcoffset() is None:
-        return None
-    return dt.timestamp()
-
+# ---- 讀 hook 輸入（_parse_ts / _epoch / _agy_arg / normalize 由 transcript_parser 共用匯入） ----
 
 def session_start(path: str | None) -> float | None:
     """對話紀錄第一筆有時間的項目（Claude 的 timestamp、Codex 的 payload.timestamp、Antigravity 的 created_at）。
@@ -1028,19 +1000,6 @@ def agy_last_message(path: str | None) -> str:
         if e.get("source") == "MODEL" and e.get("type") == "PLANNER_RESPONSE" and isinstance(e.get("content"), str):
             last = e["content"]
     return last
-
-
-def normalize(data: dict):
-    """Antigravity 的 camelCase（hookEventName、conversationId、transcriptPath、continuationActive）換成同一個形狀。"""
-    if not isinstance(data, dict) or "hookEventName" not in data:
-        return data, False
-    paths = data.get("workspacePaths") if isinstance(data.get("workspacePaths"), list) else []
-    return {"hook_event_name": data.get("hookEventName") or "",
-            "session_id": data.get("conversationId") or data.get("sessionId") or "",
-            "stop_hook_active": bool(data.get("continuationActive")),
-            "cwd": data.get("cwd") or (paths[0] if paths else ""),
-            "termination_reason": data.get("terminationReason") or "",
-            "agy_transcript": data.get("transcriptPath") or ""}, True
 
 
 def _parse_kit_done_check(txt: str) -> str | None:

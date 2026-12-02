@@ -1131,6 +1131,7 @@ def write_agy_thin_plugin(plugin_dir: Path, target_root: Path, servers: dict[str
     diffs = []
     hcmd = agy_hook_command(target_root / "engine" / "scripts" / "harness_hooks.py")
     dcmd = agy_hook_command(target_root / "engine" / "scripts" / "done_check.py")
+    mcmd = agy_hook_command(target_root / "engine" / "scripts" / "mem_hook.py")
     files = {
         "plugin.json": {"name": "omnikit", "version": PLUGIN_BASE_VERSION},
         "hooks.json": {
@@ -1144,6 +1145,11 @@ def write_agy_thin_plugin(plugin_dir: Path, target_root: Path, servers: dict[str
             # 完工宣稱檢查：Stop 輸入沒有最後一則回覆，done_check.py 從 transcriptPath 找（見該檔說明）
             "omnikit-done-check": {
                 "Stop": [{"type": "command", "command": dcmd, "timeout": 15}],
+            },
+            # 跨對話記憶熱頭（SessionStart 實測支援 injectSteps）與 Stop 靜默增量索引（Stop 輸出空字串不觸發 continuation）
+            "omnikit-mem": {
+                "SessionStart": [{"type": "command", "command": mcmd, "timeout": 10}],
+                "Stop": [{"type": "command", "command": mcmd, "timeout": 10}],
             },
         },
         "mcp_config.json": {
