@@ -1,6 +1,6 @@
 # OmniKit 分派政策（完整版，要派的時候才讀）
 
-這份不會載入每段對話。常駐的規則是 `data/rules/dispatch.md`（幾行原則）；這裡是任務類型、級別、模型類別、思考程度、管道、升級與兩階段盲審協定的完整政策。讀法：用 `omnikit-dispatch` skill 的 `run.py show`，它會印出套上你的實例之後每一級可用的選項；要看管道與實測備註再讀這份原文。
+這份不會載入每段對話。常駐的規則是 `data/rules/dispatch.md`（幾行原則）；這裡是任務類型、級別、模型類別、思考程度、管道、升級與兩階段盲審協定的完整政策。日常派工請優先跑 `omnikit-dispatch` skill 的 `run.py brief --task <類型>`（`<= 1,500 bytes` 單步選路），需要看整張表、跳過原因或額度明細時才跑 `run.py show`；要看管道與實測備註再讀這份原文。
 
 你有哪些帳號、供應商實例，寫在自己 profile 的 `dispatch.md`（個人層，由 `dispatch.py` 讀取，不常駐塞進對話規則）；沒有那份就只用目前這個 agent 的原生子代理。下面的 YAML 是給 agent 與 `engine/scripts/dispatch.py` 共用的唯一來源，改了要更新 `data/rules/baseline.md` 的規則版本。
 
@@ -368,6 +368,8 @@ antigravity_turns:
     T3 server 原始碼把 Antigravity 的 promptInactivityTimeout 寫死成 "15 minutes"（Claude 與 Codex 皆無此限制，下次 T3 升版時重查）。
     主線不限制供應商；Antigravity 主線遇大型任務時採背景子對話或分階段回報節奏，避開單回合 15 分鐘無輸出逾時，遇到橫幅時先檢查完成狀態與交付物再續跑。
   user_in_t3: 使用者自己在 T3 開的對話：看到回報檔已經出現、對話卻還顯示 working，直接按停止。
+  no_custom_agent: >-
+    Antigravity 一律跑預設通用 Agent ＋ 按需 Skill／規則，嚴禁建立或傳入自訂 `--agent`（社群實測並獲官方確認自訂 `--agent` 扣額為預設 Agent 的 4 倍）。
   pending:
     - 【待驗證】t3_thread_interrupt 能不能立刻收掉這種卡住的回合
     - 【待驗證】中斷會不會把最後那則回覆一起吃掉
@@ -436,6 +438,13 @@ runaway_guard:
   enforce: 超過上限還在跑的，由主控 task_cancel（只有 t3_cli 時請使用者在 T3 停止），回報寫明做到哪、為什麼超時
   measure: 委派紀錄的 duration_sec 超過任務說明上限的筆數，就是失控子任務次數
 
+# 跨家審查 3 輪硬斷路器與精簡審查模板（2026-12-02 定案：PR #29 R9、PR #30 R6、PR #31 R15 觸發改判條件）：
+# 同一工作包（work_id）實質審查（排除撞額度或 skipped 未產出結論者）硬上限 3 輪；第 4 次派發審查直接由 dispatch.py brief 硬攔截停機，
+# 交由使用者拍板（僅在使用者明確特批時傳入 --force-review "<理由>" 放行）。
+review_circuit_breaker:
+  max_rounds: 3
+  prompt_rule: 只列出你會因此阻擋合併的真實缺陷，每項必附 file:line、錯誤原因與可執行的失敗重現證明
+
 # Sonnet 低優先退路品質保護（2026-11-27 拍板結案保留，原 16 筆 medium 一次通過率 75.0% 未達退回門檻）。
 trials:
   sonnet-trial:
@@ -490,6 +499,20 @@ trials:
   #   effort-neon-high-vs-xhigh:     {kind: effort, class: gemini-pro,  levels: [medium], arm: high,   baseline: xhigh, min_samples: 20, min_reviewed: 10, max_gap_pp: 10, min_speedup_pct: 30}
   #   effort-hydrogen-high-vs-xhigh: {kind: effort, class: gemini-fast, levels: [medium], arm: high,   baseline: xhigh, min_samples: 20, min_reviewed: 10, max_gap_pp: 10, min_speedup_pct: 30}
   #   effort-sol-medium-vs-high:     {kind: effort, class: codex-sol,   levels: [medium], arm: medium, baseline: high,  min_samples: 20, min_reviewed: 10, max_gap_pp: 10, min_speedup_pct: 30}
+  # 外部證偽判準注入試行（2026-12-02 Wave 1 定案，對應 Stage 2 裁決 P1-D1 / P2-D2）：
+  # 對高級別設計與難題派工（architecture、design-decision、synthesis、hard-bug、acceptance-loop）由 dispatch.py brief 自動注入外部證偽判準段
+  # （常駐規則增量 0 bytes）；預先登記兩臂各 >= 20 筆配對試行退役門檻（實驗臂 --trial ambitious-brief 對照臂加 --control，個人層設
+  # brief_trials: [ambitious-brief] 可按工作包 1:1 自動交替）。兩臂皆 >= 20 筆且已審 >= 10 筆時，實驗臂真缺陷率 Wilson 95% 區間上界
+  # 低於對照臂下界才建議轉正；否則或耗時中位數增幅 >= 30% 且缺陷率無改善則建議退役。
+  ambitious-brief:
+    kind: brief_block
+    tasks: [architecture, design-decision, synthesis, hard-bug, acceptance-loop]
+    min_samples: 20
+    min_reviewed: 10
+    max_duration_overhead_pct: 30
+    block_text: >-
+      外部證偽判準（寫進任務說明，verify 首項驗收）：動手前明列 1 條鐵律不變量（禁改既有測試考卷）與 1 條獨立於主觀感覺的可執行 Pass/Fail 外部驗證指令
+    action: 兩臂各 >= 20 筆且已審 >= 10 筆時，實驗臂真缺陷率 Wilson 95% 區間不重疊且較低才建議轉正；否則或耗時中位數增 >= 30% 無改善則建議退役
 
 # 委派紀錄：每次委派結束時一行 JSONL（Schema v2，向後相容 v1 舊紀錄），存在本機，不進 repo。
 # dispatch.py check 會強制比對這裡的 log.fields 與 make_record() 實際寫出的欄位集合。
