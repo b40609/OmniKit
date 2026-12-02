@@ -38,16 +38,17 @@ WATCH = "home_watch.py"
 CLAIM = "claim_check.py"
 T3W = "t3_watch.py"
 WARROOM = "warroom_hook.py"
+MEM = "mem_hook.py"
 HARNESS = "harness_hooks.py"
 DONE = "done_check.py"
 HOOKS = (("Stop", NUDGE, 10), ("SessionStart", WATCH, 15), ("Stop", CLAIM, 10), ("SessionStart", T3W, 30),
-         ("SessionStart", WARROOM, 10),
+         ("SessionStart", WARROOM, 10), ("SessionStart", MEM, 10), ("Stop", MEM, 10),
          ("PreToolUse", HARNESS, 10), ("PostToolUse", HARNESS, 20), ("Stop", HARNESS, 30),
          ("Stop", DONE, 15), ("SubagentStop", DONE, 15))
 MATCHERS = {("PreToolUse", HARNESS): "Bash|PowerShell|Read|Grep|Edit|Write|MultiEdit",
             ("PostToolUse", HARNESS): "Edit|Write|MultiEdit"}
 HOOK_NAMES = {NUDGE: "開新對話提醒", WATCH: "設定目錄檢查", CLAIM: "說做不到查證", T3W: "T3 MCP 斷線防護",
-              WARROOM: "戰情台前 3 名",
+              WARROOM: "戰情台前 3 名", MEM: "跨對話記憶熱頭與增量索引",
               HARNESS: "確定性護欄", DONE: "完工宣稱檢查"}
 SCRIPTS = list(dict.fromkeys(script for _, script, _ in HOOKS))
 # 這些事件的 hook 直接用直譯器跑（exec form，見 hook_python.py）；SessionStart 照舊走 uv run：
