@@ -35,6 +35,12 @@
     probeDraft: {},
     probeLayers: {},
     probeLayersLoading: new Set(),
+    // Wave 3-A：唯讀消費 snapshot.json v2.1 b2 命名空間
+    snapshot: null,
+    snapshotLoading: false,
+    b2InboxFilter: "all",
+    b2InboxExpanded: false,
+    b2AccountsExpanded: false,
   };
 
   const LANE_ORDER = ["blocked_on_me", "ready_to_settle", "active", "parked"];
@@ -267,6 +273,600 @@
         </div>
         <div class="cmd-deck-grid">${colHtml}</div>
       </section>`;
+  }
+
+  // ---------- Wave 3-A：snapshot.json v2.1 b2 契約消費（嚴守 §5 W4 缺版不偽造 0 筆） ----------
+  const B2_UPGRADE_NOTICE = "未計算（請升級或重啟採集器）";
+  const B2_BRIDGE_LABELS = {
+    synced: { text: "已同步（@AGENTS.md）", cls: "tag-accent" },
+    missing_claude_bridge: { text: "缺 CLAUDE.md 橋接", cls: "tag-warn" },
+    legacy_claude_only: { text: "僅有舊 CLAUDE.md", cls: "tag-warn" },
+    dual_drift: { text: "雙檔漂移", cls: "tag-danger" },
+    none: { text: "無專案規則", cls: "" },
+  };
+  const B2_MANAGED_BLOCK_LABELS = {
+    ok: "定案區塊正常",
+    missing: "缺定案區塊",
+    duplicate: "定案區塊重複",
+  };
+  const B2_PROVIDER_LABELS = {
+    claude: "Claude",
+    codex: "Codex",
+    agy: "Antigravity",
+  };
+  const B2_DECISION_LABELS = {
+    approve_l2: "待實測 L2",
+    adopted: "已採用",
+    on_demand: "按需備案",
+    rejected: "已否決",
+    defer: "暫緩",
+  };
+
+  function parseContractVersion(raw) {
+    if (raw == null) return { supported: false, version: null, major: 0, minor: 0 };
+    const text = String(raw).trim();
+    const m = text.match(/^(\d+)\.(\d+)(?:\.\d+)?$/);
+    if (!m) return { supported: false, version: text || null, major: 0, minor: 0 };
+    const major = Number(m[1]);
+    const minor = Number(m[2]);
+    return { supported: major > 2 || (major === 2 && minor >= 1), version: text, major, minor };
+  }
+
+  function resolveB2Contract(snap) {
+    if (!snap) return { state: "loading", version: null, notice: "", detail: "" };
+    if (snap.load_error) {
+      return {
+        state: "downgraded",
+        version: null,
+        notice: B2_UPGRADE_NOTICE,
+        detail: `讀取快照 API 失敗：${String(snap.load_error)}`,
+      };
+    }
+    if (snap.corrupted) {
+      return {
+        state: "downgraded",
+        version: null,
+        notice: B2_UPGRADE_NOTICE,
+        detail: "本機 snapshot.json 內容損毀或格式無效",
+      };
+    }
+    if (snap.exists === false) {
+      return {
+        state: "downgraded",
+        version: null,
+        notice: B2_UPGRADE_NOTICE,
+        detail: "本機尚未產生 snapshot.json",
+      };
+    }
+    const ver = parseContractVersion(snap.contract_version);
+    if (!ver.supported || !snap.b2 || typeof snap.b2 !== "object") {
+      return {
+        state: "downgraded",
+        version: ver.version,
+        notice: B2_UPGRADE_NOTICE,
+        detail: ver.version ? `目前快照為契約 v${ver.version}（需要 >= 2.1）` : "快照缺少 contract_version 欄位",
+      };
+    }
+    return {
+      state: "ok",
+      version: ver.version,
+      generatedAt: snap.b2.generated_at || snap.generated_at || null,
+      writer: snap.writer && typeof snap.writer === "object" ? snap.writer : null,
+      b2: snap.b2,
+    };
+  }
+
+  function lookupB2Project(b2, projectId) {
+    const map = b2?.projects;
+    if (!map || typeof map !== "object") return null;
+    const key = String(projectId || "").toLowerCase();
+    if (Object.prototype.hasOwnProperty.call(map, key)) return map[key];
+    for (const [k, v] of Object.entries(map)) {
+      if (String(k).toLowerCase() === key) return v;
+    }
+    return null;
+  }
+
+  function renderB2RefreshBtn(label = "重新採集快照") {
+    if (!state.session.writable) return "";
+    return `<button type="button" class="btn btn-sm" data-b2-refresh data-write-only ${state.snapshotLoading ? "disabled" : ""}>${ICON.sync}${state.snapshotLoading ? "採集中…" : esc(label)}</button>`;
+  }
+
+  function renderB2StatusNotice(sec) {
+    if (!sec || typeof sec !== "object") {
+      return `<div class="b2-state-msg is-warn"><span class="tag tag-warn">未計算</span><span>${esc(B2_UPGRADE_NOTICE)}</span></div>`;
+    }
+    const st = String(sec.status || "unavailable");
+    const isErr = st === "error";
+    const badge = isErr ? "採集失敗" : "不可用";
+    const reason = sec.reason ? String(sec.reason) : "未提供原因";
+    return `<div class="b2-state-msg ${isErr ? "is-danger" : "is-warn"}"><span class="tag ${isErr ? "tag-danger" : "tag-warn"}">${badge}</span><span>${esc(reason)}</span></div>`;
+  }
+
+  function renderB2ProjectBadges(projectId) {
+    const res = resolveB2Contract(state.snapshot);
+    if (res.state !== "ok") return [];
+    const bp = lookupB2Project(res.b2, projectId);
+    if (!bp) return [];
+    const badges = [];
+    const sp = bp.specs;
+    if (sp?.status === "ok" && Number(sp.items_total) > 0) {
+      const done = Number(sp.items_passed) || 0;
+      const tot = Number(sp.items_total) || 0;
+      badges.push(`<span class="num ${done >= tot ? "f-ok" : ""}">規格 ${done}/${tot}</span>`);
+    }
+    const nw = bp.now;
+    if (nw?.status === "ok" && nw.over) {
+      badges.push(`<span class="f-warn">NOW 超標</span>`);
+    }
+    const rb = bp.rules_bridge;
+    if (rb?.status === "ok" && ["dual_drift", "missing_claude_bridge", "legacy_claude_only"].includes(rb.state)) {
+      badges.push(`<span class="f-warn">${rb.state === "dual_drift" ? "規則漂移" : "規則待橋接"}</span>`);
+    }
+    const cs = bp.considered;
+    if (cs?.status === "ok" && Number(cs.open) > 0) {
+      badges.push(`<span class="num">未做待決 ${Number(cs.open)}</span>`);
+    }
+    return badges;
+  }
+
+  function renderB2ProjectSection(p) {
+    const res = resolveB2Contract(state.snapshot);
+    const metaTag = res.state === "ok"
+      ? `<span class="sec-aside num">snapshot v${esc(res.version)}${res.writer?.code_rev ? ` · ${esc(res.writer.code_rev)}` : ""}</span>`
+      : `<span class="sec-aside">snapshot v2.1</span>`;
+
+    if (res.state === "loading") {
+      return `
+        <section class="insp-section b2-section" id="b2-project-section" aria-label="專案規格、記憶與規則健康">
+          <div class="sec-head"><h3 class="sec-title">規格、記憶與規則健康</h3>${metaTag}</div>
+          <p class="empty-muted">正在讀取 snapshot.json…</p>
+        </section>`;
+    }
+
+    if (res.state === "downgraded") {
+      return `
+        <section class="insp-section b2-section" id="b2-project-section" data-b2-state="downgraded" aria-label="專案規格、記憶與規則健康">
+          <div class="sec-head"><h3 class="sec-title">規格、記憶與規則健康</h3>${renderB2RefreshBtn()}</div>
+          <div class="b2-downgrade-box" role="status">
+            <div class="b2-downgrade-main">
+              ${ICON.alert}
+              <div>
+                <div class="b2-downgrade-title">${esc(res.notice)}</div>
+                <div class="b2-downgrade-sub">${esc(res.detail)}；為避免誤判，不顯示 0 筆佔位值。</div>
+              </div>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    const bp = lookupB2Project(res.b2, p.id);
+    if (!bp) {
+      return `
+        <section class="insp-section b2-section" id="b2-project-section" data-b2-state="missing-project" aria-label="專案規格、記憶與規則健康">
+          <div class="sec-head"><h3 class="sec-title">規格、記憶與規則健康</h3>${metaTag}</div>
+          <div class="b2-downgrade-box" role="status">
+            <div class="b2-downgrade-main">
+              ${ICON.alert}
+              <div>
+                <div class="b2-downgrade-title">此專案尚未出現在目前快照的 b2 索引中</div>
+                <div class="b2-downgrade-sub">點選「重新採集快照」或對帳後更新；為避免誤判，不偽造 0 筆。</div>
+              </div>
+            </div>
+            ${renderB2RefreshBtn()}
+          </div>
+        </section>`;
+    }
+
+    // 1. 規格驗收（specs）
+    const sp = bp.specs;
+    let specsBody = "";
+    if (sp?.status !== "ok") {
+      specsBody = renderB2StatusNotice(sp);
+    } else {
+      const totItems = Number(sp.items_total) || 0;
+      const passItems = Number(sp.items_passed) || 0;
+      const pct = typeof sp.overall_pct === "number" && Number.isFinite(sp.overall_pct) ? Math.max(0, Math.min(100, Math.round(sp.overall_pct))) : null;
+      const specList = Array.isArray(sp.specs) ? sp.specs : [];
+      const nextAcs = specList.filter((x) => x.next_ac).map((x) => `${x.id}：${x.next_ac}`);
+      const subParts = [`${Number(sp.total_specs) || 0} 份規格`];
+      if (Number(sp.legacy_specs) > 0) subParts.push(`舊格式 ${Number(sp.legacy_specs)}`);
+      if (Number(sp.invalid_specs) > 0) subParts.push(`格式異常 ${Number(sp.invalid_specs)}`);
+      const detailsHtml = specList.length
+        ? `<details class="b2-details">
+            <summary>${ICON.chev}檢視 ${specList.length} 份規格明細</summary>
+            <ul class="b2-mini-list">${specList.map((s) => {
+              const sTag = s.status === "ok"
+                ? `<span class="tag ${s.pct === 100 ? "tag-accent" : ""}">${Number(s.passed) || 0}/${Number(s.total) || 0}${s.pct != null ? ` (${s.pct}%)` : ""}</span>`
+                : `<span class="tag ${s.status === "invalid" ? "tag-danger" : "tag-warn"}">${s.status === "invalid" ? "格式異常" : "舊格式"}</span>`;
+              return `<li><span class="b2-mini-title mono">${esc(s.id)}</span>${sTag}${s.next_ac ? `<span class="b2-mini-sub">下一項：${esc(s.next_ac)}</span>` : ""}</li>`;
+            }).join("")}</ul>
+          </details>`
+        : "";
+      specsBody = `
+        <div class="b2-cell-val num">${totItems > 0 ? `${passItems} / ${totItems} 項（${pct ?? 0}%）` : (Number(sp.total_specs) > 0 ? "尚無結構化驗收項" : "尚無規格檔")}</div>
+        ${totItems > 0 ? `<div class="b2-bar"><i class="${pct === 100 ? "is-ok" : ""}" style="width:${pct ?? 0}%"></i></div>` : ""}
+        <div class="b2-cell-sub">${esc(subParts.join(" · "))}${nextAcs.length ? ` · 下一項 ${esc(nextAcs[0])}` : ""}</div>
+        ${detailsHtml}`;
+    }
+
+    // 2. NOW.md 體積（now）
+    const nw = bp.now;
+    let nowBody = "";
+    if (nw?.status !== "ok") {
+      nowBody = renderB2StatusNotice(nw);
+    } else {
+      const bytes = Number(nw.bytes) || 0;
+      const limit = Number(nw.limit) > 0 ? Number(nw.limit) : 6144;
+      const pct = Math.min(100, Math.round((bytes / limit) * 100));
+      const over = Boolean(nw.over);
+      const mbText = B2_MANAGED_BLOCK_LABELS[nw.managed_block] || String(nw.managed_block || "未知");
+      const mbWarn = nw.managed_block && nw.managed_block !== "ok";
+      const overDiff = over ? `（超過 +${(bytes - limit).toLocaleString()} B，建議冷熱歸檔）` : "";
+      nowBody = `
+        <div class="b2-cell-val num ${over ? "is-danger" : ""}">${bytes.toLocaleString()} / ${limit.toLocaleString()} B</div>
+        <div class="b2-bar"><i class="${over ? "is-danger" : pct >= 85 ? "is-warn" : "is-ok"}" style="width:${pct}%"></i></div>
+        <div class="b2-cell-sub"><span class="${mbWarn ? "is-warn" : ""}">${esc(mbText)}</span> · 已歸檔 ${Number(nw.archive_count) || 0} 份${esc(overDiff)}</div>`;
+    }
+
+    // 3. 跨對話定案與記憶核心（mem）
+    const mm = bp.mem;
+    let memBody = "";
+    if (mm?.status !== "ok") {
+      memBody = renderB2StatusNotice(mm);
+    } else {
+      const active = Number(mm.decisions_active) || 0;
+      const proposed = Number(mm.decisions_proposed) || 0;
+      const lintErr = Number(mm.lint_errors) || 0;
+      const hotB = Number(mm.hot_bytes) || 0;
+      const idxText = !mm.index_present ? "索引未建立" : (mm.index_stale ? "索引需重建" : "FTS5 索引就緒");
+      memBody = `
+        <div class="b2-cell-val num">${active} 筆生效定案${proposed > 0 ? ` · ${proposed} 筆提案` : ""}</div>
+        <div class="b2-cell-sub">
+          <span class="${lintErr > 0 ? "is-danger" : ""}">Lint 錯誤 ${lintErr}</span>
+          · 熱頭 <span class="num">${hotB.toLocaleString()} B</span>
+          · <span class="${mm.index_stale ? "is-warn" : ""}">${idxText}</span>
+        </div>`;
+    }
+
+    // 4. 規則橋接（rules_bridge）
+    const rb = bp.rules_bridge;
+    let bridgeBody = "";
+    if (rb?.status !== "ok") {
+      bridgeBody = renderB2StatusNotice(rb);
+    } else {
+      const info = B2_BRIDGE_LABELS[rb.state] || { text: String(rb.state || "未知"), cls: "" };
+      const agB = typeof rb.agents_bytes === "number" ? `${rb.agents_bytes.toLocaleString()} B` : "無";
+      const clB = typeof rb.claude_bytes === "number" ? `${rb.claude_bytes.toLocaleString()} B` : "無";
+      bridgeBody = `
+        <div class="b2-cell-val"><span class="tag ${info.cls}">${esc(info.text)}</span></div>
+        <div class="b2-cell-sub num">AGENTS.md ${esc(agB)} · CLAUDE.md ${esc(clB)}</div>`;
+    }
+
+    // 5. 考慮過沒做收件匣（considered）
+    const cs = bp.considered;
+    let consideredBody = "";
+    if (cs?.status !== "ok") {
+      consideredBody = renderB2StatusNotice(cs);
+    } else {
+      const openCount = Number(cs.open) || 0;
+      const items = Array.isArray(cs.items) ? cs.items : [];
+      const openItems = items.filter((it) => it.state === "open");
+      const listHtml = openItems.length
+        ? `<ul class="b2-considered-list">${openItems.slice(0, 5).map((it) => `
+            <li>
+              <div class="b2-cons-top">
+                <span class="b2-cons-text">${esc(it.text)}</span>
+                <span class="b2-cons-meta num">${esc(it.date || "")}${it.provider ? ` · ${esc(it.provider)}` : ""}</span>
+              </div>
+              ${it.reason || it.revisit_when ? `<div class="b2-cons-sub">${it.reason ? `原因：${esc(it.reason)}` : ""}${it.reason && it.revisit_when ? " · " : ""}${it.revisit_when ? `重審：${esc(it.revisit_when)}` : ""}</div>` : ""}
+            </li>`).join("")}</ul>
+          ${openItems.length > 5 ? `<div class="b2-cell-sub">其餘 ${openItems.length - 5} 筆保留於本機收件匣</div>` : ""}`
+        : `<div class="b2-cell-sub">目前沒有未決的「考慮過沒做」條目</div>`;
+      consideredBody = `
+        <div class="b2-cell-val num">${openCount} 筆待決${items.length > openCount ? `（總計 ${items.length} 筆）` : ""}</div>
+        ${listHtml}`;
+    }
+
+    return `
+      <section class="insp-section b2-section" id="b2-project-section" data-b2-state="ok" aria-label="專案規格、記憶與規則健康">
+        <div class="sec-head">
+          <h3 class="sec-title">規格、記憶與規則健康</h3>
+          <div class="b2-head-right">${metaTag}${renderB2RefreshBtn("刷新快照")}</div>
+        </div>
+        <div class="b2-grid">
+          <div class="b2-cell" data-b2-cell="specs">
+            <div class="b2-cell-label">規格驗收（Specs）</div>
+            ${specsBody}
+          </div>
+          <div class="b2-cell" data-b2-cell="now">
+            <div class="b2-cell-label">狀態板體積（NOW.md）</div>
+            ${nowBody}
+          </div>
+          <div class="b2-cell" data-b2-cell="mem">
+            <div class="b2-cell-label">跨對話定案（omnikit-mem）</div>
+            ${memBody}
+          </div>
+          <div class="b2-cell" data-b2-cell="rules_bridge">
+            <div class="b2-cell-label">規則橋接（AGENTS.md）</div>
+            ${bridgeBody}
+          </div>
+          <div class="b2-cell b2-cell-wide" data-b2-cell="considered">
+            <div class="b2-cell-label">考慮過沒做收件匣（Considered）</div>
+            ${consideredBody}
+          </div>
+        </div>
+      </section>`;
+  }
+
+  function renderB2HomeDeck() {
+    const res = resolveB2Contract(state.snapshot);
+
+    if (res.state === "loading") {
+      return `
+        <section class="panel-card b2-home-panel" id="b2-home-deck" aria-label="收件匣與多帳號額度快照">
+          <div class="panel-head">
+            <div>
+              <h2>收件匣與多帳號額度快照（v2.1）</h2>
+              <p>正在讀取 ~/.omnikit/cockpit/snapshot.json…</p>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    if (res.state === "downgraded") {
+      return `
+        <section class="panel-card b2-home-panel" id="b2-home-deck" data-b2-state="downgraded" aria-label="收件匣與多帳號額度快照">
+          <div class="panel-head">
+            <div>
+              <h2>收件匣與多帳號額度快照（v2.1）</h2>
+              <p>${esc(res.notice)}</p>
+            </div>
+            ${renderB2RefreshBtn()}
+          </div>
+          <div class="b2-downgrade-box" role="status">
+            <div class="b2-downgrade-main">
+              ${ICON.alert}
+              <div>
+                <div class="b2-downgrade-title">${esc(res.notice)}</div>
+                <div class="b2-downgrade-sub">${esc(res.detail)}；依契約 W4 原則，降版或缺失時絕不偽造 0 筆待辦或 0 個帳號。</div>
+              </div>
+            </div>
+          </div>
+        </section>`;
+    }
+
+    const b2 = res.b2;
+    const ageTxt = formatShortAge(res.generatedAt);
+    const snapMeta = `snapshot v${res.version}${res.writer?.code_rev ? ` · ${res.writer.code_rev}` : ""}${ageTxt ? ` · ${ageTxt}` : ""}`;
+
+    // 左欄：OmniKeep 雙向待辦收件匣
+    const inbox = b2.omnikeep_inbox;
+    let inboxInner = "";
+    if (!inbox || inbox.status !== "ok") {
+      inboxInner = renderB2StatusNotice(inbox);
+    } else {
+      const liveTotal = Number(inbox.live_total) || 0;
+      const keptTotal = Number(inbox.kept_total) || 0;
+      const mustTotal = Number(inbox.must_total) || 0;
+      const ledgerTotal = Number(inbox.ledger_total) || 0;
+      const ledgerBad = Number(inbox.ledger_bad_lines) || 0;
+      const disp = inbox.ledger_by_disposition || {};
+      const byDec = inbox.by_decision || {};
+      const approveCount = Number(byDec.approve_l2) || 0;
+
+      const allItems = Array.isArray(inbox.items) ? inbox.items : [];
+      const isPriorityItem = (it) => {
+        const lenses = Array.isArray(it.lenses) ? it.lenses : [];
+        return Boolean(it.kept) || lenses.includes("must") || it.decision === "approve_l2";
+      };
+      const priorityCount = allItems.filter(isPriorityItem).length;
+      const l2VisibleCount = allItems.filter((it) => it.decision === "approve_l2").length;
+      const filtered = allItems.filter((it) => {
+        if (state.b2InboxFilter === "priority") return isPriorityItem(it);
+        if (state.b2InboxFilter === "approve_l2") return it.decision === "approve_l2";
+        return true;
+      });
+      const cap = state.b2InboxExpanded ? 30 : 8;
+      const shown = filtered.slice(0, cap);
+
+      const rowsHtml = shown.length
+        ? `<div class="b2-inbox-list">${shown.map((it) => {
+            const url = safeUrl(it.url);
+            const lenses = Array.isArray(it.lenses) ? it.lenses : [];
+            const tags = [];
+            if (it.kept) tags.push(`<span class="tag tag-accent">kept</span>`);
+            if (lenses.includes("must")) tags.push(`<span class="tag tag-warn">lens:must</span>`);
+            for (const ln of lenses) {
+              if (ln !== "must") tags.push(`<span class="tag">lens:${esc(ln)}</span>`);
+            }
+            if (it.decision) {
+              const dLabel = B2_DECISION_LABELS[it.decision] || it.decision;
+              const dCls = it.decision === "approve_l2" ? "tag-accent" : it.decision === "rejected" ? "tag-danger" : "";
+              tags.push(`<span class="tag ${dCls}">${esc(dLabel)}</span>`);
+            }
+            if (it.target_project) tags.push(`<span class="tag">${esc(it.target_project)}</span>`);
+            const titleEl = url
+              ? `<a class="b2-inbox-link" href="${esc(url)}" target="_blank" rel="noopener">${esc(it.title || it.item_id)} ${ICON.ext}</a>`
+              : `<span class="b2-inbox-title">${esc(it.title || it.item_id)}</span>`;
+            return `
+              <div class="b2-inbox-row">
+                <div class="b2-inbox-main">
+                  ${titleEl}
+                  ${it.trigger_when ? `<div class="b2-inbox-sub">觸發條件：${esc(it.trigger_when)}</div>` : ""}
+                </div>
+                ${tags.length ? `<div class="b2-inbox-tags">${tags.join("")}</div>` : ""}
+              </div>`;
+          }).join("")}</div>`
+        : `<p class="empty-muted">此篩選條件下沒有待辦項目。</p>`;
+
+      const expandBtn = filtered.length > 8
+        ? `<button type="button" class="btn btn-sm btn-quiet b2-more-btn" data-b2-inbox-toggle>${state.b2InboxExpanded ? "收合清單" : `展開其餘 ${Math.min(filtered.length, 30) - shown.length} 筆（共 ${filtered.length} 筆）`}</button>`
+        : "";
+
+      inboxInner = `
+        <div class="b2-kpi-row">
+          <div class="b2-kpi"><span class="b2-kpi-l">活卡</span><span class="b2-kpi-v num">${liveTotal}</span></div>
+          <div class="b2-kpi"><span class="b2-kpi-l">已留存</span><span class="b2-kpi-v num">${keptTotal}</span></div>
+          <div class="b2-kpi"><span class="b2-kpi-l">必看</span><span class="b2-kpi-v num ${mustTotal > 0 ? "is-warn" : ""}">${mustTotal}</span></div>
+          <div class="b2-kpi"><span class="b2-kpi-l">帳本已消化</span><span class="b2-kpi-v num">${ledgerTotal}</span></div>
+        </div>
+        <div class="b2-subline num">
+          帳本明細：已內化 ${Number(disp.internalized) || 0} · 已略過 ${Number(disp.dismissed) || 0}${approveCount > 0 ? ` · 待實測 L2 ${approveCount}` : ""}${ledgerBad > 0 ? ` · <span class="is-danger">壞行 ${ledgerBad}</span>` : ""}
+        </div>
+        <div class="seg-filters b2-filter-row" role="group" aria-label="篩選 OmniKeep 收件匣">
+          <button type="button" class="seg-btn ${state.b2InboxFilter === "all" ? "is-active" : ""}" data-b2-inbox-filter="all" aria-pressed="${state.b2InboxFilter === "all"}">全部 <span class="num">${allItems.length}</span></button>
+          <button type="button" class="seg-btn ${state.b2InboxFilter === "priority" ? "is-active" : ""}" data-b2-inbox-filter="priority" aria-pressed="${state.b2InboxFilter === "priority"}">必看／留存 <span class="num">${priorityCount}</span></button>
+          <button type="button" class="seg-btn ${state.b2InboxFilter === "approve_l2" ? "is-active" : ""}" data-b2-inbox-filter="approve_l2" aria-pressed="${state.b2InboxFilter === "approve_l2"}">待實測 L2 <span class="num">${l2VisibleCount}</span></button>
+        </div>
+        ${rowsHtml}
+        ${expandBtn}`;
+    }
+
+    // 右欄：多帳號額度快照條
+    const acct = b2.accounts_summary;
+    let acctInner = "";
+    if (!acct || acct.status !== "ok") {
+      acctInner = renderB2StatusNotice(acct);
+    } else {
+      const list = Array.isArray(acct.accounts) ? acct.accounts : [];
+      if (!list.length) {
+        acctInner = `<p class="empty-muted">尚未登記任何帳號實例。</p>`;
+      } else {
+        // 優先呈現有實際百分比的帳號，其餘依 provider 與名稱排序
+        const sorted = [...list].sort((a, b) => {
+          const aKnown = typeof a.used_pct === "number" && Number.isFinite(a.used_pct) ? 0 : 1;
+          const bKnown = typeof b.used_pct === "number" && Number.isFinite(b.used_pct) ? 0 : 1;
+          if (aKnown !== bKnown) return aKnown - bKnown;
+          const pOrder = { claude: 0, codex: 1, agy: 2 };
+          const pa = pOrder[a.provider] ?? 9;
+          const pb = pOrder[b.provider] ?? 9;
+          if (pa !== pb) return pa - pb;
+          return String(a.instance || "").localeCompare(String(b.instance || ""));
+        });
+        const shown = state.b2AccountsExpanded ? sorted : sorted.slice(0, 8);
+        const knownCount = list.filter((a) => typeof a.used_pct === "number" && Number.isFinite(a.used_pct)).length;
+        const rowsHtml = shown.map((a) => {
+          const hasPct = typeof a.used_pct === "number" && Number.isFinite(a.used_pct);
+          const pct = hasPct ? Math.max(0, Math.min(100, Math.round(a.used_pct * 10) / 10)) : null;
+          const barCls = !hasPct ? "is-unknown" : pct >= 90 ? "is-danger" : pct >= 75 ? "is-warn" : "is-ok";
+          const rst = fmtWhen(a.resets_at);
+          const prov = B2_PROVIDER_LABELS[a.provider] || String(a.provider || "");
+          return `
+            <div class="b2-acct-row">
+              <div class="b2-acct-head">
+                <span class="b2-acct-id"><b>${esc(a.instance)}</b> <span class="tag">${esc(prov)}</span></span>
+                <span class="b2-acct-val num ${barCls}">${hasPct ? `已用 ${pct}%` : "未知"}</span>
+              </div>
+              <div class="b2-bar"><i class="${barCls}" style="width:${hasPct ? pct : 0}%"></i></div>
+              ${rst ? `<div class="b2-acct-sub">${esc(rst)} 重置</div>` : ""}
+            </div>`;
+        }).join("");
+        const moreBtn = sorted.length > 8
+          ? `<button type="button" class="btn btn-sm btn-quiet b2-more-btn" data-b2-acct-toggle>${state.b2AccountsExpanded ? "收合帳號清單" : `展開全部 ${sorted.length} 個帳號`}</button>`
+          : "";
+        acctInner = `
+          <div class="b2-subline num">共 ${list.length} 個帳號實例 · ${knownCount} 個有即時已用百分比（其餘標示未知）</div>
+          <div class="b2-acct-list">${rowsHtml}</div>
+          ${moreBtn}`;
+      }
+    }
+
+    return `
+      <div class="home-two-col b2-home-grid" id="b2-home-deck" data-b2-state="ok">
+        <section class="panel-card b2-home-card" id="b2-inbox-card" aria-label="OmniKeep 雙向收件匣">
+          <div class="panel-head">
+            <div>
+              <h2>OmniKeep 雙向收件匣</h2>
+              <p>${esc(snapMeta)}</p>
+            </div>
+            ${renderB2RefreshBtn("刷新快照")}
+          </div>
+          ${inboxInner}
+        </section>
+
+        <section class="panel-card b2-home-card" id="b2-accounts-card" aria-label="多帳號額度快照條">
+          <div class="panel-head">
+            <div>
+              <h2>多帳號額度快照條</h2>
+              <p>唯讀消費 snapshot.json b2.accounts_summary</p>
+            </div>
+            <button type="button" class="btn btn-sm" data-goto-tab="accounts">完整額度頁</button>
+          </div>
+          ${acctInner}
+        </section>
+      </div>`;
+  }
+
+  function renderB2AccountsNotice() {
+    const res = resolveB2Contract(state.snapshot);
+    if (res.state === "downgraded") {
+      return `
+        <div class="alert-strip" id="b2-accounts-notice" style="margin:0 0 16px;">
+          <div class="alert-strip-msg">${ICON.alert}<span><b>snapshot.json v2.1</b>：${esc(res.notice)}（${esc(res.detail)}）</span></div>
+          ${renderB2RefreshBtn()}
+        </div>`;
+    }
+    if (res.state === "ok") {
+      const acct = res.b2?.accounts_summary;
+      if (!acct || acct.status !== "ok") {
+        const st = acct ? String(acct.status || "unavailable") : "unavailable";
+        const rsn = acct?.reason ? String(acct.reason) : B2_UPGRADE_NOTICE;
+        return `
+          <div class="alert-strip" id="b2-accounts-notice" style="margin:0 0 16px;">
+            <div class="alert-strip-msg">${ICON.alert}<span><b>snapshot.json accounts_summary</b>（${esc(st)}）：${esc(rsn)}</span></div>
+            ${renderB2RefreshBtn()}
+          </div>`;
+      }
+    }
+    return "";
+  }
+
+  async function loadSnapshot(silent = false) {
+    try {
+      state.snapshot = await api("/api/snapshot", { cache: "no-store" });
+      if (state.bootstrap && state.bootstrap.onboarding_completed && !state.forceSetupWizard) renderHome();
+      if (state.overview) {
+        renderList();
+        renderInspector();
+      }
+      if (state.accounts) renderAccounts();
+      return true;
+    } catch (err) {
+      if (!state.snapshot) {
+        state.snapshot = { exists: false, load_error: err.message || "無法連線" };
+        if (state.bootstrap && state.bootstrap.onboarding_completed && !state.forceSetupWizard) renderHome();
+        if (state.overview) {
+          renderList();
+          renderInspector();
+        }
+        if (state.accounts) renderAccounts();
+      }
+      if (!silent) showToast(`讀取快照失敗：${err.message}`);
+      return false;
+    }
+  }
+
+  async function refreshSnapshot() {
+    if (state.snapshotLoading) return;
+    state.snapshotLoading = true;
+    if (state.bootstrap && state.bootstrap.onboarding_completed && !state.forceSetupWizard) renderHome();
+    if (state.overview) renderInspector();
+    if (state.accounts) renderAccounts();
+    try {
+      state.snapshot = await api("/api/snapshot/refresh", { method: "POST", body: "{}" });
+      showToast("已重新採集並更新 snapshot.json");
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.snapshotLoading = false;
+      if (state.bootstrap && state.bootstrap.onboarding_completed && !state.forceSetupWizard) renderHome();
+      if (state.overview) {
+        renderList();
+        renderInspector();
+      }
+      if (state.accounts) renderAccounts();
+    }
   }
 
   let toastTimer = null;
@@ -730,6 +1330,8 @@
 
       ${renderThreadCommandDeck(ov)}
 
+      ${renderB2HomeDeck()}
+
       <div class="home-two-col">
         <div class="panel-card">
           <div class="panel-head">
@@ -880,6 +1482,7 @@
       }
       renderOverview();
       if (state.bootstrap && state.bootstrap.onboarding_completed && !state.forceSetupWizard) renderHome();
+      if (sync || !state.snapshot || state.snapshot.exists === false) void loadSnapshot(true);
       if (sync) showToast(data.sync?.synced ? "已同步狀態板並重新整理" : "已重新掃描本機專案");
       return true;
     } catch (err) {
@@ -972,6 +1575,7 @@
         }
         if (p.t3?.unsettled_count > 0) foot.push(`<span>${p.t3.unsettled_count} 條對話</span>`);
         if (p.t3?.overloaded_count > 0) foot.push(`<span>${p.t3.overloaded_count} 條紀錄較長</span>`);
+        for (const b of renderB2ProjectBadges(p.id)) foot.push(b);
         foot.push(`<span>${esc(p.last_activity_age)}</span>`);
 
         html.push(`
@@ -1187,6 +1791,8 @@
           ${p.git?.last_subject ? `<p class="commit-line">最新 commit <code>${esc(p.git.last_hash)}</code> ${esc(p.git.last_subject)}</p>` : ""}
         </div>
       </section>
+
+      ${renderB2ProjectSection(p)}
 
       <section class="insp-section">
         <div class="sec-head"><h3 class="sec-title">不滿意待改（寫入本機 NOW.md）</h3><span class="sec-aside">${p.open_critiques_count} 項未收斂</span></div>
@@ -1622,6 +2228,7 @@
     }).join("");
 
     if (!data.available) {
+      $("#accounts-alerts").innerHTML = renderB2AccountsNotice();
       $("#accounts-root").innerHTML = `
         <section class="acct-group">
           <div class="acct-group-head"><h2>Codex</h2><span class="muted-sm">${(data.codex || []).length} 個設定目錄</span></div>
@@ -1632,7 +2239,7 @@
     }
 
     const alerts = data.alerts || [];
-    $("#accounts-alerts").innerHTML = alerts.map((a) => `
+    $("#accounts-alerts").innerHTML = renderB2AccountsNotice() + alerts.map((a) => `
       <div class="alert-strip" style="margin:0 0 16px;"><div class="alert-strip-msg">${ICON.alert}<span>${esc(typeof a === "string" ? a : (a.message || a.text || JSON.stringify(a)))}</span></div></div>`).join("");
 
     const sel = data.claude_selection || {};
@@ -2484,6 +3091,9 @@
     $("#btn-run-doctor").addEventListener("click", () => loadDoctor(true));
     $("#btn-fix-doctor").addEventListener("click", fixDoctor);
     $("#btn-refresh-agy").addEventListener("click", () => loadAccounts(true));
+    $("#accounts-alerts").addEventListener("click", (e) => {
+      if (e.target.closest("[data-b2-refresh]")) void refreshSnapshot();
+    });
     $("#accounts-root").addEventListener("click", (event) => {
       const button = event.target.closest("[data-agy-connect]");
       if (button) openDeskCatConnect(button.dataset.agyConnect, button.dataset.agyAction === "view");
@@ -2568,6 +3178,27 @@
 
     // 首頁互動（精靈與總覽）
     $("#home-root").addEventListener("click", async (e) => {
+      if (e.target.closest("[data-b2-refresh]")) {
+        void refreshSnapshot();
+        return;
+      }
+      const inboxFilt = e.target.closest("[data-b2-inbox-filter]");
+      if (inboxFilt) {
+        state.b2InboxFilter = inboxFilt.dataset.b2InboxFilter || "all";
+        state.b2InboxExpanded = false;
+        renderHome();
+        return;
+      }
+      if (e.target.closest("[data-b2-inbox-toggle]")) {
+        state.b2InboxExpanded = !state.b2InboxExpanded;
+        renderHome();
+        return;
+      }
+      if (e.target.closest("[data-b2-acct-toggle]")) {
+        state.b2AccountsExpanded = !state.b2AccountsExpanded;
+        renderHome();
+        return;
+      }
       const gotoProj = e.target.closest("[data-goto-project]");
       if (gotoProj) {
         state.selectedId = gotoProj.dataset.gotoProject;
@@ -2874,6 +3505,10 @@
         triggerReconcile(recBtn.dataset.reconcile);
         return;
       }
+      if (e.target.closest("[data-b2-refresh]")) {
+        void refreshSnapshot();
+        return;
+      }
       const copyNext = e.target.closest("[data-copy-next]");
       if (copyNext) {
         const p = state.overview?.projects.find((x) => x.id === copyNext.dataset.copyNext);
@@ -3120,6 +3755,7 @@
   loadSession().finally(() => {
     loadBootstrap(false);
     loadOverview(false);
+    loadSnapshot(true);
     startRuntimePolling();
   });
 })();
