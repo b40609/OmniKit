@@ -593,6 +593,36 @@ class CockpitApp:
                 self._cache["overview"] = (time.monotonic(), data)
         return {**data, "reconcile": self.reconciler.snapshot()}
 
+    def get_snapshot(self) -> dict[str, Any]:
+        """唯讀讀取磁碟 ~/.omnikit/cockpit/snapshot.json（零重算，保留原始 contract_version 與 b2 狀態）。"""
+        snap_path = collector.cockpit_dir(self.state_dir) / "snapshot.json"
+        if not snap_path.is_file():
+            return {
+                "exists": False,
+                "corrupted": False,
+                "schema_version": None,
+                "contract_version": None,
+                "writer": None,
+                "b2": None,
+            }
+        doc = collector.read_snapshot(self.state_dir)
+        if not doc:
+            return {
+                "exists": True,
+                "corrupted": True,
+                "schema_version": None,
+                "contract_version": None,
+                "writer": None,
+                "b2": None,
+            }
+        return {**doc, "exists": True, "corrupted": False}
+
+    def refresh_snapshot(self) -> dict[str, Any]:
+        """強制透過既有採集器重寫一次 snapshot.json 並回讀磁碟快照。"""
+        self.invalidate("overview")
+        self.get_overview(force_sync=False)
+        return self.get_snapshot()
+
     def get_tools(self, *, force: bool = False) -> dict[str, Any]:
         now_m = time.monotonic()
         if not force:
@@ -1178,6 +1208,10 @@ def _make_handler(app: CockpitApp):
                     self._send_json(HTTPStatus.OK, app.get_overview(force_sync=sync))
                     return
 
+                if path == "/api/snapshot":
+                    self._send_json(HTTPStatus.OK, app.get_snapshot())
+                    return
+
                 if path == "/api/runtime":
                     self._send_json(HTTPStatus.OK, app.runtime_payload())
                     return
@@ -1325,6 +1359,10 @@ def _make_handler(app: CockpitApp):
                 if path == "/api/runtime/refresh":
                     app.refresh_runtime(force=True)
                     self._send_json(HTTPStatus.OK, app.runtime_payload())
+                    return
+
+                if path == "/api/snapshot/refresh":
+                    self._send_json(HTTPStatus.OK, app.refresh_snapshot())
                     return
 
                 if path == "/api/doctor/fix":
