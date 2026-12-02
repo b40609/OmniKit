@@ -564,8 +564,8 @@ def test_panel_ui_wires_three_axes_probe_form_and_stale_banner():
         assert control in js, control
     assert js.count("data-rt-enable=") == js.count('data-name="${esc(s.name)}" data-write-only') + js.count('data-name="${esc(svc.name)}" data-write-only') == 2
 
-    # 靜態外殼有改就要換快取名，舊的 service worker 快取才會被清掉
-    assert 'CACHE_NAME = "omnikit-cockpit-v6"' in sw
+    # 靜態外殼有改就要換快取名，舊的 service worker 快取才會被清掉（W3-A 升版至 v7）
+    assert 'CACHE_NAME = "omnikit-cockpit-v7"' in sw
 
 
 def test_poller_auto_syncs_new_t3_antigravity_instance(box: Path, monkeypatch: pytest.MonkeyPatch):
