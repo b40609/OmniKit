@@ -30,7 +30,8 @@ uv run scripts/run.py log --task <任務類型> --class <模型類別> --thinkin
 - `--instance`：用 delegate_task、t3_thread_launch 時寫 providerInstanceId，用 t3_cli 時寫 `--provider` 的值；原生子代理不用寫。
 - `--effort-trial <名稱>`：這筆是降檔閘（共用層 `trials` 裡 `kind: effort` 的）其中一臂；類別、級別與 `--thinking` 要對得上那個閘的 `class`、`levels`、`arm`／`baseline`，對不上直接擋下。`brief --track` 有印就由 `--from-brief` 帶入（改了類別或思考程度就不帶）。
 - `--review-findings N`：跨家審查確認的 P0／P1 數（選填）。降檔閘的真缺陷率看它，或同一個 `--work` 的實地（`--origin field`）、不同家審查者紀錄 `--subject-pass no`；同家或 `--origin eval` 的審查不算。降檔閘每個 `--work` 只算一次。
-- `--trial <名稱>`：這筆是路由選項標的試行樣本（例如 `gpt-shadow`）。brief 選到標 `trial` 的路由時 log 樣板會印，`brief --track` 由 `--from-brief` 帶入（改了類別或思考程度就不帶）。`gpt-shadow` 只算帶這個標記、而且級別、類別、檔位、角色都對得上路由選項的紀錄；試行要存在、類別要在試行裡，對不上直接擋下。
+- `--trial <名稱>`：這筆是路由選項標的模型試行（例如 `gpt-shadow`）或深化區塊配對試行（`kind: brief_block`，例如 `ambitious-brief`，對照臂帶 `--control`）。brief 選到標 `trial` 的路由或啟用 `brief_trials` 時 log 樣板會印，`brief --track` 由 `--from-brief` 帶入（模型試行改了類別或思考程度就不帶；深化區塊試行維持同一任務類型即帶入）。`ambitious-brief` 兩臂各 >= 20 筆且已審 >= 10 筆時，注入臂真缺陷率 Wilson 95% 區間整段低於對照臂才建議轉正，否則或中位耗時增 >= 30% 無改善則建議退役。
+- **跨家審查 3 輪硬斷路器（`--force-review`）**：`brief` 帶 `--author-class` 或 `--task verify` 時請一律傳 `--work <工作包或PR>`；同一 `(project, work_id)` 實質審查（排除 `skipped` 與未產出結論之額度／逾時基礎設施錯誤）達 3 輪後，第 4 次呼叫 `brief` 會直接硬攔截停機，請改以【等你決定】彙整殘留爭議交使用者拍板；僅在使用者明確特批加審時才可傳入 `brief ... --force-review "<使用者授權理由>"` 放行。
 - `--note`：一句話，不寫專案內容細節、不寫金鑰或 token。時間、專案名稱、規則版本、profile 自動帶；不確定先加 `--dry-run` 預覽。寫在本機 `~/.omnikit/dispatch/log.jsonl`，不進 repo、不上傳。
 
 範例：Sonnet 做的文件驗收不過，改 Opus（同一級 effort）重跑後過關：

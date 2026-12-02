@@ -170,6 +170,24 @@ def check_rules(env: sync.Env, agents: list[str], claude_dirs: list[Path], codex
     return out
 
 
+def check_project_bridges(env: sync.Env) -> list[dict]:
+    """跨專案根目錄 AGENTS.md <-> CLAUDE.md 單一真源橋接檢查（消除 Claude 漏讀與雙檔漂移）。"""
+    out: list[dict] = []
+    for pdir in sync.discover_managed_projects(env):
+        info = sync.inspect_project_agents_bridge(pdir)
+        st = info["status"]
+        if st == "none":
+            continue
+        lbl = f"專案（{info['name']}）"
+        if st == "ok":
+            out.append(row("專案規則", lbl, "AGENTS.md 橋接", OK, info["detail"]))
+        elif st == "missing_required":
+            out.append(row("專案規則", lbl, "AGENTS.md 橋接", FAIL, info["detail"]))
+        else:
+            out.append(row("專案規則", lbl, "AGENTS.md 橋接", WARN, info["detail"]))
+    return out
+
+
 def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], codex_dirs: list[Path]) -> list[dict]:
     out = []
     troot = env.target_root()
@@ -871,7 +889,10 @@ def check_repo_invariants(repo: Path) -> list[dict]:
     import validate
     skills_root = (repo / "engine" / "skills").resolve()
     skill_errs, skill_warns = validate.check_skills(
-        skills_root if skills_root.is_dir() else None, body_max_bytes=validate.skill_body_limit(repo / "data"))
+        skills_root if skills_root.is_dir() else None,
+        body_max_bytes=validate.skill_body_limit(repo / "data"),
+        require_codex_manual_policy=True,
+    )
     warn_note = f"；軟警告 {len(skill_warns)} 則（uv run engine/scripts/validate.py 看明細）" if skill_warns else ""
     out.append(row("防呆規範", "", "SKILL.md 格式與邊界", FAIL if skill_errs else OK,
                    ("；".join(skill_errs[:4]) + (f"（共 {len(skill_errs)} 項）" if len(skill_errs) > 4 else "") + warn_note)
@@ -1119,6 +1140,276 @@ def check_tripwire_stats(state: Path) -> list[dict]:
     return [row("自我迭代", "", "護欄絆線命中計數", OK, detail)]
 
 
+HEAVY_EAGER_MCPS = {"rea": 6000}
+
+
+def _est_tokens_str(text: str) -> int:
+    if not text:
+        return 0
+    ascii_n = sum(1 for ch in text if ord(ch) < 128)
+    non_ascii_n = len(text) - ascii_n
+    return max(1, ascii_n // 4 + int(non_ascii_n * 0.65))
+
+
+def _scan_skill_dir_frontmatter(sdir: Path, *, dialect: str) -> tuple[int, int, int, int]:
+    """掃描單一 skills 目錄下會被隱式載入開場的技能描述：(總 bytes, 估算 tok, OmniKit 內建數, 外部未納管數)。"""
+    import yaml as _yaml
+    if not sdir.is_dir():
+        return 0, 0, 0, 0
+    total_b, total_tok, ok_cnt, ext_cnt = 0, 0, 0, 0
+    for child in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+        sm = child / "SKILL.md"
+        if not (child.is_dir() or sync.is_link(child)) or not sm.is_file():
+            continue
+        try:
+            raw = sm.read_bytes().decode("utf-8-sig", errors="replace")
+        except OSError:
+            continue
+        parts = raw.split("---", 2)
+        fm = {}
+        if len(parts) >= 3:
+            try:
+                loaded = _yaml.safe_load(parts[1])
+                if isinstance(loaded, dict):
+                    fm = loaded
+            except _yaml.YAMLError:
+                fm = {}
+        if dialect in ("claude", "antigravity") and fm.get("disable-model-invocation") is True:
+            continue
+        if dialect == "codex":
+            if fm.get("disable-model-invocation") is True:
+                o_cfg = child / "agents" / "openai.yaml"
+                if o_cfg.is_file():
+                    try:
+                        od = _yaml.safe_load(o_cfg.read_bytes().decode("utf-8-sig", errors="replace"))
+                        if isinstance(od, dict) and isinstance(od.get("policy"), dict) and od["policy"].get("allow_implicit_invocation") is False:
+                            continue
+                    except _yaml.YAMLError:
+                        pass
+            else:
+                o_cfg = child / "agents" / "openai.yaml"
+                if o_cfg.is_file():
+                    try:
+                        od = _yaml.safe_load(o_cfg.read_bytes().decode("utf-8-sig", errors="replace"))
+                        if isinstance(od, dict) and isinstance(od.get("policy"), dict) and od["policy"].get("allow_implicit_invocation") is False:
+                            continue
+                    except _yaml.YAMLError:
+                        pass
+        name = str(fm.get("name") or child.name).strip()
+        desc = str(fm.get("description") or "").strip()
+        entry = f"{name}: {desc}"
+        total_b += len(entry.encode("utf-8"))
+        total_tok += _est_tokens_str(entry)
+        if sync.is_omnikit_skill(child.name):
+            ok_cnt += 1
+        else:
+            ext_cnt += 1
+    return total_b, total_tok, ok_cnt, ext_cnt
+
+
+def _expand_claude_md_bytes(claude_md: Path) -> tuple[int, int]:
+    """展開 CLAUDE.md 與其單行 @path 引入之常駐規則總 bytes 與估算 tokens。"""
+    if not claude_md.is_file():
+        return 0, 0
+    try:
+        raw = claude_md.read_text("utf-8-sig", errors="replace")
+    except OSError:
+        return 0, 0
+    chunks = [raw]
+    for ln in raw.splitlines():
+        s = ln.strip()
+        if s.startswith("@") and len(s) > 1 and " " not in s:
+            ref_s = s[1:]
+            cand = homes.expand_home(ref_s, claude_md.parent.parent) if ref_s.startswith("~") else (claude_md.parent / ref_s)
+            if Path(cand).is_file():
+                try:
+                    chunks.append(Path(cand).read_text("utf-8-sig", errors="replace"))
+                except OSError:
+                    pass
+    joined = "\n".join(chunks)
+    return len(joined.encode("utf-8")), _est_tokens_str(joined)
+
+
+def check_startup_token_audit(
+    env: sync.Env,
+    agents: list[str],
+    claude_dirs: list[Path],
+    codex_dirs: list[Path],
+    environ: dict | None = None,
+) -> list[dict]:
+    """Wave 1 B1：打破『只秤自己便當盒』盲區——全機三家真實開局總 Token 審計（含外部 Skills、Eager MCP、Plugins、孤兒過期帳號與廢棄 worktrees）。"""
+    out: list[dict] = []
+    real_repo = sync.resolve_real_repo(env.repo, env.state)
+    t3_root = homes.t3_userdata_dir(env.home, environ)
+    t3_settings = t3_root / "settings.json"
+    t3_doc: dict = {}
+    if t3_settings.is_file():
+        try:
+            loaded = json.loads(t3_settings.read_text("utf-8-sig", errors="replace"))
+            if isinstance(loaded, dict):
+                t3_doc = loaded
+        except (OSError, ValueError):
+            t3_doc = {}
+
+    # T3 Eager MCP 盤點（如 rea 常駐 50+ 工具 Schema）
+    t3_mcps = t3_doc.get("mcpServers") if isinstance(t3_doc.get("mcpServers"), dict) else {}
+    enabled_heavy_mcps: list[tuple[str, int]] = []
+    enabled_t3_mcp_names: list[str] = []
+    for mname, mspec in sorted(t3_mcps.items()):
+        if not isinstance(mspec, dict) or mspec.get("enabled") is False:
+            continue
+        enabled_t3_mcp_names.append(mname)
+        if mname in HEAVY_EAGER_MCPS:
+            enabled_heavy_mcps.append((mname, HEAVY_EAGER_MCPS[mname]))
+
+    # 1. Claude Code 真實開局總預算
+    if "claude-code" in agents and claude_dirs:
+        cdir = claude_dirs[0]
+        rb, rtok = _expand_claude_md_bytes(cdir / "CLAUDE.md")
+        sb, stok, ok_n, ext_n = _scan_skill_dir_frontmatter(cdir / "skills", dialect="claude")
+        ext_plugins: list[str] = []
+        sp = cdir / "settings.json"
+        if sp.is_file():
+            try:
+                sdoc = claude_allow.load(sp)
+                ep = sdoc.get("enabledPlugins") if isinstance(sdoc, dict) else None
+                if isinstance(ep, dict):
+                    ext_plugins = sorted(k for k, v in ep.items() if v is True and k != sync.PLUGIN_ID)
+            except (OSError, ValueError):
+                pass
+        total_tok = rtok + stok
+        c_detail = (
+            f"估算 ~{total_tok:,} tok（規則展開 {rb:,} B / ~{rtok:,} tok；"
+            f"開場 Skills {ok_n + ext_n} 個［內建 {ok_n}、外部 {ext_n}］{sb:,} B / ~{stok:,} tok；"
+            f"外部啟用外掛 {len(ext_plugins)} 個）"
+        )
+        out.append(row("開局預算審計", "Claude Code", "真實開局常駐總量", OK, c_detail))
+
+    # 2. Codex 真實開局總預算
+    if "codex" in agents and codex_dirs:
+        xdir = codex_dirs[0]
+        ag_md = xdir / "AGENTS.md"
+        x_txt = profiles.text(ag_md) if ag_md.is_file() else ""
+        x_rb, x_rtok = len(x_txt.encode("utf-8")), _est_tokens_str(x_txt)
+        sb1, stok1, ok1, ext1 = _scan_skill_dir_frontmatter(xdir / "skills", dialect="codex")
+        sb2, stok2, ok2, ext2 = _scan_skill_dir_frontmatter(env.home / ".agents" / "skills", dialect="codex")
+        mcp_cnt = 0
+        ctoml = xdir / "config.toml"
+        if ctoml.is_file():
+            try:
+                tdoc = tomllib.loads(ctoml.read_text("utf-8-sig", errors="replace"))
+                ms = tdoc.get("mcp_servers")
+                if isinstance(ms, dict):
+                    mcp_cnt = sum(1 for v in ms.values() if isinstance(v, dict) and v.get("enabled", True) is not False)
+            except (OSError, ValueError):
+                pass
+        x_total = x_rtok + stok1 + stok2
+        x_detail = (
+            f"估算 ~{x_total:,} tok（規則 {x_rb:,} B / ~{x_rtok:,} tok；"
+            f"開場 Skills {ok1 + ok2 + ext1 + ext2} 個［內建 {ok1 + ok2}、外部 {ext1 + ext2}］"
+            f"{sb1 + sb2:,} B / ~{stok1 + stok2:,} tok；啟用 MCP {mcp_cnt} 個）"
+        )
+        out.append(row("開局預算審計", "Codex", "真實開局常駐總量", OK, x_detail))
+
+    # 3. Antigravity（含 T3 實例外部 config/skills 與重型 Eager MCP）真實開局總預算
+    if "antigravity" in agents:
+        gem_dir = env.home / ".gemini"
+        g_ag = profiles.text(gem_dir / "AGENTS.md") if (gem_dir / "AGENTS.md").is_file() else ""
+        g_pe = profiles.text(gem_dir / "GEMINI.md") if (gem_dir / "GEMINI.md").is_file() else ""
+        g_rb = len((g_ag + g_pe).encode("utf-8"))
+        g_rtok = _est_tokens_str(g_ag + g_pe)
+        g_sb, g_stok, g_ok_n, g_ext_n = _scan_skill_dir_frontmatter(gem_dir / "config" / "skills", dialect="antigravity")
+        # 補掃 T3 Antigravity 實例獨立目錄下未連結到 ~/.gemini 的外部 config/skills（取最大實例代表最差開局）
+        max_inst_ext_b, max_inst_ext_tok, max_inst_ext_n = 0, 0, 0
+        prov_root = t3_root / "providers" / "antigravity"
+        if prov_root.is_dir():
+            gem_skills_res = None
+            try:
+                if (gem_dir / "config" / "skills").exists():
+                    gem_skills_res = os.path.normcase(str((gem_dir / "config" / "skills").resolve()))
+            except OSError:
+                gem_skills_res = None
+            for sub in sorted(prov_root.iterdir(), key=lambda p: p.name.lower()):
+                cand_sk = sub / "config" / "skills"
+                if not cand_sk.is_dir():
+                    continue
+                try:
+                    if gem_skills_res and os.path.normcase(str(cand_sk.resolve())) == gem_skills_res:
+                        continue
+                except OSError:
+                    pass
+                ib, itok, _iok, iext = _scan_skill_dir_frontmatter(cand_sk, dialect="antigravity")
+                if itok > max_inst_ext_tok:
+                    max_inst_ext_b, max_inst_ext_tok, max_inst_ext_n = ib, itok, iext
+        heavy_tok = sum(t for _, t in enabled_heavy_mcps)
+        ag_total = g_rtok + g_stok + max_inst_ext_tok + heavy_tok
+        heavy_note = (
+            f"；警告：啟用重型 Eager MCP（{'、'.join(f'{n} ~{t:,} tok' for n, t in enabled_heavy_mcps)}），建議於 T3 停用改按需載入"
+            if enabled_heavy_mcps else f"；T3 啟用 MCP {len(enabled_t3_mcp_names)} 個"
+        )
+        ag_detail = (
+            f"估算 ~{ag_total:,} tok（規則 {g_rb:,} B / ~{g_rtok:,} tok；"
+            f"開場 Skills {g_ok_n + g_ext_n + max_inst_ext_n} 個［內建 {g_ok_n}、外部 {g_ext_n + max_inst_ext_n}］"
+            f"{g_sb + max_inst_ext_b:,} B / ~{g_stok + max_inst_ext_tok:,} tok{heavy_note}）"
+        )
+        out.append(row("開局預算審計", "Antigravity", "真實開局常駐總量", WARN if enabled_heavy_mcps else OK, ag_detail))
+
+    # 4. 殭屍／孤兒帳號殘留與廢棄 .claude/worktrees 磁碟膨脹檢查
+    bloat_notes: list[str] = []
+    if t3_doc:
+        live_insts = t3_doc.get("providerInstances") if isinstance(t3_doc.get("providerInstances"), dict) else {}
+        prefs = t3_doc.get("providerModelPreferences") if isinstance(t3_doc.get("providerModelPreferences"), dict) else {}
+        orphan_prefs = sorted(k for k in prefs if k not in live_insts)
+        if orphan_prefs:
+            bloat_notes.append(f"T3 settings.json providerModelPreferences 殘留已刪除實例鍵：{'、'.join(orphan_prefs[:4])}")
+        favs = t3_doc.get("favorites") if isinstance(t3_doc.get("favorites"), list) else []
+        orphan_favs = sorted({
+            str(f.get("providerInstanceId") or f.get("provider") or "")
+            for f in favs if isinstance(f, dict)
+            and (f.get("providerInstanceId") or f.get("provider"))
+            and str(f.get("providerInstanceId") or f.get("provider")) not in live_insts
+        })
+        if orphan_favs:
+            bloat_notes.append(f"T3 settings.json favorites 殘留已刪除實例鍵：{'、'.join(orphan_favs[:4])}")
+        pool_f = env.state / "dispatch" / "pool-state.json"
+        if pool_f.is_file():
+            try:
+                pdoc = json.loads(pool_f.read_text("utf-8-sig", errors="replace"))
+                paccts = pdoc.get("accounts") if isinstance(pdoc, dict) and isinstance(pdoc.get("accounts"), dict) else {}
+                orphan_pool = sorted(k for k in paccts if k not in live_insts and k != "claudeAgent")
+                if orphan_pool:
+                    bloat_notes.append(f"pool-state.json 殘留已不在 T3 之實例：{'、'.join(orphan_pool[:4])}")
+            except (OSError, ValueError):
+                pass
+        try:
+            import accounts as _acc_mod
+            import dispatch as _disp_mod
+            pname, pfolder = profiles.resolve(real_repo / "data", env.state)
+            mine_d = _disp_mod.personal(pfolder)
+            if mine_d:
+                reg_rows = _acc_mod.registry(live_insts, mine_d, _acc_mod.load_terms(real_repo / "data"))
+                bad_insts = [
+                    r["id"] for r in reg_rows
+                    if r["registered"] and (r["in_t3"] is False and r["id"] != "claudeAgent" or any("訂閱已到期" in p for p in r["problems"]))
+                ]
+                if bad_insts:
+                    bloat_notes.append(f"profile({pname})/dispatch.md 含已過期或不在 T3 之殭屍實例：{'、'.join(bad_insts[:4])}")
+        except Exception:
+            pass
+
+    claude_wt_dir = real_repo / ".claude" / "worktrees"
+    if claude_wt_dir.is_dir():
+        wt_subs = [p for p in sorted(claude_wt_dir.iterdir()) if p.is_dir()]
+        if wt_subs:
+            bloat_notes.append(f"{claude_wt_dir} 殘留 {len(wt_subs)} 個廢棄 Claude worktree 子目錄，建議備份後用 git worktree prune 清理")
+
+    if bloat_notes:
+        out.append(row("開局預算審計", "", "孤兒帳號與廢棄 worktree", WARN, "；".join(bloat_notes)))
+    else:
+        out.append(row("開局預算審計", "", "孤兒帳號與廢棄 worktree", OK, "無過期孤兒帳號殘留，亦無廢棄 .claude/worktrees 堆積"))
+    return out
+
+
 def preflight(run=subprocess.run) -> list[dict]:
     script = Path(__file__).with_name("preflight.ps1")
     shell = shutil.which("pwsh") or shutil.which("powershell")
@@ -1157,6 +1448,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows = []
     rows += check_current_clone(env)
     rows += check_rules(env, agents, claude_dirs, codex_dirs)
+    rows += check_project_bridges(env)
     rows += check_skills(env, agents, claude_dirs, codex_dirs)
     rows += check_permissions_and_hooks(env, agents, claude_dirs, codex_dirs)
     rows += check_t3_health(env.home, agents, environ)
@@ -1166,6 +1458,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_t3_privacy(env.home)
     rows += check_hook_e2e_and_python(env, sync.ROOT)
     rows += check_repo_invariants(sync.resolve_real_repo(env.repo, env.state))
+    rows += check_startup_token_audit(env, agents, claude_dirs, codex_dirs, environ)
     rows += check_tripwire_stats(env.state)
     rows += check_warroom(env.state, env=env, claude_dirs=claude_dirs)
     rows += state_rows
@@ -1479,6 +1772,24 @@ def selftest() -> int:
               and w_ok[0]["status"] == OK and w_ok[1]["status"] == OK
               and w_drift[1]["status"] == WARN and "掉 pin" in w_drift[1]["detail"]
               and w_v1[1]["status"] == WARN and w_list[1]["status"] == WARN and "結構錯誤" in w_list[1]["detail"])
+
+        # Wave 1 B1：全機三家真實開局 Token 審計（重型 Eager MCP rea、孤兒帳號鍵與廢棄 .claude/worktrees 告警）
+        t3s.write_text(json.dumps({
+            "providerInstances": {"antigravity": {"driver": "antigravity"}},
+            "providerModelPreferences": {"claudeAgent_gone_old": {"claude-opus-5-5": True}},
+            "mcpServers": {"rea": {"enabled": True, "command": "node", "args": ["rea.mjs", "mcp"]}},
+        }), encoding="utf-8")
+        (repo / ".claude" / "worktrees" / "stale-wt-1").mkdir(parents=True)
+        audit_rows = check_startup_token_audit(
+            env, ["claude-code", "codex", "antigravity"], [home / ".claude"], [home / ".codex"], {}
+        )
+        ag_audit = next(r for r in audit_rows if r["agent"] == "Antigravity")
+        bloat_audit = next(r for r in audit_rows if r["item"] == "孤兒帳號與廢棄 worktree")
+        check("三家真實開局 Token 審計：抓出重型 Eager MCP（rea）、孤兒偏好鍵與廢棄 .claude/worktrees 並判 WARN",
+              ag_audit["status"] == WARN and "rea" in ag_audit["detail"]
+              and bloat_audit["status"] == WARN
+              and "claudeAgent_gone_old" in bloat_audit["detail"]
+              and "worktrees" in bloat_audit["detail"])
 
     failed = [n for n, ok in checks if not ok]
     for name, ok in checks:

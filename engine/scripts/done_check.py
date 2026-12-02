@@ -683,6 +683,26 @@ def _done_written(raw: str, cwd: str, since: float | None) -> bool:
         return False
 
 
+def _test_tamper_hints(cwd: str, only_files: set[str] | None) -> list[tuple[str, str]]:
+    """呼叫 wiring_audit.scan_test_tampering_ast 檢查既有測試考卷斷言是否遭刪減或竄改（僅寫入 hints，不改動 12-11 主判定契約）。"""
+    if only_files is not None and len(only_files) == 0:
+        return []
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import wiring_audit
+        hits = wiring_audit.scan_test_tampering_ast(Path(cwd), only_files=only_files)
+    except Exception:
+        return []
+    if not hits:
+        return []
+    first = hits[0]
+    return [(
+        "test-protection",
+        f"偵測到既有測試考卷斷言變動 {len(hits)} 處（首處 {first['file']}::{first['test']}）："
+        "請確認未為湊綠燈刪減或放寬斷言；若屬合法規格退役請於 commit 寫明 `tests-removed: <理由>`",
+    )]
+
+
 def check(
     message: str,
     cwd: str | None = None,
@@ -791,6 +811,8 @@ def check(
                 "no-runtime-proof",
                 "這一回合修改了程式、前端或腳本，但完工回執只有靜態或離線單元測試，缺少「實跑觀察／整合／端到端／瀏覽器」驗證證據（防假完工閘門）",
             ))
+    if r.triggered and cwd:
+        r.hints += _test_tamper_hints(str(base), scope_files)
     if r.label and cwd:
         r.problems += git_problems(
             str(base),
@@ -1246,9 +1268,10 @@ def selftest() -> int:
         ok("git add *.done 等非寫檔指令不誤判為寫入 .done（修誤擋根因 A）",
            done_in_cmd('git add -- "OmniKit/reports/a.md.done" && git commit -m "docs"') == []
            and done_in_cmd('ls -la out/a.done; cat out/a.done') == [])
-        dirty_runner = lambda a: (0, "true\n") if tuple(a) == ("rev-parse", "--is-inside-work-tree") else (
-            (0, " M other_file.py\n") if tuple(a) == ("status", "--porcelain") else (1, "")
-        )
+        def dirty_runner(a):
+            return (0, "true\n") if tuple(a) == ("rev-parse", "--is-inside-work-tree") else (
+                (0, " M other_file.py\n") if tuple(a) == ("status", "--porcelain") else (1, "")
+            )
         ok("唯讀對話（session_scoped 且未寫過 repo 檔）不連坐別人的 git-dirty（修誤擋根因 B）",
            not rules(check(RECEIPT_OK, cwd=tmp, runner=dirty_runner, touched_files=set(), session_scoped=True, session_committed=False))
            and "git-dirty" in rules(check(RECEIPT_OK, cwd=tmp, runner=dirty_runner, touched_files={"other_file.py"}, session_scoped=True)))

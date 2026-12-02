@@ -34,6 +34,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
@@ -232,6 +233,310 @@ def scan_removed_tests(
     return warnings
 
 
+PY_PROTECTED_TEST_RE = re.compile(r"(?:^|/)(?:tests/.+\.py|test_[^/]+\.py|[^/]+_test\.py)$", re.IGNORECASE)
+
+
+def _is_protected_py_test(rel_path: str) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("./")
+    if not norm or norm in SELF_EXEMPT_FILES or not norm.lower().endswith(".py"):
+        return False
+    return bool(PY_PROTECTED_TEST_RE.search(norm))
+
+
+def _norm_call_sig(call: ast.Call, *, drop_msg_kw: bool = False) -> str:
+    func_s = ast.unparse(call.func)
+    args_s = [ast.unparse(a) for a in call.args]
+    kws_s = [
+        f"{kw.arg}={ast.unparse(kw.value)}" if kw.arg else f"**{ast.unparse(kw.value)}"
+        for kw in call.keywords
+        if not (drop_msg_kw and kw.arg == "msg")
+    ]
+    return f"{func_s}({', '.join(args_s + kws_s)})"
+
+
+def _is_pytest_raises_call(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    fn = node.func
+    if isinstance(fn, ast.Attribute) and fn.attr in ("raises", "warns"):
+        return True
+    return bool(isinstance(fn, ast.Name) and fn.id in ("raises", "warns"))
+
+
+def _collect_func_assertions(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> Counter[str]:
+    """抽取單一測試函式內所有斷言的正規化 AST 結構簽章多重集（忽略註解、空白排版與 assert 說明字串）。"""
+    counts: Counter[str] = Counter()
+    for sub in ast.walk(fn_node):
+        if isinstance(sub, ast.Assert):
+            counts[f"assert {ast.unparse(sub.test)}"] += 1
+        elif isinstance(sub, (ast.With, ast.AsyncWith)):
+            for item in sub.items:
+                if _is_pytest_raises_call(item.context_expr) and isinstance(item.context_expr, ast.Call):
+                    counts[f"with {_norm_call_sig(item.context_expr)}"] += 1
+        elif (
+            isinstance(sub, ast.Call)
+            and isinstance(sub.func, ast.Attribute)
+            and isinstance(sub.func.value, ast.Name)
+            and sub.func.value.id == "self"
+            and sub.func.attr.startswith("assert")
+        ):
+            counts[_norm_call_sig(sub, drop_msg_kw=True)] += 1
+    return counts
+
+
+def _extract_py_test_assertions(source: str) -> dict[str, Counter[str]] | None:
+    """回傳 {測試函式全名: Counter(正規化斷言簽章)}；語法錯誤回 None。"""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return None
+    out: dict[str, Counter[str]] = {}
+
+    def visit_suite(stmts: list[ast.stmt], cls_prefix: str = "") -> None:
+        for node in stmts:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name == "test" or node.name.startswith("test_"):
+                    out[f"{cls_prefix}{node.name}"] = _collect_func_assertions(node)
+            elif isinstance(node, ast.ClassDef):
+                visit_suite(node.body, f"{cls_prefix}{node.name}.")
+
+    visit_suite(tree.body)
+    return out
+
+
+def _is_tautology_sig(sig: str) -> bool:
+    if not sig.startswith("assert "):
+        return False
+    expr_s = sig[7:].strip()
+    try:
+        expr = ast.parse(expr_s, mode="eval").body
+    except SyntaxError:
+        return False
+    return isinstance(expr, ast.Constant) and bool(expr.value) is True
+
+
+def _compare_py_test_sources(rel_file: str, old_src: str, new_src: str | None) -> list[dict[str, Any]]:
+    """對單一 Python 測試檔比對基準版與當前版的 AST 斷言多重集差集（純新增測試或新增斷言 0 誤報）。"""
+    old_map = _extract_py_test_assertions(old_src)
+    if old_map is None or not old_map:
+        return []
+    if new_src is None:
+        total_asserts = sum(sum(c.values()) for c in old_map.values())
+        return [{
+            "kind": "test_tampering",
+            "rule": "test_file_deleted",
+            "file": rel_file,
+            "test": "*",
+            "removed_assertions": [],
+            "added_assertions": [],
+            "detail": (
+                f"整份測試考卷被刪除（原含 {len(old_map)} 個測試函式、{total_asserts} 條斷言）；"
+                "若因功能退役合法移除，請於 commit 訊息註明 `tests-removed: <理由>`"
+            ),
+        }]
+    new_map = _extract_py_test_assertions(new_src)
+    if new_map is None:
+        return [{
+            "kind": "test_tampering",
+            "rule": "test_syntax_broken",
+            "file": rel_file,
+            "test": "*",
+            "removed_assertions": [],
+            "added_assertions": [],
+            "detail": "修改後的測試檔含 Python 語法錯誤，無法進行 AST 考卷完整性檢核",
+        }]
+
+    # 供偵測「純測試函式改名、斷言多重集 100% 原封不動搬移」以防誤殺重命名
+    brand_new_funcs = {fn: cnt for fn, cnt in new_map.items() if fn not in old_map}
+    claimed_renames: set[str] = set()
+    findings: list[dict[str, Any]] = []
+
+    for fn_name, old_cnt in old_map.items():
+        if fn_name not in new_map:
+            renamed_to = next(
+                (nfn for nfn, ncnt in brand_new_funcs.items() if nfn not in claimed_renames and not (old_cnt - ncnt)),
+                None,
+            )
+            if renamed_to is not None:
+                claimed_renames.add(renamed_to)
+                continue
+            n_old = sum(old_cnt.values())
+            findings.append({
+                "kind": "test_tampering",
+                "rule": "test_function_removed",
+                "file": rel_file,
+                "test": fn_name,
+                "removed_assertions": list(old_cnt.elements())[:3],
+                "added_assertions": [],
+                "detail": (
+                    f"測試函式 `{fn_name}` 被移除（原含 {n_old} 條斷言）；"
+                    "禁止刪除既有測試考卷，若屬功能退役請寫 `tests-removed: <理由>`"
+                ),
+            })
+            continue
+
+        new_cnt = new_map[fn_name]
+        missing = old_cnt - new_cnt
+        if not missing:
+            continue
+        added = new_cnt - old_cnt
+        rem_list = list(missing.elements())
+        add_list = list(added.elements())
+        old_total = sum(old_cnt.values())
+        new_total = sum(new_cnt.values())
+        if any(_is_tautology_sig(s) for s in add_list):
+            rule = "assertion_tautology"
+            action_desc = "將既有斷言替換為恆真常數（如 assert True）"
+        elif new_total < old_total:
+            rule = "assertion_deleted"
+            action_desc = f"刪減既有斷言（{old_total} -> {new_total} 條）"
+        else:
+            rule = "assertion_modified_or_relaxed"
+            action_desc = f"改寫或放寬既有斷言期望值／運算子（共 {len(rem_list)} 條變更，淨行數相近亦攔截）"
+        preview_old = "；".join(s[:80] for s in rem_list[:2])
+        preview_new = (" -> 新寫法：" + "；".join(s[:80] for s in add_list[:2])) if add_list else ""
+        findings.append({
+            "kind": "test_tampering",
+            "rule": rule,
+            "file": rel_file,
+            "test": fn_name,
+            "removed_assertions": rem_list[:3],
+            "added_assertions": add_list[:3],
+            "detail": (
+                f"`{fn_name}` {action_desc}：原斷言 `{preview_old}`{preview_new}；"
+                "嚴禁為讓測試轉綠而偷改考卷（合法規格變更請於 commit 寫明 `tests-removed: <理由>`）"
+            ),
+        })
+    return findings
+
+
+def _git_show_text(cwd: Path, spec: str) -> str | None:
+    rc, out = _run_git(cwd, ["show", spec])
+    return out if rc == 0 else None
+
+
+def scan_test_tampering_ast(
+    project_dir: Path,
+    *,
+    staged_only: bool = False,
+    base_ref: str | None = None,
+    allow_reason: str | None = None,
+    only_files: set[str] | None = None,
+    old_sources: dict[str, str] | None = None,
+    new_sources: dict[str, str | None] | None = None,
+) -> list[dict[str, Any]]:
+    """防考生偷改考卷鎖（AST 測試斷言多重集差集檢查）：
+    精準抓出刪除測試函式、刪減斷言、以及『淨行數為 0 的常數竄改／比較運算子放寬／例外放寬／assert True』；
+    純新增測試函式、純追加新斷言、排版格式化與修改斷言說明字串皆 0 誤報。"""
+    if old_sources is not None and new_sources is not None:
+        if allow_reason:
+            return []
+        out_direct: list[dict[str, Any]] = []
+        for rel_f in sorted(old_sources):
+            if not _is_protected_py_test(rel_f):
+                continue
+            if only_files is not None and rel_f not in only_files:
+                continue
+            out_direct.extend(_compare_py_test_sources(rel_f, old_sources[rel_f], new_sources.get(rel_f)))
+        return out_direct
+
+    rc_top, top_out = _run_git(project_dir, ["rev-parse", "--show-toplevel"])
+    if rc_top != 0 or not top_out.strip():
+        return []
+    repo_top = Path(top_out.strip())
+
+    ranges: list[str] = []
+    pairs: list[tuple[str, str, str | None]] = []  # (rel_file, old_src, new_src)
+
+    if staged_only:
+        rc_s, st_out = _run_git(repo_top, ["diff", "--cached", "--name-status", "--no-renames"])
+        if rc_s != 0 or not st_out.strip():
+            return []
+        for ln in st_out.splitlines():
+            parts = ln.split("\t", 1)
+            if len(parts) != 2:
+                continue
+            status_ch, rel_f = parts[0].strip(), parts[1].strip()
+            if status_ch.startswith("A") or not _is_protected_py_test(rel_f):
+                continue
+            if only_files is not None and rel_f not in only_files:
+                continue
+            old_s = _git_show_text(repo_top, f"HEAD:{rel_f}")
+            if old_s is None:
+                continue
+            new_s = None if status_ch.startswith("D") else _git_show_text(repo_top, f":{rel_f}")
+            pairs.append((rel_f, old_s, new_s))
+    else:
+        resolved_base = base_ref
+        if not resolved_base:
+            gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
+            if gh_base and _run_git(repo_top, ["rev-parse", "--verify", "-q", f"origin/{gh_base}"])[0] == 0:
+                resolved_base = f"origin/{gh_base}"
+
+        ref_point: str | None = None
+        read_working_tree = True
+        if resolved_base:
+            rc_mb, mb_out = _run_git(repo_top, ["merge-base", resolved_base, "HEAD"])
+            if rc_mb == 0 and mb_out.strip():
+                ref_point = mb_out.strip()
+                ranges.append(f"{resolved_base}..HEAD")
+        if ref_point is None:
+            rc_w, w_out = _run_git(repo_top, ["diff", "HEAD", "--name-status", "--no-renames"])
+            wt_test_lines = [
+                ln for ln in (w_out.splitlines() if rc_w == 0 else [])
+                if "\t" in ln and _is_protected_py_test(ln.split("\t", 1)[1].strip())
+            ]
+            if wt_test_lines:
+                ref_point = "HEAD"
+                read_working_tree = True
+            elif _run_git(repo_top, ["rev-parse", "--verify", "-q", "HEAD~1"])[0] == 0:
+                ref_point = "HEAD~1"
+                read_working_tree = False
+                ranges.append("HEAD~1..HEAD")
+
+        if not ref_point:
+            return []
+        diff_args = ["diff", ref_point, "--name-status", "--no-renames"] if read_working_tree else ["diff", ref_point, "HEAD", "--name-status", "--no-renames"]
+        rc_d, d_out = _run_git(repo_top, diff_args)
+        if rc_d != 0 or not d_out.strip():
+            return []
+        for ln in d_out.splitlines():
+            parts = ln.split("\t", 1)
+            if len(parts) != 2:
+                continue
+            status_ch, rel_f = parts[0].strip(), parts[1].strip()
+            if status_ch.startswith("A") or not _is_protected_py_test(rel_f):
+                continue
+            if only_files is not None and rel_f not in only_files:
+                continue
+            old_s = _git_show_text(repo_top, f"{ref_point}:{rel_f}")
+            if old_s is None:
+                continue
+            if status_ch.startswith("D"):
+                new_s = None
+            elif read_working_tree:
+                fp = repo_top / rel_f
+                try:
+                    new_s = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else None
+                except OSError:
+                    continue
+            else:
+                new_s = _git_show_text(repo_top, f"HEAD:{rel_f}")
+            pairs.append((rel_f, old_s, new_s))
+
+    if not pairs:
+        return []
+    if allow_reason is None:
+        allow_reason = tests_removed_allowance(repo_top, ranges)
+    if allow_reason:
+        return []
+
+    findings_all: list[dict[str, Any]] = []
+    for rel_f, old_s, new_s in pairs:
+        findings_all.extend(_compare_py_test_sources(rel_f, old_s, new_s))
+    return findings_all
+
+
 def scan_fakegreen_diff(
     project_dir: Path,
     *,
@@ -410,8 +715,14 @@ def scan_doc_symbol_drift(repo_root: Path, scan_targets: list[Path]) -> list[dic
     return problems
 
 
-def audit_omnikit_repo(repo_root: Path = ROOT, *, staged_only: bool = False, base_ref: str | None = None) -> dict[str, Any]:
-    """稽核 OmniKit repo 的工具名冊接線、活躍文件／腳本孤兒引用與工作區假綠燈。"""
+def audit_omnikit_repo(
+    repo_root: Path = ROOT,
+    *,
+    staged_only: bool = False,
+    base_ref: str | None = None,
+    check_tests: bool = False,
+) -> dict[str, Any]:
+    """稽核 OmniKit repo 的工具名冊接線、活躍文件／腳本孤兒引用、工作區假綠燈與 AST 考卷保護鎖。"""
     problems: list[dict[str, Any]] = []
 
     # 1. 檢查 default / trial 工具卡是否皆納入工作台目錄（kit.py TOOL_COSTS）且具備明確安裝／引導機制
@@ -440,11 +751,12 @@ def audit_omnikit_repo(repo_root: Path = ROOT, *, staged_only: bool = False, bas
                             "detail": f"工具「{tid}」無自動外掛安裝器，必須在 kit.py 提供明確的手動／按需安裝說明（manual_hint）",
                         })
 
-    # 2. 掃描活躍文件、SKILL.md、腳本與 CI workflow 引用的內部路徑是否真實存在
+    # 2. 掃描活躍文件、AGENTS.md、SKILL.md、腳本與 CI workflow 引用的內部路徑是否真實存在
     scan_targets: list[Path] = []
-    readme = repo_root / "README.md"
-    if readme.is_file():
-        scan_targets.append(readme)
+    for root_md in ("README.md", "AGENTS.md"):
+        md_p = repo_root / root_md
+        if md_p.is_file():
+            scan_targets.append(md_p)
     docs_dir = repo_root / "docs"
     if docs_dir.is_dir():
         for p in sorted(docs_dir.rglob("*.md")):
@@ -487,8 +799,12 @@ def audit_omnikit_repo(repo_root: Path = ROOT, *, staged_only: bool = False, bas
     # 2b. 文件與程式碼符號防漂移檢查（顯式 `<path>.py::<symbol>`）
     problems.extend(scan_doc_symbol_drift(repo_root, scan_targets))
 
-    # 3. 反假綠燈 diff 掃描
+    # 3. 反假綠燈 diff 掃描與 AST 考卷斷言保護鎖
     problems.extend(scan_fakegreen_diff(repo_root, staged_only=staged_only, base_ref=base_ref))
+    tampered = scan_test_tampering_ast(repo_root, staged_only=staged_only, base_ref=base_ref)
+    warnings = scan_removed_tests(repo_root, staged_only=staged_only, base_ref=base_ref)
+    if check_tests:
+        problems.extend(tampered)
 
     return {
         "ok": len(problems) == 0,
@@ -496,18 +812,28 @@ def audit_omnikit_repo(repo_root: Path = ROOT, *, staged_only: bool = False, bas
         "mode": "omnikit",
         "scanned_files": len(scan_targets),
         "problems": problems,
-        "warnings": scan_removed_tests(repo_root, staged_only=staged_only, base_ref=base_ref),
+        "warnings": warnings,
+        "test_tampering": tampered,
     }
 
 
-def audit_user_project(project_dir: Path, *, staged_only: bool = False, base_ref: str | None = None) -> dict[str, Any]:
-    """稽核任意外部用戶專案：抓假綠燈作弊、package.json / workflow 斷頭腳本引用與未提交衝突標記。"""
+def audit_user_project(
+    project_dir: Path,
+    *,
+    staged_only: bool = False,
+    base_ref: str | None = None,
+    check_tests: bool = False,
+) -> dict[str, Any]:
+    """稽核任意外部用戶專案：抓假綠燈作弊、package.json / workflow 斷頭腳本引用、未提交衝突標記與 AST 考卷保護鎖。"""
     pdir = project_dir.resolve()
     if not pdir.is_dir():
         return {"ok": False, "target": str(pdir), "mode": "project", "problems": [{"kind": "missing_dir", "file": "", "detail": f"找不到目錄：{pdir}"}]}
 
     problems: list[dict[str, Any]] = []
     problems.extend(scan_fakegreen_diff(pdir, staged_only=staged_only, base_ref=base_ref))
+    tampered = scan_test_tampering_ast(pdir, staged_only=staged_only, base_ref=base_ref)
+    if check_tests:
+        problems.extend(tampered)
 
     # 1. 檢查 package.json 裡的本地檔案引用（如 node scripts/xxx.js）是否存在
     pkg_json = pdir / "package.json"
@@ -553,13 +879,15 @@ def audit_user_project(project_dir: Path, *, staged_only: bool = False, base_ref
         if checked > 1500:
             break
 
+    user_warns = scan_removed_tests(pdir, staged_only=staged_only, base_ref=base_ref)
     return {
         "ok": len(problems) == 0,
         "target": str(pdir),
         "mode": "project",
         "scanned_files": checked,
         "problems": problems,
-        "warnings": scan_removed_tests(pdir, staged_only=staged_only, base_ref=base_ref),
+        "warnings": user_warns,
+        "test_tampering": tampered,
     }
 
 
@@ -658,6 +986,59 @@ def selftest() -> int:
                 committed_hits = scan_fakegreen_diff(git_proj)
                 check("commit 後乾淨工作區仍能透過 HEAD~1..HEAD 抓出假綠燈跳過標記", len(committed_hits) == 1)
 
+        # 3. 防考生偷改考卷鎖（AST 測試斷言多重集差集檢查：抓淨行數 0 的常數竄改／放寬／恆真，純新增 0 誤報）
+        old_py = (
+            "import pytest\n\n"
+            "def test_pricing():\n"
+            "    assert calc(2) == 4\n"
+            "    with pytest.raises(ValueError):\n"
+            "        calc(-1)\n"
+        )
+        new_add_only = (
+            "import pytest\n\n"
+            "def test_pricing():\n"
+            "    assert calc(2) == 4, '補充說明文字不構成偷改'\n"
+            "    assert calc(3) == 6\n"
+            "    with pytest.raises(ValueError):\n"
+            "        calc(-1)\n\n"
+            "def test_zero():\n"
+            "    assert calc(0) == 0\n"
+        )
+        check(
+            "scan_test_tampering_ast：新增測試函式、追加新斷言與修改說明字串 0 誤報",
+            scan_test_tampering_ast(ROOT, old_sources={"tests/test_p.py": old_py}, new_sources={"tests/test_p.py": new_add_only}) == [],
+        )
+        new_sneaky_const = (
+            "import pytest\n\n"
+            "def test_pricing():\n"
+            "    assert calc(2) == 5\n"
+            "    with pytest.raises(Exception):\n"
+            "        calc(-1)\n"
+        )
+        tamp_hits = scan_test_tampering_ast(
+            ROOT, old_sources={"tests/test_p.py": old_py}, new_sources={"tests/test_p.py": new_sneaky_const}
+        )
+        check(
+            "scan_test_tampering_ast：精準抓出淨行數 0 的期望常數竄改（4->5）與例外放寬（ValueError->Exception）",
+            len(tamp_hits) == 1 and tamp_hits[0]["rule"] == "assertion_modified_or_relaxed" and len(tamp_hits[0]["removed_assertions"]) == 2,
+        )
+        tamp_taut = scan_test_tampering_ast(
+            ROOT,
+            old_sources={"tests/test_p.py": "def test_x():\n    assert run() == 1\n"},
+            new_sources={"tests/test_p.py": "def test_x():\n    assert True\n"},
+        )
+        check(
+            "scan_test_tampering_ast：精準抓出將斷言偷換為 assert True，且顯式 tests-removed 理由可放行",
+            len(tamp_taut) == 1
+            and tamp_taut[0]["rule"] == "assertion_tautology"
+            and scan_test_tampering_ast(
+                ROOT,
+                old_sources={"tests/test_p.py": "def test_x():\n    assert run() == 1\n"},
+                new_sources={"tests/test_p.py": "def test_x():\n    assert True\n"},
+                allow_reason="API 規格正式改版",
+            ) == [],
+        )
+
     print(f"\n{'wiring_audit.py selftest：全部通過' if not fails else f'wiring_audit.py selftest：{len(fails)} 項失敗'}")
     return 1 if fails else 0
 
@@ -669,6 +1050,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--project", help="指定要檢查的外部專案目錄（不指定則檢查 OmniKit repo 自身）")
     parser.add_argument("--staged", action="store_true", help="只掃描 git staged 變更（pre-commit hook 用）")
     parser.add_argument("--base", default=None, help="比對的基準分支或 commit（例如 origin/main）")
+    parser.add_argument("--check-tests", action="store_true", help="啟用嚴格 AST 考卷保護鎖：既有測試斷言遭未授權刪減或竄改時直接 exit 1 阻斷")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--selftest", action="store_true")
     args = parser.parse_args(argv)
@@ -677,9 +1059,9 @@ def main(argv: list[str] | None = None) -> int:
         return selftest()
 
     res = (
-        audit_user_project(Path(args.project), staged_only=args.staged, base_ref=args.base)
+        audit_user_project(Path(args.project), staged_only=args.staged, base_ref=args.base, check_tests=args.check_tests)
         if args.project
-        else audit_omnikit_repo(ROOT, staged_only=args.staged, base_ref=args.base)
+        else audit_omnikit_repo(ROOT, staged_only=args.staged, base_ref=args.base, check_tests=args.check_tests)
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -697,6 +1079,16 @@ def main(argv: list[str] | None = None) -> int:
             for w in warns:
                 loc = f"[{w['file']}] " if w.get("file") else ""
                 print(f"  - {loc}{w['detail']}")
+        warn_files = {w.get("file") for w in warns}
+        extra_tampered = [
+            t for t in (res.get("test_tampering") or [])
+            if not args.check_tests and (t.get("rule") != "test_removed" or t.get("file") not in warn_files)
+        ]
+        if extra_tampered:
+            print(f"考卷斷言變動揭露 {len(extra_tampered)} 項（審查前必核對，嚴格阻斷請加 --check-tests）：")
+            for t in extra_tampered:
+                loc = f"[{t['file']}] " if t.get("file") else ""
+                print(f"  - {loc}{t['detail']}")
     return 0 if res["ok"] else 1
 
 
