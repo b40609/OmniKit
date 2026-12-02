@@ -11,7 +11,7 @@
 
 ## 裝好之後會有什麼
 
-安裝完成後會自動開啟**本機網頁控制面板**（`http://127.0.0.1:3780/`，包含首頁開箱精靈、專案 `NOW.md` 狀態板、精選工作台商店、Agent 健康檢查與額度、偏好設定五個分頁），同時為你電腦上的 Agent 接上安全底線與防假完工護欄、七個核心 skill（`omnikit-setup`、`omnikit-verify`、`omnikit-handoff`、`omnikit-dispatch`、`omnikit-research`、`omnikit-capabilities`、`omnikit-eval`，搭配唯一的 `/ok` 簡短總入口）、按需讀取的行動端前端底線 skill（`omnikit-mobile-web`），以及免金鑰精選工作台套件。**已經開著的對話不會重讀規則，新開的對話立即生效。**
+安裝完成後會自動開啟**本機網頁控制面板**（獨立面板預設在 `http://127.0.0.1:3780/`，包含首頁開箱精靈、專案 `NOW.md` 狀態板、精選工作台商店、Agent 健康檢查與額度、偏好設定五個分頁；若搭配 DeskCat，整合桌面與手機指揮台入口在 `http://127.0.0.1:8765/cockpit.html`），同時為你電腦上的 Agent 接上安全底線與防假完工護欄、12 個內建 skill（9 個常駐／按需 skill：`omnikit-setup`、`omnikit-verify`、`omnikit-handoff`、`omnikit-dispatch`、`omnikit-research`、`omnikit-capabilities`、`omnikit-eval`、`omnikit-watch`、`omnikit-mobile-web`，加上 3 個零常駐描述的純手動斜線入口：`/ok`、`/omnikit-mem`、`/ambitious`），以及免金鑰精選工作台套件。**已經開著的對話不會重讀規則，新開的對話立即生效。**
 
 - **最省事的設定方式**：直接在瀏覽器的控制面板首頁勾選目標套餐、AI 工作習慣（全部 9 項自由複選，預設開啟防假完工）與精選套件，按「一鍵套用」即可寫入單一事實來源 `~/.omnikit/kit.yaml` 並同步到所有已安裝的 Agent。若還沒有任何專案，也能在面板裡一鍵建立第一個專案與 3 句破冰提示詞，完全免建 GitHub 帳號即可使用本機 `NOW.md` 狀態板。
 - **對話內指令**：關閉面板後，隨時可在對話輸入 `/ok 面板`（或在任意目錄執行 `uv run ~/.omnikit/current/scripts/cockpit.py open`）重新打開；功能做完準備收尾前，輸入 `/ok 驗收` 執行防假完工真機與真瀏覽器檢查。
@@ -45,7 +45,7 @@ OmniKit 規則版本與 profile 是什麼？
 | 項目 | 會有什麼不同 | 三個 agent 的差別 |
 |---|---|---|
 | 規則（`data/rules/baseline.md` + `data/rules/dispatch.md` + profile 的 `AGENTS.md`） | 安全底線與分派原則所有人都一樣；回覆用什麼語言、寫多詳細、哪些事可以直接做，照你選的 profile。`default` 是繁體中文、下載安裝前先問。完整分派政策在 `dispatch-policy.md`、個人帳號對應在 `dispatch.md`、行動端前端底線在 `omnikit-mobile-web` skill，都不常駐載入，需要時才讀 | Claude Code 直接 import 來源檔，改完開新 session 就生效；Codex 讀合併後的 `~/.codex/AGENTS.md` 受管區塊（<= 32 KiB）；Antigravity 拆成 `~/.gemini/AGENTS.md`（共用層）與 `~/.gemini/GEMINI.md`（個人層），單檔限制 <= 24,000 bytes 避免靜默截斷。改了 profile 跑 `uv run engine/scripts/profiles.py` 重新接上（開發模式 `-Dev` 下 commit 時由 git hook 自動同步） |
-| `ok` 總入口 | 唯一簡短手動入口：不知用哪個就打 `/ok`（Codex 打 `$ok`），後面可直接講白話或選 1 到 5 號主選單（交接、調研、分派、設定、清點） | Claude Code 與 Antigravity 輸入 `/ok`（如 `/ok 交接`），Codex 輸入 `$ok` |
+| `ok` 總入口 | 唯一簡短手動入口：不知用哪個就打 `/ok`（Codex 打 `$ok`），後面可直接講白話或選 1 到 8 號主選單（面板、驗收、交接、調研、分派、設定、清點、破局） | Claude Code 與 Antigravity 輸入 `/ok`（如 `/ok 交接`），Codex 輸入 `$ok` |
 | `omnikit-setup` skill | 說「幫我設定 OmniKit」，agent 先掃描這台的環境，再問最多 6 題，產生你自己的 profile 並接上。見[建立自己的 profile](#建立自己的-profile) | 三邊說「幫我設定 OmniKit」都會觸發；要手動叫，Claude Code 輸入 `/omnikit-setup` 或 `/ok 設定`，Codex 輸入 `$omnikit-setup` 或 `$ok 設定` |
 | `omnikit-handoff` skill | 說「交接」，agent 把做到一半的工作 commit、push，寫一份交接檔到你的狀態 repo，再開新對話接著做；新對話說「讀 <交接檔路徑> 接著做」就照交接檔接手。狀態 repo 的位置寫在你的 profile，沒寫 agent 會先問 | 三邊說「交接」都會觸發；要手動叫，Claude Code 輸入 `/omnikit-handoff` 或 `/ok 交接`，Codex 輸入 `$omnikit-handoff` 或 `$ok 交接` |
 | `omnikit-dispatch` skill | 派子任務、開子對話時照分派政策選模型與思考程度，收完結果後記一行委派紀錄（存在這台，不上傳）；也能看 Sonnet 試行、GPT 影子試行與降檔閘的比較，以及本週 Claude／Codex 用量。見[子任務分派](dispatch.md) | 三邊說「委派紀錄」「分派統計」都會觸發；要手動叫，Claude Code 輸入 `/omnikit-dispatch` 或 `/ok 分派`，Codex 輸入 `$omnikit-dispatch` 或 `$ok 分派`。本週用量的快照只有 Claude Code 的狀態列存得到 |
@@ -93,19 +93,23 @@ uv run engine/scripts/profiles.py --migrate       # 舊版存在 repo 裡的 pro
 
 ### 簡短總入口（`/ok` / `$ok`）
 
-不想記完整 skill 名稱時，直接打唯一總入口 `/ok`（Claude Code、Antigravity）或 `$ok`（Codex），後面可以直接講白話，或留空列出 1 到 5 號主選單：
+不想記完整 skill 名稱時，直接打唯一總入口 `/ok`（Claude Code、Antigravity）或 `$ok`（Codex），後面可以直接講白話，或留空列出 1 到 8 號主選單：
 
 | 指令（Claude／Antigravity；Codex 改用 `$`） | 對應功能／skill |
 |---|---|
-| `/ok` | 列出主選單，回編號執行 |
-| `/ok 面板`（或 `/ok panel`） | 按需啟動並開啟本機網頁控制面板（`scripts/cockpit.py open`） |
+| `/ok` | 列出 1 到 8 號主選單，回編號執行 |
+| `/ok 面板`（或 `/ok panel`） | 按需啟動並開啟本機網頁控制面板（`scripts/cockpit.py open`，預設 `:3780`；搭配 DeskCat 時統一指揮台在 `:8765/cockpit.html`） |
 | `/ok 驗收`（或 `/ok verify`） | `omnikit-verify`（防假完工：掃描假綠燈與斷頭引用，真開服務與瀏覽器確認 0 錯誤） |
 | `/ok 交接`（或 `/ok handoff`） | `omnikit-handoff`（交接、接手與更新本機／遠端 `NOW.md`） |
 | `/ok 調研`（或 `/ok research`） | `omnikit-research`（多管道飽和式調研） |
 | `/ok 分派`（或 `/ok dispatch`） | `omnikit-dispatch`（子任務分派與委派紀錄） |
 | `/ok 設定`（或 `/ok setup`） | `omnikit-setup`（開啟控制面板或對話建立個人 profile） |
+| `/ok 清點`（或 `/ok capabilities`） | `omnikit-capabilities`（清點這台可用的 CLI、MCP 與本機端點） |
+| `/ok 破局`（或 `/ok ambitious`） | `ambitious`（深度破局與本質降熵瘦身） |
 | `/ok 評估`（或 `/ok eval`） | `omnikit-eval`（評估新工具；選不評估時不裝） |
 | `/ok <白話需求>` | 依語意對應最接近的一項，拿不準列主選單並提示 `/plan`、`/grill-me` |
+
+另提供純手動跨對話記憶入口 `/omnikit-mem`（Codex 用 `$omnikit-mem`，零常駐描述預算），用於手動查、寫、撤回專案定案與重建 FTS5 索引。
 
 ### 評估新工具
 
