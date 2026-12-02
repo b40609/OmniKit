@@ -46,6 +46,7 @@ T3 透過 Agent SDK 跑 Claude 時狀態列會不會執行，還沒實測（待�
   uv run engine/scripts/dispatch.py --selftest
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import math
@@ -57,6 +58,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from datetime import UTC, datetime, timezone
 from pathlib import Path
@@ -1375,6 +1377,8 @@ def make_record(pol, args, version, profile, project, now=None):
             allowed_tasks = list(tr.get("tasks") or [])
             if args.task not in allowed_tasks:
                 raise SystemExit(f"--trial {trial} 只收任務類型 {'、'.join(allowed_tasks)}：這筆是 {args.task}")
+            if not str(getattr(args, "work", None) or "").strip():
+                raise SystemExit(f"--trial {trial} 是按工作包配對的試行，必須指定非空 --work <工作包ID>")
         elif args.cls not in trial_classes(tr):
             raise SystemExit(f"--trial {trial} 只收 {'、'.join(trial_classes(tr))}：這筆是 {args.cls}")
     rf_raw = getattr(args, "review_findings", None)
@@ -1978,11 +1982,10 @@ def brief_block_trial_stats(name, tr, projected, pol=None):
     for p in tagged:
         arm_k = "control" if p.get("control") else "block"
         wid = sample_work_key(p)
-        if wid and wid in seen_work:
+        if not wid or wid in seen_work:
             dropped[arm_k] += 1
             continue
-        if wid:
-            seen_work.add(wid)
+        seen_work.add(wid)
         unique.append(p)
     reviews = linked_cross_reviews(projected, pol)
 
@@ -2868,20 +2871,76 @@ def test_tampering_alert_for(project_dir=None):
     )
 
 
-def count_work_reviews(pol, rows=(), pendings=(), work_id=None, *, project=None):
-    """計算同一 (project, work_id) 已完成或進行中的實質審查輪數：
-    排除撞額度、逾時或 skipped 等未產出審查結論的基礎設施失敗，避免冤枉扣減 3 輪配額。"""
-    if not work_id:
-        return 0
-    wkey = sample_work_key({"project": project, "work_id": work_id})
-    if not wkey:
-        return 0
-    cnt = 0
+UNSCOPED_REVIEW_WORK_ID = "__unscoped__"
+_BREAKER_LOCK = threading.Lock()
+_INFLIGHT_REVIEWS: dict[tuple[str, str], int] = {}
+_MEMORY_TRACKED_REVIEWS: dict[int, list[dict]] = {}
+
+
+@contextlib.contextmanager
+def _file_breaker_lock(state: Path):
+    """跨行程排他檔案鎖（保護 brief --track 審查輪次檢查與寫入 pending 的原子性）；唯讀虛擬路徑退回執行緒鎖。"""
+    lock_file = None
+    fh = None
+    try:
+        pdir = Path(state) / "dispatch"
+        pdir.mkdir(parents=True, exist_ok=True)
+        lock_file = pdir / ".breaker.lock"
+        fh = open(lock_file, "a+b")
+        fh.seek(0)
+        if fh.tell() == 0:
+            fh.write(b"0")
+            fh.flush()
+        fh.seek(0)
+        if os.name == "nt":
+            import msvcrt
+            for _ in range(200):
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.02)
+            else:
+                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+    except OSError:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.close()
+            fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            with contextlib.suppress(OSError):
+                fh.close()
+
+
+def _review_work_key(rec: dict, default_project: str | None = None) -> tuple[str, str]:
+    proj = str(rec.get("project") or default_project or "").strip() or "_default_proj"
+    wid = str(rec.get("work_id") or "").strip() or UNSCOPED_REVIEW_WORK_ID
+    return (proj, wid)
+
+
+def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -> dict[str, int]:
+    """彙總單一專案下各 work_id（未填者歸入 __unscoped__）已完成或進行中之實質審查輪數。"""
+    target_proj = str(project or "").strip() or "_default_proj"
+    counts: dict[str, int] = {}
     for raw in rows or ():
         if not isinstance(raw, dict):
             continue
         p = project_record(raw, pol=pol)
-        if sample_work_key(p) != wkey or p.get("origin", "field") != "field":
+        if p.get("origin", "field") != "field":
             continue
         if p.get("role") not in ("reviewer", "judge"):
             continue
@@ -2889,36 +2948,77 @@ def count_work_reviews(pol, rows=(), pendings=(), work_id=None, *, project=None)
             continue
         if p.get("infra_issue") is not None and p.get("subject_pass") is None and p.get("model_ok") is None:
             continue
-        cnt += 1
+        r_proj, r_wid = _review_work_key(p, default_project=target_proj)
+        if r_proj != target_proj:
+            continue
+        counts[r_wid] = counts.get(r_wid, 0) + 1
+    seen_bids: set[str] = set()
     for pd in pendings or ():
         if not isinstance(pd, dict):
             continue
-        if sample_work_key(pd) != wkey:
-            continue
+        bid = str(pd.get("brief_id") or "").strip()
+        if bid:
+            if bid in seen_bids:
+                continue
+            seen_bids.add(bid)
         if pd.get("role") in ("reviewer", "judge") or pd.get("target") == "review" or pd.get("task") == "verify":
-            cnt += 1
-    return cnt
+            r_proj, r_wid = _review_work_key(pd, default_project=target_proj)
+            if r_proj != target_proj:
+                continue
+            counts[r_wid] = counts.get(r_wid, 0) + 1
+    for (inf_proj, inf_wid), n_inf in _INFLIGHT_REVIEWS.items():
+        if inf_proj == target_proj and n_inf > 0:
+            counts[inf_wid] = counts.get(inf_wid, 0) + n_inf
+    return counts
+
+
+def count_work_reviews(pol, rows=(), pendings=(), work_id=None, *, project=None):
+    """計算同一 (project, work_id) 已完成或進行中的實質審查輪數：
+    排除撞額度、逾時或 skipped 等未產出審查結論的基礎設施失敗，避免冤枉扣減 3 輪配額。"""
+    eff_wid = str(work_id or "").strip() or UNSCOPED_REVIEW_WORK_ID
+    counts = _collect_project_review_counts(pol, rows, pendings, project=project)
+    return counts.get(eff_wid, 0)
 
 
 def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_class=None,
                                    work_id=None, project=None, force_reason=None):
-    """跨家審查硬上限斷路器（預設 3 輪）：第 4 次派發審查直接硬攔截停機交由使用者拍板。"""
+    """跨家審查硬上限斷路器（預設 3 輪）：第 4 次派發審查直接硬攔截停機交由使用者拍板；
+    同時封鎖『同專案已有工作包滿額時省略 --work 偷渡繞過』與未帶 --work 連刷超過上限。"""
     is_rev = bool(author_class) or task == "verify"
-    if not is_rev or not work_id:
+    if not is_rev:
         return None
     rcb = (pol or {}).get("review_circuit_breaker") or {}
     max_rounds = int(rcb.get("max_rounds") or MAX_REVIEW_ROUNDS_DEFAULT)
-    done_n = count_work_reviews(pol, rows, pendings, work_id, project=project)
-    if done_n < max_rounds:
-        return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1, "forced_by": None}
     reason_clean = str(force_reason or "").strip()
+    counts = _collect_project_review_counts(pol, rows, pendings, project=project)
+    wid_clean = str(work_id or "").strip()
+
+    if not wid_clean:
+        exhausted = sorted((k, v) for k, v in counts.items() if k != UNSCOPED_REVIEW_WORK_ID and v >= max_rounds)
+        if exhausted and not reason_clean:
+            ex_w, ex_n = exhausted[0]
+            raise SystemExit(
+                f"【審查斷路器防繞過】專案「{project or '目前專案'}」已有達上限之審查工作包（{ex_w}：{ex_n}/{max_rounds} 輪），"
+                "禁止省略 --work 繞過 3 輪斷路器！若屬新工作包請顯式傳入 --work <新工作包ID>，否則請停下交由使用者拍板。"
+            )
+        eff_wid = UNSCOPED_REVIEW_WORK_ID
+        display_wid = "未指定--work"
+    else:
+        eff_wid = wid_clean
+        display_wid = wid_clean
+
+    done_n = counts.get(eff_wid, 0)
+    if done_n < max_rounds:
+        return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1,
+                "forced_by": None, "effective_work_id": eff_wid}
     if not reason_clean:
         raise SystemExit(
-            f"【審查斷路器觸發】工作包「{work_id}」已累計 {done_n} 輪審查（硬上限 {max_rounds} 輪）："
+            f"【審查斷路器觸發】工作包「{display_wid}」已累計 {done_n} 輪審查（硬上限 {max_rounds} 輪）："
             f"禁止自動派發第 {done_n + 1} 輪審查！請立即停下並以【等你決定】彙整現況與殘留爭議交由使用者拍板"
             "（僅在使用者明確特批加審時，才可傳入 --force-review \"<使用者授權理由>\" 放行）。"
         )
-    return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1, "forced_by": reason_clean}
+    return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1,
+            "forced_by": reason_clean, "effective_work_id": eff_wid}
 
 
 def brief_block_assignments(pol, mine, rows=(), pendings=(), work_id=None, *, project=None):
@@ -3355,7 +3455,8 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
     if isinstance(rb, dict) and rb.get("forced_by"):
         add(f"審查斷路器特批放行（第 {rb['next_round']}/{rb['max_rounds']} 輪）：{_clip(rb['forced_by'], 48)}")
     elif isinstance(rb, dict) and rb.get("rounds_used") is not None:
-        add(f"審查輪次（{b.get('work_id')}）：第 {rb['next_round']}/{rb['max_rounds']} 輪（上限 {rb['max_rounds']} 輪）", 2)
+        w_lbl = b.get("work_id") or "未指定--work"
+        add(f"審查輪次（{w_lbl}）：第 {rb['next_round']}/{rb['max_rounds']} 輪（上限 {rb['max_rounds']} 輪）", 2)
     if b.get("refactor_checklist"):
         add(b["refactor_checklist"])
     is_review_target = bool(r and r.get("class"))
@@ -3380,9 +3481,10 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
             where = "" if active["channel"] == "native" else f" --channel {active['channel']} --instance {active['instance']}"
             role_flag = " --role reviewer" if (is_review_target and b["task"] != "verify") else ""
             et = f" --effort-trial {active['effort_trial']}" if active.get("effort_trial") else ""
-            eff_tr_name = active.get("trial") or (b.get("brief_trial") if not is_review_target else None)
+            has_work_for_bt = bool(str(b.get("work_id") or "").strip())
+            eff_tr_name = active.get("trial") or (b.get("brief_trial") if (not is_review_target and has_work_for_bt) else None)
             tr = f" --trial {eff_tr_name}" if eff_tr_name else ""
-            ctrl_flag = " --control" if (not is_review_target and b.get("brief_trial") and b.get("brief_control") and not active.get("trial")) else ""
+            ctrl_flag = " --control" if (not is_review_target and has_work_for_bt and b.get("brief_trial") and b.get("brief_control") and not active.get("trial")) else ""
             add(f"log：{runner} log --task {b['task']} --class {active['class']} --thinking {active['thinking']}{where}{role_flag}"
                 f"{et}{tr}{ctrl_flag}{work_args} {verdict}", command=True)
         # 備援帶試行標記時另印改用備援的記法（2026-12-01 PR #30 複審 P2：不然改用 GPT 備援的紀錄會掉 --trial）
@@ -3479,7 +3581,7 @@ def write_pending(state, b, now=None):
         doc["effort_trial"] = picked["effort_trial"]
     if picked.get("trial"):
         doc["trial"] = picked["trial"]
-    elif route_target == "primary" and b.get("brief_trial"):
+    elif route_target == "primary" and b.get("brief_trial") and str(b.get("work_id") or "").strip():
         doc["trial"] = b["brief_trial"]
         doc["brief_trial"] = b["brief_trial"]
         if b.get("brief_control"):
@@ -3487,6 +3589,8 @@ def write_pending(state, b, now=None):
             doc["brief_control"] = True
     if b.get("work_id"):
         doc["work_id"] = b["work_id"]
+    elif role == "reviewer":
+        doc["work_id"] = UNSCOPED_REVIEW_WORK_ID
     if b.get("project"):
         doc["project"] = b["project"]
     bk = b.get("backup") if route_target == "primary" else None
@@ -3499,6 +3603,9 @@ def write_pending(state, b, now=None):
     path = pdir / f"{brief_id}.json"
     path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
     return brief_id, path
+
+
+_ORIG_WRITE_PENDING = write_pending
 
 
 def list_pending(state):
@@ -3755,31 +3862,72 @@ def main(argv=None):
         project = args.project or project_name()
         is_rev_req = bool(args.author_class) or args.task == "verify"
         need_hist = bool(
-            (is_rev_req and args.work)
+            is_rev_req
             or active_effort_trials(pol, mine)
             or active_brief_trials(pol, mine)
         )
-        hist_rows = read_log(log_path(state))[0] if need_hist else ()
-        pend_rows = list_pending(state) if need_hist else ()
-        breaker = enforce_review_circuit_breaker(
-            pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
-            work_id=args.work, project=project, force_reason=args.force_review,
-        )
-        effort = None
-        if active_effort_trials(pol, mine):  # 降檔閘沒啟用就不讀紀錄，brief 行為跟原本一樣
-            effort = effort_assignments(pol, mine, hist_rows, pend_rows, args.work, project=project)
-        bblocks = None
-        if active_brief_trials(pol, mine):
-            bblocks = brief_block_assignments(pol, mine, hist_rows, pend_rows, args.work, project=project)
-        b = brief_pick(pol, mine, live["table"], live["burn"], args.task, args.author_class,
-                       manual=live.get("manual"), effort=effort, brief_blocks=bblocks)
-        tamper_alert = test_tampering_alert_for() if is_rev_req else None
-        b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,
-                  "refactor_checklist": refactor_checklist(args.desc), "work_id": args.work, "project": project,
-                  "review_breaker": breaker, "test_tampering_alert": tamper_alert})
-        if args.track:
-            b["brief_id"], path = write_pending(state, b)
-            b["pending_file"] = str(path)
+        reserved_slot: tuple[str, str] | None = None
+        use_file_lock = bool(args.track and is_rev_req and write_pending is _ORIG_WRITE_PENDING)
+        lock_ctx = _file_breaker_lock(state) if use_file_lock else contextlib.nullcontext()
+        with lock_ctx:
+            if args.track and is_rev_req:
+                with _BREAKER_LOCK:
+                    hist_rows = read_log(log_path(state))[0]
+                    mem_pends = list(_MEMORY_TRACKED_REVIEWS.get(id(hist_rows), ()))
+                    pend_rows = list(list_pending(state)) + mem_pends
+                    breaker = enforce_review_circuit_breaker(
+                        pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
+                        work_id=args.work, project=project, force_reason=args.force_review,
+                    )
+                    eff_w = (breaker or {}).get("effective_work_id") or (str(args.work or "").strip() or UNSCOPED_REVIEW_WORK_ID)
+                    reserved_slot = (str(project or "").strip() or "_default_proj", eff_w)
+                    _INFLIGHT_REVIEWS[reserved_slot] = _INFLIGHT_REVIEWS.get(reserved_slot, 0) + 1
+            else:
+                with _BREAKER_LOCK:
+                    hist_rows = read_log(log_path(state))[0] if need_hist else ()
+                    mem_pends = list(_MEMORY_TRACKED_REVIEWS.get(id(hist_rows), ())) if need_hist else []
+                    pend_rows = (list(list_pending(state)) + mem_pends) if need_hist else ()
+                    breaker = enforce_review_circuit_breaker(
+                        pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
+                        work_id=args.work, project=project, force_reason=args.force_review,
+                    )
+            try:
+                effort = None
+                if active_effort_trials(pol, mine):  # 降檔閘沒啟用就不讀紀錄，brief 行為跟原本一樣
+                    effort = effort_assignments(pol, mine, hist_rows, pend_rows, args.work, project=project)
+                bblocks = None
+                if active_brief_trials(pol, mine):
+                    bblocks = brief_block_assignments(pol, mine, hist_rows, pend_rows, args.work, project=project)
+                b = brief_pick(pol, mine, live["table"], live["burn"], args.task, args.author_class,
+                               manual=live.get("manual"), effort=effort, brief_blocks=bblocks)
+                tamper_alert = test_tampering_alert_for() if is_rev_req else None
+                b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,
+                          "refactor_checklist": refactor_checklist(args.desc), "work_id": args.work, "project": project,
+                          "review_breaker": breaker, "test_tampering_alert": tamper_alert})
+                if args.track:
+                    b["brief_id"], path = write_pending(state, b)
+                    b["pending_file"] = str(path)
+                    if is_rev_req and path is not None and not Path(path).is_file():
+                        with _BREAKER_LOCK:
+                            bucket = _MEMORY_TRACKED_REVIEWS.setdefault(id(hist_rows), [])
+                            bucket.append({
+                                "brief_id": b["brief_id"],
+                                "role": "reviewer",
+                                "target": "review",
+                                "task": args.task,
+                                "project": project,
+                                "work_id": (breaker or {}).get("effective_work_id") or args.work,
+                            })
+                            if len(_MEMORY_TRACKED_REVIEWS) > 32:
+                                _MEMORY_TRACKED_REVIEWS.pop(next(iter(_MEMORY_TRACKED_REVIEWS)), None)
+            finally:
+                if reserved_slot is not None:
+                    with _BREAKER_LOCK:
+                        rem = _INFLIGHT_REVIEWS.get(reserved_slot, 0) - 1
+                        if rem <= 0:
+                            _INFLIGHT_REVIEWS.pop(reserved_slot, None)
+                        else:
+                            _INFLIGHT_REVIEWS[reserved_slot] = rem
         text = brief_text(b, runner=_runner())
         b["text_bytes"] = len(text.encode("utf-8"))
         print(json.dumps(b, ensure_ascii=False, indent=2) if args.json else text)

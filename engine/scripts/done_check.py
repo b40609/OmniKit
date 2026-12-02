@@ -351,10 +351,17 @@ def companions(p: Path) -> list:
 
 def _git(cwd: str):
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
+    extra_cfg = ["-c", "core.longpaths=true"]
+    if os.name == "nt" and "GIT_CONFIG_GLOBAL" not in env:
+        home_s = env.get("HOME") or env.get("USERPROFILE") or ""
+        if len(home_s) > 240:
+            env["GIT_CONFIG_GLOBAL"] = os.devnull
+            env["GIT_CONFIG_NOSYSTEM"] = "1"
+            extra_cfg.extend(["-c", "safe.directory=*"])
 
     def run(args):
         try:
-            p = subprocess.run(["git", "-C", cwd, "-c", "core.longpaths=true", *args], capture_output=True, text=True, encoding="utf-8",
+            p = subprocess.run(["git", "-C", cwd, *extra_cfg, *args], capture_output=True, text=True, encoding="utf-8",
                                errors="replace", timeout=GIT_TIMEOUT, stdin=subprocess.DEVNULL, env=env, check=False)
             return p.returncode, p.stdout
         except (OSError, subprocess.SubprocessError):

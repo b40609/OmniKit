@@ -185,11 +185,20 @@ def _load_ledger_entries(ledger_path: Path | None) -> tuple[dict[str, dict[str, 
         iid = str(row.get("item_id") or row.get("id") or "").strip()
         curl = str(row.get("canonical_url") or row.get("repo_canonical_url") or row.get("url") or "").strip()
         key = iid or curl or f"ledger_{idx}"
+        row_urls = [
+            str(row.get(u_field) or "").strip().lower().rstrip("/")
+            for u_field in ("url", "canonical_url", "repo_canonical_url")
+            if str(row.get(u_field) or "").strip()
+        ]
+        stale_keys = {url_to_key[u_val] for u_val in row_urls if u_val in url_to_key and url_to_key[u_val] != key}
+        for sk in stale_keys:
+            by_key.pop(sk, None)
+            for uk, uv in list(url_to_key.items()):
+                if uv == sk:
+                    del url_to_key[uk]
         by_key[key] = row
-        for u_field in ("url", "canonical_url", "repo_canonical_url"):
-            u_val = str(row.get(u_field) or "").strip().lower()
-            if u_val:
-                url_to_key[u_val] = key
+        for u_val in row_urls:
+            url_to_key[u_val] = key
     return by_key, url_to_key, bad
 
 
@@ -359,7 +368,7 @@ def search_omnikeep(
                         iid = str(d.get("id") or "").strip()
                         raw_url = str(d.get("url") or "").strip()
                         # 若該卡已在內化帳本有明確處置，交由帳本項目呈現（避免 purge=False 時雙重列印或漏標處置）
-                        if iid in ledger_by_key or (raw_url and raw_url.lower() in ledger_url_map):
+                        if iid in ledger_by_key or (raw_url and raw_url.lower().rstrip("/") in ledger_url_map):
                             continue
                         if not include_archived and str(d.get("archived_at") or "").strip():
                             continue
