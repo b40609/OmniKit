@@ -461,7 +461,7 @@ def test_eleven_antigravity_instances_owner_and_agy_cli_binding():
     assert not r["auto"][0] and "owner: self" in r["auto"][1] and any("owner: self" in p for p in r["problems"])
 
 
-def test_refresh_agy_cli_refuses_when_unbound(tmp_path: Path, monkeypatch, capsys):
+def test_legacy_refresh_agy_only_reads_snapshots(tmp_path: Path, monkeypatch, capsys):
     import account_pool
     import accounts
     import dispatch
@@ -473,8 +473,12 @@ def test_refresh_agy_cli_refuses_when_unbound(tmp_path: Path, monkeypatch, capsy
     monkeypatch.setattr(accounts, "t3_instances", lambda *_a, **_k: {r["id"]: {"driver": "antigravity", "label": r["id"],
                                                                              "enabled": True, "auth_mode": None} for r in rows})
     monkeypatch.setattr(account_pool, "refresh_agy_usage", lambda *a, **k: calls.append(a) or {"ok": True})
-    rc = account_pool.main(["usage", "--refresh-agy", "--json"])
-    assert rc == 2 and calls == [] and "未綁定" in capsys.readouterr().err
+    for cli in (account_pool, dispatch):
+        assert cli.main(["usage", "--refresh-agy", "--json"]) == 0
+        output = capsys.readouterr()
+        assert "refreshed_agy" not in output.out
+        assert output.err == ""
+    assert not calls
 
 
 def test_agy_bucket_status_unknown_vs_exhausted_and_failover_fields():

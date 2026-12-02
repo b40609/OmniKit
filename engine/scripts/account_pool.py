@@ -17,7 +17,7 @@
 
 用法：
   uv run engine/scripts/account_pool.py status [--json]                          所有帳號的健康狀態、冷卻與未解決警示
-  uv run engine/scripts/account_pool.py usage [--refresh-agy] [--json]           多目錄 Claude 快照＋Antigravity 額度視圖
+  uv run engine/scripts/account_pool.py usage [--json]                           多目錄 Claude 快照＋Antigravity 額度視圖
   uv run engine/scripts/account_pool.py failover [--purpose general|cross_review_claude] [--json]
                                                                                  額度用完的接手順序（依 on_exhausted 與狀態）
   uv run engine/scripts/account_pool.py select-claude [--strategy ...] [--persist] [--json]
@@ -2061,8 +2061,8 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("usage")
-    p.add_argument("--refresh-agy", action="store_true", help="跑 agy -p /usage --output-format json 更新 Antigravity 額度")
-    p.add_argument("--agy-instance", help="指定 --refresh-agy 對應的 Antigravity 實例 id")
+    p.add_argument("--refresh-agy", action="store_true", help="舊參數，現在一律唯讀額度快照")
+    p.add_argument("--agy-instance", help="供舊指令驗證指定的 Antigravity 實例 ID")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("failover")
@@ -2149,16 +2149,12 @@ def main(argv=None):
         return 0
 
     if args.cmd == "usage":
-        refreshed = None
-        if args.refresh_agy:
+        if args.refresh_agy and args.agy_instance:
             target, err = resolve_agy_cli_target(rows, mine, explicit=args.agy_instance)
             if target is None:
                 print(err or AGY_CLI_UNBOUND, file=sys.stderr)
                 return 2
-            refreshed = refresh_agy_usage(state, target)
         view = quota_view_data(state, pol, mine, rows)
-        if refreshed is not None:
-            view["refreshed_agy"] = refreshed
         print(json.dumps(view, ensure_ascii=False, indent=2) if args.json else usage_view_text(view))
         return 0
 
