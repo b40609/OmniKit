@@ -17,8 +17,8 @@ uv run scripts/run.py show
 - 模型淘汰過濾：profile 的 `exclude_models`、原廠下架日已過、同帳號同額度桶已有更強模型且這個供應商沒有角色使用（例如 Antigravity 裡的 Sonnet 5.5 被同桶的 Opus 5.5 壓過）、後繼已是你分工裡的模型而且帳號就有、沒有角色使用而且已有後繼，這幾種在 show 標「已過濾」，不派也不探測；`include_models` 可以撈回。轉售平台寫的後繼只顯示「提醒（不過濾）」。
 - 狀態與接手（`engine/scripts/account_pool.py`）：
   - `status`：看所有帳號的六維正交狀態（`paused`、`auth_expired`、`validation_required`、`tos_banned`、`hard_forbidden`、`forbidden_models`、`cooldowns`）與未解決警示。
-  - `usage --refresh-agy`（或 `run.py usage --all --refresh-agy`）：看全部 Claude 設定目錄的狀態列快照，並用 `agy -p /usage --output-format json` 刷新本機 `agy` 帳號的各桶剩餘與重置時間。
-  - Antigravity 額度來源（2026-11-26 起）：每個實例讀 T3 Code 供應商快取 `~/.t3/caches/<實例 id>.json` 的 `usageLimits`（T3 已替每個帳號查好，只讀額度數字，不讀 auth 欄位）；`agy -p /usage` 只看得到 CLI 登入的那一個帳號，查詢時間比 T3 快取新時才用它。重置時間已過的窗口顯示「已重置」，不再算用完。
+  - `usage`（或 `run.py usage --all`）：看全部 Claude 設定目錄的狀態列快照，以及 Codex 與 Antigravity 各帳號的額度。
+  - Antigravity 優先讀 DeskCat 的 `quota_v1.json`。共用快照缺少該實例時，再讀既有的本機額度快取。要記錄新的官方額度，從本機 DeskCat 或戰情台按「查看官方額度」。舊旗標 `--refresh-agy` 只讀快照。`account_pool.py` 保留舊旗標的綁定檢查，多帳號可直接執行 `usage`。
   - Claude 額度來源（2026-11-24 起）：狀態列快照、T3 Code 供應商快取 `~/.t3/caches/<實例 id>.json` 的 `usageLimits`（在 T3 裡跑 Claude 不會觸發狀態列，靠它；只讀額度數字，不讀 auth 欄位），都沒有時用 `uv run engine/scripts/account_pool.py set-claude-quota --instance <id> --weekly-used 72 --weekly-resets-at <ISO>`（或 `--weekday wed --hour-utc 21`）手動登記。三者取最新的。
   - Codex（GPT）額度來源（2026-11-30 起）：讀 T3 供應商快取 `~/.t3/caches/<實例 id>.json` 的 `usageLimits.windows`（`kind: session` 當 5 小時窗、`kind: weekly` 當週窗；只讀 windows 的數字與時間，不讀 auth 欄位）。週用量 >= `usage_signal.codex_weekly_threshold_pct`（80%）時，掛 `usage_gate` 的 GPT 審查選項自動跳過；多個 Codex 實例也照 `weekly-first` 排序（黏著狀態跟 Claude 分開記）。沒有窗口的實例（例如分享來的帳號）顯示「未知」。
   - 選號 `weekly-first`：距每週重置不到 48 小時、還沒用完的帳號最優先（快過期的額度先燒完，壓過 5 分鐘防震盪）；其次才照最快重置、剩餘額度與防震盪挑。
@@ -36,7 +36,7 @@ uv run scripts/run.py show
 ## 本週 Claude／Codex 用量與多帳號額度視圖
 
 ```
-uv run scripts/run.py usage [--all] [--refresh-agy]
+uv run scripts/run.py usage [--all]
 ```
 
-不帶參數時讀目前 Claude Code 設定目錄的狀態列快照；加 `--all` 列出全部 Claude 設定目錄（如 `~/.claude`、`~/.claude-work` 等多帳號目錄）、Codex（GPT）帳號的 5 小時（session）與每週（weekly）用量，以及 Antigravity 帳號的額度與狀態（Codex 與 Antigravity 每個帳號讀 T3 快取），加 `--refresh-agy` 會呼叫 `agy -p /usage --output-format json` 刷新本機 `agy` 帳號的各桶額度。狀態列已由 `claude_allow.py` 自動串接到各 Claude 設定目錄（保留原本的狀態列）。
+不帶參數時讀目前 Claude Code 設定目錄的狀態列快照；加 `--all` 列出全部 Claude 設定目錄（如 `~/.claude`、`~/.claude-work`）、Codex（GPT）帳號的 5 小時（session）與每週（weekly）用量，以及 Antigravity 帳號的額度與狀態。狀態列已由 `claude_allow.py` 自動串接到各 Claude 設定目錄（保留原本的狀態列）。
