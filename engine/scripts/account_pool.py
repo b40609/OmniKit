@@ -17,7 +17,7 @@
 
 用法：
   uv run engine/scripts/account_pool.py status [--json]                          所有帳號的健康狀態、冷卻與未解決警示
-  uv run engine/scripts/account_pool.py usage [--refresh-agy] [--json]           多目錄 Claude 快照＋Antigravity 額度視圖
+  uv run engine/scripts/account_pool.py usage [--json]                           多目錄 Claude 快照＋Antigravity 額度視圖
   uv run engine/scripts/account_pool.py failover [--purpose general|cross_review_claude] [--json]
                                                                                  額度用完的接手順序（依 on_exhausted 與狀態）
   uv run engine/scripts/account_pool.py select-claude [--strategy ...] [--persist] [--json]
@@ -1551,9 +1551,65 @@ def t3_agy_quota(iid, home=None):
     return {"source": "t3_cache", "fetched_at": ts, "checked_at": ts, "stale": False, "error": None, "buckets": buckets}
 
 
-def effective_agy_quota(acc, iid, home=None):
+def deskcat_config_dir(home=None):
+    # Explicit homes (tests and isolated installs) never read the active Windows user's data.
+    home = Path(home) if home is not None else Path.home()
+    appdata = os.environ.get("APPDATA") if home == Path.home() else None
+    return (Path(appdata) if appdata else home / ".config") / "t3-deskcat"
+
+
+def deskcat_agy_snapshot(home=None):
+    path = deskcat_config_dir(home) / "quota_v1.json"
+    try:
+        if path.stat().st_size > 4 * 1024 * 1024:
+            return {}
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict) or doc.get("schemaVersion") != 1 or not isinstance(doc.get("accounts"), list):
+        return {}
+    return {
+        acc["bindings"]["t3InstanceId"]: acc
+        for acc in doc["accounts"]
+        if isinstance(acc, dict) and acc.get("provider") == "antigravity"
+        and isinstance(acc.get("bindings"), dict) and isinstance(acc["bindings"].get("t3InstanceId"), str)
+        and acc.get("accountId") == "ag:" + acc["bindings"]["t3InstanceId"]
+    }
+
+
+def _deskcat_agy_quota(acc):
+    buckets = {}
+    windows = acc.get("windows")
+    for w in windows if isinstance(windows, list) else []:
+        if not isinstance(w, dict):
+            continue
+        remaining = w.get("remainingPercent")
+        span = {"5h": "five_hour", "weekly": "weekly"}.get(str(w.get("span")))
+        family = w.get("family")
+        if family not in ("gemini", "argon", "3p") or not span or type(remaining) not in (int, float) or not 0 <= remaining <= 100:
+            continue
+        bucket = buckets.setdefault(family, {})
+        bucket[f"{span}_remaining_pct"] = remaining
+        reset = parse_ts(w.get("resetsAt"))
+        if reset:
+            bucket[f"{span}_resets_at"] = iso_utc(reset)
+    ts = parse_ts(acc.get("updatedAt")) if buckets else None
+    return {
+        "source": "deskcat" if buckets else None,
+        "fetched_at": iso_utc(ts) if ts else None,
+        "stale": acc.get("stale", True) is not False,
+        "error": "尚未取得額度" if not buckets else None,
+        "buckets": buckets,
+        "connected": acc.get("agyConnected") is True,
+    }
+
+
+def effective_agy_quota(acc, iid, home=None, *, shared=None):
     """一個 Antigravity 帳號實際採用的額度：pool-state 的 agy /usage 結果與 T3 快取，取查詢時間較新的那份。
     兩份都沒有數字時回傳 pool-state 那份（可能帶刷新失敗的原因），再沒有就 None。"""
+    shared = deskcat_agy_snapshot(home) if shared is None else shared
+    if iid in shared:
+        return _deskcat_agy_quota(shared[iid])
     own = acc.get("quota") if isinstance(acc, dict) and isinstance(acc.get("quota"), dict) else None
     cands = [q for q in (own, t3_agy_quota(iid, home)) if q and q.get("buckets")]
     if not cands:
@@ -1873,11 +1929,12 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
         q["auto"] = auto.get(q["instance"], False)
     x_sel = select_claude_instance(rows, mine, x_quotas, doc, now=now_dt, driver="codex")
     agy_rows = []
+    shared_agy = deskcat_agy_snapshot(home)
     for r in rows:
         if r.get("driver") != "antigravity":
             continue
         iid = r["id"]
-        aq = effective_agy_quota(doc["accounts"].get(iid) or {}, iid, home) or {}
+        aq = effective_agy_quota(doc["accounts"].get(iid) or {}, iid, home, shared=shared_agy) or {}
         acct_blk, acct_why, acct_code = is_blocked(doc, iid, driver="antigravity", now=now_dt)
         buckets = {}
         ev_by_bucket = {}
@@ -1902,6 +1959,7 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
             "dispatch_allowed": ev_g["dispatch_allowed"],
             "blocked": acct_blk, "blocked_reason": acct_why, "blocked_code": acct_code,
             "quota_source": aq.get("source"),
+            "agy_connected": aq.get("connected", False),
             "quota_fetched_at": aq.get("fetched_at"),
             "quota_age_hours": round(max(0.0, (now_dt - fetched).total_seconds() / 3600.0), 1) if fetched else None,
             "quota_stale": aq.get("stale"),
@@ -2029,8 +2087,8 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("usage")
-    p.add_argument("--refresh-agy", action="store_true", help="跑 agy -p /usage --output-format json 更新 Antigravity 額度")
-    p.add_argument("--agy-instance", help="指定 --refresh-agy 對應的 Antigravity 實例 id")
+    p.add_argument("--refresh-agy", action="store_true", help="舊參數，現在一律唯讀額度快照")
+    p.add_argument("--agy-instance", help="供舊指令驗證指定的 Antigravity 實例 ID")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("failover")
@@ -2117,16 +2175,12 @@ def main(argv=None):
         return 0
 
     if args.cmd == "usage":
-        refreshed = None
         if args.refresh_agy:
             target, err = resolve_agy_cli_target(rows, mine, explicit=args.agy_instance)
             if target is None:
                 print(err or AGY_CLI_UNBOUND, file=sys.stderr)
                 return 2
-            refreshed = refresh_agy_usage(state, target)
         view = quota_view_data(state, pol, mine, rows)
-        if refreshed is not None:
-            view["refreshed_agy"] = refreshed
         print(json.dumps(view, ensure_ascii=False, indent=2) if args.json else usage_view_text(view))
         return 0
 
