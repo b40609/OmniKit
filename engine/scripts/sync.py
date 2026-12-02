@@ -89,8 +89,11 @@ RETIRED_OK_ALIASES = frozenset({
 })
 
 
+STANDALONE_OMNIKIT_SKILLS = frozenset({"ok", "ambitious"})
+
+
 def is_omnikit_skill(name: str) -> bool:
-    return name == "ok" or name.startswith("omnikit-") or name in RETIRED_OK_ALIASES
+    return name in STANDALONE_OMNIKIT_SKILLS or name.startswith("omnikit-") or name in RETIRED_OK_ALIASES
 
 
 def is_link(path: Path) -> bool:
@@ -1233,6 +1236,136 @@ def sync_antigravity_plugins(env: Env, target_root: Path, servers: dict[str, dic
 
 T3_RULE_COPIES = ("AGENTS.md", "GEMINI.md", "config/skills.json")
 T3_RULE_RECORD = ".t3-rule-copies.json"
+CLAUDE_BRIDGE_LINE = "@AGENTS.md"
+PROJECT_NOW_PATH_RE = re.compile(r"(?m)^\s*-\s*專案路徑\s*[:：]\s*(.+?)\s*$")
+
+
+def discover_managed_projects(env: Env) -> list[Path]:
+    """收集本環境納管的專案根目錄（無硬編碼個人專案名；隔離測試環境不掃描真實桌面）。"""
+    real_repo = resolve_real_repo(env.repo, env.state)
+    cands: list[Path] = []
+    if real_repo.is_dir():
+        cands.append(real_repo)
+    for sub_name in ("status", "local-status"):
+        sroot = env.state / sub_name
+        if not sroot.is_dir():
+            continue
+        for now_f in sorted(sroot.glob("*/NOW.md")):
+            try:
+                txt = now_f.read_text("utf-8", errors="replace")
+            except OSError:
+                continue
+            m = PROJECT_NOW_PATH_RE.search(txt)
+            if not m:
+                continue
+            raw_p = m.group(1).strip().strip("`'\"")
+            if not raw_p or raw_p.startswith(("（", "(")):
+                continue
+            p = Path(raw_p)
+            if p.is_absolute() and p.is_dir():
+                cands.append(p)
+    cockpit_cfg = env.state / "cockpit" / "config.json"
+    if cockpit_cfg.is_file():
+        try:
+            cdoc = read_json_nobom(cockpit_cfg)
+            for item in cdoc.get("projects") or []:
+                raw_cp = item.get("path") if isinstance(item, dict) else (item if isinstance(item, str) else "")
+                if isinstance(raw_cp, str) and raw_cp.strip():
+                    cp = Path(raw_cp.strip())
+                    if cp.is_absolute() and cp.is_dir():
+                        cands.append(cp)
+        except (OSError, ValueError):
+            pass
+    if homes.is_real_home(env.home) and env.runner is None:
+        desk = env.home / "Desktop"
+        if desk.is_dir():
+            for d in sorted(desk.iterdir(), key=lambda x: x.name.lower()):
+                if d.is_dir() and (d / ".git").exists():
+                    cands.append(d)
+
+    seen: set[str] = set()
+    out: list[Path] = []
+    cur_clone = env.state / "current"
+    for p in cands:
+        if is_inside_dir(p, cur_clone):
+            continue
+        try:
+            norm = os.path.normcase(str(p.resolve()))
+        except OSError:
+            norm = os.path.normcase(str(p))
+        if norm not in seen:
+            seen.add(norm)
+            out.append(p)
+    return out
+
+
+def inspect_project_agents_bridge(pdir: Path) -> dict:
+    """純唯讀檢查單一專案根目錄的 AGENTS.md <-> CLAUDE.md 單一真源橋接狀態。"""
+    ag = pdir / "AGENTS.md"
+    cl = pdir / "CLAUDE.md"
+    has_ag = ag.is_file()
+    ag_any = has_ag or ag.exists() or is_link(ag)
+    has_cl = cl.is_file()
+    cl_any = has_cl or cl.exists() or is_link(cl)
+    require_both = (pdir / ".github" / "workflows" / "validate.yml").is_file() and (pdir / "data" / "omnikit.yaml").is_file()
+    if cl_any and not has_cl:
+        return {"path": pdir, "name": pdir.name, "status": "read_error",
+                "detail": "CLAUDE.md 為失效連結或非一般檔案，已受安全保護不覆寫"}
+    if ag_any and not has_ag:
+        return {"path": pdir, "name": pdir.name, "status": "read_error",
+                "detail": "AGENTS.md 為失效連結或非一般檔案"}
+    if has_ag and has_cl:
+        try:
+            if os.path.samefile(ag, cl):
+                return {"path": pdir, "name": pdir.name, "status": "hardlink_conflict",
+                        "detail": "AGENTS.md 與 CLAUDE.md 為同一硬連結／符號連結，請將 CLAUDE.md 改為獨立單行 @AGENTS.md"}
+        except OSError:
+            pass
+        try:
+            cl_txt = cl.read_text("utf-8-sig", errors="replace").strip()
+        except OSError as exc:
+            return {"path": pdir, "name": pdir.name, "status": "read_error", "detail": str(exc)}
+        if cl_txt == CLAUDE_BRIDGE_LINE:
+            return {"path": pdir, "name": pdir.name, "status": "ok",
+                    "detail": f"單一真源 AGENTS.md（{ag.stat().st_size:,} B）＋ CLAUDE.md（@AGENTS.md 橋接）"}
+        return {"path": pdir, "name": pdir.name, "status": "diverged_dual",
+                "detail": f"AGENTS.md（{ag.stat().st_size:,} B）與獨立 CLAUDE.md（{cl.stat().st_size:,} B）並存易漂移：請合併至 AGENTS.md 並將 CLAUDE.md 改為 @AGENTS.md"}
+    if has_ag and not cl_any:
+        return {"path": pdir, "name": pdir.name, "status": "missing_claude_bridge",
+                "detail": f"僅有 AGENTS.md（{ag.stat().st_size:,} B）缺 CLAUDE.md（Claude Code 不會自動載入）：跑 uv run engine/scripts/sync.py sync --projects 補齊 @AGENTS.md"}
+    if not ag_any and has_cl:
+        return {"path": pdir, "name": pdir.name, "status": "missing_agents_md",
+                "detail": f"僅有 CLAUDE.md（{cl.stat().st_size:,} B）缺 AGENTS.md（Codex／Antigravity 不會自動載入）：請遷至 AGENTS.md 並留 @AGENTS.md 橋接"}
+    if require_both:
+        return {"path": pdir, "name": pdir.name, "status": "missing_required",
+                "detail": "倉庫根目錄缺少標準 AGENTS.md 與 CLAUDE.md 橋接"}
+    return {"path": pdir, "name": pdir.name, "status": "none", "detail": ""}
+
+
+def sync_project_bridges(env: Env, *, check_only: bool = False) -> list[str]:
+    """對帳納管專案的 AGENTS.md <-> CLAUDE.md 橋接：僅對『已有 AGENTS.md、完全不存在 CLAUDE.md』以 xb 排他新建 @AGENTS.md，物理保證零覆寫手寫檔。"""
+    diffs: list[str] = []
+    for pdir in discover_managed_projects(env):
+        info = inspect_project_agents_bridge(pdir)
+        st = info["status"]
+        if st in ("ok", "none"):
+            continue
+        if st == "missing_claude_bridge":
+            cl = pdir / "CLAUDE.md"
+            if check_only:
+                diffs.append(f"待補齊專案橋接：{cl} -> {CLAUDE_BRIDGE_LINE}")
+            else:
+                try:
+                    with open(cl, "xb") as f:
+                        f.write((CLAUDE_BRIDGE_LINE + "\n").encode("utf-8"))
+                    diffs.append(f"已補齊專案橋接：{cl} -> {CLAUDE_BRIDGE_LINE}")
+                except FileExistsError:
+                    diffs.append(f"安全保護略過（{pdir.name}）：偵測到 CLAUDE.md 已存在，不覆寫")
+                except OSError as exc:
+                    diffs.append(f"警告：建立專案橋接失敗（{cl}）：{exc}")
+        else:
+            diffs.append(f"需手動收斂專案規則（{pdir.name}）：{info['detail']}")
+    return diffs
 
 
 def t3_rule_copy_state(pdir: Path, canonical: Path) -> tuple[list[str], list[str]]:
@@ -1293,8 +1426,8 @@ def refresh_t3_rule_copies(home: Path, check_only: bool = False) -> list[str]:
 
 def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str] | None = None,
              take_over: bool = False, do_rules: bool = True, do_skills: bool = True,
-             do_mcp: bool = True, do_user_plugins: bool = True, dev: bool | None = None,
-             check_only: bool = False, background: bool = False,
+             do_mcp: bool = True, do_user_plugins: bool = True, do_projects: bool = False,
+             dev: bool | None = None, check_only: bool = False, background: bool = False,
              respect_drift: bool = False) -> tuple[int, list[str]]:
     real_repo = resolve_real_repo(env.repo, env.state)
     env = Env(home=env.home, repo=real_repo, state=env.state, which=env.which, runner=env.runner, environ=env.environ)
@@ -1393,6 +1526,9 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
 
     if "antigravity" in agents and (env.home / ".t3").is_dir():
         diffs.extend(refresh_t3_rule_copies(env.home, check_only=check_only))
+
+    if do_projects and not background:
+        diffs.extend(sync_project_bridges(env, check_only=check_only))
 
     if check_only:
         return (1 if diffs else 0), (diffs or ["無帳本對帳通過：所有設定皆與 manifest 一致。"])
@@ -1856,6 +1992,26 @@ def selftest() -> int:
             check("Windows codex.cmd 繞過 cmd.exe 改以 [node, codex.js] 執行，保留 %APPDATA% 字面值",
                   codex_cli_cmd(shim_env) == [str(fake_node), str(fake_js)])
 
+        # 跨專案 AGENTS.md <-> CLAUDE.md 單一真源橋接自測（含自動補橋接與手寫檔零覆寫保護）
+        proj_a = base / "proj_only_agents"
+        proj_b = base / "proj_dual_diverged"
+        for pd in (proj_a, proj_b):
+            pd.mkdir()
+            (pd / "AGENTS.md").write_text("# Project Guardrails\n", encoding="utf-8")
+        (proj_b / "CLAUDE.md").write_text("# Separate hand-written rules\n", encoding="utf-8")
+        (state / "status" / "ProjA").mkdir(parents=True)
+        (state / "status" / "ProjA" / "NOW.md").write_text(f"# ProjA\n- 專案路徑：{proj_a}\n", encoding="utf-8")
+        (state / "status" / "ProjB").mkdir(parents=True)
+        (state / "status" / "ProjB" / "NOW.md").write_text(f"# ProjB\n- 專案路徑：{proj_b}\n", encoding="utf-8")
+        b_env = Env(home=home, repo=repo, state=state, runner=fake_runner, environ={})
+        b_diffs = sync_project_bridges(b_env, check_only=False)
+        check("sync_project_bridges 自動為缺 CLAUDE.md 之專案補上 @AGENTS.md，且絕不覆寫手寫獨立 CLAUDE.md",
+              (proj_a / "CLAUDE.md").read_text("utf-8").strip() == "@AGENTS.md"
+              and inspect_project_agents_bridge(proj_a)["status"] == "ok"
+              and (proj_b / "CLAUDE.md").read_text("utf-8") == "# Separate hand-written rules\n"
+              and inspect_project_agents_bridge(proj_b)["status"] == "diverged_dual"
+              and any("ProjB" in d or "proj_dual_diverged" in d for d in b_diffs))
+
     print(f"\n{'sync.py selftest：全部通過' if not fails else f'sync.py selftest：{len(fails)} 項失敗'}")
     return 1 if fails else 0
 
@@ -1877,6 +2033,7 @@ def main(argv=None) -> int:
     s.add_argument("--skills", action="store_true")
     s.add_argument("--mcp", action="store_true")
     s.add_argument("--plugins", action="store_true")
+    s.add_argument("--projects", action="store_true", help="對帳並為缺 CLAUDE.md 之納管專案補齊 @AGENTS.md 單行橋接")
     s.add_argument("--ask", action="store_true")
     s.add_argument("--check", action="store_true", help="純唯讀對帳模式（有差異 exit 1）")
     s.add_argument("--background", action="store_true", help="背景觸發模式：遇使用者外部手改受管區塊時保留不覆寫")
@@ -1918,13 +2075,15 @@ def main(argv=None) -> int:
             parser.error(f"不認得的 agent：{'、'.join(bad)}")
         rc, lines = run_sync(env, profile=args.profile, agents_override=wanted_agents, take_over=True, dev=_dev_arg(args))
     elif args.command == "sync":
-        every = not (args.skills or args.mcp or args.plugins)
+        selective = bool(args.skills or args.mcp or args.plugins or args.projects)
+        every = not selective
         rc, lines = run_sync(
             env,
             do_rules=every,
             do_skills=bool(args.skills or every),
             do_mcp=bool(args.mcp or args.plugins or every),
             do_user_plugins=bool(args.plugins or every),
+            do_projects=bool(args.projects),
             dev=_dev_arg(args),
             check_only=args.check,
             background=args.background,

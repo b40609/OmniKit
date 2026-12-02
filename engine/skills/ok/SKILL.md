@@ -1,7 +1,7 @@
 ---
 name: ok
 description: OmniKit 的總入口選單。只在使用者明確輸入 /ok 或 $ok（後面可以接面板、驗收、交接、調研等子選項）時使用；使用者單純回覆「ok」「好」表示同意時不要用。Menu entry point for OmniKit; use only when the user types /ok or $ok.
-argument-hint: "[面板|驗收|交接|調研|分派|設定|清點]"
+argument-hint: "[面板|驗收|破局|交接|調研|分派|設定|清點]"
 disable-model-invocation: true
 ---
 
@@ -16,6 +16,7 @@ disable-model-invocation: true
 | （沒有參數） | 列出下面的「主選單」，請使用者回一個編號 |
 | `panel`、`open`、`面板`、`控制台` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 打開本機控制面板並回報網址 |
 | `verify`、`驗收`、`真機` | 照 `omnikit-verify` 做防假完工真機實測，後面的字一併交給它 |
+| `ambitious`、`破局`、`深挖`、`sweep` | 照 `ambitious` 做深度破局或本質降熵瘦身，後面的字一併交給它 |
 | `handoff`、`交接`、`接手` | 照 `omnikit-handoff` 做，後面的字一併交給它 |
 | `research`、`調研` | 照 `omnikit-research` 做 |
 | `dispatch`、`分派` | 照 `omnikit-dispatch` 做 |
@@ -38,6 +39,7 @@ disable-model-invocation: true
 5. 分派：派子任務給別的模型或帳號
 6. 設定：調整個人習慣與工作台套件
 7. 清點：檢查這台電腦可用的 CLI、MCP 與端點
+8. 破局：深度破局與本質降熵瘦身（/ambitious）
 ```
 
-使用者回 1 到 7 就照對應項目做。選單只列編號與名稱，不要先解釋每一項；使用者要的是少打字。
+使用者回 1 到 8 就照對應項目做。選單只列編號與名稱，不要先解釋每一項；使用者要的是少打字。

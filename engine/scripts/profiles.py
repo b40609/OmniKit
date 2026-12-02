@@ -125,9 +125,48 @@ def backup(path):
     return target
 
 
+def _git_main_checkout(repo_root: Path) -> Path | None:
+    """若 repo_root 為獨立 git worktree（.git 為指標檔），純檔案解析回傳主倉庫根目錄，零 subprocess 開銷。"""
+    dot_git = repo_root / ".git"
+    if not dot_git.is_file():
+        return None
+    try:
+        raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    if not raw.lower().startswith("gitdir:"):
+        return None
+    gpath = Path(raw.split(":", 1)[1].strip())
+    if not gpath.is_absolute():
+        gpath = (repo_root / gpath).resolve()
+    if gpath.parent.name == "worktrees" and gpath.parent.parent.name == ".git":
+        main_root = gpath.parent.parent.parent
+        if main_root.is_dir():
+            return main_root
+    return None
+
+
 def roots(data, state=None):
-    """找 profile 的地方，依優先順序：repo 外（訪談產生的）、repo 裡（default 與維護者手寫的）。"""
-    return ([state / "profiles"] if state is not None else []) + [data / "profiles"]
+    """找 profile 的地方，依優先順序：repo 外（訪談產生的）、repo 裡（default 與維護者手寫的）、
+    以及從獨立 git worktree 執行時主倉庫的 gitignored data/profiles。"""
+    out = ([state / "profiles"] if state is not None else []) + [data / "profiles"]
+    main_checkout = _git_main_checkout(data.parent)
+    if main_checkout is not None:
+        main_prof = main_checkout / "data" / "profiles"
+        if main_prof.is_dir() and main_prof not in out:
+            out.append(main_prof)
+    if state is not None:
+        cfg_f = state / "config.json"
+        if cfg_f.is_file():
+            try:
+                raw_repo = json.loads(text(cfg_f)).get("repo")
+                if isinstance(raw_repo, str) and raw_repo.strip():
+                    cfg_prof = Path(raw_repo) / "data" / "profiles"
+                    if cfg_prof.is_dir() and cfg_prof not in out:
+                        out.append(cfg_prof)
+            except (OSError, ValueError, AttributeError):
+                pass
+    return out
 
 
 def folder(data, state, name):

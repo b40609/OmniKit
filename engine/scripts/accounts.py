@@ -146,6 +146,52 @@ def access_end(row):
     return dt if dt.tzinfo else dt.astimezone()
 
 
+def _expand_dir(raw: str, home: Path | None = None) -> Path:
+    s = raw.strip()
+    base = Path(home) if home is not None else Path.home()
+    if s == "~" or s.startswith(("~/", "~\\")):
+        return base / s[2:] if len(s) > 1 else base
+    return Path(os.path.expandvars(s))
+
+
+def _canonical_dir(path: Path) -> Path:
+    try:
+        return path.resolve()
+    except OSError:
+        return path.absolute()
+
+
+def _is_default_claude_dir(path: Path, home: Path | None = None) -> bool:
+    base = Path(home) if home is not None else Path.home()
+    return os.path.normcase(str(_canonical_dir(path))) == os.path.normcase(str(_canonical_dir(base / ".claude")))
+
+
+def _claude_dir_problem(iid, cdir, in_t3, home_path_checked, hpath, *, home: Path | None = None) -> str | None:
+    """驗證 Claude 實例設定目錄：拒用非字串／空白 config_dir、不存在目錄，以及副實例指向主目錄 ~/.claude。
+    保留純 CLI（in_t3 is None）副實例使用獨立存在目錄（如 ~/.claude-alt）的合法能力。"""
+    if cdir is not None:
+        if not (isinstance(cdir, str) and cdir.strip()):
+            return f"Claude config_dir 格式無效（須為非空路徑字串）：{cdir!r}"
+        exp_c = _expand_dir(cdir, home)
+        if not exp_c.is_dir():
+            return f"Claude 設定目錄不存在：{cdir}"
+        if iid != "claudeAgent" and _is_default_claude_dir(exp_c, home):
+            return f"Claude 副實例 config_dir 不可指向主目錄 ~/.claude：{cdir}"
+        return None
+    if iid != "claudeAgent":
+        if in_t3 is None:
+            return "沒有 T3 設定檔且未設定有效 config_dir，拒用 Claude 副實例以免誤綁 ~/.claude"
+        if in_t3 is True and home_path_checked:
+            if not (isinstance(hpath, str) and hpath.strip()):
+                return "T3 裡的 Claude 副實例未設定 homePath 或 config_dir，拒用以免誤綁 ~/.claude"
+            exp_h = _expand_dir(hpath, home)
+            if not exp_h.is_dir():
+                return f"T3 Claude 副實例 homePath 目錄不存在：{hpath}"
+            if _is_default_claude_dir(exp_h, home):
+                return f"T3 Claude 副實例 homePath 不可指向主目錄 ~/.claude：{hpath}"
+    return None
+
+
 def registry(t3, mine, terms, now=None):
     """T3 實例＋profile 登記 → 名冊。兩邊對不上的也列出來，附問題。"""
     reg = ((mine or {}).get("instances") or {})
@@ -159,19 +205,30 @@ def registry(t3, mine, terms, now=None):
             continue  # T3 其他 driver（cursor、grok 等）OmniKit 目前不派
         auth, term = terms_row(terms, driver, spec.get("auth_mode") or (live or {}).get("auth_mode"))
         scope = spec.get("usage_scope") or ("auto_dispatch" if spec.get("classes") else "manual_only")
+        live_has_hp = isinstance(live, dict) and "home_path" in live
+        hpath = live.get("home_path") if live_has_hp and isinstance(live.get("home_path"), str) else None
         r = {"id": iid, "driver": driver, "label": (live or {}).get("label") or spec.get("account") or iid,
-             "account": spec.get("account"), "enabled": (live or {}).get("enabled", True) if live else None,
+             "account": spec.get("account"), "config_dir": spec.get("config_dir"),
+             "home_path": hpath, "home_path_checked": live_has_hp,
+             "enabled": (live or {}).get("enabled", True) if live else None,
              "in_t3": (live is not None) if t3 is not None else None, "registered": iid in reg, "auth_mode": auth, "owner": spec.get("owner"),
              "usage_scope": scope, "classes": list(spec.get("classes") or []), "tos_ack": spec.get("tos_ack"),
              "access_ends": spec.get("access_ends"), "terms": term, "problems": []}
-        if spec.get("access_ends") is not None and access_end(spec) is None:
+        end_dt = access_end(spec)
+        if spec.get("access_ends") is not None and end_dt is None:
             r["problems"].append(f"access_ends 要是 ISO 8601 時刻（例如 2026-11-28T00:00:00+08:00）：{spec.get('access_ends')}")
+        elif end_dt is not None and end_dt <= (now or datetime.now(timezone.utc)):
+            r["problems"].append(f"訂閱已到期（access_ends {end_dt.isoformat()}）：請從個人 dispatch.md 移除或更新")
         if t3 is not None and live is None:
             r["problems"].append("T3 裡沒有這個實例（登記了但沒接上，或改名了）")
         # T3 裡有、但 profile 沒寫進 dispatch.md 的實例預設為 manual_only（registered=False），
         # 不當作問題：純手動備用帳號在 T3 登入即可用，不必為了消警告手改 dispatch.md。
         if live is not None and not live.get("enabled", True):
             r["problems"].append("T3 裡停用")
+        if driver == "claudeAgent":
+            c_prob = _claude_dir_problem(iid, spec.get("config_dir"), r["in_t3"], live_has_hp, hpath)
+            if c_prob:
+                r["problems"].append(c_prob)
         if scope not in SCOPES:
             r["problems"].append(f"usage_scope 要是 {list(SCOPES)} 之一：{scope}")
         if driver == "antigravity" and iid in reg and spec.get("owner") != "self":
@@ -190,8 +247,6 @@ def can_auto(row, what="auto_dispatch", now=None):
     end = access_end(row)
     if end is not None and end <= (now or datetime.now(timezone.utc)):
         return False, f"訂閱已到期（access_ends {end.isoformat()}）"
-    if row["in_t3"] is False and row["driver"] != "claudeAgent":
-        return False, "T3 裡沒有這個實例"
     if row["enabled"] is False:
         return False, "T3 裡停用"
     if row["registered"] and row["owner"] not in (None, "self"):
@@ -199,6 +254,16 @@ def can_auto(row, what="auto_dispatch", now=None):
     if row["driver"] == "antigravity" and row.get("owner") != "self":
         # P1-C3：Antigravity 不接受「沒寫就當本人」；缺填 owner 一樣拒用，避免把別人的帳號排進派工
         return False, f"Antigravity 實例沒有登記 owner: self（目前 {row.get('owner')!r}）；本人持有確認前拒用"
+    if row["driver"] == "claudeAgent":
+        if row["id"] != "claudeAgent" and row["in_t3"] is False:
+            return False, "T3 裡沒有這個實例"
+        c_prob = _claude_dir_problem(
+            row["id"], row.get("config_dir"), row["in_t3"], bool(row.get("home_path_checked")), row.get("home_path")
+        )
+        if c_prob:
+            return False, c_prob
+    elif row["in_t3"] is False:
+        return False, "T3 裡沒有這個實例"
     perm = row["terms"].get(what, "needs_ack")
     if perm == "forbidden":
         return False, f"規約不允許（{row['driver']} {row['auth_mode']}：{what} forbidden）"
@@ -605,6 +670,18 @@ def selftest():
     assert not rows["cl_off"]["auto"][0] and "停用" in rows["cl_off"]["auto"][1]
     assert not rows["cl_friend"]["auto"][0] and "本人" in rows["cl_friend"]["auto"][1]
     assert not rows["ag_gone"]["auto"][0] and rows["ag_gone"]["problems"]
+    # Wave 1 B1：已從 T3 移除且無獨立 config_dir（或 access_ends 已過期）之 claudeAgent 副實例一律拒用並列入 problems
+    mine_orphan = {"instances": {
+        "claudeAgent": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23"},
+        "claudeAgent_sub_gone": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23"},
+        "claudeAgent_sub_expired": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23",
+                                    "access_ends": "2026-11-28T00:00:00+08:00"},
+    }}
+    ro = by_id(registry(t3, mine_orphan, terms, now=datetime(2026, 12, 2, tzinfo=timezone.utc)))
+    assert ro["claudeAgent"]["auto"][0]  # 預設主實例可走本機 CLI
+    assert not ro["claudeAgent_sub_gone"]["auto"][0] and "T3 裡沒有這個實例" in ro["claudeAgent_sub_gone"]["auto"][1]
+    assert not ro["claudeAgent_sub_expired"]["auto"][0] and "訂閱已到期" in ro["claudeAgent_sub_expired"]["auto"][1]
+    assert any("訂閱已到期" in p for p in ro["claudeAgent_sub_expired"]["problems"])
     # P1-C3：Antigravity 缺填 owner 或不是本人一律拒用，並列進 problems
     t3x = {**t3, "ag_noowner": {"driver": "antigravity", "label": "N", "enabled": True, "auth_mode": None},
            "ag_friend": {"driver": "antigravity", "label": "F", "enabled": True, "auth_mode": None}}
