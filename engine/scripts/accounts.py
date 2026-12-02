@@ -480,7 +480,8 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
     rates = rates_index() if rates is None else rates
     avail = instance_models(state)
     roles_all = role_models(pol)
-    pdoc = account_pool.load_state(state) if pool_doc is None else pool_doc
+    pdoc = account_pool.load_dispatch_state(state) if pool_doc is None else pool_doc
+    shared_agy = account_pool.deskcat_agy_snapshot() if any(r["driver"] == "antigravity" for r in rows) else {}
 
     def judge(iid, model):
         if iid == "native":
@@ -494,6 +495,12 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
         blk, bwhy, _ = account_pool.is_blocked(pdoc, iid, driver=r["driver"], model=model)
         if blk:
             return False, bwhy
+        if r["driver"] == "antigravity":
+            observed = account_pool.effective_agy_quota(pdoc["accounts"].get(iid), iid, shared=shared_agy)
+            bucket = account_pool.bucket_of("antigravity", model)
+            status = account_pool._agy_bucket_status(observed, bucket, account_pool.utc_now(None))
+            if status and status["exhausted"]:
+                return False, f"{bucket} 額度已用盡，{status['text']}"
         st, mwhy = model_status(model, avail.get(iid), mine, rates, role_models(pol, r["driver"]), driver=r["driver"])
         if st == "filtered":
             return False, mwhy
