@@ -353,7 +353,7 @@
     }
     if (tab === "accounts") {
       if (!state.doctor) loadDoctor(false);
-      if (!state.accounts) loadAccounts(false);
+      void loadAccounts(false);
     }
     if (tab === "settings") {
       renderSettingsPage();
@@ -1531,7 +1531,7 @@
     } finally {
       if (btn) {
         btn.disabled = false;
-        btn.textContent = "刷新額度";
+        btn.textContent = "重新讀取額度";
       }
     }
   }
