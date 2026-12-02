@@ -1559,7 +1559,7 @@ body.is-stale .rt-dot { opacity: 0.35; }
     top: 0;
     z-index: 10;
   }
-  .detail-bar-actions { display: flex; gap: 4px; }
+  .detail-bar-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px; }
   body.in-detail #btn-reconcile-all { display: none; }
   .proj-row.is-selected { background: transparent; box-shadow: none; }
 

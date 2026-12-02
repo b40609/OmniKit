@@ -236,7 +236,7 @@
                 <div class="cmd-thread-main">
                   <div class="cmd-thread-top">
                     <button type="button" class="cmd-proj-chip" data-goto-project="${esc(it.projectId)}">${esc(it.projectName)}</button>
-                    <span class="cmd-thread-meta ${stCls}">${esc(it.statusLabel)}${age ? ` · ${esc(age)}` : ""}${it.overloaded ? " · 超載" : ""}</span>
+                    <span class="cmd-thread-meta ${stCls}">${esc(it.statusLabel)}${age ? ` · ${esc(age)}` : ""}${it.overloaded ? " · 紀錄較長" : ""}</span>
                   </div>
                   <div class="cmd-thread-title" title="${esc(it.title)}">${esc(it.title)}</div>
                 </div>
@@ -971,7 +971,7 @@
           foot.push("<span>遠端</span>");
         }
         if (p.t3?.unsettled_count > 0) foot.push(`<span>${p.t3.unsettled_count} 條對話</span>`);
-        if (p.t3?.overloaded_count > 0) foot.push(`<span class="f-alert">對話超載</span>`);
+        if (p.t3?.overloaded_count > 0) foot.push(`<span>${p.t3.overloaded_count} 條紀錄較長</span>`);
         foot.push(`<span>${esc(p.last_activity_age)}</span>`);
 
         html.push(`
@@ -1033,7 +1033,7 @@
         </div>`;
     } else if (p.stale || p.t3?.overloaded_count > 0) {
       const msgs = [...(p.stale_reasons || [])];
-      if (p.t3?.overloaded_count > 0) msgs.push(`${p.t3.overloaded_count} 條主線超過 ${ov.settings.overload_items} 項，建議交接`);
+      if (p.t3?.overloaded_count > 0) msgs.push(`${p.t3.overloaded_count} 條對話各累積至少 ${ov.settings.overload_items} 筆紀錄。可在本頁查看結論與下一步`);
       alertBanner = `
         <div class="alert-strip">
           <div class="alert-strip-msg">${ICON.alert}<span>${esc(msgs.join("；"))}</span></div>
@@ -1057,8 +1057,15 @@
       ? `<button type="button" class="btn btn-sm ${p.stale && !isBusy ? "btn-primary" : ""} ${extra}" data-reconcile="${esc(p.id)}" ${isBusy ? "disabled" : ""}>${ICON.sync}${isBusy ? "更新中" : "更新狀態板"}</button>`
       : "";
     const safePrimaryT3 = safeUrl(p.primary_t3_url);
+    const mainUrl = safeUrl(p.mainline?.link);
+    const destination = {
+      mainline: "繼續專案主線", mainline_now_md: "繼續專案主線", waiting_thread: "回覆待決對話",
+      latest_thread: "開啟最近對話", t3_home: "開啟 T3 首頁",
+    }[p.primary_t3_reason] || "開啟 T3";
+    const mainLink = mainUrl && mainUrl !== safePrimaryT3
+      ? `<a class="btn btn-sm" href="${esc(mainUrl)}" target="_blank" rel="noopener">繼續專案主線 ${ICON.ext}</a>` : "";
     const t3Link = safePrimaryT3
-      ? `<a class="btn btn-sm" href="${esc(safePrimaryT3)}" target="_blank" rel="noopener">T3 ${ICON.ext}</a>`
+      ? `<a class="btn btn-sm" href="${esc(safePrimaryT3)}" target="_blank" rel="noopener">${destination} ${ICON.ext}</a>`
       : "";
 
     const nxt = p.now.next_action;
@@ -1120,8 +1127,8 @@
             return `
             <div class="thread-item">
               <div class="thread-main">
-                <div class="thread-name">${esc(t.title)}</div>
-                <div class="thread-sub">${esc(t.status)} · <span class="${t.overloaded ? "is-over" : ""}">${t.item_count} 項${t.overloaded ? "，超載" : ""}</span>${t.model ? ` · ${esc(t.model)}` : ""}</div>
+                <div class="thread-name">${t.is_mainline ? "主線 · " : ""}${esc(t.title)}</div>
+                <div class="thread-sub">${esc(t.status)} · <span class="${t.overloaded ? "is-over" : ""}">${t.item_count} 項${t.overloaded ? "，紀錄較長" : ""}</span>${t.model ? ` · ${esc(t.model)}` : ""}</div>
               </div>
               ${safeTLink ? `<a class="btn btn-sm" href="${esc(safeTLink)}" target="_blank" rel="noopener">開啟 ${ICON.ext}</a>` : ""}
             </div>`;
@@ -1135,7 +1142,7 @@
     root.innerHTML = `
       <div class="detail-bar">
         <button type="button" class="btn btn-quiet" id="btn-mobile-back">${ICON.back}專案清單</button>
-        <div class="detail-bar-actions">${reconcileBtn()}${t3Link}</div>
+        <div class="detail-bar-actions">${mainLink}${t3Link}${reconcileBtn()}</div>
       </div>
 
       <header class="insp-header">
@@ -1148,7 +1155,7 @@
         <h2 class="insp-title">${esc(p.name)}</h2>
         <div class="insp-meta">${meta.join("")}</div>
         <div class="insp-actions">
-          <span class="desk-only actions-contents">${reconcileBtn()}${safePrimaryT3 ? `<a class="btn btn-sm" href="${esc(safePrimaryT3)}" target="_blank" rel="noopener">打開 T3 ${ICON.ext}</a>` : ""}</span>
+          <span class="desk-only actions-contents">${mainLink}${t3Link}${reconcileBtn()}</span>
           <button type="button" class="btn btn-sm" data-view-now="${esc(p.id)}">${ICON.file}NOW.md 與歷史</button>
           <button type="button" class="btn btn-sm" data-copy-next="${esc(p.id)}">${ICON.copy}複製下一步</button>
           <button type="button" class="btn btn-sm" data-copy-raw="${esc(verifyPrompt)}">${ICON.shield}複製驗收指令</button>
@@ -1438,11 +1445,17 @@
     if (btn) btn.disabled = true;
     panel.innerHTML = `<div class="empty-inline" style="padding:12px;">正在檢查三家 Agent 規則、技能連結、MCP 與護欄健康度…</div>`;
     try {
-      state.doctor = await api("/api/doctor");
+      try {
+        state.doctor = await api("/api/doctor");
+      } catch {
+        panel.textContent = "暫時未取得結果，正在重新檢查…";
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+        state.doctor = await api("/api/doctor");
+      }
       renderDoctor();
       if (showMsg) showToast("已完成健康檢查");
     } catch (err) {
-      panel.innerHTML = `<div class="empty-inline">健康檢查失敗：${esc(err.message)}</div>`;
+      panel.innerHTML = `<div class="empty-inline">這次未取得檢查結果。請按「執行健康檢查」重試。<details><summary>查看錯誤原因</summary>${esc(err.message)}</details></div>`;
     } finally {
       if (btn) btn.disabled = false;
     }
@@ -1742,7 +1755,7 @@
             <input id="set-parked-days" type="number" min="1" max="60" value="${ovSet.parked_days ?? 3}">
           </div>
           <div class="field">
-            <label for="set-overload">主線對話超過幾項提醒交接</label>
+            <label for="set-overload">單條對話累積幾筆時提示紀錄較長</label>
             <input id="set-overload" type="number" min="100" max="10000" step="100" value="${ovSet.overload_items ?? 1000}">
           </div>
         </div>

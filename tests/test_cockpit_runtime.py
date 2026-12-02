@@ -619,3 +619,13 @@ def test_poller_auto_syncs_new_t3_antigravity_instance(box: Path, monkeypatch: p
     (inst_dir / "config" / "plugins" / "omnikit" / "hooks.json").write_text("{}", encoding="utf-8")
     app.poll_once()
     assert len(calls) == 1
+
+
+def test_cockpit_build_changes_with_doctor_dependency(tmp_path):
+    helpers = tmp_path / "engine" / "scripts"
+    helpers.mkdir(parents=True)
+    homes = helpers / "homes.py"
+    homes.write_text("old = True")
+    before = server._source_build(tmp_path)
+    homes.write_text("new = True")
+    assert server._source_build(tmp_path) != before
