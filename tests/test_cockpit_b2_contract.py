@@ -8,6 +8,8 @@ import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "engine" / "scripts"
 if str(ROOT) not in sys.path:
@@ -18,10 +20,19 @@ if str(SCRIPTS) not in sys.path:
 import doctor
 import inbox
 import mem
+import mem_gate
 import status as status_mod
 import validate
 
 from engine.cockpit import collector
+
+
+@pytest.fixture(autouse=True)
+def _isolate_sys_temp_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_temp = tmp_path / "sys_temp"
+    fake_temp.mkdir(exist_ok=True)
+    roots = [mem_gate._norm_raw(fake_temp), mem_gate._norm_real(fake_temp)]
+    monkeypatch.setattr(mem_gate, "_temp_roots", lambda _env: roots)
 
 
 def _make_fake_project(tmp_path: Path, pid: str = "DemoProj") -> tuple[Path, Path]:
@@ -299,7 +310,16 @@ def test_status_now_length_gate_and_archive_equivalence(tmp_path: Path) -> None:
     big_now = (
         f"# DemoProj 目前狀態\n- 更新時間：2026-12-02 12:00\n- 專案路徑：{proj}\n"
         f"- 主線對話：t3-thread://demo/main\n\n"
-        f"## 完工路徑\n- [x] 第一步\n- [ ] 第二步\n\n"
+        f"## 完工路徑\n還有 2 步，完成 1 步（三波計畫）\n"
+        f"- [x] 第一波：規則與工作台地基合併。\n"
+        f"- [ ] 第二波：記憶與狀態核心通過審查並合併。\n"
+        f"- [ ] 第三波：桌面指揮中心呈現殼驗收。\n\n"
+        f"### 里程碑待辦清單\n"
+        f"- [ ] 獨立單候選一：隔離環境安裝主流程實測。\n"
+        f"- [ ] 獨立單候選二：多使用者分工適配評估。\n"
+        f"- [ ] 獨立單候選三：額度共池實測驗證。\n"
+        f"- [ ] 獨立單候選四：護欄跨三家補齊。\n"
+        f"- [ ] 獨立單候選五：官方功能雷達掃描。\n\n"
         f"## 進行中的線\n- 進行中任務 A\n\n"
         f"## 等使用者決定的事\n- 待確認項目 X\n\n"
         f"## 下一步\n- 【agent 可直接做】跑驗證\n\n"
@@ -309,9 +329,10 @@ def test_status_now_length_gate_and_archive_equivalence(tmp_path: Path) -> None:
     now_f = state / "status" / "DemoProj" / "NOW.md"
     now_f.write_text(big_now, encoding="utf-8")
 
-    # B5：預設 save 超過 6,144 B 必回 exit 1
-    rc_reject = status_mod.main(["--state-dir", str(state), "save", "-m", "oversize test", "--path", "DemoProj/NOW.md"])
-    assert rc_reject == 1
+    # B5：預設 save 超過 6,144 B 必回 exit 1（包含目錄與 ./ 寫法皆不可繞過）
+    assert status_mod.main(["--state-dir", str(state), "save", "-m", "oversize test", "--path", "DemoProj/NOW.md"]) == 1
+    assert status_mod.main(["--state-dir", str(state), "save", "-m", "oversize dir", "--path", "DemoProj"]) == 1
+    assert status_mod.main(["--state-dir", str(state), "save", "-m", "oversize dot", "--path", "./DemoProj/NOW.md"]) == 1
     # 加 --allow-oversize 缺 --reason 仍拒
     rc_no_reason = status_mod.main(["--state-dir", str(state), "save", "-m", "no reason", "--path", "DemoProj/NOW.md", "--allow-oversize"])
     assert rc_no_reason == 1
@@ -323,8 +344,9 @@ def test_status_now_length_gate_and_archive_equivalence(tmp_path: Path) -> None:
     assert rc_allow == 0
     assert (state / "status" / "DemoProj" / "oversize-audit.jsonl").is_file()
 
-    # 遷移前 parse_now_md
+    # 遷移前 parse_now_md（含全部 8 條 steps）
     before_parsed = collector.parse_now_md(now_f.read_text("utf-8"))
+    assert len(before_parsed["progress"]["steps"]) == 8
     rc_arch = status_mod.main(["--state-dir", str(state), "now-archive", "--project", "DemoProj"])
     assert rc_arch == 0
     new_text = now_f.read_text("utf-8")
@@ -335,6 +357,12 @@ def test_status_now_length_gate_and_archive_equivalence(tmp_path: Path) -> None:
     assert after_parsed["main_thread"] == before_parsed["main_thread"]
     assert after_parsed["decisions"] == before_parsed["decisions"]
     assert after_parsed["next_actions"] == before_parsed["next_actions"]
+
+    # 若步驟本身過大無法壓回上限，回 ok=False 且絕不覆寫原檔
+    huge_orig = now_f.read_text("utf-8")
+    r_impossible = status_mod.archive_project_now("DemoProj", state=state, max_bytes=200)
+    assert r_impossible["ok"] is False
+    assert now_f.read_text("utf-8") == huge_orig
 
 
 def test_validate_agentskills_4_checks_and_auto_skill_budget(tmp_path: Path) -> None:
