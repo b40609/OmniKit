@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import hmac
 import io
 import json
@@ -61,7 +62,17 @@ FORWARD_HEADERS = (
 )
 TOKEN_HEADER = "X-OmniKit-Token"
 HOSTS_ENV = "OMNIKIT_COCKPIT_HOSTS"
-SERVER_VERSION = "0.3.1"
+def _source_build(root: Path) -> str:
+    """以實際載入版本的本機原始碼辨識常駐行程，亦支援無 .git 的安裝。"""
+    digest = hashlib.sha256()
+    for pattern in ("scripts/cockpit.py", "engine/cockpit/*.py", "engine/scripts/*.py"):
+        for path in sorted(root.glob(pattern)):
+            digest.update(path.relative_to(root).as_posix().encode() + b"\0")
+            digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()[:16]
+
+
+SERVER_VERSION = f"0.3.1+{_source_build(collector.ROOT)}"
 QUERY_IN_REQ_RE = re.compile(r'(\"[A-Z]+\s+[^\s?\"]+)\?[^\s\"]*(\s+HTTP/[^\"]+\")')
 
 HABIT_CATALOG = [

@@ -1011,6 +1011,11 @@ def rewrite_t3_link(original_link: str | None, t3_base_url: str) -> str:
     base = t3_base_url.strip().rstrip("/")
     if not link:
         return base
+    if link.startswith("t3-thread://v2/"):
+        link = "https://app.t3.codes/threads/" + link.removeprefix("t3-thread://v2/")
+    if link.startswith("t3://thread/"):
+        # 舊格式沒有環境 ID，無法還原可供手機開啟的網頁網址。
+        return ""
     if not base:
         return link
     parsed = urlparse(link)
@@ -2148,7 +2153,7 @@ def probe_t3_threads(
             "blocked_on_thread_wait": bool(th.get("blockedOnThreadWait")),
             "open_pr_count": open_pr_count,
             "overloaded": items >= overload_items,
-            "link": rewrite_t3_link(th.get("link"), t3_base_url),
+            "link": rewrite_t3_link(th["link"], t3_base_url) if th.get("link") else "",
             "app_link": str(th.get("link") or ""),
             "status_tag": "",
             "tag_known": False,
@@ -2453,8 +2458,8 @@ def _build_commands(pid: str, now_rel: str, now_info: dict[str, Any], stale_reas
         parts.append(f"偵測到狀態提醒：{'；'.join(stale_reasons)}。")
     if t3_info.get("ready_to_settle_count"):
         parts.append(f"另外請檢查 {t3_info['ready_to_settle_count']} 條已完成但未 settle 的子對話並協助收尾。")
-    if t3_info.get("overloaded_count"):
-        parts.append("主線對話已超載，請一併準備交接檔。")
+    if any(t.get("is_mainline") and t.get("overloaded") for t in t3_info.get("threads") or []):
+        parts.append("主線紀錄較長，請把已定案、未完事項與唯一下一步寫進狀態板，沿用已登記的主線。")
     reconcile_prompt = "".join(parts)
     return {"next_prompt": next_prompt, "reconcile_prompt": reconcile_prompt}
 
@@ -2545,7 +2550,6 @@ def collect_project(
     failed_count = int(t3_info.get("failed_count") or 0)
     running_count = int(t3_info.get("running_count") or 0)
     ready_settle_count = int(t3_info.get("ready_to_settle_count") or 0)
-    overloaded_count = int(t3_info.get("overloaded_count") or 0)
     dirty_count = int(git_info.get("dirty_count") or 0)
 
     # 球權分流判定（R1-2：不滿意待改只影響 health＝refining，不再把專案推進「卡在你身上」）
@@ -2566,8 +2570,6 @@ def collect_project(
     settle_reasons: list[str] = []
     if ready_settle_count > 0:
         settle_reasons.append(f"{ready_settle_count} 條對話待 settle")
-    if overloaded_count > 0:
-        settle_reasons.append(f"{overloaded_count} 條主線超載（>={cfg['overload_items']} 項）")
     if stale_reasons and days_idle <= cfg["parked_days"]:
         settle_reasons.append(stale_reasons[0])
 
@@ -2601,17 +2603,20 @@ def collect_project(
     main_thread = next((t for t in threads_list if main_tid and t.get("thread_id") == main_tid), None)
     waiting_threads = [t for t in threads_list if t.get("bucket") == "needs_me"]
     waiting_subagents = [t for t in waiting_threads if t.get("is_subagent") and not t.get("is_mainline")]
+    main_url = (main_thread or {}).get("link") or ""
+    registered = str((mainline or {}).get("link") or "")
+    if not main_url and registered.startswith(("http://", "https://", "t3-thread://v2/")):
+        main_url = rewrite_t3_link(registered, cfg["t3_base_url"])
     primary_t3_url = ""
     primary_reason = ""
     if waiting_subagents and not any(t.get("is_mainline") for t in waiting_threads):
         oldest = min(waiting_subagents, key=lambda t: t.get("updated_at") or "")
         primary_t3_url, primary_reason = oldest.get("link") or "", "waiting_thread"
-    if not primary_t3_url and main_thread:
-        primary_t3_url, primary_reason = main_thread.get("link") or "", "mainline"
-    if not primary_t3_url and mainline and str(mainline.get("link") or "").startswith(("https://", "t3-thread://", "t3://")):
-        primary_t3_url, primary_reason = str(mainline["link"]), "mainline_now_md"
-    if not primary_t3_url and threads_list:
-        primary_t3_url, primary_reason = threads_list[0].get("link") or "", "latest_thread"
+    if not primary_t3_url and main_url:
+        primary_t3_url, primary_reason = main_url, "mainline" if main_thread else "mainline_now_md"
+    if not primary_t3_url:
+        latest_link = next((t["link"] for t in threads_list if t.get("link")), "")
+        primary_t3_url, primary_reason = latest_link, "latest_thread"
     if not primary_t3_url:
         primary_t3_url, primary_reason = cfg["t3_base_url"], "t3_home"
 
@@ -2640,7 +2645,7 @@ def collect_project(
         "commands": commands,
         "primary_t3_url": primary_t3_url,
         "primary_t3_reason": primary_reason,
-        "mainline": ({"thread_id": main_tid, "source": (mainline or {}).get("source"),
+        "mainline": ({"thread_id": main_tid, "source": (mainline or {}).get("source"), "link": main_url,
                       "pinned": main_thread.get("pinned") if main_thread else None,
                       "title": main_thread.get("title") if main_thread else ""} if main_tid else None),
         "runtime": runtime_project,
@@ -3217,8 +3222,8 @@ def _collect_codex_status(home: Path | None = None) -> list[dict[str, Any]]:
         for f in homes_mod.discover(h):
             if f.agent == "codex" and f.path not in dirs:
                 dirs.append(f.path)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"[cockpit] 無法列舉其他 Codex 設定目錄（{type(exc).__name__}），僅檢查預設目錄。\n")
 
     out: list[dict[str, Any]] = []
     has_cli = bool(shutil.which("codex") or shutil.which("codex.cmd"))
