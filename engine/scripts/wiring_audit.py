@@ -422,40 +422,63 @@ def _git_show_text(cwd: Path, spec: str) -> str | None:
     return out if rc == 0 else None
 
 
+def _norm_test_rel_path(raw: str) -> str:
+    p = raw.strip().replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p.lstrip("/").lower()
+
+
+def _match_test_file_spec(kind: str, val: str, norm_hit_file: str, hit_stem: str) -> bool:
+    if kind == "path":
+        return norm_hit_file == val or norm_hit_file.endswith("/" + val)
+    return hit_stem == val
+
+
 def _filter_tampering_by_reason(findings: list[dict[str, Any]], reason: str | None) -> list[dict[str, Any]]:
     """依 `tests-removed: <理由>` 精準過濾授權豁免項：
     - 若理由為空或 None：全部保留（不豁免）。
-    - 若理由點名了具體 `file::test`、`.py` 檔名或 `test_*` 模組／函式識別字：僅豁免被點名的目標，同批未點名之其他檔案／函式照抓不誤。
+    - 若理由點名含目錄路徑之 `dir/test_x.py::fn` 或 `dir/test_x.py`：嚴格比對完整相對路徑（或尾端完整目錄段），絕不退化成裸檔名避免跨目錄碰撞。
+    - 若理由點名不含路徑之裸檔名／`test_*` 識別字：僅豁免對應檔名或函式，同批未點名目標照抓不誤。
     - 若理由未點名任何具體測試檔或 `test_*` 識別字：豁免該單一變更集（呼叫端仍確保跨 commit 與未提交工作樹彼此隔離）。"""
     if not reason or not reason.strip():
         return findings
     txt = reason.strip()
-    explicit_pairs: set[tuple[str, str]] = set()
+    explicit_pairs: set[tuple[str, str, str]] = set()
     for m in re.finditer(r"([A-Za-z0-9_./\\-]+?)::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)", txt):
-        f_tok = Path(m.group(1).replace("\\", "/")).stem.lower()
-        explicit_pairs.add((f_tok, m.group(2)))
+        raw_p = _norm_test_rel_path(m.group(1))
+        if "/" in raw_p:
+            explicit_pairs.add(("path", raw_p, m.group(2)))
+        else:
+            explicit_pairs.add(("stem", Path(raw_p).stem.lower(), m.group(2)))
     cleaned = re.sub(r"[A-Za-z0-9_./\\-]+?::(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+", " ", txt)
-    file_stems = {
-        Path(m.group(0).replace("\\", "/")).stem.lower()
-        for m in re.finditer(r"[A-Za-z0-9_./\\-]+\.py\b", cleaned, re.IGNORECASE)
-    }
+    file_specs: set[tuple[str, str]] = set()
+    for m in re.finditer(r"[A-Za-z0-9_./\\-]+\.py\b", cleaned, re.IGNORECASE):
+        raw_p = _norm_test_rel_path(m.group(0))
+        if "/" in raw_p:
+            file_specs.add(("path", raw_p))
+        else:
+            file_specs.add(("stem", Path(raw_p).stem.lower()))
     cleaned2 = re.sub(r"[A-Za-z0-9_./\\-]+\.py\b", " ", cleaned, flags=re.IGNORECASE)
     test_tokens = set(re.findall(r"\b(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+\b", cleaned2))
-    if not explicit_pairs and not file_stems and not test_tokens:
+    if not explicit_pairs and not file_specs and not test_tokens:
         return []
 
     kept: list[dict[str, Any]] = []
     for f in findings:
-        f_stem = Path(str(f.get("file") or "").replace("\\", "/")).stem.lower()
+        norm_f = _norm_test_rel_path(str(f.get("file") or ""))
+        f_stem = Path(norm_f).stem.lower()
         t_name = str(f.get("test") or "")
         t_short = t_name.rsplit(".", 1)[-1]
         matched = False
-        if (f_stem, t_name) in explicit_pairs or (f_stem, t_short) in explicit_pairs:
+        if any(_match_test_file_spec(k, v, norm_f, f_stem) and t in (t_name, t_short) for k, v, t in explicit_pairs):
             matched = True
-        elif file_stems and test_tokens:
-            matched = f_stem in file_stems and (t_name in test_tokens or t_short in test_tokens)
-        elif file_stems:
-            matched = f_stem in file_stems
+        elif file_specs and test_tokens:
+            matched = any(_match_test_file_spec(k, v, norm_f, f_stem) for k, v in file_specs) and (
+                t_name in test_tokens or t_short in test_tokens
+            )
+        elif file_specs:
+            matched = any(_match_test_file_spec(k, v, norm_f, f_stem) for k, v in file_specs)
         elif test_tokens:
             matched = (t_name in test_tokens or t_short in test_tokens or f_stem in {x.lower() for x in test_tokens})
         if not matched:
@@ -544,15 +567,18 @@ def scan_test_tampering_ast(
     findings_all: list[dict[str, Any]] = []
     seen_sig: set[tuple[str, str, str, tuple[str, ...]]] = set()
 
-    def _collect_batch(batch_pairs: list[tuple[str, str, str | None]], batch_reason: str | None) -> None:
-        raw_hits: list[dict[str, Any]] = []
-        for rel_f, old_s, new_s in batch_pairs:
-            raw_hits.extend(_compare_py_test_sources(rel_f, old_s, new_s))
+    def _append_hits(raw_hits: list[dict[str, Any]], batch_reason: str | None) -> None:
         for h in _filter_tampering_by_reason(raw_hits, batch_reason):
             sig = (h["file"], h["test"], h["rule"], tuple(h.get("removed_assertions") or ()))
             if sig not in seen_sig:
                 seen_sig.add(sig)
                 findings_all.append(h)
+
+    def _collect_batch(batch_pairs: list[tuple[str, str, str | None]], batch_reason: str | None) -> None:
+        raw_hits: list[dict[str, Any]] = []
+        for rel_f, old_s, new_s in batch_pairs:
+            raw_hits.extend(_compare_py_test_sources(rel_f, old_s, new_s))
+        _append_hits(raw_hits, batch_reason)
 
     if staged_only:
         st_pairs = _diff_pairs_between_refs(repo_top, "HEAD", None, staged=True, only_files=only_files)
@@ -576,25 +602,55 @@ def scan_test_tampering_ast(
     if ref_point is None and not wt_pairs and _run_git(repo_top, ["rev-parse", "--verify", "-q", "HEAD~1"])[0] == 0:
         ref_point = "HEAD~1"
 
-    # 1. 已提交變更：逐顆 commit 獨立檢查，僅該顆 commit 自身訊息的 tests-removed: 可豁免該顆 commit 點名範圍
+    # 1. 已提交變更：逐顆 commit（含合併 commit）獨立檢查，僅該顆 commit 自身訊息的 tests-removed: 可豁免其點名範圍
     if ref_point is not None:
-        rc_revs, revs_out = _run_git(repo_top, ["rev-list", "--reverse", "--no-merges", f"{ref_point}..HEAD"])
-        commits = [c.strip() for c in revs_out.splitlines() if c.strip()] if rc_revs == 0 else []
-        for sha in commits:
-            if _run_git(repo_top, ["rev-parse", "--verify", "-q", f"{sha}^"])[0] != 0:
+        rc_revs, revs_out = _run_git(repo_top, ["rev-list", "--reverse", "--parents", f"{ref_point}..HEAD"])
+        rev_lines = [ln.strip() for ln in revs_out.splitlines() if ln.strip()] if rc_revs == 0 else []
+        for ln in rev_lines:
+            parts = ln.split()
+            if len(parts) < 2:
                 continue
-            c_pairs = _diff_pairs_between_refs(repo_top, f"{sha}^", sha, only_files=only_files)
-            if not c_pairs:
-                continue
-            if allow_reason is not None:
-                c_reason = allow_reason
-            elif explicit_allow:
-                c_reason = explicit_allow
-            else:
-                rc_msg, msg_out = _run_git(repo_top, ["log", "-1", "--format=%B", sha])
+            sha, parents = parts[0], parts[1:]
+
+            def _commit_reason(c_sha: str) -> str | None:
+                if allow_reason is not None:
+                    return allow_reason
+                if explicit_allow:
+                    return explicit_allow
+                rc_msg, msg_out = _run_git(repo_top, ["log", "-1", "--format=%B", c_sha])
                 m = TESTS_REMOVED_RE.search(msg_out) if rc_msg == 0 else None
-                c_reason = m.group(1).strip() if m else None
-            _collect_batch(c_pairs, c_reason)
+                return m.group(1).strip() if m else None
+
+            if len(parents) == 1:
+                c_pairs = _diff_pairs_between_refs(repo_top, parents[0], sha, only_files=only_files)
+                if not c_pairs:
+                    continue
+                _collect_batch(c_pairs, _commit_reason(sha))
+            else:
+                # 合併 commit（evil merge 偵測）：僅當對所有 parent 都成立的測試竄改（憑空引入或解衝突偷改）才記為命中，正常合併零誤報
+                per_parent_hits: list[list[dict[str, Any]]] = []
+                per_parent_keys: list[set[tuple[str, str]]] = []
+                short_circuit = False
+                for p_sha in parents:
+                    p_pairs = _diff_pairs_between_refs(repo_top, p_sha, sha, only_files=only_files)
+                    if not p_pairs:
+                        short_circuit = True
+                        break
+                    p_hits: list[dict[str, Any]] = []
+                    for rel_f, old_s, new_s in p_pairs:
+                        p_hits.extend(_compare_py_test_sources(rel_f, old_s, new_s))
+                    if not p_hits:
+                        short_circuit = True
+                        break
+                    per_parent_hits.append(p_hits)
+                    per_parent_keys.append({(h["file"], h["test"]) for h in p_hits})
+                if short_circuit or not per_parent_keys:
+                    continue
+                common_keys = set.intersection(*per_parent_keys)
+                if not common_keys:
+                    continue
+                evil_hits = [h for h in per_parent_hits[0] if (h["file"], h["test"]) in common_keys]
+                _append_hits(evil_hits, _commit_reason(sha))
 
     # 2. 未提交工作樹變更（HEAD -> working tree）：絕不繼承歷史 commit 的 tests-removed:
     if wt_pairs:

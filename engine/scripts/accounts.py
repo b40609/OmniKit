@@ -146,6 +146,13 @@ def access_end(row):
     return dt if dt.tzinfo else dt.astimezone()
 
 
+def _expand_dir(raw: str) -> Path:
+    s = raw.strip()
+    if s == "~" or s.startswith(("~/", "~\\")):
+        return Path.home() / s[2:] if len(s) > 1 else Path.home()
+    return Path(os.path.expandvars(s))
+
+
 def registry(t3, mine, terms, now=None):
     """T3 實例＋profile 登記 → 名冊。兩邊對不上的也列出來，附問題。"""
     reg = ((mine or {}).get("instances") or {})
@@ -159,8 +166,11 @@ def registry(t3, mine, terms, now=None):
             continue  # T3 其他 driver（cursor、grok 等）OmniKit 目前不派
         auth, term = terms_row(terms, driver, spec.get("auth_mode") or (live or {}).get("auth_mode"))
         scope = spec.get("usage_scope") or ("auto_dispatch" if spec.get("classes") else "manual_only")
+        live_has_hp = isinstance(live, dict) and "home_path" in live
+        hpath = live.get("home_path") if live_has_hp and isinstance(live.get("home_path"), str) else None
         r = {"id": iid, "driver": driver, "label": (live or {}).get("label") or spec.get("account") or iid,
              "account": spec.get("account"), "config_dir": spec.get("config_dir"),
+             "home_path": hpath, "home_path_checked": live_has_hp,
              "enabled": (live or {}).get("enabled", True) if live else None,
              "in_t3": (live is not None) if t3 is not None else None, "registered": iid in reg, "auth_mode": auth, "owner": spec.get("owner"),
              "usage_scope": scope, "classes": list(spec.get("classes") or []), "tos_ack": spec.get("tos_ack"),
@@ -176,6 +186,16 @@ def registry(t3, mine, terms, now=None):
         # 不當作問題：純手動備用帳號在 T3 登入即可用，不必為了消警告手改 dispatch.md。
         if live is not None and not live.get("enabled", True):
             r["problems"].append("T3 裡停用")
+        if driver == "claudeAgent":
+            cdir = spec.get("config_dir")
+            has_cdir = isinstance(cdir, str) and bool(cdir.strip())
+            if has_cdir and not _expand_dir(cdir).is_dir():
+                r["problems"].append(f"Claude 設定目錄不存在：{cdir}")
+            elif iid != "claudeAgent" and live_has_hp and not has_cdir:
+                if not (isinstance(hpath, str) and hpath.strip()):
+                    r["problems"].append("T3 裡的 Claude 副實例未設定 homePath 或 config_dir，拒用以免誤綁 ~/.claude")
+                elif not _expand_dir(hpath).is_dir():
+                    r["problems"].append(f"T3 Claude 副實例 homePath 目錄不存在：{hpath}")
         if scope not in SCOPES:
             r["problems"].append(f"usage_scope 要是 {list(SCOPES)} 之一：{scope}")
         if driver == "antigravity" and iid in reg and spec.get("owner") != "self":
@@ -201,12 +221,24 @@ def can_auto(row, what="auto_dispatch", now=None):
     if row["driver"] == "antigravity" and row.get("owner") != "self":
         # P1-C3：Antigravity 不接受「沒寫就當本人」；缺填 owner 一樣拒用，避免把別人的帳號排進派工
         return False, f"Antigravity 實例沒有登記 owner: self（目前 {row.get('owner')!r}）；本人持有確認前拒用"
-    if row["in_t3"] is False:
-        if row["driver"] != "claudeAgent" or row["id"] != "claudeAgent":
-            return False, "T3 裡沒有這個實例"
+    if row["driver"] == "claudeAgent":
         cdir = row.get("config_dir")
-        if isinstance(cdir, str) and cdir.strip() and not Path(cdir).expanduser().is_dir():
+        has_cdir = isinstance(cdir, str) and bool(cdir.strip())
+        if has_cdir and not _expand_dir(cdir).is_dir():
             return False, f"Claude 設定目錄不存在：{cdir}"
+        if row["id"] != "claudeAgent":
+            if row["in_t3"] is False:
+                return False, "T3 裡沒有這個實例"
+            if row["in_t3"] is None and not has_cdir:
+                return False, "沒有 T3 設定檔且未設定有效 config_dir，拒用 Claude 副實例以免誤綁 ~/.claude"
+            if row["in_t3"] is True and row.get("home_path_checked") and not has_cdir:
+                hpath = row.get("home_path")
+                if not (isinstance(hpath, str) and hpath.strip()):
+                    return False, "T3 裡的 Claude 副實例未設定 homePath 或 config_dir，拒用以免誤綁 ~/.claude"
+                if not _expand_dir(hpath).is_dir():
+                    return False, f"T3 Claude 副實例 homePath 目錄不存在：{hpath}"
+    elif row["in_t3"] is False:
+        return False, "T3 裡沒有這個實例"
     perm = row["terms"].get(what, "needs_ack")
     if perm == "forbidden":
         return False, f"規約不允許（{row['driver']} {row['auth_mode']}：{what} forbidden）"

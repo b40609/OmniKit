@@ -155,6 +155,41 @@ def _fts_escape(term: str) -> str:
     return '"' + term.replace('"', '""') + '"'
 
 
+def _norm_url(raw: str) -> str:
+    """依 RFC 3986 正規化 URL：僅將 scheme 與 host 轉小寫，保留 path/query/fragment 大小寫並去除尾斜線。"""
+    from urllib.parse import urlsplit, urlunsplit
+
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    try:
+        parts = urlsplit(s)
+    except ValueError:
+        return s.rstrip("/")
+    if not parts.scheme or not parts.netloc:
+        return s.rstrip("/")
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    if not host:
+        return s.rstrip("/")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    if port is not None and not ((scheme == "http" and port == 80) or (scheme == "https" and port == 443)):
+        host_port = f"{host}:{port}"
+    else:
+        host_port = host
+    userinfo = ""
+    if parts.username is not None:
+        userinfo = parts.username + (f":{parts.password}" if parts.password is not None else "") + "@"
+    netloc = f"{userinfo}{host_port}"
+    path = parts.path.rstrip("/") if parts.path and parts.path != "/" else ("" if parts.path == "/" else parts.path)
+    return urlunsplit((scheme, netloc, path, parts.query, parts.fragment))
+
+
 def _load_ledger_entries(ledger_path: Path | None) -> tuple[dict[str, dict[str, Any]], dict[str, str], int]:
     """讀取 internalized_ledger.jsonl，依出現順序以最新處置覆蓋同 item_id / canonical_url 紀錄。
     回傳 (by_key, url_to_key, bad_lines)。"""
@@ -184,12 +219,13 @@ def _load_ledger_entries(ledger_path: Path | None) -> tuple[dict[str, dict[str, 
             continue
         iid = str(row.get("item_id") or row.get("id") or "").strip()
         curl = str(row.get("canonical_url") or row.get("repo_canonical_url") or row.get("url") or "").strip()
-        key = iid or curl or f"ledger_{idx}"
+        key = iid or _norm_url(curl) or f"ledger_{idx}"
         row_urls = [
-            str(row.get(u_field) or "").strip().lower().rstrip("/")
+            _norm_url(str(row.get(u_field) or ""))
             for u_field in ("url", "canonical_url", "repo_canonical_url")
             if str(row.get(u_field) or "").strip()
         ]
+        row_urls = [u for u in row_urls if u]
         stale_keys = {url_to_key[u_val] for u_val in row_urls if u_val in url_to_key and url_to_key[u_val] != key}
         for sk in stale_keys:
             by_key.pop(sk, None)
@@ -368,7 +404,7 @@ def search_omnikeep(
                         iid = str(d.get("id") or "").strip()
                         raw_url = str(d.get("url") or "").strip()
                         # 若該卡已在內化帳本有明確處置，交由帳本項目呈現（避免 purge=False 時雙重列印或漏標處置）
-                        if iid in ledger_by_key or (raw_url and raw_url.lower().rstrip("/") in ledger_url_map):
+                        if iid in ledger_by_key or (raw_url and _norm_url(raw_url) in ledger_url_map):
                             continue
                         if not include_archived and str(d.get("archived_at") or "").strip():
                             continue

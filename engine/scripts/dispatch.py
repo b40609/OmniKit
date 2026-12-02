@@ -2878,62 +2878,93 @@ _MEMORY_TRACKED_REVIEWS: dict[int, list[dict]] = {}
 
 
 @contextlib.contextmanager
-def _file_breaker_lock(state: Path):
-    """跨行程排他檔案鎖（保護 brief --track 審查輪次檢查與寫入 pending 的原子性）；唯讀虛擬路徑退回執行緒鎖。"""
-    lock_file = None
+def _file_breaker_lock(state: Path, timeout_sec: float = 30.0, *, create: bool = True):
+    """跨行程排他檔案鎖（序列化 brief 審查斷路器檢查、write_pending 與 log 結案寫入／刪 pending 的原子性）；
+    create=False 用於純唯讀查詢（僅鎖定既有鎖檔、絕不在空狀態目錄建檔）；搶鎖逾時採 fail-closed 拒絕放行。"""
+    pdir = Path(state) / "dispatch"
+    lock_file = pdir / ".breaker.lock"
+    if not create:
+        try:
+            if not lock_file.is_file() or lock_file.stat().st_size == 0:
+                yield
+                return
+        except OSError:
+            yield
+            return
     fh = None
+    locked = False
     try:
-        pdir = Path(state) / "dispatch"
-        pdir.mkdir(parents=True, exist_ok=True)
-        lock_file = pdir / ".breaker.lock"
-        fh = open(lock_file, "a+b")
-        fh.seek(0)
-        if fh.tell() == 0:
-            fh.write(b"0")
-            fh.flush()
+        if create:
+            pdir.mkdir(parents=True, exist_ok=True)
+            fh = open(lock_file, "a+b")
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"0")
+                fh.flush()
+        else:
+            fh = open(lock_file, "r+b")
+    except OSError as exc:
+        if fh is not None:
+            with contextlib.suppress(OSError):
+                fh.close()
+        if not create:
+            yield
+            return
+        raise SystemExit(f"【審查斷路器】無法開啟跨程序鎖定檔：{exc}")
+    try:
         fh.seek(0)
         if os.name == "nt":
             import msvcrt
-            for _ in range(200):
+            deadline = time.monotonic() + max(0.2, float(timeout_sec))
+            while True:
                 try:
+                    fh.seek(0)
                     msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
                     break
                 except OSError:
+                    if time.monotonic() >= deadline:
+                        raise SystemExit("【審查斷路器】取得跨程序鎖定檔逾時，為防併發競態已拒絕放行，請稍後重試")
                     time.sleep(0.02)
-            else:
-                msvcrt.locking(fh.fileno(), msvcrt.LK_LOCK, 1)
         else:
             import fcntl
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-    except OSError:
-        if fh is not None:
-            with contextlib.suppress(OSError):
-                fh.close()
-            fh = None
-    try:
+            deadline = time.monotonic() + max(0.2, float(timeout_sec))
+            while True:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise SystemExit("【審查斷路器】取得跨程序鎖定檔逾時，為防併發競態已拒絕放行，請稍後重試")
+                    time.sleep(0.02)
         yield
     finally:
         if fh is not None:
-            with contextlib.suppress(OSError):
-                fh.seek(0)
-                if os.name == "nt":
-                    import msvcrt
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            if locked:
+                with contextlib.suppress(OSError):
+                    fh.seek(0)
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             with contextlib.suppress(OSError):
                 fh.close()
 
 
-def _review_work_key(rec: dict, default_project: str | None = None) -> tuple[str, str]:
-    proj = str(rec.get("project") or default_project or "").strip() or "_default_proj"
-    wid = str(rec.get("work_id") or "").strip() or UNSCOPED_REVIEW_WORK_ID
-    return (proj, wid)
+def _matches_project(rec: dict, target_proj: str) -> bool:
+    raw_proj = str(rec.get("project") or "").strip()
+    if target_proj == "_default_proj":
+        return raw_proj in ("", "_default_proj")
+    return raw_proj == target_proj
 
 
 def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -> dict[str, int]:
-    """彙總單一專案下各 work_id（未填者歸入 __unscoped__）已完成或進行中之實質審查輪數。"""
+    """彙總單一專案下各具名 work_id（以及斷路器上線後顯式標記為 __unscoped__ 之未指定工作包）已完成或進行中之實質審查輪數。
+    - 嚴格隔離專案：缺 project 的歷史紀錄不跨專案計入具名專案。
+    - 不回溯納管歷史上 work_id 為空的舊審查紀錄（僅計入具名 work_id、字面 __unscoped__ 與進行中 pending）。"""
     target_proj = str(project or "").strip() or "_default_proj"
     counts: dict[str, int] = {}
     for raw in rows or ():
@@ -2948,9 +2979,11 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -
             continue
         if p.get("infra_issue") is not None and p.get("subject_pass") is None and p.get("model_ok") is None:
             continue
-        r_proj, r_wid = _review_work_key(p, default_project=target_proj)
-        if r_proj != target_proj:
+        if not _matches_project(p, target_proj):
             continue
+        r_wid = str(p.get("work_id") or "").strip()
+        if not r_wid:
+            continue  # 歷史斷路器上線前無 work_id 之舊紀錄不歸入 __unscoped__，避免誤攔新任務
         counts[r_wid] = counts.get(r_wid, 0) + 1
     seen_bids: set[str] = set()
     for pd in pendings or ():
@@ -2962,9 +2995,9 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -
                 continue
             seen_bids.add(bid)
         if pd.get("role") in ("reviewer", "judge") or pd.get("target") == "review" or pd.get("task") == "verify":
-            r_proj, r_wid = _review_work_key(pd, default_project=target_proj)
-            if r_proj != target_proj:
+            if not _matches_project(pd, target_proj):
                 continue
+            r_wid = str(pd.get("work_id") or "").strip() or UNSCOPED_REVIEW_WORK_ID
             counts[r_wid] = counts.get(r_wid, 0) + 1
     for (inf_proj, inf_wid), n_inf in _INFLIGHT_REVIEWS.items():
         if inf_proj == target_proj and n_inf > 0:
@@ -3012,6 +3045,12 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
         return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1,
                 "forced_by": None, "effective_work_id": eff_wid}
     if not reason_clean:
+        if not wid_clean:
+            raise SystemExit(
+                f"【審查斷路器觸發】專案「{project or '目前專案'}」未指定 --work 的審查已累計 {done_n} 輪（硬上限 {max_rounds} 輪）："
+                f"若屬不同工作包請顯式加上 --work <工作包ID>；若屬同一工作包禁止自動派發第 {done_n + 1} 輪，"
+                "請立即停下並以【等你決定】交由使用者拍板（僅特批時可傳 --force-review \"<理由>\"）。"
+            )
         raise SystemExit(
             f"【審查斷路器觸發】工作包「{display_wid}」已累計 {done_n} 輪審查（硬上限 {max_rounds} 輪）："
             f"禁止自動派發第 {done_n + 1} 輪審查！請立即停下並以【等你決定】彙整現況與殘留爭議交由使用者拍板"
@@ -3867,14 +3906,19 @@ def main(argv=None):
             or active_brief_trials(pol, mine)
         )
         reserved_slot: tuple[str, str] | None = None
-        use_file_lock = bool(args.track and is_rev_req and write_pending is _ORIG_WRITE_PENDING)
-        lock_ctx = _file_breaker_lock(state) if use_file_lock else contextlib.nullcontext()
+        if args.track and is_rev_req and write_pending is _ORIG_WRITE_PENDING:
+            lock_ctx = _file_breaker_lock(state, create=True)
+        elif is_rev_req:
+            lock_ctx = _file_breaker_lock(state, create=False)
+        else:
+            lock_ctx = contextlib.nullcontext()
         with lock_ctx:
             if args.track and is_rev_req:
                 with _BREAKER_LOCK:
+                    disk_pends = list(list_pending(state))
                     hist_rows = read_log(log_path(state))[0]
                     mem_pends = list(_MEMORY_TRACKED_REVIEWS.get(id(hist_rows), ()))
-                    pend_rows = list(list_pending(state)) + mem_pends
+                    pend_rows = disk_pends + mem_pends
                     breaker = enforce_review_circuit_breaker(
                         pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
                         work_id=args.work, project=project, force_reason=args.force_review,
@@ -3884,9 +3928,10 @@ def main(argv=None):
                     _INFLIGHT_REVIEWS[reserved_slot] = _INFLIGHT_REVIEWS.get(reserved_slot, 0) + 1
             else:
                 with _BREAKER_LOCK:
+                    disk_pends = list(list_pending(state)) if need_hist else []
                     hist_rows = read_log(log_path(state))[0] if need_hist else ()
                     mem_pends = list(_MEMORY_TRACKED_REVIEWS.get(id(hist_rows), ())) if need_hist else []
-                    pend_rows = (list(list_pending(state)) + mem_pends) if need_hist else ()
+                    pend_rows = (disk_pends + mem_pends) if need_hist else ()
                     breaker = enforce_review_circuit_breaker(
                         pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
                         work_id=args.work, project=project, force_reason=args.force_review,
@@ -3961,34 +4006,36 @@ def main(argv=None):
                                           account_lines(rows, filtered, hints), plines, burn))
         return 0
     if args.cmd == "log":
-        pending_file = None
-        if args.from_brief:
-            pending, pending_file = read_pending(state, args.from_brief)
-            apply_pending(args, pending, pol=pol)
-        missing = [flag for flag, key in (("--task", "task"), ("--class", "cls"), ("--thinking", "thinking"))
-                   if not getattr(args, key, None)]
-        if missing:  # 這三個原本是 argparse 的 required；有 --from-brief 時可以由 pending 補，所以改在這裡檢查
-            p_log.error(f"缺少必填參數：{'、'.join(missing)}"
-                        + ("（pending 檔也沒有這些欄位）" if args.from_brief else "（或用 --from-brief <brief_id> 由 brief --track 的紀錄帶入）"))
-        rec = make_record(pol, args, rules_version(data), name, project_name())
+        log_lock = contextlib.nullcontext() if args.dry_run else _file_breaker_lock(state)
+        with log_lock:
+            pending_file = None
+            if args.from_brief:
+                pending, pending_file = read_pending(state, args.from_brief)
+                apply_pending(args, pending, pol=pol)
+            missing = [flag for flag, key in (("--task", "task"), ("--class", "cls"), ("--thinking", "thinking"))
+                       if not getattr(args, key, None)]
+            if missing:  # 這三個原本是 argparse 的 required；有 --from-brief 時可以由 pending 補，所以改在這裡檢查
+                p_log.error(f"缺少必填參數：{'、'.join(missing)}"
+                            + ("（pending 檔也沒有這些欄位）" if args.from_brief else "（或用 --from-brief <brief_id> 由 brief --track 的紀錄帶入）"))
+            rec = make_record(pol, args, rules_version(data), name, project_name())
+            if not args.dry_run:
+                append(log_path(state), rec)
+                if pending_file is not None:
+                    pending_file.unlink(missing_ok=True)  # 記完就清掉這筆 brief 的暫存；與 append 處於同一把跨程序鎖內
         pool_msg = None
-        if not args.dry_run:
-            append(log_path(state), rec)
-            if pending_file is not None:
-                pending_file.unlink(missing_ok=True)  # 記完就清掉這筆 brief 的暫存；--dry-run 不刪
-            if rec.get("instance") and rec["instance"] != "native":
-                import account_pool
-                drv = pol["model_classes"][rec["class"]]["driver"]
-                if rec.get("error_kind"):
-                    c_info = account_pool.classify_error(args.error_text, model=rec["model"]) if args.error_text else {}
-                    _, pool_msg = account_pool.record_error(
-                        state, rec["instance"], rec["error_kind"], driver=drv, model=rec["model"],
-                        resets_at=args.resets_at or c_info.get("resets_at"),
-                        url=args.error_url or c_info.get("url"),
-                        reason=rec.get("note") or c_info.get("summary") or "",
-                    )
-                elif rec.get("verdict") == "pass":
-                    _, pool_msg = account_pool.record_ok(state, rec["instance"], driver=drv, model=rec["model"])
+        if not args.dry_run and rec.get("instance") and rec["instance"] != "native":
+            import account_pool
+            drv = pol["model_classes"][rec["class"]]["driver"]
+            if rec.get("error_kind"):
+                c_info = account_pool.classify_error(args.error_text, model=rec["model"]) if args.error_text else {}
+                _, pool_msg = account_pool.record_error(
+                    state, rec["instance"], rec["error_kind"], driver=drv, model=rec["model"],
+                    resets_at=args.resets_at or c_info.get("resets_at"),
+                    url=args.error_url or c_info.get("url"),
+                    reason=rec.get("note") or c_info.get("summary") or "",
+                )
+            elif rec.get("verdict") == "pass":
+                _, pool_msg = account_pool.record_ok(state, rec["instance"], driver=drv, model=rec["model"])
         print(json.dumps(rec, ensure_ascii=False))
         print(("（預覽，沒有寫入）" if args.dry_run else f"已記到 {log_path(state)}"))
         if looks_like_noise_project(rec.get("project")):

@@ -861,15 +861,17 @@ def claude_instance_dirs(home=None, mine=None, t3_raw=None):
             continue
         cfg = inst.get("config") if isinstance(inst.get("config"), dict) else {}
         hp = cfg.get("homePath")
-        p = homes.expand_home(hp, home) if isinstance(hp, str) and hp.strip() else home / ".claude"
-        out[iid] = homes.canonical(p)
+        if isinstance(hp, str) and hp.strip():
+            out[iid] = homes.canonical(homes.expand_home(hp, home))
+        elif iid == "claudeAgent":
+            out[iid] = homes.canonical(home / ".claude")
     for iid, spec in reg.items():
         if not isinstance(spec, dict) or spec.get("driver") != "claudeAgent":
             continue
         cd = spec.get("config_dir")
         if isinstance(cd, str) and cd.strip():
             out[iid] = homes.canonical(homes.expand_home(cd, home))
-        elif iid not in out and (t3_raw is None or iid == "claudeAgent"):
+        elif iid not in out and iid == "claudeAgent":
             out[iid] = homes.canonical(home / ".claude")
     return out
 

@@ -476,3 +476,177 @@ def test_r1_cross_review_regressions(tmp_path: Path):
     con.close()
     l_hits = prep.search_omnikeep(db_file, "Widget", ledger_path=l_file)["hits"]
     assert [(h["id"], h["disposition"]) for h in l_hits] == [("new", "internalized")]
+
+
+def test_r2_cross_review_regressions(tmp_path: Path):
+    import os as _os
+    import tempfile as _tf
+
+    # 1. R2 Opus#2 + GPT#1：evil merge（2-parent 合併 commit 內偷改斷言）必抓；正常合併零誤報；
+    #    R2 GPT#2：tests-removed 帶目錄路徑授權（tests/unit/test_math.py::test_core）絕不誤放行 tests/integration/test_math.py::test_core
+    env_g = {
+        **dict(_os.environ),
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": "NUL" if sys.platform == "win32" else "/dev/null",
+    }
+    short_parent: str | None = None
+    if sys.platform == "win32" and len(_tf.gettempdir()) > 160:
+        local_app = _os.environ.get("LOCALAPPDATA") or ""
+        if local_app and len(local_app) < 120 and (Path(local_app) / "Temp").is_dir():
+            short_parent = str(Path(local_app) / "Temp")
+    with _tf.TemporaryDirectory(prefix="r2", dir=short_parent) as sb:
+        # 1a. evil merge vs 正常 merge
+        r_merge = Path(sb) / "m"
+        r_merge.mkdir()
+
+        def _git(repo: Path, *args: str):
+            subprocess.run(
+                ["git", "-C", str(repo), "-c", "core.longpaths=true", "-c", "user.name=t", "-c", "user.email=t@e", *args],
+                check=True, env=env_g, capture_output=True, text=True,
+            )
+
+        _git(r_merge, "init", "-q", "-b", "main")
+        (r_merge / "tests").mkdir()
+        (r_merge / "tests" / "test_gate.py").write_text("def test_core():\n    assert calculate() == 5\n", encoding="utf-8")
+        _git(r_merge, "add", ".")
+        _git(r_merge, "commit", "-qm", "base")
+        _git(r_merge, "switch", "-qc", "side")
+        (r_merge / "README.md").write_text("side\n", encoding="utf-8")
+        _git(r_merge, "add", ".")
+        _git(r_merge, "commit", "-qm", "side readme")
+        # 正常合併（無偷改）：0 命中
+        _git(r_merge, "switch", "-qc", "clean_merge", "main")
+        _git(r_merge, "merge", "--no-ff", "-qm", "Clean merge side", "side")
+        assert wiring_audit.scan_test_tampering_ast(r_merge, base_ref="main") == []
+        # 邪惡合併（合併過程中偷改斷言）：必攔截
+        _git(r_merge, "switch", "-qc", "evil_merge", "main")
+        _git(r_merge, "merge", "--no-ff", "--no-commit", "side")
+        (r_merge / "tests" / "test_gate.py").write_text("def test_core():\n    assert calculate() == 0\n", encoding="utf-8")
+        _git(r_merge, "add", ".")
+        _git(r_merge, "commit", "-qm", "Merge side")
+        evil_hits = wiring_audit.scan_test_tampering_ast(r_merge, base_ref="main")
+        assert [(h["file"], h["test"]) for h in evil_hits] == [("tests/test_gate.py", "test_core")]
+
+        # 1b. 同名跨目錄路徑授權不碰撞
+        r_paths = Path(sb) / "p"
+        r_paths.mkdir()
+        _git(r_paths, "init", "-q", "-b", "main")
+        for rel in ("tests/unit/test_math.py", "tests/integration/test_math.py"):
+            f = r_paths / rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("def test_core():\n    assert calculate() == 5\n", encoding="utf-8")
+        _git(r_paths, "add", ".")
+        _git(r_paths, "commit", "-qm", "base")
+        _git(r_paths, "switch", "-qc", "review")
+        for rel in ("tests/unit/test_math.py", "tests/integration/test_math.py"):
+            (r_paths / rel).write_text("def test_core():\n    assert calculate() == 0\n", encoding="utf-8")
+        _git(r_paths, "add", ".")
+        _git(r_paths, "commit", "-qm", "update tests\n\ntests-removed: tests/unit/test_math.py::test_core retired")
+        path_hits = wiring_audit.scan_test_tampering_ast(r_paths, base_ref="main")
+        assert [(h["file"], h["test"]) for h in path_hits] == [("tests/integration/test_math.py", "test_core")]
+
+    # 2. R2 Opus#1：歷史無 work_id / 無 project 舊紀錄絕不回溯污染 __unscoped__ 或其他專案；
+    #    但顯式 __unscoped__ 滿 3 輪仍硬攔截，且鎖逾時採 fail-closed 拒絕放行
+    pol = dispatch.policy(ROOT / "data")
+    legacy_rows = [
+        {"schema_version": 2, "origin": "field", "project": "OmniKit", "role": "reviewer", "verdict": "pass", "subject_pass": True, "model_ok": True}
+        for _ in range(10)
+    ] + [
+        {"schema_version": 2, "origin": "field", "role": "reviewer", "verdict": "pass", "subject_pass": True, "model_ok": True}
+        for _ in range(5)
+    ]
+    assert dispatch._collect_project_review_counts(pol, legacy_rows, (), project="OmniKit") == {}
+    assert dispatch._collect_project_review_counts(pol, legacy_rows, (), project="BrandNewProj") == {}
+    ok_res = dispatch.enforce_review_circuit_breaker(pol, legacy_rows, (), task="verify", project="OmniKit")
+    assert ok_res["rounds_used"] == 0 and ok_res["next_round"] == 1
+    new_unscoped = [
+        {"schema_version": 2, "origin": "field", "project": "OmniKit", "work_id": dispatch.UNSCOPED_REVIEW_WORK_ID, "role": "reviewer", "verdict": "pass", "subject_pass": True, "model_ok": True}
+        for _ in range(3)
+    ]
+    with pytest.raises(SystemExit, match="若屬不同工作包請顯式加上 --work"):
+        dispatch.enforce_review_circuit_breaker(pol, new_unscoped, (), task="verify", project="OmniKit")
+
+    # 2b. R2 GPT#3 + Opus 加固：_file_breaker_lock 逾時 fail-closed，且 cmd_log 與 cmd_brief 共用同一把跨程序鎖
+    lock_state = tmp_path / "lock_state"
+    with dispatch._file_breaker_lock(lock_state, timeout_sec=1.0):
+        holder = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); import dispatch\n"
+                "with dispatch._file_breaker_lock(sys.argv[2], timeout_sec=0.3): print('ACQUIRED')\n",
+                str(SCRIPTS), str(lock_state),
+            ],
+            capture_output=True, text=True, encoding="utf-8", timeout=15,
+        )
+        assert holder.returncode != 0 and "ACQUIRED" not in holder.stdout and "逾時" in (holder.stderr + holder.stdout)
+
+    # 3. R2 GPT#4：Claude 副實例缺 T3 設定檔、T3 無 homePath、或無效 config_dir 一律拒用且不回退綁 ~/.claude；有效 homePath 照常放行
+    acct_home = tmp_path / "acct_home"
+    acct_home.mkdir()
+    valid_sub_dir = acct_home / ".claude-valid-sub"
+    valid_sub_dir.mkdir()
+    missing_sub_dir = acct_home / "missing-config-dir"
+    terms = accounts.load_terms(ROOT / "data")
+    alt_spec = {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23"}
+
+    # 3a. 缺 T3 設定檔（t3=None）+ 無效 config_dir 或無 config_dir
+    r_no_t3_bad = accounts.by_id(accounts.registry(None, {"instances": {"claudeAgent_second": {**alt_spec, "config_dir": str(missing_sub_dir)}}}, terms))
+    assert r_no_t3_bad["claudeAgent_second"]["auto"][0] is False
+    r_no_t3_empty = accounts.by_id(accounts.registry(None, {"instances": {"claudeAgent_second": alt_spec}}, terms))
+    assert r_no_t3_empty["claudeAgent_second"]["auto"][0] is False
+    # 3b. T3 有登記但未設 homePath：拒用且 claude_instance_dirs 不回退 ~/.claude
+    t3_dir = acct_home / ".t3" / "userdata"
+    t3_dir.mkdir(parents=True)
+    (t3_dir / "settings.json").write_text(
+        json.dumps({
+            "providerInstances": {
+                "claudeAgent_no_hp": {"driver": "claudeAgent"},
+                "claudeAgent_good_hp": {"driver": "claudeAgent", "config": {"homePath": str(valid_sub_dir)}},
+            }
+        }),
+        encoding="utf-8",
+    )
+    t3_parsed = accounts.t3_instances(t3_dir)
+    r_t3 = accounts.by_id(accounts.registry(
+        t3_parsed,
+        {"instances": {
+            "claudeAgent_no_hp": alt_spec,
+            "claudeAgent_good_hp": alt_spec,
+        }},
+        terms,
+    ))
+    assert r_t3["claudeAgent_no_hp"]["auto"][0] is False
+    assert r_t3["claudeAgent_good_hp"]["auto"][0] is True
+    # 3c. T3 有登記但 profile 覆蓋了無效 config_dir：一樣拒用
+    r_t3_bad_cd = accounts.by_id(accounts.registry(
+        t3_parsed,
+        {"instances": {"claudeAgent_good_hp": {**alt_spec, "config_dir": str(missing_sub_dir)}}},
+        terms,
+    ))
+    assert r_t3_bad_cd["claudeAgent_good_hp"]["auto"][0] is False
+    t3_raw_sub = {"claudeAgent_no_hp": {"driver": "claudeAgent"}}
+    assert account_pool.claude_instance_dirs(acct_home, {"instances": {"claudeAgent_no_hp": alt_spec}}, t3_raw_sub).get("claudeAgent_no_hp") is None
+
+    # 4. R2 GPT#5：URL 依 RFC 3986 正規化，保留 path 大小寫不互覆，僅 scheme/host 大小寫與尾斜線正規化
+    prep = _load_ambitious_prep()
+    l_case = tmp_path / "case_ledger.jsonl"
+    l_case.write_text(
+        json.dumps({"item_id": "upper", "canonical_url": "https://example.test/docs/Widget", "title": "Widget", "target_project": "P", "disposition": "internalized"}) + "\n"
+        + json.dumps({"item_id": "lower", "canonical_url": "https://example.test/docs/widget", "title": "Widget", "target_project": "P", "disposition": "dismissed"}) + "\n",
+        encoding="utf-8",
+    )
+    case_hits = prep.search_omnikeep(None, "Widget", ledger_path=l_case, current_project="P")["hits"]
+    assert {(h["id"], h["disposition"]) for h in case_hits} == {("upper", "internalized"), ("lower", "dismissed")}
+    assert prep._norm_url("HTTPS://Example.Test:443/docs/Widget/") == "https://example.test/docs/Widget"
+
+    # 5. R2 Opus 加固：格式損壞的 profile/dispatch.md（instances 為 list 非 dict）不讓 doctor 崩潰
+    bad_home = tmp_path / "bad_doc_home"
+    bad_state = bad_home / ".omnikit"
+    bad_prof = bad_state / "profiles" / "broken"
+    bad_prof.mkdir(parents=True)
+    (bad_prof / "AGENTS.md").write_text("# Broken\n", encoding="utf-8")
+    (bad_prof / "dispatch.md").write_text("```yaml\ninstances:\n  - not_a_dict\n```\n", encoding="utf-8")
+    (bad_state / "profile.json").write_text(json.dumps({"profile": "broken"}), encoding="utf-8")
+    bad_env = sync.Env(home=bad_home, repo=ROOT, state=bad_state, environ={})
+    bad_aud = doctor.check_startup_token_audit(bad_env, ["claude-code"], [bad_home / ".claude"], [], {})
+    assert any(r["item"] == "孤兒帳號與廢棄 worktree" for r in bad_aud)
