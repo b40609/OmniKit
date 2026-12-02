@@ -31,17 +31,6 @@
       "homepage": "https://github.com/anthropics/skills/tree/main/skills/frontend-design"
     },
     {
-      "name": "rea",
-      "source": {
-        "source": "npm",
-        "package": "rea-agents",
-        "version": "6.8.0"
-      },
-      "description": "REA（Reverse Engineer Anything）：OmniKit「逆向工程」槽位的預設。",
-      "category": "逆向工程",
-      "homepage": "https://github.com/morluto/rea"
-    },
-    {
       "name": "skill-creator",
       "source": {
         "source": "git-subdir",

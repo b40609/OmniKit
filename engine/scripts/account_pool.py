@@ -869,7 +869,7 @@ def claude_instance_dirs(home=None, mine=None, t3_raw=None):
         cd = spec.get("config_dir")
         if isinstance(cd, str) and cd.strip():
             out[iid] = homes.canonical(homes.expand_home(cd, home))
-        elif iid not in out:
+        elif iid not in out and (t3_raw is None or iid == "claudeAgent"):
             out[iid] = homes.canonical(home / ".claude")
     return out
 
@@ -1197,6 +1197,7 @@ def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, 
     none_why = ("沒有快照：狀態列、T3 快取（~/.t3/caches）都沒有，也沒手動登記（account_pool.py set-claude-quota）" if is_claude
                 else "沒有快照：T3 快取（~/.t3/caches/<實例>.json 的 usageLimits.windows）沒有週視窗，也沒手動登記")
     out = []
+    import accounts as _accounts_mod
     for r in rows:
         if r.get("driver") != driver:
             continue
@@ -1204,7 +1205,17 @@ def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, 
         cdir = dirs.get(iid)
         sl = snaps.get(norm_dir(cdir)) if cdir else None
         sl_snap = dict(sl[1], source="statusline") if sl else None
-        picked = _pick_snapshot([sl_snap, t3_usage_snapshot(iid, home), manual_claude_snapshot(doc, iid, now_dt)], now_ts)
+        t3_snap = t3_usage_snapshot(iid, home)
+        man_snap = manual_claude_snapshot(doc, iid, now_dt)
+        if r.get("in_t3") is False:
+            end_dt = _accounts_mod.access_end(r)
+            if end_dt is not None and end_dt <= now_dt:
+                continue  # 已退訂到期且已從 T3 移除的舊實例，不在日常額度列表重複顯示
+            if is_claude and iid != "claudeAgent" and cdir is None and t3_snap is None and man_snap is None:
+                continue  # 已從 T3 移除、無獨立設定目錄也無快照的孤兒副實例
+            if not is_claude and t3_snap is None and man_snap is None:
+                continue
+        picked = _pick_snapshot([sl_snap, t3_snap, man_snap], now_ts)
         hit = (None, picked) if picked else None
         base = {
             "instance": iid,
@@ -2421,6 +2432,33 @@ def selftest():
         sel1 = select_claude_instance(rows, mine, qs, load_state(c_state), strategy="weekly-first", now=t0, persist_state=c_state)
         ok("Claude 多目錄快照與 weekly-first：排除 5h 見底的 Burn、挑最快週重置的 Alt",
            len(qs) == 3 and all(q["status"] == "ok" for q in qs) and sel1["chosen"] == "claudeAgent_2")
+        # Wave 1 B1：已從 T3 移除且訂閱過期／無獨立設定目錄之孤兒實例，絕不假綁 ~/.claude 也不污染 claude_quotas
+        mine_zombie = {
+            "instances": {
+                **(mine.get("instances") or {}),
+                "claudeAgent_sub_old": {
+                    "driver": "claudeAgent",
+                    "account": "OldSub",
+                    "owner": "self",
+                    "tos_ack": "2026-11-23",
+                    "classes": ["claude-opus"],
+                    "access_ends": iso_utc(t0 - timedelta(days=2)),
+                },
+                "claudeAgent_sub_gone": {
+                    "driver": "claudeAgent",
+                    "account": "GoneSub",
+                    "owner": "self",
+                    "tos_ack": "2026-11-23",
+                    "classes": ["claude-opus"],
+                },
+            }
+        }
+        rows_z = accounts.registry(t3_meta, mine_zombie, accounts.load_terms(profiles.DATA), now=t0)
+        z_dirs = claude_instance_dirs(home, mine_zombie, t3_raw)
+        qs_z = claude_quotas(c_state, rows_z, mine_zombie, 80, home=home, t3_raw=t3_raw, now=t0)
+        ok("殭屍帳號根治：已從 T3 移除之副實例不假綁 ~/.claude，且過期／孤兒實例不污染 claude_quotas",
+           "claudeAgent_sub_old" not in z_dirs and "claudeAgent_sub_gone" not in z_dirs
+           and {q["instance"] for q in qs_z} == {"claudeAgent", "claudeAgent_2", "claudeAgent_claude_b"})
         # 5 分鐘內防震盪：即使切換策略為 least-used（Owner 剩 60% 領先 Alt 剩 50%），5 分鐘內不跳
         sel_cd = select_claude_instance(rows, mine, qs, load_state(c_state), strategy="least-used",
                                         now=t0 + timedelta(minutes=2))

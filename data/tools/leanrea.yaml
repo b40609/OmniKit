@@ -1,0 +1,22 @@
+id: leanrea
+name: LeanREA（Lightweight Reverse Engineering Skill）
+kind: skill
+slots:
+- reverse-engineering
+status: on_demand
+ring: trial
+disposition: adopt_or_integrate
+url: https://github.com/aicodeking/leanrea
+works_with:
+- claude
+- codex
+- antigravity
+trust: curated
+context_cost: 0
+trigger_when: 需要快速靜態分析二進位檔、Mach-O／PE／ELF 符號表、Electron ASAR 解包或網路協定拆解時按需載入，取代常駐 50+ 工具 Schema 的重型 Eager MCP（rea）。
+decided_at: '2026-12-02'
+reason: 一手查證（2026-12-02 gh api：★5,199、MIT，commit 09ba4aa0217f82cd880f855a60b877f59f39b22b）：核心 leanrea/SKILL.md 僅 8,374 bytes，純 CLI 工作流指導、零常駐 MCP 工具 Schema 開銷，作為停用重型 rea Eager MCP 後的輕量按需逆向首選。
+sources:
+- OmniKeep 收錄（aicodeking/leanrea）
+notes: 一手原始碼查證（2026-12-02 檢視 aicodeking/leanrea @ 09ba4aa0217f82cd880f855a60b877f59f39b22b 之 leanrea/SKILL.md）：引導 Agent 直接組合系統既有逆向與檢視工具完成拆解，無背景 daemon 與 Eager MCP 成本。使用邊界與反例：部分命令範例預設為 macOS 工具鏈（如 otool、brew），在 Windows 環境執行 PE／.NET／Electron 逆向時須改用對應平台工具（如 dumpbin、llvm-objdump、npx asar 或 ILSpyCmd）。
+added: '2026-12-02'

@@ -160,12 +160,16 @@ def registry(t3, mine, terms, now=None):
         auth, term = terms_row(terms, driver, spec.get("auth_mode") or (live or {}).get("auth_mode"))
         scope = spec.get("usage_scope") or ("auto_dispatch" if spec.get("classes") else "manual_only")
         r = {"id": iid, "driver": driver, "label": (live or {}).get("label") or spec.get("account") or iid,
-             "account": spec.get("account"), "enabled": (live or {}).get("enabled", True) if live else None,
+             "account": spec.get("account"), "config_dir": spec.get("config_dir"),
+             "enabled": (live or {}).get("enabled", True) if live else None,
              "in_t3": (live is not None) if t3 is not None else None, "registered": iid in reg, "auth_mode": auth, "owner": spec.get("owner"),
              "usage_scope": scope, "classes": list(spec.get("classes") or []), "tos_ack": spec.get("tos_ack"),
              "access_ends": spec.get("access_ends"), "terms": term, "problems": []}
-        if spec.get("access_ends") is not None and access_end(spec) is None:
+        end_dt = access_end(spec)
+        if spec.get("access_ends") is not None and end_dt is None:
             r["problems"].append(f"access_ends 要是 ISO 8601 時刻（例如 2026-11-28T00:00:00+08:00）：{spec.get('access_ends')}")
+        elif end_dt is not None and end_dt <= (now or datetime.now(timezone.utc)):
+            r["problems"].append(f"訂閱已到期（access_ends {end_dt.isoformat()}）：請從個人 dispatch.md 移除或更新")
         if t3 is not None and live is None:
             r["problems"].append("T3 裡沒有這個實例（登記了但沒接上，或改名了）")
         # T3 裡有、但 profile 沒寫進 dispatch.md 的實例預設為 manual_only（registered=False），
@@ -190,8 +194,6 @@ def can_auto(row, what="auto_dispatch", now=None):
     end = access_end(row)
     if end is not None and end <= (now or datetime.now(timezone.utc)):
         return False, f"訂閱已到期（access_ends {end.isoformat()}）"
-    if row["in_t3"] is False and row["driver"] != "claudeAgent":
-        return False, "T3 裡沒有這個實例"
     if row["enabled"] is False:
         return False, "T3 裡停用"
     if row["registered"] and row["owner"] not in (None, "self"):
@@ -199,6 +201,10 @@ def can_auto(row, what="auto_dispatch", now=None):
     if row["driver"] == "antigravity" and row.get("owner") != "self":
         # P1-C3：Antigravity 不接受「沒寫就當本人」；缺填 owner 一樣拒用，避免把別人的帳號排進派工
         return False, f"Antigravity 實例沒有登記 owner: self（目前 {row.get('owner')!r}）；本人持有確認前拒用"
+    if row["in_t3"] is False:
+        has_own_cli_dir = isinstance(row.get("config_dir"), str) and bool(row["config_dir"].strip())
+        if row["driver"] != "claudeAgent" or (row["id"] != "claudeAgent" and not has_own_cli_dir):
+            return False, "T3 裡沒有這個實例"
     perm = row["terms"].get(what, "needs_ack")
     if perm == "forbidden":
         return False, f"規約不允許（{row['driver']} {row['auth_mode']}：{what} forbidden）"
@@ -605,6 +611,18 @@ def selftest():
     assert not rows["cl_off"]["auto"][0] and "停用" in rows["cl_off"]["auto"][1]
     assert not rows["cl_friend"]["auto"][0] and "本人" in rows["cl_friend"]["auto"][1]
     assert not rows["ag_gone"]["auto"][0] and rows["ag_gone"]["problems"]
+    # Wave 1 B1：已從 T3 移除且無獨立 config_dir（或 access_ends 已過期）之 claudeAgent 副實例一律拒用並列入 problems
+    mine_orphan = {"instances": {
+        "claudeAgent": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23"},
+        "claudeAgent_sub_gone": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23"},
+        "claudeAgent_sub_expired": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23",
+                                    "access_ends": "2026-11-28T00:00:00+08:00"},
+    }}
+    ro = by_id(registry(t3, mine_orphan, terms, now=datetime(2026, 12, 2, tzinfo=timezone.utc)))
+    assert ro["claudeAgent"]["auto"][0]  # 預設主實例可走本機 CLI
+    assert not ro["claudeAgent_sub_gone"]["auto"][0] and "T3 裡沒有這個實例" in ro["claudeAgent_sub_gone"]["auto"][1]
+    assert not ro["claudeAgent_sub_expired"]["auto"][0] and "訂閱已到期" in ro["claudeAgent_sub_expired"]["auto"][1]
+    assert any("訂閱已到期" in p for p in ro["claudeAgent_sub_expired"]["problems"])
     # P1-C3：Antigravity 缺填 owner 或不是本人一律拒用，並列進 problems
     t3x = {**t3, "ag_noowner": {"driver": "antigravity", "label": "N", "enabled": True, "auth_mode": None},
            "ag_friend": {"driver": "antigravity", "label": "F", "enabled": True, "auth_mode": None}}

@@ -566,11 +566,11 @@ def test_doctor_reuses_linter_fail_on_hard_only(tmp_path: Path, sroot: Path):
     assert not hasattr(doctor, "REL_LINK_RE"), "doctor 不該再留一套自己的 SKILL.md 檢查"
 
 
-# ---------- 真的 repo：10 個 Skill 0 ERROR、omnikit-dispatch 瘦身 ----------
+# ---------- 真的 repo：11 個 Skill 0 ERROR、omnikit-dispatch 瘦身 ----------
 
 def test_real_skills_pass_all_hard_rules():
     names = sorted(p.name for p in SKILLS.iterdir() if (p / "SKILL.md").is_file())
-    assert len(names) == 10, names
+    assert len(names) == 11 and "ambitious" in names, names
     limit = validate.skill_body_limit(ROOT / "data")
     assert isinstance(limit, int) and limit > 0, "budget.yaml 要有 skill_body_max_bytes"
     errors, _ = validate.check_skills(SKILLS, body_max_bytes=limit)

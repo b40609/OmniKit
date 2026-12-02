@@ -16,21 +16,20 @@ uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別�
 每次要派都先跑它，不要每次讀整張 `show`（約 14 KB）。它套上你的實例與即時額度，只印這個任務的**主路由**（類別、模型代號、思考參數與值、推薦實例、建議管道）、最多 1 個備援、一行預填好的 `log` 樣板，輸出不超過 1,500 bytes，預設不寫任何檔。
 
 - `--task`：docs、readonly、ui-small、code-small（中）；synthesis、major-change、accounting、risk、orders、design-decision（高）；hard-bug、acceptance-loop（更高）；verify；architecture。
-- `--author-class <被審物的作者類別>`：也收家族名 `claude`、`gemini`、`gpt`。加印審查選項（不同家的模型；作者那一家額度快到期且有不同帳號時改判同家、不同模型、不同帳號）。印「沒有能自動派的對等不同家審查者」或「這一級政策沒有設第二意見審查」就不自動做跨家審查，也不讓同一個模型審自己；有印「可手動派（手動帳號，要使用者同意）」的，先問使用者再派；只有一家時印的「同家降級」是不同模型的唯讀審查，回報寫明不是跨家。
-- `--desc "<一句任務說明>"`：含「重構／重寫／refactor／rewrite」時加印 fix commit 檢核表提示，照原樣寫進任務說明。
-- `--track`：記一筆 pending 並印 `brief_id`，收尾用 `log --from-brief` 自動帶欄位與耗時；搭配 `--author-class` 時追蹤的是該審查路由（含 `role=reviewer`；無可派審查者則報錯不寫 pending）。
-- 照主路由派；印了「條件」先確認成立，不成立或派不出去才用備援。brief 沒列的模型不要自己派（Fable 5.2 這類選配類別要 profile 的 `dispatch.md` 宣告才會出現）。
-- 任務說明必須寫明級別與思考程度（Claude 寫 `effort`，Gemini／Antigravity 寫 `thought_level`，GPT／Codex 寫 `reasoningEffort` 並一律帶 brief 印的 `serviceTier: default`），不沿用主線設定、不靠預設值。GPT 的 `max`、`ultra` 只在使用者明確指定時用。
-- 降檔閘（個人層 `effort_trials` 啟用才有）：brief 印哪一臂就照它派。同一個專案的工作包帶同一個 `--work`，從別的 repo 操作可用 `--project` 指定專案。`--track` 會將兩個欄位帶入 log。log 照樣板帶 `--effort-trial`、`--review-findings`。不要自己改 `effort_overrides`。
-- 新開調研（L1 以上；L0 快查不用）、新閘門、新規則類的任務，說明另寫一行「這會改變哪個可量的結果、怎麼量」，調研另寫級別與組數預算（照 `omnikit-research`）；寫不出來就不派，列給使用者決定要不要記進 NOW.md 的「定了不做」。
-- 要看整張表、每個選項跳過的原因、帳號與額度時才跑 `uv run scripts/run.py show`；讀法在 `references/accounts.md`。
-- 重大架構盲審（`architecture`）與工具評測子對話必須隔離跨對話記憶注入，做法在 `references/channels.md` 的「記憶隔離」。
+- `--author-class <被審物的作者類別>`：也收家族名 `claude`、`gemini`、`gpt`，加印異家審查選項與阻斷級審查模板（只列阻擋合併的真實缺陷，必附 `file:line`、原因與重現證明）。**跨家審查必帶 `--work <ID>`，同一 `work_id` 硬上限 3 輪**（第 4 輪硬攔截停機交使用者拍板；細節見 `references/log.md`）。無可用異家審查者就不自動跨家審，也不自己審自己；手動帳號先問使用者；單一家族印「同家降級」時回報寫明非跨家。
+- `--desc "<一句任務說明>"`：含「重構／重寫／refactor／rewrite」時加印 fix commit 檢核表提示；高級別設計與難題會自動附外部證偽判準段，一律原樣寫進任務說明。
+- `--track`：記 pending 並印 `brief_id`，收尾用 `log --from-brief` 帶入欄位與耗時；搭配 `--author-class` 時追蹤審查路由（無審查者則報錯）。
+- 照主路由派；印了「條件」先確認成立，不成立或派不出去才用備援。brief 沒列的模型不要自己派（Fable 5.2 要個人層宣告才出現）。
+- 任務說明必寫級別與思考程度（Claude `effort`、Gemini `thought_level`、GPT `reasoningEffort` 並帶 `serviceTier: default`），不靠預設值；`max`／`ultra` 僅使用者指定時用。
+- 降檔閘與深化試行（個人層啟用才有）：照 brief 印的臂派，同工作包帶同一個 `--work`（跨 repo 加 `--project`），log 照樣板帶 `--effort-trial`、`--trial`、`--review-findings`。不要自己改設定。
+- 新開 L1+ 調研、新閘門或新規則：說明另寫「這會改變哪個可量的結果、怎麼量」（調研另寫級別與組數預算）；寫不出來就不派，請使用者決定是否記進 NOW.md「定了不做」。
+- 看整張表、跳過原因與額度才跑 `uv run scripts/run.py show`（讀法見 `references/accounts.md`）；盲審與評測必隔離記憶注入（見 `references/channels.md`「記憶隔離」）。
 
 ## 管道與 Antigravity 收尾
 
-- 管道照 brief 印的順序，挑第一個成立的：`native`（原生子代理）；`delegate_task`（主控在 T3 裡）、`t3_thread_launch`（T3 外、接了 T3 MCP）、`t3_cli`（沒接 MCP 或 MCP 斷線）。`agy_cli` 只在使用者偏好 headless 或 T3 沒在跑時用，用了要在回報寫明「這次走無頭模式，T3 看不到」。
-- 不在 T3 裡也能開 T3 對話、指定帳號實例與模型，**不要回答「這裡沒有 T3 工具，沒辦法派」**。
-- 派給 Antigravity 的模型時，brief 會附四條收尾規定，一律原樣寫進任務說明（`run.py agy` 會自動加）；驗收看完成標記檔，不要空等 15 分鐘。
+- 管道照 brief 順序挑第一個成立的：`native`；`delegate_task`（T3 內）、`t3_thread_launch`（T3 外接 MCP）、`t3_cli`（無 MCP）。`agy_cli` 僅使用者偏好 headless 或 T3 未開時用，回報須寫明「這次走無頭模式，T3 看不到」。
+- 不在 T3 裡也能開 T3 對話、指定實例與模型，**不要回答「這裡沒有 T3 工具，沒辦法派」**。
+- 派 Antigravity 時一律用預設通用 Agent（**禁傳 4 倍扣額的自訂 `--agent`**），原樣寫入 brief 四條收尾規定，驗收看 `.done` 標記不空等 15 分鐘。
 - 第一次接 T3 MCP、`t3 thread` CLI 的寫法、agy 無頭模式、回合卡住怎麼收：讀 `references/channels.md`。
 - 結果一律由主控驗收（讀它改的檔、跑測試），不只看回覆。
 

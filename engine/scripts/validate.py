@@ -688,7 +688,12 @@ def _lint_skill_refs(sd: Path, md: Path, text: str, prose: list[tuple[int, str]]
     return errors
 
 
-def check_skills(skills_root: Path | None, *, body_max_bytes: int | None = None) -> tuple[list[str], list[str]]:
+def check_skills(
+    skills_root: Path | None,
+    *,
+    body_max_bytes: int | None = None,
+    require_codex_manual_policy: bool = False,
+) -> tuple[list[str], list[str]]:
     """Skill Code Smell Linter：純標準庫（加既有的 pyyaml）、零 LLM、毫秒級，檢核 engine/skills/*/ 的 SKILL.md 與附屬檔。
 
     回傳 (hard_errors, soft_warnings)。硬規則（進 check_governance 阻斷 CI）：
@@ -796,6 +801,30 @@ def check_skills(skills_root: Path | None, *, body_max_bytes: int | None = None)
         if len(desc) > SKILL_DESC_MAX_CHARS:
             errors.append(f"{where}: [SKL-003] description 長度 {len(desc)} 字元超過上限 {SKILL_DESC_MAX_CHARS}")
 
+        openai_cfg = sd / "agents" / "openai.yaml"
+        is_manual_only = fm.get("disable-model-invocation") is True
+        if openai_cfg.is_file():
+            try:
+                odoc = yaml.safe_load(openai_cfg.read_bytes().decode("utf-8-sig"))
+            except (UnicodeDecodeError, yaml.YAMLError) as exc:
+                errors.append(f"{show(openai_cfg)}: [SKL-001] openai.yaml 語法錯誤：{str(exc).splitlines()[0]}")
+                odoc = None
+            if odoc is not None:
+                if not isinstance(odoc, dict):
+                    errors.append(f"{show(openai_cfg)}: [SKL-001] openai.yaml 頂層必須為對應表")
+                elif is_manual_only:
+                    pol_obj = odoc.get("policy")
+                    if not isinstance(pol_obj, dict) or pol_obj.get("allow_implicit_invocation") is not False:
+                        errors.append(
+                            f"{show(openai_cfg)}: [SKL-003] 純手動技能（disable-model-invocation: true）的 "
+                            "agents/openai.yaml 必須設定 policy.allow_implicit_invocation: false，防止 Codex 常駐載入"
+                        )
+        elif is_manual_only and require_codex_manual_policy:
+            errors.append(
+                f"{where}: [SKL-003] 設了 disable-model-invocation: true 的純手動技能必須同時提供 "
+                "agents/openai.yaml（policy.allow_implicit_invocation: false），防止 Codex 開場隱式載入描述"
+            )
+
         # ---- 軟警告 ----
         if fm.get("disable-model-invocation") is not True and not _NEG_TRIGGER_RE.search(desc):
             warnings.append(f"{sd.name}: description 未含負面觸發界線（建議補「不觸發／不適用」降低誤路由）")
@@ -853,7 +882,11 @@ def check_governance(data: Path, skills_root: Path | None = None) -> list[str]:
     """Commit 與 CI 治理檢查（patches.yaml、review_on 標記語法、eval_doc 參照、常駐預算棘輪、Skill Linter 硬規則 SKL-001 到 SKL-008），與執行期 check() 解耦。"""
     if skills_root is None:
         skills_root = _skills_root_for(data)
-    skill_errors, _ = check_skills(skills_root, body_max_bytes=skill_body_limit(data))
+    skill_errors, _ = check_skills(
+        skills_root,
+        body_max_bytes=skill_body_limit(data),
+        require_codex_manual_policy=True,
+    )
     return (
         check_patches(data)
         + check_review_markers(data)
