@@ -212,7 +212,9 @@ def resolve_mainlines(state_dir: Path, now_links: dict[str, str] | None = None) 
         tid = extract_thread_id(ent.get("thread_id"))
         if tid:
             ids.add(tid)
-            out[str(pid).lower()] = {"project_id": pid, "thread_id": tid, "source": "sidecar", "link": ""}
+            prior = out.get(str(pid).lower(), {})
+            link = prior.get("link", "") if prior.get("thread_id") == tid else ""
+            out[str(pid).lower()] = {"project_id": pid, "thread_id": tid, "source": "sidecar", "link": link}
     return out, ids, err
 
 
