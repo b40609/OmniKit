@@ -70,5 +70,5 @@ uv run scripts/run.py usage [--all]
 
 - `stats`：去噪模型良率（Wilson 95% 信賴區間）、基礎設施損耗率、審查抓蟲率與試行判定（含 `gpt-shadow` 與降檔閘）。照輸出回報，不要自己改規則；要退回、轉正或降檔先問使用者。
 - `backfill-audit`：唯讀對帳舊紀錄，絕不改寫 `log.jsonl`。
-- `usage`：本週 Claude 用量；`--all` 列全部 Claude 設定目錄、Codex 與 Antigravity 帳號。Antigravity 優先讀 DeskCat 共用快照。用量是「未知」時不要假設已達 80%。
+- `usage` 顯示本週 Claude 用量。`--all` 加列其他 Claude、Codex 與 Antigravity 帳號。用量未知時不要假設已達 80%。
 - 帳號哪些能自動派、模型過濾、額度來源、接手順序、新模型探測與評測：`references/accounts.md`。沒列在「可自動派」或冷卻中的帳號不要派，也不要自己填 `tos_ack`。
