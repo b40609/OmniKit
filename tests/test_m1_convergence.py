@@ -476,6 +476,14 @@ def test_refresh_agy_cli_refuses_when_unbound(tmp_path: Path, monkeypatch, capsy
     rc = account_pool.main(["usage", "--refresh-agy", "--json"])
     assert rc == 2 and calls == [] and "未綁定" in capsys.readouterr().err
 
+    mine["instances"]["antigravity_ryan"]["agy_cli"] = True
+    for cli in (account_pool, dispatch):
+        assert cli.main(["usage", "--refresh-agy", "--json"]) == 0
+        output = capsys.readouterr()
+        assert "refreshed_agy" not in output.out
+        assert output.err == ""
+    assert not calls
+
 
 def test_agy_bucket_status_unknown_vs_exhausted_and_failover_fields():
     import account_pool
@@ -1088,11 +1096,12 @@ def test_r2_p2_2_lineage_subagent_vs_mcp_and_fork(short_tmp: Path):
     assert by["NestedSub"]["primary_t3_url"].endswith("/sub-lin") and by["NestedSub"]["primary_t3_reason"] == "waiting_thread"
 
 
-def test_r2_p2_5_kit_next_checks_model_bucket_for_paused_opus(tmp_path: Path):
+def test_r2_p2_5_kit_next_checks_model_bucket_for_paused_opus(tmp_path: Path, monkeypatch):
     """R2 P2-5：Antigravity Gemini 0%、Opus (3p) 80% 且帳號 paused 時，kit next 對 Opus 對話保留 known_available。"""
     import account_pool
     import kit
 
+    monkeypatch.setattr(account_pool, "deskcat_agy_snapshot", lambda home=None: {})
     state = tmp_path / "state"
     (state / "cockpit").mkdir(parents=True)
     account_pool.set_paused(state, "antigravity_ryan", True, "手動暫停", now=NOW)
@@ -1869,6 +1878,43 @@ def test_r8_p1_windows_drive_relative_and_traversal_rejected(short_tmp: Path, mo
     assert info_v18_b["threads"][0]["done_marker"] is False
     saved_doc = json.loads(stale_cache.read_text(encoding="utf-8"))
     assert saved_doc["version"] == collector.TAG_CACHE_VERSION == 18
+
+def test_deskcat_agy_snapshot_is_authoritative_and_preserves_history(tmp_path: Path):
+    import account_pool
+    import dispatch
+    import profiles
+
+    rows, mine = _eleven()
+    iid = "antigravity_ryan"
+    rows = [row for row in rows if row["id"] == iid]
+    state = tmp_path / "state"
+    now = datetime.fromtimestamp(1796000000, tz=UTC)
+    path = account_pool.deskcat_config_dir(tmp_path) / "quota_v1.json"
+    path.parent.mkdir(parents=True)
+    entry = {
+        "accountId": f"ag:{iid}", "provider": "antigravity", "bindings": {"t3InstanceId": iid},
+        "updatedAt": 1796000000, "stale": True, "agyConnected": True,
+        "windows": [{"span": "5h", "family": "gemini", "remainingPercent": 37, "resetsAt": 1796003600}],
+    }
+    path.write_text(json.dumps({"schemaVersion": 1, "accounts": [entry, {**entry, "accountId": "ag:other"}]}), encoding="utf-8")
+    assert list(account_pool.deskcat_agy_snapshot(tmp_path)) == [iid]
+    own = {"quota": {"source": "agy_usage", "buckets": {"gemini": {"five_hour_remaining_pct": 91}}}}
+    quota = account_pool.effective_agy_quota(own, iid, tmp_path)
+    assert quota["source"] == "deskcat" and quota["stale"] and quota["connected"]
+    assert quota["buckets"]["gemini"]["five_hour_remaining_pct"] == 37
+
+    view = account_pool.quota_view_data(state, dispatch.policy(profiles.DATA), mine, rows, home=tmp_path, now=now)
+    summary = collector._collect_accounts_summary_b2(
+        state, accounts_collector=lambda *_args, **_kwargs: {**view, "available": True},
+    )
+    assert summary["accounts"] == [{
+        "instance": iid, "provider": "agy", "used_pct": 63.0,
+        "resets_at": iso(now + timedelta(hours=1)),
+    }]
+
+    entry["windows"] = []
+    path.write_text(json.dumps({"schemaVersion": 1, "accounts": [entry]}), encoding="utf-8")
+    assert account_pool.effective_agy_quota(own, iid, tmp_path)["buckets"] == {}
 
 
 def test_long_running_thread_keeps_active_lane_and_registered_mobile_link(short_tmp: Path, monkeypatch):
