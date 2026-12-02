@@ -4,16 +4,18 @@ kind: collection
 slots:
 - product-research
 - dev-workflow
-status: default
+status: on_demand
+trigger_when: 新開從零規劃的大型多角色軟體專案、需要完整 BMAD 多角色流程時，於該專案執行 npx bmad-method install 導入
 url: https://github.com/bmad-code-org/BMAD-METHOD
 works_with:
 - claude
 - codex
 - antigravity
-decided_at: '2026-11-04'
-reason: 第一輪既定的預設；RIA 的評估結果出來之前不變。
+context_cost: 0
+decided_at: '2026-12-03'
+reason: 2026-12-03 實機驗收確認本機三家與 marketplace 均無全域常駐入口，實務採按專案 npx bmad-method install 導入，依使用者拍板由 default 改列 on_demand（零常駐開銷）；保留於 product-research 與 dev-workflow 槽位作為重型多角色流程備案。
 sources:
 - 訪談
 - RIA:C003
-notes: 你目前實際用過。
+notes: 原為第一輪預設（2026-11-04）。2026-12-03 全工具實機盤點確認屬專案按需導入（執行 npx bmad-method install 寫入專案 .bmad），不設全域常駐安裝入口，改列 on_demand；日常輕量工作流另以 trial 之 mattpocock-skills 精選技能試用對照。
 added: '2026-11-04'
