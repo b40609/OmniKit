@@ -108,17 +108,11 @@ jobs:
       - run: uv run engine/scripts/home_watch.py --selftest
       # 狀態資料夾放 ~/.omnikit，舊位置（%LOCALAPPDATA%\omnikit 與封裝的 app 轉存的副本）合併成一份
       - run: uv run engine/scripts/statedir.py --selftest
-      # T3 Code 的 Antigravity 轉接程式：帶入規則、照 T3 的規則改 initialize，以及接上、改回 T3 的設定
-      - run: uv run engine/scripts/acp_shim.py --selftest
-      - run: uv run engine/scripts/t3_acp.py --selftest
       # 訪談建立 profile：掃描、依答案產生 profile，以及 skill 入口能找到 repo
       - run: uv run engine/scripts/scan.py --selftest
       - run: uv run engine/scripts/profile_new.py --selftest
       - run: uv run engine/scripts/module_new.py --selftest
       - run: uv run engine/skills/omnikit-setup/scripts/setup.py scan > /dev/null
-      # 候選池與證據等級輔助檢查
-      - run: uv run engine/scripts/pool.py --selftest
-      - run: uv run engine/scripts/proof.py --selftest
       # 單元測試（治理護欄、無帳本同步、個人面板等 pytest 測試集；不寫 .pytest_cache 以免污染 git status）
       - run: uv run --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -p no:cacheprovider
 

@@ -1,13 +1,12 @@
 """12-03 全產品驗收（專項 B＋主線實測）核心韌性、隱私閘門、盲審與分派回歸測試。
 
-涵蓋 7 項實測缺陷（絕不改動既有考卷斷言）：
+涵蓋 6 項實測缺陷（絕不改動既有考卷斷言；原第 7 項 pool.py 已隨專項 A 退役）：
 1. M1：mem.py 索引損毀時自動重建回傳結果；doctor 明確回報 index_corrupt 與 ok=False。
 2. S1：status.py save --push 在無新檔變動但分支 ahead>0 時仍執行 pull --rebase/push，不假回 ok=True。
 3. H3：hook_python.py 的 uv fallback 與 shell 退路在腳本不存在時一律 fail-open（exit 0）。
 4. P2/P3：privacy_rules.py 與 .githooks 攔截 UTF-16 檔案洩密及 commit message 夾帶私有字串／金鑰。
 5. warroom_hook.py：OMNIKIT_BLIND / OMNIKIT_EVAL_ISOLATED / 0/false/no 嚴格 0-byte 靜默。
 6. dispatch.py：跨專案 brief --project 不拿當前 cwd 誤報考卷警示；log --from-brief 給外部 instance 不沿用 native channel。
-7. pool.py：open_slots 跳過 focus=frozen 槽位（例如 product-research）。
 """
 from __future__ import annotations
 
@@ -33,11 +32,9 @@ import dispatch
 import hook_bench
 import hook_python as hp
 import mem
-import pool
 import privacy_rules
 import status as status_mod
 import sync
-import validate
 import warroom_hook
 
 # ---------- 1. M1: mem.py 索引損毀自癒與 doctor 明確報錯 ----------
@@ -381,27 +378,3 @@ def test_dispatch_cross_project_dir_and_external_instance_channel(tmp_path: Path
     assert args.instance == "claudeAgent"
     assert args.channel != "native"
     assert args.channel in dispatch.T3_CHANNELS
-
-
-# ---------- 7. pool.py open_slots 跳過 frozen 槽位 ----------
-
-def test_pool_open_slots_skips_frozen_slots():
-    roster = {
-        "modules": [{"id": "research", "kind": "domain"}],
-        "slots": [
-            {"id": "product-research", "name": "產品研究", "module": "research",
-             "focus": "frozen", "search": ["product research"], "answers": {}},
-            {"id": "active-slot", "name": "活躍槽位", "module": "research",
-             "search": ["active tool"], "answers": {}},
-        ],
-        "tools": {},
-    }
-    got = [s["slot"] for s in pool.open_slots(roster)]
-    assert "product-research" not in got
-    assert "active-slot" in got
-
-    # 真實名冊亦確認 product-research 不再被 open_slots 列為開放
-    errors, real_roster = validate.check(ROOT / "data")
-    assert not errors
-    real_open = {s["slot"] for s in pool.open_slots(real_roster)}
-    assert "product-research" not in real_open

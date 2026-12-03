@@ -444,9 +444,8 @@ def test_resolve_default_provider_reads_personal_dispatch_and_skips_manual_only(
 
 
 def test_find_t3_cli_fallback_t3code_home_and_user_home(tmp_path: Path):
-    """回歸測試：PATH 無 t3 時應自動 fallback 查 $T3CODE_HOME/bin 與 ~/.t3/bin（collector 與 t3_acp 一致）。"""
+    """回歸測試：PATH 無 t3 時應自動 fallback 查 $T3CODE_HOME/bin 與 ~/.t3/bin。"""
     import os
-    import t3_acp
 
     exe_name = "t3.cmd" if os.name == "nt" else "t3"
     home_dir = tmp_path / "home"
@@ -456,7 +455,6 @@ def test_find_t3_cli_fallback_t3code_home_and_user_home(tmp_path: Path):
 
     # 僅 ~/.t3/bin 存在
     assert collector._find_t3_cli(environ={"PATH": ""}, home=home_dir) == str(home_bin)
-    assert t3_acp.find_t3_cli(environ={"PATH": ""}, home=home_dir) == str(home_bin)
 
     # 同時設 T3CODE_HOME 時優先於 ~/.t3/bin
     custom_home = tmp_path / "custom-t3"
@@ -465,7 +463,129 @@ def test_find_t3_cli_fallback_t3code_home_and_user_home(tmp_path: Path):
     custom_bin.write_text("@echo off\n", encoding="utf-8")
     env = {"PATH": "", "T3CODE_HOME": str(custom_home)}
     assert collector._find_t3_cli(environ=env, home=home_dir) == str(custom_bin)
-    assert t3_acp.find_t3_cli(environ=env, home=home_dir) == str(custom_bin)
+
+
+def test_sync_cleanup_legacy_t3_acp_inline(tmp_path: Path):
+    """退役 t3_acp.py 後，sync._cleanup_legacy_t3_acp 仍能安全清除舊 binaryPath 與已知舊檔，且不動自訂設定。"""
+    import sync as sync_mod
+
+    home = tmp_path / "home"
+    acp = home / ".omnikit" / "acp"
+    acp.mkdir(parents=True)
+    launcher = acp / "omnikit-acp.cmd"
+    for fname in ("acp_shim.py", "omnikit-acp.cmd", "localharness_external.exe", "shim.log"):
+        (acp / fname).write_text("legacy", encoding="utf-8")
+
+    settings = home / ".t3" / "userdata" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "providerInstances": {
+                    "ag_old": {"driver": "antigravity", "config": {"binaryPath": str(launcher)}},
+                    "ag_custom": {"driver": "antigravity", "config": {"binaryPath": "C:/custom/agy.exe"}},
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    msgs = sync_mod._cleanup_legacy_t3_acp(home)
+    assert any("ag_old" in m for m in msgs)
+    assert not acp.exists()
+    updated = json.loads(settings.read_text(encoding="utf-8"))
+    assert "config" not in updated["providerInstances"]["ag_old"]
+    assert updated["providerInstances"]["ag_custom"]["config"]["binaryPath"] == "C:/custom/agy.exe"
+
+    # R1 P2-1：非物件 JSON（[] / null）不得崩潰，且保留舊轉接檔
+    for bad_json in ("[]", "null"):
+        h_bad = tmp_path / f"bad-{bad_json}"
+        a_bad = h_bad / ".omnikit" / "acp"
+        a_bad.mkdir(parents=True)
+        (a_bad / "omnikit-acp.cmd").write_text("legacy", encoding="utf-8")
+        s_bad = h_bad / ".t3" / "userdata" / "settings.json"
+        s_bad.parent.mkdir(parents=True)
+        s_bad.write_text(bad_json, encoding="utf-8")
+        assert sync_mod._cleanup_legacy_t3_acp(h_bad) == []
+        assert (a_bad / "omnikit-acp.cmd").is_file()
+
+    # R1 P2-2：偵測 T3 並發寫檔並重試，不覆蓋 T3 新增實例與設定；連撞 3 次則安全保留舊檔
+    h_race = tmp_path / "race-once"
+    a_race = h_race / ".omnikit" / "acp"
+    a_race.mkdir(parents=True)
+    l_race = a_race / "omnikit-acp.cmd"
+    l_race.write_text("legacy", encoding="utf-8")
+    s_race = h_race / ".t3" / "userdata" / "settings.json"
+    s_race.parent.mkdir(parents=True)
+    s_race.write_text(
+        json.dumps({"providerInstances": {"ag_old": {"driver": "antigravity", "config": {"binaryPath": str(l_race)}}}}),
+        encoding="utf-8",
+    )
+    fired = {"n": 0}
+
+    def inject_t3_edit(real_path: Path) -> None:
+        if fired["n"] == 0:
+            fired["n"] += 1
+            cur = json.loads(real_path.read_text(encoding="utf-8"))
+            cur["theme"] = "dark"
+            cur["providerInstances"]["ag_new_by_t3"] = {"driver": "antigravity"}
+            real_path.write_text(json.dumps(cur), encoding="utf-8")
+
+    msgs_race = sync_mod._cleanup_legacy_t3_acp(h_race, _before_write=inject_t3_edit)
+    assert any("ag_old" in m for m in msgs_race)
+    final_race = json.loads(s_race.read_text(encoding="utf-8"))
+    assert final_race.get("theme") == "dark"
+    assert "ag_new_by_t3" in final_race["providerInstances"]
+    assert "config" not in final_race["providerInstances"]["ag_old"]
+
+    # 連撞 3 次併發變更時安全退讓，既不覆寫也不刪舊檔
+    h_race3 = tmp_path / "race-always"
+    a_race3 = h_race3 / ".omnikit" / "acp"
+    a_race3.mkdir(parents=True)
+    l_race3 = a_race3 / "omnikit-acp.cmd"
+    l_race3.write_text("legacy", encoding="utf-8")
+    s_race3 = h_race3 / ".t3" / "userdata" / "settings.json"
+    s_race3.parent.mkdir(parents=True)
+    s_race3.write_text(
+        json.dumps({"providerInstances": {"ag_old": {"driver": "antigravity", "config": {"binaryPath": str(l_race3)}}}}),
+        encoding="utf-8",
+    )
+    seq = {"k": 0}
+
+    def always_mutate(real_path: Path) -> None:
+        seq["k"] += 1
+        cur = json.loads(real_path.read_text(encoding="utf-8"))
+        cur["seq"] = seq["k"]
+        real_path.write_text(json.dumps(cur), encoding="utf-8")
+
+    assert sync_mod._cleanup_legacy_t3_acp(h_race3, _before_write=always_mutate) == []
+    assert l_race3.is_file()
+    assert json.loads(s_race3.read_text(encoding="utf-8")).get("seq") == 3
+
+    # R1 P2-3：settings.json 為 symlink 時不拆掉 symlink，改寫向實際目標 dotfile
+    h_sym = tmp_path / "sym"
+    a_sym = h_sym / ".omnikit" / "acp"
+    a_sym.mkdir(parents=True)
+    l_sym = a_sym / "omnikit-acp.cmd"
+    l_sym.write_text("legacy", encoding="utf-8")
+    dotfile = tmp_path / "dotfiles-t3-settings.json"
+    dotfile.write_text(
+        json.dumps({"providerInstances": {"ag_old": {"driver": "antigravity", "config": {"binaryPath": str(l_sym)}}}}),
+        encoding="utf-8",
+    )
+    s_sym = h_sym / ".t3" / "userdata" / "settings.json"
+    s_sym.parent.mkdir(parents=True)
+    try:
+        s_sym.symlink_to(dotfile)
+        sym_created = True
+    except OSError:
+        sym_created = False
+    if sym_created:
+        msgs_sym = sync_mod._cleanup_legacy_t3_acp(h_sym)
+        assert any("ag_old" in m for m in msgs_sym)
+        assert s_sym.is_symlink()
+        assert "config" not in json.loads(dotfile.read_text(encoding="utf-8"))["providerInstances"]["ag_old"]
 
 
 def test_unregistered_t3_project_friendly_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
