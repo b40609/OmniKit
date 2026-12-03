@@ -1803,7 +1803,13 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
         # 1. Gemini Models 桶（Neon、Hydrogen、Carbon、Orchestrator）
         ev_g = _agy_bucket_dispatch_eval(r, state_doc, aq, "gemini", now_dt)
         bstat = ev_g["bucket_status"]
-        g_models = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]
+        registered = (mine or {}).get("instances", {}).get(iid, {}).get("classes") or []
+        classes = (pol or {}).get("model_classes") or {}
+        models = [classes[c]["model"] for c in registered if c in classes
+                  and classes[c].get("driver") == "antigravity" and classes[c].get("model")]
+        g_models = [m for m in models if bucket_of("antigravity", m) == "gemini"
+                    and not is_blocked(state_doc, iid, driver="antigravity", model=m, now=now_dt)[0]]
+        opus_models = [m for m in models if m == "claude-opus-5-5"]
         if cross_review_gemini:
             steps.append({"step": 1, "stage": "antigravity_gemini", "instance": iid, "bucket": "gemini",
                           "models": g_models, "status": "skipped",
@@ -1811,6 +1817,9 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
         elif ev_g["blocked"]:
             steps.append({"step": 1, "stage": "antigravity_gemini", "instance": iid, "bucket": "gemini",
                           "models": g_models, "status": "skipped", "why": ev_g["blocked_reason"]})
+        elif not g_models:
+            steps.append({"step": 1, "stage": "antigravity_gemini", "instance": iid, "bucket": "gemini",
+                          "models": [], "status": "skipped", "why": "沒有已登記且可用的 Gemini 模型"})
         elif not ev_g["dispatch_allowed"]:
             steps.append({"step": 1, "stage": "antigravity_gemini", "instance": iid, "bucket": "gemini",
                           "models": g_models, "status": "skipped",
@@ -1824,21 +1833,24 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
         # 2. 同帳號 Claude & GPT 桶（只用 Opus；Sonnet 同桶已被規則 2 過濾）
         if cross_review_claude:
             steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
-                          "models": ["claude-opus-5-5"], "status": "skipped",
+                          "models": opus_models, "status": "skipped",
                           "why": "跨家審查 Claude 寫的東西：跳過換成 Claude，避免失去跨家審查意義"})
         else:
             ev_3p = _agy_bucket_dispatch_eval(r, state_doc, aq, "3p", now_dt, model="claude-opus-5-5")
             bstat_3p = ev_3p["bucket_status"]
             if ev_3p["blocked"]:
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
-                              "models": ["claude-opus-5-5"], "status": "skipped", "why": ev_3p["blocked_reason"]})
+                              "models": opus_models, "status": "skipped", "why": ev_3p["blocked_reason"]})
+            elif not opus_models:
+                steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
+                              "models": [], "status": "skipped", "why": "帳號未登記 Opus"})
             elif not ev_3p["dispatch_allowed"]:
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
-                              "models": ["claude-opus-5-5"], "status": "skipped",
+                              "models": opus_models, "status": "skipped",
                               "why": f"Claude & GPT 桶額度見底（{bstat_3p['text']}）" if bstat_3p else "不可自動派工"})
             else:
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
-                              "models": ["claude-opus-5-5"], "status": "available",
+                              "models": opus_models, "status": "available",
                               "why": "同帳號 Claude & GPT 桶（Opus，不算輪換；Sonnet 同桶已過濾）" + (f"；{bstat_3p['text']}" if bstat_3p and bstat_3p["text"] else "")})
             steps[-1]["quota_state"] = ev_3p["quota_state"]
 
@@ -2701,6 +2713,13 @@ def selftest():
         p_gen = failover_plan(pol, mine, rows, load_state(c_state), qs, purpose="general", now=t0, home=home)
         p_rev = failover_plan(pol, mine, rows, load_state(c_state), qs, purpose="cross_review_claude", now=t0, home=home)
         p_rev_g = failover_plan(pol, mine, rows, {}, qs, purpose="cross_review_gemini", now=t0, home=home)
+
+        limited_instances = dict(mine["instances"])
+        limited_instances["antigravity_main"] = {**limited_instances["antigravity_main"], "classes": ["gemini-fast"]}
+        limited = failover_plan(pol, {**mine, "instances": limited_instances}, rows, {}, qs, now=t0, home=home)
+        gemini_step, opus_step = limited["steps"][:2]
+        ok("Hydrogen 單模型帳號只列已登記模型", gemini_step["models"] == ["gemini-4-hydrogen"]
+           and opus_step["models"] == [] and not opus_step["dispatch_allowed"])
 
         # Antigravity 多帳號額度讀 T3 快取：agy CLI 只看得到一個帳號，T3 每個帳號都有
         (home / ".t3" / "caches" / "antigravity_m2.json").write_text(json.dumps({
