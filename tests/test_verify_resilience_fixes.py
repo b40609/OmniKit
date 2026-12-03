@@ -146,6 +146,12 @@ def test_status_s1_save_push_retries_unpushed_commits_without_new_edits(tmp_path
     r_retry = status_mod.save_status(state=st_a, message="補推遠端", push=True, extra_env=git_env)
     assert r_retry["ok"] is True and r_retry["committed"] is False and r_retry["pushed"] is True
 
+    # R1 觀察 3 回歸：解除 upstream 後本機與 origin/main 已同步且無新變更，save --push 補綁後應回 pushed=False
+    assert _git(st_a / "status", "branch", "--unset-upstream", env=git_env).returncode == 0
+    r_sync_only = status_mod.save_status(state=st_a, message="僅補綁不空推", push=True, extra_env=git_env)
+    assert r_sync_only["ok"] is True and r_sync_only["committed"] is False and r_sync_only["pushed"] is False
+    assert _git(st_a / "status", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", env=git_env).returncode == 0
+
 
 # ---------- 3. H3: hook_python.py 腳本缺失時 uv fallback 一律 fail-open (exit 0) ----------
 
@@ -218,7 +224,7 @@ def test_privacy_p2_utf16_staged_and_tree_detects_secret(tmp_path: Path):
     assert _git(repo, "add", "leaked-utf16.txt").returncode == 0
     assert privacy_rules.check_utf16(repo=repo, staged=True, environ={}) == 0
 
-    # R1 B1 回歸：先提交乾淨 UTF-16 檔，再 git mv 改名並追加私密字串（狀態為 R），staged 掃描必須攔截
+    # R1 B1 / R2 B1-T 回歸：先提交 200 行乾淨 UTF-16 檔，再 git mv 改名並追加私密字串，鎖定 Git 判定為 R 狀態後必攔截
     git_env = {
         **os.environ,
         "GIT_AUTHOR_NAME": "OmniKit Test",
@@ -226,10 +232,15 @@ def test_privacy_p2_utf16_staged_and_tree_detects_secret(tmp_path: Path):
         "GIT_COMMITTER_NAME": "OmniKit Test",
         "GIT_COMMITTER_EMAIL": "omnikit-test@example.invalid",
     }
+    clean_body = "".join(f"乾淨中文說明文字第 {i:03d} 行\n" for i in range(1, 201))
+    secret_file.write_bytes(clean_body.encode("utf-16"))
+    assert _git(repo, "add", "leaked-utf16.txt", env=git_env).returncode == 0
     assert _git(repo, "commit", "-m", "init clean utf16", env=git_env).returncode == 0
     assert _git(repo, "mv", "leaked-utf16.txt", "renamed-utf16.txt", env=git_env).returncode == 0
-    (repo / "renamed-utf16.txt").write_bytes(f"純乾淨中文說明文字\naws_access_key_id = {fake_aws}\n".encode("utf-16"))
+    (repo / "renamed-utf16.txt").write_bytes((clean_body + f"aws_access_key_id = {fake_aws}\n").encode("utf-16"))
     assert _git(repo, "add", "renamed-utf16.txt", env=git_env).returncode == 0
+    name_status = _git(repo, "diff", "--cached", "--name-status", env=git_env).stdout.strip()
+    assert name_status.startswith("R"), f"前提失敗：預期 Git 判定為 R 改名，實際：{name_status}"
     assert privacy_rules.check_utf16(repo=repo, staged=True, environ={}) != 0
 
 
