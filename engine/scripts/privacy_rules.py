@@ -91,7 +91,7 @@ def decode_if_utf16(raw: bytes) -> str | None:
     """偵測帶 BOM 或無 BOM 之 UTF-16 文字並解碼為 str；非 UTF-16 或二進位檔回 None。"""
     if not raw or len(raw) < 2:
         return None
-    if raw.startswith(b"\xff\xfe\x00\x00") or raw.startswith(b"\x00\x00\xfe\xff"):
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         return None
     if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
         try:
@@ -135,17 +135,25 @@ def check_utf16(repo=ROOT, *, staged=True, denylist=None, environ=None, local=LO
     repo = Path(repo)
     items: list[tuple[str, bytes]] = []
     if staged:
-        r = run(["git", "-C", str(repo), "diff", "--cached", "--name-only", "--diff-filter=d", "-z"],
+        r = run(["git", "-c", "core.longpaths=true", "-C", str(repo), "diff", "--cached", "--name-only", "--diff-filter=d", "-z"],
                 capture_output=True, check=False)
         if r.returncode != 0:
             return r.returncode
         paths = [p for p in r.stdout.decode("utf-8", errors="replace").split("\0") if p]
         for rel in paths:
-            blob = run(["git", "-C", str(repo), "show", f":{rel}"], capture_output=True, check=False)
-            if blob.returncode == 0 and blob.stdout:
+            blob = run(["git", "-c", "core.longpaths=true", "-C", str(repo), "show", f":{rel}"], capture_output=True, check=False)
+            if blob.returncode != 0:
+                st = run(["git", "-c", "core.longpaths=true", "-C", str(repo), "ls-files", "--stage", "--", rel],
+                         capture_output=True, check=False)
+                if st.returncode == 0 and st.stdout.startswith(b"160000 "):
+                    continue
+                err = (blob.stderr or b"").decode("utf-8", errors="replace").strip()
+                print(f"讀取 staged 檔案失敗（{rel}）：{err or blob.returncode}", file=sys.stderr)
+                return blob.returncode
+            if blob.stdout:
                 items.append((rel, blob.stdout))
     else:
-        r = run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, check=False)
+        r = run(["git", "-c", "core.longpaths=true", "-C", str(repo), "ls-files", "-z"], capture_output=True, check=False)
         if r.returncode != 0:
             return r.returncode
         paths = [p for p in r.stdout.decode("utf-8", errors="replace").split("\0") if p]
@@ -216,7 +224,7 @@ def scan(repo=ROOT, run=subprocess.run):
         return 2
     with tempfile.TemporaryDirectory() as tmp:
         tree, cfg = Path(tmp) / "tree", Path(tmp) / "privacy.toml"
-        run(["git", "-C", str(repo), "checkout-index", "-a", f"--prefix={tree.as_posix()}/"], check=True)
+        run(["git", "-c", "core.longpaths=true", "-C", str(repo), "checkout-index", "-a", f"--prefix={tree.as_posix()}/"], check=True)
         n, where = write_config(cfg)
         print(f"私有字串 {n} 條（來源：{where}）", file=sys.stderr)
         return run([gl, "dir", "--config", str(cfg), "--redact", "--no-banner", "--log-level", "warn",

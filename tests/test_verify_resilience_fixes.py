@@ -95,7 +95,7 @@ def test_mem_m1_corrupt_index_rebuilds_on_recall_and_fails_doctor(tmp_path: Path
 
 def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        ["git", "-C", str(cwd), *args],
+        ["git", "-c", "core.longpaths=true", "-C", str(cwd), *args],
         capture_output=True, text=True, encoding="utf-8", errors="replace", env=env, check=False,
     )
 
@@ -103,6 +103,7 @@ def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> subprocess
 def test_status_s1_save_push_retries_unpushed_commits_without_new_edits(tmp_path: Path):
     bare = tmp_path / "remote.git"
     assert _git(tmp_path, "init", "--bare", "-b", "main", str(bare)).returncode == 0
+    _git(bare, "--git-dir=.", "config", "core.longpaths", "true")
 
     git_env = {
         **os.environ,
@@ -112,14 +113,15 @@ def test_status_s1_save_push_retries_unpushed_commits_without_new_edits(tmp_path
         "GIT_COMMITTER_EMAIL": "omnikit-test@example.invalid",
         "GIT_CONFIG_GLOBAL": str(tmp_path / "empty-gitconfig"),
     }
-    (tmp_path / "empty-gitconfig").write_text("", encoding="utf-8")
+    (tmp_path / "empty-gitconfig").write_text("[core]\n\tlongpaths = true\n", encoding="utf-8")
 
     st_a = tmp_path / "st_a"
     st_b = tmp_path / "st_b"
     for st in (st_a, st_b):
         r_init = status_mod.init_status(st, extra_env=git_env)
         assert r_init["initialized"] is True
-        r_bind = status_mod.bind_remote(str(bare), state=st, extra_env=git_env)
+        rel_bare = os.path.relpath(bare, st / "status")
+        r_bind = status_mod.bind_remote(rel_bare, state=st, extra_env=git_env)
         assert r_bind["ok"] is True
 
     # A 先建立同一檔案並推送
