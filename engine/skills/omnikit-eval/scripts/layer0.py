@@ -13,6 +13,7 @@
 import argparse
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -22,7 +23,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import _github
@@ -110,13 +111,14 @@ MAX_INDICATORS_REPORTED = 30
 def parse_repo(text):
     """接受 https://github.com/owner/repo/...、github.com/owner/repo、git@github.com:owner/repo.git、owner/repo。"""
     text = (text or "").strip()
-    m = (re.match(r"^(?:https?://)?(?:www\.)?github\.com/([^/\s]+)/([^/\s#?]+)", text, re.I)
-         or re.match(r"^git@github\.com:([^/\s]+)/([^/\s]+)$", text, re.I)
-         or re.match(r"^([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$", text))
+    slug = r"([A-Za-z0-9_-]+)/([A-Za-z0-9_.-]+)"
+    m = (re.fullmatch(r"(?:https?://)?(?:www\.)?github\.com/" + slug + r"(?:[/?#][^\s]*)?", text, re.IGNORECASE)
+         or re.fullmatch(r"git@github\.com:" + slug, text, re.IGNORECASE)
+         or re.fullmatch(slug, text))
     if not m:
         return None
-    name = m.group(2)[:-4] if m.group(2).endswith(".git") else m.group(2)
-    return f"{m.group(1)}/{name}"
+    name = m.group(2).removesuffix(".git")
+    return f"{m.group(1)}/{name}" if name not in {"", ".", ".."} else None
 
 
 def github(path):
@@ -136,11 +138,8 @@ def github(path):
 
 
 def repo_key(url):
-    m = re.search(r"github\.com/([^/\s]+)/([^/\s#?]+)", url or "", re.I)
-    if not m:
-        return None
-    name = m.group(2)[:-4] if m.group(2).endswith(".git") else m.group(2)
-    return f"{m.group(1)}/{name}".lower()
+    repo = parse_repo(url)
+    return repo.lower() if repo else None
 
 
 def _tool_repo_keys(tool):
@@ -275,7 +274,7 @@ def thresholds(meta, now):
     out = []
     if meta["archived"]:
         out.append({"rule": "archived", "level": "fail", "detail": "repo 已封存，不再維護"})
-    days = (now - datetime.fromisoformat(meta["pushed_at"].replace("Z", "+00:00"))).days
+    days = (now - datetime.fromisoformat(meta["pushed_at"])).days
     if days > STALE_DAYS:
         out.append({"rule": "stale", "level": "warn", "detail": f"{days} 天沒有更新"})
     if meta["license"] in (None, "NOASSERTION"):
@@ -539,7 +538,7 @@ def run_scanner(folder):
     uv = os.environ.get("UV") or shutil.which("uv") or str(Path(os.environ.get("LOCALAPPDATA", "")) / "Programs/uv/uv.exe")
     result = subprocess.run(
         [uv, "tool", "run", "--from", SCANNER, "skill-scanner", "scan", str(folder), "--format", "json"],
-        capture_output=True, text=True, encoding="utf-8", errors="replace",
+        check=False, capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
     try:
         doc = json.loads(result.stdout)
@@ -621,7 +620,7 @@ def scan(repo, scanner_fn=None):
             ["git", "-c", "core.longpaths=true", "clone", "--depth", "1", "--quiet", f"https://github.com/{repo}.git", str(tmp / "r")],
             check=True, capture_output=True,
         )
-        sha = subprocess.run(["git", "-C", str(tmp / "r"), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+        sha = subprocess.run(["git", "-C", str(tmp / "r"), "rev-parse", "HEAD"], check=False, capture_output=True, text=True).stdout.strip()
         return scan_local(tmp / "r", sha=sha, scanner_fn=scanner_fn)
     finally:
         # git 的 pack 檔是唯讀的，Windows 上要先拿掉唯讀才刪得掉
@@ -666,13 +665,14 @@ def evaluate_target(
         "latest_release": {"tag": release["tag_name"], "date": release["published_at"][:10]} if release else None,
     }
 
-    now = now or datetime.now(timezone.utc)
+    now = now or datetime.now(UTC)
     checks = thresholds(meta, now)
     scanned = None
     if do_scan:
         try:
             scanned = scan_fn(repo) if scan_fn else scan(repo, scanner_fn=scanner_fn)
         except Exception as e:
+            logging.getLogger(__name__).debug("Scanner failed", exc_info=True)
             scanned = {
                 "ran": False,
                 "error": str(e)[:300],
