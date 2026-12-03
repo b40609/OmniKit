@@ -97,11 +97,12 @@ _KNOWN_ENGINE_SCRIPTS: frozenset[str] = frozenset(
     "validate.py", "warroom_hook.py", "wiring_audit.py",
 })
 _OMNIKIT_SKILL_NAMES_RE = r"(?:omnikit-[a-z0-9-]+|ambitious|ok)"
+_GENERIC_ENGINE_SCRIPTS: frozenset[str] = frozenset({"build.py", "scan.py", "status.py", "tips.py"})
 _EXEC_SEGMENT_RE = re.compile(
     r"(?:^|[;&|]{1,2}\s*|\n\s*)"
     r"(?:(?:uv|uv\.exe|python|python3|py|&)\s+[^\n;&|]*?)"
     r"(?:\.omnikit[/\\]current[/\\](?:engine[/\\])?(?:scripts|skills[/\\][a-z0-9-]+[/\\]scripts)[/\\]([A-Za-z0-9_.-]+\.py)"
-    r"|omnikit[/\\](?:engine[/\\])?(?:scripts|skills[/\\][a-z0-9-]+[/\\]scripts)[/\\]([A-Za-z0-9_.-]+\.py)"
+    r"|(?:^|[/\\:\"' \t])omnikit[/\\](?:engine[/\\])?(?:scripts|skills[/\\][a-z0-9-]+[/\\]scripts)[/\\]([A-Za-z0-9_.-]+\.py)"
     r"|engine[/\\]skills[/\\]" + _OMNIKIT_SKILL_NAMES_RE + r"[/\\]scripts[/\\]([A-Za-z0-9_.-]+\.py)"
     r"|engine[/\\]scripts[/\\]([A-Za-z0-9_.-]+\.py))",
     re.IGNORECASE,
@@ -111,6 +112,7 @@ _OMNIKIT_CWD_RE = re.compile(
     r"(?:[/\\]|^)(?:\.omnikit|omnikit)(?:[/\\]|$)|[/\\]skills[/\\]" + _OMNIKIT_SKILL_NAMES_RE + r"(?:[/\\]|$)",
     re.IGNORECASE,
 )
+_CHDIR_CMD_RE = re.compile(r"^\s*(?:cd|chdir|pushd|Set-Location|sl)\s+(.+)$", re.IGNORECASE)
 _SKILL_REL_EXEC_RE = re.compile(
     r"(?:^|[;&|]{1,2}\s*|\n\s*)"
     r"(?:(?:uv|uv\.exe|python|python3|py|&)\s+[^\n;&|]*?)"
@@ -135,6 +137,8 @@ GATE_SCRIPTS: frozenset[str] = frozenset({
     "privacy_rules.py", "done_check.py", "claim_check.py", "skill_eval.py",
     "papercut.py", "stale_check.py", "fs_guard.py",
 })
+# dispatch.py / omnikit-dispatch/scripts/run.py 審查斷路器第 4 輪硬攔截屬正常治理停機，不算翻車（鎖檔失敗／逾時等環境錯仍照記）
+_EXPECTED_GATE_STOP_RE = re.compile(r"【審查斷路器(?:觸發|防繞過)】")
 _CRASH_ONLY_RE = re.compile(
     r"(?m)(?:^Traceback \(most recent call last\):"
     r"|error:\s*(?:invalid choice|unrecognized arguments|the following arguments are required)"
@@ -723,6 +727,22 @@ def summarize(state: Path, *, now: datetime | None = None, readonly: bool = Fals
 
 # ---------- 被動確定性訊號萃取（供 done_check.py Stop 結尾與 scan-transcripts 共用） ----------
 
+def _effective_cwd_before(text: str, pos: int, initial_cwd: str) -> str:
+    """追蹤指令前半段是否透過 cd/Set-Location 切出原本目錄（避免 cd ../shop && python scripts/run.py 誤沿用 OmniKit cwd）。"""
+    cur = initial_cwd
+    prefix = text[:pos]
+    for raw_seg in re.split(r"[;&\n]+", prefix):
+        seg = raw_seg.strip()
+        if not seg:
+            continue
+        mc = _CHDIR_CMD_RE.match(seg)
+        if mc:
+            target = mc.group(1).strip().strip("'\"")
+            if target:
+                cur = target
+    return cur
+
+
 def _infer_omnikit_surface(cmd: str, *, cwd: str = "") -> tuple[str, str] | None:
     """從 shell 指令辨識是否屬於真正「執行」OmniKit 自身腳本／技能；回傳 (surface, cmd_prefix) 或 None。"""
     text = (cmd or "").strip()
@@ -731,31 +751,36 @@ def _infer_omnikit_surface(cmd: str, *, cwd: str = "") -> tuple[str, str] | None
     m = _EXEC_SEGMENT_RE.search(text)
     script_name = ""
     seg = ""
+    eff_cwd = cwd
     if m:
         seg = m.group(0)
         if _READONLY_CMD_RE.match(seg.lstrip(";&| \t\n")):
             return None
-        # 第 4 組為相對路徑 engine/scripts/<name>.py：僅接受已知 OmniKit 腳本，防其他專案同名目錄誤報
+        eff_cwd = _effective_cwd_before(text, m.start(), cwd)
+        # 第 4 組為相對路徑 engine/scripts/<name>.py：僅接受已知 OmniKit 腳本，且通用檔名（如 build.py）在明確非 OmniKit cwd 下拒收
         if m.group(4):
             cand_script = m.group(4).lower()
             if cand_script not in _KNOWN_ENGINE_SCRIPTS:
                 return None
+            if cand_script in _GENERIC_ENGINE_SCRIPTS and eff_cwd and not _OMNIKIT_CWD_RE.search(eff_cwd):
+                return None
             script_name = m.group(4)
         else:
             script_name = m.group(1) or m.group(2) or m.group(3) or ""
-    elif cwd and _OMNIKIT_CWD_RE.search(cwd):
+    else:
         m_rel = _SKILL_REL_EXEC_RE.search(text)
         if not m_rel:
+            return None
+        eff_cwd = _effective_cwd_before(text, m_rel.start(), cwd)
+        if not eff_cwd or not _OMNIKIT_CWD_RE.search(eff_cwd):
             return None
         seg = m_rel.group(0)
         if _READONLY_CMD_RE.match(seg.lstrip(";&| \t\n")):
             return None
         script_name = f"{m_rel.group(1)}.py"
         m = m_rel
-    else:
-        return None
 
-    sk = _SKILL_PATH_RE.search(seg) or (_SKILL_PATH_RE.search(cwd) if cwd else None)
+    sk = _SKILL_PATH_RE.search(seg) or (_SKILL_PATH_RE.search(eff_cwd) if eff_cwd else None)
     if sk:
         surface = f"skill:{sk.group(1).lower()}"
     else:
@@ -776,6 +801,12 @@ def _is_omnikit_script_crash(script_name: str, cmd: str, output_text: str, is_er
     if _USER_REJECT_RE.search(output_text):
         return False
     sname = script_name.lower()
+    if (
+        sname in ("dispatch.py", "run.py")
+        and _EXPECTED_GATE_STOP_RE.search(output_text)
+        and "Traceback (most recent call last):" not in output_text
+    ):
+        return False
     if sname in WRAPPER_SCRIPTS:
         # fs_guard.py run -- <指令> 會照傳被包住指令的非 0 結束碼與輸出；僅自身 Traceback 或 argparse 錯誤才算翻車
         if re.search(rf"(?i)\b{re.escape(sname)}:\s*error:", output_text):

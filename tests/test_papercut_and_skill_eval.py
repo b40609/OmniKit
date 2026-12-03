@@ -134,6 +134,9 @@ def test_papercut_guards_lifecycle_and_cross_provider_capture(tmp_path: Path):
     assert papercut._infer_omnikit_surface("python scripts/run.py --port 8080") is None
     assert papercut._infer_omnikit_surface("python scripts/setup.py install", cwd="C:\\Users\\demo\\other-app") is None
     assert papercut._infer_omnikit_surface("uv run engine/scripts/custom_app_only.py") is None
+    assert papercut._infer_omnikit_surface("python myomnikit/scripts/run.py") is None
+    assert papercut._infer_omnikit_surface("cd ../shop && python scripts/run.py", cwd="C:\\Users\\demo\\OmniKit") is None
+    assert papercut._infer_omnikit_surface("uv run engine/scripts/build.py", cwd="C:\\Users\\demo\\game-engine") is None
     assert papercut._infer_omnikit_surface("uv run scripts/setup.py scan", cwd="C:\\Users\\demo\\.claude\\skills\\omnikit-setup") == (
         "skill:omnikit-setup",
         "setup.py scan",
@@ -153,6 +156,10 @@ def test_papercut_guards_lifecycle_and_cross_provider_capture(tmp_path: Path):
             {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b5", "is_error": True, "content": "名冊驗證失敗：1 個錯誤\nCommand exited with code 1"}]}},
             {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b6", "name": "Bash", "input": {"command": "uv run engine/skills/omnikit-eval/scripts/skill_eval.py budget-check --planned-runs 30"}}]}},
             {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b6", "is_error": True, "content": "額度停損閘 [阻斷]\nCommand exited with code 2"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b7", "name": "Bash", "input": {"command": "uv run engine/scripts/dispatch.py brief --task verify --author-class gemini --work w1 --track"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b7", "is_error": True, "content": "【審查斷路器觸發】工作包「w1」已累計 3 輪審查（硬上限 3 輪）：禁止自動派發第 4 輪審查！"}]}},
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "b8", "name": "Bash", "input": {"command": "uv run engine/skills/omnikit-dispatch/scripts/run.py brief --task verify --author-class gemini --track"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "b8", "is_error": True, "content": "【審查斷路器防繞過】專案「OmniKit」已有達上限之審查工作包（w1：3/3 輪），禁止省略 --work 繞過 3 輪斷路器！"}]}},
             {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "n1", "name": "Bash", "input": {"command": "git grep -n ValueError engine/scripts/status.py"}}]}},
             {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "n1", "is_error": False, "content": "engine/scripts/status.py:120: except ValueError:"}]}},
             {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "n2", "name": "Bash", "input": {"command": "uv run engine/skills/omnikit-research/scripts/sweep.py channels"}}]}},
@@ -185,6 +192,23 @@ def test_papercut_guards_lifecycle_and_cross_provider_capture(tmp_path: Path):
         now=t0,
     )
     assert {r["item"]["surface"] for r in crash_got} == {"script:fs_guard.py", "script:validate.py"}
+
+    # dispatch.py 跨程序鎖逾時等真實環境錯仍照記（僅排除第 4 輪審查斷路器硬攔截）
+    dlock_tr = tmp_path / "dispatch_lock_err.jsonl"
+    dlock_tr.write_text(
+        "\n".join(json.dumps(x, ensure_ascii=False) for x in [
+            {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "d1", "name": "Bash", "input": {"command": "uv run engine/scripts/dispatch.py brief --task verify --work w2 --track"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "d1", "is_error": True, "content": "【審查斷路器】取得跨程序鎖定檔逾時，為防併發競態已拒絕放行，請稍後重試"}]}},
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    st_dlock = tmp_path / "state-dlock"
+    dlock_got = papercut.capture_from_stop(
+        {"session_id": "dl-1", "transcript_path": str(dlock_tr)},
+        env={"OMNIKIT_STATE_DIR": str(st_dlock)},
+        now=t0,
+    )
+    assert len(dlock_got) == 1 and dlock_got[0]["item"]["surface"] == "script:dispatch.py"
 
     # 鎖逾時 fail-closed（絕不無鎖寫入覆蓋狀態）
     st_lock = tmp_path / "state-lock"
