@@ -18,6 +18,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -100,61 +101,64 @@ def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> subprocess
     )
 
 
-def test_status_s1_save_push_retries_unpushed_commits_without_new_edits(tmp_path: Path):
-    bare = tmp_path / "remote.git"
-    assert _git(tmp_path, "init", "--bare", "-b", "main", str(bare)).returncode == 0
-    _git(bare, "--git-dir=.", "config", "core.longpaths", "true")
+def test_status_s1_save_push_retries_unpushed_commits_without_new_edits():
+    # 使用短前綴 TemporaryDirectory（同 status.py --selftest），避免 pytest 長函式名目錄在 Windows 160 字元中文長路徑下讓 bare git-receive-pack 撞 260 UTF-8 bytes 上限
+    with tempfile.TemporaryDirectory(prefix="s1_") as td:
+        tmp_path = Path(td)
+        bare = tmp_path / "r.git"
+        assert _git(tmp_path, "init", "--bare", "-b", "main", str(bare)).returncode == 0
+        _git(bare, "--git-dir=.", "config", "core.longpaths", "true")
 
-    git_env = {
-        **os.environ,
-        "GIT_AUTHOR_NAME": "OmniKit Test",
-        "GIT_AUTHOR_EMAIL": "omnikit-test@example.invalid",
-        "GIT_COMMITTER_NAME": "OmniKit Test",
-        "GIT_COMMITTER_EMAIL": "omnikit-test@example.invalid",
-        "GIT_CONFIG_GLOBAL": str(tmp_path / "empty-gitconfig"),
-    }
-    (tmp_path / "empty-gitconfig").write_text("[core]\n\tlongpaths = true\n", encoding="utf-8")
+        git_env = {
+            **os.environ,
+            "GIT_AUTHOR_NAME": "OmniKit Test",
+            "GIT_AUTHOR_EMAIL": "omnikit-test@example.invalid",
+            "GIT_COMMITTER_NAME": "OmniKit Test",
+            "GIT_COMMITTER_EMAIL": "omnikit-test@example.invalid",
+            "GIT_CONFIG_GLOBAL": str(tmp_path / "cfg"),
+        }
+        (tmp_path / "cfg").write_text("[core]\n\tlongpaths = true\n", encoding="utf-8")
 
-    st_a = tmp_path / "st_a"
-    st_b = tmp_path / "st_b"
-    for st in (st_a, st_b):
-        r_init = status_mod.init_status(st, extra_env=git_env)
-        assert r_init["initialized"] is True
-        rel_bare = os.path.relpath(bare, st / "status")
-        r_bind = status_mod.bind_remote(rel_bare, state=st, extra_env=git_env)
-        assert r_bind["ok"] is True
+        st_a = tmp_path / "a"
+        st_b = tmp_path / "b"
+        for st in (st_a, st_b):
+            r_init = status_mod.init_status(st, extra_env=git_env)
+            assert r_init["initialized"] is True
+            rel_bare = os.path.relpath(bare, st / "status")
+            r_bind = status_mod.bind_remote(rel_bare, state=st, extra_env=git_env)
+            assert r_bind["ok"] is True
 
-    # A 先建立同一檔案並推送
-    now_a = st_a / "status" / "ProjS1" / "NOW.md"
-    now_a.parent.mkdir(parents=True, exist_ok=True)
-    now_a.write_text("# ProjS1\nline=from-A\n", encoding="utf-8")
-    r_a = status_mod.save_status(state=st_a, message="A 推送", push=True, extra_env=git_env)
-    assert r_a["ok"] is True and r_a["pushed"] is True
+        # A 先建立同一檔案並推送
+        now_a = st_a / "status" / "ProjS1" / "NOW.md"
+        now_a.parent.mkdir(parents=True, exist_ok=True)
+        now_a.write_text("# ProjS1\nline=from-A\n", encoding="utf-8")
+        r_a = status_mod.save_status(state=st_a, message="A 推送", push=True, extra_env=git_env)
+        assert r_a["ok"] is True and r_a["pushed"] is True
 
-    # B 在未拉取前改同一行並 save --push → 衝突未推送（ahead 1 / behind 1）
-    now_b = st_b / "status" / "ProjS1" / "NOW.md"
-    now_b.parent.mkdir(parents=True, exist_ok=True)
-    now_b.write_text("# ProjS1\nline=from-B\n", encoding="utf-8")
-    r_b1 = status_mod.save_status(state=st_b, message="B 衝突提交", push=True, extra_env=git_env)
-    assert r_b1["ok"] is False and r_b1["committed"] is True and r_b1["pushed"] is False
+        # B 在未拉取前改同一行並 save --push → 衝突未推送（ahead 1 / behind 1）
+        now_b = st_b / "status" / "ProjS1" / "NOW.md"
+        now_b.parent.mkdir(parents=True, exist_ok=True)
+        now_b.write_text("# ProjS1\nline=from-B\n", encoding="utf-8")
+        r_b1 = status_mod.save_status(state=st_b, message="B 衝突提交", push=True, extra_env=git_env)
+        assert r_b1["ok"] is False and r_b1["committed"] is True and r_b1["pushed"] is False
 
-    # S1 核心重現：B 未再改檔直接重跑 save --push，絕不可假回 ok=True
-    r_b2 = status_mod.save_status(state=st_b, message="B 重試推送", push=True, extra_env=git_env)
-    assert r_b2["ok"] is False and r_b2["pushed"] is False
+        # S1 核心重現：B 未再改檔直接重跑 save --push，絕不可假回 ok=True
+        r_b2 = status_mod.save_status(state=st_b, message="B 重試推送", push=True, extra_env=git_env)
+        assert r_b2["ok"] is False and r_b2["pushed"] is False
 
-    # 另一情境：無衝突但先前只做本機 commit（push=False），之後無新變更呼叫 save --push 應成功補推
-    other_a = st_a / "status" / "ProjS1" / "notes.md"
-    other_a.write_text("local-first\n", encoding="utf-8")
-    r_local = status_mod.save_status(state=st_a, message="先本機提交", push=False, extra_env=git_env)
-    assert r_local["ok"] is True and r_local["committed"] is True and r_local["pushed"] is False
-    r_retry = status_mod.save_status(state=st_a, message="補推遠端", push=True, extra_env=git_env)
-    assert r_retry["ok"] is True and r_retry["committed"] is False and r_retry["pushed"] is True
+        # 另一情境：無衝突但先前只做本機 commit（push=False），之後無新變更呼叫 save --push 應成功補推
+        other_a = st_a / "status" / "ProjS1" / "notes.md"
+        other_a.write_text("local-first\n", encoding="utf-8")
+        r_local = status_mod.save_status(state=st_a, message="先本機提交", push=False, extra_env=git_env)
+        assert r_local["ok"] is True and r_local["committed"] is True and r_local["pushed"] is False
+        r_retry = status_mod.save_status(state=st_a, message="補推遠端", push=True, extra_env=git_env)
+        assert r_retry["ok"] is True and r_retry["committed"] is False and r_retry["pushed"] is True
 
-    # R1 觀察 3 回歸：解除 upstream 後本機與 origin/main 已同步且無新變更，save --push 補綁後應回 pushed=False
-    assert _git(st_a / "status", "branch", "--unset-upstream", env=git_env).returncode == 0
-    r_sync_only = status_mod.save_status(state=st_a, message="僅補綁不空推", push=True, extra_env=git_env)
-    assert r_sync_only["ok"] is True and r_sync_only["committed"] is False and r_sync_only["pushed"] is False
-    assert _git(st_a / "status", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", env=git_env).returncode == 0
+        # R1 觀察 3 回歸：解除 upstream 後本機與 origin/main 已同步且無新變更，save --push 補綁後應回 pushed=False
+        assert _git(st_a / "status", "branch", "--unset-upstream", env=git_env).returncode == 0
+        r_sync_only = status_mod.save_status(state=st_a, message="僅補綁不空推", push=True, extra_env=git_env)
+        assert r_sync_only["ok"] is True and r_sync_only["committed"] is False and r_sync_only["pushed"] is False
+        assert _git(st_a / "status", "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}", env=git_env).returncode == 0
 
 
 # ---------- 3. H3: hook_python.py 腳本缺失時 uv fallback 一律 fail-open (exit 0) ----------
