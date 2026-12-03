@@ -135,7 +135,7 @@ def check_utf16(repo=ROOT, *, staged=True, denylist=None, environ=None, local=LO
     repo = Path(repo)
     items: list[tuple[str, bytes]] = []
     if staged:
-        r = run(["git", "-C", str(repo), "diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"],
+        r = run(["git", "-C", str(repo), "diff", "--cached", "--name-only", "--diff-filter=d", "-z"],
                 capture_output=True, check=False)
         if r.returncode != 0:
             return r.returncode
@@ -173,6 +173,15 @@ def check_utf16(repo=ROOT, *, staged=True, denylist=None, environ=None, local=LO
                                  gitleaks_bin=gitleaks_bin, run=run)
 
 
+def _is_git_scissors_line(line: str) -> bool:
+    """識別 git commit -v 的剪刀線（# ------------------------ >8 ------------------------）。"""
+    s = line.lstrip()
+    if not s.startswith("#"):
+        return False
+    body = s[1:].strip()
+    return ">8" in body and all(ch in "- >8" for ch in body) and body.count("-") >= 8
+
+
 def check_msg(msg_path, *, denylist=None, environ=None, local=LOCAL, gitleaks_bin=None, run=subprocess.run) -> int:
     """掃描 commit message 檔案（支援 UTF-8 / UTF-16），阻擋夾帶金鑰或私有字串。"""
     p = Path(msg_path)
@@ -182,7 +191,13 @@ def check_msg(msg_path, *, denylist=None, environ=None, local=LOCAL, gitleaks_bi
     text = decode_if_utf16(raw)
     if text is None:
         text = raw.decode("utf-8-sig", errors="replace")
-    kept = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#")).strip()
+    kept_lines: list[str] = []
+    for ln in text.splitlines():
+        if _is_git_scissors_line(ln):
+            break
+        if not ln.lstrip().startswith("#"):
+            kept_lines.append(ln)
+    kept = "\n".join(kept_lines).strip()
     if not kept:
         return 0
     with tempfile.TemporaryDirectory() as tmp:

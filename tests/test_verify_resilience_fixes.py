@@ -218,6 +218,20 @@ def test_privacy_p2_utf16_staged_and_tree_detects_secret(tmp_path: Path):
     assert _git(repo, "add", "leaked-utf16.txt").returncode == 0
     assert privacy_rules.check_utf16(repo=repo, staged=True, environ={}) == 0
 
+    # R1 B1 回歸：先提交乾淨 UTF-16 檔，再 git mv 改名並追加私密字串（狀態為 R），staged 掃描必須攔截
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "OmniKit Test",
+        "GIT_AUTHOR_EMAIL": "omnikit-test@example.invalid",
+        "GIT_COMMITTER_NAME": "OmniKit Test",
+        "GIT_COMMITTER_EMAIL": "omnikit-test@example.invalid",
+    }
+    assert _git(repo, "commit", "-m", "init clean utf16", env=git_env).returncode == 0
+    assert _git(repo, "mv", "leaked-utf16.txt", "renamed-utf16.txt", env=git_env).returncode == 0
+    (repo / "renamed-utf16.txt").write_bytes(f"純乾淨中文說明文字\naws_access_key_id = {fake_aws}\n".encode("utf-16"))
+    assert _git(repo, "add", "renamed-utf16.txt", env=git_env).returncode == 0
+    assert privacy_rules.check_utf16(repo=repo, staged=True, environ={}) != 0
+
 
 def test_privacy_p3_commit_msg_blocks_denylist_and_allows_clean(tmp_path: Path):
     assert privacy_rules.find_gitleaks(), "測試環境需要 gitleaks"
@@ -231,6 +245,16 @@ def test_privacy_p3_commit_msg_blocks_denylist_and_allows_clean(tmp_path: Path):
     good_msg = tmp_path / "COMMIT_EDITMSG_GOOD"
     good_msg.write_text("fix(mem): rebuild corrupt sqlite index automatically\n", encoding="utf-8")
     assert privacy_rules.check_msg(good_msg, environ=env) == 0
+
+    # R1 觀察 1 回歸：git commit -v 剪刀線以下的 diff 含被刪除之私有字串時，不可誤擋
+    verbose_msg = tmp_path / "COMMIT_EDITMSG_VERBOSE"
+    verbose_msg.write_text(
+        "fix(privacy): remove leaked string\n"
+        "# ------------------------ >8 ------------------------\n"
+        f"-removed_line = {deny_token}\n",
+        encoding="utf-8",
+    )
+    assert privacy_rules.check_msg(verbose_msg, environ=env) == 0
 
     # 確認 .githooks/commit-msg 存在且已接線
     hook_file = ROOT / ".githooks" / "commit-msg"

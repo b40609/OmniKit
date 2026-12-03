@@ -540,6 +540,14 @@ def save_status(
                     else:
                         _run_git(sdir, ["branch", "--set-upstream-to=origin/main", "main"], extra_env=extra_env)
                         rc_up = 0
+                        if not committed:
+                            rc_cnt2, out_cnt2, _ = _run_git(sdir, ["rev-list", "--count", "@{u}..HEAD"], extra_env=extra_env)
+                            try:
+                                if rc_cnt2 == 0 and int((out_cnt2 or "0").strip()) == 0:
+                                    return {"ok": True, "committed": False, "pushed": False, "mode": info["mode"],
+                                            "warnings": warnings, "note": "內容無變更，本機已與遠端同步（已補綁 origin/main）"}
+                            except ValueError:
+                                pass
             if rc_up == 0 and not pushed and not push_failed:
                 rc_rb, _, err_rb = _run_git(sdir, ["pull", "--rebase"], timeout=20, extra_env=extra_env)
                 if rc_rb != 0:
