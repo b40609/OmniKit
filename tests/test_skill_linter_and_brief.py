@@ -693,8 +693,11 @@ def test_brief_review_uses_burn_swap_when_quota_is_expiring():
         "author_class": "claude-fable", "class": "claude-opus", "model": "claude-opus-5-5", "thinking": "xhigh",
         "thinking_name": "effort", "instances": ["claudeAgent_claude_b", "claudeAgent_2"], "unverified": []}]}
     rev = dispatch.brief_pick(POL, SAMPLE, table, burn, "synthesis", "claude-fable")["review"]
-    assert (rev["source"], rev["class"], rev["thinking"], rev["instance"]) == ("burn", "claude-opus", "xhigh", "claudeAgent_claude_b")
-    assert rev["channels"] == ["delegate_task", "t3_thread_launch", "t3_cli"] and "額度到期改判" in rev["why"]
+    # 2026-12-03：寫的與審的必須不同家；改判只附成附加工作（burn_extra），審查維持跨家 gemini-carbon
+    assert (rev["source"], rev["class"], rev["thinking"], rev["instance"]) == ("cross_vendor", "gemini-carbon", "high", "antigravity_main")
+    assert rev["channels"] == ["delegate_task", "t3_thread_launch", "t3_cli"] and "不取代跨家審查" in rev["burn_extra"]["why"]
+    assert (rev["burn_extra"]["class"], rev["burn_extra"]["thinking"], rev["burn_extra"]["instances"][0]) == (
+        "claude-opus", "xhigh", "claudeAgent_claude_b")
     # 改判只套用在對照表列出的作者類別；其他作者照原本的跨家審查
     other = dispatch.brief_pick(POL, SAMPLE, table, burn, "synthesis", "claude-opus")["review"]
     assert other["source"] == "cross_vendor" and other["class"] == "gemini-carbon"

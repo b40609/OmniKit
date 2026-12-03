@@ -186,7 +186,8 @@ def test_burn_triggers_same_vendor_review_when_claude_expiring(tmp_path, auto_ok
     assert "改判" in text and "距週重置 < 48 小時" in text and "沒有快到期的額度" in text
     t = dispatch.resolved(POL, MINE, "claude")
     shown = dispatch.show_text(t, "x", True, pol=POL, mine=MINE, burn=burn)
-    assert "額度到期改判：審 Claude 產出時改用上方「第二意見改判」" in shown
+    # 2026-12-03：寫的與審的必須不同家，改判只用在作者或附加工作；審 Claude 產出仍走跨家（不再改判成同家審查）
+    assert "額度到期改判：Claude 快到期的額度只用在作者或附加工作（上方「額度到期改判」），審 Claude 產出仍走跨家" in shown
 
 
 def test_burn_not_triggered_when_other_vendor_also_expiring_or_low_remaining(tmp_path, auto_ok):

@@ -826,11 +826,31 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
 
 VENDOR_NAMES = {"claudeAgent": "Claude", "antigravity": "Gemini（Antigravity）", "codex": "Codex"}
 
+# 2026-12-03 修正：寫的與審的必須不同家（data/rules/dispatch.md 硬規則）。額度到期改判（second_opinion_burn）
+# 只能用在作者或附加工作，不能取代、也不能覆蓋跨家審查；brief 只在已有跨家審查者時把它附成附加工作提示。
+BURN_EXTRA_WHY = "額度快到期：同家不同模型只能接作者或附加工作，不算審查、不取代跨家審查"
+
+
+def cross_family_review_guard(pol, author_class, review):
+    """審查最終選路的家族閘：審查者（含備援）跟作者同家就撤下，改回 source none 並寫明原因。
+    不論上游哪一段邏輯選出審查者，都要過這一關；沒有跨家人選時不做跨家審查，也不讓同一個模型審自己。"""
+    if not review or not author_class or not review.get("class"):
+        return review
+    classes = pol["model_classes"]
+    fam = model_family(pol, author_class)
+    if model_family(pol, review["class"]) != fam and review["class"] != author_class:
+        return review
+    return {"source": "none", "author_class": author_class,
+            "why": (f"審查者 {review['class']} 跟作者 {author_class} 同家（{fam}），不能當審查：寫的與審的必須不同家；"
+                    f"沒有能自動派的對等不同家審查者時不做跨家審查，也不讓同一個模型審自己"
+                    f"（作者模型 {classes[author_class]['model']}）")}
+
 
 def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None, verified=None, depleted=None):
-    """第二意見看額度到期（政策 second_opinion_burn）：作者那一家有快到期的帳號、另一家沒有時，
-    審那一家產出的第二意見改用同一家、不同模型、不同帳號。cands 是 account_pool.burn_candidates 的結果。
-    depleted：額度已見底的實例（account_pool.depleted_instances），不當改判的審查者。
+    """額度到期改判（政策 second_opinion_burn）：作者那一家有快到期的帳號、另一家沒有時，
+    算出同一家、不同模型、不同帳號的人選，讓快到期的額度用在作者或附加工作。cands 是 account_pool.burn_candidates 的結果。
+    改判不當審查：寫的與審的必須不同家，審查一律走跨家（brief_pick 與 cross_family_review_guard 把關）。
+    depleted：額度已見底的實例（account_pool.depleted_instances），不當改判人選。
     回傳 {triggered, author_driver, reason, expiring, swaps: [{author_class, class, model, thinking, instances, unverified}]}。"""
     cfg = pol.get("second_opinion_burn") or {}
     if not cfg:
@@ -883,9 +903,10 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
               f"{other_names} 沒有快到期的額度")
     if not swaps:
         return {**base, "author_driver": drv,
-                "reason": reason + "；但同一家找不到能派的不同模型審查者，維持原本的跨家審查"}
+                "reason": reason + "；但同一家找不到能派的不同模型人選，審查照樣走跨家"}
     return {**base, "triggered": True, "author_driver": drv, "swaps": swaps,
-            "reason": reason + f" → 審 {vendor} 產出的第二意見改用同一家、不同模型、不同帳號（快到期的帳號排前面）"}
+            "reason": reason + f" → {vendor} 快到期的額度只用在作者或附加工作（同一家、不同模型、不同帳號，快到期的帳號排前面）；"
+                               f"審 {vendor} 產出照樣走跨家審查，不改判成同家"}
 
 
 def options_text(o):
@@ -924,18 +945,19 @@ def effort_trial_lines(pol, mine):
 
 
 def burn_lines(burn):
-    """show 的「第二意見改判」段落。"""
+    """show 的「額度到期改判」段落：改判只用在作者或附加工作，審查一律走跨家。"""
     if not burn:
         return []
-    lines = ["\n第二意見改判（額度到期，政策 second_opinion_burn）：",
+    lines = ["\n額度到期改判（政策 second_opinion_burn；只用在作者或附加工作，不當審查）：",
              f"  {'改判' if burn['triggered'] else '不改判'}：{burn['reason']}"]
     for sw in burn.get("swaps") or []:
         unv = f"（未實測：{'、'.join(sw['unverified'])}）" if sw.get("unverified") else ""
-        lines.append(f"  作者 {sw['author_class']} → 審查 {sw['class']}（{sw['model']}）{sw['thinking_name']} {sw['thinking']}"
+        lines.append(f"  作者 {sw['author_class']} → 附加工作 {sw['class']}（{sw['model']}）{sw['thinking_name']} {sw['thinking']}"
                      f"{options_text(sw)}；"
                      f"實例：{'、'.join(sw['instances'])}{unv}")
     if burn["triggered"]:
-        lines.append("  審查者不能用作者那個帳號、也不能跟作者同一個模型；只剩作者那個帳號時維持原本的跨家第二意見。")
+        lines.append("  附加工作不算審查、不取代跨家審查：寫的與審的必須不同家，同一個模型也不審自己；"
+                     "附加人選不能用作者那個帳號，只剩作者那個帳號時不附。")
     return lines
 
 
@@ -2531,7 +2553,8 @@ def show_text(table, profile, has_personal, usage=None, pol=None, mine=None, acc
                        if o.get("unverified") else ""))
             if (burn_drv and o["kind"] == "second_opinion" and not o["skip"]
                     and (pol or {}).get("model_classes", {}).get(o["class"], {}).get("driver") != burn_drv):
-                inst += f"；額度到期改判：審 {VENDOR_NAMES.get(burn_drv, burn_drv)} 產出時改用上方「第二意見改判」"
+                vn = VENDOR_NAMES.get(burn_drv, burn_drv)
+                inst += f"；額度到期改判：{vn} 快到期的額度只用在作者或附加工作（上方「額度到期改判」），審 {vn} 產出仍走跨家"
             extra = (f"；條件：{o['when']}" if o["when"] else "") + (f"；只接：{'、'.join(o['tasks'])}" if o["tasks"] else "")
             detail = o.get("role") or o.get("note") or ""
             role = f"；{detail}" if detail else ""
@@ -3055,7 +3078,9 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
             ex_w, ex_n = exhausted[0]
             raise SystemExit(
                 f"【審查斷路器防繞過】專案「{project or '目前專案'}」已有達上限之審查工作包（{ex_w}：{ex_n}/{max_rounds} 輪），"
-                "禁止省略 --work 繞過 3 輪斷路器！若屬新工作包請顯式傳入 --work <新工作包ID>，否則請停下交由使用者拍板。"
+                "禁止省略 --work 繞過 3 輪斷路器！同一個 PR 或工作包的後續審查要沿用原本的 work_id，不能換名或省略；"
+                "請立即停下並以【等你決定】交由使用者拍板（是否屬於另一個工作包也由使用者判定；"
+                "僅在使用者明確特批加審時，才可傳入 --force-review \"<使用者授權理由>\" 放行）。"
             )
         eff_wid = UNSCOPED_REVIEW_WORK_ID
         display_wid = "未指定--work"
@@ -3282,7 +3307,8 @@ def _apply_effort(pol, mine, opt, level, assign):
 
 def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, effort=None, brief_blocks=None):
     """從 resolved() 的分派表挑這個任務類型要用的：第 1 個沒跳過、接這個任務的主路由（route），加最多 1 個備援；
-    有前置（prework）就附第一個能派的；給了作者類別就附審查選項（額度到期改判優先，否則第一個不同家模型的第二意見）。
+    有前置（prework）就附第一個能派的；給了作者類別就附審查選項（第一個不同家模型的第二意見；額度到期改判只附成
+    burn_extra 附加工作提示，不當審查，最後再過 cross_family_review_guard 驗作者家族）。
     author_class 可以寫家族名（claude、gemini、codex／gpt）。manual：manual_candidates 的結果，找不到能自動派的跨家審查者時
     改印可手動派的帳號（要使用者同意）。effort：effort_assignments 的結果（降檔閘有啟用才有），套到主路由與備援。"""
     tasks, classes = pol["tasks"], pol["model_classes"]
@@ -3355,27 +3381,21 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
             cross = next((o for o in lv["options"] if _cross_eligible(o)), None)
             if cross is not None and cross["skip"]:
                 cross = _standby(cross)
-            if swap:
-                drv = classes[swap["class"]]["driver"]
-                insts = list(swap["instances"])
-                chans = brief_channels(pol, mine, drv, insts[0])
-                non_native = [i for i in insts if i != "native"]
-                cross_opt = _brief_option(pol, mine, cross) if cross else None
-                why = "額度到期改判：同一家、不同模型、不同帳號（不能用作者那個帳號）"
-                if len(non_native) < 2 and cross_opt:
-                    why += f"；若作者用 {insts[0]}，改維持跨家 {cross_opt['class']}（{cross_opt['instance'] or '—'}）"
-                review = {"source": "burn", "author_class": author_class, "class": swap["class"], "model": swap["model"],
-                          "driver": drv, "thinking_name": swap["thinking_name"], "thinking": swap["thinking"],
-                          "options": dict(swap.get("options") or {}), "instance": insts[0], "instances": insts,
-                          "unverified": list(swap.get("unverified") or []), "channel": chans[0], "channels": chans,
-                          "why": why}
-                if cross_opt:
-                    review["cross_fallback"] = cross_opt
-            elif cross:
+            # 寫的與審的必須不同家（data/rules/dispatch.md）：額度到期改判（swap）一律不當審查，
+            # 審查只取跨家人選；改判只在有跨家審查時附成「附加工作」提示（2026-12-03 修正）
+            if cross:
                 review = {"source": "cross_vendor", "author_class": author_class, **_brief_option(pol, mine, cross)}
+                if swap:
+                    review["burn_extra"] = {
+                        "class": swap["class"], "model": swap["model"], "thinking_name": swap["thinking_name"],
+                        "thinking": swap["thinking"], "options": dict(swap.get("options") or {}),
+                        "instances": list(swap["instances"]), "unverified": list(swap.get("unverified") or []),
+                        "why": BURN_EXTRA_WHY}
             else:
                 review = {"source": "none", "author_class": author_class,
                           "why": "這一級沒有能自動派的對等不同家審查者：不自動做跨家審查，也不讓同一個模型審自己"}
+                if swap:
+                    review["why"] += "；額度到期的同家改判不能取代跨家審查"
                 # 可手動派的跨家帳號（要使用者同意）：照政策第二意見的順序，第一個有手動帳號的不同家選項
                 for o in lv["options"]:
                     drv = classes[o["class"]]["driver"]
@@ -3398,6 +3418,7 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                                              "thinking_name": thinking_option(classes[rc]["driver"]),
                                              "thinking": sv.get("thinking"), "options": dict(classes[rc].get("options") or {}),
                                              "instances": rinst}
+    review = cross_family_review_guard(pol, author_class, review)
     prework = _brief_option(pol, mine, pre) if pre else None
     picked = [x for x in (primary, backup, prework, review) if x and x.get("driver")]
     is_rev = bool(author_class) or task == "verify"
@@ -3492,6 +3513,10 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
             where = "、".join(_clip(i, 24) for i in sv["instances"][:2]) or "沒有能派的實例"
             add(f"  同家降級（只有一家，不算跨家審查，優先用跟作者不同的帳號）：{sv['class']}（{sv['model']}）"
                 f"{sv['thinking_name']} {sv['thinking']}{options_text(sv)}；實例 {where}")
+        be = r.get("burn_extra")
+        if be:  # 額度到期改判只當附加工作：不算審查、不取代上面的跨家審查，放不下先裁
+            add(f"  附加工作（額度快到期，不算審查）：{be['class']}（{be['model']}）{be['thinking_name']} {be['thinking']}"
+                f"{options_text(be)}；實例 {'、'.join(_clip(i, 24) for i in be['instances'][:2])}", 5)
     if p and p.get("effort_trial"):
         add(f"降檔閘 {p['effort_trial']}：這次是 {p['thinking']} 臂（{_clip(p.get('effort_why'), 40)}）；"
             f"兩臂 {' 對 '.join(p.get('effort_arms') or ())}，同一個工作包不換臂")
@@ -3819,7 +3844,7 @@ def main(argv=None):
     p = sub.add_parser("brief", help="單步選路：只印這個任務類型該用的主路由、最多 1 個備援與 log 樣板（<= 1,500 bytes）")
     p.add_argument("--task", required=True, help="任務類型（共用層 tasks 的 key）")
     p.add_argument("--agent", choices=list(AGENT_DRIVER), default="claude")
-    p.add_argument("--author-class", help="被審物的作者類別或家族名（claude、gemini、codex／gpt）：加印對應的跨家（或額度到期改判的）審查選項")
+    p.add_argument("--author-class", help="被審物的作者類別或家族名（claude、gemini、codex／gpt）：加印對應的跨家審查選項（審查者一律跟作者不同家）")
     p.add_argument("--work", default=None, help="工作包 ID：降檔閘同一個工作包沿用同一臂；--track 時寫進 pending、log 自動帶入")
     p.add_argument("--project", help="專案名稱，預設取目前 repo；從其他專案分派時可指定")
     p.add_argument("--burn", action="append", default=[], metavar="實例",
@@ -4633,6 +4658,56 @@ def selftest():
        and len(brief_text({**g_b, "profile": "t", "test_tampering_alert": "考卷變動警示（寫進審查說明）：測試斷言變動 1 處"}).encode("utf-8")) <= BRIEF_MAX_BYTES)
     ok("Antigravity 禁自訂 --agent：傳入 custom_agent 直接硬攔截",
        fails(lambda: agy_command("agy", "hi", "gemini-4-neon-high", 60, Path("r.md"), custom_agent="custom-bot")))
+
+    # 2026-12-03 回歸（work_id review-family-guard-1203）：寫的與審的必須不同家。額度到期改判（burn）以前會把
+    # 審查換成作者同家（claude-sonnet 被 claude-opus 審、gemini-fast 被 gemini-carbon 審）；改判只能當附加工作。
+    fam_mine = {"visibility": "visible", "instances": {
+        "cl_a": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-sonnet", "claude-fable"]},
+        "cl_b": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-sonnet", "claude-fable"]},
+        "ag_main": {"driver": "antigravity", "classes": ["gemini-carbon", "gemini-pro", "gemini-fast"]},
+        "ag_b": {"driver": "antigravity", "classes": ["gemini-carbon", "gemini-pro", "gemini-fast"]}}}
+    fam_t = resolved(pol, fam_mine, "claude")
+    fam_cases = []
+    for drv in ("claudeAgent", "antigravity"):
+        auto = [k for k, v in fam_mine["instances"].items() if v["driver"] == drv]
+        fam_burn = burn_decision(pol, fam_mine, {drv: [{"instance": k, "why": "測試"} for k in auto]})
+        for sw in fam_burn["swaps"]:
+            fb = brief_pick(pol, fam_mine, fam_t, fam_burn, "major-change", sw["author_class"])
+            fam_cases.append((fam_burn["triggered"], sw, fb))
+    ok("額度到期改判不換掉跨家審查：Claude 與 Gemini 作者的審查類別都跟作者不同家，改判只附成 burn_extra 附加工作",
+       {model_family(pol, sw["author_class"]) for _, sw, _ in fam_cases} == {"claude", "gemini"}
+       and all(trig and fb["review"]["source"] == "cross_vendor" and fb["review"].get("class")
+               and model_family(pol, fb["review"]["class"]) != model_family(pol, sw["author_class"])
+               and model_family(pol, sw["class"]) == model_family(pol, sw["author_class"])
+               and fb["review"]["burn_extra"]["class"] == sw["class"]
+               and len(brief_text({**fb, "profile": "t"}).encode("utf-8")) <= BRIEF_MAX_BYTES
+               for trig, sw, fb in fam_cases))
+    no_gem = resolved(pol, fam_mine, "claude", judge=lambda i, m: (not m.startswith("gemini-"), "測試冷卻"))
+    c_burn = burn_decision(pol, fam_mine, {"claudeAgent": [{"instance": "cl_a", "why": "測試"}]})
+    no_cross = brief_pick(pol, fam_mine, no_gem, c_burn, "major-change", "claude-sonnet")["review"]
+    ok("沒有跨家人選時不拿同家改判頂替：審查 source none、不附審查類別，並印出原因",
+       c_burn["triggered"] and no_cross["source"] == "none" and not no_cross.get("class") and "burn_extra" not in no_cross
+       and "額度到期的同家改判不能取代跨家審查" in no_cross["why"] and "不讓同一個模型審自己" in no_cross["why"])
+    same_fam = cross_family_review_guard(pol, "claude-fable", {"source": "burn", "author_class": "claude-fable",
+                                                               "class": "claude-opus", "model": "claude-opus-5-5"})
+    cross_ok = {"source": "cross_vendor", "author_class": "claude-fable", "class": "gemini-carbon"}
+    ok("審查家族閘：同家審查者一律撤成 source none 並寫明原因；跨家審查者原樣放行",
+       same_fam["source"] == "none" and not same_fam.get("class") and "同家" in same_fam["why"]
+       and cross_family_review_guard(pol, "claude-fable", cross_ok) is cross_ok
+       and cross_family_review_guard(pol, "antigravity-opus", {**cross_ok, "class": "claude-opus"})["source"] == "none")
+
+    def exit_text(fn):
+        try:
+            fn()
+        except SystemExit as e:
+            return str(e)
+        return ""
+
+    bypass_msg = exit_text(lambda: enforce_review_circuit_breaker(pol, rev_hist, rev_pend, task="major-change",
+                                                                  author_class="claude-opus", project="Demo"))
+    ok("審查斷路器防繞過的提示不引導換名：要求同一 PR 沿用原本的 work_id，交使用者拍板",
+       bypass_msg.startswith("【審查斷路器防繞過】") and "新工作包ID" not in bypass_msg
+       and "沿用原本的 work_id" in bypass_msg and "【等你決定】" in bypass_msg)
 
     print(f"\n{'全部通過' if not failures else f'{len(failures)} 項失敗'}")
     return 1 if failures else 0
