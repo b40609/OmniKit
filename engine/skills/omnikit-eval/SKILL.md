@@ -1,6 +1,6 @@
 ---
 name: omnikit-eval
-description: 評估新的 agent 工具（skill、MCP、plugin、CLI）值不值得放進 OmniKit 名冊、要不要換掉現在用的，或產生每週彙整。使用者貼出 GitHub 連結或工具名稱，說「幫我評估」「這個值得用嗎」「跟現在用的比一下」「每週彙整」時使用。Evaluates a new coding-agent tool against the OmniKit roster in three layers.
+description: 評估內建或外部 agent 工具（skill、MCP、plugin、CLI）：採 Uber×Anthropic 漏斗（L0 靜態、裸模型 40%–90% 校準閘、papercut 真實翻車題、官方消融與 10% 停損）或產每週彙整。貼出 GitHub 連結、說「幫我評估」「這個值得用嗎」「測 skill 消融」「每週彙整」時使用；日常寫碼不觸發。Evaluates built-in/external skills and tools via calibration-gated ablation.
 ---
 
 # OmniKit 工具評估
@@ -9,7 +9,30 @@ description: 評估新的 agent 工具（skill、MCP、plugin、CLI）值不值�
 
 情境以 `peers.py` 輸出的 `slot.scenarios` 為準：已經套上這台選的 profile，沒寫到的槽位才是範本。情境裡還有 `<你的專案>` 這類佔位時，先問使用者換成哪個真實專案，再把答案寫進 `peers.py` 輸出的 `profile_dir` 裡的 `scenarios.yaml`（不在公開 repo 裡，放 `~/.omnikit/profiles/<名稱>/scenarios.yaml`）。`profile` 是 `default` 或空的話，不要寫進 `data/profiles/default`：先請使用者輸入 `/omnikit-setup`（Codex 用 `$omnikit-setup`）或 `/ok 設定`建立自己的 profile（存在 repo 外，不會被 commit）。不要拿佔位直接評。
 
-三層各自獨立、JSON 進出：第 0、1 層便宜，可以批次跑；第 2 層只在使用者點名時跑。
+三層各自獨立、JSON 進出：第 0、1 層便宜，可以批次跑；第 2 層只在使用者點名時跑。建立任何新評測或啟動 > 5 次 LLM 呼叫前，必先執行 `uv run engine/scripts/mem.py search "評測" --project OmniKit` 與確認本機官方 `claude plugin eval` 可用狀態。
+
+## 內建與外部 Skill 消融評測（Uber×Anthropic 四環漏斗，D-20261203-01）
+
+評測 OmniKit 內建或外部 Skill 是否有實際增益時，嚴禁手寫 3 行閱讀理解題盲跑多臂，一律依下列四關由便宜到昂貴執行（腳本：`scripts/skill_eval.py` 與 `engine/scripts/papercut.py`）：
+
+1. **真實翻車題庫來源（Phase 3 `papercut.py`）**：優先從本機真實翻車／糾正／Stop 機械訊號產題，不憑空捏題。
+   ```
+   uv run engine/scripts/papercut.py summary
+   uv run engine/scripts/papercut.py promote <PC-ID> --out <套件目錄>/evals --skill <技能名>
+   ```
+2. **L0 靜態閘（0 Token）**：驗證 `SKL-001`–`008` 與常駐位元組；已設為純手動 0 B 常駐的技能，除改寫核心流程或出現真實 papercut 外免跑全量 LLM 消融。
+   ```
+   uv run scripts/skill_eval.py l0 <技能名稱或路徑>
+   ```
+3. **裸模型校準閘（40%–90% 鑑別帶）**：在不含任何 Skill 的隔離裸目錄單跑無技能基線，**自動淘汰 >90%（含 100% 全對閱讀題）與 0% 環境錯誤題**，僅保留高鑑別題目（零環境錯誤且屬 `papercut` 真實翻車題須明確帶 `--allow-papercut-zero` 才放行）。
+   ```
+   uv run scripts/skill_eval.py calibrate <套件目錄> --runs 3 --out <calibration.json>
+   ```
+4. **單批額度停損閘（<= 單帳號週額度 10%）＋ L1 觸發／L2 官方消融**：先跑額度停損檢查（優先挑選距週重置 < 48 小時之快過期帳號），再以強制記憶隔離環境（`OMNIKIT_BLIND=1`、`OMNIKIT_MEM=off`、`--no-publish`、`--max-cost-usd`）呼叫本機官方 `claude plugin eval --ablation with-without`，同時彙整 L1 觸發率（`tool_used: Skill`）與 L2 消融淨增益（`delta`、`pass@1`、`pass^k`）：
+   ```
+   uv run scripts/skill_eval.py budget-check --planned-runs <次數>
+   uv run scripts/skill_eval.py ablation <skill或plugin目錄> --calibration <calibration.json> --runs 3 --max-cost-usd 0.50
+   ```
 
 ## 安全
 
@@ -79,30 +102,18 @@ uv run scripts/layer0.py <GitHub 網址或 owner/repo> [--scan]
 
 每週的深度評估上限在 `data/omnikit.yaml` 的 `eval.weekly_deep_limit`，超過就排到下週。第 2 層可以交給 RIA 或第二輪的非互動代跑：輸入 `contracts/layer2-request.schema.json`，輸出 `contracts/layer2-result.schema.json`。代跑時只能改 OmniKit 的 `data/`，不能 push。
 
-## 批次評估漏斗（維護者）
+## 批次評估漏斗與每週彙整（維護者）
 
-一次處理整個名冊時用這些，結果都在 `data/funnel/`（格式見 `contracts/`）。每一支都有 `--selftest`。
+批次名冊漏斗（`batch0.py`、`layer1.py`、`smoke.py`、`data/funnel/`）與每週彙整（`uv run scripts/digest.py [--since YYYY-MM-DD]`）詳見 [references/batch-funnel.md](references/batch-funnel.md)。
 
-1. **第 0 層**：`uv run scripts/batch0.py`。0 token；用 `gh` 登入或 `GITHUB_TOKEN`。只淘汰封存、確認惡意或高風險、授權不允許散布（有 plugin 來源的卡）、跟 agent 不相容；其他只標冷卻期、爆紅、停滯、未知。每週記一次星數快照。
-   - 沒有 url 的卡：比對不明確的寫進 `data/funnel/candidates.yaml`，請使用者勾選（`chosen` 填 owner/repo 或 none）；有建議的可以 `--accept-suggested`，選好後 `--apply` 寫回卡片，再跑 validate。
-   - 確認惡意、高風險、不相容：使用者確認後記在 `data/funnel/decisions.yaml`，附證據與日期。
-2. **第 1 層**：`uv run scripts/layer1.py run [--max N]`。便宜模型（預設 Claude Haiku，沒有任何工具可用）讀 README，記槽位與情境、可查證的主張、內建功能涵蓋、相似群組。`layer1.py clusters` 每群建議代表。
-3. **第 1b 層證據卡（2026-11-15 停用）**：27／28 個工具都是最低等級，對排序沒有作用（`docs/reviews/2026-11-10-project-review.md` 第 5 節）。`evidence.py` 留著但不再跑。
-4. **第 1c 層煙霧測試**：`uv run scripts/smoke.py env` 先確認隔離環境；`context` 不花 token 量每回合 context；`run` 真實非互動執行（隔離資料夾要先登入，見 `smoke.py login`）；會執行程式（腳本、hook、MCP）的工具，`context` 與 `run` 預設用假家目錄（`--no-fake-home` 關掉）；有 hook、MCP 或可執行程式的，先做程式碼審查，再用 `sandbox` 在 Windows Sandbox 安裝與 MCP 交握。
+## 錯誤恢復
 
-5. **第 2 層待測清單**：手寫在 `data/funnel/layer2-todo.md`，想實測的寫一行，測完刪掉並把結果寫進 `data/evals/`；`digest.py` 會列出來。自動排程（`schedule.py`）2026-11-15 停用：深度評估只跑過幾次，排程從沒被照著跑過。
-
-便宜模型與煙霧測試的結果只用來排除與排序；要不要換工具只看第 2 層。
-
-## 每週彙整
-
-這是給維護者評估工具用的。個人週報與本機使用率統計已退役；使用者想看自己的使用情況，用官方的 `/doctor` 與 `/insights`。
-
-```
-uv run scripts/digest.py [--since YYYY-MM-DD]
-```
-
-會列出快到期的試用、改判日到期的卡、pending 超過 14 天的總數與最舊 10 張（每張附空白處置欄位讓使用者勾）、這段期間新進的工具、本週深度評估用了幾次、建議這週評估的槽位，以及評估漏斗進度，讓使用者勾選。
+| 失敗情境 | 處理方式 |
+|---|---|
+| `skill_eval.py calibrate` 淘汰全部題目（`kept_cases=0`） | 停止多臂消融防空燒；檢查是否為 100% 過易閱讀題或 Windows 沙盒權限錯誤，改由 `papercut.py promote` 取真實翻車題重跑校準 |
+| `skill_eval.py budget-check` 觸發 10% 週額度停損 | 縮減題數或 `--runs` 至 `max_safe_runs` 以下、拆成多批，或優先挑距重置 < 48 小時之快過期帳號 |
+| Windows 上 `claude plugin eval` 授 `Bash`/`PowerShell` 拒跑 | Windows 無官方 sandbox backend；改以唯讀工具集執行（`skill_eval.py` 預設過濾 Windows shell 工具）或改於 Linux/macOS 沙盒重跑 |
+| `claude` 或 `gh` CLI 找不到／逾時／403 | 跑 `omnikit-capabilities` 確認路徑與登入；`skill_eval.py calibrate --from-result <json>` 可離線判讀既有消融 JSON，不可假造通過結果 |
 
 ## 改完名冊之後
 

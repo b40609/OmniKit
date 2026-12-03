@@ -578,6 +578,27 @@ def weekly_diff(state, data, mine=None, *, days=7, now=None):
     for e in term_errs:
         items.append({"kind": "terms_check", "model": None, "message": f"規約表提醒：{e}"})
 
+    # 5. Phase 3 真實翻車題庫（papercut）回歸與待處置彙整（唯讀）
+    try:
+        import papercut
+
+        if papercut.state_path(state).is_file():
+            ps = papercut.summarize(state, now=now_dt, readonly=True)
+            if ps.get("regression_reopened", 0) > 0:
+                items.append({
+                    "kind": "papercut_reopened",
+                    "model": None,
+                    "message": f"papercut 有 {ps['regression_reopened']} 筆結案後回歸重開，請優先檢視（papercut.py list --status regression_reopened）",
+                })
+            if ps.get("ready_for_triage", 0) > 0:
+                items.append({
+                    "kind": "papercut_ready",
+                    "model": None,
+                    "message": f"papercut 有 {ps['ready_for_triage']} 筆達處置門檻，可升級進 skill_eval 校準考題（papercut.py promote <id>）",
+                })
+    except Exception:  # noqa: BLE001, S110  papercut 狀態不可讀時降級略過，不中斷每週差異報表
+        pass
+
     return {"generated_at": now_dt.isoformat(timespec="seconds"), "window_days": days,
             "recent_quota_hits": recent_quota, "items": items}
 

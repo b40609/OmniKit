@@ -1,7 +1,7 @@
 ---
 name: ok
 description: OmniKit 的總入口選單。只在使用者明確輸入 /ok 或 $ok（後面可以接面板、驗收、交接、調研等子選項）時使用；使用者單純回覆「ok」「好」表示同意時不要用。Menu entry point for OmniKit; use only when the user types /ok or $ok.
-argument-hint: "[面板|驗收|破局|交接|調研|分派|設定|清點]"
+argument-hint: "[面板|驗收|破局|交接|調研|分派|設定|清點|卡關]"
 disable-model-invocation: true
 ---
 
@@ -23,6 +23,7 @@ disable-model-invocation: true
 | `setup`、`設定` | 照 `omnikit-setup` 做（或直接打開本機控制面板修改） |
 | `capabilities`、`清點`、`能力` | 照 `omnikit-capabilities` 做 |
 | `eval`、`評估` | 照 `omnikit-eval` 做（若有安裝） |
+| `papercut`、`卡關`、`報修` | 執行 `uv run ~/.omnikit/current/engine/scripts/papercut.py log --surface <skill:.../script:...> --summary "<摘要>"` 記錄 OmniKit 真實翻車（無參數則跑 `summary` 列待處置與回歸項） |
 | 其他任何字 | 依語意對應上表最接近的一項；拿不準就列主選單，並提醒：若需求還沒想清楚，可直接用內建 `/plan`（Antigravity 亦可用 `/grill-me`）讓 agent 先訪談對焦 |
 
 「照某個 skill 做」：若目標為純手動技能（`disable-model-invocation: true`，含 `ambitious`、`omnikit-handoff`、`omnikit-setup`、`omnikit-watch`、`omnikit-mem`），**所有 agent（含 Claude Code）一律直接讀取同一層資料夾裡的 `../<skill 名稱>/SKILL.md` 執行，不可用 `Skill` 工具叫用**（使用者已主動輸入 `/ok`，即為明確授權；Claude Code 的 `Skill` 工具會因 `disable-model-invocation: true` 拒絕）；其餘自動觸發技能於 Claude Code 可用 `Skill` 工具叫用，其他 agent 讀 `../<skill 名稱>/SKILL.md`。
@@ -40,13 +41,14 @@ disable-model-invocation: true
 6. 設定：調整個人習慣與工作台套件
 7. 清點：檢查這台電腦可用的 CLI、MCP 與端點
 8. 破局：深度破局與本質降熵瘦身（/ambitious）
+9. 卡關：記錄 OmniKit 真實翻車並升級為回歸考題（papercut）
 ```
 
-使用者回 1 到 8 就照對應項目做。選單只列編號與名稱，不要先解釋每一項；使用者要的是少打字。
+使用者回 1 到 9 就照對應項目做。選單只列編號與名稱，不要先解釋每一項；使用者要的是少打字。
 
 ## 錯誤恢復
 
 | 失敗情境 | 處理方式 |
 |---|---|
 | `Skill` 工具因 `disable-model-invocation: true` 拒絕叫用純手動技能 | 改直接讀取同層目錄的 `../<skill 名稱>/SKILL.md` 執行（使用者已主動輸入 `/ok`） |
-| 執行面板腳本時找不到 `uv` | 改用 `%LOCALAPPDATA%\Programs\uv\uv.exe` 執行 |
+| 執行面板或 `papercut.py` 腳本時找不到 `uv` | 改用 `%LOCALAPPDATA%\Programs\uv\uv.exe` 執行 |

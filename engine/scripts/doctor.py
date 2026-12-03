@@ -1297,6 +1297,28 @@ def check_tripwire_stats(state: Path) -> list[dict]:
     return [row("自我迭代", "", "護欄絆線命中計數", OK, detail)]
 
 
+def check_papercuts(state: Path) -> list[dict]:
+    """彙總 ~/.omnikit/harness/papercuts-state.json 的真實翻車與回歸重開狀態（純唯讀）。"""
+    import papercut
+
+    st_file = papercut.state_path(state)
+    if not st_file.is_file():
+        return [row("自我迭代", "", "真實翻車題庫（papercut）", OK, "尚無紀錄（可透過 /ok 卡關或 Stop 自動採集）")]
+    s = papercut.summarize(state, readonly=True)
+    reopened = int(s.get("regression_reopened") or 0)
+    ready = int(s.get("ready_for_triage") or 0)
+    total = int(s.get("total") or 0)
+    if reopened > 0:
+        first = next((t["id"] for t in s.get("top_actionable") or [] if t.get("status") == "regression_reopened"), "")
+        return [row("自我迭代", "", "真實翻車題庫（papercut）", WARN,
+                    f"回歸重開 {reopened} 筆（如 {first}）、待處置 {ready} 筆／累計 {total} 筆（跑 papercut.py list 檢視）")]
+    if s.get("sunset_warning"):
+        return [row("自我迭代", "", "真實翻車題庫（papercut）", WARN,
+                    f"已累積 {total} 筆逾 {papercut.SUNSET_DAYS} 天仍 0 轉化，依 Sunset Clause 建議檢討或拆除被動採集")]
+    detail = f"待處置 {ready} 筆／已轉化 {s.get('converted_count', 0)} 筆／累計 {total} 筆"
+    return [row("自我迭代", "", "真實翻車題庫（papercut）", OK, detail)]
+
+
 HEAVY_EAGER_MCPS = {"rea": 6000}
 
 
@@ -1634,6 +1656,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_repo_invariants(sync.resolve_real_repo(env.repo, env.state))
     rows += check_startup_token_audit(env, agents, claude_dirs, codex_dirs, environ)
     rows += check_tripwire_stats(env.state)
+    rows += check_papercuts(env.state)
     rows += check_warroom(env.state, env=env, claude_dirs=claude_dirs)
     rows += check_mem_health(env, agents, claude_dirs, codex_dirs)
     rows += state_rows

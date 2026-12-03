@@ -1,6 +1,6 @@
 ---
 name: omnikit-verify
-description: 防假完工真機驗收：在宣告完成前抓出假綠燈（.skip、吞錯）、斷頭引用，並用無 Mock 真實執行與真瀏覽器（桌機＋手機寬度、0 console/network 錯誤）走完使用者旅程。使用者說「驗收」「真機測試」「防假完工」「檢查有沒有壞」或打 /ok 驗收 時使用。Verifies real end-to-end user journeys and blocks fake-green premature completion.
+description: 防假完工真機驗收：在宣告完成前抓出假綠燈（.skip、吞錯）、斷頭引用，並用無 Mock 真實執行與真瀏覽器（桌機＋手機寬度、0 console/network 錯誤）走完使用者旅程。使用者說「驗收」「真機測試」「防假完工」「檢查有沒有壞」或打 /ok 驗收 時使用；純討論或未實作不觸發。Verifies real end-to-end user journeys and blocks fake-green completion.
 ---
 
 # 防假完工真機驗收（omnikit-verify）

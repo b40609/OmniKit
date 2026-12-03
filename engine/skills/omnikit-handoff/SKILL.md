@@ -54,3 +54,12 @@ disable-model-invocation: true
 4. 「接手紀錄」已經有別的對話時，先問使用者再接。
 5. 確認分支與「下三步」，回報看到的狀態再開工。
 6. 開工後第一次儲存時，在交接檔的「接手紀錄」加一行（時間、裝置、介面、對話 id），並用 `status.py save` 記錄。
+
+## 錯誤恢復
+
+| 失敗情境 | 處理方式 |
+|---|---|
+| `status.py sync` 或 `--push` 遇遠端衝突／離線 | 先備份目前修改後檢查 `git -C ~/.omnikit/status status`，改以純本機 `status.py save`（不加 `--push`）落盤並於回報寫明「只在這台」，待連線恢復再 `status.py save --push` 補推 |
+| `NOW.md` 超過 6,144 B 被寫入閘攔截 | 執行 `uv run ~/.omnikit/current/engine/scripts/status.py now-archive --project <專案>` 無損冷熱歸檔至 `archive/NOW-YYYYMMDD.md`，再重試儲存 |
+| `now_tick.py tick` 因 CI 紅燈／進行中／查無紀錄拒絕打勾 | 不得手動改成 `- [x]`；可加 `--mark-unverified` 維持 `- [ ]` 並標註 CI 狀態，待 CI 全綠後重跑 `now_tick.py tick` |
+| 找不到指定交接檔或 `uv` 不在 PATH | 改用 `%LOCALAPPDATA%\Programs\uv\uv.exe` 執行 `status.py path <專案> --ensure`；未指定檔名時讀取 `<專案>/handoffs/` 排序最新一份 |

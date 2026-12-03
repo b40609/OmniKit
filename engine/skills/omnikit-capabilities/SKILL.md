@@ -1,6 +1,6 @@
 ---
 name: omnikit-capabilities
-description: 要回答「做不到」「沒有工具」「這裡沒辦法」「請你手動做」「還不能」之前先用：清點這台電腦上 agent 能用的 CLI（含 Git Bash 找不到、只有 PowerShell 找得到的）、各 agent 登記的 MCP server 與本機 MCP 端點，列出最省事的做法，再對照 --help 與最新官方文件。使用者問「你能不能 X」「有沒有辦法派給 Y」「有沒有工具做 Z」，或你正要把某一步交給使用者手動做時也用。Inventories local CLIs, MCP servers and endpoints before an agent claims it cannot do something.
+description: 回答「做不到」「沒有工具」「沒辦法」「請你手動做」「還不能」前先用：清點本機 CLI（含 Git Bash 漏 .cmd 僅 PowerShell 找得到者）、各 agent MCP 與本機端點，對照 --help 與官方文件。問「你能不能 X」「有無辦法派給 Y」「有無工具做 Z」也用；一般改碼不觸發。Inventories local CLIs/MCP before claiming impossible.
 ---
 
 # 能力清點：說做不到之前
