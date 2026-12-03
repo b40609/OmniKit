@@ -8,7 +8,7 @@
 
 | 設定 | 為什麼 | 怎麼設 |
 |---|---|---|
-| 安全底線與語言 | 刪除、對外發送、付款前先問；回覆用你要的語言 | 裝 OmniKit 後說「幫我設定 OmniKit」 |
+| 安全底線與語言 | 刪除、對外發送、付款前先問；回覆用你要的語言 | 裝 OmniKit 後輸入 `/omnikit-setup`（Codex 用 `$omnikit-setup`）或 `/ok 面板` |
 | 每個專案的規則檔寫「做完要跑的檢查」 | agent 有辦法自己驗證，才不會說做完其實沒有 | 專案的 `CLAUDE.md` 或 `AGENTS.md` 寫上測試、型別檢查、lint 的指令 |
 | 規則檔保持短 | 每一行每次都佔注意力；只寫它從程式碼看不出來的事 | Claude Code 可以用 `/doctor` 檢查 |
 | 不能有例外的規則改成 hook 或權限設定 | 只用講的不保證 | Claude Code 的 hook 與權限規則；Codex 設定檔的 hooks |

@@ -1,17 +1,18 @@
 ---
 name: omnikit-watch
-description: 巡檢 OmniKeep 近期手動收錄或指定 GitHub 專案，對照各專案 NOW.md 與一手原始碼，產出全景分組表、反例與五選一處置。使用者說「巡一下 OmniKeep」「看 OmniKeep 新連結」「分析 OmniKeep 收錄」「跟專案比對」或打 /omnikit-watch 時使用；非競品／收藏對照任務不觸發。Cross-checks OmniKeep captures against active projects.
+description: 純手動斜線技能（/omnikit-watch、$omnikit-watch）：巡檢 OmniKeep 近期手動收錄或指定 GitHub 專案，對照各專案 NOW.md 與一手原始碼，產出全景分組表、反例與五選一處置。零開局常駐描述開銷；非競品／收藏對照任務不觸發。Manual slash skill that cross-checks OmniKeep captures against active projects.
 argument-hint: "[--since-last | --days 7 | --batch-auto | <github-url-or-owner/repo> [專案名]]"
+disable-model-invocation: true
 ---
 
 # /omnikit-watch：外部競品與 OmniKeep 收錄意圖對齊巡檢
 
 > 通用設計：任何安裝 OmniKit＋OmniKeep 的使用者皆可開箱使用。腳本自動掃描 `~/.omnikit/status/*/NOW.md`（與 `~/.omnikit/local-status/*/NOW.md`）動態合成 `watch_persona`（各專案未完路徑、不滿意待改、進行中卡點、待決事項與定了不做），亦可透過 `~/.omnikit/watch.yaml` 自訂專案與 DB 路徑。
 
-## 觸發方式（三家 Agent 通用）
+## 觸發方式（純手動斜線入口，零開局常駐描述開銷）
 
-- **自然語言**：說「巡一下 OmniKeep」「看 OmniKeep 新連結」「分析我剛丟進 OmniKeep 的連結」。
-- **斜線指令**：`/omnikit-watch`（預設增量兩段對齊）、`/omnikit-watch --days 7`、`/omnikit-watch --batch-auto`（無人值守排程用）、或 `/omnikit-watch <github-url> [專案名]`。
+- **斜線指令**：`/omnikit-watch`（Claude Code、Antigravity）或 `$omnikit-watch`（Codex），支援 `--days 7`、`--batch-auto`（無人值守排程用）或 `<github-url> [專案名]`。
+- **顯式委派／選單**：排程提示詞或使用者直接點名呼叫本技能時由代理讀取 `SKILL.md` 執行。
 
 ## 執行步驟（手動預設兩段式：Stage 1 全量對焦 → Stage 2 雙軌深挖）
 

@@ -390,7 +390,7 @@ def run(answers_path, data, state=None, write=False, apply=False, force=False, a
         skip = {s: why for s, (key, why) in profiles.OPTIONAL_SKILLS.items() if a.get(key) is False}
         if skip:
             print(f"\n套用時不裝 {'、'.join(skip)}（選了{'、'.join(dict.fromkeys(skip.values()))}）；已經裝了的會拿掉。"
-                  "交接、分派、調研等常駐 skill（omnikit-handoff 等）照樣有。")
+                  "交接（/omnikit-handoff）、分派、調研等內建 skill（omnikit-handoff 等）照樣有。")
         if problem:
             print(f"\n不能寫入：{problem}")
             return 1

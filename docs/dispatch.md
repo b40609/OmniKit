@@ -45,7 +45,7 @@
 
 ## 設定自己的帳號對應
 
-最省事的是跟 agent 說「幫我設定 OmniKit」，訪談的帳號池那幾題會掃描這台、逐格給建議並產生這份檔（背後是 `engine/scripts/pool_setup.py`）。要自己寫的話，在你的 profile 資料夾（訪談產生的在 `~/.omnikit/profiles/<名稱>/`）新增 `dispatch.md`。實例 id 用 T3 的 `orchestrator_capabilities` 查（列出的 `providerInstanceId`），`classes` 只能寫共用層 `model_classes` 裡有的類別，而且要跟實例的 driver 對得上：
+最省事的是在對話輸入 `/omnikit-setup`（Codex 用 `$omnikit-setup`）或 `/ok 設定`，訪談的帳號池那幾題會掃描這台、逐格給建議並產生這份檔（背後是 `engine/scripts/pool_setup.py`）。要自己寫的話，在你的 profile 資料夾（訪談產生的在 `~/.omnikit/profiles/<名稱>/`）新增 `dispatch.md`。實例 id 用 T3 的 `orchestrator_capabilities` 查（列出的 `providerInstanceId`），`classes` 只能寫共用層 `model_classes` 裡有的類別，而且要跟實例的 driver 對得上：
 
 ````markdown
 # 個人分派設定：<名稱>

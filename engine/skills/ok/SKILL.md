@@ -25,7 +25,7 @@ disable-model-invocation: true
 | `eval`、`評估` | 照 `omnikit-eval` 做（若有安裝） |
 | 其他任何字 | 依語意對應上表最接近的一項；拿不準就列主選單，並提醒：若需求還沒想清楚，可直接用內建 `/plan`（Antigravity 亦可用 `/grill-me`）讓 agent 先訪談對焦 |
 
-「照某個 skill 做」：Claude Code 用 Skill 工具叫用它；其他 agent 讀同一層資料夾裡的 `../<skill 名稱>/SKILL.md`，照裡面的步驟做。
+「照某個 skill 做」：若目標為純手動技能（`disable-model-invocation: true`，含 `ambitious`、`omnikit-handoff`、`omnikit-setup`、`omnikit-watch`、`omnikit-mem`），**所有 agent（含 Claude Code）一律直接讀取同一層資料夾裡的 `../<skill 名稱>/SKILL.md` 執行，不可用 `Skill` 工具叫用**（使用者已主動輸入 `/ok`，即為明確授權；Claude Code 的 `Skill` 工具會因 `disable-model-invocation: true` 拒絕）；其餘自動觸發技能於 Claude Code 可用 `Skill` 工具叫用，其他 agent 讀 `../<skill 名稱>/SKILL.md`。
 
 ## 主選單
 
@@ -43,3 +43,10 @@ disable-model-invocation: true
 ```
 
 使用者回 1 到 8 就照對應項目做。選單只列編號與名稱，不要先解釋每一項；使用者要的是少打字。
+
+## 錯誤恢復
+
+| 失敗情境 | 處理方式 |
+|---|---|
+| `Skill` 工具因 `disable-model-invocation: true` 拒絕叫用純手動技能 | 改直接讀取同層目錄的 `../<skill 名稱>/SKILL.md` 執行（使用者已主動輸入 `/ok`） |
+| 執行面板腳本時找不到 `uv` | 改用 `%LOCALAPPDATA%\Programs\uv\uv.exe` 執行 |
