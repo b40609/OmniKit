@@ -60,7 +60,15 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_ambitious_manual_zero_startup_cost_and_codex_policy_guard(tmp_path: Path):
     skills_root = ROOT / "engine" / "skills"
-    for manual_name in ("ok", "ambitious"):
+    manual_skills = (
+        "ok",
+        "ambitious",
+        "omnikit-mem",
+        "omnikit-setup",
+        "omnikit-handoff",
+        "omnikit-watch",
+    )
+    for manual_name in manual_skills:
         sdir = skills_root / manual_name
         assert sync.is_omnikit_skill(manual_name)
         sm = (sdir / "SKILL.md").read_text(encoding="utf-8")
@@ -71,11 +79,12 @@ def test_ambitious_manual_zero_startup_cost_and_codex_policy_guard(tmp_path: Pat
         odoc = yaml.safe_load(openai_cfg.read_text(encoding="utf-8"))
         assert odoc["policy"]["allow_implicit_invocation"] is False
 
-    # 確認 ambitious 加入後不增加任何自動觸發 Skill 常駐預算（維持 9 個自動觸發技能）
+    # 確認 6 個低頻／選單技能皆轉純手動，僅保留 6 個高頻／護欄自動觸發技能並扣緊預算棘輪
     desc_bytes, auto_count = validate.auto_skill_desc_bytes(skills_root)
     budget = yaml.safe_load((ROOT / "data" / "rules" / "budget.yaml").read_text(encoding="utf-8"))
-    assert auto_count == 9
+    assert auto_count == 6
     assert desc_bytes <= budget["limits"]["auto_skill_desc_max_bytes"]
+    assert budget["limits"]["auto_skill_desc_max_bytes"] <= 2900
 
     # 若新增 disable-model-invocation: true 技能卻漏寫 agents/openai.yaml，require_codex_manual_policy 必攔截
     bad_skills = tmp_path / "skills"

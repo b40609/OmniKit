@@ -1,6 +1,7 @@
 ---
 name: omnikit-setup
 description: 用簡短訪談建立或重新設定使用者自己的 OmniKit profile（回覆語言與詳略、agent 可以自己做到哪、想改善的習慣、評估工具用的情境），並接上 Claude Code、Codex 與 Antigravity。也替名冊沒有的工作加一個只在這台生效的領域（私有模組）。使用者說「幫我設定 OmniKit」「設定我的 profile」「重新設定 OmniKit」「OmniKit 裝好了然後呢」「我的工作不在清單裡」「幫我加一個領域」時使用。Interviews the user and creates their personal OmniKit profile.
+disable-model-invocation: true
 ---
 
 # OmniKit 設定訪談

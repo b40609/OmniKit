@@ -390,14 +390,14 @@ def test_validate_agentskills_4_checks_and_auto_skill_budget(tmp_path: Path) -> 
     assert any("allowed-tools" in w for w in warns)
     assert any("深度超過 1 層" in w for w in warns)
 
-    # 確認真倉庫自動 Skill 描述預算 0 增量且 <= 4400 B
+    # 確認真倉庫自動 Skill 描述預算收緊至 6 個高頻／護欄技能且 <= 2900 B
     repo_errs, _ = validate.check_skills(ROOT / "engine" / "skills", require_codex_manual_policy=True)
     assert repo_errs == []
     budget_errs, _ = validate.check_budget(ROOT / "data", ROOT / "engine" / "skills")
     assert budget_errs == []
     desc_b, desc_n = validate.auto_skill_desc_bytes(ROOT / "engine" / "skills")
-    assert desc_n == 9
-    assert desc_b <= 4400
+    assert desc_n == 6
+    assert desc_b <= 2900
 
 
 def test_doctor_duplicate_skill_and_writer_code_rev_warn(tmp_path: Path) -> None:
