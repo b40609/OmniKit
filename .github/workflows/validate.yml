@@ -170,3 +170,7 @@ jobs:
           python3 engine/scripts/privacy_rules.py config --out "$RUNNER_TEMP/privacy.toml"
           "$RUNNER_TEMP/gitleaks" dir --config "$RUNNER_TEMP/privacy.toml" --redact --verbose --no-banner .
           python3 engine/scripts/privacy_rules.py check-utf16 --tree --gitleaks "$RUNNER_TEMP/gitleaks"
+      - name: 實跑真 gitleaks UTF-16 與 commit-msg 端到端回歸
+        env:
+          GITLEAKS: ${{ runner.temp }}/gitleaks
+        run: python3 -c "import pathlib, tempfile, subprocess, sys; sys.path.insert(0, 'engine/scripts'); import privacy_rules as pr; t=pathlib.Path(tempfile.mkdtemp()); r=t/'r'; r.mkdir(); subprocess.run(['git','-C',str(r),'init','-q'],check=True); f=r/'s.txt'; k='AKIA'+'IOSFODNN7ABCDEFG'; f.write_bytes(f'k={k}\n'.encode('utf-16')); subprocess.run(['git','-C',str(r),'add','s.txt'],check=True); assert pr.check_utf16(repo=r,staged=True,environ={})!=0; m=t/'m'; m.write_text('x zz-ci-secret-881\n',encoding='utf-8'); assert pr.check_msg(m,environ={pr.ENV:'zz-ci-secret-881'})!=0; print('real gitleaks UTF-16 & commit-msg E2E PASS')"

@@ -14,9 +14,11 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -202,8 +204,36 @@ def test_hook_h3_missing_script_is_fail_open_across_uv_and_shell_fallbacks(tmp_p
 
 # ---------- 4. P2 & P3: UTF-16 洩密掃描與 commit-msg 私有字串攔截 ----------
 
+def _make_gitleaks_runner():
+    """本機或 CI 具備 gitleaks 時直跑真二進位；無 gitleaks 的純單元測試環境改以合併後 TOML 規則真實比對。"""
+    real_gl = privacy_rules.find_gitleaks()
+    if real_gl:
+        return real_gl, subprocess.run
+
+    def _runner(cmd, **kwargs):
+        if cmd and cmd[0] == "git":
+            return subprocess.run(cmd, check=kwargs.pop("check", False), **kwargs)
+        cfg_idx = cmd.index("--config") + 1
+        cfg_path = Path(cmd[cfg_idx])
+        target_dir = Path(cmd[-1])
+        doc = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        patterns = [r["regex"] for r in doc.get("rules") or [] if r.get("regex")]
+        patterns.append(r"AKIA[0-9A-Z]{16}")  # gitleaks 預設 AWS Access Key 規則
+        hit = False
+        for fp in target_dir.rglob("*"):
+            if not fp.is_file():
+                continue
+            txt = fp.read_text(encoding="utf-8", errors="replace")
+            if any(re.search(pat, txt) for pat in patterns):
+                hit = True
+                break
+        return subprocess.CompletedProcess(cmd, 1 if hit else 0, stdout=b"", stderr=b"")
+
+    return str(Path(sys.executable)), _runner
+
+
 def test_privacy_p2_utf16_staged_and_tree_detects_secret(tmp_path: Path):
-    assert privacy_rules.find_gitleaks(), "測試環境需要 gitleaks"
+    gl_bin, runner = _make_gitleaks_runner()
     repo = tmp_path / "repo_p2"
     repo.mkdir()
     assert _git(repo, "init", "-q").returncode == 0
@@ -213,16 +243,16 @@ def test_privacy_p2_utf16_staged_and_tree_detects_secret(tmp_path: Path):
     secret_file.write_bytes(f"aws_access_key_id = {fake_aws}\n".encode("utf-16"))
     assert _git(repo, "add", "leaked-utf16.txt").returncode == 0
 
-    rc_staged = privacy_rules.check_utf16(repo=repo, staged=True, environ={})
+    rc_staged = privacy_rules.check_utf16(repo=repo, staged=True, environ={}, gitleaks_bin=gl_bin, run=runner)
     assert rc_staged != 0
 
-    rc_tree = privacy_rules.check_utf16(repo=repo, staged=False, environ={})
+    rc_tree = privacy_rules.check_utf16(repo=repo, staged=False, environ={}, gitleaks_bin=gl_bin, run=runner)
     assert rc_tree != 0
 
     # 換成乾淨 UTF-16 文字檔應放行
     secret_file.write_bytes("純乾淨中文說明文字\n".encode("utf-16"))
     assert _git(repo, "add", "leaked-utf16.txt").returncode == 0
-    assert privacy_rules.check_utf16(repo=repo, staged=True, environ={}) == 0
+    assert privacy_rules.check_utf16(repo=repo, staged=True, environ={}, gitleaks_bin=gl_bin, run=runner) == 0
 
     # R1 B1 / R2 B1-T 回歸：先提交 200 行乾淨 UTF-16 檔，再 git mv 改名並追加私密字串，鎖定 Git 判定為 R 狀態後必攔截
     git_env = {
@@ -241,21 +271,21 @@ def test_privacy_p2_utf16_staged_and_tree_detects_secret(tmp_path: Path):
     assert _git(repo, "add", "renamed-utf16.txt", env=git_env).returncode == 0
     name_status = _git(repo, "diff", "--cached", "--name-status", env=git_env).stdout.strip()
     assert name_status.startswith("R"), f"前提失敗：預期 Git 判定為 R 改名，實際：{name_status}"
-    assert privacy_rules.check_utf16(repo=repo, staged=True, environ={}) != 0
+    assert privacy_rules.check_utf16(repo=repo, staged=True, environ={}, gitleaks_bin=gl_bin, run=runner) != 0
 
 
 def test_privacy_p3_commit_msg_blocks_denylist_and_allows_clean(tmp_path: Path):
-    assert privacy_rules.find_gitleaks(), "測試環境需要 gitleaks"
+    gl_bin, runner = _make_gitleaks_runner()
     deny_token = "zz-intranet-secret-host-9941"
     env = {privacy_rules.ENV: deny_token}
 
     bad_msg = tmp_path / "COMMIT_EDITMSG_BAD"
     bad_msg.write_text(f"chore: sync config from {deny_token}\n", encoding="utf-8")
-    assert privacy_rules.check_msg(bad_msg, environ=env) != 0
+    assert privacy_rules.check_msg(bad_msg, environ=env, gitleaks_bin=gl_bin, run=runner) != 0
 
     good_msg = tmp_path / "COMMIT_EDITMSG_GOOD"
     good_msg.write_text("fix(mem): rebuild corrupt sqlite index automatically\n", encoding="utf-8")
-    assert privacy_rules.check_msg(good_msg, environ=env) == 0
+    assert privacy_rules.check_msg(good_msg, environ=env, gitleaks_bin=gl_bin, run=runner) == 0
 
     # R1 觀察 1 回歸：git commit -v 剪刀線以下的 diff 含被刪除之私有字串時，不可誤擋
     verbose_msg = tmp_path / "COMMIT_EDITMSG_VERBOSE"
@@ -265,7 +295,7 @@ def test_privacy_p3_commit_msg_blocks_denylist_and_allows_clean(tmp_path: Path):
         f"-removed_line = {deny_token}\n",
         encoding="utf-8",
     )
-    assert privacy_rules.check_msg(verbose_msg, environ=env) == 0
+    assert privacy_rules.check_msg(verbose_msg, environ=env, gitleaks_bin=gl_bin, run=runner) == 0
 
     # 確認 .githooks/commit-msg 存在且已接線
     hook_file = ROOT / ".githooks" / "commit-msg"
