@@ -74,12 +74,123 @@ def write_config(out, denylist=None, environ=None, local=LOCAL, base=BASE):
     return len(patterns), where
 
 
-def find_gitleaks():
+def find_gitleaks(explicit=None):
+    if explicit and Path(explicit).is_file():
+        return str(explicit)
+    env_gl = os.environ.get("GITLEAKS", "").strip()
+    if env_gl and Path(env_gl).is_file():
+        return env_gl
     found = shutil.which("gitleaks")
     if found:
         return found
     local = Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "gitleaks" / "gitleaks.exe"
     return str(local) if local.is_file() else None
+
+
+def decode_if_utf16(raw: bytes) -> str | None:
+    """偵測帶 BOM 或無 BOM 之 UTF-16 文字並解碼為 str；非 UTF-16 或二進位檔回 None。"""
+    if not raw or len(raw) < 2:
+        return None
+    if raw.startswith(b"\xff\xfe\x00\x00") or raw.startswith(b"\x00\x00\xfe\xff"):
+        return None
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            return None
+    if len(raw) >= 4 and len(raw) % 2 == 0 and len(raw) <= 5 * 1024 * 1024:
+        sample = raw[:4096]
+        evens, odds = sample[0::2], sample[1::2]
+        even_nul = evens.count(0) / len(evens)
+        odd_nul = odds.count(0) / len(odds)
+        enc = "utf-16-le" if (odd_nul >= 0.3 and even_nul <= 0.05) else (
+            "utf-16-be" if (even_nul >= 0.3 and odd_nul <= 0.05) else None
+        )
+        if enc:
+            try:
+                text = raw.decode(enc)
+            except UnicodeDecodeError:
+                return None
+            printable = sum(1 for ch in text[:1024] if ch.isprintable() or ch in "\r\n\t")
+            if text and printable / min(len(text), 1024) >= 0.85:
+                return text
+    return None
+
+
+def _run_gitleaks_dir(target_dir: Path, *, denylist=None, environ=None, local=LOCAL, gitleaks_bin=None, run=subprocess.run) -> int:
+    gl = find_gitleaks(gitleaks_bin)
+    if not gl:
+        print("找不到 gitleaks：先跑 engine/scripts/install.ps1", file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory() as cfg_tmp:
+        cfg = Path(cfg_tmp) / "privacy.toml"
+        write_config(cfg, denylist=denylist, environ=environ, local=local)
+        res = run([gl, "dir", "--config", str(cfg), "--redact", "--no-banner", "--log-level", "warn",
+                   "--verbose", str(target_dir)])
+        return res.returncode
+
+
+def check_utf16(repo=ROOT, *, staged=True, denylist=None, environ=None, local=LOCAL, gitleaks_bin=None, run=subprocess.run) -> int:
+    """掃描 staged 或追蹤樹中的 UTF-16 文字檔：解碼成 UTF-8 後以同一份合併規則交給 gitleaks 檢查。"""
+    repo = Path(repo)
+    items: list[tuple[str, bytes]] = []
+    if staged:
+        r = run(["git", "-C", str(repo), "diff", "--cached", "--name-only", "--diff-filter=ACM", "-z"],
+                capture_output=True, check=False)
+        if r.returncode != 0:
+            return r.returncode
+        paths = [p for p in r.stdout.decode("utf-8", errors="replace").split("\0") if p]
+        for rel in paths:
+            blob = run(["git", "-C", str(repo), "show", f":{rel}"], capture_output=True, check=False)
+            if blob.returncode == 0 and blob.stdout:
+                items.append((rel, blob.stdout))
+    else:
+        r = run(["git", "-C", str(repo), "ls-files", "-z"], capture_output=True, check=False)
+        if r.returncode != 0:
+            return r.returncode
+        paths = [p for p in r.stdout.decode("utf-8", errors="replace").split("\0") if p]
+        for rel in paths:
+            fp = repo / rel
+            if fp.is_file():
+                try:
+                    items.append((rel, fp.read_bytes()))
+                except OSError:
+                    continue
+    decoded: list[tuple[str, str]] = []
+    for rel, raw in items:
+        text = decode_if_utf16(raw)
+        if text is not None:
+            decoded.append((rel, text))
+    if not decoded:
+        return 0
+    with tempfile.TemporaryDirectory() as tmp:
+        stage_dir = Path(tmp) / "utf16"
+        for rel, text in decoded:
+            dest = stage_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(text, encoding="utf-8", newline="\n")
+        return _run_gitleaks_dir(stage_dir, denylist=denylist, environ=environ, local=local,
+                                 gitleaks_bin=gitleaks_bin, run=run)
+
+
+def check_msg(msg_path, *, denylist=None, environ=None, local=LOCAL, gitleaks_bin=None, run=subprocess.run) -> int:
+    """掃描 commit message 檔案（支援 UTF-8 / UTF-16），阻擋夾帶金鑰或私有字串。"""
+    p = Path(msg_path)
+    if not p.is_file():
+        return 0
+    raw = p.read_bytes()
+    text = decode_if_utf16(raw)
+    if text is None:
+        text = raw.decode("utf-8-sig", errors="replace")
+    kept = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#")).strip()
+    if not kept:
+        return 0
+    with tempfile.TemporaryDirectory() as tmp:
+        stage_dir = Path(tmp) / "msg"
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        (stage_dir / "COMMIT_EDITMSG").write_text(kept + "\n", encoding="utf-8", newline="\n")
+        return _run_gitleaks_dir(stage_dir, denylist=denylist, environ=environ, local=local,
+                                 gitleaks_bin=gitleaks_bin, run=run)
 
 
 def scan(repo=ROOT, run=subprocess.run):
@@ -148,6 +259,16 @@ def main(argv=None):
     c.add_argument("--out", required=True)
     c.add_argument("--denylist")
     sub.add_parser("scan", help="掃這份 repo 的 index")
+    u16 = sub.add_parser("check-utf16", help="掃描 staged 或追蹤樹中的 UTF-16 檔案（防 PowerShell 預設編碼繞過 gitleaks）")
+    u16_grp = u16.add_mutually_exclusive_group()
+    u16_grp.add_argument("--staged", action="store_true", help="只掃已 staged 檔案（預設）")
+    u16_grp.add_argument("--tree", action="store_true", help="掃整份追蹤樹（CI 用）")
+    u16.add_argument("--denylist")
+    u16.add_argument("--gitleaks")
+    cm = sub.add_parser("check-msg", help="掃描 commit message 檔案是否夾帶金鑰或私有字串")
+    cm.add_argument("msg_file")
+    cm.add_argument("--denylist")
+    cm.add_argument("--gitleaks")
     args = parser.parse_args(argv)
     if args.selftest:
         return selftest()
@@ -157,6 +278,10 @@ def main(argv=None):
         return 0
     if args.cmd == "scan":
         return scan()
+    if args.cmd == "check-utf16":
+        return check_utf16(staged=not args.tree, denylist=args.denylist, gitleaks_bin=args.gitleaks)
+    if args.cmd == "check-msg":
+        return check_msg(args.msg_file, denylist=args.denylist, gitleaks_bin=args.gitleaks)
     parser.print_help()
     return 2
 

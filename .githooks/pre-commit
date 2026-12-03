@@ -22,6 +22,12 @@ fi
 }
 rm -f "$cfg"
 
+# 1b. UTF-16 文字檔補掃（防 Windows PowerShell 5.1 預設 UTF-16LE 輸出繞過 gitleaks）
+"$uv" run --quiet engine/scripts/privacy_rules.py check-utf16 --staged --gitleaks "$gitleaks" || {
+  echo "OmniKit：UTF-16 檔案檢出疑似金鑰或個人、私有字串，已擋下 commit" >&2
+  exit 1
+}
+
 # 2. 名冊、schema 或產生器有變動才處理：驗證名冊，不通過就擋下 commit；
 #    通過後重新產生 marketplace 清單，一起放進這次 commit
 if git diff --cached --name-only | grep -qE '^(data/|engine/(schema|scripts|skills)/)'; then

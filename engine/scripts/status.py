@@ -478,33 +478,48 @@ def save_status(
 
         diff_args = ["diff", "--cached", "--quiet", "--", *(rel_paths or [])]
         rc_diff, _, _ = _run_git(sdir, diff_args, extra_env=extra_env)
+        committed = False
         if rc_diff == 0:
-            return {"ok": True, "committed": False, "pushed": False, "mode": info["mode"], "warnings": warnings, "note": "內容無變更，無須新增歷史紀錄"}
-
-        commit_args = ["commit", "-m", message]
-        if rel_paths:
-            commit_args.extend(["--", *rel_paths])
-        rc_c, _, err_c = _run_git(sdir, commit_args, extra_env=extra_env)
-        if rc_c != 0:
-            # 萬一舊有本機 repo 還沒設身分導致失敗，當僅為 local 模式時自動補上 repo 級預設身分重試一次
-            if info["mode"] == "local" and ("identity unknown" in err_c.lower() or "please tell me who you are" in err_c.lower()):
-                _run_git(sdir, ["config", "--local", "user.name", "OmniKit"], extra_env=extra_env)
-                _run_git(sdir, ["config", "--local", "user.email", "omnikit@localhost.invalid"], extra_env=extra_env)
-                _run_git(sdir, ["config", "--local", "commit.gpgsign", "false"], extra_env=extra_env)
-                rc_c, _, err_c = _run_git(sdir, commit_args, extra_env=extra_env)
+            has_unpushed = False
+            if push and info["mode"] == "remote":
+                rc_up_chk, _, _ = _run_git(sdir, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], extra_env=extra_env)
+                if rc_up_chk == 0:
+                    rc_cnt, out_cnt, _ = _run_git(sdir, ["rev-list", "--count", "@{u}..HEAD"], extra_env=extra_env)
+                    try:
+                        has_unpushed = (rc_cnt == 0 and int((out_cnt or "0").strip()) > 0)
+                    except ValueError:
+                        has_unpushed = False
+                else:
+                    rc_head, _, _ = _run_git(sdir, ["rev-parse", "--verify", "-q", "HEAD"], extra_env=extra_env)
+                    has_unpushed = (rc_head == 0)
+            if not has_unpushed:
+                return {"ok": True, "committed": False, "pushed": False, "mode": info["mode"], "warnings": warnings, "note": "內容無變更，無須新增歷史紀錄"}
+        else:
+            commit_args = ["commit", "-m", message]
+            if rel_paths:
+                commit_args.extend(["--", *rel_paths])
+            rc_c, _, err_c = _run_git(sdir, commit_args, extra_env=extra_env)
             if rc_c != 0:
-                return {
-                    "ok": False,
-                    "committed": False,
-                    "pushed": False,
-                    "mode": info["mode"],
-                    "warnings": warnings,
-                    "note": f"已寫入檔案，但建立本機歷史紀錄失敗：{err_c}",
-                }
+                # 萬一舊有本機 repo 還沒設身分導致失敗，當僅為 local 模式時自動補上 repo 級預設身分重試一次
+                if info["mode"] == "local" and ("identity unknown" in err_c.lower() or "please tell me who you are" in err_c.lower()):
+                    _run_git(sdir, ["config", "--local", "user.name", "OmniKit"], extra_env=extra_env)
+                    _run_git(sdir, ["config", "--local", "user.email", "omnikit@localhost.invalid"], extra_env=extra_env)
+                    _run_git(sdir, ["config", "--local", "commit.gpgsign", "false"], extra_env=extra_env)
+                    rc_c, _, err_c = _run_git(sdir, commit_args, extra_env=extra_env)
+                if rc_c != 0:
+                    return {
+                        "ok": False,
+                        "committed": False,
+                        "pushed": False,
+                        "mode": info["mode"],
+                        "warnings": warnings,
+                        "note": f"已寫入檔案，但建立本機歷史紀錄失敗：{err_c}",
+                    }
+            committed = True
 
         pushed = False
         push_failed = False
-        note = "已儲存並記錄本機版本歷史"
+        note = "已儲存並記錄本機版本歷史" if committed else "無新變更，正在補推先前未同步的本機歷史"
         if push and info["mode"] == "remote":
             rc_up, _, _ = _run_git(sdir, ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], extra_env=extra_env)
             if rc_up != 0:
@@ -538,11 +553,11 @@ def save_status(
                     rc_p, _, err_p = _run_git(sdir, ["push"], timeout=20, extra_env=extra_env)
                     if rc_p == 0:
                         pushed = True
-                        note = "已儲存並同步至遠端狀態庫"
+                        note = "已儲存並同步至遠端狀態庫" if committed else "已補推先前未同步的本機歷史至遠端狀態庫"
                     else:
                         push_failed = True
                         note = f"已記錄本機歷史，但遠端推送未完成：{err_p}"
-        return {"ok": not push_failed, "committed": True, "pushed": pushed, "mode": info["mode"], "warnings": warnings, "note": note}
+        return {"ok": not push_failed, "committed": committed, "pushed": pushed, "mode": info["mode"], "warnings": warnings, "note": note}
 
 
 def _split_now_sections(text: str) -> tuple[list[str], list[tuple[str, list[str]]]]:

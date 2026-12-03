@@ -169,3 +169,4 @@ jobs:
         run: |
           python3 engine/scripts/privacy_rules.py config --out "$RUNNER_TEMP/privacy.toml"
           "$RUNNER_TEMP/gitleaks" dir --config "$RUNNER_TEMP/privacy.toml" --redact --verbose --no-banner .
+          python3 engine/scripts/privacy_rules.py check-utf16 --tree --gitleaks "$RUNNER_TEMP/gitleaks"

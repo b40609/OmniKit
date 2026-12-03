@@ -1122,8 +1122,7 @@ def agy_hook_command(script: Path) -> str:
     py = hook_python.python_for(script)
     if py:
         return hook_python.cmd_command(py, uv, path) if os.name == "nt" else hook_python.sh_command(py, uv, path)
-    prefix = "call " if os.name == "nt" else ""
-    return f"{prefix}{hook_python.uv_command(uv, path)}"
+    return hook_python.cmd_uv_command(uv, path) if os.name == "nt" else hook_python.uv_command(uv, path)
 
 
 def write_agy_thin_plugin(plugin_dir: Path, target_root: Path, servers: dict[str, dict], check_only: bool = False) -> list[str]:
