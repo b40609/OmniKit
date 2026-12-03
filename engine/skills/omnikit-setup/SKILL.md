@@ -109,10 +109,10 @@ uv run scripts/setup.py profile --answers <answers_file> --write --apply
 （要覆蓋時再加 `--force`。）輸出出現「已套用 profile：…」就完成。接著給使用者一段**新手導覽**（15 行內條列）：
 
 1. **背後已開的護欄**：安全底線（刪除／外發／付款先問、不碰金鑰）、確定性阻擋（Claude／Antigravity）與長對話／推送完交接提醒。
-2. **省 Token 三件事（裝完立刻生效）**：① 一個資料夾當一間工作室、一件事開一條對話不跨題；② 收到 180k 預警立刻說「交接」換新對話；③ 雜務與讀檔交給分派輕模型，別全程開最高檔。
+2. **省 Token 三件事（裝完立刻生效）**：① 一個資料夾當一間工作室、一件事開一條對話不跨題；② 收到 180k 預警立刻輸入 `/omnikit-handoff`（Codex 用 `$omnikit-handoff`）或 `/ok 交接` 換新對話；③ 雜務與讀檔交給分派輕模型，別全程開最高檔。
 3. **現在就能試的 3 句話**：
    - 「跑一次健康檢查」（對應 `doctor.py`）或「幫這個資料夾建一份 `NOW.md`」；
-   - 「交接」（把進度寫成交接檔換新對話）；
+   - 輸入 `/omnikit-handoff`（Codex 用 `$omnikit-handoff`）或 `/ok 交接`（把進度寫成交接檔換新對話）；
    - 第 5 題選「要」給「幫我評估 <GitHub 連結>」；否則依第 2 題給驗收試法（如「只改 X 其他別動」或打 `/plan`／`/grill-me` 先對焦）。總覽指令：Claude／Antigravity 打 `/ok`，Codex 打 `$ok`。
 4. **下一步**：開新對話問「OmniKit 規則版本與 profile 是什麼？」確認生效，再問要不要做 4b 進階設定（多帳號分派、精簡回覆、自動壓縮）。
 
@@ -140,20 +140,20 @@ uv run scripts/setup.py profile --answers <answers_file> --write --apply
   uv run scripts/setup.py snooze
   ```
 
-  暫緩 7 天，這段期間開新對話不主動帶設定，到期自動恢復。回報：「好，這週先不提；之後想設定說『幫我設定 OmniKit』就好，不想再被問就回『不要再提醒』。」
+  暫緩 7 天，這段期間開新對話不主動帶設定，到期自動恢復。回報：「好，這週先不提；之後想設定輸入 `/omnikit-setup`（Codex 用 `$omnikit-setup`）或 `/ok 設定`就好，不想再被問就回『不要再提醒』。」
 - **不要再提醒、就用預設**：
 
   ```
   uv run scripts/setup.py skip
   ```
 
-  選定 `default`（下載、安裝前會先問），之後開新對話不再主動帶設定。回報：「好，之後想照你的習慣設定，說『幫我設定 OmniKit』就好。」
+  選定 `default`（下載、安裝前會先問），之後開新對話不再主動帶設定。回報：「好，之後想照你的習慣設定，輸入 `/omnikit-setup`（Codex 用 `$omnikit-setup`）或 `/ok 設定`就好。」
 
 兩個都會重新接上規則，開新對話才生效；這段對話照樣不再提。
 
 ## 4b. 套用之後：四項設定
 
-新手導覽最後使用者說要，再逐項問這幾項（說不要就結束，之後說「幫我設定 OmniKit」可以再來）。每一項都是改使用者的設定檔：先講會改哪個檔、改成什麼，同意才改；不要的就跳過。改之前備份原檔。細節與各家的對應見 `docs/cli-features.md`。
+新手導覽最後使用者說要，再逐項問這幾項（說不要就結束，之後隨時可輸入 `/omnikit-setup`、Codex 用 `$omnikit-setup` 或 `/ok 設定`再來）。每一項都是改使用者的設定檔：先講會改哪個檔、改成什麼，同意才改；不要的就跳過。改之前備份原檔。細節與各家的對應見 `docs/cli-features.md`。
 
 1. **帳號池與多模型分派設定（4 到 5 題）**
    - 掃描結果的 `account_pool`（或跑 `uv run scripts/setup.py pool recommend`）已經列出這台偵測到的 T3 實例、多個 `CLAUDE_CONFIG_DIR`／`CODEX_HOME`、環境變數裡有沒有 API 金鑰／雲端專案（只看有沒有，絕不讀值），以及每一項設定的**建議值與原因**。使用者的選擇永遠優先。

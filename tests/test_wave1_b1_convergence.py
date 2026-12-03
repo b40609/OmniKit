@@ -934,3 +934,23 @@ def test_manual_skills_caller_paths_consistent_with_dmi():
     assert "$omnikit-handoff" in session_nudge.smart_zone_msg(185_000, "Codex")
     assert "/omnikit-handoff" in session_nudge.compacted(1, "Claude")
     assert "$omnikit-handoff" in session_nudge.compacted(1, "Codex")
+
+    # R2 跨家審查全域防漏：活技能、腳本、預設設定與核心使用文件不得殘留舊自然語言觸發提示
+    forbidden = ("說「交接」", "說『交接』", "「交接」（", "幫我設定 OmniKit")
+    scan_paths = [
+        *sorted((ROOT / "engine" / "skills").rglob("*.md")),
+        *sorted((ROOT / "engine" / "skills").rglob("*.py")),
+        *sorted((ROOT / "engine" / "scripts").glob("*.py")),
+        *sorted((ROOT / "engine" / "scripts").glob("*.ps1")),
+        *sorted((ROOT / "data" / "profiles" / "default").glob("*.md")),
+        ROOT / "docs" / "usage.md",
+        ROOT / "docs" / "starter.md",
+        ROOT / "docs" / "dispatch.md",
+    ]
+    hits = []
+    for p in scan_paths:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for pat in forbidden:
+            if pat in txt:
+                hits.append(f"{p.relative_to(ROOT)}:{pat}")
+    assert hits == [], f"純手動技能仍殘留舊自然語言觸發語：{hits}"
