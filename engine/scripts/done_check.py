@@ -1121,12 +1121,23 @@ def evaluate(data: dict, env=None, runner=None) -> Evaluation:
     return ev
 
 
+def _capture_papercuts_best_effort(data: dict, env, *, agy: bool, event: str) -> None:
+    """Stop 結尾被動採集 OmniKit 自身 papercut（fail-open、<15ms，絕不影響 done_check 主判定與回放分母）。"""
+    try:
+        import papercut
+
+        papercut.capture_from_stop(data, env=env, agy=agy, event=event)
+    except Exception:  # noqa: BLE001, S110  被動採集壞掉絕不能卡住對話或干擾完工判定
+        pass
+
+
 def handle(data: dict, env=None, runner=None):
     """回傳要印的 JSON（dict），或 None（不印）。Antigravity 一律要回 JSON，放行時回 {}。"""
     env = os.environ if env is None else env
     ev = evaluate(data, env, runner)
     r, agy, mode, event = ev.result, ev.agy, ev.mode, ev.event
     allow = {} if agy else None
+    _capture_papercuts_best_effort(data, env, agy=agy, event=event)
     if r is None or not r.triggered:
         return allow
     for rule, _ in r.problems + r.hints:

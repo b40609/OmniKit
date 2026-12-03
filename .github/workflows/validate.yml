@@ -38,6 +38,8 @@ jobs:
       # 第 2 層實測：執行在中性目錄、評審材料去掉組別、雜訊基準（現任自己比自己）、兩種順序一致才算勝、照規則判定（假的執行者與評審）
       - run: uv run engine/skills/omnikit-eval/scripts/layer2.py --selftest
       - run: uv run engine/skills/omnikit-eval/scripts/blind.py --selftest
+      # Uber×Anthropic 技能評測漏斗（L0 靜態、裸模型 40%–90% 校準閘、單批 10% 週額度停損、claude plugin eval 消融）
+      - run: uv run engine/skills/omnikit-eval/scripts/skill_eval.py --selftest
       # OmniKeep 手機端工具評估閉環對接 CLI（單筆唯讀評估與拍板回寫，離線自我測試）
       - run: uv run scripts/eval_single.py --selftest
       - run: uv run scripts/record_decision.py --selftest
@@ -93,6 +95,8 @@ jobs:
       - run: uv run engine/scripts/claim_check.py --selftest
       # 完工宣稱 Stop 閘：沒附回執、沒寫沒驗的範圍、證據檔不存在或太舊、git 未提交／未 push、只有靜態要降級；預設只記錄
       - run: uv run engine/scripts/done_check.py --selftest
+      # Phase 3 真實翻車自動採集與回歸考題閉環（白名單、指紋去重、配額上限、遮罩、promote 與 regression_reopened）
+      - run: uv run engine/scripts/papercut.py --selftest
       # NOW.md 完工路徑確定性門檻：打勾前查 CI（紅燈／進行中／無紀錄一律拒絕打勾）
       - run: uv run engine/scripts/now_tick.py --selftest
       # 副作用量測（D10 改動 3）：指令前後各做一次 SHA-256 快照，允許清單外有變動就 exit 非 0，被包住的指令失敗照傳出結束碼
