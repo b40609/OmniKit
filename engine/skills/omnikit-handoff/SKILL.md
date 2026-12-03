@@ -1,6 +1,7 @@
 ---
 name: omnikit-handoff
-description: 把做到一半的工作交給新對話，或照交接檔接手；也管每個專案的狀態板 NOW.md（主線開工先讀、每條對話收尾前更新）。使用者說「交接」「handoff」「接手」「讀 <交接檔路徑> 接著做」「更新 NOW.md」時使用；OmniKit 的開新對話提醒出現、而工作還沒做完時，先問使用者要不要交接。Hands unfinished work over to a new conversation, takes over from a handoff file, and keeps each project's NOW.md status board current.
+description: 純手動斜線技能（/omnikit-handoff、$omnikit-handoff、/ok 交接）：把做到一半的工作交給新對話、照交接檔接手，並維護專案狀態板 NOW.md 與 CI 確定性打勾。零開局常駐描述開銷。Manual slash skill for conversation handoff and NOW.md status board management.
+disable-model-invocation: true
 ---
 
 # 交接與接手

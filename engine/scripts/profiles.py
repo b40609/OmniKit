@@ -641,7 +641,7 @@ def sync_skills(run=subprocess.run):
 
 def fallback_notice(data, state=None):
     return (f"這台還沒選 profile，先用 {DEFAULT}（下載、安裝前會先問）。要建立自己的：開新 session 說"
-            f"「幫我設定 OmniKit」；用現有的：uv run engine/scripts/profiles.py --set <名稱>，"
+            f"輸入 /omnikit-setup（Codex 用 $omnikit-setup）或 /ok 面板；用現有的：uv run engine/scripts/profiles.py --set <名稱>，"
             f"可選：{'、'.join(available(data, state))}")
 
 

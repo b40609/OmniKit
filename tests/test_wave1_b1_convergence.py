@@ -60,7 +60,15 @@ def isolated_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def test_ambitious_manual_zero_startup_cost_and_codex_policy_guard(tmp_path: Path):
     skills_root = ROOT / "engine" / "skills"
-    for manual_name in ("ok", "ambitious"):
+    manual_skills = (
+        "ok",
+        "ambitious",
+        "omnikit-mem",
+        "omnikit-setup",
+        "omnikit-handoff",
+        "omnikit-watch",
+    )
+    for manual_name in manual_skills:
         sdir = skills_root / manual_name
         assert sync.is_omnikit_skill(manual_name)
         sm = (sdir / "SKILL.md").read_text(encoding="utf-8")
@@ -71,11 +79,12 @@ def test_ambitious_manual_zero_startup_cost_and_codex_policy_guard(tmp_path: Pat
         odoc = yaml.safe_load(openai_cfg.read_text(encoding="utf-8"))
         assert odoc["policy"]["allow_implicit_invocation"] is False
 
-    # 確認 ambitious 加入後不增加任何自動觸發 Skill 常駐預算（維持 9 個自動觸發技能）
+    # 確認 6 個低頻／選單技能皆轉純手動，僅保留 6 個高頻／護欄自動觸發技能並扣緊預算棘輪
     desc_bytes, auto_count = validate.auto_skill_desc_bytes(skills_root)
     budget = yaml.safe_load((ROOT / "data" / "rules" / "budget.yaml").read_text(encoding="utf-8"))
-    assert auto_count == 9
+    assert auto_count == 6
     assert desc_bytes <= budget["limits"]["auto_skill_desc_max_bytes"]
+    assert budget["limits"]["auto_skill_desc_max_bytes"] <= 2900
 
     # 若新增 disable-model-invocation: true 技能卻漏寫 agents/openai.yaml，require_codex_manual_policy 必攔截
     bad_skills = tmp_path / "skills"
@@ -903,3 +912,45 @@ def test_r3_cross_review_regressions(tmp_path: Path, monkeypatch):
     (broken_state / "dispatch" / ".breaker.lock").mkdir(parents=True)
     with pytest.raises(SystemExit, match="無法開啟跨程序鎖定檔"), dispatch._file_breaker_lock(broken_state, create=False):
         pass
+
+
+def test_manual_skills_caller_paths_consistent_with_dmi():
+    """回歸測試（WP1 R1 跨家審查 P1-1..P1-3）：純手動技能之呼叫路徑不依賴 Claude Skill 工具或自然語言隱式觸發。"""
+    import session_nudge
+
+    # P1-1：/ok 選單對純手動技能明訂直接讀取 ../<skill>/SKILL.md，不可用 Skill 工具
+    ok_text = (ROOT / "engine" / "skills" / "ok" / "SKILL.md").read_text(encoding="utf-8")
+    assert "不可用 `Skill` 工具叫用" in ok_text
+    assert "omnikit-handoff" in ok_text and "omnikit-setup" in ok_text and "ambitious" in ok_text
+
+    # P1-2：預設 onboarding 改為直接讀檔與直跑 snooze/skip，不依賴自動觸發 Skill
+    ob_text = (ROOT / "data" / "profiles" / "default" / "onboarding.md").read_text(encoding="utf-8")
+    assert "omnikit-setup/SKILL.md" in ob_text
+    assert "setup.py snooze" in ob_text and "setup.py skip" in ob_text
+    assert "/omnikit-setup" in ob_text and "$omnikit-setup" in ob_text
+
+    # P1-3：session_nudge 依 Claude / Codex 給對應斜線指令，不再叫使用者單純說「交接」
+    assert "/omnikit-handoff" in session_nudge.smart_zone_msg(185_000, "Claude")
+    assert "$omnikit-handoff" in session_nudge.smart_zone_msg(185_000, "Codex")
+    assert "/omnikit-handoff" in session_nudge.compacted(1, "Claude")
+    assert "$omnikit-handoff" in session_nudge.compacted(1, "Codex")
+
+    # R2 跨家審查全域防漏：活技能、腳本、預設設定與核心使用文件不得殘留舊自然語言觸發提示
+    forbidden = ("說「交接」", "說『交接』", "「交接」（", "幫我設定 OmniKit")
+    scan_paths = [
+        *sorted((ROOT / "engine" / "skills").rglob("*.md")),
+        *sorted((ROOT / "engine" / "skills").rglob("*.py")),
+        *sorted((ROOT / "engine" / "scripts").glob("*.py")),
+        *sorted((ROOT / "engine" / "scripts").glob("*.ps1")),
+        *sorted((ROOT / "data" / "profiles" / "default").glob("*.md")),
+        ROOT / "docs" / "usage.md",
+        ROOT / "docs" / "starter.md",
+        ROOT / "docs" / "dispatch.md",
+    ]
+    hits = []
+    for p in scan_paths:
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        for pat in forbidden:
+            if pat in txt:
+                hits.append(f"{p.relative_to(ROOT)}:{pat}")
+    assert hits == [], f"純手動技能仍殘留舊自然語言觸發語：{hits}"

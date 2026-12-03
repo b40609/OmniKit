@@ -81,7 +81,7 @@ def main():
         import profiles
         until = profiles.snooze(profiles.STATE)
         code = profiles.main([])
-        print(f"已暫緩到 {until}：這段期間開新對話不會主動帶設定；想設定隨時說「幫我設定 OmniKit」")
+        print(f"已暫緩到 {until}：這段期間開新對話不會主動帶設定；想設定隨時輸入 /omnikit-setup（Codex 用 $omnikit-setup）或 /ok 設定")
         return code
     if command == "skip":
         import profiles

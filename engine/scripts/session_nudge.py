@@ -54,9 +54,13 @@ def smart_zone_limit() -> int:
         return DEFAULT_SMART_ZONE_TOKENS
 
 
+def _handoff_cmd(agent: str) -> str:
+    return "$omnikit-handoff（或 $ok 交接）" if agent.lower() == "codex" else "/omnikit-handoff（或 /ok 交接）"
+
+
 def smart_zone_msg(tokens: int, agent: str) -> str:
     return (f"這段對話上下文已達約 {tokens // 1000}k tokens（進入長上下文衰減區）。"
-            f"若這件事告一段落建議開新對話；還沒做完可跟 {agent} 說「交接」保留脈絡。")
+            f"若這件事告一段落建議開新對話；還沒做完可輸入 {_handoff_cmd(agent)} 保留脈絡。")
 
 
 def _load_nudged_ids(state_dir: Path | None) -> set[str]:
@@ -121,7 +125,7 @@ def codex_ctx_tokens(e: dict) -> int:
 
 def compacted(n: int, agent: str) -> str:
     return (f"這段對話已自動壓縮 {n} 次，早先的細節可能已經遺失。"
-            f"下一件事若跟目前任務無關，建議開新對話；目前的任務要接著做，跟 {agent} 說「交接」就好。")
+            f"下一件事若跟目前任務無關，建議開新對話；目前的任務要接著做，輸入 {_handoff_cmd(agent)} 就好。")
 
 
 def is_prompt(e: dict) -> bool:
