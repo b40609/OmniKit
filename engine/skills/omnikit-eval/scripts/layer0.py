@@ -111,13 +111,14 @@ MAX_INDICATORS_REPORTED = 30
 def parse_repo(text):
     """接受 https://github.com/owner/repo/...、github.com/owner/repo、git@github.com:owner/repo.git、owner/repo。"""
     text = (text or "").strip()
-    m = (re.match(r"^(?:https?://)?(?:www\.)?github\.com/([^/\s]+)/([^/\s#?]+)", text, re.IGNORECASE)
-         or re.match(r"^git@github\.com:([^/\s]+)/([^/\s]+)$", text, re.IGNORECASE)
-         or re.match(r"^(?!(?:www\.)?github\.com/)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)$", text, re.IGNORECASE))
+    slug = r"([A-Za-z0-9_-]+)/([A-Za-z0-9_.-]+)"
+    m = (re.fullmatch(r"(?:https?://)?(?:www\.)?github\.com/" + slug + r"(?:[/?#][^\s]*)?", text, re.IGNORECASE)
+         or re.fullmatch(r"git@github\.com:" + slug, text, re.IGNORECASE)
+         or re.fullmatch(slug, text))
     if not m:
         return None
     name = m.group(2).removesuffix(".git")
-    return f"{m.group(1)}/{name}"
+    return f"{m.group(1)}/{name}" if name not in {"", ".", ".."} else None
 
 
 def github(path):
@@ -137,11 +138,8 @@ def github(path):
 
 
 def repo_key(url):
-    m = re.search(r"github\.com/([^/\s]+)/([^/\s#?]+)", url or "", re.IGNORECASE)
-    if not m:
-        return None
-    name = m.group(2).removesuffix(".git")
-    return f"{m.group(1)}/{name}".lower()
+    repo = parse_repo(url)
+    return repo.lower() if repo else None
 
 
 def _tool_repo_keys(tool):

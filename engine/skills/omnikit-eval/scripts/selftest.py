@@ -221,6 +221,11 @@ def main():
         ("github.com/owner", None),
         ("WWW.GitHub.com/owner", None),
         ("https://example.com/x", None),
+        ("example.com/x", None),
+        ("gist.github.com/owner", None),
+        ("https://github.com/owner/.git", None),
+        ("https://github.com/owner?return_to=/foo", None),
+        ("https://github.com/owner/re.po?return_to=/foo", "owner/re.po"),
     ]:
         check(f"解析網址 {text}", layer0.parse_repo(text) == want)
 
