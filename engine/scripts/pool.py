@@ -291,7 +291,8 @@ def open_slots(roster, edition="standard"):
     enabled = roster.get("enabled")
     out = []
     for s in roster["slots"]:
-        if s["module"] in hidden or (enabled is not None and s["module"] not in enabled) or not s.get("search"):
+        if (s["module"] in hidden or (enabled is not None and s["module"] not in enabled)
+                or not s.get("search") or s.get("focus") == "frozen"):
             continue
         agents = []
         for agent in ("claude", "codex"):

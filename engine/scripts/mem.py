@@ -592,33 +592,50 @@ def _ro_connect(db: Path) -> sqlite3.Connection:
     return sqlite3.connect(f"file:{quote(db.resolve().as_posix(), safe='/:')}?mode=ro", uri=True, timeout=0.5)
 
 
-def _search_db(db: Path, query: str, limit: int) -> list[tuple[dict[str, Any], float]]:
-    if not db.is_file():
-        return []
+def _index_integrity_state(idx_db: Path, expected_digest: str) -> tuple[bool, bool]:
+    """檢查索引檔完整性與時效，回傳 (corrupt, stale)。"""
+    if not idx_db.is_file():
+        return False, True
+    try:
+        if idx_db.stat().st_size == 0:
+            return True, True
+        with contextlib.closing(_ro_connect(idx_db)) as conn:
+            if str((conn.execute("PRAGMA quick_check").fetchone() or ("",))[0]).lower() != "ok":
+                return True, True
+            conn.execute("SELECT (SELECT count(*) FROM docs), (SELECT count(*) FROM fts_zh)").fetchone()
+            row = conn.execute("SELECT v FROM meta WHERE k = 'source_digest'").fetchone()
+        return False, (row is None) or (str(row[0]) != expected_digest)
+    except (OSError, sqlite3.Error):
+        return True, True
+
+
+def _search_db(db: Path, query: str, limit: int, *, raise_corrupt: bool = False) -> list[tuple[dict[str, Any], float]]:
     zh_q = " OR ".join(f'"{t}"' for t in dict.fromkeys(cjk_bigram_tokens(query).split()[:12]))
     en_q = " OR ".join(f'"{t.lower()}"' for t in dict.fromkeys(_EN_TOK_RE.findall(query or "")[:12]))
-    if not zh_q and not en_q:
+    if not db.is_file() or (not zh_q and not en_q):
         return []
-    conn = _ro_connect(db)
-    conn.row_factory = sqlite3.Row
     scores: dict[str, float] = {}
     try:
-        for tbl, q in (("fts_zh", zh_q), ("fts_en", en_q)):
-            if not q:
-                continue
-            with contextlib.suppress(sqlite3.Error):
-                for r in conn.execute(f"SELECT doc_id, bm25({tbl}) AS rank FROM {tbl} WHERE {tbl} MATCH ? ORDER BY rank LIMIT ?",
-                                      (q, limit * 3)).fetchall():
-                    did = str(r["doc_id"])
-                    scores[did] = max(scores.get(did, 0.0), -float(r["rank"]) if r["rank"] is not None else 0.1)
-        if not scores:
-            return []
-        marks = ",".join("?" for _ in scores)
-        out = [(dict(d), scores[str(d["doc_id"])]) for d in conn.execute(f"SELECT * FROM docs WHERE doc_id IN ({marks})", list(scores)).fetchall()]
-    finally:
-        conn.close()
-    out.sort(key=lambda pair: (-pair[1], pair[0]["doc_id"]))
-    return out
+        with contextlib.closing(_ro_connect(db)) as conn:
+            conn.row_factory = sqlite3.Row
+            for tbl, q in ((t, qs) for t, qs in (("fts_zh", zh_q), ("fts_en", en_q)) if qs):
+                try:
+                    for r in conn.execute(f"SELECT doc_id, bm25({tbl}) AS rank FROM {tbl} WHERE {tbl} MATCH ? ORDER BY rank LIMIT ?",
+                                          (q, limit * 3)).fetchall():
+                        did = str(r["doc_id"])
+                        scores[did] = max(scores.get(did, 0.0), -float(r["rank"]) if r["rank"] is not None else 0.1)
+                except sqlite3.OperationalError as exc:
+                    if not any(k in str(exc).lower() for k in ("fts5", "syntax error", "no such column")):
+                        raise
+            if not scores:
+                return []
+            marks = ",".join("?" for _ in scores)
+            out = [(dict(d), scores[str(d["doc_id"])]) for d in conn.execute(f"SELECT * FROM docs WHERE doc_id IN ({marks})", list(scores)).fetchall()]
+    except sqlite3.Error:
+        if raise_corrupt:
+            raise
+        return []
+    return sorted(out, key=lambda pair: (-pair[1], pair[0]["doc_id"]))
 
 
 def _hit_row(doc_id: str, project_id: str, kind: str, status_v: str, title: str, why: str, revisit_when: str,
@@ -654,15 +671,22 @@ def recall(
     seen_ids: set[str] = set()
     for cur_pid in target_pids:
         mdir, pdir = mem_dir(state_dir, cur_pid), status_proj_dir(state_dir, cur_pid)
-        idx_db = mdir / "index.sqlite"
-        if not idx_db.is_file() and any((pdir / s).is_dir() for s in ("decisions", "specs", "handoffs", "reports")):
-            rebuild_index(state_dir, cur_pid, domain=mem_gate.infer_domain(cur_pid, str(pdir)), env=e)
+        idx_db, cur_domain = mdir / "index.sqlite", mem_gate.infer_domain(cur_pid, str(pdir))
+        has_sources = any((pdir / s).is_dir() for s in ("decisions", "specs", "handoffs", "reports"))
+        if has_sources and any(_index_integrity_state(idx_db, compute_source_digest(state_dir, cur_pid, cur_domain))):
+            with contextlib.suppress(OSError, sqlite3.Error):
+                rebuild_index(state_dir, cur_pid, domain=cur_domain, env=e)
         dec_by_id = {str(d["meta"].get("id")): d["meta"] for d in list_decisions(state_dir, cur_pid)}
         for db in [idx_db] + ([mdir / "episodic.sqlite"] if include_sessions else []):
-            for doc, score in _search_db(db, query, limit):
-                if not _domain_matches(doc["domain"], target_domain):
-                    continue
-                if known_as_of and doc["recorded_at"] and doc["recorded_at"] > known_as_of:
+            try:
+                rows_found = _search_db(db, query, limit, raise_corrupt=(db == idx_db and has_sources))
+            except sqlite3.Error:
+                rows_found = []
+                with contextlib.suppress(OSError, sqlite3.Error):
+                    rebuild_index(state_dir, cur_pid, domain=cur_domain, env=e)
+                    rows_found = _search_db(db, query, limit)
+            for doc, score in rows_found:
+                if not _domain_matches(doc["domain"], target_domain) or (known_as_of and doc["recorded_at"] and doc["recorded_at"] > known_as_of):
                     continue
                 if as_of:
                     if (doc["valid_from"] and doc["valid_from"] > as_of) or (doc["invalid_at"] and doc["invalid_at"] <= as_of):
@@ -674,21 +698,16 @@ def recall(
                     if sup_id and sup_id in dec_by_id and sup_id not in seen_ids:
                         newer = dec_by_id[sup_id]
                         seen_ids.add(sup_id)
-                        hits.append(_hit_row(
-                            sup_id, cur_pid, "decision", str(newer.get("status") or "active"), str(newer.get("title") or sup_id),
-                            str(newer.get("why") or ""), str(newer.get("revisit_when") or ""), str(newer.get("valid_from") or "")[:10],
-                            doc["tree_context"], score, str(newer.get("why") or "")[:200], f"原命中 {doc['doc_id']} 已被 {sup_id} 取代",
-                        ))
+                        hits.append(_hit_row(sup_id, cur_pid, "decision", str(newer.get("status") or "active"),
+                                             str(newer.get("title") or sup_id), str(newer.get("why") or ""),
+                                             str(newer.get("revisit_when") or ""), str(newer.get("valid_from") or "")[:10],
+                                             doc["tree_context"], score, str(newer.get("why") or "")[:200], f"原命中 {doc['doc_id']} 已被 {sup_id} 取代"))
                     continue
-                if doc["doc_id"] in seen_ids:
-                    continue
-                seen_ids.add(doc["doc_id"])
-                hits.append(_hit_row(
-                    doc["doc_id"], cur_pid, doc["kind"], doc["status"], doc["title"], doc["why"], doc["revisit_when"],
-                    doc["valid_from"], doc["tree_context"], score, (doc["body"] or doc["why"])[:240],
-                ))
-    hits.sort(key=lambda r: (-float(r["score"]), r["doc_id"]))
-    return {"ok": True, "project_id": pid, "domain": target_domain, "results": hits[:limit]}
+                if doc["doc_id"] not in seen_ids:
+                    seen_ids.add(doc["doc_id"])
+                    hits.append(_hit_row(doc["doc_id"], cur_pid, doc["kind"], doc["status"], doc["title"], doc["why"],
+                                         doc["revisit_when"], doc["valid_from"], doc["tree_context"], score, (doc["body"] or doc["why"])[:240]))
+    return {"ok": True, "project_id": pid, "domain": target_domain, "results": sorted(hits, key=lambda r: (-float(r["score"]), r["doc_id"]))[:limit]}
 
 
 def decide(
@@ -793,31 +812,19 @@ def lint_decisions(state_dir: Path, project_id: str) -> list[str]:
 
 def doctor_status(state_dir: Path, project_id: str, *, repo_root: Path | None = ROOT) -> dict[str, Any]:
     pid = status_mod.validate_project_id(project_id)
-    decs = list_decisions(state_dir, pid)
-    dom = mem_gate.infer_domain(pid, str(status_proj_dir(state_dir, pid)))
-    digest = compute_source_digest(state_dir, pid, dom)
-    idx_db = mem_dir(state_dir, pid) / "index.sqlite"
-    idx_stale = bool(decs)
-    if idx_db.is_file():
-        try:
-            conn = _ro_connect(idx_db)
-            try:
-                row = conn.execute("SELECT v FROM meta WHERE k = 'source_digest'").fetchone()
-            finally:
-                conn.close()
-            idx_stale = (row is None) or (str(row[0]) != digest)
-        except sqlite3.Error:
-            idx_stale = True
-    return {
-        "project_id": pid,
+    decs, dom = list_decisions(state_dir, pid), mem_gate.infer_domain(pid, str(status_proj_dir(state_dir, pid)))
+    digest, idx_db = compute_source_digest(state_dir, pid, dom), mem_dir(state_dir, pid) / "index.sqlite"
+    idx_present = idx_db.is_file()
+    idx_corrupt, idx_stale = _index_integrity_state(idx_db, digest) if idx_present else (False, bool(decs))
+    out: dict[str, Any] = {
+        "ok": not idx_corrupt, "project_id": pid, "lint_errors": len(lint_decisions(state_dir, pid)), "source_digest": digest,
         "decisions_active": sum(1 for d in decs if str(d["meta"].get("status") or "").lower() == "active"),
         "decisions_proposed": sum(1 for d in decs if str(d["meta"].get("status") or "").lower() == "proposed"),
-        "lint_errors": len(lint_decisions(state_dir, pid)),
-        "source_digest": digest,
         "hot_bytes": len(read_hot_header_readonly(state_dir, pid, dom, repo_root=repo_root).encode("utf-8")),
-        "index_present": idx_db.is_file(),
-        "index_stale": idx_stale,
+        "index_present": idx_present, "index_stale": idx_stale, "index_corrupt": idx_corrupt,
+        **({"hint": f"索引已損毀，請執行 uv run engine/scripts/mem.py rebuild --project {pid}"} if idx_corrupt else {}),
     }
+    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -829,18 +836,17 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--selftest", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
     req_p, as_json = ("--project", {"required": True}), ("--json", {"action": "store_true"})
+    q_opts = (req_p, ("--domain", {"default": ""}), ("--as-of", {"default": None}), ("--known-as-of", {"default": None}),
+              ("--cross-project", {"action": "store_true"}), ("--decisions-only", {"action": "store_true"}),
+              ("--limit", {"type": int, "default": 10}), as_json)
     spec_cmds: list[tuple[str, str | None, tuple[tuple[str, dict[str, Any]], ...]]] = [
         ("decide", None, (req_p, ("--title", {"required": True}), ("--why", {"required": True}),
                           ("--revisit-when", {"required": True}), ("--body", {"default": ""}), ("--domain", {"default": ""}),
                           ("--decided-by", {"default": "user"}), ("--supersedes", {"action": "append", "default": []}),
                           ("--tag", {"action": "append", "default": []}), ("--source", {"default": ""}),
                           ("--valid-from", {"default": ""}), ("--slug", {"default": ""}), as_json)),
-        ("recall", "query", (req_p, ("--domain", {"default": ""}), ("--as-of", {"default": None}),
-                             ("--known-as-of", {"default": None}), ("--cross-project", {"action": "store_true"}),
-                             ("--decisions-only", {"action": "store_true"}), ("--limit", {"type": int, "default": 10}), as_json)),
-        ("search", "query", (req_p, ("--domain", {"default": ""}), ("--as-of", {"default": None}),
-                             ("--known-as-of", {"default": None}), ("--cross-project", {"action": "store_true"}),
-                             ("--decisions-only", {"action": "store_true"}), ("--limit", {"type": int, "default": 10}), as_json)),
+        ("recall", "query", q_opts),
+        ("search", "query", q_opts),
         ("retract", "decision_id", (req_p, ("--reason", {"default": ""}), as_json)),
         ("forget", "doc_id", (req_p, ("--reason", {"default": ""}), as_json)),
         ("index-session", "transcript", (req_p, ("--provider", {"default": ""}), ("--session-id", {"default": ""}), as_json)),
@@ -859,8 +865,7 @@ def main(argv: list[str] | None = None) -> int:
             st = Path(tmp)
             res = decide(st, "Demo", title="採用中文 bigram 分詞", why="trigram 搜 2 字中文 0 命中", revisit_when="超過 50000 筆", domain="personal")
             assert res["ok"] and recall(st, "Demo", "中文", domain="personal")["results"][0]["doc_id"] == res["id"]
-            hot = read_hot_header_readonly(st, "Demo", "personal")
-            assert len(hot.encode("utf-8")) <= HOT_MAX_BYTES and not _CONTRACT_TIME_RE.search(hot)
+            assert len((hot := read_hot_header_readonly(st, "Demo", "personal")).encode("utf-8")) <= HOT_MAX_BYTES and not _CONTRACT_TIME_RE.search(hot)
         print("mem.py selftest：全部通過")
         return 0
     st = state_root(args.state_dir)
@@ -874,15 +879,13 @@ def main(argv: list[str] | None = None) -> int:
         "decide": lambda: decide(st, args.project, title=args.title, why=args.why, revisit_when=args.revisit_when,
                                  body=args.body, domain=args.domain, decided_by=args.decided_by, supersedes=args.supersedes,
                                  tags=args.tag, source=args.source, valid_from=args.valid_from, slug=args.slug),
-        "recall": _run_recall, "search": _run_recall,
+        "recall": _run_recall, "search": _run_recall, "rebuild": lambda: rebuild_index(st, args.project),
         "retract": lambda: retract(st, args.project, args.decision_id, reason=args.reason),
+        "forget": lambda: forget_doc(st, args.project, args.doc_id, reason=args.reason),
         "render": lambda: (write_hot_cache(st, args.project, mem_gate.infer_domain(args.project, str(status_proj_dir(st, args.project)))),
                            render_now_managed(st, args.project))[1],
-        "rebuild": lambda: rebuild_index(st, args.project),
         "index-session": lambda: index_session_incremental(st, args.project, args.transcript, provider=args.provider, session_id=args.session_id),
-        "forget": lambda: forget_doc(st, args.project, args.doc_id, reason=args.reason),
-        "lint": lambda: {"ok": not (errs := lint_decisions(st, args.project)), "errors": errs},
-        "doctor": lambda: {"ok": True, **doctor_status(st, args.project)},
+        "lint": lambda: {"ok": not (errs := lint_decisions(st, args.project)), "errors": errs}, "doctor": lambda: doctor_status(st, args.project),
     }
     if args.cmd not in dispatch:
         ap.print_help()

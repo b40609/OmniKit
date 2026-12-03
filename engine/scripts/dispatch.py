@@ -2857,6 +2857,27 @@ def review_prompt_rule_for(pol):
     return txt or DEFAULT_REVIEW_PROMPT_RULE
 
 
+def _resolve_brief_project_dir(state, project, cwd=None):
+    """解析 brief --project 對應的目標專案目錄，避免跨專案分派時誤掃當前工作區（例如 OmniKit）產生假考卷警示。"""
+    cur = Path(cwd) if cwd is not None else Path.cwd()
+    want = str(project or "").strip()
+    if not want:
+        return cur
+    cur_name = project_name(cur)
+    if want.casefold() == str(cur_name or "").casefold():
+        return cur
+    try:
+        import mem_gate
+        for entry in mem_gate.registered_projects(Path(state)):
+            if str(entry.get("project_id") or "").casefold() == want.casefold():
+                root = Path(str(entry.get("root") or ""))
+                if root.is_dir():
+                    return root
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def test_tampering_alert_for(project_dir=None):
     """派發審查時自動呼叫 wiring_audit.scan_test_tampering_ast 檢查當前分支是否有刪減或改寫既有測試斷言。"""
     try:
@@ -3718,6 +3739,11 @@ def apply_pending(args, pending, pol=None, now=None):
             args.instance = pending["instance"]
     if getattr(args, "channel", None) == "native" and explicit_inst is None:
         args.instance = "native"
+    elif explicit_channel is None and explicit_inst and explicit_inst != "native" and getattr(args, "channel", None) == "native":
+        # 呼叫方顯式指定外部實例（例如 claudeAgent）但沒給 --channel：不沿用 pending 的 native 造成矛盾紀錄
+        drv = ((pol or {}).get("model_classes") or {}).get(getattr(args, "cls", None), {}).get("driver")
+        ext_chans = [c for c in brief_channels(pol or {}, None, drv, explicit_inst) if c != "native"]
+        args.channel = ext_chans[0] if ext_chans else T3_CHANNELS[0]
     if getattr(args, "work", None) is None and isinstance(pending.get("work_id"), str) and pending["work_id"]:
         args.work = pending["work_id"]
     if getattr(args, "project", None) is None and isinstance(pending.get("project"), str) and pending["project"]:
@@ -3947,7 +3973,8 @@ def main(argv=None):
                     bblocks = brief_block_assignments(pol, mine, hist_rows, pend_rows, args.work, project=project)
                 b = brief_pick(pol, mine, live["table"], live["burn"], args.task, args.author_class,
                                manual=live.get("manual"), effort=effort, brief_blocks=bblocks)
-                tamper_alert = test_tampering_alert_for() if is_rev_req else None
+                target_pdir = _resolve_brief_project_dir(state, project) if is_rev_req else None
+                tamper_alert = test_tampering_alert_for(target_pdir) if (is_rev_req and target_pdir is not None) else None
                 b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,
                           "refactor_checklist": refactor_checklist(args.desc), "work_id": args.work, "project": project,
                           "review_breaker": breaker, "test_tampering_alert": tamper_alert})

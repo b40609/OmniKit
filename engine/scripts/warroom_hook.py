@@ -29,6 +29,7 @@ from pathlib import Path
 
 MAX_BYTES = 600
 MAX_AGE_H = 24.0
+OFF_VALUES = frozenset({"0", "off", "false", "no"})
 KIND_LABEL = {"needs_me": "輪到你", "harvestable": "可收割", "running": "在跑", "sick": "病態"}
 
 
@@ -153,7 +154,10 @@ def build_output(doc: dict) -> str:
 def decide(stdin_text: str, *, env: dict[str, str] | None = None, now: datetime | None = None) -> str:
     """回傳要印的字串；空字串代表靜默。"""
     e = os.environ if env is None else env
-    if e.get("OMNIKIT_WARROOM_HOOK", "").strip().lower() == "off" or e.get("OMNIKIT_MEM", "").strip().lower() == "off":
+    if (e.get("OMNIKIT_WARROOM_HOOK", "").strip().lower() in OFF_VALUES
+            or e.get("OMNIKIT_MEM", "").strip().lower() in OFF_VALUES
+            or e.get("OMNIKIT_BLIND", "").strip()
+            or e.get("OMNIKIT_EVAL_ISOLATED", "").strip()):
         return ""
     try:
         payload = json.loads(stdin_text) if stdin_text.strip() else {}

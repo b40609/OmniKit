@@ -1,0 +1,12 @@
+#!/bin/sh
+# commit 訊息私密與金鑰檢查（對齊 AGENTS.md 第 4 節：公開 repo commit 訊息零私密字串）
+gitleaks=$(command -v gitleaks || echo "$LOCALAPPDATA/Programs/gitleaks/gitleaks.exe")
+if [ ! -x "$gitleaks" ]; then
+  echo "OmniKit：找不到 gitleaks，先執行 engine/scripts/install.ps1" >&2
+  exit 1
+fi
+uv=$(command -v uv || echo "$LOCALAPPDATA/Programs/uv/uv.exe")
+"$uv" run --quiet engine/scripts/privacy_rules.py check-msg "$1" --gitleaks "$gitleaks" || {
+  echo "OmniKit：commit 訊息發現疑似金鑰或個人、私有字串，已擋下 commit（請移除後重試）" >&2
+  exit 1
+}

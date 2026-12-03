@@ -179,8 +179,13 @@ def claude_exec_ok(exe: str | None = None, environ=None) -> bool:
 
 
 def uv_command(uv: str, script: str) -> str:
-    """舊的寫法，也是退回的寫法：bash、cmd 都能跑（引號包住的執行檔加參數）。"""
-    return f'"{uv}" run --quiet --script "{script}"'
+    """POSIX / Git Bash 退回寫法：腳本不存在時短路回 exit 0（fail-open，不回 exit 2 擋下工具）。"""
+    return f'[ ! -f "{script}" ] || "{uv}" run --quiet --script "{script}"'
+
+
+def cmd_uv_command(uv: str, script: str) -> str:
+    """Windows cmd /c 退回寫法：腳本不存在時安全降級回 exit 0（fail-open）。"""
+    return f'if exist "{script}" call "{uv}" run --quiet --script "{script}"'
 
 
 def direct_args(script: str) -> list[str]:
@@ -198,26 +203,26 @@ def _ps(s: str) -> str:
 
 
 def pwsh_command(py: str, uv: str, script: str) -> str:
-    """Codex 在 Windows 用 `pwsh -NoProfile -Command` 跑：直譯器不在就退回 uv run；最後把結束碼原樣傳出去。
+    """Codex 在 Windows 用 `pwsh -NoProfile -Command` 跑：直譯器不在就退回 uv run（腳本不在則 fail-open）；最後把結束碼原樣傳出去。
     用 .NET 的 File.Exists 檢查，不用 Test-Path：Test-Path 會讓 pwsh 自動載入模組，每次多約 140 ms（hook_bench 實測）。"""
     flags = " ".join(FLAGS)
     return (f"if ([System.IO.File]::Exists({_ps(py)})) {{ & {_ps(py)} {flags} -c {_ps(LAUNCH)} {_ps(script)} }} "
-            f"else {{ & {_ps(uv)} run --quiet --script {_ps(script)} }}; exit $LASTEXITCODE")
+            f"else {{ if ([System.IO.File]::Exists({_ps(script)})) {{ & {_ps(uv)} run --quiet --script {_ps(script)} }} }}; exit $LASTEXITCODE")
 
 
 def cmd_command(py: str, uv: str, script: str) -> str:
-    """Antigravity 在 Windows 用 `cmd /c` 跑：開頭不是引號，cmd 不會剝掉頭尾雙引號；直譯器不在就退回 uv run。"""
+    """Antigravity 在 Windows 用 `cmd /c` 跑：開頭不是引號，cmd 不會剝掉頭尾雙引號；直譯器不在就退回 uv run（腳本不在則 fail-open）。"""
     flags = " ".join(FLAGS)
     return (f'if exist "{py}" (call "{py}" {flags} -c "{LAUNCH}" "{script}") '
-            f'else (call "{uv}" run --quiet --script "{script}")')
+            f'else (if exist "{script}" call "{uv}" run --quiet --script "{script}")')
 
 
 def sh_command(py: str, uv: str, script: str) -> str:
-    """macOS／Linux 的 sh：直譯器不在就退回 uv run。"""
+    """macOS／Linux 的 sh：直譯器不在就退回 uv run（腳本不在則 fail-open）。"""
     flags = " ".join(FLAGS)
     q = shlex.quote
     return (f"if [ -x {q(py)} ]; then exec {q(py)} {flags} -c {q(LAUNCH)} {q(script)}; "
-            f"else exec {q(uv)} run --quiet --script {q(script)}; fi")
+            f"elif [ -f {q(script)} ]; then exec {q(uv)} run --quiet --script {q(script)}; fi")
 
 
 _PWSH_PY = re.compile(r"^if \(\[System\.IO\.File\]::Exists\('((?:[^']|'')+)'\)\)")
