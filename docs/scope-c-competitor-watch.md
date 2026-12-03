@@ -18,7 +18,7 @@
 | 觸發模式 | 適用情境 | 執行方式 |
 | :--- | :--- | :--- |
 | **1. 每週定時（T3 排程）** | 常態防盲區，每週固定時間自動巡檢上次之後的新收錄並推摘要 | T3 排程啟動隔離記憶對話，執行 `competitor_watch.py scan --since-last`，產出兩層簡報＋推進水位線 |
-| **2. 手動一句話觸發（三家通用）** | 剛滑手機收了一大批連結，想立刻對照討論 | 在 Claude Code／Codex／Antigravity 直接說「**巡一下 OmniKeep**」「**看 OmniKeep 新連結**」，或輸入 `/omnikit-watch` |
+| **2. 純手動斜線觸發（三家通用，0 B 常駐）** | 剛滑手機收了一大批連結，想立刻對照討論 | 在 Claude Code／Antigravity 輸入 `/omnikit-watch`，或在 Codex 輸入 `$omnikit-watch` |
 | **3. 丟特定專案即時對決** | 滑到某個開源專案，想立刻知道值不值得改接或借鏡 | 丟出 GitHub URL／`owner/repo` 並呼叫 `/omnikit-watch <repo> [專案名]`，執行 `competitor_watch.py target <repo>` |
 
 ## 兩層輸出與降噪漏斗（嚴防報告水化與額度失控）

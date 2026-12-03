@@ -56,7 +56,7 @@ OmniKit 安裝：把這台 Windows 電腦接上 OmniKit，可以重複執行。
 AppData 底下新建的檔會被轉存到那個 app 自己的位置，終端機、T3 Code、Codex 看不到，同一台就有兩份狀態。
 舊版放在 %LOCALAPPDATA%\omnikit 的（以及被轉存的副本），uv 裝好後第一步就合併進 ~/.omnikit（engine/scripts/statedir.py）。
 
-裝好之後，開新 session 說「幫我設定 OmniKit」，omnikit-setup 會用簡短訪談建立自己的 profile。
+裝好之後，開新 session 輸入 /omnikit-setup（Codex 用 $omnikit-setup）或 /ok 面板，用簡短訪談建立自己的 profile。
 
 參數：
   -ProfileName <名稱>  用這個 profile 的個人規則，並記下來；之後重跑不用再指定。先找 repo 外的

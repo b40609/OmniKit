@@ -1,6 +1,6 @@
 ---
 name: omnikit-watch
-description: 巡檢 OmniKeep 近期手動收錄或指定 GitHub 專案，對照各專案 NOW.md 與一手原始碼，產出全景分組表、反例與五選一處置。使用者說「巡一下 OmniKeep」「看 OmniKeep 新連結」「分析 OmniKeep 收錄」「跟專案比對」或打 /omnikit-watch 時使用；非競品／收藏對照任務不觸發。Cross-checks OmniKeep captures against active projects.
+description: 純手動斜線技能（/omnikit-watch、$omnikit-watch）：巡檢 OmniKeep 近期手動收錄或指定 GitHub 專案，對照各專案 NOW.md 與一手原始碼，產出全景分組表、反例與五選一處置。零開局常駐描述開銷；非競品／收藏對照任務不觸發。Manual slash skill that cross-checks OmniKeep captures against active projects.
 argument-hint: "[--since-last | --days 7 | --batch-auto | <github-url-or-owner/repo> [專案名]]"
 disable-model-invocation: true
 ---

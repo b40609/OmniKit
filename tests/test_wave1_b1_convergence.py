@@ -912,3 +912,25 @@ def test_r3_cross_review_regressions(tmp_path: Path, monkeypatch):
     (broken_state / "dispatch" / ".breaker.lock").mkdir(parents=True)
     with pytest.raises(SystemExit, match="無法開啟跨程序鎖定檔"), dispatch._file_breaker_lock(broken_state, create=False):
         pass
+
+
+def test_manual_skills_caller_paths_consistent_with_dmi():
+    """回歸測試（WP1 R1 跨家審查 P1-1..P1-3）：純手動技能之呼叫路徑不依賴 Claude Skill 工具或自然語言隱式觸發。"""
+    import session_nudge
+
+    # P1-1：/ok 選單對純手動技能明訂直接讀取 ../<skill>/SKILL.md，不可用 Skill 工具
+    ok_text = (ROOT / "engine" / "skills" / "ok" / "SKILL.md").read_text(encoding="utf-8")
+    assert "不可用 `Skill` 工具叫用" in ok_text
+    assert "omnikit-handoff" in ok_text and "omnikit-setup" in ok_text and "ambitious" in ok_text
+
+    # P1-2：預設 onboarding 改為直接讀檔與直跑 snooze/skip，不依賴自動觸發 Skill
+    ob_text = (ROOT / "data" / "profiles" / "default" / "onboarding.md").read_text(encoding="utf-8")
+    assert "omnikit-setup/SKILL.md" in ob_text
+    assert "setup.py snooze" in ob_text and "setup.py skip" in ob_text
+    assert "/omnikit-setup" in ob_text and "$omnikit-setup" in ob_text
+
+    # P1-3：session_nudge 依 Claude / Codex 給對應斜線指令，不再叫使用者單純說「交接」
+    assert "/omnikit-handoff" in session_nudge.smart_zone_msg(185_000, "Claude")
+    assert "$omnikit-handoff" in session_nudge.smart_zone_msg(185_000, "Codex")
+    assert "/omnikit-handoff" in session_nudge.compacted(1, "Claude")
+    assert "$omnikit-handoff" in session_nudge.compacted(1, "Codex")
