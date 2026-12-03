@@ -12,8 +12,8 @@ limits:
   # Codex ~/.codex/AGENTS.md 合併受管區塊上限（2026-11-28 加入 ryan 架構與工具決策四步鐵律後實測 14,091 bytes；平台硬上限 32,768 bytes）
   codex_combined_max_bytes: 14150
   # 所有未設 disable-model-invocation: true 的 engine/skills/*/SKILL.md 之 description 總 UTF-8 bytes
-  # 2026-12-03 將 3 個低頻技能（omnikit-setup/omnikit-handoff/omnikit-watch）轉純手動後，剩 6 個高頻／護欄自動技能實測 2,821 B，收緊棘輪至 2,900 B
-  auto_skill_desc_max_bytes: 2900
+  # 2026-12-03 將 3 個低頻技能轉純手動並補齊其餘自動技能負面觸發界線後，6 個自動技能實測 2,719 B，收緊棘輪至 2,800 B
+  auto_skill_desc_max_bytes: 2800
   # 選填鍵：單份 engine/skills/*/SKILL.md 的 UTF-8 bytes 上限（Skill Linter 的 SKL-008；舊檔沒有這個鍵不算錯）。
-  # 2026-11-29 omnikit-dispatch 由 21,702 瘦身到 6,706 bytes 後，10 個 Skill 實測最大是 omnikit-setup 的 19,226 bytes，向上取整到百位
-  skill_body_max_bytes: 19300
+  # 2026-12-03 將 omnikit-setup 與 omnikit-eval 延伸手冊分流至 references/ 後，12 個 Skill 最大 14,734 B，收緊棘輪至 15,000 B
+  skill_body_max_bytes: 15000
