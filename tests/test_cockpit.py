@@ -444,9 +444,8 @@ def test_resolve_default_provider_reads_personal_dispatch_and_skips_manual_only(
 
 
 def test_find_t3_cli_fallback_t3code_home_and_user_home(tmp_path: Path):
-    """回歸測試：PATH 無 t3 時應自動 fallback 查 $T3CODE_HOME/bin 與 ~/.t3/bin（collector 與 t3_acp 一致）。"""
+    """回歸測試：PATH 無 t3 時應自動 fallback 查 $T3CODE_HOME/bin 與 ~/.t3/bin。"""
     import os
-    import t3_acp
 
     exe_name = "t3.cmd" if os.name == "nt" else "t3"
     home_dir = tmp_path / "home"
@@ -456,7 +455,6 @@ def test_find_t3_cli_fallback_t3code_home_and_user_home(tmp_path: Path):
 
     # 僅 ~/.t3/bin 存在
     assert collector._find_t3_cli(environ={"PATH": ""}, home=home_dir) == str(home_bin)
-    assert t3_acp.find_t3_cli(environ={"PATH": ""}, home=home_dir) == str(home_bin)
 
     # 同時設 T3CODE_HOME 時優先於 ~/.t3/bin
     custom_home = tmp_path / "custom-t3"
@@ -465,7 +463,40 @@ def test_find_t3_cli_fallback_t3code_home_and_user_home(tmp_path: Path):
     custom_bin.write_text("@echo off\n", encoding="utf-8")
     env = {"PATH": "", "T3CODE_HOME": str(custom_home)}
     assert collector._find_t3_cli(environ=env, home=home_dir) == str(custom_bin)
-    assert t3_acp.find_t3_cli(environ=env, home=home_dir) == str(custom_bin)
+
+
+def test_sync_cleanup_legacy_t3_acp_inline(tmp_path: Path):
+    """退役 t3_acp.py 後，sync._cleanup_legacy_t3_acp 仍能安全清除舊 binaryPath 與已知舊檔，且不動自訂設定。"""
+    import sync as sync_mod
+
+    home = tmp_path / "home"
+    acp = home / ".omnikit" / "acp"
+    acp.mkdir(parents=True)
+    launcher = acp / "omnikit-acp.cmd"
+    for fname in ("acp_shim.py", "omnikit-acp.cmd", "localharness_external.exe", "shim.log"):
+        (acp / fname).write_text("legacy", encoding="utf-8")
+
+    settings = home / ".t3" / "userdata" / "settings.json"
+    settings.parent.mkdir(parents=True)
+    settings.write_text(
+        json.dumps(
+            {
+                "providerInstances": {
+                    "ag_old": {"driver": "antigravity", "config": {"binaryPath": str(launcher)}},
+                    "ag_custom": {"driver": "antigravity", "config": {"binaryPath": "C:/custom/agy.exe"}},
+                }
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+
+    msgs = sync_mod._cleanup_legacy_t3_acp(home)
+    assert any("ag_old" in m for m in msgs)
+    assert not acp.exists()
+    updated = json.loads(settings.read_text(encoding="utf-8"))
+    assert "config" not in updated["providerInstances"]["ag_old"]
+    assert updated["providerInstances"]["ag_custom"]["config"]["binaryPath"] == "C:/custom/agy.exe"
 
 
 def test_unregistered_t3_project_friendly_message(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

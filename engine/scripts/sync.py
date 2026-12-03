@@ -61,7 +61,6 @@ import homes
 import hook_python
 import profiles
 import statedir
-import t3_acp
 from fsretry import retry
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1210,6 +1209,58 @@ def remove_claude_marketplace_dir(state: Path) -> None:
             retry(os.rmdir, d)
 
 
+_LEGACY_T3_ACP_FILES = ("acp_shim.py", "omnikit-acp.cmd", "localharness_external.exe", "shim.log", "shim.log.old")
+
+
+def _cleanup_legacy_t3_acp(home: Path) -> list[str]:
+    """清理 2026-11-20 前舊版 T3 Antigravity ACP 轉接程式（僅清已知檔案，零遞迴刪除）。"""
+    folder = home / ".omnikit" / "acp"
+    launcher_norm = os.path.normcase(os.path.normpath(str(folder / "omnikit-acp.cmd")))
+    settings = home / ".t3" / "userdata" / "settings.json"
+    lines: list[str] = []
+    if settings.is_file():
+        try:
+            doc = read_json_nobom(settings)
+            insts = doc.get("providerInstances")
+            restored: list[str] = []
+            if isinstance(insts, dict):
+                for iid, inst in insts.items():
+                    if not isinstance(inst, dict) or inst.get("driver") != "antigravity":
+                        continue
+                    cfg = inst.get("config")
+                    bp = cfg.get("binaryPath") if isinstance(cfg, dict) else None
+                    if isinstance(bp, str) and os.path.normcase(os.path.normpath(bp)) == launcher_norm:
+                        del cfg["binaryPath"]
+                        if not cfg:
+                            del inst["config"]
+                        restored.append(str(iid))
+            if restored:
+                atomic_write_json(settings, doc)
+                lines.append(f"已移除舊版 T3 ACP Binary path：{'、'.join(restored)}")
+        except (OSError, ValueError):
+            # 未能安全還原 settings.json 前不刪轉接檔，避免舊實例無法啟動
+            return lines
+    if not folder.is_dir():
+        return lines
+    gone: list[str] = []
+    for name in _LEGACY_T3_ACP_FILES:
+        p = folder / name
+        if p.is_file():
+            try:
+                retry(p.unlink)
+                gone.append(name)
+            except OSError:
+                pass
+    if folder.is_dir() and not any(folder.iterdir()):
+        try:
+            retry(os.rmdir, folder)
+        except OSError:
+            pass
+    if gone:
+        lines.append(f"已清理舊版 T3 ACP 轉接檔：{folder}（{'、'.join(gone)}）")
+    return lines
+
+
 def sync_antigravity_plugins(env: Env, target_root: Path, servers: dict[str, dict], check_only: bool = False) -> list[str]:
     diffs = []
     t3_profiles, t3_err = homes.t3_antigravity_profiles(env.home)
@@ -1235,7 +1286,7 @@ def sync_antigravity_plugins(env: Env, target_root: Path, servers: dict[str, dic
             pass
     # 清理舊版停用的 T3 Binary path 轉接程式
     if not check_only and (env.home / ".t3").is_dir():
-        t3_acp.remove(env.home, t3_acp.acp_dir(env.home))
+        _cleanup_legacy_t3_acp(env.home)
     return diffs
 
 
@@ -1672,7 +1723,7 @@ def disconnect(env: Env) -> list[str]:
             lines.append(f"已移除 Antigravity 薄 plugin：{gdir}")
     lines.extend(profiles.disconnect_antigravity(env.home / ".gemini" / "GEMINI.md"))
     if (env.home / ".t3").is_dir():
-        t3_acp.remove(env.home, t3_acp.acp_dir(env.home))
+        lines.extend(_cleanup_legacy_t3_acp(env.home))
 
     for fname in ("config.json", "agents.json"):
         p = env.state / fname
