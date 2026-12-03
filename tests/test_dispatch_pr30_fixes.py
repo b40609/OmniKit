@@ -128,12 +128,13 @@ def test_burn_review_in_brief_carries_service_tier():
     t = dispatch.resolved(POL, BURN_MINE, "claude")
     b = dispatch.brief_pick(POL, BURN_MINE, t, burn, "verify", "gpt")
     r = b["review"]
-    assert (r["source"], r["class"]) == ("burn", "codex-astra")
-    assert r["options"] == {"serviceTier": "default"}
+    # 2026-12-03：寫的與審的必須不同家；額度到期改判只附成附加工作（burn_extra，仍帶 serviceTier），審查走跨家 claude-opus
+    assert (r["source"], r["class"]) == ("cross_vendor", "claude-opus")
+    assert r["burn_extra"]["options"] == {"serviceTier": "default"}
     assert '"serviceTier": "default"' in json.dumps(r)
     text = dispatch.brief_text({**b, "profile": "t"})
     assert "codex-astra（gpt-6.2-astra）reasoningEffort high、serviceTier: default" in text
-    assert "任務說明寫明：級別 verify、reasoningEffort high、serviceTier: default（審查路由）" in text
+    assert "任務說明寫明：級別 verify、effort xhigh（審查路由）" in text
 
 
 # ---------- 3. GPT 作者不能派給 Fable 審；有 Fable 時 Opus 備援仍要審 GPT ----------
