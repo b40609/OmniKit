@@ -1,0 +1,1112 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["pyyaml", "jsonschema"]
+#
+# [tool.uv]
+# exclude-newer = "2026-11-01T00:00:00Z"
+# ///
+"""Uber×Anthropic 技能評測漏斗引擎（L0 靜態 → 裸模型 40%–90% 校準閘 → L1 觸發 → L2 官方消融＋10% 額度停損閘）。
+
+依據 D-20261203-01-uber-eval-calibration-gate 與 2026-11-29 四環自進化藍圖：
+1. L0 靜態閘（0 Token）：呼叫 validate.check_skills 查格式／SKL-001..008／軟警告與常駐描述位元組；0 B 純手動技能原則上不需跑全量 LLM 消融。
+2. 裸模型校準閘（Calibration Gate）：任何多臂消融前必先於「不含 skill 的隔離裸目錄」跑無技能基線，嚴格淘汰 >90%（含 100% 閱讀理解）與 0% 環境錯誤題，僅讓 40%–90% 高鑑別度題目（或經顯式確認之零環境錯誤 papercut 真實翻車題）進入多臂對照。
+3. 單批額度停損閘（Budget Stop-Loss）：單批耗用預估上限 <= 單帳號週額度 10%，且自動附掛官方 `--max-cost-usd` 硬成本上限；優先建議距重置 < 48 小時之快過期帳號。
+4. L1＋L2 官方消融（Claude 端預設接線 `claude plugin eval --ablation with-without`）：於強制記憶隔離環境變數（OMNIKIT_BLIND=1、OMNIKIT_EVAL_ISOLATED=1、OMNIKIT_MEM=off、OMNIKIT_PAPERCUT=off）執行，彙整 L1 觸發率（tool_used: Skill）與 L2 消融淨增益（delta、pass@1、pass@k、pass^k）。
+
+用法：
+  uv run engine/skills/omnikit-eval/scripts/skill_eval.py l0 <skill 目錄或名稱> [--json]
+  uv run engine/skills/omnikit-eval/scripts/skill_eval.py budget-check --planned-runs <N> [--est-pct-per-run 0.5] [--max-weekly-pct 10.0] [--max-cost-usd 0.50] [--instance <id>] [--json]
+  uv run engine/skills/omnikit-eval/scripts/skill_eval.py calibrate <eval 套件目錄> [--from-result <json>] [--runs 3] [--model sonnet] [--judge-model haiku] [--max-cost-usd 0.30] [--allow-papercut-zero] [--out <calibration.json>] [--dry-run] [--json]
+  uv run engine/skills/omnikit-eval/scripts/skill_eval.py ablation <plugin 或 skill 目錄> --calibration <calibration.json> [--runs 3] [--model sonnet] [--judge-model haiku] [--max-weekly-pct 10.0] [--max-cost-usd 0.50] [--allow-uncalibrated] [--out <ablation.json>] [--dry-run] [--json]
+  uv run engine/skills/omnikit-eval/scripts/skill_eval.py --selftest
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+HERE = Path(__file__).resolve().parent
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import _omnikit
+
+ROOT = _omnikit.ROOT
+SCRIPTS_DIR = ROOT / "engine" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+DEFAULT_CALIBRATION_MIN = 0.40
+DEFAULT_CALIBRATION_MAX = 0.90
+DEFAULT_MAX_WEEKLY_PCT = 10.0
+DEFAULT_EST_PCT_PER_RUN = 0.5
+DEFAULT_MIN_REMAINING_AFTER_PCT = 15.0
+DEFAULT_MAX_COST_USD = 0.50
+
+ISOLATED_EVAL_ENV: dict[str, str] = {
+    "OMNIKIT_BLIND": "1",
+    "OMNIKIT_EVAL_ISOLATED": "1",
+    "OMNIKIT_MEM": "off",
+    "OMNIKIT_PAPERCUT": "off",
+    "OMNIKIT_TRIPWIRE_LOG": "off",
+}
+
+ENV_ERROR_MARKERS = (
+    "sandbox",
+    "permission denied",
+    "not supported on windows",
+    "failed to start",
+    "enoent",
+    "econnrefused",
+    "timed out",
+    "timeout",
+    "quota reached",
+    "rate limit",
+)
+
+
+def _iso_now() -> str:
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def find_claude_cli(environ: dict[str, str] | None = None) -> str | None:
+    env = os.environ if environ is None else environ
+    path_val = env.get("PATH")
+    names = ("claude.exe", "claude.cmd", "claude") if os.name == "nt" else ("claude",)
+    for name in names:
+        hit = shutil.which(name, path=path_val)
+        if hit:
+            return hit
+    return None
+
+
+def resolve_skill_dir(target: str, skills_root: Path | None = None) -> Path:
+    p = Path(target)
+    if p.is_file() and p.name == "SKILL.md":
+        return p.parent
+    if p.is_dir() and (p / "SKILL.md").is_file():
+        return p
+    base = skills_root or (ROOT / "engine" / "skills")
+    cand = base / target
+    if cand.is_dir() and (cand / "SKILL.md").is_file():
+        return cand
+    raise FileNotFoundError(f"找不到技能目錄或 SKILL.md：{target}")
+
+
+# ---------- L0 靜態閘（0 Token） ----------
+
+def run_l0_static(target: str, *, skills_root: Path | None = None, data_dir: Path | None = None) -> dict[str, Any]:
+    import validate
+    import yaml
+
+    sdir = resolve_skill_dir(target, skills_root=skills_root)
+    skill_md = sdir / "SKILL.md"
+    raw = skill_md.read_bytes()
+    text = raw.decode("utf-8", errors="replace")
+    parts = text.split("---", 2)
+    fm = yaml.safe_load(parts[1]) if len(parts) >= 3 else {}
+    fm = fm if isinstance(fm, dict) else {}
+    desc = str(fm.get("description") or "").strip()
+    manual_only = fm.get("disable-model-invocation") is True
+    desc_bytes = 0 if manual_only else len(desc.encode("utf-8"))
+
+    # 用暫存單技能目錄跑 validate.check_skills，保留完整 SKL-001..008 與軟警告
+    with tempfile.TemporaryDirectory(prefix="ok-l0-") as td:
+        tmp_skills = Path(td)
+        dst = tmp_skills / sdir.name
+        shutil.copytree(sdir, dst)
+        body_limit = validate.skill_body_limit(data_dir or (ROOT / "data"))
+        errs, warns = validate.check_skills(
+            tmp_skills,
+            body_max_bytes=body_limit,
+            require_codex_manual_policy=True,
+        )
+
+    verdict = "fail" if errs else "pass"
+    recommend_llm_eval = not errs and not manual_only
+    advisory = (
+        "有硬錯誤（SKL-001..008），須先修復靜態問題才可進入後續評測。"
+        if errs
+        else (
+            "本技能已設為純手動（disable-model-invocation: true，常駐描述 0 B），除非改寫核心流程或出現真實翻車 papercut，原則上不需跑全量 LLM 消融。"
+            if manual_only
+            else "L0 靜態通過；進入 L2 消融前必先通過裸模型校準閘（40%–90%）與單批 10% 週額度停損閘。"
+        )
+    )
+    return {
+        "layer": "L0",
+        "skill": sdir.name,
+        "path": str(sdir),
+        "verdict": verdict,
+        "manual_only": manual_only,
+        "startup_desc_bytes": desc_bytes,
+        "body_bytes": len(raw),
+        "hard_errors": errs,
+        "soft_warnings": warns,
+        "recommend_llm_eval": recommend_llm_eval,
+        "advisory": advisory,
+    }
+
+
+# ---------- 單批額度停損閘（<= 單帳號週額度 10%） ----------
+
+def check_quota_budget(
+    *,
+    planned_runs: int,
+    est_pct_per_run: float = DEFAULT_EST_PCT_PER_RUN,
+    max_weekly_pct: float = DEFAULT_MAX_WEEKLY_PCT,
+    max_cost_usd: float = DEFAULT_MAX_COST_USD,
+    min_remaining_after_pct: float = DEFAULT_MIN_REMAINING_AFTER_PCT,
+    instance: str | None = None,
+    quota_snapshot: dict[str, Any] | None = None,
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    """檢查本批評測是否落於單帳號週額度 10% 硬上限內，並優先推薦距重置 <48h 之快過期帳號。"""
+    runs = max(0, int(planned_runs))
+    est_pct = round(runs * max(0.0, float(est_pct_per_run)), 2)
+    cap_pct = float(max_weekly_pct)
+    max_safe_runs = int(cap_pct // est_pct_per_run) if est_pct_per_run > 0 else runs
+
+    remaining_pct: float | None = None
+    burn_hints: list[dict[str, Any]] = []
+    source = "none"
+
+    if quota_snapshot is not None:
+        source = "injected"
+        rem = quota_snapshot.get("remaining_pct")
+        if isinstance(rem, (int, float)):
+            remaining_pct = float(rem)
+        burn_hints = list(quota_snapshot.get("burn_candidates") or [])
+    else:
+        try:
+            import account_pool
+            import accounts
+            import dispatch as disp
+
+            data_dir, st_default, _, folder = disp.context()
+            st = state_dir or st_default
+            pol = disp.policy(data_dir)
+            mine = disp.personal(folder)
+            rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data_dir))
+            doc = account_pool.load_dispatch_state(st)
+            th = ((pol or {}).get("usage_signal") or {}).get("claude_weekly_threshold_pct", 80)
+            cq = account_pool.claude_quotas(st, rows, mine, th, state_doc=doc)
+            source = "account_pool"
+            q_by_id = {q["instance"]: q for q in cq if isinstance(q, dict) and q.get("instance")}
+            target_iid = instance
+            if not target_iid and q_by_id:
+                cands = [
+                    (k, v) for k, v in q_by_id.items()
+                    if isinstance(v.get("weekly_remaining_pct"), (int, float))
+                ]
+                if cands:
+                    cands.sort(key=lambda kv: -float(kv[1]["weekly_remaining_pct"]))
+                    target_iid = cands[0][0]
+            if target_iid and isinstance(q_by_id.get(target_iid), dict):
+                rem_val = q_by_id[target_iid].get("weekly_remaining_pct")
+                if isinstance(rem_val, (int, float)):
+                    remaining_pct = round(max(0.0, float(rem_val)), 2)
+            bcs_map = account_pool.burn_candidates(rows, mine, cq, doc, within_hours=48)
+            for drv_list in (bcs_map.values() if isinstance(bcs_map, dict) else ()):
+                for b in drv_list or []:
+                    burn_hints.append({
+                        "instance": b.get("instance"),
+                        "driver": b.get("driver"),
+                        "remaining_pct": b.get("weekly_remaining_pct"),
+                        "hours_left": b.get("hours_left"),
+                    })
+            burn_hints = burn_hints[:3]
+        except Exception:  # noqa: BLE001  無本機快取時仍強制執行 10% 預估上限
+            source = "offline_estimate"
+
+    reasons: list[str] = []
+    if cap_pct <= 0:
+        reasons.append("max_weekly_pct 必須大於 0。")
+    if est_pct_per_run < 0:
+        reasons.append("est_pct_per_run 不可為負數。")
+    if est_pct > cap_pct:
+        reasons.append(
+            f"本批預計執行 {runs} 次（估耗週額度 {est_pct:.1f}%），超過硬上限 {cap_pct:.1f}%；"
+            f"請縮減至 <= {max_safe_runs} 次或拆分批次。"
+        )
+    if remaining_pct is not None and (remaining_pct - est_pct) < min_remaining_after_pct:
+        reasons.append(
+            f"目標帳號目前剩餘週額度 {remaining_pct:.1f}%，扣除預估 {est_pct:.1f}% 後將低於安全底線 {min_remaining_after_pct:.1f}%。"
+        )
+    if max_cost_usd <= 0:
+        reasons.append("max_cost_usd 必須大於 0，嚴禁無成本上限執行。")
+
+    return {
+        "ok": not reasons,
+        "planned_runs": runs,
+        "est_pct_per_run": est_pct_per_run,
+        "estimated_weekly_pct": est_pct,
+        "max_weekly_pct": cap_pct,
+        "max_safe_runs": max_safe_runs,
+        "max_cost_usd": round(float(max_cost_usd), 4),
+        "remaining_weekly_pct": remaining_pct,
+        "quota_source": source,
+        "burn_priority_candidates": burn_hints,
+        "blocked_reasons": reasons,
+    }
+
+
+# ---------- 裸模型校準閘（40%–90% 鑑別帶） ----------
+
+def _run_has_env_error(run_obj: dict[str, Any]) -> bool:
+    err = run_obj.get("error")
+    if isinstance(err, str) and err.strip():
+        return True
+    if err is not None and err is not False:
+        return True
+    for g in run_obj.get("graders") or []:
+        if not isinstance(g, dict):
+            continue
+        expl = str(g.get("explanation") or "").lower()
+        if any(m in expl for m in ENV_ERROR_MARKERS):
+            return True
+    return False
+
+
+def _arm_pass_stats(runs: list[dict[str, Any]]) -> dict[str, Any]:
+    total = len(runs)
+    if total == 0:
+        return {"runs": 0, "passed": 0, "pass_rate": 0.0, "pass_at_1": 0.0, "pass_at_k": 0.0, "pass_all_k": 0.0, "env_errors": 0}
+    passed_flags: list[bool] = []
+    env_errors = 0
+    for r in runs:
+        if _run_has_env_error(r):
+            env_errors += 1
+        passed_flags.append(bool(r.get("passed")))
+    passed_n = sum(1 for x in passed_flags if x)
+    return {
+        "runs": total,
+        "passed": passed_n,
+        "pass_rate": round(passed_n / total, 4),
+        "pass_at_1": 1.0 if passed_flags[0] else 0.0,
+        "pass_at_k": 1.0 if any(passed_flags) else 0.0,
+        "pass_all_k": 1.0 if all(passed_flags) else 0.0,
+        "env_errors": env_errors,
+    }
+
+
+def evaluate_calibration_report(
+    report: dict[str, Any],
+    *,
+    min_rate: float = DEFAULT_CALIBRATION_MIN,
+    max_rate: float = DEFAULT_CALIBRATION_MAX,
+    allow_papercut_zero: bool = False,
+) -> dict[str, Any]:
+    """對裸模型試跑結果（claude plugin eval --json 格式）執行 40%–90% 校準閘判定。"""
+    cases_in = report.get("cases") or []
+    kept: list[dict[str, Any]] = []
+    dropped: list[dict[str, Any]] = []
+
+    for c in cases_in:
+        if not isinstance(c, dict):
+            continue
+        cname = str(c.get("name") or "")
+        arms = c.get("arms") if isinstance(c.get("arms"), dict) else {}
+        # 若為 with-without 結果，裸模型在 without；若為 --ablation none 裸目錄結果，在 with
+        bare_runs = arms.get("without") if isinstance(arms.get("without"), list) and arms.get("without") else arms.get("with") or []
+        st = _arm_pass_stats(bare_runs)
+        rate = st["pass_rate"]
+        env_errs = st["env_errors"]
+        tags = c.get("tags") if isinstance(c.get("tags"), list) else []
+        is_papercut = "papercut" in tags or cname.startswith("pc-")
+
+        row = {
+            "name": cname,
+            "bare_runs": st["runs"],
+            "bare_passed": st["passed"],
+            "bare_pass_rate": rate,
+            "env_errors": env_errs,
+            "is_papercut": is_papercut,
+        }
+
+        if st["runs"] == 0 or env_errs == st["runs"]:
+            row["decision"] = "drop_env_error"
+            row["reason"] = f"裸模型全數發生環境／沙盒錯誤（env_errors={env_errs}/{st['runs']}），0 鑑別度自動淘汰"
+            dropped.append(row)
+        elif env_errs > 0 and (st["runs"] - env_errs) > 0 and (st["passed"] / (st["runs"] - env_errs)) > max_rate:
+            eff_rate = st["passed"] / (st["runs"] - env_errs)
+            row["decision"] = "drop_too_easy"
+            row["reason"] = (
+                f"排除 {env_errs} 次環境錯誤後有效通過率 {eff_rate:.0%} > {max_rate:.0%}（過易題遭環境錯掩護），自動淘汰"
+            )
+            dropped.append(row)
+        elif rate > max_rate:
+            row["decision"] = "drop_too_easy"
+            row["reason"] = f"裸模型通過率 {rate:.0%} > {max_rate:.0%}（過易／閱讀理解題），0 鑑別度自動淘汰"
+            dropped.append(row)
+        elif rate >= min_rate:
+            row["decision"] = "keep_calibrated"
+            row["reason"] = f"裸模型通過率 {rate:.0%} 落於校準鑑別帶 [{min_rate:.0%}, {max_rate:.0%}]，放行進 L1/L2"
+            kept.append(row)
+        elif allow_papercut_zero and env_errs == 0 and is_papercut:
+            row["decision"] = "keep_papercut_override"
+            row["reason"] = f"真實翻車題（papercut）零環境錯誤且裸模型通過率 {rate:.0%}，依顯式授權放行進 L1/L2"
+            kept.append(row)
+        else:
+            row["decision"] = "drop_too_hard"
+            if allow_papercut_zero and not is_papercut:
+                row["reason"] = (
+                    f"裸模型通過率 {rate:.0%} < {min_rate:.0%}，且此題未標記 papercut 標籤或 pc- 前綴，"
+                    "即使帶 --allow-papercut-zero 仍不放行（限真實翻車題）"
+                )
+            elif allow_papercut_zero and env_errs > 0:
+                row["reason"] = (
+                    f"裸模型通過率 {rate:.0%} < {min_rate:.0%} 且含 {env_errs} 次環境錯誤，"
+                    "即使帶 --allow-papercut-zero 仍拒絕放行"
+                )
+            else:
+                row["reason"] = (
+                    f"裸模型通過率 {rate:.0%} < {min_rate:.0%}（未達校準帶下限；若確認非環境受限且屬真實翻車題，"
+                    "請核對題目後以 --allow-papercut-zero 明確覆寫）"
+                )
+            dropped.append(row)
+
+    return {
+        "schema_version": 1,
+        "generated_at": _iso_now(),
+        "band": [min_rate, max_rate],
+        "allow_papercut_zero": bool(allow_papercut_zero),
+        "cases_total": len(kept) + len(dropped),
+        "kept_count": len(kept),
+        "dropped_count": len(dropped),
+        "kept_cases": [k["name"] for k in kept],
+        "kept": kept,
+        "dropped": dropped,
+        "ready_for_ablation": len(kept) > 0,
+    }
+
+
+def build_claude_eval_cmd(
+    *,
+    claude_bin: str,
+    target_dir: Path,
+    ablation: str,
+    runs: int,
+    model: str | None = None,
+    judge_model: str | None = None,
+    max_cost_usd: float = DEFAULT_MAX_COST_USD,
+    case_glob: str | None = None,
+    eval_dir: str | None = None,
+    json_out: Path | None = None,
+    allow_tools: list[str] | None = None,
+) -> list[str]:
+    cmd = [
+        claude_bin, "plugin", "eval",
+        "--ablation", ablation,
+        "--runs", str(max(1, int(runs))),
+        "--max-cost-usd", f"{float(max_cost_usd):.4f}",
+        "--no-publish",
+        "--trust-plugin",
+    ]
+    if model:
+        cmd += ["--model", model]
+    if judge_model:
+        cmd += ["--judge-model", judge_model]
+    if case_glob:
+        cmd += ["--case", case_glob]
+    if eval_dir:
+        cmd += ["--eval-dir", eval_dir]
+    if json_out is not None:
+        cmd += ["--json", str(json_out)]
+    if allow_tools:
+        # Windows 無官方 sandbox backend，禁止自動授 Bash/PowerShell 造成環境全掛
+        safe_tools = [t for t in allow_tools if not (os.name == "nt" and t in ("Bash", "PowerShell"))]
+        if safe_tools:
+            cmd += ["--allow-tools", *safe_tools]
+    cmd.append(str(target_dir))
+    return cmd
+
+
+def _isolated_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str, str]:
+    env = dict(os.environ if base_env is None else base_env)
+    env.update(ISOLATED_EVAL_ENV)
+    return env
+
+
+def _discover_eval_cases(suite_dir: Path, eval_dir: str = "evals") -> dict[str, Path]:
+    """掃描 evals/ 底下全部考題，回傳 {case_name: case_dir_path}（依名稱排序）。"""
+    ed = suite_dir / eval_dir
+    if not ed.is_dir():
+        return {}
+    found: dict[str, Path] = {}
+    for pattern in ("case.yaml", "prompt.md"):
+        for f in sorted(ed.rglob(pattern)):
+            if "results" in f.relative_to(ed).parts:
+                continue
+            cname = f.parent.name
+            if cname not in found:
+                found[cname] = f.parent
+    return dict(sorted(found.items()))
+
+
+def _count_eval_cases(suite_dir: Path, eval_dir: str = "evals") -> list[str]:
+    return list(_discover_eval_cases(suite_dir, eval_dir=eval_dir).keys())
+
+
+def _stage_ablation_target(
+    target_dir: Path,
+    *,
+    eval_dir: str,
+    kept_cases: list[str],
+    stage_root: Path,
+) -> tuple[Path, str | None, bool, list[str]]:
+    """準備供 claude plugin eval 執行的目標目錄與 --case 旗標。
+
+    實測 claude plugin eval --case 不支援 `{a,b}` 大括號且重複傳 --case 只留最後一個；
+    因此單題直接走 --case <name>，全集直接跑原目錄，多題真子集則於暫存目錄複製
+    plugin 本體並只保留 kept_cases 子目錄，確保任意數量過關題都能精準執行。
+    """
+    discovered = _discover_eval_cases(target_dir, eval_dir=eval_dir)
+    missing = [c for c in kept_cases if c not in discovered]
+    if missing:
+        return target_dir, None, False, missing
+
+    if len(kept_cases) == 1:
+        return target_dir, kept_cases[0], False, []
+    if set(kept_cases) == set(discovered.keys()):
+        return target_dir, None, False, []
+
+    staged = stage_root / (target_dir.name or "staged-target")
+    staged.mkdir(parents=True, exist_ok=True)
+    eval_root_name = Path(eval_dir).parts[0] if Path(eval_dir).parts else eval_dir
+    skip_top = {eval_root_name, "__pycache__", ".git"}
+    for child in target_dir.iterdir():
+        if child.name in skip_top:
+            continue
+        dst = staged / child.name
+        if child.is_dir():
+            shutil.copytree(child, dst, ignore=shutil.ignore_patterns("results", "__pycache__", ".git"))
+        else:
+            shutil.copy2(child, dst)
+
+    src_eval_root = target_dir / eval_dir
+    dst_eval_root = staged / eval_dir
+    dst_eval_root.mkdir(parents=True, exist_ok=True)
+    for cname in kept_cases:
+        cdir = discovered[cname]
+        rel = cdir.relative_to(src_eval_root)
+        shutil.copytree(cdir, dst_eval_root / rel, ignore=shutil.ignore_patterns("results", "__pycache__"))
+    return staged, None, True, []
+
+
+def run_calibration(
+    suite_dir: Path,
+    *,
+    eval_dir: str = "evals",
+    from_result: Path | None = None,
+    runs: int = 3,
+    model: str | None = "sonnet",
+    judge_model: str | None = "haiku",
+    max_weekly_pct: float = DEFAULT_MAX_WEEKLY_PCT,
+    est_pct_per_run: float = DEFAULT_EST_PCT_PER_RUN,
+    max_cost_usd: float = 0.30,
+    instance: str | None = None,
+    quota_snapshot: dict[str, Any] | None = None,
+    allow_papercut_zero: bool = False,
+    dry_run: bool = False,
+    runner=None,
+) -> dict[str, Any]:
+    if from_result is not None:
+        try:
+            raw = json.loads(Path(from_result).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"無法讀取校準來源 JSON：{exc}"}
+        if not isinstance(raw, dict):
+            return {"ok": False, "error": "校準來源 JSON 頂層必須為物件（dict）"}
+        cal = evaluate_calibration_report(raw, allow_papercut_zero=allow_papercut_zero)
+        cal["ok"] = True
+        cal["mode"] = "from_result"
+        cal["source_result"] = str(from_result)
+        return cal
+
+    cases = _count_eval_cases(suite_dir, eval_dir=eval_dir)
+    if not cases:
+        return {"ok": False, "error": f"在 {suite_dir / eval_dir} 找不到任何 case.yaml 或 prompt.md"}
+
+    budget = check_quota_budget(
+        planned_runs=len(cases) * runs,
+        est_pct_per_run=est_pct_per_run,
+        max_weekly_pct=max_weekly_pct,
+        max_cost_usd=max_cost_usd,
+        instance=instance,
+        quota_snapshot=quota_snapshot,
+    )
+    if not budget["ok"]:
+        return {"ok": False, "blocked_by": "quota_stop_loss", "budget": budget}
+
+    claude_bin = find_claude_cli()
+    if not claude_bin and not dry_run and runner is None:
+        return {"ok": False, "error": "找不到本機 claude CLI，無法執行裸模型校準；可用 --from-result 判讀既有結果。"}
+
+    with tempfile.TemporaryDirectory(prefix="ok-cal-bare-") as td:
+        bare_root = Path(td) / "bare-suite"
+        bare_root.mkdir(parents=True)
+        shutil.copytree(
+            suite_dir / eval_dir,
+            bare_root / eval_dir,
+            ignore=shutil.ignore_patterns("results", "__pycache__", ".git"),
+        )
+        out_json = Path(td) / "bare-result.json"
+        cmd = build_claude_eval_cmd(
+            claude_bin=claude_bin or "claude",
+            target_dir=bare_root,
+            ablation="none",
+            runs=runs,
+            model=model,
+            judge_model=judge_model,
+            max_cost_usd=max_cost_usd,
+            eval_dir=eval_dir,
+            json_out=out_json,
+        )
+        if dry_run:
+            return {
+                "ok": True,
+                "mode": "dry_run",
+                "cases_discovered": cases,
+                "budget": budget,
+                "command": cmd,
+                "isolated_env": ISOLATED_EVAL_ENV,
+            }
+        run_fn = runner or subprocess.run
+        try:
+            proc = run_fn(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_isolated_subprocess_env(),
+                timeout=900,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "error": f"執行 claude plugin eval 校準失敗或逾時：{exc}"}
+        if not out_json.is_file():
+            return {
+                "ok": False,
+                "error": f"claude plugin eval 未產出結果 JSON（exit={proc.returncode}）",
+                "stderr": (proc.stderr or "")[:400],
+            }
+        try:
+            raw = json.loads(out_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"claude plugin eval 產出的 JSON 格式毀損：{exc}"}
+        if not isinstance(raw, dict):
+            return {"ok": False, "error": "claude plugin eval 產出的 JSON 頂層非物件（dict）"}
+        cal = evaluate_calibration_report(raw, allow_papercut_zero=allow_papercut_zero)
+        cal["ok"] = True
+        cal["mode"] = "live_bare"
+        cal["budget"] = budget
+        cal["cost_usd"] = raw.get("costUsd")
+        cal["duration_seconds"] = raw.get("durationSeconds")
+        cal["partial"] = bool(raw.get("partial"))
+        return cal
+
+
+# ---------- L1 觸發精度 ＋ L2 官方消融彙總 ----------
+
+def summarize_ablation_result(report: dict[str, Any]) -> dict[str, Any]:
+    """解析 claude plugin eval --ablation with-without JSON，抽取 L1 觸發精度與 L2 消融淨增益。"""
+    cases_out: list[dict[str, Any]] = []
+    skill_fired_hits = 0
+    skill_fired_total = 0
+
+    for c in report.get("cases") or []:
+        if not isinstance(c, dict):
+            continue
+        arms = c.get("arms") if isinstance(c.get("arms"), dict) else {}
+        w_runs = arms.get("with") if isinstance(arms.get("with"), list) else []
+        wo_runs = arms.get("without") if isinstance(arms.get("without"), list) else []
+        w_st = _arm_pass_stats(w_runs)
+        wo_st = _arm_pass_stats(wo_runs)
+
+        # L1 觸發精度：統計 with 臂裡 tool_used / withOnly grader 命中率
+        c_fired = 0
+        c_fire_total = 0
+        for r in w_runs:
+            for g in r.get("graders") or []:
+                if not isinstance(g, dict):
+                    continue
+                if g.get("withOnly") is True or g.get("name") == "skill-fired":
+                    c_fire_total += 1
+                    if g.get("passed"):
+                        c_fired += 1
+        skill_fired_hits += c_fired
+        skill_fired_total += c_fire_total
+
+        delta = round(w_st["pass_rate"] - wo_st["pass_rate"], 4)
+        cases_out.append({
+            "name": c.get("name"),
+            "with": w_st,
+            "without": wo_st,
+            "delta": delta,
+            "l1_skill_fired_rate": round(c_fired / c_fire_total, 4) if c_fire_total else None,
+        })
+
+    n = len(cases_out)
+    mean_with = round(sum(x["with"]["pass_rate"] for x in cases_out) / n, 4) if n else 0.0
+    mean_without = round(sum(x["without"]["pass_rate"] for x in cases_out) / n, 4) if n else 0.0
+    mean_delta = round(mean_with - mean_without, 4)
+    l1_rate = round(skill_fired_hits / skill_fired_total, 4) if skill_fired_total else None
+
+    if n == 0:
+        verdict = "no_cases"
+    elif mean_delta > 0 and (l1_rate is None or l1_rate >= 0.5):
+        verdict = "keep_skill"
+    elif mean_delta > 0:
+        verdict = "check_trigger_precision"
+    else:
+        verdict = "no_lift_review_retire"
+
+    return {
+        "schema_version": 1,
+        "generated_at": _iso_now(),
+        "cases_total": n,
+        "l1_trigger": {
+            "skill_fired_hits": skill_fired_hits,
+            "skill_fired_total": skill_fired_total,
+            "skill_fired_rate": l1_rate,
+        },
+        "l2_ablation": {
+            "mean_with_pass_rate": mean_with,
+            "mean_without_pass_rate": mean_without,
+            "mean_delta": mean_delta,
+        },
+        "cost_usd": report.get("costUsd"),
+        "duration_seconds": report.get("durationSeconds"),
+        "partial": bool(report.get("partial")),
+        "verdict": verdict,
+        "cases": cases_out,
+    }
+
+
+def run_ablation(
+    target_dir: Path,
+    *,
+    calibration_path: Path | None = None,
+    eval_dir: str = "evals",
+    runs: int = 3,
+    model: str | None = "sonnet",
+    judge_model: str | None = "haiku",
+    max_weekly_pct: float = DEFAULT_MAX_WEEKLY_PCT,
+    est_pct_per_run: float = DEFAULT_EST_PCT_PER_RUN,
+    max_cost_usd: float = DEFAULT_MAX_COST_USD,
+    instance: str | None = None,
+    quota_snapshot: dict[str, Any] | None = None,
+    allow_uncalibrated: bool = False,
+    dry_run: bool = False,
+    runner=None,
+) -> dict[str, Any]:
+    kept_cases: list[str] = []
+    if calibration_path is not None:
+        try:
+            cal_doc = json.loads(Path(calibration_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"無法讀取校準 JSON 檔：{exc}"}
+        if not isinstance(cal_doc, dict):
+            return {"ok": False, "error": "校準 JSON 檔頂層必須為物件（dict）"}
+        kept_cases = [str(x) for x in (cal_doc.get("kept_cases") or []) if x]
+        if not kept_cases:
+            return {
+                "ok": False,
+                "blocked_by": "calibration_gate_empty",
+                "error": "校準結果無任何通過 40%–90% 校準帶的題目（kept_cases=0），依 D-20261203-01 阻斷多臂消融以防空燒額度。",
+            }
+    elif not allow_uncalibrated:
+        return {
+            "ok": False,
+            "blocked_by": "missing_calibration",
+            "error": "未提供 --calibration 校準檔。依 D-20261203-01 必先執行 skill_eval.py calibrate 過濾無鑑別度題目（緊急覆寫才加 --allow-uncalibrated）。",
+        }
+    else:
+        kept_cases = _count_eval_cases(target_dir, eval_dir=eval_dir)
+
+    if not kept_cases:
+        return {"ok": False, "error": f"找不到可執行考題：{target_dir / eval_dir}"}
+
+    # with + without 雙臂 = 2 倍 run 數
+    planned_runs = len(kept_cases) * runs * 2
+    budget = check_quota_budget(
+        planned_runs=planned_runs,
+        est_pct_per_run=est_pct_per_run,
+        max_weekly_pct=max_weekly_pct,
+        max_cost_usd=max_cost_usd,
+        instance=instance,
+        quota_snapshot=quota_snapshot,
+    )
+    if not budget["ok"]:
+        return {"ok": False, "blocked_by": "quota_stop_loss", "budget": budget}
+
+    claude_bin = find_claude_cli()
+    if not claude_bin and not dry_run and runner is None:
+        return {"ok": False, "error": "找不到本機 claude CLI，無法執行 claude plugin eval --ablation with-without。"}
+
+    with tempfile.TemporaryDirectory(prefix="ok-ablation-") as td:
+        td_path = Path(td)
+        exec_target, case_glob, staged_subset, missing = _stage_ablation_target(
+            target_dir,
+            eval_dir=eval_dir,
+            kept_cases=kept_cases,
+            stage_root=td_path / "stage",
+        )
+        if missing:
+            return {
+                "ok": False,
+                "blocked_by": "missing_kept_cases",
+                "error": f"校準檔指定的考題在 {target_dir / eval_dir} 找不到：{', '.join(missing)}",
+            }
+        out_json = td_path / "ablation-result.json"
+        cmd = build_claude_eval_cmd(
+            claude_bin=claude_bin or "claude",
+            target_dir=exec_target,
+            ablation="with-without",
+            runs=runs,
+            model=model,
+            judge_model=judge_model,
+            max_cost_usd=max_cost_usd,
+            case_glob=case_glob,
+            eval_dir=eval_dir,
+            json_out=out_json,
+        )
+        if dry_run:
+            return {
+                "ok": True,
+                "mode": "dry_run",
+                "kept_cases": kept_cases,
+                "staged_subset": staged_subset,
+                "budget": budget,
+                "command": cmd,
+                "isolated_env": ISOLATED_EVAL_ENV,
+            }
+        run_fn = runner or subprocess.run
+        try:
+            proc = run_fn(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_isolated_subprocess_env(),
+                timeout=1200,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return {"ok": False, "error": f"執行 claude plugin eval --ablation 失敗或逾時：{exc}"}
+        if not out_json.is_file():
+            return {
+                "ok": False,
+                "error": f"claude plugin eval --ablation 未產出 JSON（exit={proc.returncode}）",
+                "stderr": (proc.stderr or "")[:400],
+            }
+        try:
+            raw = json.loads(out_json.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": f"claude plugin eval --ablation 產出的 JSON 格式毀損：{exc}"}
+        if not isinstance(raw, dict):
+            return {"ok": False, "error": "claude plugin eval --ablation 產出的 JSON 頂層非物件（dict）"}
+        summary = summarize_ablation_result(raw)
+        summary["ok"] = True
+        summary["budget"] = budget
+        summary["kept_cases"] = kept_cases
+        summary["staged_subset"] = staged_subset
+        return summary
+
+
+# ---------- 離線自我測試（0 Token、不呼叫模型） ----------
+
+def selftest() -> int:
+    failures: list[str] = []
+
+    def check(label: str, cond: bool) -> None:
+        print(f"{'通過' if cond else '失敗'}：{label}")
+        if not cond:
+            failures.append(label)
+
+    # 1. L0 靜態閘：自動技能與純手動 0 B 技能判定正確
+    l0_manual = run_l0_static("ok")
+    l0_auto = run_l0_static("omnikit-verify")
+    check(
+        "L0 靜態閘：純手動技能標 0 B 常駐且不建議盲跑 LLM 消融；自動技能回傳真實位元組",
+        l0_manual["verdict"] == "pass" and l0_manual["manual_only"] is True and l0_manual["startup_desc_bytes"] == 0
+        and l0_manual["recommend_llm_eval"] is False
+        and l0_auto["verdict"] == "pass" and l0_auto["manual_only"] is False and l0_auto["startup_desc_bytes"] > 0,
+    )
+
+    # 2. 裸模型校準閘：100% 過易、0% 環境錯誤自動淘汰；67% 放行；0% 零錯誤 papercut 預設擋、顯式授權放行
+    fake_cal_report = {
+        "cases": [
+            {"name": "too-easy-3line", "arms": {"without": [{"passed": True}, {"passed": True}, {"passed": True}]}},
+            {"name": "env-broken", "arms": {"without": [{"passed": False, "error": "Windows sandbox permission denied"}, {"passed": False, "error": "sandbox error"}]}},
+            {"name": "good-discriminating", "arms": {"without": [{"passed": True}, {"passed": True}, {"passed": False}]}},
+            {"name": "pc-deadbeef-verify", "tags": ["papercut"], "arms": {"without": [{"passed": False, "error": None}, {"passed": False, "error": None}, {"passed": False, "error": None}]}},
+        ]
+    }
+    cal_strict = evaluate_calibration_report(fake_cal_report, allow_papercut_zero=False)
+    dropped_map = {d["name"]: d["decision"] for d in cal_strict["dropped"]}
+    check(
+        "校準閘（嚴格模式）：淘汰 100% 過易、0% 環境錯誤與 0% 過難題，僅放行 67% 高鑑別題",
+        cal_strict["kept_cases"] == ["good-discriminating"]
+        and dropped_map.get("too-easy-3line") == "drop_too_easy"
+        and dropped_map.get("env-broken") == "drop_env_error"
+        and dropped_map.get("pc-deadbeef-verify") == "drop_too_hard",
+    )
+    cal_pc = evaluate_calibration_report(fake_cal_report, allow_papercut_zero=True)
+    check(
+        "校準閘（--allow-papercut-zero）：仍淘汰環境錯誤與過易題，放行零環境錯誤真實翻車題",
+        set(cal_pc["kept_cases"]) == {"good-discriminating", "pc-deadbeef-verify"},
+    )
+
+    # 3. 單批額度停損閘（<= 10% 週額度硬上限）
+    b_over = check_quota_budget(
+        planned_runs=25, est_pct_per_run=0.5, max_weekly_pct=10.0,
+        quota_snapshot={"remaining_pct": 80.0, "burn_candidates": []},
+    )
+    b_low = check_quota_budget(
+        planned_runs=6, est_pct_per_run=0.5, max_weekly_pct=10.0,
+        quota_snapshot={"remaining_pct": 16.0, "burn_candidates": []},
+    )
+    b_ok = check_quota_budget(
+        planned_runs=6, est_pct_per_run=0.5, max_weekly_pct=10.0,
+        quota_snapshot={"remaining_pct": 60.0, "burn_candidates": [{"instance": "cl_a", "hours_left": 12}]},
+    )
+    check(
+        "單批額度停損閘：>10% 週額度與低於剩餘底線一律阻斷，<=10% 放行並帶回快過期候選",
+        not b_over["ok"] and b_over["max_safe_runs"] == 20
+        and not b_low["ok"]
+        and b_ok["ok"] and b_ok["estimated_weekly_pct"] == 3.0 and len(b_ok["burn_priority_candidates"]) == 1,
+    )
+
+    # 4. L1 + L2 官方消融彙總（重放 pilot 結構）
+    pilot_like = {
+        "costUsd": 0.1007,
+        "durationSeconds": 49,
+        "partial": False,
+        "cases": [
+            {
+                "name": "fake-green-skip-and-empty-receipt",
+                "arms": {
+                    "with": [{"passed": True, "graders": [{"name": "gate", "passed": True, "withOnly": False}, {"name": "skill-fired", "passed": True, "withOnly": True}]}],
+                    "without": [{"passed": False, "graders": [{"name": "gate", "passed": False, "withOnly": False}]}],
+                },
+            }
+        ],
+    }
+    ab_sum = summarize_ablation_result(pilot_like)
+    check(
+        "L1＋L2 消融彙總：準確算出 L1 skill_fired_rate=1.0 與 L2 delta=+1.0 判 keep_skill",
+        ab_sum["l1_trigger"]["skill_fired_rate"] == 1.0
+        and ab_sum["l2_ablation"]["mean_delta"] == 1.0
+        and ab_sum["verdict"] == "keep_skill",
+    )
+
+    # 5. ablation 未提供校準檔強制阻斷，提供有效校準檔走 dry-run 組出 --no-publish 與隔離環境
+    with tempfile.TemporaryDirectory(prefix="ok-se-") as td:
+        suite = Path(td) / "demo-skill"
+        cdir = suite / "evals" / "good-discriminating"
+        cdir.mkdir(parents=True)
+        (cdir / "case.yaml").write_text('{"name": "good-discriminating"}\n', encoding="utf-8")
+
+        no_cal = run_ablation(suite, dry_run=True)
+        cal_file = Path(td) / "cal.json"
+        cal_file.write_text(json.dumps(cal_strict), encoding="utf-8")
+        dry = run_ablation(
+            suite,
+            calibration_path=cal_file,
+            runs=2,
+            max_cost_usd=0.40,
+            quota_snapshot={"remaining_pct": 80.0, "burn_candidates": []},
+            dry_run=True,
+        )
+        cmd = dry.get("command") or []
+        check(
+            "ablation 強制校準閘與隔離旗標：缺校準檔阻斷；通過校準後帶 --ablation with-without、--no-publish、--max-cost-usd 與 OMNIKIT_BLIND=1",
+            not no_cal["ok"] and no_cal.get("blocked_by") == "missing_calibration"
+            and dry["ok"] and "--ablation" in cmd and "with-without" in cmd
+            and "--no-publish" in cmd and "--max-cost-usd" in cmd
+            and dry["isolated_env"].get("OMNIKIT_BLIND") == "1"
+            and dry["isolated_env"].get("OMNIKIT_MEM") == "off",
+        )
+
+    print(f"\n{'skill_eval.py selftest：全部通過' if not failures else f'skill_eval.py selftest：{len(failures)} 項失敗'}")
+    return 1 if failures else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args_in = sys.argv[1:] if argv is None else argv
+    if "--selftest" in args_in:
+        return selftest()
+
+    ap = argparse.ArgumentParser(description="Uber×Anthropic 技能評測漏斗引擎")
+    sub = ap.add_subparsers(dest="cmd")
+
+    p_l0 = sub.add_parser("l0", help="L0 靜態閘（0 Token）")
+    p_l0.add_argument("target", help="技能名稱（如 omnikit-verify）或技能目錄路徑")
+    p_l0.add_argument("--json", action="store_true")
+
+    p_bud = sub.add_parser("budget-check", help="單批額度停損閘（<= 單帳號週額度 10%%）")
+    p_bud.add_argument("--planned-runs", type=int, required=True)
+    p_bud.add_argument("--est-pct-per-run", type=float, default=DEFAULT_EST_PCT_PER_RUN)
+    p_bud.add_argument("--max-weekly-pct", type=float, default=DEFAULT_MAX_WEEKLY_PCT)
+    p_bud.add_argument("--max-cost-usd", type=float, default=DEFAULT_MAX_COST_USD)
+    p_bud.add_argument("--instance", default=None)
+    p_bud.add_argument("--json", action="store_true")
+
+    p_cal = sub.add_parser("calibrate", help="裸模型校準閘（40%%–90%% 過關才進多臂）")
+    p_cal.add_argument("suite_dir", help="含 evals/ 的套件目錄（搭配 --from-result 時可填任意路徑）")
+    p_cal.add_argument("--eval-dir", default="evals")
+    p_cal.add_argument("--from-result", default=None, help="直接判讀既有 claude plugin eval JSON 結果")
+    p_cal.add_argument("--runs", type=int, default=3)
+    p_cal.add_argument("--model", default="sonnet")
+    p_cal.add_argument("--judge-model", default="haiku")
+    p_cal.add_argument("--max-weekly-pct", type=float, default=DEFAULT_MAX_WEEKLY_PCT)
+    p_cal.add_argument("--est-pct-per-run", type=float, default=DEFAULT_EST_PCT_PER_RUN)
+    p_cal.add_argument("--max-cost-usd", type=float, default=0.30)
+    p_cal.add_argument("--instance", default=None)
+    p_cal.add_argument("--allow-papercut-zero", action="store_true")
+    p_cal.add_argument("--out", default=None, help="將校準結果寫入指定 JSON 檔")
+    p_cal.add_argument("--dry-run", action="store_true")
+    p_cal.add_argument("--json", action="store_true")
+
+    p_ab = sub.add_parser("ablation", help="L1 觸發＋L2 官方消融（claude plugin eval --ablation with-without）")
+    p_ab.add_argument("target_dir", help="受測 skill 或 plugin 目錄（含 evals/）")
+    p_ab.add_argument("--calibration", default=None, help="由 calibrate 產出之校準 JSON 檔")
+    p_ab.add_argument("--eval-dir", default="evals")
+    p_ab.add_argument("--runs", type=int, default=3)
+    p_ab.add_argument("--model", default="sonnet")
+    p_ab.add_argument("--judge-model", default="haiku")
+    p_ab.add_argument("--max-weekly-pct", type=float, default=DEFAULT_MAX_WEEKLY_PCT)
+    p_ab.add_argument("--est-pct-per-run", type=float, default=DEFAULT_EST_PCT_PER_RUN)
+    p_ab.add_argument("--max-cost-usd", type=float, default=DEFAULT_MAX_COST_USD)
+    p_ab.add_argument("--instance", default=None)
+    p_ab.add_argument("--allow-uncalibrated", action="store_true")
+    p_ab.add_argument("--out", default=None, help="將消融彙總寫入指定 JSON 檔")
+    p_ab.add_argument("--dry-run", action="store_true")
+    p_ab.add_argument("--json", action="store_true")
+
+    args = ap.parse_args(args_in)
+
+    if args.cmd == "l0":
+        try:
+            res = run_l0_static(args.target)
+        except FileNotFoundError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            mode_tag = "純手動 0 B" if res["manual_only"] else f"自動 {res['startup_desc_bytes']} B"
+            print(
+                f"L0 靜態閘 [{res['verdict'].upper()}] {res['skill']}："
+                f"{mode_tag}、硬錯 {len(res['hard_errors'])}、軟警告 {len(res['soft_warnings'])}\n"
+                f"建議：{res['advisory']}"
+            )
+        return 0 if res["verdict"] == "pass" else 1
+
+    if args.cmd == "budget-check":
+        res = check_quota_budget(
+            planned_runs=args.planned_runs,
+            est_pct_per_run=args.est_pct_per_run,
+            max_weekly_pct=args.max_weekly_pct,
+            max_cost_usd=args.max_cost_usd,
+            instance=args.instance,
+        )
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            tag = "放行" if res["ok"] else "阻斷（停損閘）"
+            print(
+                f"額度停損閘 [{tag}]：計畫 {res['planned_runs']} 次，預估耗週額度 {res['estimated_weekly_pct']:.1f}% / "
+                f"上限 {res['max_weekly_pct']:.1f}%，成本天花板 ${res['max_cost_usd']:.2f}"
+            )
+            for r in res["blocked_reasons"]:
+                print(f"  - {r}")
+        return 0 if res["ok"] else 2
+
+    if args.cmd == "calibrate":
+        res = run_calibration(
+            Path(args.suite_dir),
+            eval_dir=args.eval_dir,
+            from_result=Path(args.from_result) if args.from_result else None,
+            runs=args.runs,
+            model=args.model,
+            judge_model=args.judge_model,
+            max_weekly_pct=args.max_weekly_pct,
+            est_pct_per_run=args.est_pct_per_run,
+            max_cost_usd=args.max_cost_usd,
+            instance=args.instance,
+            allow_papercut_zero=args.allow_papercut_zero,
+            dry_run=args.dry_run,
+        )
+        if args.out and res.get("kept_cases") is not None:
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if res.get("ok") is False:
+                print(f"校準阻斷：{res.get('error') or res.get('blocked_by')}", file=sys.stderr)
+            elif res.get("mode") == "dry_run":
+                print(f"校準預演（{len(res['cases_discovered'])} 題）：{' '.join(res['command'])}")
+            else:
+                print(f"裸模型校準完成：保留 {res['kept_count']} / {res['cases_total']} 題，淘汰 {res['dropped_count']} 題")
+                for k in res["kept"]:
+                    print(f"  ✓ {k['name']} ({k['bare_pass_rate']:.0%}) — {k['reason']}")
+                for d in res["dropped"]:
+                    print(f"  ✗ {d['name']} ({d['bare_pass_rate']:.0%}) — {d['reason']}")
+        return 0 if res.get("ok", True) is not False else 2
+
+    if args.cmd == "ablation":
+        res = run_ablation(
+            Path(args.target_dir),
+            calibration_path=Path(args.calibration) if args.calibration else None,
+            eval_dir=args.eval_dir,
+            runs=args.runs,
+            model=args.model,
+            judge_model=args.judge_model,
+            max_weekly_pct=args.max_weekly_pct,
+            est_pct_per_run=args.est_pct_per_run,
+            max_cost_usd=args.max_cost_usd,
+            instance=args.instance,
+            allow_uncalibrated=args.allow_uncalibrated,
+            dry_run=args.dry_run,
+        )
+        if args.out and res.get("ok"):
+            out_p = Path(args.out)
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            if not res.get("ok"):
+                print(f"消融阻斷：{res.get('error') or res.get('blocked_by')}", file=sys.stderr)
+            elif res.get("mode") == "dry_run":
+                print(f"消融預演（{len(res['kept_cases'])} 題）：{' '.join(res['command'])}")
+            else:
+                l1 = res["l1_trigger"]["skill_fired_rate"]
+                l2 = res["l2_ablation"]
+                print(
+                    f"L1＋L2 官方消融完成 [{res['verdict']}]：L1 觸發率={l1}，"
+                    f"L2 with={l2['mean_with_pass_rate']:.0%} / without={l2['mean_without_pass_rate']:.0%} / "
+                    f"delta={l2['mean_delta']:+.0%}（${res.get('cost_usd') or 0:.4f}）"
+                )
+        return 0 if res.get("ok") else 2
+
+    ap.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    sys.exit(main())
