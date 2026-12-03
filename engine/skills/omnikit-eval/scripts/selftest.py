@@ -15,7 +15,7 @@ import os
 import sys
 import tempfile
 from contextlib import contextmanager, redirect_stdout
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from unittest import mock
 
@@ -218,13 +218,20 @@ def main():
         ("github.com/pbakaus/impeccable/tree/main/skill", "pbakaus/impeccable"),
         ("git@github.com:pbakaus/impeccable.git", "pbakaus/impeccable"),
         ("pbakaus/impeccable", "pbakaus/impeccable"),
+        ("github.com/owner", None),
+        ("WWW.GitHub.com/owner", None),
         ("https://example.com/x", None),
+        ("example.com/x", None),
+        ("gist.github.com/owner", None),
+        ("https://github.com/owner/.git", None),
+        ("https://github.com/owner?return_to=/foo", None),
+        ("https://github.com/owner/re.po?return_to=/foo", "owner/re.po"),
     ]:
         check(f"解析網址 {text}", layer0.parse_repo(text) == want)
 
     roster = _omnikit.roster()
     tools = list(roster["tools"].values())
-    ids = lambda hits: [h["id"] for h in hits]  # noqa: E731
+    ids = lambda hits: [h["id"] for h in hits]
 
     by_url = next(t for t in tools if layer0.repo_key(t.get("url")))
     check(f"名冊比對：用卡片網址找到 {by_url['id']}",
@@ -237,7 +244,7 @@ def main():
             break
     check("名冊比對：沒收錄的回空陣列", layer0.roster_matches("nobody/nothing-here", roster) == [])
 
-    now = datetime(2026, 11, 4, tzinfo=timezone.utc)
+    now = datetime(2026, 11, 4, tzinfo=UTC)
     stale = {"archived": True, "pushed_at": "2024-01-01T00:00:00Z", "license": None, "stars": 3}
     check("門檻：封存是 fail，其他是 warn",
           {c["rule"]: c["level"] for c in layer0.thresholds(stale, now)} == {"archived": "fail", "stale": "warn", "license": "warn", "adoption": "warn"})
@@ -251,8 +258,8 @@ def main():
     check("掃描摘要：同一份 skill 重複標記只算一份", [(f["skills"], f["hits"]) for f in merged] == [(2, 5)])
 
     import tempfile
-    safe_scanner = lambda _p: {"max_severity": "SAFE", "findings": []}  # noqa: E731
-    high_scanner = lambda _p: {"max_severity": "HIGH", "findings": [{"severity": "HIGH", "rule": "EXEC", "where": "SKILL.md"}]}  # noqa: E731
+    safe_scanner = lambda _p: {"max_severity": "SAFE", "findings": []}
+    high_scanner = lambda _p: {"max_severity": "HIGH", "findings": [{"severity": "HIGH", "rule": "EXEC", "where": "SKILL.md"}]}
     with tempfile.TemporaryDirectory(prefix="okl0-badge-") as td:
         base = Path(td)
         pure = base / "pure"
