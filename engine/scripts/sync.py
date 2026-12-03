@@ -1212,34 +1212,57 @@ def remove_claude_marketplace_dir(state: Path) -> None:
 _LEGACY_T3_ACP_FILES = ("acp_shim.py", "omnikit-acp.cmd", "localharness_external.exe", "shim.log", "shim.log.old")
 
 
-def _cleanup_legacy_t3_acp(home: Path) -> list[str]:
+def _norm_legacy_path(raw: str) -> str:
+    return os.path.normcase(os.path.normpath(os.path.expanduser(os.path.expandvars(raw))))
+
+
+def _cleanup_legacy_t3_acp(home: Path, *, _before_write=None) -> list[str]:
     """清理 2026-11-20 前舊版 T3 Antigravity ACP 轉接程式（僅清已知檔案，零遞迴刪除）。"""
     folder = home / ".omnikit" / "acp"
-    launcher_norm = os.path.normcase(os.path.normpath(str(folder / "omnikit-acp.cmd")))
+    launcher_norm = _norm_legacy_path(str(folder / "omnikit-acp.cmd"))
     settings = home / ".t3" / "userdata" / "settings.json"
     lines: list[str] = []
     if settings.is_file():
-        try:
-            doc = read_json_nobom(settings)
-            insts = doc.get("providerInstances")
-            restored: list[str] = []
-            if isinstance(insts, dict):
-                for iid, inst in insts.items():
-                    if not isinstance(inst, dict) or inst.get("driver") != "antigravity":
-                        continue
-                    cfg = inst.get("config")
-                    bp = cfg.get("binaryPath") if isinstance(cfg, dict) else None
-                    if isinstance(bp, str) and os.path.normcase(os.path.normpath(bp)) == launcher_norm:
-                        del cfg["binaryPath"]
-                        if not cfg:
-                            del inst["config"]
-                        restored.append(str(iid))
-            if restored:
-                atomic_write_json(settings, doc)
-                lines.append(f"已移除舊版 T3 ACP Binary path：{'、'.join(restored)}")
-        except (OSError, ValueError):
-            # 未能安全還原 settings.json 前不刪轉接檔，避免舊實例無法啟動
+        restored: list[str] | None = None
+        for _ in range(3):
+            try:
+                real_settings = settings.resolve()
+                raw_bytes = retry(real_settings.read_bytes)
+                doc = json.loads(raw_bytes.decode("utf-8-sig"))
+                if not isinstance(doc, dict):
+                    return lines
+                insts = doc.get("providerInstances")
+                found: list[str] = []
+                if isinstance(insts, dict):
+                    for iid, inst in insts.items():
+                        if not isinstance(inst, dict) or inst.get("driver") != "antigravity":
+                            continue
+                        cfg = inst.get("config")
+                        bp = cfg.get("binaryPath") if isinstance(cfg, dict) else None
+                        if isinstance(bp, str) and _norm_legacy_path(bp) == launcher_norm:
+                            del cfg["binaryPath"]
+                            if not cfg:
+                                del inst["config"]
+                            found.append(str(iid))
+                if not found:
+                    restored = []
+                    break
+                if callable(_before_write):
+                    _before_write(real_settings)
+                # 寫回前重讀比對 raw bytes，防覆蓋 T3 並發寫入
+                if retry(real_settings.read_bytes) != raw_bytes:
+                    continue
+                atomic_write_json(real_settings, doc)
+                restored = found
+                break
+            except (OSError, ValueError):
+                # 未能安全還原 settings.json 前不刪轉接檔，避免舊實例無法啟動
+                return lines
+        if restored is None:
+            # 連續 3 次遇 T3 並發寫檔：放棄本次修改且保留舊檔避免斷線
             return lines
+        if restored:
+            lines.append(f"已移除舊版 T3 ACP Binary path：{'、'.join(restored)}")
     if not folder.is_dir():
         return lines
     gone: list[str] = []
