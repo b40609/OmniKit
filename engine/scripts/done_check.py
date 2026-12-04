@@ -1003,22 +1003,37 @@ def agy_last_message(path: str | None) -> str:
 
 
 def _strip_yaml_comment(line: str) -> str:
-    """移除單行 YAML 引號外的 # 註解（零外部相依）。"""
+    """移除單行 YAML 引號外的 # 註解（零外部相依，支援雙引號 \\\" 與單引號 '' 轉義）。"""
     quote = None
-    for idx, ch in enumerate(line):
-        if quote:
-            if ch == quote:
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
                 quote = None
+            i += 1
+            continue
+        if quote == "'":
+            if ch == "'" and i + 1 < n and line[i + 1] == "'":
+                i += 2
+                continue
+            if ch == "'":
+                quote = None
+            i += 1
             continue
         if ch in ("'", '"'):
             quote = ch
-        elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
-            return line[:idx].rstrip()
+        elif ch == "#" and (i == 0 or line[i - 1].isspace()):
+            return line[:i].rstrip()
+        i += 1
     return line.rstrip()
 
 
 def _parse_kit_done_check(txt: str) -> str | None:
-    """精準解析 kit.yaml 內 active_profile 對應段落的 done_check 值（零外部相依，支援 BOM、任意合法縮排與行尾註解）。"""
+    """精準解析 kit.yaml 內 active_profile 直接子層的 done_check 值（零外部相依，支援 BOM、任意合法縮排、行尾註解，不誤讀巢狀同名鍵）。"""
     txt = txt.lstrip("\ufeff")
     active = "default"
     for line in txt.splitlines():
@@ -1030,6 +1045,7 @@ def _parse_kit_done_check(txt: str) -> str | None:
     in_profiles = False
     prof_indent: int | None = None
     in_target_prof = False
+    field_indent: int | None = None
     for raw in txt.splitlines():
         clean = _strip_yaml_comment(raw)
         if not clean.strip():
@@ -1040,6 +1056,7 @@ def _parse_kit_done_check(txt: str) -> str | None:
             in_profiles = stripped == "profiles:"
             prof_indent = None
             in_target_prof = False
+            field_indent = None
             continue
         if not in_profiles:
             continue
@@ -1048,11 +1065,17 @@ def _parse_kit_done_check(txt: str) -> str | None:
         if indent == prof_indent and stripped.endswith(":"):
             pname = stripped[:-1].strip("'\"")
             in_target_prof = pname == active
+            field_indent = None
             continue
         if indent <= prof_indent:
             in_target_prof = False
+            field_indent = None
             continue
         if in_target_prof:
+            if field_indent is None:
+                field_indent = indent
+            if indent != field_indent:
+                continue  # 忽略更深巢狀子區塊的同名欄位（例如 custom.done_check）
             m_dc = re.match(r"^done_check:\s*(\S+)", stripped)
             if m_dc:
                 val = m_dc.group(1).strip("'\"").lower()

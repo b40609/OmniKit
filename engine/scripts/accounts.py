@@ -75,8 +75,11 @@ def t3_instances(home=None):
     for iid, spec in raw.items():
         spec = spec if isinstance(spec, dict) else {}
         cfg = spec.get("config") if isinstance(spec.get("config"), dict) else {}
-        auth = cfg.get("authMethod") or (cfg.get("auth") or {}).get("authMethod")
-        env_keys = set((cfg.get("env") or {}).keys()) | set((spec.get("env") or {}).keys())  # 只看有沒有這個名字，不讀值
+        cfg_auth = cfg.get("auth") if isinstance(cfg.get("auth"), dict) else {}
+        cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+        spec_env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+        auth = cfg.get("authMethod") or cfg_auth.get("authMethod")
+        env_keys = set(cfg_env.keys()) | set(spec_env.keys())  # 只看有沒有這個名字，不讀值
         if not auth and spec.get("driver") == "claudeAgent" and {"ANTHROPIC_API_KEY"} & env_keys:
             auth = "api-key"
         if not auth and spec.get("driver") == "codex" and {"OPENAI_API_KEY", "CODEX_API_KEY"} & env_keys:
@@ -108,11 +111,16 @@ def rates_index(home=None):
         return None
     idx = {}
     for key, v in doc.items():
-        if not isinstance(v, dict) or not (v.get("successor_model") or v.get("deprecation_date")):
+        if not isinstance(v, dict):
+            continue
+        raw_succ = v.get("successor_model")
+        succ = (raw_succ.rsplit("/", 1)[-1] or None) if isinstance(raw_succ, str) else None
+        raw_dep = v.get("deprecation_date")
+        dep = raw_dep if isinstance(raw_dep, str) and raw_dep.strip() else None
+        if not (succ or dep):
             continue
         name = key.rsplit("/", 1)[-1].lower()
-        succ = (v.get("successor_model") or "").rsplit("/", 1)[-1] or None
-        idx.setdefault(name, []).append((key, succ, v.get("deprecation_date")))
+        idx.setdefault(name, []).append((key, succ, dep))
     return idx
 
 
@@ -215,7 +223,10 @@ def registry(t3, mine, terms, now=None):
         if driver not in ("antigravity", "claudeAgent", "codex"):
             continue  # T3 其他 driver（cursor、grok 等）OmniKit 目前不派
         auth, term = terms_row(terms, driver, spec.get("auth_mode") or (live or {}).get("auth_mode"))
-        scope = spec.get("usage_scope") or ("auto_dispatch" if spec.get("classes") else "manual_only")
+        if "usage_scope" in spec and spec["usage_scope"] is not None:
+            scope = spec["usage_scope"]
+        else:
+            scope = "auto_dispatch" if spec.get("classes") else "manual_only"
         live_has_hp = isinstance(live, dict) and "home_path" in live
         hpath = live.get("home_path") if live_has_hp and isinstance(live.get("home_path"), str) else None
         r = {"id": iid, "driver": driver, "label": (live or {}).get("label") or spec.get("account") or iid,

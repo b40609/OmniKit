@@ -3012,7 +3012,7 @@ def _file_breaker_lock(state: Path, timeout_sec: float = 30.0, *, create: bool =
 
 def _norm_project_key(project) -> str:
     raw = str(project or "").strip()
-    if not raw or raw == "_default_proj":
+    if not raw or raw.casefold() == "_default_proj":
         return "_default_proj"
     return raw.casefold()
 
@@ -3021,7 +3021,7 @@ def _matches_project(rec: dict, target_proj: str) -> bool:
     raw_proj = str(rec.get("project") or "").strip()
     t_key = _norm_project_key(target_proj)
     if t_key == "_default_proj":
-        return raw_proj in ("", "_default_proj")
+        return (not raw_proj) or (raw_proj.casefold() == "_default_proj")
     return raw_proj.casefold() == t_key
 
 

@@ -134,7 +134,7 @@ INLINE = re.compile(r"`[^`\n]*`")
 QUOTES = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|\"[^\"\n]*\"|'[^'\n]*[一-鿿][^'\n]*'")
 BLOCKQUOTE = re.compile(r"(?m)^\s*>.*$")
 CODE_LINE = re.compile(r"(?m)^.*(?:\$\{|\{\{|\}\}|\w\([^)\n]*\)\s*[;{]).*$")  # 沒包在程式碼區塊裡的程式碼或樣板
-ARROW_CODE_LINE = re.compile(r"(?m)^[^一-鿿\n]*(?:(?:const|let|var|return|export)\b[^\n]*=>|=>\s*\{|\.[A-Za-z_$][\w$]*\([^)\n]*=>).*$")
+ARROW_CODE_LINE = re.compile(r"(?m)^[^一-鿿\n]*(?:(?:const|let|var|return|export)\b[^一-鿿\n]*=>|=>\s*\{|\.[A-Za-z_$][\w$]*\([^)\n一-鿿]*=>)[^一-鿿\n]*$")
 STATUS = re.compile(r"【[^】\n]{1,8}】")  # 收尾的狀態標籤（【等你決定】等），不是句子的一部分
 URL = re.compile(r"https?://\S+")
 PLACEHOLDER = "Ｘ"

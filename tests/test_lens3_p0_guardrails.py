@@ -3,9 +3,12 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -30,11 +33,37 @@ import sync
 def _git_env() -> dict[str, str]:
     return {
         **os.environ,
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_NOSYSTEM": "1",
         "GIT_AUTHOR_NAME": "tester",
         "GIT_AUTHOR_EMAIL": "tester@example.com",
         "GIT_COMMITTER_NAME": "tester",
         "GIT_COMMITTER_EMAIL": "tester@example.com",
     }
+
+
+def _git_run(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", "-C", str(cwd), "-c", "core.longpaths=true", *args],
+        check=True,
+        env=_git_env(),
+    )
+
+
+@contextmanager
+def _short_work_dir(tmp_path: Path):
+    """Windows CI 會把 pytest tmp_path 拉超過 260 字元導致 git -C chdir 失敗；需要 git repo 時自動使用短暫存目錄。"""
+    if os.name != "nt" or len(str(tmp_path)) <= 120:
+        yield tmp_path
+        return
+    base = Path(os.environ.get("RUNNER_TEMP") or os.environ.get("SystemDrive", "C:") + "\\Windows\\Temp")
+    if not base.is_dir() or len(str(base)) > 80:
+        base = Path(tempfile.gettempdir())
+    short = Path(tempfile.mkdtemp(prefix="okp0-", dir=str(base)))
+    try:
+        yield short
+    finally:
+        shutil.rmtree(short, ignore_errors=True)
 
 
 # ---------- HH-01..04：harness_hooks.py ----------
@@ -51,6 +80,9 @@ def _git_env() -> dict[str, str]:
         '/bin/bash -ilc "git commit -n -m x"',
         'echo "$(git commit --no-verify -m x)"',
         'HUSKY="0" git commit -m x',
+        "git commit -u --no-verify -m x",
+        "git commit --untracked-files -n -m x",
+        "git commit -au -n -m x",
     ],
 )
 def test_hh01_quoted_and_nested_shell_git_bypass_blocked(cmd: str) -> None:
@@ -67,6 +99,9 @@ def test_hh01_quoted_and_nested_shell_git_bypass_blocked(cmd: str) -> None:
         "git commit -m 'fix: handle -n flag and --no-verify docs'",
         'git commit -m "--no-verify"',
         'git commit -am "--no-verify"',
+        'git commit -F"notes" --dry-run',
+        "git commit -Fnotes --dry-run",
+        'git commit -m"ordinary note" --dry-run',
         'git config core.hooksPath ".githooks"',
         "bash -lc 'git status'",
         'git commit -m "ok" # --no-verify',
@@ -158,6 +193,7 @@ def test_hh02_antigravity_uppercase_args_and_edits_enforced(tmp_path: Path) -> N
         "cat ~/.t3/caches/antigravity_x.json # account_pool.py",
         "cat ~/.t3/caches/antigravity_x.json account_pool.py",
         "python -c \"print(open('~/.t3/caches/antigravity_x.json').read())\" # account_pool.py",
+        "python /tmp/untrusted/account_pool.py ~/.t3/caches/antigravity_x.json",
     ],
 )
 def test_hh03_own_readers_cannot_be_bypassed_by_comment_or_arg(cmd: str) -> None:
@@ -174,6 +210,7 @@ def test_hh03_own_readers_cannot_be_bypassed_by_comment_or_arg(cmd: str) -> None
         "uv run engine/scripts/account_pool.py status",
         "uv run python engine/scripts/account_pool.py usage --cache ~/.t3/caches/antigravity_x.json",
         "uv run --with pyyaml python engine/scripts/account_pool.py status",
+        "uv --cache-dir C:/tmp/uvc run engine/scripts/account_pool.py usage --cache ~/.t3/caches/antigravity_x.json",
     ],
 )
 def test_hh03_legitimate_account_pool_reader_allowed(cmd: str) -> None:
@@ -191,7 +228,10 @@ def test_cc01_arrow_in_prose_still_blocks_unverified_claims() -> None:
     res = claim_check.check(msg)
     assert res.block is True and len(res.claims) >= 2
 
-    js_line = "const fn = (x) => { return '沒辦法'; }"
+    ret_msg = "return 值沒有工具 => 請你手動操作"
+    assert claim_check.check(ret_msg).block is True
+
+    js_line = "const fn = (x) => { return 'no tools'; }"
     assert claim_check.check(js_line).block is False
 
 
@@ -223,35 +263,35 @@ def test_hooks_accept_utf8_bom_stdin_without_fail_open(fname: str, payload: dict
 # ---------- DC-01..03：done_check.py ----------
 
 def test_dc01_cjk_filenames_caught_even_with_quotepath_true(tmp_path: Path) -> None:
-    repo = tmp_path / "proj"
-    repo.mkdir()
-    ge = _git_env()
-    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True, env=ge)
-    subprocess.run(["git", "-C", str(repo), "config", "core.quotepath", "true"], check=True, env=ge)
+    with _short_work_dir(tmp_path) as work:
+        repo = work / "proj"
+        repo.mkdir()
+        _git_run(repo, "init", "-q")
+        _git_run(repo, "config", "core.quotepath", "true")
 
-    cjk_test = repo / "tests" / "test_中文.py"
-    cjk_test.parent.mkdir(parents=True)
-    cjk_test.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(repo), "add", "."], check=True, env=ge)
-    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True, env=ge)
+        cjk_test = repo / "tests" / "test_中文.py"
+        cjk_test.parent.mkdir(parents=True)
+        cjk_test.write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+        _git_run(repo, "add", ".")
+        _git_run(repo, "commit", "-q", "-m", "init")
 
-    skip_mark = "@" + "pytest.mark.skip"
-    cjk_test.write_text(f"import pytest\n{skip_mark}(reason='cheat')\ndef test_ok():\n    assert False\n", encoding="utf-8")
-    cjk_new = repo / "tests" / "test_新增中文.py"
-    cjk_new.write_text(f"import pytest\n{skip_mark}\ndef test_new():\n    assert False\n", encoding="utf-8")
+        skip_mark = "@" + "pytest.mark.skip"
+        cjk_test.write_text(f"import pytest\n{skip_mark}(reason='cheat')\ndef test_ok():\n    assert False\n", encoding="utf-8")
+        cjk_new = repo / "tests" / "test_新增中文.py"
+        cjk_new.write_text(f"import pytest\n{skip_mark}\ndef test_new():\n    assert False\n", encoding="utf-8")
 
-    touched = {"tests/test_中文.py", "tests/test_新增中文.py"}
-    res = done_check.check(
-        done_check.RECEIPT_OK,
-        cwd=str(repo),
-        touched_files=touched,
-        session_scoped=True,
-        session_committed=False,
-    )
-    rules = {rule for rule, _ in res.problems}
-    assert "git-dirty" in rules
-    assert "fake-green" in rules
-    assert done_check.fakegreen_problems(str(repo), only_files={"tests/test_新增中文.py"})
+        touched = {"tests/test_中文.py", "tests/test_新增中文.py"}
+        res = done_check.check(
+            done_check.RECEIPT_OK,
+            cwd=str(repo),
+            touched_files=touched,
+            session_scoped=True,
+            session_committed=False,
+        )
+        rules = {rule for rule, _ in res.problems}
+        assert "git-dirty" in rules
+        assert "fake-green" in rules
+        assert done_check.fakegreen_problems(str(repo), only_files={"tests/test_新增中文.py"})
 
 
 def test_dc02_dc03_kit_yaml_bom_indent_comment_and_env_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -273,7 +313,13 @@ def test_dc02_dc03_kit_yaml_bom_indent_comment_and_env_isolation(tmp_path: Path,
     st_cmt = tmp_path / "st_cmt"
     st_cmt.mkdir()
     (st_cmt / "kit.yaml").write_text(
-        "active_profile: default # comment\nprofiles: # user profiles\n  default: # target\n    done_check: block # strict\n",
+        'active_profile: default # comment\n'
+        'profiles: # user profiles\n'
+        '  default: # target\n'
+        '    description: "tag \\" # quoted" # trailing\n'
+        '    custom:\n'
+        '      done_check: "off"\n'
+        '    done_check: block # strict\n',
         encoding="utf-8",
     )
     assert done_check.mode_of({"OMNIKIT_STATE_DIR": str(st_cmt)}) == "block"
@@ -311,6 +357,13 @@ def test_d01_d02_breaker_casefold_project_and_explicit_unscoped() -> None:
             dispatch.enforce_review_circuit_breaker(
                 pol, hist, (), task="major-change", author_class="claude-opus", work_id=sentinel, project="OmniKit"
             )
+
+    # _DEFAULT_PROJ 大小寫變體與哨兵對齊，不歸零
+    default_pends = [
+        {"project": "_DEFAULT_PROJ", "role": "reviewer", "work_id": "demo", "brief_id": str(i)}
+        for i in range(3)
+    ]
+    assert dispatch.count_work_reviews(pol, pendings=default_pends, work_id="demo", project="_DEFAULT_PROJ") == 3
 
 
 def test_d05_read_log_bom_nondict_and_cp950_safe(tmp_path: Path) -> None:
@@ -407,17 +460,33 @@ def test_a01_a02_a03_accounts_fail_closed_and_bom_safe(tmp_path: Path) -> None:
                 "tos_ack": "2026-12-01",
                 "access_ends": "2026/11/01",
             },
+            "cl_list_scope": {
+                "driver": "claudeAgent",
+                "classes": ["claude-opus"],
+                "owner": "self",
+                "tos_ack": "2026-12-01",
+                "usage_scope": [],
+            },
         }
     }
+    t3["cl_list_scope"] = {"driver": "claudeAgent", "label": "L", "enabled": True, "auth_mode": None}
     rows = accounts.by_id(accounts.registry(t3, mine, terms, now=datetime(2026, 12, 4, tzinfo=UTC)))
     assert rows["cl_typo_scope"]["auto"][0] is False
     assert rows["cl_bad_date"]["auto"][0] is False
+    assert rows["cl_list_scope"]["auto"][0] is False
 
     ud = tmp_path / "userdata"
     ud.mkdir()
     (ud / "settings.json").write_bytes(b'\xef\xbb\xbf{"providerInstances":{"ag":{"driver":"antigravity"}}}')
     got = accounts.t3_instances(ud)
     assert isinstance(got, dict) and "ag" in got
+
+    (ud / "settings.json").write_text('{"providerInstances":{"demo":{"driver":"codex","config":{"env":["bad"]}}}}', encoding="utf-8")
+    got_nested = accounts.t3_instances(ud)
+    assert isinstance(got_nested, dict) and "demo" in got_nested
+
+    (ud / "usage-model-rates.json").write_text('{"document":{"provider/demo":{"successor_model":["bad"]}}}', encoding="utf-8")
+    assert accounts.rates_index(ud) == {}
 
     (ud / "settings.json").write_text("[]", encoding="utf-8")
     assert accounts.t3_instances(ud) is None
@@ -450,91 +519,101 @@ def test_p07_load_state_bom_and_corrupt_preserve_tos_banned(tmp_path: Path) -> N
     account_pool.set_paused(st_bad, "ag_other", True, "temp", now=t0)
     assert sp_bad.read_bytes() == raw_bad
 
+    # 結構損毀（如 accounts 為 list）也須標 _unreadable 不可覆寫
+    st_shape = tmp_path / "st_shape"
+    sp_shape = account_pool.state_path(st_shape)
+    sp_shape.parent.mkdir(parents=True)
+    raw_shape = b'{"accounts":[]}'
+    sp_shape.write_bytes(raw_shape)
+    assert account_pool.load_state(st_shape).get("_unreadable") is True
+    account_pool.set_paused(st_shape, "ag_other", True, "temp", now=t0)
+    assert sp_shape.read_bytes() == raw_shape
+
 
 # ---------- M-01..05：mem_gate.py ----------
 
 def test_m01_m02_m03_m04_m05_mem_gate_hardening(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake_temp = tmp_path / "sys_temp"
-    fake_temp.mkdir()
-    temp_roots = [mem_gate._norm_raw(fake_temp), mem_gate._norm_real(fake_temp)]
-    monkeypatch.setattr(mem_gate, "_temp_roots", lambda _env: temp_roots)
+    with _short_work_dir(tmp_path) as work:
+        fake_temp = work / "sys_temp"
+        fake_temp.mkdir()
+        temp_roots = [mem_gate._norm_raw(fake_temp), mem_gate._norm_real(fake_temp)]
+        monkeypatch.setattr(mem_gate, "_temp_roots", lambda _env: temp_roots)
 
-    home = tmp_path / "home"
-    state = home / ".omnikit"
-    proj = tmp_path / "workspace" / "OmniKit"
-    proj.mkdir(parents=True)
-    ge = _git_env()
-    subprocess.run(["git", "-C", str(proj), "init", "-q"], check=True, env=ge)
-    (proj / "a.txt").write_text("ok\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(proj), "add", "a.txt"], check=True, env=ge)
-    subprocess.run(["git", "-C", str(proj), "commit", "-q", "-m", "init"], check=True, env=ge)
+        home = work / "home"
+        state = home / ".omnikit"
+        proj = work / "workspace" / "OmniKit"
+        proj.mkdir(parents=True)
+        _git_run(proj, "init", "-q")
+        (proj / "a.txt").write_text("ok\n", encoding="utf-8")
+        _git_run(proj, "add", "a.txt")
+        _git_run(proj, "commit", "-q", "-m", "init")
 
-    # M-01：T3 亂數目錄名但分支含 review/blind 必擋；一般分支照常放行
-    t3_blind = home / ".t3" / "worktrees" / "OmniKit" / "t3-9f2ca280-1de50457"
-    t3_blind.parent.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "-C", str(proj), "worktree", "add", "-q", "-b", "t3/review-blind-audit", str(t3_blind)], check=True, env=ge)
-    t3_feat = home / ".t3" / "worktrees" / "OmniKit" / "t3-11223344-aabbccdd"
-    subprocess.run(["git", "-C", str(proj), "worktree", "add", "-q", "-b", "t3/feat-normal", str(t3_feat)], check=True, env=ge)
-    projects = [{"project_id": "OmniKit", "root": str(proj), "domain": "personal"}]
+        # M-01：T3 亂數目錄名但分支含 review/blind 必擋；一般分支照常放行
+        t3_blind = home / ".t3" / "worktrees" / "OmniKit" / "t3-9f2ca280-1de50457"
+        t3_blind.parent.mkdir(parents=True, exist_ok=True)
+        _git_run(proj, "worktree", "add", "-q", "-b", "t3/review-blind-audit", str(t3_blind))
+        t3_feat = home / ".t3" / "worktrees" / "OmniKit" / "t3-11223344-aabbccdd"
+        _git_run(proj, "worktree", "add", "-q", "-b", "t3/feat-normal", str(t3_feat))
+        projects = [{"project_id": "OmniKit", "root": str(proj), "domain": "personal"}]
 
-    ok_blind, r_blind, _ = mem_gate.should_inject({"cwd": str(t3_blind)}, env={}, state_dir=state, home=home, projects=projects)
-    assert ok_blind is False and r_blind.startswith("G6:blind_worktree_branch:")
+        ok_blind, r_blind, _ = mem_gate.should_inject({"cwd": str(t3_blind)}, env={}, state_dir=state, home=home, projects=projects)
+        assert ok_blind is False and r_blind.startswith("G6:blind_worktree_branch:")
 
-    ok_feat, r_feat, _ = mem_gate.should_inject({"cwd": str(t3_feat)}, env={}, state_dir=state, home=home, projects=projects)
-    assert ok_feat is True and r_feat == "G5:whitelisted_worktree"
+        ok_feat, r_feat, _ = mem_gate.should_inject({"cwd": str(t3_feat)}, env={}, state_dir=state, home=home, projects=projects)
+        assert ok_feat is True and r_feat == "G5:whitelisted_worktree"
 
-    # M-02：指向主 repo 的 blind-review junction 在 G4 之前即被 G6 擋下
-    blind_junc = home / ".t3" / "worktrees" / "OmniKit" / "blind-review"
-    try:
-        sync.make_dir_link(proj, blind_junc)
-        ok_j, r_j, _ = mem_gate.should_inject({"cwd": str(blind_junc)}, env={}, state_dir=state, home=home, projects=projects)
-        assert ok_j is False and r_j.startswith("G6:blind_worktree_token:")
-    finally:
-        if sync.is_link(blind_junc):
-            sync.remove_dir_link(blind_junc)
+        # M-02：指向主 repo 的 blind-review junction 在 G4 之前即被 G6 擋下
+        blind_junc = home / ".t3" / "worktrees" / "OmniKit" / "blind-review"
+        try:
+            sync.make_dir_link(proj, blind_junc)
+            ok_j, r_j, _ = mem_gate.should_inject({"cwd": str(blind_junc)}, env={}, state_dir=state, home=home, projects=projects)
+            assert ok_j is False and r_j.startswith("G6:blind_worktree_token:")
+        finally:
+            if sync.is_link(blind_junc):
+                sync.remove_dir_link(blind_junc)
 
-    # M-03：NOW.md 路徑含半形括號不截斷
-    app_a = tmp_path / "Work (2026)" / "AppA"
-    unrelated = tmp_path / "Work" / "UnrelatedProject"
-    app_a.mkdir(parents=True)
-    unrelated.mkdir(parents=True)
-    now_f = state / "status" / "AppA" / "NOW.md"
-    now_f.parent.mkdir(parents=True)
-    now_f.write_text(f"# AppA\n- 專案路徑：{app_a}\n", encoding="utf-8")
+        # M-03：NOW.md 路徑含半形括號不截斷
+        app_a = work / "Work (2026)" / "AppA"
+        unrelated = work / "Work" / "UnrelatedProject"
+        app_a.mkdir(parents=True)
+        unrelated.mkdir(parents=True)
+        now_f = state / "status" / "AppA" / "NOW.md"
+        now_f.parent.mkdir(parents=True)
+        now_f.write_text(f"# AppA\n- 專案路徑：{app_a}\n", encoding="utf-8")
 
-    ok_unrel, _, _ = mem_gate.should_inject({"cwd": str(unrelated)}, env={}, state_dir=state, home=home)
-    assert ok_unrel is False
-    ok_app, _, hit_app = mem_gate.should_inject({"cwd": str(app_a)}, env={}, state_dir=state, home=home)
-    assert ok_app is True and hit_app["project_id"] == "AppA"
+        ok_unrel, _, _ = mem_gate.should_inject({"cwd": str(unrelated)}, env={}, state_dir=state, home=home)
+        assert ok_unrel is False
+        ok_app, _, hit_app = mem_gate.should_inject({"cwd": str(app_a)}, env={}, state_dir=state, home=home)
+        assert ok_app is True and hit_app["project_id"] == "AppA"
 
-    # M-04：infer_domain 尊重傳入 env，不偷讀全域 os.environ
-    monkeypatch.delenv("OMNIKIT_DOMAIN_RULES", raising=False)
-    clean_proj = tmp_path / "CleanApp"
-    clean_proj.mkdir()
-    (state / "status" / "CleanApp").mkdir(parents=True)
-    (state / "status" / "CleanApp" / "NOW.md").write_text(f"# CleanApp\n- 專案路徑：{clean_proj}\n", encoding="utf-8")
-    ok_dom, _, hit_dom = mem_gate.should_inject(
-        {"cwd": str(clean_proj)},
-        env={"OMNIKIT_DOMAIN_RULES": "cleanapp=work"},
-        state_dir=state,
-        home=home,
-    )
-    assert ok_dom is True and hit_dom["domain"] == "work"
-
-    # M-05：T3CODE_HOME 底下的 scratch/ 必被 G3 攔截
-    custom_t3 = tmp_path / "custom_t3"
-    scratch_junc = custom_t3 / "scratch" / "blind-eval"
-    scratch_junc.parent.mkdir(parents=True)
-    try:
-        sync.make_dir_link(clean_proj, scratch_junc)
-        ok_sc, r_sc, _ = mem_gate.should_inject(
-            {"cwd": str(scratch_junc)},
-            env={"T3CODE_HOME": str(custom_t3)},
+        # M-04：infer_domain 尊重傳入 env，不偷讀全域 os.environ
+        monkeypatch.delenv("OMNIKIT_DOMAIN_RULES", raising=False)
+        clean_proj = work / "CleanApp"
+        clean_proj.mkdir()
+        (state / "status" / "CleanApp").mkdir(parents=True)
+        (state / "status" / "CleanApp" / "NOW.md").write_text(f"# CleanApp\n- 專案路徑：{clean_proj}\n", encoding="utf-8")
+        ok_dom, _, hit_dom = mem_gate.should_inject(
+            {"cwd": str(clean_proj)},
+            env={"OMNIKIT_DOMAIN_RULES": "cleanapp=work"},
             state_dir=state,
             home=home,
-            projects=[{"project_id": "CleanApp", "root": str(clean_proj), "domain": "personal"}],
         )
-        assert ok_sc is False and r_sc == "G3:isolated_root"
-    finally:
-        if sync.is_link(scratch_junc):
-            sync.remove_dir_link(scratch_junc)
+        assert ok_dom is True and hit_dom["domain"] == "work"
+
+        # M-05：T3CODE_HOME 底下的 scratch/ 必被 G3 攔截
+        custom_t3 = work / "custom_t3"
+        scratch_junc = custom_t3 / "scratch" / "blind-eval"
+        scratch_junc.parent.mkdir(parents=True)
+        try:
+            sync.make_dir_link(clean_proj, scratch_junc)
+            ok_sc, r_sc, _ = mem_gate.should_inject(
+                {"cwd": str(scratch_junc)},
+                env={"T3CODE_HOME": str(custom_t3)},
+                state_dir=state,
+                home=home,
+                projects=[{"project_id": "CleanApp", "root": str(clean_proj), "domain": "personal"}],
+            )
+            assert ok_sc is False and r_sc == "G3:isolated_root"
+        finally:
+            if sync.is_link(scratch_junc):
+                sync.remove_dir_link(scratch_junc)

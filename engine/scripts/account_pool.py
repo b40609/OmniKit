@@ -423,6 +423,9 @@ def load_state(state):
             return {**_empty_state(), "_unreadable": True}
     if not isinstance(doc, dict):
         return {**_empty_state(), "_unreadable": True}
+    for key in ("accounts", "sticky", "alerts_sent"):
+        if key in doc and not isinstance(doc[key], dict):
+            return {**_empty_state(), "_unreadable": True}
     out = _empty_state()
     out.update({k: doc[k] for k in ("schema_version", "updated_at", "accounts", "sticky", "alerts_sent") if k in doc})
     if not isinstance(out["accounts"], dict):

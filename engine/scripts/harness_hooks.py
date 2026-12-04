@@ -92,9 +92,12 @@ NESTED = re.compile(
 SKIP_VAR = re.compile(r"(?i)(?:\bexport\s+|\$env:|\bset\s+)(HUSKY|SKIP|PREK_SKIP|PRE_COMMIT_ALLOW_NO_CONFIG)\s*=\s*[\"']?([^\s\"';]*)")
 GIT_CONFIG_ENV = re.compile(r"(?i)\bGIT_CONFIG_(?:KEY_\d+|PARAMETERS)\s*=\s*[\"']?[^\"'\s]*core\.hookspath")
 OWN_HOOK_DIRS = (".githooks", ".husky")  # repo 自己的 hook 目錄（install.ps1 設的就是 .githooks），不算繞過
+# 僅列必填下一個獨立參數值的 git commit 旗標；選填旗標如 -u/--untracked-files/-S 絕不可列入以免吃掉下一個旗標
 COMMIT_VALUE_FLAGS = {"-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message",
                       "--fixup", "--squash", "--author", "--date", "-t", "--template", "--trailer",
-                      "--cleanup", "-u", "--untracked-files", "--pathspec-from-file"}
+                      "--cleanup", "--pathspec-from-file"}
+_COMMIT_SHORT_INLINE_VALUE = frozenset("mFCctuS")  # 單短橫線裡遇這些旗標時，同 token 後續字元屬 inline 參數值
+_COMMIT_SHORT_REQUIRED_NEXT = frozenset("mFCct")   # 僅當位於短旗標串最末字元時，才會消費下一個獨立 token 當參數值
 
 
 def _split_shell_segments(cmd: str) -> list[str]:
@@ -258,8 +261,26 @@ def _is_no_verify(tok: str) -> bool:
     return len(tok) >= len("--no-veri") and "--no-verify".startswith(tok)
 
 
+def _scan_commit_short_flag(tok: str) -> tuple[bool, bool]:
+    """掃描單短橫線旗標串（如 -anm、-Fnotes、-au）：回傳 (是否含 -n, 是否必填消費下一個獨立 token)。"""
+    if not (len(tok) >= 2 and tok[0] == "-" and tok[1] != "-"):
+        return False, False
+    for idx in range(1, len(tok)):
+        ch = tok[idx]
+        if ch == "n":
+            return True, False
+        if ch in _COMMIT_SHORT_INLINE_VALUE:
+            # 若後面還有字元（如 -Fnotes、-m"note"、-uno），其餘為 inline 值，不當旗標也不吃下一個 token
+            if idx + 1 < len(tok):
+                return False, False
+            return False, (ch in _COMMIT_SHORT_REQUIRED_NEXT)
+        if not ch.isalpha():
+            return False, False
+    return False, False
+
+
 def _iter_commit_flags(rest: list[str]):
-    """走訪 commit 子指令的旗標 token，跳過 -- 之後的路徑與 -m/-F 等帶值旗標的參數值，避免把 commit message 誤當旗標。"""
+    """走訪 commit 子指令的旗標 token，僅跳過 -- 之後的路徑與必填值旗標之參數值，絕不吃掉選填旗標後的獨立旗標。"""
     i = 0
     while i < len(rest):
         t = rest[i]
@@ -269,8 +290,8 @@ def _iter_commit_flags(rest: list[str]):
         if t in COMMIT_VALUE_FLAGS:
             i += 2
             continue
-        # 合併短旗標如 -am <msg>、-aF <file>：末尾為帶值短旗標時跳過下一個參數值
-        if re.fullmatch(r"-[A-Za-z]+", t) and t[-1] in ("m", "F", "C", "c", "t", "u"):
+        _, consumes_next = _scan_commit_short_flag(t)
+        if consumes_next:
             i += 2
             continue
         i += 1
@@ -313,7 +334,8 @@ def bypass_reason(cmd: str, _depth: int = 0):
             return f"git {sub} --no-verify 會跳過 pre-commit／pre-push 門禁"
         if sub == "commit":
             for t in flag_iter:
-                if re.fullmatch(r"-[A-Za-z]+", t) and "n" in t[1:t.find("m") if "m" in t else len(t)]:
+                has_n, _ = _scan_commit_short_flag(t)
+                if has_n:
                     return "git commit -n（--no-verify 的短寫）會跳過 pre-commit 門禁"
         for e in env:
             k, _, v = e.partition("=")
@@ -333,15 +355,30 @@ SECRET_NAME = re.compile(
     r"|\.credentials\.json|auth\.json|(?:oauth[-_]?)?tokens?\.json|\.npmrc|\.pypirc|service[-_]account[\w.-]*\.json)$")
 # 依位置判斷的機密：T3 的帳號快取（OmniKit 自己的 account_pool 要讀它取 usageLimits，見 OWN_READERS）
 SECRET_DIR = re.compile(r"(?i)(?:^|[/\\])\.t3[/\\]caches[/\\][^/\\]+\.json$")
-# 這些 OmniKit 程式自己會讀 ~/.t3/caches，只有真的在執行它們時才豁免（不可被註解或參數夾帶繞過）
-OWN_READER_FILE = re.compile(r"(?i)^(?:.*[/\\])?account_pool\.py$")
+# 這些 OmniKit 程式自己會讀 ~/.t3/caches，只有真的在執行本倉 engine/scripts/account_pool.py 時才豁免（不可被註解、參數或外部同名檔繞過）
+OWN_READER_REL = re.compile(r"(?i)^(?:.*[/\\])?engine[/\\]scripts[/\\]account_pool\.py$")
+_OWN_ACCOUNT_POOL_PATH = (Path(__file__).resolve().parent / "account_pool.py").resolve()
 _UV_RUN_VALUE_FLAGS = {"--with", "--with-editable", "--with-requirements", "--python", "-p",
-                       "--directory", "--project", "--env-file", "--from", "--index-url"}
+                       "--directory", "--project", "--env-file", "--from", "--index-url",
+                       "--extra-index-url", "--find-links", "--cache-dir", "--config-file",
+                       "--python-preference", "--link-mode", "--color"}
 _PY_VALUE_FLAGS = {"-X", "-W"}
 
 
+def _is_trusted_account_pool(target: str) -> bool:
+    raw = str(target or "").strip().strip("\"'")
+    if not raw:
+        return False
+    if OWN_READER_REL.fullmatch(raw):
+        return True
+    try:
+        return Path(raw).resolve() == _OWN_ACCOUNT_POOL_PATH
+    except OSError:
+        return False
+
+
 def _is_own_reader_command(toks: list[str]) -> bool:
-    """檢查這段指令實際執行的主程式是否為 OmniKit 的 account_pool.py（防 # 註解或 cat 參數夾帶繞過）。"""
+    """檢查這段指令實際執行的主程式是否為 OmniKit 的 account_pool.py（防 # 註解、cat 參數或外部同名檔繞過）。"""
     t = list(toks)
     while t:
         if ENV_ASSIGN.fullmatch(t[0]) or t[0].lower() in WRAPPERS:
@@ -378,8 +415,8 @@ def _is_own_reader_command(toks: list[str]) -> bool:
                 i += 1
                 break
             i += 2 if t[i] in _PY_VALUE_FLAGS else 1
-        return i < len(t) and bool(OWN_READER_FILE.fullmatch(t[i]))
-    return bool(OWN_READER_FILE.fullmatch(t[0]))
+        return i < len(t) and _is_trusted_account_pool(t[i])
+    return _is_trusted_account_pool(t[0])
 # glob 展開前的樣式（cat .env*、cat .en[v]）：拿來對這些常見機密檔名比對
 GLOB_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "server.pem", "server.key", ".npmrc", ".netrc")
 READ_VERBS = {"cat", "type", "get-content", "gc", "head", "tail", "less", "more", "bat", "batcat", "sed", "awk", "grep",
