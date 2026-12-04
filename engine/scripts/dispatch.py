@@ -66,7 +66,9 @@ from pathlib import Path
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import file_lock
 import profiles  # noqa: E402  同一個資料夾：這台選的 profile 與它的資料夾
+from fsretry import retry
 
 # ultra（2026-11-30）：GPT（codex）的最高檔，含自動拆子代理；max、ultra 都不當任何路由預設，只在使用者明確指定時用
 THINKING = ["low", "medium", "high", "xhigh", "max", "ultra"]
@@ -2403,11 +2405,6 @@ def capture(state, payload, now=None, target_dir=None):
     limits = payload.get("rate_limits") if isinstance(payload, dict) else None
     if not isinstance(limits, dict) or not limits:
         return None
-    path = usage_path(state)
-    try:
-        doc = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
-    except ValueError:
-        doc = {}
     snap = {k: limits[k] for k in ("five_hour", "seven_day") if isinstance(limits.get(k), dict)}
     if not snap:
         return None
@@ -2415,13 +2412,21 @@ def capture(state, payload, now=None, target_dir=None):
     snap["model"] = ((payload.get("model") or {}).get("id") if isinstance(payload.get("model"), dict) else None)
     key = config_dir(target_dir)
     norm_k = os.path.normcase(key)
-    for old in [k for k in doc if k != key and os.path.normcase(str(Path(k))) == norm_k]:
-        doc.pop(old, None)
-    doc[key] = snap
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    base = Path(state)
+    path = usage_path(base)
+    with file_lock.reentrant_file_lock(base / "locks" / "claude-usage.lock"):
+        doc = {}
+        if path.is_file():
+            try:
+                parsed = json.loads(retry(path.read_bytes).decode("utf-8-sig"))
+                if isinstance(parsed, dict):
+                    doc = parsed
+            except (OSError, ValueError):
+                doc = {}
+        for old in [k for k in doc if k != key and os.path.normcase(str(Path(k))) == norm_k]:
+            doc.pop(old, None)
+        doc[key] = snap
+        file_lock.atomic_write_text(path, json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
     return snap
 
 

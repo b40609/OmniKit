@@ -38,8 +38,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import threading
-import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -48,6 +46,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import edition  # noqa: E402
+import file_lock
 import homes  # noqa: E402
 import profiles  # noqa: E402
 import statedir  # noqa: E402
@@ -195,75 +194,12 @@ def applied_path(state: Path | None = None) -> Path:
     return base / "state" / "applied.json"
 
 
-def _kit_lock_held() -> dict[str, int]:
-    """回傳全行程共用的同執行緒鎖計數表（跨 `import kit` 與 `engine.scripts.kit` 雙載入路徑皆共用同一份）。"""
-    tl = getattr(sys, "_omnikit_kit_lock_local", None)
-    if tl is None:
-        tl = threading.local()
-        setattr(sys, "_omnikit_kit_lock_local", tl)
-    held = getattr(tl, "held", None)
-    if held is None:
-        held = {}
-        tl.held = held
-    return held
-
-
 @contextlib.contextmanager
 def kit_lock(state: Path | None = None):
     """跨行程與跨執行緒排他鎖；同一執行緒內具備可重入保護，防止 resolve_drift -> profiles.apply -> sync_profile_choice 自死結（修 PR #12 P1-B）。"""
     base = state if state is not None else statedir.state_dir()
-    lock_file = base / "locks" / "kit.lock"
-    key = os.path.normcase(os.path.abspath(str(lock_file)))
-    held = _kit_lock_held()
-    if held.get(key, 0) > 0:
-        held[key] += 1
-        try:
-            yield
-        finally:
-            held[key] -= 1
-            if held[key] <= 0:
-                held.pop(key, None)
-        return
-
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    if not lock_file.is_file() or lock_file.stat().st_size == 0:
-        lock_file.write_bytes(b"0")
-    f = open(lock_file, "r+b")
-    try:
-        f.seek(0)
-        if os.name == "nt":
-            import msvcrt
-
-            for _ in range(100):
-                try:
-                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    time.sleep(0.05)
-            else:
-                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-            held[key] = 1
-            try:
-                yield
-            finally:
-                held.pop(key, None)
-                try:
-                    f.seek(0)
-                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-        else:
-            import fcntl
-
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            held[key] = 1
-            try:
-                yield
-            finally:
-                held.pop(key, None)
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-    finally:
-        f.close()
+    with file_lock.reentrant_file_lock(base / "locks" / "kit.lock"):
+        yield
 
 
 def _atomic_write_bytes(path: Path, data: bytes) -> bool:
@@ -478,7 +414,7 @@ def sync_profile_choice(state: Path, profile_name: str) -> None:
     patch(
         state,
         active_profile=profile_name,
-        onboarding_completed=(profile_name != "default") or load(state).get("onboarding_completed", False),
+        onboarding_completed=True if profile_name != "default" else None,
     )
 
 
@@ -577,6 +513,13 @@ def record_applied_snapshot(
     return updated
 
 
+def _is_snoozed(snoozed: Any, key: str, today_iso: str) -> bool:
+    if not isinstance(snoozed, dict):
+        return False
+    until = snoozed.get(key)
+    return isinstance(until, str) and bool(until) and until > today_iso
+
+
 def detect_drift(state: Path | None = None, home: Path | None = None, *, today: str | None = None) -> list[dict[str, Any]]:
     """三方比對偵測外部手改漂移（背景 sync 遇有漂移的項目應略過覆寫）。"""
     base = state if state is not None else statedir.state_dir()
@@ -584,14 +527,14 @@ def detect_drift(state: Path | None = None, home: Path | None = None, *, today: 
     today_iso = today or datetime.now().date().isoformat()
     kdoc = load(base)
     app = load_applied(base)
-    snoozed = app.get("snoozed") or {}
+    snoozed = app.get("snoozed")
     drifts: list[dict[str, Any]] = []
 
     # 1. 檢查 profile.json 與 kit.yaml 是否被外部改到不一致
     pfile_choice = profiles.chosen(base)
     if kdoc.get("_exists") and pfile_choice and pfile_choice != kdoc.get("active_profile"):
         did = "profile:active"
-        if snoozed.get(did, "") <= today_iso:
+        if not _is_snoozed(snoozed, did, today_iso):
             drifts.append({
                 "id": did,
                 "kind": "profile",
@@ -608,7 +551,7 @@ def detect_drift(state: Path | None = None, home: Path | None = None, *, today: 
             continue
         cur_hash = _block_hash(path)
         if cur_hash is not None and cur_hash != prev_hash:
-            if snoozed.get(key, "") <= today_iso:
+            if not _is_snoozed(snoozed, key, today_iso):
                 detail = "受管區塊已被移除" if cur_hash == "MISSING_BLOCK" else "受管區塊內容被外部手動修改"
                 drifts.append({
                     "id": key,
@@ -1571,7 +1514,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[提示] {w}", file=sys.stderr)
         return 0
     if args.cmd == "show":
-        cat = build_workbench_catalog(state, ROOT / "data")
+        cat = build_workbench_catalog(state, repo_root / "data")
         if args.json:
             print(json.dumps(cat, ensure_ascii=False, indent=2))
         else:
@@ -1585,7 +1528,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "check":
         drifts = detect_drift(state)
-        cat = build_workbench_catalog(state, ROOT / "data")
+        cat = build_workbench_catalog(state, repo_root / "data")
         payload = {"ok": len(drifts) == 0, "drifts": drifts, "budget": cat["budget"]}
         if args.json:
             print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1602,7 +1545,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "toggle":
-        res = apply_tool_toggle(args.tool_id, args.tier, state=state, repo_root=ROOT)
+        res = apply_tool_toggle(args.tool_id, args.tier, state=state, repo_root=repo_root)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -1616,7 +1559,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "drift":
         if args.resolve and args.action:
-            res = resolve_drift(args.resolve, args.action, state=state, repo_root=ROOT)
+            res = resolve_drift(args.resolve, args.action, state=state, repo_root=repo_root)
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
             else:
