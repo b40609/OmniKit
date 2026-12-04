@@ -1709,15 +1709,17 @@ def _deskcat_agy_quota(acc):
 
 
 def effective_agy_quota(acc, iid, home=None, *, shared=None):
-    """一個 Antigravity 帳號實際採用的額度：pool-state 的 agy /usage 結果與 T3 快取，取查詢時間較新的那份。
-    兩份都沒有數字時回傳 pool-state 那份（可能帶刷新失敗的原因），再沒有就 None。"""
+    """一個 Antigravity 帳號實際採用的額度：DeskCat 有實際桶別數字時優先採用；
+    DeskCat 沒有條目或條目無有效窗口（windows=[]）時，退回本機來源（pool-state 的 agy /usage 與 T3 快取取查詢時間較新者）。
+    兩邊都沒有數字時，回傳本機 pool-state 那份（可能帶刷新失敗原因）或 DeskCat 空條目，再沒有就 None。"""
     shared = deskcat_agy_snapshot(home) if shared is None else shared
-    if iid in shared:
-        return _deskcat_agy_quota(shared[iid])
+    dc_quota = _deskcat_agy_quota(shared[iid]) if iid in shared else None
+    if dc_quota and dc_quota.get("buckets"):
+        return dc_quota
     own = acc.get("quota") if isinstance(acc, dict) and isinstance(acc.get("quota"), dict) else None
     cands = [q for q in (own, t3_agy_quota(iid, home)) if q and q.get("buckets")]
     if not cands:
-        return own
+        return own if own is not None else dc_quota
     floor = parse_ts(0)
     return max(cands, key=lambda q: parse_ts(q.get("fetched_at")) or floor)
 
