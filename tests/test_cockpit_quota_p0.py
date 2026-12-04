@@ -374,3 +374,51 @@ def test_t3_rejection_and_cache_come_from_same_t3_root(tmp_path: Path, monkeypat
     use_home(iso_home, frozen=host)
     _agy_rejection_db(iso_home / ".t3", iid, (REJECTED_AT, RESET_AT))
     assert verdict("c")[0] is True
+
+
+def _agy_usage_output(gemini_5h: float, gemini_weekly: float) -> str:
+    buckets = [{"id": "gemini-5h", "window": "5h", "remaining_fraction": gemini_5h},
+               {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": gemini_weekly}]
+    return json.dumps({"conversation_id": "c", "status": "SUCCESS", "response": "ok",
+                       "command": {"name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": buckets}]}}})
+
+
+def test_t3_rejection_superseded_by_any_newer_quota_source(tmp_path: Path):
+    """Lens 3 P-01：較新的觀測不只來自 T3 快取，也可能是 pool-state 的 agy /usage 或 DeskCat；
+    推翻與派工判斷看同一份 effective_agy_quota。刷新失敗（stale）或 DeskCat 標 stale 的觀測不能拿來解除。"""
+    now = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
+    iid = "ag_fixture"
+
+    def blocked(home: Path) -> bool:
+        doc = account_pool.load_dispatch_state(home / ".omnikit", home=home, now=now)
+        return account_pool.is_blocked(doc, iid, driver="antigravity", model="gemini-4-neon", now=now)[0]
+
+    # agy /usage 在拒絕之後查過、兩窗都有剩 → 解除；之後刷新失敗變 stale → 照舊擋
+    home = tmp_path / "usage"
+    _agy_rejection_db(home / ".t3", iid, (REJECTED_AT, RESET_AT))
+    assert blocked(home)
+    account_pool.refresh_agy_usage(home / ".omnikit", iid, now=datetime(2026, 12, 4, 6, 0, tzinfo=UTC),
+                                   runner=lambda: _agy_usage_output(0.95, 0.9))
+    assert not blocked(home)
+    account_pool.refresh_agy_usage(home / ".omnikit", iid, now=datetime(2026, 12, 4, 7, 0, tzinfo=UTC),
+                                   runner=lambda: json.dumps({"status": "FAILED", "response": "boom"}))
+    assert blocked(home)
+
+    # DeskCat 有這個實例就以它為準：新鮮且兩窗有剩 → 解除；標 stale → 照舊擋（T3 快取再滿也一樣）
+    home = tmp_path / "deskcat"
+    _agy_rejection_db(home / ".t3", iid, (REJECTED_AT, RESET_AT))
+    _agy_cache(home / ".t3", iid, FRESH, (0, 0))
+    quota_file = home / ".config" / "t3-deskcat" / "quota_v1.json"
+    quota_file.parent.mkdir(parents=True)
+
+    def deskcat(stale: bool) -> None:
+        windows = [{"family": "gemini", "span": "5h", "remainingPercent": 90},
+                   {"family": "gemini", "span": "weekly", "remainingPercent": 80}]
+        acc = {"provider": "antigravity", "accountId": f"ag:{iid}", "bindings": {"t3InstanceId": iid},
+               "updatedAt": FRESH, "stale": stale, "windows": windows}
+        quota_file.write_text(json.dumps({"schemaVersion": 1, "accounts": [acc]}), encoding="utf-8")
+
+    deskcat(stale=False)
+    assert not blocked(home)
+    deskcat(stale=True)
+    assert blocked(home)

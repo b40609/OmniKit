@@ -654,16 +654,21 @@ def load_dispatch_state(state, *, home=None, now=None):
     """
     now_dt = utc_now(now)
     fresh = {}
+    shared = []
 
     def superseded(iid, bucket, at):
-        """T3 在這次拒絕之後重新查過額度，而且這個桶的 5 小時與每週視窗都還有剩：舊拒絕已過時，不再投影成冷卻。
+        """這次拒絕之後又有一份額度觀測，而且這個桶的 5 小時與每週視窗都還有剩：舊拒絕已過時，不再投影成冷卻。
         2026-12-04 實例：12-03 的拒絕寫著重置在 12-10，把實例擋了 6 天；但 12-04 的快取兩個視窗都滿，實際也跑得動。
-        查詢時間早於拒絕、晚於現在、缺任一視窗或任一視窗見底，都照舊擋。"""
+        觀測取派工判斷用的同一份 effective_agy_quota（DeskCat 優先，否則 agy /usage 與 T3 快取取較新者），
+        時間看 fetched_at（資料本身的觀測時間；刷新失敗只更新 checked_at）。觀測早於拒絕、晚於現在、
+        標了 stale 或 error、缺任一視窗或任一視窗見底，都照舊擋。"""
         if iid not in fresh:
-            fresh[iid] = t3_agy_quota(iid, home)
+            if not shared:
+                shared.append(deskcat_agy_snapshot(home=home))
+            fresh[iid] = effective_agy_quota(doc["accounts"].get(iid), iid, home, shared=shared[0])
         q = fresh[iid] or {}
-        checked = parse_ts(q.get("checked_at"))
-        if not checked or checked <= at or checked > now_dt:
+        seen = parse_ts(q.get("fetched_at"))
+        if q.get("stale") or q.get("error") or not seen or seen <= at or seen > now_dt:
             return False
         for key in (("gemini", "3p") if bucket == "default" else (bucket,)):
             ent = (q.get("buckets") or {}).get(key) or {}
