@@ -399,9 +399,24 @@ def _is_trusted_account_pool(target: str, cwd: str | None = None) -> bool:
         return False
 
 
+def _resolve_eff_dir(base_cwd: str | None, dir_arg: str) -> str | None:
+    raw = str(dir_arg or "").strip().strip("\"'")
+    if not raw:
+        return None
+    try:
+        p = Path(raw)
+        if not p.is_absolute():
+            base = Path(base_cwd) if base_cwd else Path.cwd()
+            p = base / p
+        return str(p)
+    except OSError:
+        return None
+
+
 def _is_own_reader_command(toks: list[str], cwd: str | None = None) -> bool:
-    """檢查這段指令實際執行的主程式是否為 OmniKit 本倉的 account_pool.py（防 # 註解、cat 參數或倉外同名檔繞過）。"""
+    """檢查這段指令實際執行的主程式是否為 OmniKit 本倉的 account_pool.py（防 # 註解、cat 參數、--directory 切換或倉外同名檔繞過）。"""
     t = list(toks)
+    eff_cwd = cwd
     while t:
         if ENV_ASSIGN.fullmatch(t[0]) or t[0].lower() in WRAPPERS:
             t.pop(0)
@@ -413,17 +428,36 @@ def _is_own_reader_command(toks: list[str], cwd: str | None = None) -> bool:
         return False
     exe = re.split(r"[/\\]", t[0])[-1].lower().removesuffix(".exe")
     if exe == "uv":
-        i = 1
-        while i < len(t) and t[i].startswith("-"):
-            i += 2 if t[i] in _UV_RUN_VALUE_FLAGS else 1
-        if i >= len(t) or t[i] != "run":
+        def _scan_uv_flags(start: int, *, allow_double_dash: bool) -> int | None:
+            nonlocal eff_cwd
+            idx = start
+            while idx < len(t) and t[idx].startswith("-"):
+                tok = t[idx]
+                if allow_double_dash and tok == "--":
+                    return idx + 1
+                if tok == "--directory":
+                    if idx + 1 >= len(t):
+                        return None
+                    eff_cwd = _resolve_eff_dir(eff_cwd, t[idx + 1])
+                    if eff_cwd is None:
+                        return None
+                    idx += 2
+                    continue
+                if tok.startswith("--directory="):
+                    eff_cwd = _resolve_eff_dir(eff_cwd, tok.split("=", 1)[1])
+                    if eff_cwd is None:
+                        return None
+                    idx += 1
+                    continue
+                idx += 2 if tok in _UV_RUN_VALUE_FLAGS else 1
+            return idx
+
+        i = _scan_uv_flags(1, allow_double_dash=False)
+        if i is None or i >= len(t) or t[i] != "run":
             return False
-        i += 1
-        while i < len(t) and t[i].startswith("-"):
-            if t[i] == "--":
-                i += 1
-                break
-            i += 2 if t[i] in _UV_RUN_VALUE_FLAGS else 1
+        i = _scan_uv_flags(i + 1, allow_double_dash=True)
+        if i is None:
+            return False
         t = t[i:]
         if not t:
             return False
@@ -437,8 +471,8 @@ def _is_own_reader_command(toks: list[str], cwd: str | None = None) -> bool:
                 i += 1
                 break
             i += 2 if t[i] in _PY_VALUE_FLAGS else 1
-        return i < len(t) and _is_trusted_account_pool(t[i], cwd=cwd)
-    return _is_trusted_account_pool(t[0], cwd=cwd)
+        return i < len(t) and _is_trusted_account_pool(t[i], cwd=eff_cwd)
+    return _is_trusted_account_pool(t[0], cwd=eff_cwd)
 # glob 展開前的樣式（cat .env*、cat .en[v]）：拿來對這些常見機密檔名比對
 GLOB_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "server.pem", "server.key", ".npmrc", ".netrc")
 READ_VERBS = {"cat", "type", "get-content", "gc", "head", "tail", "less", "more", "bat", "batcat", "sed", "awk", "grep",

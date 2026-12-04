@@ -223,6 +223,25 @@ def test_hh03_legitimate_account_pool_reader_allowed(cmd: str) -> None:
     assert res is None
 
 
+def test_hh03_uv_directory_updates_relative_script_cwd(tmp_path: Path) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    rel = "engine/scripts/account_pool.py"
+    for form in (
+        ["uv", "run", "--directory", str(ROOT), "python", rel],
+        ["uv", "--directory", str(ROOT), "run", "python", rel],
+        ["uv", "run", f"--directory={ROOT}", "python", rel],
+    ):
+        assert harness_hooks._is_own_reader_command(form, cwd=str(outside)) is True
+    # 反方向：在 repo 內透過 --directory 指向倉外，絕不可誤信
+    assert harness_hooks._is_own_reader_command(
+        ["uv", "run", "--directory", str(outside), "python", rel],
+        cwd=str(ROOT),
+    ) is False
+    # 缺值或空值 fail-closed
+    assert harness_hooks._is_own_reader_command(["uv", "run", "--directory="], cwd=str(ROOT)) is False
+
+
 # ---------- CC-01..02, DC-05, HH-04：BOM stdin 與 claim_check 箭頭 ----------
 
 def test_cc01_arrow_in_prose_still_blocks_unverified_claims() -> None:
