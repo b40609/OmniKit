@@ -58,24 +58,41 @@ def t3_home():
 
 
 def t3_instances(home=None):
-    """T3 settings.json 的 providerInstances。讀不到回 None（這台沒有 T3）。"""
+    """T3 settings.json 的 providerInstances。讀不到或頂層非物件回 None（這台沒有 T3）。"""
     path = Path(home or t3_home()) / "settings.json"
     try:
-        raw = json.loads(path.read_text(encoding="utf-8")).get("providerInstances") or {}
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    raw = doc.get("providerInstances")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
         return None
     out = {}
     for iid, spec in raw.items():
-        spec = spec or {}
-        cfg = spec.get("config") or {}
-        auth = cfg.get("authMethod") or (cfg.get("auth") or {}).get("authMethod")
-        env_keys = set((cfg.get("env") or {}).keys()) | set((spec.get("env") or {}).keys())  # 只看有沒有這個名字，不讀值
-        if not auth and spec.get("driver") == "claudeAgent" and {"ANTHROPIC_API_KEY"} & env_keys:
+        spec = spec if isinstance(spec, dict) else {}
+        cfg = spec.get("config") if isinstance(spec.get("config"), dict) else {}
+        cfg_auth = cfg.get("auth") if isinstance(cfg.get("auth"), dict) else {}
+        cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
+        spec_env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
+        raw_auth = cfg.get("authMethod")
+        if not isinstance(raw_auth, str) or not raw_auth.strip():
+            raw_auth = cfg_auth.get("authMethod")
+        auth = raw_auth.strip() if isinstance(raw_auth, str) and raw_auth.strip() else None
+        env_keys = set(cfg_env.keys()) | set(spec_env.keys())  # 只看有沒有這個名字，不讀值
+        drv = spec.get("driver") if isinstance(spec.get("driver"), str) else None
+        if not auth and drv == "claudeAgent" and {"ANTHROPIC_API_KEY"} & env_keys:
             auth = "api-key"
-        if not auth and spec.get("driver") == "codex" and {"OPENAI_API_KEY", "CODEX_API_KEY"} & env_keys:
+        if not auth and drv == "codex" and {"OPENAI_API_KEY", "CODEX_API_KEY"} & env_keys:
             auth = "api-key"
-        out[iid] = {"driver": spec.get("driver"), "label": spec.get("displayName") or iid,
-                    "enabled": spec.get("enabled", True), "auth_mode": auth,
+        disp = spec.get("displayName")
+        label = disp if isinstance(disp, str) and disp else iid
+        enabled = spec.get("enabled") if isinstance(spec.get("enabled"), bool) else True
+        out[iid] = {"driver": drv, "label": label,
+                    "enabled": enabled, "auth_mode": auth,
                     "home_path": cfg.get("homePath") if isinstance(cfg.get("homePath"), str) else None}
     return out
 
@@ -93,16 +110,24 @@ def rates_index(home=None):
     """單價表 → {模型名: [(來源鍵, successor, deprecation_date)]}；只留有 successor 或下架日的。"""
     path = Path(home or t3_home()) / "usage-model-rates.json"
     try:
-        doc = json.loads(path.read_text(encoding="utf-8")).get("document") or {}
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        doc = parsed.get("document") if isinstance(parsed, dict) else None
     except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
         return None
     idx = {}
     for key, v in doc.items():
-        if not isinstance(v, dict) or not (v.get("successor_model") or v.get("deprecation_date")):
+        if not isinstance(v, dict):
+            continue
+        raw_succ = v.get("successor_model")
+        succ = (raw_succ.rsplit("/", 1)[-1] or None) if isinstance(raw_succ, str) else None
+        raw_dep = v.get("deprecation_date")
+        dep = raw_dep if isinstance(raw_dep, str) and raw_dep.strip() else None
+        if not (succ or dep):
             continue
         name = key.rsplit("/", 1)[-1].lower()
-        succ = (v.get("successor_model") or "").rsplit("/", 1)[-1] or None
-        idx.setdefault(name, []).append((key, succ, v.get("deprecation_date")))
+        idx.setdefault(name, []).append((key, succ, dep))
     return idx
 
 
@@ -112,7 +137,8 @@ def matrix_path(state):
 
 def load_matrix(state):
     try:
-        return json.loads(matrix_path(state).read_text(encoding="utf-8"))
+        parsed = json.loads(matrix_path(state).read_text(encoding="utf-8-sig"))
+        return parsed if isinstance(parsed, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -120,8 +146,13 @@ def load_matrix(state):
 # ---------- 名冊與規約 ----------
 
 def terms_row(terms, driver, auth):
+    if auth is not None and not isinstance(auth, str):
+        auth = None
     auth = auth or (terms.get("default_auth") or {}).get(driver)
-    row = ((terms.get("terms") or {}).get(driver) or {}).get(auth)
+    if not isinstance(auth, str):
+        auth = None
+    drv_terms = (terms.get("terms") or {}).get(driver)
+    row = drv_terms.get(auth) if isinstance(drv_terms, dict) and auth is not None else None
     if not row:
         return auth, {"verdict": "unknown", "auto_dispatch": "needs_ack", "auto_select": "needs_ack",
                       "quote": "規約表沒有這種登入方式，當成要知情同意"}
@@ -204,7 +235,10 @@ def registry(t3, mine, terms, now=None):
         if driver not in ("antigravity", "claudeAgent", "codex"):
             continue  # T3 其他 driver（cursor、grok 等）OmniKit 目前不派
         auth, term = terms_row(terms, driver, spec.get("auth_mode") or (live or {}).get("auth_mode"))
-        scope = spec.get("usage_scope") or ("auto_dispatch" if spec.get("classes") else "manual_only")
+        if "usage_scope" in spec and spec["usage_scope"] is not None:
+            scope = spec["usage_scope"]
+        else:
+            scope = "auto_dispatch" if spec.get("classes") else "manual_only"
         live_has_hp = isinstance(live, dict) and "home_path" in live
         hpath = live.get("home_path") if live_has_hp and isinstance(live.get("home_path"), str) else None
         r = {"id": iid, "driver": driver, "label": (live or {}).get("label") or spec.get("account") or iid,
@@ -241,10 +275,15 @@ def registry(t3, mine, terms, now=None):
 
 def can_auto(row, what="auto_dispatch", now=None):
     """這個實例能不能讓 agent 自動用：回 (True/False, 原因)。what：auto_dispatch 或 auto_select。
-    profile 寫了 access_ends、而且已經過了，就不再自動派也不再推薦。"""
+    profile 寫了 access_ends、而且已經過了或格式不合法，或 usage_scope 不在合法列舉內，一律 fail-closed 拒用。"""
     if row["usage_scope"] == "manual_only":
         return False, "只給手動（manual_only）"
+    if row["usage_scope"] not in SCOPES:
+        return False, f"usage_scope 不合法（{row['usage_scope']!r}）；須為 {list(SCOPES)} 之一"
+    raw_end = row.get("access_ends")
     end = access_end(row)
+    if raw_end is not None and str(raw_end).strip() != "" and end is None:
+        return False, f"access_ends 格式不合法（{raw_end!r}），無法確認到期時間，拒用"
     if end is not None and end <= (now or datetime.now(timezone.utc)):
         return False, f"訂閱已到期（access_ends {end.isoformat()}）"
     if row["enabled"] is False:

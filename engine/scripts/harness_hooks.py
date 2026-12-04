@@ -78,28 +78,166 @@ def record_tripwire(rule: str, session_id: str, agy: bool = False, env=None) -> 
 
 # ---------- 1. 防繞過 ----------
 
-QUOTED = re.compile(r"\"(?:\\.|[^\"\\])*\"|'[^']*'")
 SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\||\n|`|\$\(")
 ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\S*")
 # 包在別的指令後面的 git：time、nice、nohup、exec、PowerShell 的 &、cmd /c、括號與大括號
 WRAPPERS = {"env", "command", "sudo", "time", "nice", "nohup", "exec", "&", "call", "start"}
-# 外殼把整串指令放在引號裡交給下一層：bash -c '…'、sh -c "…"、pwsh -Command "…"、cmd /c "…"
-NESTED = re.compile(r"(?i)(?:^|[\s(&;|])(?:(?:ba|z|da|k)?sh|cmd(?:\.exe)?|pwsh(?:\.exe)?|powershell(?:\.exe)?)"
-                    r"(?:\s+-{1,2}\w+)*?\s+(?:-c|/c|/k|-command|-c(?:ommand)?)\s+(\"(?:\\.|[^\"\\])*\"|'[^']*')")
+# 外殼把整串指令放在引號裡交給下一層：bash -c '…'、bash -lc '…'、sh -c "…"、pwsh -Command "…"、cmd /c "…"
+NESTED = re.compile(
+    r"(?i)(?:^|[\s(&;|])[\"']?(?:[^\s\"'&;|]*[/\\])?"
+    r"(?:(?:ba|z|da|k)?sh|cmd(?:\.exe)?|pwsh(?:\.exe)?|powershell(?:\.exe)?)[\"']?"
+    r"(?:\s+-{1,2}\w+)*?\s+(?:-[A-Za-z]*c|/c|/k|-command|-c(?:ommand)?)\s+(\"(?:\\.|[^\"\\])*\"|'[^']*')"
+)
 # 在同一串指令裡先設好跳過變數：export HUSKY=0、$env:HUSKY="0"、set SKIP=ruff、GIT_CONFIG_KEY_0=core.hooksPath
 SKIP_VAR = re.compile(r"(?i)(?:\bexport\s+|\$env:|\bset\s+)(HUSKY|SKIP|PREK_SKIP|PRE_COMMIT_ALLOW_NO_CONFIG)\s*=\s*[\"']?([^\s\"';]*)")
 GIT_CONFIG_ENV = re.compile(r"(?i)\bGIT_CONFIG_(?:KEY_\d+|PARAMETERS)\s*=\s*[\"']?[^\"'\s]*core\.hookspath")
 OWN_HOOK_DIRS = (".githooks", ".husky")  # repo 自己的 hook 目錄（install.ps1 設的就是 .githooks），不算繞過
+# 僅列必填下一個獨立參數值的 git commit 旗標（含 git 唯一長選項縮寫）；選填旗標如 -u/--untracked-files/-S 絕不可列入以免吃掉下一個旗標
+COMMIT_VALUE_FLAGS = {"-m", "-F", "-C", "-c", "-t", "-U"}
+_COMMIT_VALUE_LONG_PREFIXES = (
+    ("--message", "--m"),
+    ("--file", "--fil"),
+    ("--fixup", "--fix"),
+    ("--author", "--au"),
+    ("--date", "--da"),
+    ("--reedit-message", "--ree"),
+    ("--reuse-message", "--reu"),
+    ("--squash", "--sq"),
+    ("--trailer", "--tr"),
+    ("--template", "--te"),
+    ("--cleanup", "--c"),
+    ("--pathspec-from-file", "--pathspec-fr"),
+    ("--unified", "--uni"),
+    ("--inter-hunk-context", "--inter-"),
+)
+_COMMIT_SHORT_INLINE_VALUE = frozenset("mFCctuSU")  # 單短橫線裡遇這些旗標時，同 token 後續字元屬 inline 參數值
+_COMMIT_SHORT_REQUIRED_NEXT = frozenset("mFCctU")   # 僅當位於短旗標串最末字元時，才會消費下一個獨立 token 當參數值
 
 
-def _strip_quotes(cmd: str) -> str:
-    return QUOTED.sub(" ", cmd)
+def _split_shell_segments(cmd: str) -> list[str]:
+    """引號感知切段：在引號外切分 &&、||、;、|、換行，並剝除引號外詞首 # 註解；雙引號內 $(...) 與 `...` 也一併切出檢查。"""
+    segs: list[str] = []
+    buf: list[str] = []
+    i, n = 0, len(cmd)
+    quote: str | None = None
+
+    def flush():
+        s = "".join(buf).strip()
+        if s:
+            segs.append(s)
+        buf.clear()
+
+    while i < n:
+        ch = cmd[i]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\", "$", "`"):
+                buf.append(cmd[i:i + 2])
+                i += 2
+                continue
+            if ch == '"':
+                buf.append(ch)
+                quote = None
+                i += 1
+                continue
+            if cmd[i:i + 2] == "$(":
+                flush()
+                i += 2
+                continue
+            if ch == "`":
+                flush()
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        # 引號外
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if ch == "#" and (not buf or buf[-1].isspace() or buf[-1] in ("(", "{")):
+            # 行尾註解直到換行
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        if cmd[i:i + 2] in ("&&", "||", "$("):
+            flush()
+            i += 2
+            continue
+        if ch in (";", "|", "\n", "`"):
+            flush()
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    flush()
+    return segs
+
+
+def _shell_tokens(seg: str) -> list[str]:
+    """引號感知分詞：保留引號內參數值（去外殼引號，不清空內容），雙引號內還原 \\\" 並保留 Windows 反斜線，引號外括號視同分隔符。"""
+    toks: list[str] = []
+    cur: list[str] = []
+    has_tok = False
+    i, n = 0, len(seg)
+    quote: str | None = None
+
+    def emit():
+        nonlocal has_tok
+        if has_tok:
+            toks.append("".join(cur))
+            cur.clear()
+            has_tok = False
+
+    while i < n:
+        ch = seg[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n and seg[i + 1] == '"':
+                cur.append('"')
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            has_tok = True
+            i += 1
+            continue
+        if ch == "#" and not has_tok:
+            break
+        if ch.isspace() or ch in ("(", ")", "{", "}"):
+            emit()
+            i += 1
+            continue
+        cur.append(ch)
+        has_tok = True
+        i += 1
+    emit()
+    return toks
 
 
 def _git_segments(cmd: str):
-    """拆成一段一段的指令，回傳 (環境變數前綴, git 之後的 token) ；不是 git 的段落略過。"""
-    for seg in SEGMENT_SPLIT.split(_strip_quotes(cmd)):
-        toks = seg.replace("(", " ").replace(")", " ").replace("{", " ").replace("}", " ").split()
+    """拆成一段一段的指令，回傳 (環境變數前綴, git 之後的 token)；不是 git 的段落略過。"""
+    for seg in _split_shell_segments(cmd):
+        toks = _shell_tokens(seg)
         env = []
         while toks:
             if ENV_ASSIGN.fullmatch(toks[0]):
@@ -137,6 +275,49 @@ def _is_no_verify(tok: str) -> bool:
     return len(tok) >= len("--no-veri") and "--no-verify".startswith(tok)
 
 
+def _scan_commit_short_flag(tok: str) -> tuple[bool, bool]:
+    """掃描單短橫線旗標串（如 -anm、-Fnotes、-au）：回傳 (是否含 -n, 是否必填消費下一個獨立 token)。"""
+    if not (len(tok) >= 2 and tok[0] == "-" and tok[1] != "-"):
+        return False, False
+    for idx in range(1, len(tok)):
+        ch = tok[idx]
+        if ch == "n":
+            return True, False
+        if ch in _COMMIT_SHORT_INLINE_VALUE:
+            # 若後面還有字元（如 -Fnotes、-m"note"、-uno），其餘為 inline 值，不當旗標也不吃下一個 token
+            if idx + 1 < len(tok):
+                return False, False
+            return False, (ch in _COMMIT_SHORT_REQUIRED_NEXT)
+        if not ch.isalpha():
+            return False, False
+    return False, False
+
+
+def _is_commit_value_long_flag(tok: str) -> bool:
+    """檢查 tok 是否為 git commit 必填值長選項或其唯一無歧義縮寫（不含 = 內聯值）。"""
+    if not tok.startswith("--") or "=" in tok:
+        return False
+    return any(len(tok) >= len(min_p) and full.startswith(tok) for full, min_p in _COMMIT_VALUE_LONG_PREFIXES)
+
+
+def _iter_commit_flags(rest: list[str]):
+    """走訪 commit 子指令的旗標 token，僅跳過 -- 之後的路徑與必填值旗標（含唯一長縮寫）之參數值，絕不吃掉選填旗標後的獨立旗標。"""
+    i = 0
+    while i < len(rest):
+        t = rest[i]
+        if t == "--":
+            break
+        yield t
+        if t in COMMIT_VALUE_FLAGS or _is_commit_value_long_flag(t):
+            i += 2
+            continue
+        _, consumes_next = _scan_commit_short_flag(t)
+        if consumes_next:
+            i += 2
+            continue
+        i += 1
+
+
 def bypass_reason(cmd: str, _depth: int = 0):
     """git 指令有繞過 hook 的寫法就回傳原因，沒有就 None。"""
     cmd = cmd or ""
@@ -169,13 +350,13 @@ def bypass_reason(cmd: str, _depth: int = 0):
             continue
         if sub not in ("commit", "push", "merge", "am", "rebase", "cherry-pick"):
             continue
-        if any(_is_no_verify(t) for t in rest):
+        flag_iter = list(_iter_commit_flags(rest)) if sub == "commit" else [t for t in rest if t != "--"]
+        if any(_is_no_verify(t) for t in flag_iter):
             return f"git {sub} --no-verify 會跳過 pre-commit／pre-push 門禁"
         if sub == "commit":
-            for t in rest:
-                if t == "--":
-                    break
-                if re.fullmatch(r"-[A-Za-z]+", t) and "n" in t[1:t.find("m") if "m" in t else len(t)]:
+            for t in flag_iter:
+                has_n, _ = _scan_commit_short_flag(t)
+                if has_n:
                     return "git commit -n（--no-verify 的短寫）會跳過 pre-commit 門禁"
         for e in env:
             k, _, v = e.partition("=")
@@ -195,8 +376,103 @@ SECRET_NAME = re.compile(
     r"|\.credentials\.json|auth\.json|(?:oauth[-_]?)?tokens?\.json|\.npmrc|\.pypirc|service[-_]account[\w.-]*\.json)$")
 # 依位置判斷的機密：T3 的帳號快取（OmniKit 自己的 account_pool 要讀它取 usageLimits，見 OWN_READERS）
 SECRET_DIR = re.compile(r"(?i)(?:^|[/\\])\.t3[/\\]caches[/\\][^/\\]+\.json$")
-# 這些 OmniKit 程式自己會讀 ~/.t3/caches，跑它們不算 agent 把快取讀進對話
-OWN_READERS = re.compile(r"(?i)(?:^|[/\\\s])account_pool\.py\b")
+# 這些 OmniKit 程式自己會讀 ~/.t3/caches，僅以本倉 account_pool.py 的正規實體路徑為唯一信任依據（不接受倉外同名或同尾路徑）
+_OWN_ACCOUNT_POOL_PATH = (Path(__file__).resolve().parent / "account_pool.py").resolve()
+_UV_RUN_VALUE_FLAGS = {"--with", "--with-editable", "--with-requirements", "--python", "-p",
+                       "--directory", "--project", "--env-file", "--from", "--index-url",
+                       "--extra-index-url", "--find-links", "--cache-dir", "--config-file",
+                       "--python-preference", "--link-mode", "--color"}
+_PY_VALUE_FLAGS = {"-X", "-W"}
+
+
+def _is_trusted_account_pool(target: str, cwd: str | None = None) -> bool:
+    raw = str(target or "").strip().strip("\"'")
+    if not raw:
+        return False
+    try:
+        p = Path(raw)
+        if not p.is_absolute():
+            base = Path(cwd) if cwd else Path.cwd()
+            p = base / p
+        return os.path.normcase(str(p.resolve())) == os.path.normcase(str(_OWN_ACCOUNT_POOL_PATH))
+    except OSError:
+        return False
+
+
+def _resolve_eff_dir(base_cwd: str | None, dir_arg: str) -> str | None:
+    raw = str(dir_arg or "").strip().strip("\"'")
+    if not raw:
+        return None
+    try:
+        p = Path(raw)
+        if not p.is_absolute():
+            base = Path(base_cwd) if base_cwd else Path.cwd()
+            p = base / p
+        return str(p)
+    except OSError:
+        return None
+
+
+def _is_own_reader_command(toks: list[str], cwd: str | None = None) -> bool:
+    """檢查這段指令實際執行的主程式是否為 OmniKit 本倉的 account_pool.py（防 # 註解、cat 參數、--directory 切換或倉外同名檔繞過）。"""
+    t = list(toks)
+    eff_cwd = cwd
+    while t:
+        if ENV_ASSIGN.fullmatch(t[0]) or t[0].lower() in WRAPPERS:
+            t.pop(0)
+        elif re.fullmatch(r"(?i)cmd(?:\.exe)?", t[0]) and len(t) > 1 and t[1].lower() in ("/c", "/k"):
+            t = t[2:]
+        else:
+            break
+    if not t:
+        return False
+    exe = re.split(r"[/\\]", t[0])[-1].lower().removesuffix(".exe")
+    if exe == "uv":
+        def _scan_uv_flags(start: int, *, allow_double_dash: bool) -> int | None:
+            nonlocal eff_cwd
+            idx = start
+            while idx < len(t) and t[idx].startswith("-"):
+                tok = t[idx]
+                if allow_double_dash and tok == "--":
+                    return idx + 1
+                if tok == "--directory":
+                    if idx + 1 >= len(t):
+                        return None
+                    eff_cwd = _resolve_eff_dir(eff_cwd, t[idx + 1])
+                    if eff_cwd is None:
+                        return None
+                    idx += 2
+                    continue
+                if tok.startswith("--directory="):
+                    eff_cwd = _resolve_eff_dir(eff_cwd, tok.split("=", 1)[1])
+                    if eff_cwd is None:
+                        return None
+                    idx += 1
+                    continue
+                idx += 2 if tok in _UV_RUN_VALUE_FLAGS else 1
+            return idx
+
+        i = _scan_uv_flags(1, allow_double_dash=False)
+        if i is None or i >= len(t) or t[i] != "run":
+            return False
+        i = _scan_uv_flags(i + 1, allow_double_dash=True)
+        if i is None:
+            return False
+        t = t[i:]
+        if not t:
+            return False
+        exe = re.split(r"[/\\]", t[0])[-1].lower().removesuffix(".exe")
+    if exe in ("python", "python3", "py"):
+        i = 1
+        while i < len(t) and t[i].startswith("-"):
+            if t[i] in ("-c", "-m") or t[i].startswith(("-c", "-m")):
+                return False
+            if t[i] == "--":
+                i += 1
+                break
+            i += 2 if t[i] in _PY_VALUE_FLAGS else 1
+        return i < len(t) and _is_trusted_account_pool(t[i], cwd=eff_cwd)
+    return _is_trusted_account_pool(t[0], cwd=eff_cwd)
 # glob 展開前的樣式（cat .env*、cat .en[v]）：拿來對這些常見機密檔名比對
 GLOB_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "server.pem", "server.key", ".npmrc", ".netrc")
 READ_VERBS = {"cat", "type", "get-content", "gc", "head", "tail", "less", "more", "bat", "batcat", "sed", "awk", "grep",
@@ -229,7 +505,7 @@ def _secret_in_token(t: str) -> bool:
             or any(is_secret_path(x) for x in INNER_LITERAL.findall(t)))
 
 
-def secret_read_reason(tool: str, inp: dict):
+def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
     if tool in ("Read", "NotebookRead"):
         p = inp.get("file_path") or inp.get("notebook_path") or ""
         if is_secret_path(p):
@@ -241,13 +517,14 @@ def secret_read_reason(tool: str, inp: dict):
                 return f"不搜尋機密檔 {Path(p).name} 的內容進對話"
     if tool in ("Bash", "PowerShell"):
         cmd = inp.get("command") or ""
-        for seg in SEGMENT_SPLIT.split(cmd):
-            own_reader = bool(OWN_READERS.search(seg))
+        for seg in _split_shell_segments(cmd):
+            parsed = _shell_tokens(seg)
+            own_reader = _is_own_reader_command(parsed, cwd=cwd)
             try:
-                toks = shlex.split(seg, posix=(tool != "PowerShell"))
+                sh_toks = shlex.split(seg, posix=(tool != "PowerShell"))
             except ValueError:
-                toks = []
-            toks = [t for t in dict.fromkeys(toks + seg.split()) if t]
+                sh_toks = []
+            toks = [t for t in dict.fromkeys(parsed + sh_toks + seg.split()) if t]
             if not toks:
                 continue
             verbs = {re.split(r"[/\\]", t)[-1].lower().removesuffix(".exe") for t in toks}
@@ -298,7 +575,7 @@ def lint_relax(tool: str, inp: dict):
         n = sum(_relax_count(e.get("old_string"), e.get("new_string")) for e in inp.get("edits") or [] if isinstance(e, dict))
     elif tool == "Write":
         try:
-            old = Path(p).read_text(encoding="utf-8")
+            old = Path(p).read_text(encoding="utf-8-sig")
         except (OSError, UnicodeDecodeError):
             old = ""
         n = _relax_count(old, inp.get("content"))
@@ -363,46 +640,48 @@ def new_issues(out, baseline):
     return "\n".join(kept) if kept else None
 
 
-def _session_file(sid: str) -> Path:
+def _session_file(sid: str, env=None) -> Path:
     import hashlib
     h = hashlib.sha256((sid or "nosession").encode("utf-8")).hexdigest()[:16]
-    return state_dir() / "harness" / f"edited-{h}.json"
+    raw = (env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")) if env is not None else None
+    base = Path(raw) if raw else state_dir()
+    return base / "harness" / f"edited-{h}.json"
 
 
-def _load_session(sid: str) -> dict:
+def _load_session(sid: str, env=None) -> dict:
     try:
-        cur = json.loads(_session_file(sid).read_text(encoding="utf-8"))
+        cur = json.loads(_session_file(sid, env).read_text(encoding="utf-8-sig"))
         return cur if isinstance(cur, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
-def _save_session(sid: str, doc: dict):
-    f = _session_file(sid)
+def _save_session(sid: str, doc: dict, env=None):
+    f = _session_file(sid, env)
     if len(doc) > 50:
         doc = dict(list(doc.items())[-50:])
     f.parent.mkdir(parents=True, exist_ok=True)
     f.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
 
 
-def remember_baseline(sid: str, path: str, runner=None):
+def remember_baseline(sid: str, path: str, runner=None, env=None):
     """改 .py 之前記下這個檔案原本就有的 ruff 問題（同一段對話只記第一次）。"""
-    doc = _load_session(sid)
+    doc = _load_session(sid, env)
     if path in doc:
         return
     doc[path] = {"baseline": issue_keys(run_ruff(path, runner)) if Path(path).is_file() else []}
-    _save_session(sid, doc)
+    _save_session(sid, doc, env)
 
 
-def remember_edit(sid: str, path: str):
-    doc = _load_session(sid)
+def remember_edit(sid: str, path: str, env=None):
+    doc = _load_session(sid, env)
     if path not in doc:
         doc[path] = {"baseline": []}
-        _save_session(sid, doc)
+        _save_session(sid, doc, env)
 
 
-def edited_files(sid: str) -> dict:
-    return {p: (v.get("baseline") if isinstance(v, dict) else []) for p, v in _load_session(sid).items()}
+def edited_files(sid: str, env=None) -> dict:
+    return {p: (v.get("baseline") if isinstance(v, dict) else []) for p, v in _load_session(sid, env).items()}
 
 
 # ---------- hook 本身 ----------
@@ -418,16 +697,18 @@ def deny(reason: str, agy: bool = False) -> dict:
 AGY_TOOLS = {"run_command": "Bash", "write_file": "Write", "edit_file": "Edit", "read_file": "Read",
              "view_file": "Read", "grep_search": "Grep"}
 AGY_ARGS = {"command": ("command", "commandLine", "CommandLine", "cmd"),
-            "file_path": ("file_path", "filePath", "path", "TargetFile", "targetFile", "AbsolutePath", "absolutePath"),
-            "content": ("content", "CodeContent", "codeContent", "fileContent"),
-            "old_string": ("old_string", "oldString", "TargetContent", "targetContent"),
-            "new_string": ("new_string", "newString", "ReplacementContent", "replacementContent")}
+            "file_path": ("file_path", "filePath", "path", "Path", "TargetFile", "targetFile", "AbsolutePath", "absolutePath"),
+            "content": ("content", "Content", "CodeContent", "codeContent", "fileContent"),
+            "old_string": ("old_string", "oldString", "Target", "target", "TargetContent", "targetContent"),
+            "new_string": ("new_string", "newString", "Replacement", "replacement", "ReplacementContent", "replacementContent"),
+            "path": ("path", "Path", "SearchPath", "searchPath", "directory", "Directory"),
+            "glob": ("glob", "Glob", "Includes", "includes")}
 
 
 def normalize(data: dict):
     """Claude Code／Codex 的 snake_case（hook_event_name、tool_name、tool_input）原樣用；
     Antigravity 的 camelCase（hookEventName、toolCall.name、toolCall.args、continuationActive）換成同一個形狀。
-    回傳 (data, 是不是 Antigravity)。Antigravity 的參數鍵名依工單轉述的 agy hooks.md，未在本機一手核對，多收幾種寫法。"""
+    回傳 (data, 是不是 Antigravity)。同時相容 Antigravity 真實大寫鍵名 Path/Content/Target/Replacement/Edits。"""
     if not isinstance(data, dict) or ("toolCall" not in data and "hookEventName" not in data):
         return data, False
     call = data.get("toolCall") if isinstance(data.get("toolCall"), dict) else {}
@@ -438,9 +719,26 @@ def normalize(data: dict):
             if isinstance(args.get(n), str):
                 inp[key] = args[n]
                 break
+    raw_edits = args.get("Edits") if isinstance(args.get("Edits"), list) else args.get("edits")
     name = call.get("name") or ""
-    out = {"hook_event_name": data.get("hookEventName") or "", "tool_name": AGY_TOOLS.get(name, name),
+    mapped_tool = AGY_TOOLS.get(name, name)
+    if isinstance(raw_edits, list) and raw_edits:
+        norm_edits = []
+        for item in raw_edits:
+            if not isinstance(item, dict):
+                continue
+            old_v = next((item[k] for k in ("old_string", "oldString", "Target", "target", "TargetContent", "targetContent")
+                          if isinstance(item.get(k), str)), "")
+            new_v = next((item[k] for k in ("new_string", "newString", "Replacement", "replacement", "ReplacementContent", "replacementContent")
+                          if isinstance(item.get(k), str)), "")
+            norm_edits.append({"old_string": old_v, "new_string": new_v})
+        if norm_edits:
+            inp["edits"] = norm_edits
+            if mapped_tool == "Edit" and "old_string" not in inp and "new_string" not in inp:
+                mapped_tool = "MultiEdit"
+    out = {"hook_event_name": data.get("hookEventName") or "", "tool_name": mapped_tool,
            "tool_input": inp, "session_id": data.get("sessionId") or data.get("conversationId") or "",
+           "cwd": data.get("cwd") or "",
            "stop_hook_active": bool(data.get("continuationActive"))}
     return out, True
 
@@ -454,7 +752,7 @@ def handle(data: dict, runner=None, env=None):
         tool, inp = data["tool_name"], data["tool_input"]
         path = inp.get("file_path") or ""
         if tool in ("Edit", "Write", "MultiEdit") and re.search(r"\.pyi?$", path, re.IGNORECASE) and Path(path).is_file():
-            remember_edit(data.get("session_id") or "", path)
+            remember_edit(data.get("session_id") or "", path, env)
         return {}
     event = data.get("hook_event_name") or ""
     tool = data.get("tool_name") or ""
@@ -467,14 +765,14 @@ def handle(data: dict, runner=None, env=None):
             if why:
                 record_tripwire("git-bypass", sid, agy, env)
                 return deny(f"{why}。請修好讓檢查通過，不要繞過；真的要跳過請使用者自己下指令。", agy)
-        why = secret_read_reason(tool, inp)
+        why = secret_read_reason(tool, inp, cwd=data.get("cwd") if isinstance(data.get("cwd"), str) else None)
         if why:
             record_tripwire("secret-read", sid, agy, env)
             return deny(why + "。範例檔（.env.example 等）可以讀。", agy)
         if tool in ("Edit", "Write", "MultiEdit"):
             fp = inp.get("file_path") or ""
             if re.search(r"\.pyi?$", fp, re.IGNORECASE) and (runner is not None or ruff_exe()):
-                remember_baseline(sid, fp, runner)
+                remember_baseline(sid, fp, runner, env)
             n, name = lint_relax(tool, inp)
             if n >= RELAX_BLOCK_AT and str(env.get("OMNIKIT_LINT_RELAX", "")).lower() != "allow":
                 record_tripwire("lint-relax", sid, agy, env)
@@ -493,8 +791,8 @@ def handle(data: dict, runner=None, env=None):
         if not re.search(r"\.pyi?$", path, re.IGNORECASE) or not Path(path).is_file():
             return None
         sid = data.get("session_id") or ""
-        remember_edit(sid, path)
-        out = new_issues(run_ruff(path, runner), edited_files(sid).get(path))
+        remember_edit(sid, path, env)
+        out = new_issues(run_ruff(path, runner), edited_files(sid, env).get(path))
         if out:
             return {"decision": "block", "reason": f"OmniKit 護欄：ruff 在 {Path(path).name} 找到問題，請當場修好：\n{out}"}
         return None
@@ -503,7 +801,7 @@ def handle(data: dict, runner=None, env=None):
         if data.get("stop_hook_active"):
             return {} if agy else None  # 已經擋過一次、agent 重新收尾了：放行，不無限迴圈
         problems = []
-        for p, base in edited_files(data.get("session_id") or "").items():
+        for p, base in edited_files(data.get("session_id") or "", env).items():
             if Path(p).is_file():
                 out = new_issues(run_ruff(p, runner), base)
                 if out:
@@ -520,7 +818,7 @@ def main() -> int:
     try:
         if os.environ.get("OMNIKIT_HARNESS", "").lower() in OFF:
             return 0
-        data = json.loads(sys.stdin.buffer.read().decode("utf-8") or "{}")
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig") or "{}")
         out = handle(data)
         if out is not None:
             sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
