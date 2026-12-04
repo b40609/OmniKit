@@ -275,6 +275,86 @@ def test_st04_restore_oversize_revision_rolls_back_and_returns_false(tmp_path: P
         assert rc_cli == 1
 
 
+def test_st04_restore_commit_hook_failure_cleans_worktree_and_index(tmp_path: Path) -> None:
+    for had_prev in (True, False):
+        with _short_work_dir(tmp_path / f"case_{had_prev}") as root:
+            root.mkdir(parents=True, exist_ok=True)
+            env = _isolated_git_env(root)
+            st = root / "state"
+            status_mod.init_status(st, extra_env=env)
+            sdir = status_mod.status_dir(st)
+            now_f = sdir / "Base" / "NOW.md"
+            now_f.parent.mkdir(parents=True)
+
+            v1 = "# Base\n第一版內容\n"
+            now_f.write_text(v1, encoding="utf-8")
+            assert status_mod.save_status(state=st, message="v1", extra_env=env)["ok"] is True
+            rev_v1 = status_mod.project_history("Base", state=st, extra_env=env)["entries"][0]["rev"]
+
+            v2 = "# Base\n第二版內容\n"
+            now_f.write_text(v2, encoding="utf-8")
+            assert status_mod.save_status(state=st, message="v2", extra_env=env)["ok"] is True
+            if not had_prev:
+                status_mod._run_git(sdir, ["rm", "-q", "Base/NOW.md"], extra_env=env)
+                status_mod._run_git(sdir, ["commit", "-qm", "rm base"], extra_env=env)
+
+            hook = sdir / ".git" / "hooks" / "pre-commit"
+            hook.parent.mkdir(parents=True, exist_ok=True)
+            hook.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
+            hook.chmod(0o755)
+
+            res = status_mod.restore_project_now("Base", rev_v1, state=st, extra_env=env)
+            assert res["ok"] is False
+            if had_prev:
+                assert now_f.read_text(encoding="utf-8") == v2
+            else:
+                assert not now_f.exists()
+            _, porcelain, _ = status_mod._run_git(sdir, ["status", "--porcelain"], extra_env=env)
+            assert porcelain.strip() == ""
+
+
+def test_st02_st03_archive_high_pressure_critiques_and_conclusion_order(tmp_path: Path) -> None:
+    st = tmp_path / "state"
+    sdir = status_mod.status_dir(st)
+
+    # (1) 受管區前後手寫結論順序保真，且單邊損毀 BEGIN 不吞手寫行
+    p_order = sdir / "OrderProj" / "NOW.md"
+    p_order.parent.mkdir(parents=True)
+    p_order.write_text(
+        f"# OrderProj\n\n## 目前結論\n\n- 手寫前甲\n{mem.NOW_BEGIN}\n- D-1 受管\n{mem.NOW_END}\n- 手寫後乙\n",
+        encoding="utf-8",
+    )
+    r_ord = status_mod.archive_project_now("OrderProj", state=st)
+    out_ord = p_order.read_text(encoding="utf-8")
+    assert r_ord["ok"] is True
+    assert out_ord.index("手寫前甲") < out_ord.index(mem.NOW_BEGIN)
+    assert out_ord.index("手寫後乙") > out_ord.index(mem.NOW_END)
+
+    p_half = sdir / "HalfProj" / "NOW.md"
+    p_half.parent.mkdir(parents=True)
+    p_half.write_text(f"# HalfProj\n\n## 目前結論\n\n{mem.NOW_BEGIN}\n- 單邊標記後手寫結論\n", encoding="utf-8")
+    r_half = status_mod.archive_project_now("HalfProj", state=st)
+    assert r_half["ok"] is True
+    assert "單邊標記後手寫結論" in p_half.read_text(encoding="utf-8")
+
+    # (2) 30 條無勾選框待改 × 310 B + 40 條進行中 + 30 條結論（約 48 KB）高壓下壓回 <= 6,144 B 且保底留第 1 條待改
+    acts = "".join(f"- 進行中 {i} " + ("長" * 200) + "\n" for i in range(40))
+    crit = "".join(f"- 手寫待改 {i} " + ("改" * 100) + "\n" for i in range(30))
+    concl = "".join(f"- 結論 {i} " + ("結" * 150) + "\n" for i in range(30))
+    p_hp = sdir / "HighPressure" / "NOW.md"
+    p_hp.parent.mkdir(parents=True)
+    p_hp.write_text(
+        f"# HighPressure\n\n## 不滿意待改\n\n{crit}\n## 進行中的線\n\n{acts}\n## 目前結論\n\n{concl}",
+        encoding="utf-8",
+    )
+    r_hp = status_mod.archive_project_now("HighPressure", state=st)
+    out_hp = p_hp.read_text(encoding="utf-8")
+    assert r_hp["ok"] is True
+    assert r_hp["after_bytes"] <= status_mod.NOW_MAX_BYTES
+    assert "手寫待改 0" in out_hp
+    assert "進行中 0" in out_hp
+
+
 # ---------- ST-05 & K-01..04：kit_lock / status_lock 與 kit.py 邊界 ----------
 
 

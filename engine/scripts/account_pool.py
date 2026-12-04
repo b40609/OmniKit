@@ -879,10 +879,17 @@ def claude_usage_path(state):
 def load_claude_snapshots(state):
     """回傳 {norm_dir: (原始鍵, snap)}，讓 Windows 大小寫與斜線不同也能對應同一個設定目錄。"""
     path = claude_usage_path(state)
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    raw = None
+    for delay in (*READ_RETRY_DELAYS, None):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            break
+        except PermissionError:
+            if delay is None:
+                return {}
+            time.sleep(delay)
+        except (OSError, ValueError):
+            return {}
     if not isinstance(raw, dict):
         return {}
     out = {}

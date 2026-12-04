@@ -604,213 +604,242 @@ def archive_project_now(
     sdir = status_dir(base_state)
     proj_dir = sdir / pid
     now_f = proj_dir / "NOW.md"
-    if not now_f.is_file():
-        return {"ok": False, "error": f"找不到 {now_f}"}
+    lock_ctx = contextlib.nullcontext() if dry_run else status_lock(base_state)
+    with lock_ctx:
+        if not now_f.is_file():
+            return {"ok": False, "error": f"找不到 {now_f}"}
 
-    raw_bytes = now_f.read_bytes()
-    raw_text = raw_bytes.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
-    day = datetime.now().astimezone().strftime("%Y%m%d")
-    arch_dir = proj_dir / "archive"
-    arch_f = arch_dir / f"NOW-{day}.md"
-    seq = 2
-    while arch_f.is_file():
-        arch_f = arch_dir / f"NOW-{day}-{seq}.md"
-        seq += 1
-    arch_rel = f"archive/{arch_f.name}"
+        raw_bytes = retry(now_f.read_bytes)
+        raw_text = raw_bytes.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+        day = datetime.now().astimezone().strftime("%Y%m%d")
+        arch_dir = proj_dir / "archive"
+        arch_f = arch_dir / f"NOW-{day}.md"
+        seq = 2
+        while arch_f.is_file():
+            arch_f = arch_dir / f"NOW-{day}-{seq}.md"
+            seq += 1
+        arch_rel = f"archive/{arch_f.name}"
 
-    # 依 collector.parse_now_md 完全相同的 ## / ### 分類規則收集各段落，防止跨子標題的 roadmap 步驟流失
-    header: list[str] = []
-    buckets: dict[str, list[str]] = {
-        "roadmap": [],
-        "conclusions": [],
-        "critiques": [],
-        "decisions": [],
-        "next_actions": [],
-        "active_lines": [],
-        "wont_do": [],
-    }
-    cur_bucket: str | None = None
-    seen_heading = False
-    for ln in raw_text.splitlines():
-        hm = _H23_RE.match(ln)
-        if hm:
-            seen_heading = True
-            cur_bucket = _classify_now_heading(hm.group(2))
-            continue
-        if not seen_heading:
-            header.append(ln)
-        elif cur_bucket in buckets:
-            buckets[cur_bucket].append(ln)
+        # 依 collector.parse_now_md 完全相同的 ## / ### 分類規則收集各段落，防止跨子標題的 roadmap 步驟流失
+        header: list[str] = []
+        buckets: dict[str, list[str]] = {
+            "roadmap": [],
+            "conclusions": [],
+            "critiques": [],
+            "decisions": [],
+            "next_actions": [],
+            "active_lines": [],
+            "wont_do": [],
+        }
+        cur_bucket: str | None = None
+        seen_heading = False
+        for ln in raw_text.splitlines():
+            hm = _H23_RE.match(ln)
+            if hm:
+                seen_heading = True
+                cur_bucket = _classify_now_heading(hm.group(2))
+                continue
+            if not seen_heading:
+                header.append(ln)
+            elif cur_bucket in buckets:
+                buckets[cur_bucket].append(ln)
 
-    # 保留開頭標題與 meta（更新時間、專案路徑、分支、主線對話），裁掉過長括號註記但不丟主線連結
-    clean_header: list[str] = []
-    for ln in header:
-        s = ln.rstrip()
-        if not s:
-            continue
-        if s.startswith("# ") or any(k in s for k in ("更新時間", "專案路徑", "本機路徑", "分支", "主線對話")):
-            if "分支" in s and len(s) > 180:
-                s = re.split(r"[（(]", s, maxsplit=1)[0].strip()
-            clean_header.append(s)
+        # 保留開頭標題與 meta（更新時間、專案路徑、分支、主線對話），裁掉過長括號註記但不丟主線連結
+        clean_header: list[str] = []
+        for ln in header:
+            s = ln.rstrip()
+            if not s:
+                continue
+            if s.startswith("# ") or any(k in s for k in ("更新時間", "專案路徑", "本機路徑", "分支", "主線對話")):
+                if "分支" in s and len(s) > 180:
+                    s = re.split(r"[（(]", s, maxsplit=1)[0].strip()
+                clean_header.append(s)
 
-    # 完工路徑：原樣保留進度摘要句與「全部」會被 parse_now_md 算進 progress.steps 的項目（絕不截斷或砍條數）
-    roadmap_lines: list[str] = []
-    got_summary = False
-    for ln in buckets["roadmap"]:
-        s = ln.strip()
-        if not s:
-            continue
-        if _CHECKBOX_ANY_RE.match(ln) or _BULLET_ANY_RE.match(ln):
-            roadmap_lines.append(ln.rstrip())
-        elif not got_summary and not s.startswith(("-", "*", "#")):
-            roadmap_lines.append(s)
-            got_summary = True
-        elif any(k in s for k in ("上坡", "下坡", "⛰", "🛷")):
-            roadmap_lines.append(s)
+        # 完工路徑：原樣保留進度摘要句與「全部」會被 parse_now_md 算進 progress.steps 的項目（絕不截斷或砍條數）
+        roadmap_lines: list[str] = []
+        got_summary = False
+        for ln in buckets["roadmap"]:
+            s = ln.strip()
+            if not s:
+                continue
+            if _CHECKBOX_ANY_RE.match(ln) or _BULLET_ANY_RE.match(ln):
+                roadmap_lines.append(ln.rstrip())
+            elif not got_summary and not s.startswith(("-", "*", "#")):
+                roadmap_lines.append(s)
+                got_summary = True
+            elif any(k in s for k in ("上坡", "下坡", "⛰", "🛷")):
+                roadmap_lines.append(s)
 
-    # 不滿意待改：保留未勾選 [ ] 以及未加勾選框的手寫未結案項目；僅濾除已勾選 [x] 與「無」佔位句
-    open_critiques: list[str] = []
-    for ln in buckets["critiques"]:
-        s = ln.strip()
-        if not s:
-            continue
-        cb = _CHECKBOX_ANY_RE.match(ln)
-        if cb:
-            if cb.group(1) == " " and not _is_placeholder_item(cb.group(2)):
+        # 不滿意待改：保留未勾選 [ ] 以及未加勾選框的手寫未結案項目；僅濾除已勾選 [x] 與「無」佔位句
+        open_critiques: list[str] = []
+        for ln in buckets["critiques"]:
+            s = ln.strip()
+            if not s:
+                continue
+            cb = _CHECKBOX_ANY_RE.match(ln)
+            if cb:
+                if cb.group(1) == " " and not _is_placeholder_item(cb.group(2)):
+                    open_critiques.append(s)
+                continue
+            bm = _BULLET_ANY_RE.match(ln)
+            body = bm.group(1) if bm else s
+            if not _is_placeholder_item(body):
                 open_critiques.append(s)
-            continue
-        bm = _BULLET_ANY_RE.match(ln)
-        body = bm.group(1) if bm else s
-        if not _is_placeholder_item(body):
-            open_critiques.append(s)
 
-    decisions_wait = [ln.rstrip() for ln in buckets["decisions"] if ln.strip()]
-    next_raw = [ln.rstrip() for ln in buckets["next_actions"] if ln.strip()]
-    active_raw = [ln.strip() for ln in buckets["active_lines"] if ln.strip() and not _is_placeholder_item(_BULLET_ANY_RE.match(ln).group(1) if _BULLET_ANY_RE.match(ln) else ln)]
-    wont_raw = [ln.strip() for ln in buckets["wont_do"] if ln.strip() and not _is_placeholder_item(_BULLET_ANY_RE.match(ln).group(1) if _BULLET_ANY_RE.match(ln) else ln)]
+        def _non_placeholder_lines(raw_list: list[str], *, strip_both: bool = True) -> list[str]:
+            out_lines: list[str] = []
+            for ln in raw_list:
+                s = ln.strip() if strip_both else ln.rstrip()
+                if not s.strip():
+                    continue
+                bm = _BULLET_ANY_RE.match(ln)
+                body = bm.group(1) if bm else s
+                if not _is_placeholder_item(body):
+                    out_lines.append(s)
+            return out_lines
 
-    # 目前結論：同時保留受管區（MEM_DECISIONS_BEGIN..END）與受管區外的手寫結論行
-    managed_inner = "- （由 `mem.py render` 自動編譯現役定案）"
-    if MEM_DECISIONS_BEGIN in raw_text and MEM_DECISIONS_END in raw_text:
-        b_i = raw_text.index(MEM_DECISIONS_BEGIN) + len(MEM_DECISIONS_BEGIN)
-        e_i = raw_text.index(MEM_DECISIONS_END)
-        if e_i > b_i and raw_text[b_i:e_i].strip():
-            managed_inner = raw_text[b_i:e_i].strip()
+        decisions_wait = _non_placeholder_lines(buckets["decisions"], strip_both=False)
+        next_raw = _non_placeholder_lines(buckets["next_actions"], strip_both=False)
+        active_raw = _non_placeholder_lines(buckets["active_lines"], strip_both=True)
+        wont_raw = _non_placeholder_lines(buckets["wont_do"], strip_both=True)
 
-    manual_conclusions: list[str] = []
-    in_managed = False
-    for ln in buckets["conclusions"]:
-        s = ln.strip()
-        if MEM_DECISIONS_BEGIN in s:
-            in_managed = True
-            continue
-        if MEM_DECISIONS_END in s:
-            in_managed = False
-            continue
-        if in_managed or not s:
-            continue
-        bm = _BULLET_ANY_RE.match(ln)
-        body = bm.group(1) if bm else s
-        if not _is_placeholder_item(body):
-            manual_conclusions.append(s)
-
-    def _assemble(
-        act_n: int | None,
-        wd_n: int | None,
-        mc_n: int | None,
-        max_c: int | None,
-        *,
-        compact_managed: bool = False,
-    ) -> str:
-        if act_n is None and max_c is None:
-            act_body = "\n".join(active_raw)
-        elif act_n and act_n > 0:
-            act_body = "\n".join(_compact_lines(active_raw, limit_items=act_n, max_chars=max_c or 220))
-        else:
-            act_body = ""
-
-        if wd_n is None and max_c is None:
-            wd_body = "\n".join(wont_raw)
-        elif wd_n and wd_n > 0:
-            wd_body = "\n".join(_compact_lines(wont_raw, limit_items=wd_n, max_chars=max_c or 220))
-        else:
-            wd_body = ""
-
-        if mc_n is None and max_c is None:
-            mc_body = "\n".join(manual_conclusions)
-        elif mc_n and mc_n > 0:
-            mc_body = "\n".join(_compact_lines(manual_conclusions, limit_items=mc_n, max_chars=max_c or 220))
-        else:
-            mc_body = ""
-
-        m_body = "- （由 `mem.py render` 自動編譯現役定案）" if compact_managed else managed_inner
-        concl_section = (
-            f"\n## 目前結論\n\n{mc_body}\n{MEM_DECISIONS_BEGIN}\n{m_body}\n{MEM_DECISIONS_END}"
-            if mc_body
-            else f"\n## 目前結論\n\n{MEM_DECISIONS_BEGIN}\n{m_body}\n{MEM_DECISIONS_END}"
+        # 目前結論：精準配對整行受管標記，保留受管區前後手寫結論相對順序；單邊損毀標記時不吞手寫行
+        concl_lines = buckets["conclusions"]
+        b_idx = next((i for i, ln in enumerate(concl_lines) if ln.strip() == MEM_DECISIONS_BEGIN), None)
+        e_idx = (
+            next((i for i in range(b_idx + 1, len(concl_lines)) if concl_lines[i].strip() == MEM_DECISIONS_END), None)
+            if b_idx is not None
+            else None
         )
-        act_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if active_raw else "- 無"
-        wd_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if wont_raw else "- 無"
-        parts = [
-            "\n".join(clean_header),
-            "\n## 完工路徑\n\n" + ("\n".join(roadmap_lines) if roadmap_lines else "- （無）"),
-            concl_section,
-            "\n## 不滿意待改\n\n" + ("\n".join(open_critiques) if open_critiques else "- 無"),
-            "\n## 進行中的線\n\n" + (act_body or act_fallback),
-            "\n## 等使用者決定的事\n\n" + ("\n".join(decisions_wait) if decisions_wait else "- 無"),
-            "\n## 定了不做\n\n" + (wd_body or wd_fallback),
-            "\n## 下一步\n\n" + ("\n".join(next_raw) if next_raw else "- 無"),
-            f"\n## 封存\n\n- 完整歷史紀錄已歸檔至 [{arch_f.name}]({arch_rel})（歸檔前 {len(raw_bytes):,} bytes）\n",
-        ]
-        return "\n".join(parts).rstrip() + "\n"
+        managed_inner = "- （由 `mem.py render` 自動編譯現役定案）"
+        if b_idx is not None and e_idx is not None:
+            inner_lines = [ln.rstrip() for ln in concl_lines[b_idx + 1 : e_idx] if ln.strip()]
+            if inner_lines:
+                managed_inner = "\n".join(inner_lines)
+            before_src = concl_lines[:b_idx]
+            after_src = concl_lines[e_idx + 1 :]
+        else:
+            if MEM_DECISIONS_BEGIN in raw_text and MEM_DECISIONS_END in raw_text:
+                b_pos = raw_text.index(MEM_DECISIONS_BEGIN) + len(MEM_DECISIONS_BEGIN)
+                e_pos = raw_text.index(MEM_DECISIONS_END)
+                if e_pos > b_pos and raw_text[b_pos:e_pos].strip():
+                    managed_inner = raw_text[b_pos:e_pos].strip()
+            before_src = [ln for ln in concl_lines if ln.strip() not in (MEM_DECISIONS_BEGIN, MEM_DECISIONS_END)]
+            after_src = []
 
-    # 先嘗試不裁切任何進行中／手寫結論項目（原檔未超標時零資訊流失）
-    rendered = _assemble(None, None, None, None)
-    min_act = 1 if active_raw else 0
-    min_mc = 1 if manual_conclusions else 0
-    for act_n, wd_n, mc_n, max_c, cm in (
-        (8, 8, 8, 300, False),
-        (5, 6, 5, 220, False),
-        (3, 6, 3, 220, False),
-        (3, 4, 3, 160, False),
-        (2, 2, 2, 120, False),
-        (1, 1, 1, 90, False),
-        (1, 0, 1, 80, False),
-        (1, 0, 1, 80, True),
-        (1, 0, 1, 48, True),
-    ):
-        if len(rendered.encode("utf-8")) <= max_bytes:
-            break
-        rendered = _assemble(
-            max(min_act, act_n),
-            wd_n,
-            max(min_mc, mc_n),
-            max_c,
-            compact_managed=cm,
-        )
+        mc_before = _non_placeholder_lines(before_src, strip_both=True)
+        mc_after = _non_placeholder_lines(after_src, strip_both=True)
 
-    new_bytes = len(rendered.encode("utf-8"))
-    within_limit = new_bytes <= max_bytes
-    if not dry_run and within_limit:
-        with status_lock(base_state):
+        def _slice_compact(items: list[str], limit_n: int | None, max_c: int | None) -> str:
+            if limit_n is None and max_c is None:
+                return "\n".join(items)
+            if limit_n and limit_n > 0:
+                return "\n".join(_compact_lines(items, limit_items=limit_n, max_chars=max_c or 220))
+            return ""
+
+        def _assemble(
+            act_n: int | None,
+            wd_n: int | None,
+            mc_n: int | None,
+            cr_n: int | None,
+            max_c: int | None,
+            *,
+            compact_managed: bool = False,
+            dec_n: int | None = None,
+            nxt_n: int | None = None,
+        ) -> str:
+            act_body = _slice_compact(active_raw, act_n, max_c)
+            wd_body = _slice_compact(wont_raw, wd_n, max_c)
+            cr_body = _slice_compact(open_critiques, cr_n, max_c)
+            dec_body = _slice_compact(decisions_wait, dec_n, max_c)
+            nxt_body = _slice_compact(next_raw, nxt_n, max_c)
+
+            if mc_n is None and max_c is None:
+                mcb_body = "\n".join(mc_before)
+                mca_body = "\n".join(mc_after)
+            elif mc_n and mc_n > 0:
+                b_take = min(len(mc_before), mc_n)
+                a_take = max(0, mc_n - b_take)
+                mcb_body = _slice_compact(mc_before, b_take, max_c)
+                mca_body = _slice_compact(mc_after, a_take, max_c)
+            else:
+                mcb_body = ""
+                mca_body = ""
+
+            m_body = "- （由 `mem.py render` 自動編譯現役定案）" if compact_managed else managed_inner
+            concl_blocks = [x for x in (mcb_body, f"{MEM_DECISIONS_BEGIN}\n{m_body}\n{MEM_DECISIONS_END}", mca_body) if x]
+            act_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if active_raw else "- 無"
+            wd_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if wont_raw else "- 無"
+            cr_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if open_critiques else "- 無"
+            dec_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if decisions_wait else "- 無"
+            nxt_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if next_raw else "- 無"
+            parts = [
+                "\n".join(clean_header),
+                "\n## 完工路徑\n\n" + ("\n".join(roadmap_lines) if roadmap_lines else "- （無）"),
+                "\n## 目前結論\n\n" + "\n".join(concl_blocks),
+                "\n## 不滿意待改\n\n" + (cr_body or cr_fallback),
+                "\n## 進行中的線\n\n" + (act_body or act_fallback),
+                "\n## 等使用者決定的事\n\n" + (dec_body or dec_fallback),
+                "\n## 定了不做\n\n" + (wd_body or wd_fallback),
+                "\n## 下一步\n\n" + (nxt_body or nxt_fallback),
+                f"\n## 封存\n\n- 完整歷史紀錄已歸檔至 [{arch_f.name}]({arch_rel})（歸檔前 {len(raw_bytes):,} bytes）\n",
+            ]
+            return "\n".join(parts).rstrip() + "\n"
+
+        # 先嘗試不裁切任何項目（原檔未超標時零資訊流失、順序完全保真）
+        rendered = _assemble(None, None, None, None, None)
+        min_act = 1 if active_raw else 0
+        min_mc = 1 if (mc_before or mc_after) else 0
+        min_cr = 1 if open_critiques else 0
+        min_dec = 1 if decisions_wait else 0
+        min_nxt = 1 if next_raw else 0
+        for act_n, wd_n, mc_n, cr_n, max_c, cm, dec_n, nxt_n in (
+            (8, 8, 8, 8, 300, False, None, None),
+            (5, 6, 5, 5, 220, False, None, None),
+            (3, 6, 3, 3, 220, False, None, None),
+            (3, 4, 3, 3, 160, False, None, None),
+            (2, 2, 2, 2, 120, False, None, None),
+            (1, 1, 1, 1, 90, False, None, None),
+            (1, 0, 1, 1, 80, False, None, None),
+            (1, 0, 1, 1, 80, True, None, None),
+            (1, 0, 1, 1, 48, True, None, None),
+            (1, 0, 1, 1, 48, True, max(min_dec, 2), max(min_nxt, 2)),
+            (1, 0, 1, 1, 48, True, min_dec, min_nxt),
+        ):
+            if len(rendered.encode("utf-8")) <= max_bytes:
+                break
+            rendered = _assemble(
+                max(min_act, act_n),
+                wd_n,
+                max(min_mc, mc_n),
+                max(min_cr, cr_n),
+                max_c,
+                compact_managed=cm,
+                dec_n=dec_n,
+                nxt_n=nxt_n,
+            )
+
+        new_bytes = len(rendered.encode("utf-8"))
+        within_limit = new_bytes <= max_bytes
+        if not dry_run and within_limit:
             arch_dir.mkdir(parents=True, exist_ok=True)
             retry(arch_f.write_bytes, raw_bytes)
             _write_text_lf(now_f, rendered)
-    return {
-        "ok": within_limit,
-        "project_id": pid,
-        "dry_run": dry_run,
-        "archive_path": str(arch_f),
-        "archive_rel": arch_rel,
-        "before_bytes": len(raw_bytes),
-        "after_bytes": new_bytes,
-        "limit": max_bytes,
-        "note": (
-            f"NOW.md 冷熱歸檔完成：{len(raw_bytes):,} B → {new_bytes:,} B（封存於 {arch_rel}）"
-            if within_limit
-            else f"NOW.md 保留全部進度步驟後仍超過上限（{new_bytes:,} B > {max_bytes:,} B），未覆寫原檔"
-        ),
-    }
+        return {
+            "ok": within_limit,
+            "project_id": pid,
+            "dry_run": dry_run,
+            "archive_path": str(arch_f),
+            "archive_rel": arch_rel,
+            "before_bytes": len(raw_bytes),
+            "after_bytes": new_bytes,
+            "limit": max_bytes,
+            "note": (
+                f"NOW.md 冷熱歸檔完成：{len(raw_bytes):,} B → {new_bytes:,} B（封存於 {arch_rel}）"
+                if within_limit
+                else f"NOW.md 保留全部進度步驟後仍超過上限（{new_bytes:,} B > {max_bytes:,} B），未覆寫原檔"
+            ),
+        }
 
 
 def bind_remote(remote_url: str, *, state: Path | None = None, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -960,6 +989,12 @@ def restore_project_now(
                 retry(target.write_bytes, prev_bytes)
             else:
                 target.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    if target.parent != base_resolved and not any(target.parent.iterdir()):
+                        target.parent.rmdir()
+            rc_rst, _, _ = _run_git(sdir, ["reset", "-q", "HEAD", "--", rel], extra_env=extra_env)
+            if rc_rst != 0:
+                _run_git(sdir, ["rm", "--cached", "-q", "-f", "--", rel], extra_env=extra_env)
             return {
                 "ok": False,
                 "project_id": pid,
