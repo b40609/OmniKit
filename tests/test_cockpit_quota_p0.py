@@ -322,22 +322,37 @@ def test_t3_rejection_supersede_edge_cases(tmp_path: Path):
     assert blocked(t3)  # 快取之後又被拒一次：新的那筆照樣冷卻
 
 
+def _deskcat_file(appdata: Path, iid: str, *, stale: bool = False, updated: str = FRESH) -> None:
+    """在 <APPDATA 或 ~/.config>/t3-deskcat/quota_v1.json 寫一筆 DeskCat 的 Antigravity 額度（Gemini 兩窗都有剩）。"""
+    path = appdata / "t3-deskcat" / "quota_v1.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    windows = [{"family": "gemini", "span": "5h", "remainingPercent": 90},
+               {"family": "gemini", "span": "weekly", "remainingPercent": 80}]
+    acc = {"provider": "antigravity", "accountId": f"ag:{iid}", "bindings": {"t3InstanceId": iid},
+           "updatedAt": updated, "stale": stale, "windows": windows}
+    path.write_text(json.dumps({"schemaVersion": 1, "accounts": [acc]}), encoding="utf-8")
+
+
 def test_t3_rejection_and_cache_come_from_same_t3_root(tmp_path: Path, monkeypatch):
-    """PR #48 第 1 輪審查阻擋項：拒絕紀錄與額度快取必須出自同一個 T3 資料目錄（home=None 的實際呼叫路徑）。
-    T3CODE_HOME 指向另一個資料目錄時兩者都讀那裡；家目錄在行程內換過時，不能讀到匯入時的舊家目錄快取。"""
+    """PR #48 第 1、2 輪審查阻擋項：拒絕紀錄與額度觀測必須出自同一個環境（home=None 的實際呼叫路徑）。
+    T3CODE_HOME 指向另一個資料目錄時兩者都讀那裡、不採信沒記 T3 目錄的 DeskCat；家目錄在行程內換過時，
+    不能讀到匯入時的舊家目錄快取，也不能穿透宿主的 APPDATA 讀 DeskCat（isolated_environ 會保留 APPDATA）。"""
     accounts = importlib.import_module("accounts")
     homes = importlib.import_module("homes")
     now = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
     real_utc_now = account_pool.utc_now
     monkeypatch.setattr(account_pool, "utc_now", lambda v=None: real_utc_now(now if v is None else v))
-    monkeypatch.setattr(account_pool, "deskcat_agy_snapshot", lambda *args, **kwargs: {})
     iid = "ag_fixture"
     instance = {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "fixture"}
+    host_appdata = tmp_path / "host" / "AppData" / "Roaming"
+    _deskcat_file(host_appdata, iid)  # 宿主 DeskCat：新鮮、滿額，隔離環境不該讀到
 
-    def use_home(home: Path, frozen: Path | None = None, t3_override: Path | None = None) -> None:
+    def use_home(home: Path, frozen: Path | None = None, t3_override: Path | None = None,
+                 appdata: Path | None = None) -> None:
         home.mkdir(parents=True, exist_ok=True)
         for var in ("USERPROFILE", "HOME"):
             monkeypatch.setenv(var, str(home))
+        monkeypatch.setenv("APPDATA", str(appdata or host_appdata))
         monkeypatch.setattr(homes, "HOME", frozen or home)
         if t3_override:
             monkeypatch.setenv("T3CODE_HOME", str(t3_override))
@@ -374,6 +389,25 @@ def test_t3_rejection_and_cache_come_from_same_t3_root(tmp_path: Path, monkeypat
     use_home(iso_home, frozen=host)
     _agy_rejection_db(iso_home / ".t3", iid, (REJECTED_AT, RESET_AT))
     assert verdict("c")[0] is True
+    assert verdict("c")[1] is False  # APPDATA 還指著宿主：宿主 DeskCat 的滿額也不能拿來解除，派工判斷也不放行
+    doc = account_pool.load_dispatch_state(tmp_path / "c" / ".omnikit", home=iso_home, now=now)
+    assert account_pool.is_blocked(doc, iid, driver="antigravity", model="gemini-4-neon", now=now)[0]  # 顯式傳 home 也一樣
+
+    # D：T3CODE_HOME 那邊見底，自己家目錄 APPDATA 底下的 DeskCat 滿額 → DeskCat 沒記 T3 目錄，不拿來推翻
+    home_d = tmp_path / "d" / "home"
+    alt = tmp_path / "d" / "alt_t3"
+    use_home(home_d, t3_override=alt, appdata=home_d / "AppData" / "Roaming")
+    _deskcat_file(home_d / "AppData" / "Roaming", iid)
+    _agy_rejection_db(alt, iid, (REJECTED_AT, RESET_AT))
+    _agy_cache(alt, iid, FRESH, (100, 100))
+    assert verdict("d")[0] is True
+
+    # E（對照）：一般環境，APPDATA 在自己家目錄底下、DeskCat 新鮮且兩窗有剩 → DeskCat 照常採信、解除
+    home_e = tmp_path / "e" / "home"
+    use_home(home_e, appdata=home_e / "AppData" / "Roaming")
+    _deskcat_file(home_e / "AppData" / "Roaming", iid)
+    _agy_rejection_db(home_e / ".t3", iid, (REJECTED_AT, RESET_AT))
+    assert verdict("e")[0] is False
 
 
 def _agy_usage_output(gemini_5h: float, gemini_weekly: float) -> str:
@@ -408,17 +442,15 @@ def test_t3_rejection_superseded_by_any_newer_quota_source(tmp_path: Path):
     home = tmp_path / "deskcat"
     _agy_rejection_db(home / ".t3", iid, (REJECTED_AT, RESET_AT))
     _agy_cache(home / ".t3", iid, FRESH, (0, 0))
-    quota_file = home / ".config" / "t3-deskcat" / "quota_v1.json"
-    quota_file.parent.mkdir(parents=True)
-
-    def deskcat(stale: bool) -> None:
-        windows = [{"family": "gemini", "span": "5h", "remainingPercent": 90},
-                   {"family": "gemini", "span": "weekly", "remainingPercent": 80}]
-        acc = {"provider": "antigravity", "accountId": f"ag:{iid}", "bindings": {"t3InstanceId": iid},
-               "updatedAt": FRESH, "stale": stale, "windows": windows}
-        quota_file.write_text(json.dumps({"schemaVersion": 1, "accounts": [acc]}), encoding="utf-8")
-
-    deskcat(stale=False)
+    _deskcat_file(home / ".config", iid, stale=False)
     assert not blocked(home)
-    deskcat(stale=True)
+    _deskcat_file(home / ".config", iid, stale=True)
     assert blocked(home)
+
+    # 觀測數字不是有限的正數（JSON 布林、NaN）不能當成有剩
+    home = tmp_path / "nonfinite"
+    _agy_rejection_db(home / ".t3", iid, (REJECTED_AT, RESET_AT))
+    for frac in (True, float("nan")):
+        account_pool.refresh_agy_usage(home / ".omnikit", iid, now=datetime(2026, 12, 4, 6, 0, tzinfo=UTC),
+                                       runner=lambda frac=frac: _agy_usage_output(frac, frac))
+        assert blocked(home)

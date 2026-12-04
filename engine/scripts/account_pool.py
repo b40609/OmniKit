@@ -37,6 +37,7 @@
 """
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -633,9 +634,13 @@ def load_dispatch_state(state, *, home=None, now=None):
     import homes
 
     doc = load_state(state)
-    db = homes.t3_userdata_dir(Path(home) if home else Path.home()) / "statev2.sqlite"
+    eff_home = Path(home) if home else Path.home()
+    t3_root = homes.t3_base_dir(eff_home)
+    db = t3_root / "userdata" / "statev2.sqlite"
     if not db.is_file():
         return doc
+    # DeskCat 的 quota_v1.json 沒記它屬於哪個 T3 資料目錄；T3CODE_HOME 指到別處時不拿它推翻那邊的拒絕。
+    deskcat_ok = homes.canonical(t3_root) == homes.canonical(eff_home / ".t3")
     query = """
         SELECT coalesce(a.provider_instance_id,r.provider_instance_id), i.updated_at,
                json_extract(i.payload_json,'$.failure.resetAt'),
@@ -661,10 +666,10 @@ def load_dispatch_state(state, *, home=None, now=None):
         2026-12-04 實例：12-03 的拒絕寫著重置在 12-10，把實例擋了 6 天；但 12-04 的快取兩個視窗都滿，實際也跑得動。
         觀測取派工判斷用的同一份 effective_agy_quota（DeskCat 優先，否則 agy /usage 與 T3 快取取較新者），
         時間看 fetched_at（資料本身的觀測時間；刷新失敗只更新 checked_at）。觀測早於拒絕、晚於現在、
-        標了 stale 或 error、缺任一視窗或任一視窗見底，都照舊擋。"""
+        標了 stale 或 error、缺任一視窗、任一視窗見底或不是有限數字，都照舊擋。"""
         if iid not in fresh:
             if not shared:
-                shared.append(deskcat_agy_snapshot(home=home))
+                shared.append(deskcat_agy_snapshot(home=home) if deskcat_ok else {})
             fresh[iid] = effective_agy_quota(doc["accounts"].get(iid), iid, home, shared=shared[0])
         q = fresh[iid] or {}
         seen = parse_ts(q.get("fetched_at"))
@@ -673,7 +678,7 @@ def load_dispatch_state(state, *, home=None, now=None):
         for key in (("gemini", "3p") if bucket == "default" else (bucket,)):
             ent = (q.get("buckets") or {}).get(key) or {}
             pcts = [ent.get("five_hour_remaining_pct"), ent.get("weekly_remaining_pct")]
-            if any(not isinstance(p, (int, float)) or p <= 0 for p in pcts):
+            if any(type(p) not in (int, float) or not math.isfinite(p) or p <= 0 for p in pcts):
                 return False
         return True
 
@@ -783,7 +788,7 @@ def parse_agy_usage(raw):
                 continue
             win = b.get("window") or ("weekly" if "week" in str(b.get("id", "")).lower() else "5h")
             frac = b.get("remaining_fraction")
-            pct = round(float(frac) * 100.0, 1) if isinstance(frac, (int, float)) else None
+            pct = round(float(frac) * 100.0, 1) if type(frac) in (int, float) and math.isfinite(frac) else None
             prefix = "weekly" if win == "weekly" else "five_hour"
             entry[f"{prefix}_remaining_pct"] = pct
             if b.get("reset_time"):
@@ -1641,8 +1646,13 @@ def t3_agy_quota(iid, home=None):
 
 def deskcat_config_dir(home=None):
     # Explicit homes (tests and isolated installs) never read the active Windows user's data.
+    # APPDATA 也要落在這個家目錄底下才採用：homes.isolated_environ 換了 USERPROFILE 卻保留宿主的 APPDATA，
+    # 只比 home == Path.home() 會穿透讀到宿主的 DeskCat（PR #48 第 2 輪審查）。
+    import homes
     home = Path(home) if home is not None else Path.home()
     appdata = os.environ.get("APPDATA") if home == Path.home() else None
+    if appdata and not homes.canonical(Path(appdata)).is_relative_to(homes.canonical(home)):
+        appdata = None
     return (Path(appdata) if appdata else home / ".config") / "t3-deskcat"
 
 
