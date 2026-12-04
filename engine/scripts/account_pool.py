@@ -53,6 +53,9 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import file_lock
+
 ERROR_KINDS = (
     "rate_limit",
     "quota_exhausted",
@@ -331,74 +334,32 @@ def _empty_account():
 
 
 LOCK_TIMEOUT_SEC = 10.0   # 等狀態檔鎖最多幾秒
-LOCK_STALE_SEC = 60.0     # 鎖檔超過這麼久沒放開，當作持有者已經死掉
+LOCK_STALE_SEC = 60.0     # 相容舊常數名（現改用作業系統核心檔案鎖，持有行程終止時由 OS 自動釋放）
 READ_RETRY_DELAYS = (0.05, 0.1, 0.25, 0.5, 1.0)  # Windows 別的行程正在 os.replace 時讀檔會 PermissionError
-_LOCK_GUARD = threading.Lock()
-_LOCK_REENTRY = {}  # (鎖檔絕對路徑, thread_ident) -> 同一執行緒重入深度
 
 
 class _StateLock:
-    """零相依的跨行程／跨執行緒鎖（同執行緒可重入）：用 O_CREAT|O_EXCL 建 pool-state.lock，拿不到就等；持有者當掉留下的舊鎖 60 秒後接手。"""
+    """零外部相依的跨行程／跨執行緒排他鎖（同執行緒可重入）：委派 file_lock.reentrant_file_lock，無過期鎖 unlink 競態。"""
 
     def __init__(self, path):
         self.path = Path(path)
-        self._key = None
+        self._stack = []
 
     def __enter__(self):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        key = (str(self.path.resolve()), threading.get_ident())
-        with _LOCK_GUARD:
-            depth = _LOCK_REENTRY.get(key, 0)
-            if depth > 0:
-                _LOCK_REENTRY[key] = depth + 1
-                self._key = key
-                return self
-        deadline = time.monotonic() + LOCK_TIMEOUT_SEC
-        while True:
-            try:
-                fd = os.open(str(self.path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, str(os.getpid()).encode())
-                os.close(fd)
-                with _LOCK_GUARD:
-                    _LOCK_REENTRY[key] = 1
-                self._key = key
-                return self
-            except FileExistsError:
-                try:
-                    if time.time() - self.path.stat().st_mtime > LOCK_STALE_SEC:
-                        self.path.unlink()
-                        continue
-                except OSError:
-                    pass
-            except PermissionError:
-                pass  # Windows：鎖檔正被刪除中
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"等 {self.path.name} 超過 {LOCK_TIMEOUT_SEC:g} 秒：別的行程一直佔著帳號池狀態檔")
-            time.sleep(0.05)
+        cm = file_lock.reentrant_file_lock(self.path, timeout=LOCK_TIMEOUT_SEC)
+        cm.__enter__()
+        self._stack.append(cm)
+        return self
 
-    def __exit__(self, *exc):
-        key = self._key
-        self._key = None
-        if key is None:
-            return False
-        release = False
-        with _LOCK_GUARD:
-            depth = _LOCK_REENTRY.get(key, 0)
-            if depth > 1:
-                _LOCK_REENTRY[key] = depth - 1
-            else:
-                _LOCK_REENTRY.pop(key, None)
-                release = True
-        if release:
-            try:
-                self.path.unlink()
-            except OSError:
-                pass
+    def __exit__(self, exc_type=None, exc_val=None, exc_tb=None):
+        if self._stack:
+            cm = self._stack.pop()
+            return bool(cm.__exit__(exc_type, exc_val, exc_tb))
         return False
 
 
 def state_lock(state):
-    return _StateLock(state_path(state).with_name("pool-state.lock"))
+    return _StateLock(Path(state) / "locks" / "pool-state.lock")
 
 
 def load_state(state):
@@ -446,23 +407,7 @@ def save_state(state, doc, now=None):
     doc = {**doc, "schema_version": 1, "updated_at": iso_utc(now)}
     raw = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
     with state_lock(state):
-        tmp = path.with_name(f"pool-state.{os.getpid()}.{os.urandom(4).hex()}.tmp")
-        try:
-            tmp.write_text(raw, encoding="utf-8")
-            for delay in (*READ_RETRY_DELAYS, None):
-                try:
-                    os.replace(tmp, path)
-                    break
-                except PermissionError:
-                    if delay is None:
-                        raise
-                    time.sleep(delay)
-        finally:
-            if tmp.exists():
-                try:
-                    tmp.unlink()
-                except OSError:
-                    pass
+        file_lock.atomic_write_text(path, raw)
     return doc
 
 
@@ -934,10 +879,17 @@ def claude_usage_path(state):
 def load_claude_snapshots(state):
     """回傳 {norm_dir: (原始鍵, snap)}，讓 Windows 大小寫與斜線不同也能對應同一個設定目錄。"""
     path = claude_usage_path(state)
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return {}
+    raw = None
+    for delay in (*READ_RETRY_DELAYS, None):
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8-sig"))
+            break
+        except PermissionError:
+            if delay is None:
+                return {}
+            time.sleep(delay)
+        except (OSError, ValueError):
+            return {}
     if not isinstance(raw, dict):
         return {}
     out = {}

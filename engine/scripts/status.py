@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import file_lock
 import statedir  # noqa: E402
 from fsretry import retry  # noqa: E402
 
@@ -82,44 +83,8 @@ def status_dir(state: Path | None = None) -> Path:
 
 @contextlib.contextmanager
 def status_lock(state: Path):
-    lock_file = state / "locks" / "status.lock"
-    lock_file.parent.mkdir(parents=True, exist_ok=True)
-    if not lock_file.is_file() or lock_file.stat().st_size == 0:
-        lock_file.write_bytes(b"0")
-    f = open(lock_file, "r+b")
-    try:
-        f.seek(0)
-        if os.name == "nt":
-            import msvcrt
-
-            for _ in range(100):
-                try:
-                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
-                    break
-                except OSError:
-                    import time
-
-                    time.sleep(0.05)
-            else:
-                msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)
-            try:
-                yield
-            finally:
-                try:
-                    f.seek(0)
-                    msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
-                except OSError:
-                    pass
-        else:
-            import fcntl
-
-            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
-            try:
-                yield
-            finally:
-                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
-    finally:
-        f.close()
+    with file_lock.reentrant_file_lock(Path(state) / "locks" / "status.lock"):
+        yield
 
 
 def _git_env(sdir: Path, extra_env: dict[str, str] | None = None) -> dict[str, str]:
@@ -138,7 +103,7 @@ def _run_git(sdir: Path, args: list[str], *, timeout: int = 15, extra_env: dict[
     git_exe = shutil.which("git")
     if not git_exe:
         return 127, "", "找不到 git 執行檔"
-    cmd = [git_exe, "-c", "core.longpaths=true"]
+    cmd = [git_exe, "-c", "core.longpaths=true", "-c", "core.quotepath=false"]
     if use_git_dir:
         # 使用相對於 cwd(sdir) 的 .git，避免 Windows 含中文長路徑超過 260 UTF-8 bytes 觸發 fatal: '$GIT_DIR' too big
         cmd.extend(["--git-dir=.git", "--work-tree=."])
@@ -369,10 +334,10 @@ def inspect_now_file(path: Path) -> dict[str, Any]:
 
 
 def _candidate_now_rels(sdir: Path, rel_paths: list[str] | None, extra_env: dict[str, str] | None) -> list[str]:
+    found: list[str] = []
     if rel_paths:
-        found: list[str] = []
         for raw in rel_paths:
-            norm = os.path.normpath(str(raw)).replace("\\", "/").lstrip("/")
+            norm = os.path.normpath(str(raw)).replace("\\", "/").lstrip("/").removeprefix("./")
             if norm in (".", ""):
                 for nf in sorted(sdir.glob("*/NOW.md")):
                     found.append(f"{nf.parent.name}/NOW.md")
@@ -384,21 +349,26 @@ def _candidate_now_rels(sdir: Path, rel_paths: list[str] | None, extra_env: dict
                     cand = target / "NOW.md"
                     if cand.is_file():
                         found.append(f"{target.relative_to(sdir).as_posix()}/NOW.md")
-        return list(dict.fromkeys(found))
-    rc, out, _ = _run_git(sdir, ["status", "--porcelain"], extra_env=extra_env)
-    if rc != 0:
-        return []
-    rels: list[str] = []
-    for ln in out.splitlines():
-        if len(ln) < 4:
-            continue
-        raw_p = ln[3:].strip().strip('"').replace("\\", "/")
-        if " -> " in raw_p:
-            raw_p = raw_p.split(" -> ", 1)[1].strip().strip('"')
-        norm_p = os.path.normpath(raw_p).replace("\\", "/").lstrip("/")
-        if _NOW_REL_RE.match(norm_p):
-            rels.append(norm_p)
-    return list(dict.fromkeys(rels))
+    status_args = ["status", "--porcelain=v1", "-z", "-uall"]
+    if rel_paths:
+        status_args.extend(["--", *rel_paths])
+    rc, out, _ = _run_git(sdir, status_args, extra_env=extra_env, strip_stdout=False)
+    if rc == 0 and out:
+        tokens = out.split("\0")
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            idx += 1
+            if len(tok) < 4:
+                continue
+            xy = tok[:2]
+            raw_p = tok[3:]
+            if xy[0] in ("R", "C") and idx < len(tokens):
+                idx += 1  # porcelain -z 對 rename/copy 為「XY new_path\0orig_path\0」
+            norm_p = os.path.normpath(raw_p).replace("\\", "/").lstrip("/").removeprefix("./")
+            if _NOW_REL_RE.match(norm_p):
+                found.append(norm_p)
+    return list(dict.fromkeys(found))
 
 
 def save_status(
@@ -616,6 +586,11 @@ def _classify_now_heading(title: str) -> str | None:
     return None
 
 
+def _is_placeholder_item(text: str) -> bool:
+    cleaned = str(text or "").strip().strip("()（）").strip().lower()
+    return cleaned in {"", "無", "暫無", "none", "n/a", "-"}
+
+
 def archive_project_now(
     project_id: str,
     *,
@@ -629,130 +604,250 @@ def archive_project_now(
     sdir = status_dir(base_state)
     proj_dir = sdir / pid
     now_f = proj_dir / "NOW.md"
-    if not now_f.is_file():
-        return {"ok": False, "error": f"找不到 {now_f}"}
+    lock_ctx = contextlib.nullcontext() if dry_run else status_lock(base_state)
+    with lock_ctx:
+        if not now_f.is_file():
+            return {"ok": False, "error": f"找不到 {now_f}"}
 
-    raw_bytes = now_f.read_bytes()
-    raw_text = raw_bytes.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
-    day = datetime.now().astimezone().strftime("%Y%m%d")
-    arch_dir = proj_dir / "archive"
-    arch_f = arch_dir / f"NOW-{day}.md"
-    seq = 2
-    while arch_f.is_file():
-        arch_f = arch_dir / f"NOW-{day}-{seq}.md"
-        seq += 1
-    arch_rel = f"archive/{arch_f.name}"
+        raw_bytes = retry(now_f.read_bytes)
+        raw_text = raw_bytes.decode("utf-8-sig", errors="replace").replace("\r\n", "\n")
+        day = datetime.now().astimezone().strftime("%Y%m%d")
+        arch_dir = proj_dir / "archive"
+        arch_f = arch_dir / f"NOW-{day}.md"
+        seq = 2
+        while arch_f.is_file():
+            arch_f = arch_dir / f"NOW-{day}-{seq}.md"
+            seq += 1
+        arch_rel = f"archive/{arch_f.name}"
 
-    # 依 collector.parse_now_md 完全相同的 ## / ### 分類規則收集各段落，防止跨子標題的 roadmap 步驟流失
-    header: list[str] = []
-    buckets: dict[str, list[str]] = {
-        "roadmap": [], "critiques": [], "decisions": [], "next_actions": [], "active_lines": [], "wont_do": [],
-    }
-    cur_bucket: str | None = None
-    seen_heading = False
-    for ln in raw_text.splitlines():
-        hm = _H23_RE.match(ln)
-        if hm:
-            seen_heading = True
-            cur_bucket = _classify_now_heading(hm.group(2))
-            continue
-        if not seen_heading:
-            header.append(ln)
-        elif cur_bucket in buckets:
-            buckets[cur_bucket].append(ln)
+        # 依 collector.parse_now_md 完全相同的 ## / ### 分類規則收集各段落，防止跨子標題的 roadmap 步驟流失
+        header: list[str] = []
+        buckets: dict[str, list[str]] = {
+            "roadmap": [],
+            "conclusions": [],
+            "critiques": [],
+            "decisions": [],
+            "next_actions": [],
+            "active_lines": [],
+            "wont_do": [],
+        }
+        cur_bucket: str | None = None
+        seen_heading = False
+        for ln in raw_text.splitlines():
+            hm = _H23_RE.match(ln)
+            if hm:
+                seen_heading = True
+                cur_bucket = _classify_now_heading(hm.group(2))
+                continue
+            if not seen_heading:
+                header.append(ln)
+            elif cur_bucket in buckets:
+                buckets[cur_bucket].append(ln)
 
-    # 保留開頭標題與 meta（更新時間、專案路徑、分支、主線對話），裁掉過長括號註記但不丟主線連結
-    clean_header: list[str] = []
-    for ln in header:
-        s = ln.rstrip()
-        if not s:
-            continue
-        if s.startswith("# ") or any(k in s for k in ("更新時間", "專案路徑", "本機路徑", "分支", "主線對話")):
-            if "分支" in s and len(s) > 180:
-                s = re.split(r"[（(]", s, maxsplit=1)[0].strip()
-            clean_header.append(s)
+        # 保留開頭標題與 meta（更新時間、專案路徑、分支、主線對話），裁掉過長括號註記但不丟主線連結
+        clean_header: list[str] = []
+        for ln in header:
+            s = ln.rstrip()
+            if not s:
+                continue
+            if s.startswith("# ") or any(k in s for k in ("更新時間", "專案路徑", "本機路徑", "分支", "主線對話")):
+                if "分支" in s and len(s) > 180:
+                    s = re.split(r"[（(]", s, maxsplit=1)[0].strip()
+                clean_header.append(s)
 
-    # 完工路徑：原樣保留進度摘要句與「全部」會被 parse_now_md 算進 progress.steps 的項目（絕不截斷或砍條數）
-    roadmap_lines: list[str] = []
-    got_summary = False
-    for ln in buckets["roadmap"]:
-        s = ln.strip()
-        if not s:
-            continue
-        if _CHECKBOX_ANY_RE.match(ln) or _BULLET_ANY_RE.match(ln):
-            roadmap_lines.append(ln.rstrip())
-        elif not got_summary and not s.startswith(("-", "*", "#")):
-            roadmap_lines.append(s)
-            got_summary = True
-        elif any(k in s for k in ("上坡", "下坡", "⛰", "🛷")):
-            roadmap_lines.append(s)
+        # 完工路徑：原樣保留進度摘要句與「全部」會被 parse_now_md 算進 progress.steps 的項目（絕不截斷或砍條數）
+        roadmap_lines: list[str] = []
+        got_summary = False
+        for ln in buckets["roadmap"]:
+            s = ln.strip()
+            if not s:
+                continue
+            if _CHECKBOX_ANY_RE.match(ln) or _BULLET_ANY_RE.match(ln):
+                roadmap_lines.append(ln.rstrip())
+            elif not got_summary and not s.startswith(("-", "*", "#")):
+                roadmap_lines.append(s)
+                got_summary = True
+            elif any(k in s for k in ("上坡", "下坡", "⛰", "🛷")):
+                roadmap_lines.append(s)
 
-    open_critiques = [ln.strip() for ln in buckets["critiques"] if _CHECKBOX_OPEN_RE.match(ln)]
-    decisions_wait = [ln.rstrip() for ln in buckets["decisions"] if ln.strip()]
-    next_raw = [ln.rstrip() for ln in buckets["next_actions"] if ln.strip()]
-    active_raw = [ln.strip() for ln in buckets["active_lines"] if ln.strip()]
-    wont_raw = [ln.strip() for ln in buckets["wont_do"] if ln.strip()]
+        # 不滿意待改：保留未勾選 [ ] 以及未加勾選框的手寫未結案項目；僅濾除已勾選 [x] 與「無」佔位句
+        open_critiques: list[str] = []
+        for ln in buckets["critiques"]:
+            s = ln.strip()
+            if not s:
+                continue
+            cb = _CHECKBOX_ANY_RE.match(ln)
+            if cb:
+                if cb.group(1) == " " and not _is_placeholder_item(cb.group(2)):
+                    open_critiques.append(s)
+                continue
+            bm = _BULLET_ANY_RE.match(ln)
+            body = bm.group(1) if bm else s
+            if not _is_placeholder_item(body):
+                open_critiques.append(s)
 
-    # 若原檔已有受管區內容則原樣保留
-    managed_inner = "- （由 `mem.py render` 自動編譯現役定案）"
-    if MEM_DECISIONS_BEGIN in raw_text and MEM_DECISIONS_END in raw_text:
-        b_i = raw_text.index(MEM_DECISIONS_BEGIN) + len(MEM_DECISIONS_BEGIN)
-        e_i = raw_text.index(MEM_DECISIONS_END)
-        if e_i > b_i and raw_text[b_i:e_i].strip():
-            managed_inner = raw_text[b_i:e_i].strip()
+        def _non_placeholder_lines(raw_list: list[str], *, strip_both: bool = True) -> list[str]:
+            out_lines: list[str] = []
+            for ln in raw_list:
+                s = ln.strip() if strip_both else ln.rstrip()
+                if not s.strip():
+                    continue
+                bm = _BULLET_ANY_RE.match(ln)
+                body = bm.group(1) if bm else s
+                if not _is_placeholder_item(body):
+                    out_lines.append(s)
+            return out_lines
 
-    def _assemble(act_n: int, wd_n: int, max_c: int, *, compact_managed: bool = False) -> str:
-        act_body = "\n".join(_compact_lines(active_raw, limit_items=act_n, max_chars=max_c)) if act_n > 0 else ""
-        wd_body = "\n".join(_compact_lines(wont_raw, limit_items=wd_n, max_chars=max_c)) if wd_n > 0 else ""
-        m_body = "- （由 `mem.py render` 自動編譯現役定案）" if compact_managed else managed_inner
-        parts = [
-            "\n".join(clean_header),
-            "\n## 完工路徑\n\n" + ("\n".join(roadmap_lines) if roadmap_lines else "- （無）"),
-            f"\n## 目前結論\n\n{MEM_DECISIONS_BEGIN}\n{m_body}\n{MEM_DECISIONS_END}",
-            "\n## 不滿意待改\n\n" + ("\n".join(open_critiques) if open_critiques else "- 無"),
-            "\n## 進行中的線\n\n" + (act_body or f"- 詳見 [{arch_f.name}]({arch_rel})"),
-            "\n## 等使用者決定的事\n\n" + ("\n".join(decisions_wait) if decisions_wait else "- 無"),
-            "\n## 定了不做\n\n" + (wd_body or f"- 詳見 [{arch_f.name}]({arch_rel})"),
-            "\n## 下一步\n\n" + ("\n".join(next_raw) if next_raw else "- 無"),
-            f"\n## 封存\n\n- 完整歷史紀錄已歸檔至 [{arch_f.name}]({arch_rel})（歸檔前 {len(raw_bytes):,} bytes）\n",
-        ]
-        return "\n".join(parts).rstrip() + "\n"
+        decisions_wait = _non_placeholder_lines(buckets["decisions"], strip_both=False)
+        next_raw = _non_placeholder_lines(buckets["next_actions"], strip_both=False)
+        active_raw = _non_placeholder_lines(buckets["active_lines"], strip_both=True)
+        wont_raw = _non_placeholder_lines(buckets["wont_do"], strip_both=True)
 
-    rendered = _assemble(3, 6, 220)
-    for act_n, wd_n, max_c, cm in (
-        (3, 4, 160, False),
-        (2, 2, 120, False),
-        (1, 1, 90, False),
-        (1, 0, 80, False),
-        (0, 0, 80, False),
-        (0, 0, 80, True),
-    ):
-        if len(rendered.encode("utf-8")) <= max_bytes:
-            break
-        rendered = _assemble(act_n, wd_n, max_c, compact_managed=cm)
+        # 目前結論：精準識別成對受管標記（含與文字同行情況），保留受管區前後手寫結論順序；單邊孤兒標記時剝除標記不吞手寫行
+        concl_raw = "\n".join(buckets["conclusions"])
+        managed_inner = "- （由 `mem.py render` 自動編譯現役定案）"
+        if (
+            concl_raw.count(MEM_DECISIONS_BEGIN) == 1
+            and concl_raw.count(MEM_DECISIONS_END) == 1
+            and concl_raw.index(MEM_DECISIONS_BEGIN) < concl_raw.index(MEM_DECISIONS_END)
+        ):
+            b_pos = concl_raw.index(MEM_DECISIONS_BEGIN)
+            e_pos = concl_raw.index(MEM_DECISIONS_END)
+            inner_txt = concl_raw[b_pos + len(MEM_DECISIONS_BEGIN) : e_pos].strip()
+            if inner_txt:
+                managed_inner = inner_txt
+            before_src = concl_raw[:b_pos].splitlines()
+            after_src = concl_raw[e_pos + len(MEM_DECISIONS_END) :].splitlines()
+        else:
+            if (
+                raw_text.count(MEM_DECISIONS_BEGIN) == 1
+                and raw_text.count(MEM_DECISIONS_END) == 1
+                and raw_text.index(MEM_DECISIONS_BEGIN) < raw_text.index(MEM_DECISIONS_END)
+            ):
+                b_pos = raw_text.index(MEM_DECISIONS_BEGIN) + len(MEM_DECISIONS_BEGIN)
+                e_pos = raw_text.index(MEM_DECISIONS_END)
+                if raw_text[b_pos:e_pos].strip():
+                    managed_inner = raw_text[b_pos:e_pos].strip()
+            if concl_raw.count(MEM_DECISIONS_BEGIN) + concl_raw.count(MEM_DECISIONS_END) == 1:
+                cleaned_concl = concl_raw.replace(MEM_DECISIONS_BEGIN, "").replace(MEM_DECISIONS_END, "")
+                before_src = cleaned_concl.splitlines()
+            else:
+                before_src = buckets["conclusions"]
+            after_src = []
 
-    new_bytes = len(rendered.encode("utf-8"))
-    within_limit = new_bytes <= max_bytes
-    if not dry_run and within_limit:
-        with status_lock(base_state):
+        mc_before = _non_placeholder_lines(before_src, strip_both=True)
+        mc_after = _non_placeholder_lines(after_src, strip_both=True)
+
+        def _slice_compact(items: list[str], limit_n: int | None, max_c: int | None) -> str:
+            if limit_n is None:
+                return "\n".join(items)
+            if limit_n > 0:
+                return "\n".join(_compact_lines(items, limit_items=limit_n, max_chars=max_c or 220))
+            return ""
+
+        def _assemble(
+            act_n: int | None,
+            wd_n: int | None,
+            mc_n: int | None,
+            cr_n: int | None,
+            max_c: int | None,
+            *,
+            compact_managed: bool = False,
+            dec_n: int | None = None,
+            nxt_n: int | None = None,
+        ) -> str:
+            act_body = _slice_compact(active_raw, act_n, max_c)
+            wd_body = _slice_compact(wont_raw, wd_n, max_c)
+            cr_body = _slice_compact(open_critiques, cr_n, max_c)
+            dec_body = _slice_compact(decisions_wait, dec_n, max_c)
+            nxt_body = _slice_compact(next_raw, nxt_n, max_c)
+
+            if mc_n is None and max_c is None:
+                mcb_body = "\n".join(mc_before)
+                mca_body = "\n".join(mc_after)
+            elif mc_n and mc_n > 0:
+                b_take = min(len(mc_before), mc_n)
+                a_take = max(0, mc_n - b_take)
+                mcb_body = _slice_compact(mc_before, b_take, max_c)
+                mca_body = _slice_compact(mc_after, a_take, max_c)
+            else:
+                mcb_body = ""
+                mca_body = ""
+
+            m_body = "- （由 `mem.py render` 自動編譯現役定案）" if compact_managed else managed_inner
+            concl_blocks = [x for x in (mcb_body, f"{MEM_DECISIONS_BEGIN}\n{m_body}\n{MEM_DECISIONS_END}", mca_body) if x]
+            act_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if active_raw else "- 無"
+            wd_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if wont_raw else "- 無"
+            cr_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if open_critiques else "- 無"
+            dec_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if decisions_wait else "- 無"
+            nxt_fallback = f"- 詳見 [{arch_f.name}]({arch_rel})" if next_raw else "- 無"
+            parts = [
+                "\n".join(clean_header),
+                "\n## 完工路徑\n\n" + ("\n".join(roadmap_lines) if roadmap_lines else "- （無）"),
+                "\n## 目前結論\n\n" + "\n".join(concl_blocks),
+                "\n## 不滿意待改\n\n" + (cr_body or cr_fallback),
+                "\n## 進行中的線\n\n" + (act_body or act_fallback),
+                "\n## 等使用者決定的事\n\n" + (dec_body or dec_fallback),
+                "\n## 定了不做\n\n" + (wd_body or wd_fallback),
+                "\n## 下一步\n\n" + (nxt_body or nxt_fallback),
+                f"\n## 封存\n\n- 完整歷史紀錄已歸檔至 [{arch_f.name}]({arch_rel})（歸檔前 {len(raw_bytes):,} bytes）\n",
+            ]
+            return "\n".join(parts).rstrip() + "\n"
+
+        # 先嘗試不裁切任何項目（原檔未超標時零資訊流失、順序完全保真）
+        rendered = _assemble(None, None, None, None, None)
+        min_act = 1 if active_raw else 0
+        min_mc = 1 if (mc_before or mc_after) else 0
+        min_cr = 1 if open_critiques else 0
+        min_dec = 1 if decisions_wait else 0
+        min_nxt = 1 if next_raw else 0
+        for act_n, wd_n, mc_n, cr_n, max_c, cm, dec_n, nxt_n in (
+            (8, 8, 8, 8, 300, False, None, None),
+            (5, 6, 5, 5, 220, False, None, None),
+            (3, 6, 3, 3, 220, False, None, None),
+            (3, 4, 3, 3, 160, False, None, None),
+            (2, 2, 2, 2, 120, False, None, None),
+            (1, 1, 1, 1, 90, False, None, None),
+            (1, 0, 1, 1, 80, False, None, None),
+            (1, 0, 1, 1, 80, True, None, None),
+            (1, 0, 1, 1, 48, True, None, None),
+            (1, 0, 1, 1, 48, True, max(min_dec, 2), max(min_nxt, 2)),
+            (1, 0, 1, 1, 48, True, min_dec, min_nxt),
+        ):
+            if len(rendered.encode("utf-8")) <= max_bytes:
+                break
+            rendered = _assemble(
+                max(min_act, act_n),
+                wd_n,
+                max(min_mc, mc_n),
+                max(min_cr, cr_n),
+                max_c,
+                compact_managed=cm,
+                dec_n=dec_n,
+                nxt_n=nxt_n,
+            )
+
+        new_bytes = len(rendered.encode("utf-8"))
+        within_limit = new_bytes <= max_bytes
+        if not dry_run and within_limit:
             arch_dir.mkdir(parents=True, exist_ok=True)
             retry(arch_f.write_bytes, raw_bytes)
             _write_text_lf(now_f, rendered)
-    return {
-        "ok": within_limit,
-        "project_id": pid,
-        "dry_run": dry_run,
-        "archive_path": str(arch_f),
-        "archive_rel": arch_rel,
-        "before_bytes": len(raw_bytes),
-        "after_bytes": new_bytes,
-        "limit": max_bytes,
-        "note": (
-            f"NOW.md 冷熱歸檔完成：{len(raw_bytes):,} B → {new_bytes:,} B（封存於 {arch_rel}）"
-            if within_limit
-            else f"NOW.md 保留全部進度步驟後仍超過上限（{new_bytes:,} B > {max_bytes:,} B），未覆寫原檔"
-        ),
-    }
+        return {
+            "ok": within_limit,
+            "project_id": pid,
+            "dry_run": dry_run,
+            "archive_path": str(arch_f),
+            "archive_rel": arch_rel,
+            "before_bytes": len(raw_bytes),
+            "after_bytes": new_bytes,
+            "limit": max_bytes,
+            "note": (
+                f"NOW.md 冷熱歸檔完成：{len(raw_bytes):,} B → {new_bytes:,} B（封存於 {arch_rel}）"
+                if within_limit
+                else f"NOW.md 保留全部進度步驟後仍超過上限（{new_bytes:,} B > {max_bytes:,} B），未覆寫原檔"
+            ),
+        }
 
 
 def bind_remote(remote_url: str, *, state: Path | None = None, extra_env: dict[str, str] | None = None) -> dict[str, Any]:
@@ -880,18 +975,52 @@ def restore_project_now(
     if not (sdir / ".git").exists():
         raise FileNotFoundError("此狀態板尚未建立版本紀錄")
     rel = f"{pid}/NOW.md"
-    rc, content, err = _run_git(sdir, ["show", f"{clean_rev}:{rel}"], extra_env=extra_env, strip_stdout=False)
-    if rc != 0:
-        raise ValueError(f"找不到指定版本的狀態板內容：{err}")
-    target = (sdir / pid / "NOW.md").resolve()
-    _write_text_lf(target, content + ("\n" if content and not content.endswith("\n") else ""))
-    save_res = save_status(
-        state=base_state,
-        message=f"status({pid}): 還原至版本 {clean_rev[:7]}",
-        rel_paths=[rel],
-        extra_env=extra_env,
-    )
-    return {"ok": True, "project_id": pid, "restored_from": clean_rev, "save": save_res}
+    with status_lock(base_state):
+        rc, content, err = _run_git(sdir, ["show", f"{clean_rev}:{rel}"], extra_env=extra_env, strip_stdout=False)
+        if rc != 0:
+            raise ValueError(f"找不到指定版本的狀態板內容：{err}")
+        base_resolved = sdir.resolve()
+        target = (sdir / pid / "NOW.md").resolve()
+        if base_resolved not in target.parents:
+            raise ValueError("不合法的狀態板路徑")
+        had_prev = target.is_file()
+        prev_bytes = retry(target.read_bytes) if had_prev else b""
+        rc_ls, ls_out, _ = _run_git(sdir, ["ls-files", "-s", "--", rel], extra_env=extra_env)
+        prev_idx_meta: tuple[str, str] | None = None
+        if rc_ls == 0 and ls_out:
+            first_ln = ls_out.splitlines()[0]
+            meta_cols = first_ln.split("\t", 1)[0].split()
+            if len(meta_cols) >= 2:
+                prev_idx_meta = (meta_cols[0], meta_cols[1])
+
+        _write_text_lf(target, content + ("\n" if content and not content.endswith("\n") else ""))
+        save_res = save_status(
+            state=base_state,
+            message=f"status({pid}): 還原至版本 {clean_rev[:7]}",
+            rel_paths=[rel],
+            extra_env=extra_env,
+        )
+        if not save_res.get("ok"):
+            if had_prev:
+                retry(target.write_bytes, prev_bytes)
+            else:
+                target.unlink(missing_ok=True)
+                with contextlib.suppress(OSError):
+                    if target.parent != base_resolved and not any(target.parent.iterdir()):
+                        target.parent.rmdir()
+            if prev_idx_meta is not None:
+                mode_s, sha_s = prev_idx_meta
+                _run_git(sdir, ["update-index", "--cacheinfo", f"{mode_s},{sha_s},{rel}"], extra_env=extra_env)
+            else:
+                _run_git(sdir, ["rm", "--cached", "-q", "-f", "--", rel], extra_env=extra_env)
+            return {
+                "ok": False,
+                "project_id": pid,
+                "restored_from": clean_rev,
+                "error": save_res.get("note") or save_res.get("error") or "還原狀態板失敗",
+                "save": save_res,
+            }
+        return {"ok": True, "project_id": pid, "restored_from": clean_rev, "save": save_res}
 
 
 def selftest() -> int:

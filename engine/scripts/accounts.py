@@ -36,11 +36,13 @@ import os
 import re
 import sys
 import tempfile
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dispatch  # noqa: E402  同一個資料夾：讀 Markdown 裡的 yaml 區塊、政策、profile
+import file_lock
+from fsretry import retry
 
 THINKING = dispatch.THINKING
 PERMS = ("allowed", "needs_ack", "forbidden")
@@ -137,7 +139,7 @@ def matrix_path(state):
 
 def load_matrix(state):
     try:
-        parsed = json.loads(matrix_path(state).read_text(encoding="utf-8-sig"))
+        parsed = json.loads(retry(matrix_path(state).read_bytes).decode("utf-8-sig"))
         return parsed if isinstance(parsed, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -493,19 +495,26 @@ def probe_steps_text(plan):
 
 def record(state, results, now=None):
     """results：[{instance, model, ok, level?, rules_version?, seconds?, note?}]。同實例同模型以新的為準。"""
-    m = load_matrix(state)
-    ts = (now or datetime.now(timezone.utc)).isoformat(timespec="seconds")
     for r in results:
-        if not r.get("instance") or not r.get("model") or "ok" not in r:
+        if not isinstance(r, dict) or not r.get("instance") or not r.get("model") or "ok" not in r:
             raise ValueError(f"每一筆要有 instance、model、ok：{r}")
-        inst = m.setdefault(r["instance"], {"models": {}})
-        inst["checked_at"] = ts
-        inst["models"][r["model"]] = {k: r[k] for k in ("ok", "level", "rules_version", "seconds", "note") if k in r} | {"checked_at": ts}
-    path = matrix_path(state)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(m, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    base = Path(state)
+    ts = (now or datetime.now(UTC)).isoformat(timespec="seconds")
+    with file_lock.reentrant_file_lock(base / "locks" / "capabilities.lock"):
+        m = load_matrix(base)
+        for r in results:
+            inst = m.get(r["instance"])
+            if not isinstance(inst, dict):
+                inst = {"models": {}}
+                m[r["instance"]] = inst
+            if not isinstance(inst.get("models"), dict):
+                inst["models"] = {}
+            inst["checked_at"] = ts
+            inst["models"][r["model"]] = (
+                {k: r[k] for k in ("ok", "level", "rules_version", "seconds", "note") if k in r}
+                | {"checked_at": ts}
+            )
+        file_lock.atomic_write_text(matrix_path(base), json.dumps(m, ensure_ascii=False, indent=2))
     return m
 
 
