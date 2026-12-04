@@ -220,8 +220,9 @@ def test_dispatch_judge_checks_requested_bucket(tmp_path, monkeypatch):
         assert not allowed and fragment in why
 
 
-def _agy_rejection_db(home: Path, iid: str, observed: str, reset: str, model: str = "gemini-4-hydrogen") -> None:
-    db = home / ".t3/userdata/statev2.sqlite"
+def _agy_rejection_db(t3_root: Path, iid: str, *rejections: tuple[str, str], model: str | None = "gemini-4-hydrogen") -> None:
+    """在 <T3 資料目錄>/userdata/statev2.sqlite 寫入 T3 的用量拒絕；每筆 rejections 是 (觀測時間, 重置時間)。"""
+    db = t3_root / "userdata" / "statev2.sqlite"
     db.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(db)
     try:
@@ -234,22 +235,27 @@ def _agy_rejection_db(home: Path, iid: str, observed: str, reset: str, model: st
         """)
         selection = json.dumps({"modelSelection": {"instanceId": iid, "model": model}})
         conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES(?,?,?)", ("r", iid, selection))
-        conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES(?,?,?,?,?,?,?)",
-                     ("r", None, "error", "failed", "provider-thread:provider:antigravity:example", observed,
-                      json.dumps({"failure": {"class": "usage_limit", "resetAt": reset}})))
+        for observed, reset in rejections:
+            conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES(?,?,?,?,?,?,?)",
+                         ("r", None, "error", "failed", "provider-thread:provider:antigravity:example", observed,
+                          json.dumps({"failure": {"class": "usage_limit", "resetAt": reset}})))
         conn.commit()
     finally:
         conn.close()
 
 
-def _agy_cache(home: Path, iid: str, checked: str, gemini_used: tuple[float, float]) -> None:
-    path = home / ".t3/caches" / f"{iid}.json"
+def _agy_cache(t3_root: Path, iid: str, checked: str, gemini_used, p3_used=(0, 0)) -> None:
+    """在 <T3 資料目錄>/caches/<iid>.json 寫入 T3 的額度快照；某個 usedPercent 給 None 就不寫那個視窗。"""
+    path = t3_root / "caches" / f"{iid}.json"
     path.parent.mkdir(parents=True, exist_ok=True)
-    windows = [{"id": "gemini-5h", "kind": "session", "usedPercent": gemini_used[0]},
-               {"id": "gemini-weekly", "kind": "weekly", "usedPercent": gemini_used[1]},
-               {"id": "3p-5h", "kind": "session", "usedPercent": 0},
-               {"id": "3p-weekly", "kind": "weekly", "usedPercent": 0}]
+    pairs = [("gemini-5h", "session", gemini_used[0]), ("gemini-weekly", "weekly", gemini_used[1]),
+             ("3p-5h", "session", p3_used[0]), ("3p-weekly", "weekly", p3_used[1])]
+    windows = [{"id": wid, "kind": kind, "usedPercent": used} for wid, kind, used in pairs if used is not None]
     path.write_text(json.dumps({"usageLimits": {"checkedAt": checked, "windows": windows}}), encoding="utf-8")
+
+
+REJECTED_AT, RESET_AT = "2026-12-03T04:18:00Z", "2026-12-10T03:14:00Z"
+FRESH = "2026-12-04T07:26:32Z"
 
 
 def test_t3_rejection_superseded_by_fresher_cache_with_quota_left(tmp_path: Path):
@@ -258,19 +264,113 @@ def test_t3_rejection_superseded_by_fresher_cache_with_quota_left(tmp_path: Path
     now = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
     iid = "ag_fixture"
     state = tmp_path / ".omnikit"
-    _agy_rejection_db(tmp_path, iid, "2026-12-03T04:18:00Z", "2026-12-10T03:14:00Z")
+    t3 = tmp_path / ".t3"
+    _agy_rejection_db(t3, iid, (REJECTED_AT, RESET_AT))
 
     def blocked() -> bool:
         doc = account_pool.load_dispatch_state(state, home=tmp_path, now=now)
         return account_pool.is_blocked(doc, iid, driver="antigravity", model="gemini-4-neon", now=now)[0]
 
     assert blocked()  # 沒有快取：照舊擋
-    _agy_cache(tmp_path, iid, "2026-12-03T03:00:00Z", (0, 0))
+    _agy_cache(t3, iid, "2026-12-03T03:00:00Z", (0, 0))
     assert blocked()  # 快取查詢早於拒絕：不能拿來推翻
-    _agy_cache(tmp_path, iid, "2026-12-04T07:26:32Z", (0, 100))
+    _agy_cache(t3, iid, FRESH, (0, 100))
     assert blocked()  # 週視窗見底：照舊擋
-    _agy_cache(tmp_path, iid, "2026-12-04T09:00:00Z", (0, 0))
+    _agy_cache(t3, iid, "2026-12-04T09:00:00Z", (0, 0))
     assert blocked()  # 查詢時間在未來（時鐘不準）：不採信
-    _agy_cache(tmp_path, iid, "2026-12-04T07:26:32Z", (0, 0))
+    _agy_cache(t3, iid, FRESH, (0, 0))
     assert not blocked()  # 拒絕後重新查過且兩窗都有剩：解除
     assert not account_pool.state_path(state).exists()  # 唯讀投影，不寫回 pool-state
+
+
+def test_t3_rejection_supersede_edge_cases(tmp_path: Path):
+    """PR #48 第 1 輪審查補測：5 小時窗見底、缺窗、查詢時間等於拒絕時間、布林 usedPercent、
+    沒標模型的拒絕（default 桶要 gemini 與 3p 都有剩）、快取前後各一筆拒絕。"""
+    now = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
+    iid = "ag_fixture"
+    state = tmp_path / ".omnikit"
+
+    def blocked(t3: Path) -> bool:
+        doc = account_pool.load_dispatch_state(state, home=t3.parent, now=now)
+        return account_pool.is_blocked(doc, iid, driver="antigravity", model="gemini-4-neon", now=now)[0]
+
+    t3 = tmp_path / "bucket" / ".t3"
+    _agy_rejection_db(t3, iid, (REJECTED_AT, RESET_AT))
+    _agy_cache(t3, iid, FRESH, (100, 0))
+    assert blocked(t3)  # 5 小時窗見底
+    _agy_cache(t3, iid, FRESH, (0, None))
+    assert blocked(t3)  # 少了週窗
+    _agy_cache(t3, iid, REJECTED_AT, (0, 0))
+    assert blocked(t3)  # 查詢時間跟拒絕同一刻：不算之後重新查過
+    _agy_cache(t3, iid, FRESH, (False, False))
+    assert blocked(t3)  # JSON 布林不是百分比，不能當成 100% 剩餘
+    _agy_cache(t3, iid, FRESH, (0, 0))
+    assert not blocked(t3)
+
+    t3 = tmp_path / "default" / ".t3"
+    _agy_rejection_db(t3, iid, (REJECTED_AT, RESET_AT), model=None)
+    _agy_cache(t3, iid, FRESH, (0, 0), p3_used=(0, 100))
+    assert blocked(t3)  # 沒標模型的拒絕落在 default 桶：3p 見底照舊擋
+    _agy_cache(t3, iid, FRESH, (0, 0), p3_used=(None, None))
+    assert blocked(t3)  # 3p 兩窗都缺
+    _agy_cache(t3, iid, FRESH, (0, 0))
+    assert not blocked(t3)  # 兩桶四窗都有剩才解除
+
+    t3 = tmp_path / "mixed" / ".t3"
+    _agy_rejection_db(t3, iid, (REJECTED_AT, RESET_AT), ("2026-12-04T07:28:00Z", RESET_AT))
+    _agy_cache(t3, iid, FRESH, (0, 0))
+    assert blocked(t3)  # 快取之後又被拒一次：新的那筆照樣冷卻
+
+
+def test_t3_rejection_and_cache_come_from_same_t3_root(tmp_path: Path, monkeypatch):
+    """PR #48 第 1 輪審查阻擋項：拒絕紀錄與額度快取必須出自同一個 T3 資料目錄（home=None 的實際呼叫路徑）。
+    T3CODE_HOME 指向另一個資料目錄時兩者都讀那裡；家目錄在行程內換過時，不能讀到匯入時的舊家目錄快取。"""
+    accounts = importlib.import_module("accounts")
+    homes = importlib.import_module("homes")
+    now = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
+    real_utc_now = account_pool.utc_now
+    monkeypatch.setattr(account_pool, "utc_now", lambda v=None: real_utc_now(now if v is None else v))
+    monkeypatch.setattr(account_pool, "deskcat_agy_snapshot", lambda *args, **kwargs: {})
+    iid = "ag_fixture"
+    instance = {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "fixture"}
+
+    def use_home(home: Path, frozen: Path | None = None, t3_override: Path | None = None) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        for var in ("USERPROFILE", "HOME"):
+            monkeypatch.setenv(var, str(home))
+        monkeypatch.setattr(homes, "HOME", frozen or home)
+        if t3_override:
+            monkeypatch.setenv("T3CODE_HOME", str(t3_override))
+        else:
+            monkeypatch.delenv("T3CODE_HOME", raising=False)
+
+    def verdict(case: str) -> tuple[bool, bool]:
+        state = tmp_path / case / ".omnikit"
+        doc = account_pool.load_dispatch_state(state, now=now)
+        blk = account_pool.is_blocked(doc, iid, driver="antigravity", model="gemini-4-neon", now=now)[0]
+        _, judge, _ = accounts.annotate({}, {"instances": {iid: instance}}, ROOT / "data", state, pool_doc=doc,
+                                        t3={iid: {"driver": "antigravity", "enabled": True}}, rates={})
+        return blk, judge(iid, "gemini-4-neon")[0]
+
+    # A：T3CODE_HOME 那邊已見底，預設 ~/.t3 有別處的滿額快取 → 擋，派工判斷也不放行
+    alt = tmp_path / "a" / "alt_t3"
+    use_home(tmp_path / "a" / "home", t3_override=alt)
+    _agy_rejection_db(alt, iid, (REJECTED_AT, RESET_AT))
+    _agy_cache(alt, iid, FRESH, (100, 100))
+    _agy_cache(tmp_path / "a" / "home" / ".t3", iid, FRESH, (0, 0))
+    assert verdict("a") == (True, False)
+
+    # B：T3CODE_HOME 那邊的快取已刷新且兩窗都有剩，預設 ~/.t3 沒有快取 → 解除
+    alt = tmp_path / "b" / "alt_t3"
+    use_home(tmp_path / "b" / "home", t3_override=alt)
+    _agy_rejection_db(alt, iid, (REJECTED_AT, RESET_AT))
+    _agy_cache(alt, iid, FRESH, (0, 0))
+    assert verdict("b")[0] is False
+
+    # C：沒設 T3CODE_HOME，行程內把家目錄換成隔離目錄；匯入時的家目錄有滿額快取 → 不能拿來解除隔離目錄的拒絕
+    host, iso_home = tmp_path / "c" / "host", tmp_path / "c" / "iso"
+    host.mkdir(parents=True)
+    _agy_cache(host / ".t3", iid, FRESH, (0, 0))
+    use_home(iso_home, frozen=host)
+    _agy_rejection_db(iso_home / ".t3", iid, (REJECTED_AT, RESET_AT))
+    assert verdict("c")[0] is True

@@ -1122,13 +1122,15 @@ def t3_cache_usage_limits(path):
 
 
 def _t3_cache_limits(iid, home=None):
-    """~/.t3/caches/<實例 id>.json 的 usageLimits（dict，含 windows 清單）；讀不到、格式不對都回 None，不帶出任何內容。"""
+    """<T3 資料目錄>/caches/<實例 id>.json 的 usageLimits（dict，含 windows 清單）；讀不到、格式不對都回 None，不帶出任何內容。
+    T3 資料目錄跟 load_dispatch_state 讀 statev2.sqlite 同一套解析（homes.t3_base_dir：T3CODE_HOME 優先、當下的家目錄），
+    拒絕紀錄與額度快取才不會出自兩個不同的 T3 環境。"""
     import homes
-    base = Path(home) if home else homes.HOME
     if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
         return None
+    base = homes.t3_base_dir(Path(home) if home else Path.home())
     try:
-        lim = t3_cache_usage_limits(base / ".t3" / "caches" / f"{iid}.json")
+        lim = t3_cache_usage_limits(base / "caches" / f"{iid}.json")
     except (OSError, ValueError):
         return None
     if not isinstance(lim, dict) or not isinstance(lim.get("windows"), list):
@@ -1608,7 +1610,7 @@ def t3_agy_quota(iid, home=None):
             continue
         wid = str(w.get("id") or "").lower()
         used = w.get("usedPercent")
-        if not isinstance(used, (int, float)):
+        if not isinstance(used, (int, float)) or isinstance(used, bool):
             continue
         if wid.endswith("-weekly"):
             prefix = "weekly"
