@@ -78,14 +78,21 @@ def t3_instances(home=None):
         cfg_auth = cfg.get("auth") if isinstance(cfg.get("auth"), dict) else {}
         cfg_env = cfg.get("env") if isinstance(cfg.get("env"), dict) else {}
         spec_env = spec.get("env") if isinstance(spec.get("env"), dict) else {}
-        auth = cfg.get("authMethod") or cfg_auth.get("authMethod")
+        raw_auth = cfg.get("authMethod")
+        if not isinstance(raw_auth, str) or not raw_auth.strip():
+            raw_auth = cfg_auth.get("authMethod")
+        auth = raw_auth.strip() if isinstance(raw_auth, str) and raw_auth.strip() else None
         env_keys = set(cfg_env.keys()) | set(spec_env.keys())  # 只看有沒有這個名字，不讀值
-        if not auth and spec.get("driver") == "claudeAgent" and {"ANTHROPIC_API_KEY"} & env_keys:
+        drv = spec.get("driver") if isinstance(spec.get("driver"), str) else None
+        if not auth and drv == "claudeAgent" and {"ANTHROPIC_API_KEY"} & env_keys:
             auth = "api-key"
-        if not auth and spec.get("driver") == "codex" and {"OPENAI_API_KEY", "CODEX_API_KEY"} & env_keys:
+        if not auth and drv == "codex" and {"OPENAI_API_KEY", "CODEX_API_KEY"} & env_keys:
             auth = "api-key"
-        out[iid] = {"driver": spec.get("driver"), "label": spec.get("displayName") or iid,
-                    "enabled": spec.get("enabled", True), "auth_mode": auth,
+        disp = spec.get("displayName")
+        label = disp if isinstance(disp, str) and disp else iid
+        enabled = spec.get("enabled") if isinstance(spec.get("enabled"), bool) else True
+        out[iid] = {"driver": drv, "label": label,
+                    "enabled": enabled, "auth_mode": auth,
                     "home_path": cfg.get("homePath") if isinstance(cfg.get("homePath"), str) else None}
     return out
 
@@ -139,8 +146,13 @@ def load_matrix(state):
 # ---------- 名冊與規約 ----------
 
 def terms_row(terms, driver, auth):
+    if auth is not None and not isinstance(auth, str):
+        auth = None
     auth = auth or (terms.get("default_auth") or {}).get(driver)
-    row = ((terms.get("terms") or {}).get(driver) or {}).get(auth)
+    if not isinstance(auth, str):
+        auth = None
+    drv_terms = (terms.get("terms") or {}).get(driver)
+    row = drv_terms.get(auth) if isinstance(drv_terms, dict) and auth is not None else None
     if not row:
         return auth, {"verdict": "unknown", "auto_dispatch": "needs_ack", "auto_select": "needs_ack",
                       "quote": "規約表沒有這種登入方式，當成要知情同意"}

@@ -91,8 +91,16 @@ def infer_domain(
 
 
 def _parse_now_project_path(raw_line_val: str) -> str:
-    """解析 NOW.md 專案路徑欄位：切掉全形備註與管線，保留路徑內合法半形括號如 Work (2026)/AppA。"""
-    val = re.split(r"\s*[（｜|]\s*", raw_line_val.strip(), maxsplit=1)[0].strip("`\"' ")
+    """解析 NOW.md 專案路徑欄位：明確引號／反引號內視作字面路徑絕不剝括號，僅對裸路徑切全形備註、管線或尾端備註括號。"""
+    s = raw_line_val.strip()
+    if not s or s.startswith("（"):
+        return ""
+    if s[0] in ("`", '"', "'"):
+        q = s[0]
+        end = s.find(q, 1)
+        if end > 1:
+            return s[1:end].strip()
+    val = re.split(r"\s*[（｜|]\s*", s, maxsplit=1)[0].strip("`\"' ")
     if not val or val.startswith("（"):
         return ""
     if "(" in val:

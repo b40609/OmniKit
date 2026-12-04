@@ -92,12 +92,26 @@ NESTED = re.compile(
 SKIP_VAR = re.compile(r"(?i)(?:\bexport\s+|\$env:|\bset\s+)(HUSKY|SKIP|PREK_SKIP|PRE_COMMIT_ALLOW_NO_CONFIG)\s*=\s*[\"']?([^\s\"';]*)")
 GIT_CONFIG_ENV = re.compile(r"(?i)\bGIT_CONFIG_(?:KEY_\d+|PARAMETERS)\s*=\s*[\"']?[^\"'\s]*core\.hookspath")
 OWN_HOOK_DIRS = (".githooks", ".husky")  # repo 自己的 hook 目錄（install.ps1 設的就是 .githooks），不算繞過
-# 僅列必填下一個獨立參數值的 git commit 旗標；選填旗標如 -u/--untracked-files/-S 絕不可列入以免吃掉下一個旗標
-COMMIT_VALUE_FLAGS = {"-m", "--message", "-F", "--file", "-C", "--reuse-message", "-c", "--reedit-message",
-                      "--fixup", "--squash", "--author", "--date", "-t", "--template", "--trailer",
-                      "--cleanup", "--pathspec-from-file"}
-_COMMIT_SHORT_INLINE_VALUE = frozenset("mFCctuS")  # 單短橫線裡遇這些旗標時，同 token 後續字元屬 inline 參數值
-_COMMIT_SHORT_REQUIRED_NEXT = frozenset("mFCct")   # 僅當位於短旗標串最末字元時，才會消費下一個獨立 token 當參數值
+# 僅列必填下一個獨立參數值的 git commit 旗標（含 git 唯一長選項縮寫）；選填旗標如 -u/--untracked-files/-S 絕不可列入以免吃掉下一個旗標
+COMMIT_VALUE_FLAGS = {"-m", "-F", "-C", "-c", "-t", "-U"}
+_COMMIT_VALUE_LONG_PREFIXES = (
+    ("--message", "--m"),
+    ("--file", "--fil"),
+    ("--fixup", "--fix"),
+    ("--author", "--au"),
+    ("--date", "--da"),
+    ("--reedit-message", "--ree"),
+    ("--reuse-message", "--reu"),
+    ("--squash", "--sq"),
+    ("--trailer", "--tr"),
+    ("--template", "--te"),
+    ("--cleanup", "--c"),
+    ("--pathspec-from-file", "--pathspec-fr"),
+    ("--unified", "--uni"),
+    ("--inter-hunk-context", "--inter-"),
+)
+_COMMIT_SHORT_INLINE_VALUE = frozenset("mFCctuSU")  # 單短橫線裡遇這些旗標時，同 token 後續字元屬 inline 參數值
+_COMMIT_SHORT_REQUIRED_NEXT = frozenset("mFCctU")   # 僅當位於短旗標串最末字元時，才會消費下一個獨立 token 當參數值
 
 
 def _split_shell_segments(cmd: str) -> list[str]:
@@ -279,15 +293,22 @@ def _scan_commit_short_flag(tok: str) -> tuple[bool, bool]:
     return False, False
 
 
+def _is_commit_value_long_flag(tok: str) -> bool:
+    """檢查 tok 是否為 git commit 必填值長選項或其唯一無歧義縮寫（不含 = 內聯值）。"""
+    if not tok.startswith("--") or "=" in tok:
+        return False
+    return any(len(tok) >= len(min_p) and full.startswith(tok) for full, min_p in _COMMIT_VALUE_LONG_PREFIXES)
+
+
 def _iter_commit_flags(rest: list[str]):
-    """走訪 commit 子指令的旗標 token，僅跳過 -- 之後的路徑與必填值旗標之參數值，絕不吃掉選填旗標後的獨立旗標。"""
+    """走訪 commit 子指令的旗標 token，僅跳過 -- 之後的路徑與必填值旗標（含唯一長縮寫）之參數值，絕不吃掉選填旗標後的獨立旗標。"""
     i = 0
     while i < len(rest):
         t = rest[i]
         if t == "--":
             break
         yield t
-        if t in COMMIT_VALUE_FLAGS:
+        if t in COMMIT_VALUE_FLAGS or _is_commit_value_long_flag(t):
             i += 2
             continue
         _, consumes_next = _scan_commit_short_flag(t)
@@ -355,8 +376,7 @@ SECRET_NAME = re.compile(
     r"|\.credentials\.json|auth\.json|(?:oauth[-_]?)?tokens?\.json|\.npmrc|\.pypirc|service[-_]account[\w.-]*\.json)$")
 # 依位置判斷的機密：T3 的帳號快取（OmniKit 自己的 account_pool 要讀它取 usageLimits，見 OWN_READERS）
 SECRET_DIR = re.compile(r"(?i)(?:^|[/\\])\.t3[/\\]caches[/\\][^/\\]+\.json$")
-# 這些 OmniKit 程式自己會讀 ~/.t3/caches，只有真的在執行本倉 engine/scripts/account_pool.py 時才豁免（不可被註解、參數或外部同名檔繞過）
-OWN_READER_REL = re.compile(r"(?i)^(?:.*[/\\])?engine[/\\]scripts[/\\]account_pool\.py$")
+# 這些 OmniKit 程式自己會讀 ~/.t3/caches，僅以本倉 account_pool.py 的正規實體路徑為唯一信任依據（不接受倉外同名或同尾路徑）
 _OWN_ACCOUNT_POOL_PATH = (Path(__file__).resolve().parent / "account_pool.py").resolve()
 _UV_RUN_VALUE_FLAGS = {"--with", "--with-editable", "--with-requirements", "--python", "-p",
                        "--directory", "--project", "--env-file", "--from", "--index-url",
@@ -365,20 +385,22 @@ _UV_RUN_VALUE_FLAGS = {"--with", "--with-editable", "--with-requirements", "--py
 _PY_VALUE_FLAGS = {"-X", "-W"}
 
 
-def _is_trusted_account_pool(target: str) -> bool:
+def _is_trusted_account_pool(target: str, cwd: str | None = None) -> bool:
     raw = str(target or "").strip().strip("\"'")
     if not raw:
         return False
-    if OWN_READER_REL.fullmatch(raw):
-        return True
     try:
-        return Path(raw).resolve() == _OWN_ACCOUNT_POOL_PATH
+        p = Path(raw)
+        if not p.is_absolute():
+            base = Path(cwd) if cwd else Path.cwd()
+            p = base / p
+        return os.path.normcase(str(p.resolve())) == os.path.normcase(str(_OWN_ACCOUNT_POOL_PATH))
     except OSError:
         return False
 
 
-def _is_own_reader_command(toks: list[str]) -> bool:
-    """檢查這段指令實際執行的主程式是否為 OmniKit 的 account_pool.py（防 # 註解、cat 參數或外部同名檔繞過）。"""
+def _is_own_reader_command(toks: list[str], cwd: str | None = None) -> bool:
+    """檢查這段指令實際執行的主程式是否為 OmniKit 本倉的 account_pool.py（防 # 註解、cat 參數或倉外同名檔繞過）。"""
     t = list(toks)
     while t:
         if ENV_ASSIGN.fullmatch(t[0]) or t[0].lower() in WRAPPERS:
@@ -415,8 +437,8 @@ def _is_own_reader_command(toks: list[str]) -> bool:
                 i += 1
                 break
             i += 2 if t[i] in _PY_VALUE_FLAGS else 1
-        return i < len(t) and _is_trusted_account_pool(t[i])
-    return _is_trusted_account_pool(t[0])
+        return i < len(t) and _is_trusted_account_pool(t[i], cwd=cwd)
+    return _is_trusted_account_pool(t[0], cwd=cwd)
 # glob 展開前的樣式（cat .env*、cat .en[v]）：拿來對這些常見機密檔名比對
 GLOB_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "server.pem", "server.key", ".npmrc", ".netrc")
 READ_VERBS = {"cat", "type", "get-content", "gc", "head", "tail", "less", "more", "bat", "batcat", "sed", "awk", "grep",
@@ -449,7 +471,7 @@ def _secret_in_token(t: str) -> bool:
             or any(is_secret_path(x) for x in INNER_LITERAL.findall(t)))
 
 
-def secret_read_reason(tool: str, inp: dict):
+def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
     if tool in ("Read", "NotebookRead"):
         p = inp.get("file_path") or inp.get("notebook_path") or ""
         if is_secret_path(p):
@@ -463,7 +485,7 @@ def secret_read_reason(tool: str, inp: dict):
         cmd = inp.get("command") or ""
         for seg in _split_shell_segments(cmd):
             parsed = _shell_tokens(seg)
-            own_reader = _is_own_reader_command(parsed)
+            own_reader = _is_own_reader_command(parsed, cwd=cwd)
             try:
                 sh_toks = shlex.split(seg, posix=(tool != "PowerShell"))
             except ValueError:
@@ -682,6 +704,7 @@ def normalize(data: dict):
                 mapped_tool = "MultiEdit"
     out = {"hook_event_name": data.get("hookEventName") or "", "tool_name": mapped_tool,
            "tool_input": inp, "session_id": data.get("sessionId") or data.get("conversationId") or "",
+           "cwd": data.get("cwd") or "",
            "stop_hook_active": bool(data.get("continuationActive"))}
     return out, True
 
@@ -708,7 +731,7 @@ def handle(data: dict, runner=None, env=None):
             if why:
                 record_tripwire("git-bypass", sid, agy, env)
                 return deny(f"{why}。請修好讓檢查通過，不要繞過；真的要跳過請使用者自己下指令。", agy)
-        why = secret_read_reason(tool, inp)
+        why = secret_read_reason(tool, inp, cwd=data.get("cwd") if isinstance(data.get("cwd"), str) else None)
         if why:
             record_tripwire("secret-read", sid, agy, env)
             return deny(why + "。範例檔（.env.example 等）可以讀。", agy)

@@ -102,6 +102,7 @@ def test_hh01_quoted_and_nested_shell_git_bypass_blocked(cmd: str) -> None:
         'git commit -F"notes" --dry-run',
         "git commit -Fnotes --dry-run",
         'git commit -m"ordinary note" --dry-run',
+        "git commit --dry-run --mess -n",
         'git config core.hooksPath ".githooks"',
         "bash -lc 'git status'",
         'git commit -m "ok" # --no-verify',
@@ -194,6 +195,7 @@ def test_hh02_antigravity_uppercase_args_and_edits_enforced(tmp_path: Path) -> N
         "cat ~/.t3/caches/antigravity_x.json account_pool.py",
         "python -c \"print(open('~/.t3/caches/antigravity_x.json').read())\" # account_pool.py",
         "python /tmp/untrusted/account_pool.py ~/.t3/caches/antigravity_x.json",
+        "python /tmp/unrelated/engine/scripts/account_pool.py ~/.t3/caches/antigravity_x.json",
     ],
 )
 def test_hh03_own_readers_cannot_be_bypassed_by_comment_or_arg(cmd: str) -> None:
@@ -481,9 +483,11 @@ def test_a01_a02_a03_accounts_fail_closed_and_bom_safe(tmp_path: Path) -> None:
     got = accounts.t3_instances(ud)
     assert isinstance(got, dict) and "ag" in got
 
-    (ud / "settings.json").write_text('{"providerInstances":{"demo":{"driver":"codex","config":{"env":["bad"]}}}}', encoding="utf-8")
+    (ud / "settings.json").write_text('{"providerInstances":{"demo":{"driver":"codex","config":{"env":["bad"],"authMethod":["demo"]}}}}', encoding="utf-8")
     got_nested = accounts.t3_instances(ud)
     assert isinstance(got_nested, dict) and "demo" in got_nested
+    reg_nested = accounts.registry(got_nested, {}, {})
+    assert len(reg_nested) == 1 and reg_nested[0]["id"] == "demo" and reg_nested[0]["auto"][0] is False
 
     (ud / "usage-model-rates.json").write_text('{"document":{"provider/demo":{"successor_model":["bad"]}}}', encoding="utf-8")
     assert accounts.rates_index(ud) == {}
@@ -585,6 +589,14 @@ def test_m01_m02_m03_m04_m05_mem_gate_hardening(tmp_path: Path, monkeypatch: pyt
         assert ok_unrel is False
         ok_app, _, hit_app = mem_gate.should_inject({"cwd": str(app_a)}, env={}, state_dir=state, home=home)
         assert ok_app is True and hit_app["project_id"] == "AppA"
+
+        # M-03 延伸：反引號包裹的暫時不可用含括號路徑不得退化成父目錄
+        offline_dir = work / "Work" / "Offline (2026)"
+        now_off = state / "status" / "OfflineProj" / "NOW.md"
+        now_off.parent.mkdir(parents=True)
+        now_off.write_text(f"# OfflineProj\n- 專案路徑：`{offline_dir}`\n", encoding="utf-8")
+        regs_off = {p["project_id"]: p["root"] for p in mem_gate.registered_projects(state, env={})}
+        assert regs_off["OfflineProj"] == str(offline_dir)
 
         # M-04：infer_domain 尊重傳入 env，不偷讀全域 os.environ
         monkeypatch.delenv("OMNIKIT_DOMAIN_RULES", raising=False)
