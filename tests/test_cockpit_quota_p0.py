@@ -454,3 +454,73 @@ def test_t3_rejection_superseded_by_any_newer_quota_source(tmp_path: Path):
         account_pool.refresh_agy_usage(home / ".omnikit", iid, now=datetime(2026, 12, 4, 6, 0, tzinfo=UTC),
                                        runner=lambda frac=frac: _agy_usage_output(frac, frac))
         assert blocked(home)
+
+
+def test_p11_empty_deskcat_entry_falls_back_to_local_quota_and_t3_cache(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("T3CODE_HOME", raising=False)
+    monkeypatch.delenv("APPDATA", raising=False)
+    iid = "antigravity_p11"
+    home = tmp_path / "home"
+    dc_path = account_pool.deskcat_config_dir(home) / "quota_v1.json"
+    dc_path.parent.mkdir(parents=True, exist_ok=True)
+    empty_entry = {
+        "accountId": f"ag:{iid}", "provider": "antigravity", "bindings": {"t3InstanceId": iid},
+        "updatedAt": None, "stale": True, "agyConnected": True, "windows": [],
+    }
+    dc_path.write_text(json.dumps({"schemaVersion": 1, "accounts": [empty_entry]}), encoding="utf-8")
+
+    # 1) 本機與 T3 都無數字時，保留 DeskCat 空條目（含 connected 與錯誤訊息）
+    q_none = account_pool.effective_agy_quota({}, iid, home=home)
+    assert q_none["source"] is None and q_none["buckets"] == {} and q_none["connected"] is True
+
+    # 2) T3 快取有新鮮額度時，DeskCat 空條目退回 T3 快取，並保留 DeskCat 的 connected 連結狀態
+    _agy_cache(home / ".t3", iid, "2026-12-04T06:00:00Z", (12.0, 8.0))
+    q_t3 = account_pool.effective_agy_quota({}, iid, home=home)
+    assert q_t3["source"] == "t3_cache"
+    assert q_t3["buckets"]["gemini"]["five_hour_remaining_pct"] == 88.0
+    assert q_t3["connected"] is True
+
+    # 3) 本機 agy_usage 比 T3 快取更新時，取較新的 agy_usage，同樣保留 connected=True
+    own_newer = {
+        "quota": {
+            "source": "agy_usage",
+            "fetched_at": "2026-12-04T07:00:00+00:00",
+            "stale": False,
+            "buckets": {"gemini": {"five_hour_remaining_pct": 75.0, "weekly_remaining_pct": 80.0}},
+        }
+    }
+    q_own = account_pool.effective_agy_quota(own_newer, iid, home=home)
+    assert q_own["source"] == "agy_usage"
+    assert q_own["buckets"]["gemini"]["five_hour_remaining_pct"] == 75.0
+    assert q_own["connected"] is True
+
+    # 3b) 本機僅有刷新錯誤（無 buckets）時，保留本機錯誤同時保留 DeskCat connected=True
+    own_err = {"quota": {"source": "agy_usage", "fetched_at": None, "stale": True, "error": "refresh failed", "buckets": {}}}
+    q_err = account_pool.effective_agy_quota(own_err, iid, home=home, shared={iid: empty_entry})
+    assert q_err["source"] == "t3_cache" and q_err["connected"] is True
+    home_err_only = tmp_path / "home_err_only"
+    q_err_only = account_pool.effective_agy_quota(own_err, iid, home=home_err_only, shared={iid: empty_entry})
+    assert q_err_only["error"] == "refresh failed" and q_err_only["connected"] is True
+
+    # 3c) 超過時效門檻（> AGY_STALE_HOURS）的回退 T3 快取不得解除尚未到期的用量冷卻
+    home_stale = tmp_path / "home_stale"
+    dc_stale = account_pool.deskcat_config_dir(home_stale) / "quota_v1.json"
+    dc_stale.parent.mkdir(parents=True, exist_ok=True)
+    dc_stale.write_text(json.dumps({"schemaVersion": 1, "accounts": [empty_entry]}), encoding="utf-8")
+    _agy_rejection_db(home_stale / ".t3", iid, ("2026-12-03T04:18:00Z", "2026-12-10T03:14:00Z"))
+    _agy_cache(home_stale / ".t3", iid, "2026-12-03T05:00:00Z", (15.0, 20.0))
+    now_dt = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
+    doc_stale = account_pool.load_dispatch_state(home_stale / ".omnikit", home=home_stale, now=now_dt)
+    assert account_pool.is_blocked(doc_stale, iid, driver="antigravity", model="gemini-4-neon", now=now_dt)[0] is True
+
+    # 4) DeskCat 一旦有實際數字，照舊優先採用 DeskCat
+    filled_entry = {
+        **empty_entry,
+        "updatedAt": 1796367600,
+        "stale": False,
+        "windows": [{"span": "5h", "family": "gemini", "remainingPercent": 41, "resetsAt": 1796371200}],
+    }
+    dc_path.write_text(json.dumps({"schemaVersion": 1, "accounts": [filled_entry]}), encoding="utf-8")
+    q_dc = account_pool.effective_agy_quota(own_newer, iid, home=home)
+    assert q_dc["source"] == "deskcat"
+    assert q_dc["buckets"]["gemini"]["five_hour_remaining_pct"] == 41

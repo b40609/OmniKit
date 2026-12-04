@@ -679,7 +679,14 @@ def load_dispatch_state(state, *, home=None, now=None):
             fresh[iid] = effective_agy_quota(doc["accounts"].get(iid), iid, home, shared=shared[0])
         q = fresh[iid] or {}
         seen = parse_ts(q.get("fetched_at"))
-        if q.get("stale") or q.get("error") or not seen or seen <= at or seen > now_dt:
+        if (
+            q.get("stale")
+            or q.get("error")
+            or not seen
+            or seen <= at
+            or seen > now_dt
+            or (now_dt - seen).total_seconds() > AGY_STALE_HOURS * 3600
+        ):
             return False
         for key in (("gemini", "3p") if bucket == "default" else (bucket,)):
             ent = (q.get("buckets") or {}).get(key) or {}
@@ -1709,17 +1716,24 @@ def _deskcat_agy_quota(acc):
 
 
 def effective_agy_quota(acc, iid, home=None, *, shared=None):
-    """一個 Antigravity 帳號實際採用的額度：pool-state 的 agy /usage 結果與 T3 快取，取查詢時間較新的那份。
-    兩份都沒有數字時回傳 pool-state 那份（可能帶刷新失敗的原因），再沒有就 None。"""
+    """一個 Antigravity 帳號實際採用的額度：DeskCat 有實際桶別數字時優先採用；
+    DeskCat 沒有條目或條目無有效窗口（windows=[]）時，退回本機來源（pool-state 的 agy /usage 與 T3 快取取查詢時間較新者），
+    並保留 DeskCat 提供的 connected 連結狀態，避免戰情台將已連結帳號誤顯為未連結。
+    兩邊都沒有數字時，回傳本機 pool-state 那份（合併 connected）或 DeskCat 空條目，再沒有就 None。"""
     shared = deskcat_agy_snapshot(home) if shared is None else shared
-    if iid in shared:
-        return _deskcat_agy_quota(shared[iid])
+    dc_quota = _deskcat_agy_quota(shared[iid]) if iid in shared else None
+    if dc_quota and dc_quota.get("buckets"):
+        return dc_quota
     own = acc.get("quota") if isinstance(acc, dict) and isinstance(acc.get("quota"), dict) else None
     cands = [q for q in (own, t3_agy_quota(iid, home)) if q and q.get("buckets")]
     if not cands:
-        return own
-    floor = parse_ts(0)
-    return max(cands, key=lambda q: parse_ts(q.get("fetched_at")) or floor)
+        chosen = own if own is not None else dc_quota
+    else:
+        floor = parse_ts(0)
+        chosen = max(cands, key=lambda q: parse_ts(q.get("fetched_at")) or floor)
+    if chosen is not None and dc_quota is not None and chosen is not dc_quota:
+        return {**chosen, "connected": dc_quota.get("connected") is True}
+    return chosen
 
 
 def _agy_bucket_status(q, bucket_key, now_dt):
