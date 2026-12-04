@@ -352,7 +352,7 @@ def companions(p: Path) -> list:
 
 def _git(cwd: str):
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
-    extra_cfg = ["-c", "core.longpaths=true"]
+    extra_cfg = ["-c", "core.longpaths=true", "-c", "core.quotepath=false"]
     if os.name == "nt" and "GIT_CONFIG_GLOBAL" not in env:
         home_s = env.get("HOME") or env.get("USERPROFILE") or ""
         if len(home_s) > 240:
@@ -1002,30 +1002,57 @@ def agy_last_message(path: str | None) -> str:
     return last
 
 
+def _strip_yaml_comment(line: str) -> str:
+    """移除單行 YAML 引號外的 # 註解（零外部相依）。"""
+    quote = None
+    for idx, ch in enumerate(line):
+        if quote:
+            if ch == quote:
+                quote = None
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "#" and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx].rstrip()
+    return line.rstrip()
+
+
 def _parse_kit_done_check(txt: str) -> str | None:
-    """精準解析 kit.yaml 內 active_profile 對應段落的 done_check 值（零外部相依，修盲審 P0-1 與無引號 off 布林值）。"""
+    """精準解析 kit.yaml 內 active_profile 對應段落的 done_check 值（零外部相依，支援 BOM、任意合法縮排與行尾註解）。"""
+    txt = txt.lstrip("\ufeff")
     active = "default"
     for line in txt.splitlines():
-        m_act = re.match(r"^active_profile:\s*(\S+)", line)
+        clean = _strip_yaml_comment(line)
+        m_act = re.match(r"^active_profile:\s*(\S+)", clean)
         if m_act:
             active = m_act.group(1).strip("'\"") or "default"
             break
     in_profiles = False
+    prof_indent: int | None = None
     in_target_prof = False
     for raw in txt.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
+        clean = _strip_yaml_comment(raw)
+        if not clean.strip():
             continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        stripped = raw.strip()
+        indent = len(clean) - len(clean.lstrip(" "))
+        stripped = clean.strip()
         if indent == 0:
             in_profiles = stripped == "profiles:"
+            prof_indent = None
             in_target_prof = False
             continue
-        if in_profiles and indent == 2 and stripped.endswith(":"):
+        if not in_profiles:
+            continue
+        if prof_indent is None:
+            prof_indent = indent
+        if indent == prof_indent and stripped.endswith(":"):
             pname = stripped[:-1].strip("'\"")
             in_target_prof = pname == active
             continue
-        if in_profiles and in_target_prof and indent == 4:
+        if indent <= prof_indent:
+            in_target_prof = False
+            continue
+        if in_target_prof:
             m_dc = re.match(r"^done_check:\s*(\S+)", stripped)
             if m_dc:
                 val = m_dc.group(1).strip("'\"").lower()
@@ -1034,18 +1061,19 @@ def _parse_kit_done_check(txt: str) -> str | None:
 
 
 def mode_of(env) -> str:
-    v = str(env.get("OMNIKIT_DONE_CHECK", "") or "").strip().lower()
+    e = os.environ if env is None else env
+    v = str(e.get("OMNIKIT_DONE_CHECK", "") or "").strip().lower()
     if v in OFF:
         return "off"
     if v in ("log", "block"):
         return v
     # 未指定環境變數時，讀取 ~/.omnikit/kit.yaml 中目前 active_profile 的 done_check 設定；預設為 log（12-11 結算前維持記錄模式）
     try:
-        raw_st = env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE") or os.environ.get("OMNIKIT_STATE_DIR")
+        raw_st = e.get("OMNIKIT_STATE_DIR") or e.get("OMNIKIT_STATE")
         st_dir = Path(raw_st) if raw_st else Path.home() / ".omnikit"
         kit_f = st_dir / "kit.yaml"
         if kit_f.is_file():
-            kv = _parse_kit_done_check(kit_f.read_text(encoding="utf-8", errors="replace"))
+            kv = _parse_kit_done_check(kit_f.read_text(encoding="utf-8-sig", errors="replace"))
             if kv in OFF:
                 return "off"
             if kv == "log":
@@ -1155,7 +1183,7 @@ def main() -> int:
     try:
         if mode_of(os.environ) == "off":
             return 0
-        data = json.loads(sys.stdin.buffer.read().decode("utf-8") or "{}")
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig") or "{}")
         out = handle(data)
         if out is not None:
             sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))

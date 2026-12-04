@@ -403,12 +403,15 @@ def state_lock(state):
 
 def load_state(state):
     """讀狀態檔。Windows 上別的行程正在 os.replace 時會 PermissionError：重試；重試完還是讀不到，
-    回傳空狀態但標 _unreadable，save_state 看到就不寫，不會把停權與冷卻標記用空狀態蓋掉（KIT-A-03）。"""
+    或既有非空狀態檔編碼／JSON 損毀時，回傳空狀態並標 _unreadable，save_state 看到就不寫，不會把停權與冷卻標記用空狀態蓋掉（KIT-A-03）。"""
     path = state_path(state)
     doc = None
     for delay in (*READ_RETRY_DELAYS, None):
         try:
-            doc = json.loads(path.read_text(encoding="utf-8"))
+            raw_text = path.read_text(encoding="utf-8-sig")
+            if not raw_text.strip():
+                return _empty_state()
+            doc = json.loads(raw_text)
             break
         except PermissionError:
             if delay is None:
@@ -417,9 +420,9 @@ def load_state(state):
         except FileNotFoundError:
             return _empty_state()
         except (OSError, ValueError):
-            return _empty_state()  # 壞檔（不是鎖住）：照舊從空狀態重建，不然會永遠存不進去
+            return {**_empty_state(), "_unreadable": True}
     if not isinstance(doc, dict):
-        return _empty_state()
+        return {**_empty_state(), "_unreadable": True}
     out = _empty_state()
     out.update({k: doc[k] for k in ("schema_version", "updated_at", "accounts", "sticky", "alerts_sent") if k in doc})
     if not isinstance(out["accounts"], dict):

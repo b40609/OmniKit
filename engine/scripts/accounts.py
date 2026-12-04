@@ -58,16 +58,23 @@ def t3_home():
 
 
 def t3_instances(home=None):
-    """T3 settings.json 的 providerInstances。讀不到回 None（這台沒有 T3）。"""
+    """T3 settings.json 的 providerInstances。讀不到或頂層非物件回 None（這台沒有 T3）。"""
     path = Path(home or t3_home()) / "settings.json"
     try:
-        raw = json.loads(path.read_text(encoding="utf-8")).get("providerInstances") or {}
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    raw = doc.get("providerInstances")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
         return None
     out = {}
     for iid, spec in raw.items():
-        spec = spec or {}
-        cfg = spec.get("config") or {}
+        spec = spec if isinstance(spec, dict) else {}
+        cfg = spec.get("config") if isinstance(spec.get("config"), dict) else {}
         auth = cfg.get("authMethod") or (cfg.get("auth") or {}).get("authMethod")
         env_keys = set((cfg.get("env") or {}).keys()) | set((spec.get("env") or {}).keys())  # 只看有沒有這個名字，不讀值
         if not auth and spec.get("driver") == "claudeAgent" and {"ANTHROPIC_API_KEY"} & env_keys:
@@ -93,8 +100,11 @@ def rates_index(home=None):
     """單價表 → {模型名: [(來源鍵, successor, deprecation_date)]}；只留有 successor 或下架日的。"""
     path = Path(home or t3_home()) / "usage-model-rates.json"
     try:
-        doc = json.loads(path.read_text(encoding="utf-8")).get("document") or {}
+        parsed = json.loads(path.read_text(encoding="utf-8-sig"))
+        doc = parsed.get("document") if isinstance(parsed, dict) else None
     except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
         return None
     idx = {}
     for key, v in doc.items():
@@ -112,7 +122,8 @@ def matrix_path(state):
 
 def load_matrix(state):
     try:
-        return json.loads(matrix_path(state).read_text(encoding="utf-8"))
+        parsed = json.loads(matrix_path(state).read_text(encoding="utf-8-sig"))
+        return parsed if isinstance(parsed, dict) else {}
     except (OSError, ValueError):
         return {}
 
@@ -241,10 +252,15 @@ def registry(t3, mine, terms, now=None):
 
 def can_auto(row, what="auto_dispatch", now=None):
     """這個實例能不能讓 agent 自動用：回 (True/False, 原因)。what：auto_dispatch 或 auto_select。
-    profile 寫了 access_ends、而且已經過了，就不再自動派也不再推薦。"""
+    profile 寫了 access_ends、而且已經過了或格式不合法，或 usage_scope 不在合法列舉內，一律 fail-closed 拒用。"""
     if row["usage_scope"] == "manual_only":
         return False, "只給手動（manual_only）"
+    if row["usage_scope"] not in SCOPES:
+        return False, f"usage_scope 不合法（{row['usage_scope']!r}）；須為 {list(SCOPES)} 之一"
+    raw_end = row.get("access_ends")
     end = access_end(row)
+    if raw_end is not None and str(raw_end).strip() != "" and end is None:
+        return False, f"access_ends 格式不合法（{raw_end!r}），無法確認到期時間，拒用"
     if end is not None and end <= (now or datetime.now(timezone.utc)):
         return False, f"訂閱已到期（access_ends {end.isoformat()}）"
     if row["enabled"] is False:

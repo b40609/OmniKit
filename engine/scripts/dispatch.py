@@ -1467,14 +1467,24 @@ def append(path, record):
 
 def read_log(path):
     rows, bad = [], 0
-    if Path(path).is_file():
-        for line in Path(path).read_text(encoding="utf-8").splitlines():
-            if not line.strip():
+    p = Path(path)
+    if p.is_file():
+        raw = p.read_bytes()
+        if raw.startswith(b"\xef\xbb\xbf"):
+            raw = raw[3:]
+        for line_b in raw.splitlines():
+            if not line_b.strip():
                 continue
             try:
-                rows.append(json.loads(line))
-            except ValueError:
+                line = line_b.decode("utf-8")
+                obj = json.loads(line)
+            except (UnicodeDecodeError, ValueError):
                 bad += 1
+                continue
+            if not isinstance(obj, dict):
+                bad += 1
+                continue
+            rows.append(obj)
     return rows, bad
 
 
@@ -3000,18 +3010,31 @@ def _file_breaker_lock(state: Path, timeout_sec: float = 30.0, *, create: bool =
                 fh.close()
 
 
+def _norm_project_key(project) -> str:
+    raw = str(project or "").strip()
+    if not raw or raw == "_default_proj":
+        return "_default_proj"
+    return raw.casefold()
+
+
 def _matches_project(rec: dict, target_proj: str) -> bool:
     raw_proj = str(rec.get("project") or "").strip()
-    if target_proj == "_default_proj":
+    t_key = _norm_project_key(target_proj)
+    if t_key == "_default_proj":
         return raw_proj in ("", "_default_proj")
-    return raw_proj == target_proj
+    return raw_proj.casefold() == t_key
+
+
+def _is_unscoped_work_id(work_id) -> bool:
+    wid = str(work_id or "").strip()
+    return (not wid) or (wid.casefold() == UNSCOPED_REVIEW_WORK_ID.casefold())
 
 
 def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -> dict[str, int]:
     """彙總單一專案下各具名 work_id（以及斷路器上線後顯式標記為 __unscoped__ 之未指定工作包）已完成或進行中之實質審查輪數。
-    - 嚴格隔離專案：缺 project 的歷史紀錄不跨專案計入具名專案。
+    - 嚴格隔離專案：缺 project 的歷史紀錄不跨專案計入具名專案；具名專案名採 casefold 正規化（防 Windows 大小寫繞過）。
     - 不回溯納管歷史上 work_id 為空的舊審查紀錄（僅計入具名 work_id、字面 __unscoped__ 與進行中 pending）。"""
-    target_proj = str(project or "").strip() or "_default_proj"
+    target_proj = _norm_project_key(project)
     counts: dict[str, int] = {}
     for raw in rows or ():
         if not isinstance(raw, dict):
@@ -3030,6 +3053,8 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -
         r_wid = str(p.get("work_id") or "").strip()
         if not r_wid:
             continue  # 歷史斷路器上線前無 work_id 之舊紀錄不歸入 __unscoped__，避免誤攔新任務
+        if r_wid.casefold() == UNSCOPED_REVIEW_WORK_ID.casefold():
+            r_wid = UNSCOPED_REVIEW_WORK_ID
         counts[r_wid] = counts.get(r_wid, 0) + 1
     seen_bids: set[str] = set()
     for pd in pendings or ():
@@ -3043,18 +3068,20 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -
         if pd.get("role") in ("reviewer", "judge") or pd.get("target") == "review" or pd.get("task") == "verify":
             if not _matches_project(pd, target_proj):
                 continue
-            r_wid = str(pd.get("work_id") or "").strip() or UNSCOPED_REVIEW_WORK_ID
+            raw_wid = str(pd.get("work_id") or "").strip()
+            r_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(raw_wid) else raw_wid
             counts[r_wid] = counts.get(r_wid, 0) + 1
     for (inf_proj, inf_wid), n_inf in _INFLIGHT_REVIEWS.items():
-        if inf_proj == target_proj and n_inf > 0:
-            counts[inf_wid] = counts.get(inf_wid, 0) + n_inf
+        if _norm_project_key(inf_proj) == target_proj and n_inf > 0:
+            norm_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(inf_wid) else inf_wid
+            counts[norm_wid] = counts.get(norm_wid, 0) + n_inf
     return counts
 
 
 def count_work_reviews(pol, rows=(), pendings=(), work_id=None, *, project=None):
     """計算同一 (project, work_id) 已完成或進行中的實質審查輪數：
     排除撞額度、逾時或 skipped 等未產出審查結論的基礎設施失敗，避免冤枉扣減 3 輪配額。"""
-    eff_wid = str(work_id or "").strip() or UNSCOPED_REVIEW_WORK_ID
+    eff_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(work_id) else str(work_id or "").strip()
     counts = _collect_project_review_counts(pol, rows, pendings, project=project)
     return counts.get(eff_wid, 0)
 
@@ -3062,7 +3089,7 @@ def count_work_reviews(pol, rows=(), pendings=(), work_id=None, *, project=None)
 def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_class=None,
                                    work_id=None, project=None, force_reason=None):
     """跨家審查硬上限斷路器（預設 3 輪）：第 4 次派發審查直接硬攔截停機交由使用者拍板；
-    同時封鎖『同專案已有工作包滿額時省略 --work 偷渡繞過』與未帶 --work 連刷超過上限。"""
+    同時封鎖『同專案已有工作包滿額時省略 --work 或傳保留哨兵 __unscoped__ 偷渡繞過』與未帶 --work 連刷超過上限。"""
     is_rev = bool(author_class) or task == "verify"
     if not is_rev:
         return None
@@ -3071,14 +3098,15 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
     reason_clean = str(force_reason or "").strip()
     counts = _collect_project_review_counts(pol, rows, pendings, project=project)
     wid_clean = str(work_id or "").strip()
+    unscoped = _is_unscoped_work_id(wid_clean)
 
-    if not wid_clean:
+    if unscoped:
         exhausted = sorted((k, v) for k, v in counts.items() if k != UNSCOPED_REVIEW_WORK_ID and v >= max_rounds)
         if exhausted and not reason_clean:
             ex_w, ex_n = exhausted[0]
             raise SystemExit(
                 f"【審查斷路器防繞過】專案「{project or '目前專案'}」已有達上限之審查工作包（{ex_w}：{ex_n}/{max_rounds} 輪），"
-                "禁止省略 --work 繞過 3 輪斷路器！同一個 PR 或工作包的後續審查要沿用原本的 work_id，不能換名或省略；"
+                "禁止省略 --work 或傳入內部保留字 __unscoped__ 繞過 3 輪斷路器！同一個 PR 或工作包的後續審查要沿用原本的 work_id，不能換名或省略；"
                 "請立即停下並以【等你決定】交由使用者拍板（是否屬於另一個工作包也由使用者判定；"
                 "僅在使用者明確特批加審時，才可傳入 --force-review \"<使用者授權理由>\" 放行）。"
             )
@@ -3093,7 +3121,7 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
         return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1,
                 "forced_by": None, "effective_work_id": eff_wid}
     if not reason_clean:
-        if not wid_clean:
+        if unscoped:
             raise SystemExit(
                 f"【審查斷路器觸發】專案「{project or '目前專案'}」未指定 --work 的審查已累計 {done_n} 輪（硬上限 {max_rounds} 輪）："
                 f"若屬不同工作包請顯式加上 --work <工作包ID>；若屬同一工作包禁止自動派發第 {done_n + 1} 輪，"
@@ -3695,15 +3723,18 @@ def write_pending(state, b, now=None):
 _ORIG_WRITE_PENDING = write_pending
 
 
-def list_pending(state):
-    """還沒記 log 的 pending（降檔閘交替時算進去）；讀不懂的略過。"""
+def list_pending(state, now=None):
+    """還沒記 log 的 pending（降檔閘與斷路器用）；過期超過 PENDING_TTL_DAYS 天的孤檔與讀不懂的略過（唯讀不刪檔）。"""
     out = []
+    cutoff = (now or datetime.now(UTC)).timestamp() - PENDING_TTL_DAYS * 86400
     try:
         files = sorted(pending_dir(state).glob("*.json"))
     except OSError:
         return out
     for f in files:
         try:
+            if f.stat().st_mtime < cutoff:
+                continue
             doc = json.loads(f.read_text(encoding="utf-8-sig"))
         except (OSError, ValueError):
             continue
@@ -3976,8 +4007,10 @@ def main(argv=None):
                         pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
                         work_id=args.work, project=project, force_reason=args.force_review,
                     )
-                    eff_w = (breaker or {}).get("effective_work_id") or (str(args.work or "").strip() or UNSCOPED_REVIEW_WORK_ID)
-                    reserved_slot = (str(project or "").strip() or "_default_proj", eff_w)
+                    eff_w = (breaker or {}).get("effective_work_id") or (
+                        UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(args.work) else str(args.work or "").strip()
+                    )
+                    reserved_slot = (_norm_project_key(project), eff_w)
                     _INFLIGHT_REVIEWS[reserved_slot] = _INFLIGHT_REVIEWS.get(reserved_slot, 0) + 1
             else:
                 with _BREAKER_LOCK:
