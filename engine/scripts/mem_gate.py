@@ -68,10 +68,17 @@ def _temp_roots(env: dict[str, str]) -> list[str]:
     return out
 
 
-def infer_domain(project_id: str, project_path: str = "", explicit: str = "") -> str:
+def infer_domain(
+    project_id: str,
+    project_path: str = "",
+    explicit: str = "",
+    *,
+    env: dict[str, str] | None = None,
+) -> str:
     if explicit and explicit.strip():
         return explicit.strip().lower()
-    raw_rules = str(os.environ.get("OMNIKIT_DOMAIN_RULES") or "").strip()
+    e = os.environ if env is None else env
+    raw_rules = str(e.get("OMNIKIT_DOMAIN_RULES") or "").strip()
     if raw_rules:
         joined = f"{project_id} {project_path}".lower()
         for pair in raw_rules.split(","):
@@ -83,7 +90,31 @@ def infer_domain(project_id: str, project_path: str = "", explicit: str = "") ->
     return "personal"
 
 
-def registered_projects(state_dir: Path) -> list[dict[str, str]]:
+def _parse_now_project_path(raw_line_val: str) -> str:
+    """解析 NOW.md 專案路徑欄位：明確引號／反引號內視作字面路徑絕不剝括號，僅對裸路徑切全形備註、管線或尾端備註括號。"""
+    s = raw_line_val.strip()
+    if not s or s.startswith("（"):
+        return ""
+    if s[0] in ("`", '"', "'"):
+        q = s[0]
+        end = s.find(q, 1)
+        if end > 1:
+            return s[1:end].strip()
+    val = re.split(r"\s*[（｜|]\s*", s, maxsplit=1)[0].strip("`\"' ")
+    if not val or val.startswith("（"):
+        return ""
+    if "(" in val:
+        m_tail = re.search(r"\s+\([^/\\]*\)\s*$", val)
+        if m_tail:
+            try:
+                if not Path(val).exists():
+                    val = val[:m_tail.start()].strip("`\"' ")
+            except OSError:
+                val = val[:m_tail.start()].strip("`\"' ")
+    return val
+
+
+def registered_projects(state_dir: Path, *, env: dict[str, str] | None = None) -> list[dict[str, str]]:
     """從 cockpit/config.json 與 status/*/NOW.md 讀取已登記專案（不開 git 子行程）。"""
     by_id: dict[str, dict[str, str]] = {}
     cfg = state_dir / "cockpit" / "config.json"
@@ -99,7 +130,7 @@ def registered_projects(state_dir: Path) -> list[dict[str, str]]:
                     by_id[pid.casefold()] = {
                         "project_id": pid,
                         "root": raw_path,
-                        "domain": infer_domain(pid, raw_path, str(p.get("domain") or "")),
+                        "domain": infer_domain(pid, raw_path, str(p.get("domain") or ""), env=env),
                     }
         except (OSError, ValueError):
             pass
@@ -119,8 +150,8 @@ def registered_projects(state_dir: Path) -> list[dict[str, str]]:
             m = _PATH_LINE_RE.search(head)
             if not m:
                 continue
-            raw_val = re.split(r"\s*[（(｜|]\s*", m.group(1).strip(), maxsplit=1)[0].strip("`\"' ")
-            if not raw_val or raw_val.startswith("（"):
+            raw_val = _parse_now_project_path(m.group(1))
+            if not raw_val:
                 continue
             dm = _DOMAIN_LINE_RE.search(head)
             dom = dm.group(1) if dm else ""
@@ -129,47 +160,86 @@ def registered_projects(state_dir: Path) -> list[dict[str, str]]:
                 by_id[key] = {
                     "project_id": entry.name,
                     "root": raw_val,
-                    "domain": infer_domain(entry.name, raw_val, dom),
+                    "domain": infer_domain(entry.name, raw_val, dom, env=env),
                 }
             elif dom:
-                by_id[key]["domain"] = infer_domain(entry.name, raw_val, dom)
+                by_id[key]["domain"] = infer_domain(entry.name, raw_val, dom, env=env)
     return list(by_id.values())
 
 
-def _resolve_worktree_main_repo(cwd_path: Path) -> str | None:
-    """純讀檔解析 linked git worktree 的主 repo 路徑（絕不開 git 子行程）。"""
+def _resolve_worktree_info(cwd_path: Path) -> tuple[str | None, str | None, str | None]:
+    """純讀檔解析 linked git worktree，回傳 (主 repo 規範路徑, 分支名, worktree 目錄名)；絕不開 git 子行程。"""
     cur = cwd_path
     for _ in range(25):
         dot_git = cur / ".git"
         if dot_git.is_file():
             try:
-                txt = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                txt = dot_git.read_text(encoding="utf-8-sig", errors="replace").strip()
             except OSError:
-                return None
+                return None, None, None
             if not txt.lower().startswith("gitdir:"):
-                return None
+                return None, None, None
             raw_gd = txt.split(":", 1)[1].strip()
             gd = Path(raw_gd)
             if not gd.is_absolute():
                 gd = (cur / gd).resolve()
+            branch: str | None = None
+            head_f = gd / "HEAD"
+            if head_f.is_file():
+                try:
+                    head_txt = head_f.read_text(encoding="utf-8-sig", errors="replace").strip()
+                    if head_txt.lower().startswith("ref:"):
+                        ref = head_txt.split(":", 1)[1].strip()
+                        branch = ref.removeprefix("refs/heads/")
+                except OSError:
+                    branch = None
             commondir_f = gd / "commondir"
             if not commondir_f.is_file():
-                return None
+                return None, branch, cur.name
             try:
-                raw_cd = commondir_f.read_text(encoding="utf-8", errors="replace").strip()
+                raw_cd = commondir_f.read_text(encoding="utf-8-sig", errors="replace").strip()
             except OSError:
-                return None
+                return None, branch, cur.name
             cd = Path(raw_cd)
             if not cd.is_absolute():
                 cd = (gd / cd).resolve()
-            if cd.name.lower() == ".git":
-                return _norm_real(cd.parent)
-            return _norm_real(cd)
+            main_norm = _norm_real(cd.parent) if cd.name.lower() == ".git" else _norm_real(cd)
+            return main_norm, branch, cur.name
         if dot_git.is_dir():
-            return None
+            return None, None, None
         if cur.parent == cur:
-            return None
+            return None, None, None
         cur = cur.parent
+    return None, None, None
+
+
+def _resolve_worktree_main_repo(cwd_path: Path) -> str | None:
+    """純讀檔解析 linked git worktree 的主 repo 路徑（絕不開 git 子行程）。"""
+    return _resolve_worktree_info(cwd_path)[0]
+
+
+def _t3_base_dirs(home: Path, env: dict[str, str]) -> list[Path]:
+    out = [home / ".t3"]
+    custom = str(env.get("T3CODE_HOME") or "").strip()
+    if custom:
+        p = Path(custom)
+        if _norm_raw(p) != _norm_raw(out[0]):
+            out.insert(0, p)
+    return out
+
+
+def _has_blind_token(name: str | None) -> bool:
+    if not name:
+        return False
+    tokens = {tok for tok in _TOKEN_SPLIT_RE.split(name.lower()) if tok}
+    return bool(tokens & BLIND_TOKENS)
+
+
+def _worktree_rel_under(norm_path: str, wt_bases: list[str]) -> str | None:
+    for base in wt_bases:
+        prefix = base.rstrip("\\/") + os.sep
+        if norm_path.startswith(prefix):
+            return norm_path[len(prefix):]
     return None
 
 
@@ -228,8 +298,9 @@ def should_inject(
     except OSError:
         return False, "G3:cwd_unresolvable", None
 
+    t3_bases = _t3_base_dirs(h, e)
     iso_roots = [
-        *(_norm_raw(h / ".t3" / "scratch"), _norm_real(h / ".t3" / "scratch")),
+        *(norm for tb in t3_bases for norm in (_norm_raw(tb / "scratch"), _norm_real(tb / "scratch"))),
         *(_norm_raw(sdir / "harness"), _norm_real(sdir / "harness")),
         *_temp_roots(e),
     ]
@@ -239,24 +310,31 @@ def should_inject(
     if c_real in (_norm_raw(h), _norm_real(h)):
         return False, "G3:home_root", None
 
-    reg = projects if projects is not None else registered_projects(sdir)
+    # G6 前置守門（先於 G4）：原始邏輯路徑落於 worktrees/<Project>/<wt_name> 時先檢查盲審名稱，防指向主 repo 的 junction 繞過
+    wt_bases = [norm for tb in t3_bases for norm in (_norm_raw(tb / "worktrees"), _norm_real(tb / "worktrees"))]
+    raw_wt_rel = _worktree_rel_under(c_raw, wt_bases)
+    if raw_wt_rel:
+        raw_parts = [seg for seg in raw_wt_rel.split(os.sep) if seg]
+        if len(raw_parts) >= 2 and _has_blind_token(raw_parts[1]):
+            return False, f"G6:blind_worktree_token:{raw_parts[1]}", None
+
+    # linked worktree（含 T3 t3-<hash> 與專案內 .claude/worktrees/*）純讀檔驗 HEAD 分支名與 worktree 目錄名
+    main_repo, wt_branch, wt_dir_name = _resolve_worktree_info(Path(raw_cwd))
+    if main_repo is not None:
+        if _has_blind_token(wt_branch):
+            return False, f"G6:blind_worktree_branch:{wt_branch}", None
+        if _has_blind_token(wt_dir_name):
+            return False, f"G6:blind_worktree_token:{wt_dir_name}", None
+
+    reg = projects if projects is not None else registered_projects(sdir, env=e)
 
     # G4：已登記專案根目錄內（最長前綴）
     hit = _match_registered(c_real, reg)
     if hit is not None:
         return True, "G4:registered_project", hit
 
-    # G5：僅允許 ~/.t3/worktrees/<Project>/<name>/ 底下之 linked worktree 對回已登記主 repo
-    wt_bases = (_norm_raw(h / ".t3" / "worktrees"), _norm_real(h / ".t3" / "worktrees"))
-    wt_rel: str | None = None
-    for base in wt_bases:
-        prefix = base.rstrip("\\/") + os.sep
-        if c_raw.startswith(prefix):
-            wt_rel = c_raw[len(prefix):]
-            break
-        if c_real.startswith(prefix):
-            wt_rel = c_real[len(prefix):]
-            break
+    # G5：僅允許 <t3_base>/worktrees/<Project>/<name>/ 底下之 linked worktree 對回已登記主 repo
+    wt_rel = raw_wt_rel or _worktree_rel_under(c_real, wt_bases)
     if not wt_rel:
         return False, "G5:outside_whitelisted_worktrees", None
 
@@ -266,11 +344,9 @@ def should_inject(
     wt_name = parts[1]
 
     # G6：僅檢查 worktree <name> 片段（絕不檢查專案內部子路徑）
-    tokens = {tok for tok in _TOKEN_SPLIT_RE.split(wt_name.lower()) if tok}
-    if tokens & BLIND_TOKENS:
+    if _has_blind_token(wt_name):
         return False, f"G6:blind_worktree_token:{wt_name}", None
 
-    main_repo = _resolve_worktree_main_repo(Path(raw_cwd))
     if not main_repo:
         return False, "G5:not_linked_worktree", None
     main_hit = _match_registered(main_repo, reg)

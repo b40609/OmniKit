@@ -133,7 +133,8 @@ FENCE = re.compile(r"```[\s\S]*?(?:```|$)")
 INLINE = re.compile(r"`[^`\n]*`")
 QUOTES = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|\"[^\"\n]*\"|'[^'\n]*[一-鿿][^'\n]*'")
 BLOCKQUOTE = re.compile(r"(?m)^\s*>.*$")
-CODE_LINE = re.compile(r"(?m)^.*(?:\$\{|\{\{|\}\}|=>|\w\([^)\n]*\)\s*[;{]).*$")  # 沒包在程式碼區塊裡的程式碼或樣板
+CODE_LINE = re.compile(r"(?m)^.*(?:\$\{|\{\{|\}\}|\w\([^)\n]*\)\s*[;{]).*$")  # 沒包在程式碼區塊裡的程式碼或樣板
+ARROW_CODE_LINE = re.compile(r"(?m)^[^一-鿿\n]*(?:(?:const|let|var|return|export)\b[^一-鿿\n]*=>|=>\s*\{|\.[A-Za-z_$][\w$]*\([^)\n一-鿿]*=>)[^一-鿿\n]*$")
 STATUS = re.compile(r"【[^】\n]{1,8}】")  # 收尾的狀態標籤（【等你決定】等），不是句子的一部分
 URL = re.compile(r"https?://\S+")
 PLACEHOLDER = "Ｘ"
@@ -159,6 +160,7 @@ def prose(text: str) -> str:
     text = INLINE.sub(PLACEHOLDER, text)
     text = BLOCKQUOTE.sub("", text)
     text = CODE_LINE.sub("", text)
+    text = ARROW_CODE_LINE.sub("", text)
     text = URL.sub(PLACEHOLDER, text)
     text = STATUS.sub("", text)
     return QUOTES.sub(PLACEHOLDER, text)
@@ -253,7 +255,7 @@ def main() -> int:
     try:
         if os.environ.get("OMNIKIT_CLAIM_CHECK", "").lower() in ("0", "off", "false", "no"):
             return 0
-        data = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+        data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig"))
         if data.get("stop_hook_active"):
             return 0  # 已經擋過一次、agent 重新收尾了：放行，不無限迴圈
         result = check(last_message(data))
