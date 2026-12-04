@@ -355,6 +355,59 @@ def test_st02_st03_archive_high_pressure_critiques_and_conclusion_order(tmp_path
     assert "進行中 0" in out_hp
 
 
+def test_r2_archive_preserves_decisions_and_next_actions_on_moderate_and_extreme_pressure(tmp_path: Path) -> None:
+    from engine.cockpit import collector
+
+    st = tmp_path / "state"
+    sdir = status_mod.status_dir(st)
+
+    # (1) 輕度超標（約 8 KB，壓力來自進行中的線）：短決定與下一步必須逐條原文保留且 owner 保真（R2-1）
+    acts = "".join(f"- 進行中 {i} " + ("長" * 60) + "\n" for i in range(40))
+    dec = "- 決定甲：要不要上線 A？建議上\n- 決定乙：選 B 還是 C？建議 B\n- 決定丙：預算上限\n"
+    nxt = "- 【agent 可直接做】下一步一\n- 【等使用者】下一步二\n- 下一步三\n"
+    p_mod = sdir / "ModProj" / "NOW.md"
+    p_mod.parent.mkdir(parents=True)
+    p_mod.write_text(
+        f"# ModProj\n\n## 進行中的線\n\n{acts}\n## 等使用者決定的事\n\n{dec}\n## 下一步\n\n{nxt}",
+        encoding="utf-8",
+    )
+    r_mod = status_mod.archive_project_now("ModProj", state=st)
+    out_mod = p_mod.read_text(encoding="utf-8")
+    assert r_mod["ok"] is True and r_mod["after_bytes"] <= status_mod.NOW_MAX_BYTES
+    for item in ("決定甲", "決定乙", "決定丙", "下一步一", "下一步二", "下一步三"):
+        assert item in out_mod
+    parsed_mod = collector.parse_now_md(out_mod)
+    assert len(parsed_mod["decisions"]) == 3
+    assert [a["owner"] for a in parsed_mod["next_actions"]] == ["agent", "user", "unassigned"]
+
+    # (2) 決定 30 條＋下一步 30 條極端高壓（> 30 KB）：壓回 <= 6,144 B 且各保底保留第 1 條原文
+    dec_heavy = "".join(f"- 決定 {i} " + ("決" * 100) + "\n" for i in range(30))
+    nxt_heavy = "".join(f"- 下一步 {i} " + ("下" * 100) + "\n" for i in range(30))
+    p_ext = sdir / "ExtProj" / "NOW.md"
+    p_ext.parent.mkdir(parents=True)
+    p_ext.write_text(
+        f"# ExtProj\n\n## 進行中的線\n\n{acts}\n## 等使用者決定的事\n\n{dec_heavy}\n## 下一步\n\n{nxt_heavy}",
+        encoding="utf-8",
+    )
+    r_ext = status_mod.archive_project_now("ExtProj", state=st)
+    out_ext = p_ext.read_text(encoding="utf-8")
+    assert r_ext["ok"] is True and r_ext["after_bytes"] <= status_mod.NOW_MAX_BYTES
+    assert "決定 0" in out_ext and "下一步 0" in out_ext
+
+    # (3) 受管標記與前綴文字寫在同一行時，不重複產出雙 BEGIN（R2-2）
+    p_inline = sdir / "InlineProj" / "NOW.md"
+    p_inline.parent.mkdir(parents=True)
+    p_inline.write_text(
+        f"# InlineProj\n\n## 目前結論\n\n- 手寫甲\n- 前綴文字 {mem.NOW_BEGIN}\n- D-1 受管\n{mem.NOW_END}\n- 手寫乙\n",
+        encoding="utf-8",
+    )
+    r_in = status_mod.archive_project_now("InlineProj", state=st)
+    out_in = p_inline.read_text(encoding="utf-8")
+    assert r_in["ok"] is True
+    assert out_in.count(mem.NOW_BEGIN) == 1 and out_in.count(mem.NOW_END) == 1
+    assert out_in.count("D-1 受管") == 1
+
+
 # ---------- ST-05 & K-01..04：kit_lock / status_lock 與 kit.py 邊界 ----------
 
 

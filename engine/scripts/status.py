@@ -703,37 +703,45 @@ def archive_project_now(
         active_raw = _non_placeholder_lines(buckets["active_lines"], strip_both=True)
         wont_raw = _non_placeholder_lines(buckets["wont_do"], strip_both=True)
 
-        # 目前結論：精準配對整行受管標記，保留受管區前後手寫結論相對順序；單邊損毀標記時不吞手寫行
-        concl_lines = buckets["conclusions"]
-        b_idx = next((i for i, ln in enumerate(concl_lines) if ln.strip() == MEM_DECISIONS_BEGIN), None)
-        e_idx = (
-            next((i for i in range(b_idx + 1, len(concl_lines)) if concl_lines[i].strip() == MEM_DECISIONS_END), None)
-            if b_idx is not None
-            else None
-        )
+        # 目前結論：精準識別成對受管標記（含與文字同行情況），保留受管區前後手寫結論順序；單邊孤兒標記時剝除標記不吞手寫行
+        concl_raw = "\n".join(buckets["conclusions"])
         managed_inner = "- （由 `mem.py render` 自動編譯現役定案）"
-        if b_idx is not None and e_idx is not None:
-            inner_lines = [ln.rstrip() for ln in concl_lines[b_idx + 1 : e_idx] if ln.strip()]
-            if inner_lines:
-                managed_inner = "\n".join(inner_lines)
-            before_src = concl_lines[:b_idx]
-            after_src = concl_lines[e_idx + 1 :]
+        if (
+            concl_raw.count(MEM_DECISIONS_BEGIN) == 1
+            and concl_raw.count(MEM_DECISIONS_END) == 1
+            and concl_raw.index(MEM_DECISIONS_BEGIN) < concl_raw.index(MEM_DECISIONS_END)
+        ):
+            b_pos = concl_raw.index(MEM_DECISIONS_BEGIN)
+            e_pos = concl_raw.index(MEM_DECISIONS_END)
+            inner_txt = concl_raw[b_pos + len(MEM_DECISIONS_BEGIN) : e_pos].strip()
+            if inner_txt:
+                managed_inner = inner_txt
+            before_src = concl_raw[:b_pos].splitlines()
+            after_src = concl_raw[e_pos + len(MEM_DECISIONS_END) :].splitlines()
         else:
-            if MEM_DECISIONS_BEGIN in raw_text and MEM_DECISIONS_END in raw_text:
+            if (
+                raw_text.count(MEM_DECISIONS_BEGIN) == 1
+                and raw_text.count(MEM_DECISIONS_END) == 1
+                and raw_text.index(MEM_DECISIONS_BEGIN) < raw_text.index(MEM_DECISIONS_END)
+            ):
                 b_pos = raw_text.index(MEM_DECISIONS_BEGIN) + len(MEM_DECISIONS_BEGIN)
                 e_pos = raw_text.index(MEM_DECISIONS_END)
-                if e_pos > b_pos and raw_text[b_pos:e_pos].strip():
+                if raw_text[b_pos:e_pos].strip():
                     managed_inner = raw_text[b_pos:e_pos].strip()
-            before_src = [ln for ln in concl_lines if ln.strip() not in (MEM_DECISIONS_BEGIN, MEM_DECISIONS_END)]
+            if concl_raw.count(MEM_DECISIONS_BEGIN) + concl_raw.count(MEM_DECISIONS_END) == 1:
+                cleaned_concl = concl_raw.replace(MEM_DECISIONS_BEGIN, "").replace(MEM_DECISIONS_END, "")
+                before_src = cleaned_concl.splitlines()
+            else:
+                before_src = buckets["conclusions"]
             after_src = []
 
         mc_before = _non_placeholder_lines(before_src, strip_both=True)
         mc_after = _non_placeholder_lines(after_src, strip_both=True)
 
         def _slice_compact(items: list[str], limit_n: int | None, max_c: int | None) -> str:
-            if limit_n is None and max_c is None:
+            if limit_n is None:
                 return "\n".join(items)
-            if limit_n and limit_n > 0:
+            if limit_n > 0:
                 return "\n".join(_compact_lines(items, limit_items=limit_n, max_chars=max_c or 220))
             return ""
 
@@ -977,6 +985,14 @@ def restore_project_now(
             raise ValueError("不合法的狀態板路徑")
         had_prev = target.is_file()
         prev_bytes = retry(target.read_bytes) if had_prev else b""
+        rc_ls, ls_out, _ = _run_git(sdir, ["ls-files", "-s", "--", rel], extra_env=extra_env)
+        prev_idx_meta: tuple[str, str] | None = None
+        if rc_ls == 0 and ls_out:
+            first_ln = ls_out.splitlines()[0]
+            meta_cols = first_ln.split("\t", 1)[0].split()
+            if len(meta_cols) >= 2:
+                prev_idx_meta = (meta_cols[0], meta_cols[1])
+
         _write_text_lf(target, content + ("\n" if content and not content.endswith("\n") else ""))
         save_res = save_status(
             state=base_state,
@@ -992,8 +1008,10 @@ def restore_project_now(
                 with contextlib.suppress(OSError):
                     if target.parent != base_resolved and not any(target.parent.iterdir()):
                         target.parent.rmdir()
-            rc_rst, _, _ = _run_git(sdir, ["reset", "-q", "HEAD", "--", rel], extra_env=extra_env)
-            if rc_rst != 0:
+            if prev_idx_meta is not None:
+                mode_s, sha_s = prev_idx_meta
+                _run_git(sdir, ["update-index", "--cacheinfo", f"{mode_s},{sha_s},{rel}"], extra_env=extra_env)
+            else:
                 _run_git(sdir, ["rm", "--cached", "-q", "-f", "--", rel], extra_env=extra_env)
             return {
                 "ok": False,
