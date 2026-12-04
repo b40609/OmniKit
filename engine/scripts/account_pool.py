@@ -653,6 +653,25 @@ def load_dispatch_state(state, *, home=None, now=None):
         ORDER BY i.updated_at
     """
     now_dt = utc_now(now)
+    fresh = {}
+
+    def superseded(iid, bucket, at):
+        """T3 在這次拒絕之後重新查過額度，而且這個桶的 5 小時與每週視窗都還有剩：舊拒絕已過時，不再投影成冷卻。
+        2026-12-04 實例：12-03 的拒絕寫著重置在 12-10，把實例擋了 6 天；但 12-04 的快取兩個視窗都滿，實際也跑得動。
+        查詢時間早於拒絕、晚於現在、缺任一視窗或任一視窗見底，都照舊擋。"""
+        if iid not in fresh:
+            fresh[iid] = t3_agy_quota(iid, home)
+        q = fresh[iid] or {}
+        checked = parse_ts(q.get("checked_at"))
+        if not checked or checked <= at or checked > now_dt:
+            return False
+        for key in (("gemini", "3p") if bucket == "default" else (bucket,)):
+            ent = (q.get("buckets") or {}).get(key) or {}
+            pcts = [ent.get("five_hour_remaining_pct"), ent.get("weekly_remaining_pct")]
+            if any(not isinstance(p, (int, float)) or p <= 0 for p in pcts):
+                return False
+        return True
+
     try:
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
             for iid, observed, reset, model in conn.execute(query):
@@ -661,6 +680,8 @@ def load_dispatch_state(state, *, home=None, now=None):
                     continue
                 model = norm_model(model)
                 bucket = bucket_of("antigravity", model) if model.startswith(("gemini-", "claude-", "gpt-")) else "default"
+                if superseded(iid, bucket, at):
+                    continue
                 cds = doc["accounts"].setdefault(iid, {}).setdefault("cooldowns", {})
                 prior = cds.get(bucket) or {}
                 expiry = until or at + timedelta(seconds=BACKOFF_BASE_SEC)

@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import importlib
+import json
 import sqlite3
 import sys
 from datetime import UTC, datetime, timedelta
@@ -208,7 +209,7 @@ def test_dispatch_judge_checks_requested_bucket(tmp_path, monkeypatch):
     now = account_pool.utc_now(None)
     quota = _quota(now - timedelta(hours=3), {"3p": {"weekly_remaining_pct": 0,
                                                       "weekly_resets_at": iso(now + timedelta(days=1))}})
-    monkeypatch.setattr(account_pool, "deskcat_agy_snapshot", lambda: {})
+    monkeypatch.setattr(account_pool, "deskcat_agy_snapshot", dict)
     monkeypatch.setattr(account_pool, "t3_agy_quota", lambda *args: None)
     instance = {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "fixture"}
     kwargs = {"t3": {iid: {"driver": "antigravity", "enabled": True}}, "rates": {}}
@@ -217,3 +218,59 @@ def test_dispatch_judge_checks_requested_bucket(tmp_path, monkeypatch):
         _, judge, _ = accounts.annotate({}, {"instances": {iid: instance}}, ROOT / "data", tmp_path, pool_doc=doc, **kwargs)
         allowed, why = judge(iid, "claude-opus-5-5")
         assert not allowed and fragment in why
+
+
+def _agy_rejection_db(home: Path, iid: str, observed: str, reset: str, model: str = "gemini-4-hydrogen") -> None:
+    db = home / ".t3/userdata/statev2.sqlite"
+    db.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db)
+    try:
+        conn.executescript("""
+            CREATE TABLE orchestration_v2_projection_runs(run_id,provider_instance_id,payload_json);
+            CREATE TABLE orchestration_v2_projection_provider_turns(provider_turn_id,run_attempt_id);
+            CREATE TABLE orchestration_v2_projection_run_attempts(attempt_id,provider_instance_id);
+            CREATE TABLE orchestration_v2_projection_turn_items(
+                run_id,provider_turn_id,type,status,provider_thread_id,updated_at,payload_json);
+        """)
+        selection = json.dumps({"modelSelection": {"instanceId": iid, "model": model}})
+        conn.execute("INSERT INTO orchestration_v2_projection_runs VALUES(?,?,?)", ("r", iid, selection))
+        conn.execute("INSERT INTO orchestration_v2_projection_turn_items VALUES(?,?,?,?,?,?,?)",
+                     ("r", None, "error", "failed", "provider-thread:provider:antigravity:example", observed,
+                      json.dumps({"failure": {"class": "usage_limit", "resetAt": reset}})))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _agy_cache(home: Path, iid: str, checked: str, gemini_used: tuple[float, float]) -> None:
+    path = home / ".t3/caches" / f"{iid}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    windows = [{"id": "gemini-5h", "kind": "session", "usedPercent": gemini_used[0]},
+               {"id": "gemini-weekly", "kind": "weekly", "usedPercent": gemini_used[1]},
+               {"id": "3p-5h", "kind": "session", "usedPercent": 0},
+               {"id": "3p-weekly", "kind": "weekly", "usedPercent": 0}]
+    path.write_text(json.dumps({"usageLimits": {"checkedAt": checked, "windows": windows}}), encoding="utf-8")
+
+
+def test_t3_rejection_superseded_by_fresher_cache_with_quota_left(tmp_path: Path):
+    """2026-12-04 回歸：12-03 的拒絕寫著 12-10 才重置，但 T3 在拒絕之後重新查過、Gemini 兩個視窗都有剩 → 不再擋。
+    查詢時間早於拒絕、任一視窗見底、查詢時間在未來或沒有快取，都照舊擋。"""
+    now = datetime(2026, 12, 4, 7, 30, tzinfo=UTC)
+    iid = "ag_fixture"
+    state = tmp_path / ".omnikit"
+    _agy_rejection_db(tmp_path, iid, "2026-12-03T04:18:00Z", "2026-12-10T03:14:00Z")
+
+    def blocked() -> bool:
+        doc = account_pool.load_dispatch_state(state, home=tmp_path, now=now)
+        return account_pool.is_blocked(doc, iid, driver="antigravity", model="gemini-4-neon", now=now)[0]
+
+    assert blocked()  # 沒有快取：照舊擋
+    _agy_cache(tmp_path, iid, "2026-12-03T03:00:00Z", (0, 0))
+    assert blocked()  # 快取查詢早於拒絕：不能拿來推翻
+    _agy_cache(tmp_path, iid, "2026-12-04T07:26:32Z", (0, 100))
+    assert blocked()  # 週視窗見底：照舊擋
+    _agy_cache(tmp_path, iid, "2026-12-04T09:00:00Z", (0, 0))
+    assert blocked()  # 查詢時間在未來（時鐘不準）：不採信
+    _agy_cache(tmp_path, iid, "2026-12-04T07:26:32Z", (0, 0))
+    assert not blocked()  # 拒絕後重新查過且兩窗都有剩：解除
+    assert not account_pool.state_path(state).exists()  # 唯讀投影，不寫回 pool-state
