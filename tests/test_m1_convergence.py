@@ -1924,7 +1924,12 @@ def test_deskcat_agy_snapshot_is_authoritative_and_preserves_history(tmp_path: P
 
     entry["windows"] = []
     path.write_text(json.dumps({"schemaVersion": 1, "accounts": [entry]}), encoding="utf-8")
-    assert account_pool.effective_agy_quota(own, iid, tmp_path)["buckets"] == {}
+    # P-11（2026-12-04 拍板）：DeskCat 條目沒有任何窗口數字時，退回本機有效額度來源；本機也沒有數字時才保留 DeskCat 空條目
+    fallback = account_pool.effective_agy_quota(own, iid, tmp_path)
+    assert fallback["source"] == "agy_usage"
+    assert fallback["buckets"]["gemini"]["five_hour_remaining_pct"] == 91
+    empty_local = account_pool.effective_agy_quota({}, iid, tmp_path)
+    assert empty_local["buckets"] == {} and empty_local["connected"] is True
 
 
 def test_long_running_thread_keeps_active_lane_and_registered_mobile_link(short_tmp: Path, monkeypatch):
