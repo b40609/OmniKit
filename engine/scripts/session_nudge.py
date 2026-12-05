@@ -35,7 +35,7 @@ from pathlib import Path
 
 SHELLS = {"Bash", "PowerShell"}
 # 只認指令開頭或 ; & | 之後的 git push，commit 訊息裡提到 git push 不算
-PUSH = re.compile(r"(?:^|[;&|]\s*)git(?:\s+-C\s+\S+)*\s+push\b(?!.*--dry-run)", re.M)
+PUSH = re.compile(r"(?:^|[;&|]\s*)git(?:\s+-C\s+\S+)*\s+push\b(?!.*--dry-run)", re.MULTILINE)
 PUSHED = "這一回合已推送到遠端。這件事若告一段落，下一件事建議開新對話。"
 DEFAULT_SMART_ZONE_TOKENS = 180_000
 INTERACTIVE_SDK_ENTRYPOINTS = {"t3-code", "claude-desktop"}
@@ -284,7 +284,7 @@ def notice(entries: list[dict], due=None) -> list[str]:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from tips import due
         msg = due("codex" if is_codex(entries) else "claude")
-    except Exception:
+    except Exception:  # noqa: BLE001
         return []
     return [msg] if msg else []
 
@@ -301,7 +301,7 @@ def account_alerts(entries: list[dict], due=None) -> list[str]:
             msg = account_pool.due_alert(statedir.STATE)
         else:
             msg = due()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return []
     return [msg] if msg else []
 
@@ -315,7 +315,7 @@ def insights(entries: list[dict], msgs: list[str], due=None) -> list[str]:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
             from tips import insights_due as due
         msg = due()
-    except Exception:
+    except Exception:  # noqa: BLE001
         return []
     return [msg] if msg else []
 
@@ -335,16 +335,16 @@ def main() -> int:
         msgs += account_alerts(entries)
         msgs += notice(entries)
         try:
-            import inbox
             import transcript_parser
             reply = transcript_parser.last_message(data)
-            if reply:
+            if reply and ("考慮" in reply or "considered" in reply.lower()):
+                import inbox
                 inbox.capture_considered_from_hook(
                     data, reply, provider="codex" if is_codex(entries) else "claude", state_dir=sdir
                 )
         except Exception:  # noqa: BLE001, S110  捕捉收件匣失敗不得阻斷 Stop hook
             pass
-    except Exception:
+    except Exception:  # noqa: BLE001
         return 0
     if msgs:
         print(json.dumps({"systemMessage": "OmniKit：" + " ".join(msgs)}))

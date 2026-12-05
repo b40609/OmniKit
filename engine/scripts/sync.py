@@ -142,9 +142,15 @@ def make_dir_link(src: Path, dest: Path) -> None:
 
 
 def remove_dir_link(path: Path) -> None:
-    """移除目錄連結（Windows Junction 或 POSIX symlink），永不遞迴進目標。"""
+    """移除目錄連結（Windows Junction 或 POSIX/Windows symlink），永不遞迴進目標。"""
     if os.name == "nt":
-        retry(os.rmdir, path)
+        try:
+            retry(os.rmdir, path)
+        except NotADirectoryError:
+            if stat.S_ISLNK(os.lstat(path).st_mode):
+                retry(os.unlink, path)
+            else:
+                raise
     else:
         retry(os.unlink, path)
 
@@ -322,11 +328,14 @@ def ensure_current_clone(repo: Path, state: Path, dev: bool = False, check_only:
     if dev:
         # dev 模式仍順手更新已存在的 current（維持兩邊 HEAD 不脫節），但回傳 real_repo
         if (cur / ".git").is_dir() and not same_path(real_repo, cur):
-            r1 = subprocess.run(["git", "-C", str(cur), "fetch", "--quiet", str(real_repo), "HEAD"],
-                                env=git_env, capture_output=True, timeout=30, check=False)
-            if r1.returncode == 0:
-                subprocess.run(["git", "-C", str(cur), "-c", "core.longpaths=true", "reset", "--hard", "--quiet", "FETCH_HEAD"],
-                               env=git_env, capture_output=True, timeout=30, check=False)
+            try:
+                r1 = subprocess.run(["git", "-C", str(cur), "fetch", "--quiet", str(real_repo), "HEAD"],
+                                    env=git_env, capture_output=True, timeout=30, check=False)
+                if r1.returncode == 0:
+                    subprocess.run(["git", "-C", str(cur), "-c", "core.longpaths=true", "reset", "--hard", "--quiet", "FETCH_HEAD"],
+                                   env=git_env, capture_output=True, timeout=30, check=False)
+            except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError):
+                pass
         return real_repo, []
     if same_path(real_repo, cur):
         return cur, []
@@ -334,16 +343,22 @@ def ensure_current_clone(repo: Path, state: Path, dev: bool = False, check_only:
     if not (cur / ".git").is_dir():
         if cur.exists():
             return real_repo, [f"警告：{cur} 已存在但非 git 倉庫（S4 保護未啟用），暫時直接參照 {real_repo}"]
-        r = subprocess.run(
-            ["git", "-c", "core.longpaths=true", "clone", "--quiet", "--no-hardlinks", str(real_repo), str(cur)],
-            env=git_env, capture_output=True, text=True, timeout=60, check=False,
-        )
+        try:
+            r = subprocess.run(
+                ["git", "-c", "core.longpaths=true", "clone", "--quiet", "--no-hardlinks", str(real_repo), str(cur)],
+                env=git_env, capture_output=True, text=True, timeout=60, check=False,
+            )
+        except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError) as exc:
+            return real_repo, [f"警告：建立 {cur} 失敗（{str(exc)[:120]}），暫時直接參照 {real_repo}"]
         if r.returncode != 0:
             return real_repo, [f"警告：建立 {cur} 失敗（{(r.stderr or '').strip()[:120]}），暫時直接參照 {real_repo}"]
         return cur, [f"已建立乾淨參照副本：{cur}"]
-    r1 = subprocess.run(["git", "-C", str(cur), "fetch", "--quiet", str(real_repo), "HEAD"], env=git_env, capture_output=True, timeout=30, check=False)
-    r2 = subprocess.run(["git", "-C", str(cur), "-c", "core.longpaths=true", "reset", "--hard", "--quiet", "FETCH_HEAD"],
-                        env=git_env, capture_output=True, timeout=30, check=False) if r1.returncode == 0 else r1
+    try:
+        r1 = subprocess.run(["git", "-C", str(cur), "fetch", "--quiet", str(real_repo), "HEAD"], env=git_env, capture_output=True, timeout=30, check=False)
+        r2 = subprocess.run(["git", "-C", str(cur), "-c", "core.longpaths=true", "reset", "--hard", "--quiet", "FETCH_HEAD"],
+                            env=git_env, capture_output=True, timeout=30, check=False) if r1.returncode == 0 else r1
+    except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError) as exc:
+        return real_repo, [f"警告：更新 {cur} 失敗（{str(exc)[:120]}），暫時直接參照 {real_repo}"]
     return (cur, []) if r2.returncode == 0 else (real_repo, [f"警告：更新 {cur} 失敗，暫時直接參照 {real_repo}"])
 
 
@@ -527,16 +542,34 @@ def sync_antigravity_skills(env: Env, src_root: Path, skipped: set[str], check_o
     sj = env.home / ".gemini" / "config" / "skills.json"
     want_path = agy_posix_skills_path(src_root)
     want_entry = {"path": want_path, **({"exclude": sorted(skipped)} if skipped else {})}
-    doc = read_json_nobom(sj) if sj.is_file() else {}
-    entries = list(doc.get("entries") or []) if isinstance(doc.get("entries"), list) else []
-    kept = [e for e in entries if not (isinstance(e, dict) and _is_our_agy_skills_entry(str(e.get("path", "")), env))]
-    new_doc = {**doc, "entries": [*kept, want_entry]}
-    if new_doc != doc or not sj.is_file():
-        diffs.append(f"更新 Antigravity skills.json：{want_path}")
-        if not check_only:
-            atomic_write_json(sj, new_doc)
+    doc: dict = {}
+    has_valid_file = False
+    skip_sj_write = False
+    if sj.is_file():
+        raw_sj = sj.read_bytes()
+        if raw_sj.strip():
+            try:
+                loaded = json.loads(raw_sj.decode("utf-8-sig"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                diffs.append(f"警告：{sj} JSON 損毀或格式錯誤（{exc}），略過更新以避免覆寫")
+                skip_sj_write = True
+            else:
+                if not isinstance(loaded, dict):
+                    diffs.append(f"警告：{sj} 頂層非 JSON 物件，略過更新以避免覆寫")
+                    skip_sj_write = True
+                else:
+                    doc = loaded
+                    has_valid_file = True
+    if not skip_sj_write:
+        entries = list(doc.get("entries") or []) if isinstance(doc.get("entries"), list) else []
+        kept = [e for e in entries if not (isinstance(e, dict) and _is_our_agy_skills_entry(str(e.get("path", "")), env))]
+        new_doc = {**doc, "entries": [*kept, want_entry]}
+        if new_doc != doc or not has_valid_file:
+            diffs.append(f"更新 Antigravity skills.json：{want_path}")
+            if not check_only:
+                atomic_write_json(sj, new_doc)
     legacy_dir = env.home / ".gemini" / "config" / "skills"
-    if legacy_dir.is_dir():
+    if not skip_sj_write and legacy_dir.is_dir():
         for item in sorted(legacy_dir.iterdir()):
             if is_link(item) and is_omnikit_skill(item.name):
                 diffs.append(f"清理舊連結：{item}")
@@ -566,8 +599,15 @@ def _run_cli(env: Env, cmd: list[str], extra_env: dict[str, str | None] | None =
             merged_env[k] = v
     if env.runner is not None:
         return env.runner(cmd, merged_env)
-    r = subprocess.run(cmd, env=merged_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                       encoding="utf-8", errors="replace", timeout=timeout, check=False)
+    try:
+        r = subprocess.run(cmd, env=merged_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=timeout, check=False)
+    except subprocess.TimeoutExpired as exc:
+        out_s = (exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")).strip()
+        err_s = (exc.stderr if isinstance(exc.stderr, str) else (exc.stderr or b"").decode("utf-8", "replace")).strip()
+        return 124, out_s, err_s or f"command timed out after {timeout}s"
+    except (OSError, subprocess.SubprocessError) as exc:
+        return 127, "", str(exc)
     return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
 
 
@@ -816,28 +856,75 @@ def sync_claude_plugin_and_settings(env: Env, claude_dirs: list[Path], target_ro
     return diffs
 
 
+def _advance_toml_multiline_state(scan: str, ml_delim: str | None) -> str | None:
+    """追蹤單行內 TOML 多行字串開關（\"\"\" 或 '''），精確計算反斜線奇偶避免 \"\"\"C:\\\\\"\"\" 誤判。"""
+    i = 0
+    while i < len(scan):
+        if ml_delim is not None:
+            if scan[i:i + 3] == ml_delim and (ml_delim == "'''" or not _has_odd_trailing_backslashes(scan, i)):
+                ml_delim = None
+                i += 3
+                continue
+            i += 1
+            continue
+        ch = scan[i]
+        if ch == "#":
+            break
+        if scan[i:i + 3] in ('"""', "'''"):
+            ml_delim = scan[i:i + 3]
+            i += 3
+            continue
+        if ch in ('"', "'"):
+            q = ch
+            i += 1
+            while i < len(scan):
+                if scan[i] == "\\" and q == '"':
+                    i += 2
+                    continue
+                if scan[i] == q:
+                    i += 1
+                    break
+                i += 1
+            continue
+        i += 1
+    return ml_delim
+
+
 def set_codex_approval_mode_toml(txt: str, name: str, mode: str | None) -> str:
-    """在 TOML 的 [mcp_servers.<name>] 單一表格內安全取代或移除 default_tools_approval_mode（不產生重複鍵）。"""
-    hdr_re = re.compile(rf'^\s*\[\s*mcp_servers\s*\.\s*(?:{re.escape(json.dumps(name))}|{re.escape(name)})\s*\]\s*(?:#.*)?$')
-    any_hdr_re = re.compile(r"^\s*\[")
-    key_re = re.compile(r"^\s*default_tools_approval_mode\s*=.*$")
+    """在 TOML 的 [mcp_servers.<name>] 單一表格內安全取代或移除 default_tools_approval_mode（支援單雙引號鍵與多行字串）。"""
+    key_re = re.compile(r"""^\s*(?:default_tools_approval_mode|"default_tools_approval_mode"|'default_tools_approval_mode')\s*=""")
     lines = txt.splitlines()
     out: list[str] = []
     in_target = False
     inserted = False
+    skipping_val = False
+    ml_delim: str | None = None
     for line in lines:
-        if hdr_re.match(line):
-            in_target = True
-            out.append(line)
-            if mode is not None and not inserted:
-                out.append(f'default_tools_approval_mode = {json.dumps(mode)}')
-                inserted = True
+        if skipping_val:
+            ml_delim = _advance_toml_multiline_state(line, ml_delim)
+            if ml_delim is None:
+                skipping_val = False
             continue
-        if in_target and any_hdr_re.match(line):
-            in_target = False
-        if in_target and key_re.match(line):
-            continue
+        if ml_delim is None:
+            is_array_tbl = line.lstrip().startswith("[[")
+            tpath = _parse_toml_table_path(line)
+            if tpath is not None:
+                if not is_array_tbl and tpath == ("mcp_servers", name):
+                    in_target = True
+                    out.append(line)
+                    if mode is not None and not inserted:
+                        out.append(f'default_tools_approval_mode = {json.dumps(mode)}')
+                        inserted = True
+                    ml_delim = _advance_toml_multiline_state(line, ml_delim)
+                    continue
+                in_target = False
+            elif in_target and key_re.match(line):
+                ml_delim = _advance_toml_multiline_state(line, ml_delim)
+                if ml_delim is not None:
+                    skipping_val = True
+                continue
         out.append(line)
+        ml_delim = _advance_toml_multiline_state(line, ml_delim)
     res = "\n".join(out) + ("\n" if txt.endswith("\n") or out else "")
     tomllib.loads(res)  # 寫入前強制驗證 TOML 語法合法、無重複鍵
     return res
@@ -941,37 +1028,7 @@ def remove_codex_toml_tables(txt: str, targets: list[tuple[str, ...]]) -> tuple[
                 skipping = False
         if not skipping:
             out.append(line)
-        # 追蹤多行字串開關（""" 或 '''），精確計算反斜線奇偶避免 """C:\\""" 誤判
-        scan = line
-        i = 0
-        while i < len(scan):
-            if ml_delim is not None:
-                if scan[i:i + 3] == ml_delim and (ml_delim == "'''" or not _has_odd_trailing_backslashes(scan, i)):
-                    ml_delim = None
-                    i += 3
-                    continue
-                i += 1
-                continue
-            ch = scan[i]
-            if ch == "#":
-                break
-            if scan[i:i + 3] in ('"""', "'''"):
-                ml_delim = scan[i:i + 3]
-                i += 3
-                continue
-            if ch in ('"', "'"):
-                q = ch
-                i += 1
-                while i < len(scan):
-                    if scan[i] == "\\" and q == '"':
-                        i += 2
-                        continue
-                    if scan[i] == q:
-                        i += 1
-                        break
-                    i += 1
-                continue
-            i += 1
+        ml_delim = _advance_toml_multiline_state(line, ml_delim)
 
     if not removed:
         return txt, []
@@ -1216,11 +1273,11 @@ def _norm_legacy_path(raw: str) -> str:
     return os.path.normcase(os.path.normpath(os.path.expanduser(os.path.expandvars(raw))))
 
 
-def _cleanup_legacy_t3_acp(home: Path, *, _before_write=None) -> list[str]:
+def _cleanup_legacy_t3_acp(home: Path, *, environ=None, _before_write=None) -> list[str]:
     """清理 2026-11-20 前舊版 T3 Antigravity ACP 轉接程式（僅清已知檔案，零遞迴刪除）。"""
     folder = home / ".omnikit" / "acp"
     launcher_norm = _norm_legacy_path(str(folder / "omnikit-acp.cmd"))
-    settings = home / ".t3" / "userdata" / "settings.json"
+    settings = homes.t3_userdata_dir(home, environ) / "settings.json"
     lines: list[str] = []
     if settings.is_file():
         restored: list[str] | None = None
@@ -1286,7 +1343,7 @@ def _cleanup_legacy_t3_acp(home: Path, *, _before_write=None) -> list[str]:
 
 def sync_antigravity_plugins(env: Env, target_root: Path, servers: dict[str, dict], check_only: bool = False) -> list[str]:
     diffs = []
-    t3_profiles, t3_err = homes.t3_antigravity_profiles(env.home)
+    t3_profiles, t3_err = homes.t3_antigravity_profiles(env.home, env.environ)
     if t3_err:
         raise SystemExit(t3_err)
     targets = [env.home / ".gemini"] + [f.path for f in t3_profiles if f.path.is_dir()]
@@ -1308,8 +1365,8 @@ def sync_antigravity_plugins(env: Env, target_root: Path, servers: dict[str, dic
         except ValueError:
             pass
     # 清理舊版停用的 T3 Binary path 轉接程式
-    if not check_only and (env.home / ".t3").is_dir():
-        _cleanup_legacy_t3_acp(env.home)
+    if not check_only and homes.t3_base_dir(env.home, env.environ).is_dir():
+        _cleanup_legacy_t3_acp(env.home, environ=env.environ)
     return diffs
 
 
@@ -1468,9 +1525,9 @@ def t3_rule_copy_state(pdir: Path, canonical: Path) -> tuple[list[str], list[str
     return pending, stuck
 
 
-def refresh_t3_rule_copies(home: Path, check_only: bool = False) -> list[str]:
+def refresh_t3_rule_copies(home: Path, check_only: bool = False, environ=None) -> list[str]:
     """照 T3 自己的規則代刷實例副本：只刷「等於 T3 記錄」的舊副本並同步更新記錄；被改過的副本不碰，回報給使用者決定。"""
-    t3_profiles, t3_err = homes.t3_antigravity_profiles(home)
+    t3_profiles, t3_err = homes.t3_antigravity_profiles(home, environ)
     if t3_err:
         return [f"T3 實例列舉失敗，略過規則副本刷新：{t3_err}"]
     canonical = home / ".gemini"
@@ -1484,22 +1541,33 @@ def refresh_t3_rule_copies(home: Path, check_only: bool = False) -> list[str]:
             out.append(f"T3（{f.instance}）的 {', '.join(stuck)} 被改過，T3 與 sync 都不會覆蓋：確認不要後刪掉該檔，下次啟動 T3 會重建")
         if not pending:
             continue
-        out.append(f"{'待刷新' if check_only else '已刷新'} T3（{f.instance}）規則副本：{', '.join(pending)}")
         if check_only:
+            out.append(f"待刷新 T3（{f.instance}）規則副本：{', '.join(pending)}")
             continue
         try:
             record = read_json_nobom(pdir / T3_RULE_RECORD)
         except (OSError, ValueError):
             record = {}
+        if not isinstance(record, dict):
+            record = {}
+        refreshed_rels: list[str] = []
         for rel in pending:
             raw = (canonical / rel).read_bytes()
+            try:
+                decoded = raw.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                out.append(f"警告：{canonical / rel} 非合法 UTF-8（{exc}），略過刷新 T3（{f.instance}）副本以免損毀同步記錄")
+                continue
             tmp = (pdir / rel).with_name((pdir / rel).name + ".omnikit-tmp")
             retry(tmp.write_bytes, raw)
             retry(os.replace, tmp, pdir / rel)
-            record[rel] = raw.decode("utf-8")
-        rec_tmp = pdir / (T3_RULE_RECORD + ".omnikit-tmp")
-        retry(rec_tmp.write_bytes, json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-        retry(os.replace, rec_tmp, pdir / T3_RULE_RECORD)
+            record[rel] = decoded
+            refreshed_rels.append(rel)
+        if refreshed_rels:
+            rec_tmp = pdir / (T3_RULE_RECORD + ".omnikit-tmp")
+            retry(rec_tmp.write_bytes, json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            retry(os.replace, rec_tmp, pdir / T3_RULE_RECORD)
+            out.append(f"已刷新 T3（{f.instance}）規則副本：{', '.join(refreshed_rels)}")
     return out
 
 
@@ -1535,27 +1603,51 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
         import kit as kit_mod
 
         protect = background or respect_drift
-        drifted = kit_mod.drifted_rule_keys(env.state, env.home) if protect else set()
+        drifted = kit_mod.drifted_rule_keys(env.state, env.home, environ=env.environ) if protect else set()
         rule_agents = list(agents)
+        claude_extra_active: list[Path] = []
+        for d in claude_dirs[1:]:
+            if protect and kit_mod.extra_rule_key("claude-code", d, env.home) in drifted:
+                lines.append(f"同步保護：偵測到 Claude Code 額外規則區塊（{d / 'CLAUDE.md'}）有外部手改，已保留手改不覆寫")
+            else:
+                claude_extra_active.append(d)
+        codex_extra_active: list[Path] = []
+        for d in codex_dirs[1:]:
+            if protect and kit_mod.extra_rule_key("codex", d, env.home) in drifted:
+                lines.append(f"同步保護：偵測到 Codex 額外規則區塊（{d / 'AGENTS.md'}）有外部手改，已保留手改不覆寫")
+            else:
+                codex_extra_active.append(d)
+
+        claude_primary: Path | None = env.home / ".claude" / "CLAUDE.md"
+        claude_extra_paths = [d / "CLAUDE.md" for d in claude_extra_active]
+        codex_primary: Path | None = env.home / ".codex" / "AGENTS.md"
+        codex_extra_paths = [d / "AGENTS.md" for d in codex_extra_active]
+
         if protect and drifted:
             if "rule:claude-code" in drifted and "claude-code" in rule_agents:
-                rule_agents.remove("claude-code")
                 lines.append("同步保護：偵測到 Claude Code 規則受管區塊有外部手改，已保留手改不覆寫")
+                if claude_extra_paths:
+                    claude_primary = None
+                else:
+                    rule_agents.remove("claude-code")
             if "rule:codex" in drifted and "codex" in rule_agents:
-                rule_agents.remove("codex")
                 lines.append("同步保護：偵測到 Codex 規則受管區塊有外部手改，已保留手改不覆寫")
+                if codex_extra_paths:
+                    codex_primary = None
+                else:
+                    rule_agents.remove("codex")
             if ("rule:antigravity-shared" in drifted or "rule:antigravity-personal" in drifted) and "antigravity" in rule_agents:
                 rule_agents.remove("antigravity")
                 lines.append("同步保護：偵測到 Antigravity 規則受管區塊有外部手改，已保留手改不覆寫")
         if rule_agents or profile:
-            paths = {"claude-code": env.home / ".claude" / "CLAUDE.md",
-                     "codex": env.home / ".codex" / "AGENTS.md",
+            paths = {"claude-code": claude_primary,
+                     "codex": codex_primary,
                      "antigravity": env.home / ".gemini" / "GEMINI.md"}
             lines.extend(profiles.apply(
                 real_repo / "data", env.state, paths=paths, wanted=profile, agents=rule_agents, take_over=take_over,
-                claude_extra=[d / "CLAUDE.md" for d in claude_dirs[1:]],
-                codex_extra=[d / "AGENTS.md" for d in codex_dirs[1:]],
-                new_extra=[d / "AGENTS.md" for d in codex_dirs[1:] if not (d / "AGENTS.md").exists()],
+                claude_extra=claude_extra_paths,
+                codex_extra=codex_extra_paths,
+                new_extra=[d / "AGENTS.md" for d in codex_extra_active if not (d / "AGENTS.md").exists()],
             ))
             # 背景同步與保護同步都必須刷新本次實際更新之非漂移目標指紋，防止下次產生假漂移（修盲審 P1-1、P1-2）
             kit_mod.record_applied_snapshot(
@@ -1563,6 +1655,7 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
                 env.home,
                 preserve_keys=drifted,
                 reset_adopted=not protect,
+                environ=env.environ,
             )
 
     if do_skills:
@@ -1603,8 +1696,8 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     elif do_user_plugins and "claude-code" in agents:
         diffs.extend(sync_user_claude_plugins(env, claude_dirs, check_only=check_only))
 
-    if "antigravity" in agents and (env.home / ".t3").is_dir():
-        diffs.extend(refresh_t3_rule_copies(env.home, check_only=check_only))
+    if "antigravity" in agents and homes.t3_base_dir(env.home, env.environ).is_dir():
+        diffs.extend(refresh_t3_rule_copies(env.home, check_only=check_only, environ=env.environ))
 
     if do_projects and not background:
         diffs.extend(sync_project_bridges(env, check_only=check_only))
@@ -1732,21 +1825,32 @@ def disconnect(env: Env) -> list[str]:
 
     sj = env.home / ".gemini" / "config" / "skills.json"
     if sj.is_file():
-        doc = read_json_nobom(sj)
-        kept = [e for e in (doc.get("entries") or []) if not (isinstance(e, dict) and _is_our_agy_skills_entry(str(e.get("path", "")), env))]
-        if kept or doc.get("inherits"):
-            atomic_write_json(sj, {**doc, "entries": kept})
-        else:
+        raw_sj = sj.read_bytes()
+        if not raw_sj.strip():
             retry(sj.unlink)
-        lines.append("已移除 Antigravity skills.json 的 OmniKit 參照")
+            lines.append("已移除空白的 Antigravity skills.json")
+        else:
+            try:
+                doc = json.loads(raw_sj.decode("utf-8-sig"))
+                if isinstance(doc, dict):
+                    kept = [e for e in (doc.get("entries") or []) if not (isinstance(e, dict) and _is_our_agy_skills_entry(str(e.get("path", "")), env))]
+                    if kept or doc.get("inherits"):
+                        atomic_write_json(sj, {**doc, "entries": kept})
+                    else:
+                        retry(sj.unlink)
+                    lines.append("已移除 Antigravity skills.json 的 OmniKit 參照")
+                else:
+                    lines.append(f"警告：{sj} 頂層非 JSON 物件，略過清理")
+            except (UnicodeDecodeError, ValueError) as exc:
+                lines.append(f"警告：{sj} JSON 損毀（{exc}），略過清理")
 
-    t3_profiles, _ = homes.t3_antigravity_profiles(env.home)
+    t3_profiles, _ = homes.t3_antigravity_profiles(env.home, env.environ)
     for gdir in [env.home / ".gemini", *[f.path for f in t3_profiles if f.path.is_dir()]]:
         if remove_agy_thin_plugin(gdir / "config" / "plugins" / "omnikit"):
             lines.append(f"已移除 Antigravity 薄 plugin：{gdir}")
     lines.extend(profiles.disconnect_antigravity(env.home / ".gemini" / "GEMINI.md"))
-    if (env.home / ".t3").is_dir():
-        lines.extend(_cleanup_legacy_t3_acp(env.home))
+    if homes.t3_base_dir(env.home, env.environ).is_dir():
+        lines.extend(_cleanup_legacy_t3_acp(env.home, environ=env.environ))
 
     for fname in ("config.json", "agents.json"):
         p = env.state / fname
