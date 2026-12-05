@@ -280,6 +280,28 @@ def main():
               layer0.scan_local(empty_repo, scanner_fn=safe_scanner)["security_badge"] == "executable_needs_review")
         check("安全徽章：檢出高風險規則判為 risk_flagged",
               layer0.scan_local(pure, scanner_fn=high_scanner)["security_badge"] == "risk_flagged")
+        mcp_repo = base / "mcp-repo"
+        mcp_repo.mkdir()
+        (mcp_repo / "SKILL.md").write_text("# Skill\n", encoding="utf-8")
+        (mcp_repo / ".mcp.json").write_text('{"mcpServers":{"s1":{"command":"node","args":["a.js"]}}}', encoding="utf-8")
+        safe_mcp = lambda targets, _f=None: {
+            "ran": True, "mode": "static_offline", "analyzers": ["yara", "schema"],
+            "scanned_tools": sum(len(t["tools"]) for t in targets), "max_severity": "SAFE", "findings": [], "error": None,
+        }
+        high_mcp = lambda targets, _f=None: {
+            "ran": True, "mode": "static_offline", "analyzers": ["yara", "schema"],
+            "scanned_tools": 1, "max_severity": "HIGH",
+            "findings": [{"severity": "HIGH", "rule": "mcp:yara_analyzer:PROMPT INJECTION", "where": ".mcp.json", "tool": "s1"}],
+            "error": None,
+        }
+        err_mcp = lambda _t, _f=None: {"ran": False, "error": "mcp-scanner missing", "findings": [], "scanned_tools": 0}
+        mcp_ok = layer0.scan_local(mcp_repo, scanner_fn=safe_scanner, mcp_scanner_fn=safe_mcp)
+        check("MCP 靜態掃描：偵測並掃描 .mcp.json，計數為 1 且維持 executable_needs_review",
+              mcp_ok["mcp_scanned_count"] == 1 and mcp_ok["security_badge"] == "executable_needs_review")
+        check("MCP 靜態掃描：檢出 HIGH 規則升級為 risk_flagged",
+              layer0.scan_local(mcp_repo, scanner_fn=safe_scanner, mcp_scanner_fn=high_mcp)["security_badge"] == "risk_flagged")
+        check("MCP 靜態掃描：掃描器缺漏／報錯時 fail-closed 維持 executable_needs_review",
+              layer0.scan_local(mcp_repo, scanner_fn=safe_scanner, mcp_scanner_fn=err_mcp)["security_badge"] == "executable_needs_review")
 
     for slot in roster["slots"]:
         expected = {t["id"] for t in tools if slot["id"] in t["slots"] and t["status"] in ("default", "trial")}

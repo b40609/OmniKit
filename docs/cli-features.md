@@ -1,6 +1,6 @@
 # 官方功能對照：什麼情況用哪個、各家叫什麼
 
-核對日期：2026-11-17（補齊 Claude Code、Codex、Antigravity 指令與更新紀錄；2026-11-25 自退役的 `omnikit-ask` 移出獨立留存）。「待驗證」表示當時沒有在官方文件或原始碼裡查到，不代表沒有。功能會隨版本演進，用之前可請 agent 查最新官方文件確認。2026-11-18 補了對照表最後 6 列與「規則檔與 skill 越來越重」一節（Claude Code 欄已於 2.1.326 實跑核對 `/doctor prompt-audit`；其他欄標待驗證，由官方功能雷達後續補齊）。
+核對日期：2026-11-17（補齊 Claude Code、Codex、Antigravity 指令與更新紀錄；2026-11-25 自退役的 `omnikit-ask` 移出獨立留存）。「待驗證」表示當時沒有在官方文件或原始碼裡查到，不代表沒有。功能會隨版本演進，用之前可請 agent 查最新官方文件確認。2026-11-18 補了對照表最後 6 列與「規則檔與 skill 越來越重」一節（Claude Code 欄已於 2.1.326 實跑核對 `/doctor prompt-audit`；其他欄標待驗證，由官方功能雷達後續補齊）。2026-12-01（2026-12-05 複核）補入 Claude Code **Code Mode** 官方要點與對照表條目。
 
 核對基準版本：Claude Code 2.1.326、Codex 0.168.0（原始碼 tag rust-v0.168.0）、Antigravity CLI 1.5.9、Gemini CLI 0.68.0。
 
@@ -49,6 +49,16 @@ Gemini CLI 的免費與 Google One 使用者已在 2026-06-18 改用 Antigravity
 - 其他家：Codex 停用單一 skill 是設定檔的 `[[skills.config]]`（讀過官方文件，沒實測）；Antigravity 支援 `skills.json` 的 `exclude` 欄位；Gemini CLI 待驗證。
 - 依據：官方 `code.claude.com/docs/en/features-overview` 的「Context cost by feature」；Anthropic 為新模型把 Claude Code 的系統提示砍掉八成以上，評測沒有退步（Thariq Shihipar，2026-07-24）。
 
+### 用程式碼批次跑多個工具呼叫：Claude Code Code Mode（實驗功能）
+- 做什麼：讓 Claude 改寫一段 JavaScript 一次串跑或平行跑多個工具呼叫（如 `Bash`、`Read`、`Edit`），再把過濾後的結果回傳，減少反覆來回的 context 與輪數。
+- 狀態與啟用方式：仍為實驗功能、預設關閉；須 Claude Code v2.1.323 以上，透過環境變數或設定檔開啟 `CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`（續接既有 Code Mode 對話也必須維持開啟；設 `0` 則強制關閉）。
+- 適用範圍（OmniKit 預設不開啟的原因）：僅限終端機互動 `claude` 有效；Desktop App、VS Code 面板、雲端工作階段、Agent SDK（含 T3 Code）、非互動 `-p`、Remote Control、Claude in Chrome 與 Computer Use 皆不適用，故 OmniKit 預設不開啟。
+- 權限與 `PreToolUse` hook 行為：
+  - `deny`／`ask` 權限規則與 `PreToolUse` hook 仍照工具原名比對（例如 `Bash` 或 MCP 工具名；要檢查整段 JS 原始碼則比對 `REPL` 的 `tool_input.code`），且在 `bypassPermissions` 模式下，特定動作與 `ask` 規則仍會跳提示。
+  - `PreToolUse` hook 逾時時預設直接拒絕該工具呼叫；其他失敗（如腳本異常）預設照常交由後續權限檢查執行，可於 command／http hook 設定 `"onFailure": "block"` 或 `"onFailure": "continue"` 控制（v2.1.329+）。
+  - Code Mode 傳進 `Bash` hook 的指令可能是 `cd 'app' && git push` 這類複合指令，撰寫 hook 檢核規則時必須逐段拆解檢查，不能只比對開頭字串。
+- 依據：官方文件 [`https://code.claude.com/docs/en/code-mode`](https://code.claude.com/docs/en/code-mode)（核對日期：2026-12-01；2026-12-05 複核原文）。
+
 ### 不知道某個指令是做什麼的
 - Claude Code `/help 〔指令名〕`（2.1.326 起）；想看有哪些功能用 `/powerup`。
 - Antigravity `/antigravity-guide 〔問題〕`，它照官方文件回答；`/changelog` 看更新紀錄。
@@ -80,5 +90,6 @@ Gemini CLI 的免費與 Google One 使用者已在 2026-06-18 改用 Antigravity
 | 一次跑很多子代理、交叉驗證 | dynamic workflow（在提示裡要求跑一個 workflow） | 待驗證 | `run_workflow` | 待驗證 |
 | 一段對話的結論送到另一段 | cross-session messaging（請它把結論送過去） | 待驗證 | 待驗證 | 待驗證 |
 | 型別語言找定義、找引用 | 裝那個語言的 code intelligence plugin | 待驗證 | 待驗證 | 待驗證 |
+| 單步用程式碼批次串跑／過濾多個工具呼叫 | Code Mode（實驗功能，`CLAUDE_CODE_EXPERIMENTAL_CODE_MODE=1`，v2.1.323+；限終端機互動，Desktop／VS Code／雲端／Agent SDK／`-p`／Remote Control 不適用；OmniKit 預設不開） | 待驗證 | 待驗證 | 待驗證 |
 
 三家都能用的：規則檔、skill（都是 Markdown）、plan mode（`/plan`）、`/btw`、`/goal`、plugin、worktree。只有 Claude Code 有的，多半是「量」的功能（使用習慣報告、用量歸因、設定體檢）。
