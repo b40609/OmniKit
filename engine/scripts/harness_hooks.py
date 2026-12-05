@@ -18,12 +18,18 @@ agent 為了讓檢查變綠，常見的捷徑（reward hacking）是繞過 hook�
      .stylelintrc*、stylelint.config.*、biome.json、.oxlintrc.json、.pre-commit-config.yaml、setup.cfg、tox.ini…），
      一次新增 3 個以上的 ignore／disable／skip 類項目就擋，要 agent 改程式碼而不是關規則；1、2 個放行，
      PostToolUse 時提醒一次。使用者真的要放寬：設 OMNIKIT_LINT_RELAX=allow。
+  4. 測試假綠燈：Bash 跑測試（pytest、python -m pytest／unittest、uv run …、npm／pnpm／yarn／bun test、cargo／go test、
+     vitest、jest、--selftest）接 pipe 給 tail、head、grep、rg、findstr、tee… 而沒開 pipefail、也沒看 PIPESTATUS，就擋
+     （複合指令逐段看，`set -o pipefail` 在前面的段落也算；bash -c '…' 巢狀遞迴）。PowerShell 只擋接原生過濾指令
+     （findstr、tail…），因為 Claude Code 的 PowerShell 工具回報 $LASTEXITCODE，cmdlet（Select-Object 等）收尾不會蓋掉它。
+     使用者真的要放行：設 OMNIKIT_PIPE_GUARD=allow。
 二、PostToolUse：改完 `.py`／`.pyi` 時，本機有 ruff 就對那一個檔案跑 `ruff check --output-format concise --no-fix`
    （毫秒級），有錯就用 decision: block 把輸出回給 agent 當場修；沒裝 ruff、逾時或任何錯誤都安靜略過。
    改過的 .py 記在 ~/.omnikit/harness/edited-<session>.json，給 Stop 用。
 三、Stop：這段對話改過的 .py 還有 ruff 錯誤，就擋回去一次；第二次收尾（stop_hook_active）一定放行，不會無限迴圈。
 
-所有錯誤都安靜結束（exit 0），檢查壞掉不能卡住對話。OMNIKIT_HARNESS=off 整個關掉。
+所有錯誤都安靜結束（exit 0），檢查壞掉不能卡住對話；但每次靜默失效會記一行到 <狀態目錄>/harness/hook-errors.jsonl
+（只記時間、hook、例外類型與截斷訊息），doctor 顯示次數。OMNIKIT_HARNESS=off 整個關掉。
 註冊範圍：Claude Code（薄 plugin 與 claude_allow.py 備案）與 Antigravity（薄 plugin）。輸入同時吃 Claude Code／Codex 的
 snake_case（hook_event_name、tool_name、tool_input）與 Antigravity 的 camelCase（hookEventName、toolCall.name 為
 run_command／write_file／edit_file、toolCall.args、continuationActive），見 normalize()。Antigravity 的 PostToolUse
@@ -41,6 +47,7 @@ import shlex
 import sys
 from collections import Counter
 from datetime import UTC, datetime
+from itertools import pairwise
 from pathlib import Path
 
 OFF = ("0", "off", "false", "no")
@@ -116,15 +123,21 @@ _COMMIT_SHORT_REQUIRED_NEXT = frozenset("mFCctU")   # 僅當位於短旗標串�
 
 def _split_shell_segments(cmd: str) -> list[str]:
     """引號感知切段：在引號外切分 &&、||、;、|、換行，並剝除引號外詞首 # 註解；雙引號內 $(...) 與 `...` 也一併切出檢查。"""
-    segs: list[str] = []
+    return [s for s, _ in _split_shell_segments_ops(cmd)]
+
+
+def _split_shell_segments_ops(cmd: str) -> list[tuple[str, str]]:
+    """同 _split_shell_segments，但每段附上緊接在後的分隔符（"|"、"||"、"&&"、";"、"\\n"、"`"、"$("；最後一段為 ""），
+    讓 pipe 假綠燈檢查分得出單一 | 管線與 || 邏輯或。"""
+    segs: list[tuple[str, str]] = []
     buf: list[str] = []
     i, n = 0, len(cmd)
     quote: str | None = None
 
-    def flush():
+    def flush(op: str = ""):
         s = "".join(buf).strip()
         if s:
-            segs.append(s)
+            segs.append((s, op))
         buf.clear()
 
     while i < n:
@@ -146,11 +159,11 @@ def _split_shell_segments(cmd: str) -> list[str]:
                 i += 1
                 continue
             if cmd[i:i + 2] == "$(":
-                flush()
+                flush("$(")
                 i += 2
                 continue
             if ch == "`":
-                flush()
+                flush("`")
                 i += 1
                 continue
             buf.append(ch)
@@ -168,11 +181,11 @@ def _split_shell_segments(cmd: str) -> list[str]:
                 i += 1
             continue
         if cmd[i:i + 2] in ("&&", "||", "$("):
-            flush()
+            flush(cmd[i:i + 2])
             i += 2
             continue
         if ch in (";", "|", "\n", "`"):
-            flush()
+            flush(ch)
             i += 1
             continue
         buf.append(ch)
@@ -364,6 +377,151 @@ def bypass_reason(cmd: str, _depth: int = 0):
                 return "HUSKY=0 會關掉 husky 的 git hook"
             if k in ("SKIP", "PRE_COMMIT_ALLOW_NO_CONFIG", "PREK_SKIP") and v:
                 return f"{k}=… 會讓 pre-commit／prek 跳過檢查"
+    return None
+
+
+# ---------- 1b. 測試指令接 pipe 的假綠燈 ----------
+# Bash（POSIX）：管線的結束碼是最後一段的，`pytest | tail` 測試失敗也回 0；開了 pipefail 或之後有看 PIPESTATUS 才算數。
+# PowerShell：2026-12-05 在這台實測（pwsh 7.6、Windows PowerShell 5.1），`py -c "sys.exit(1)" | Select-Object -First 5`
+# 與 `| Select-String` 的 $LASTEXITCODE 都保留 1；接原生指令 `| findstr 1`、`| tail.exe -n 5` 時 $LASTEXITCODE 變成 0。
+# Claude Code 的 PowerShell 工具在指令後面補 `$_ec = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } elseif ($?) { 0 } else { 1 }`
+# 當回報的結束碼（claude.exe 內 buildExecCommand 原文），所以 PowerShell 只擋「接原生過濾指令」，cmdlet 收尾放行。
+PIPE_FILTERS_POSIX = {"tail", "head", "grep", "egrep", "fgrep", "rg", "findstr", "tee", "less", "more", "cat", "sort",
+                      "uniq", "cut", "awk", "gawk", "sed", "wc", "column", "tr"}
+# PowerShell 裡 tee／sort／cat／select／sls 是 cmdlet 別名（不改 $LASTEXITCODE），只列真的會跑原生執行檔的名字
+PIPE_FILTERS_PS = {"findstr", "tail", "head", "grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk", "wc", "cut", "uniq", "less"}
+_PS_NATIVE_IF_EXE = {"tee", "sort", "cat", "more"}  # 寫成 tee.exe、sort.exe 時才是原生執行檔
+TEST_EXES = {"pytest", "py.test", "vitest", "jest", "mocha", "ava", "phpunit", "rspec", "ctest", "tox", "nox", "nose2"}
+_PY_TEST_MODULES = {"pytest", "unittest", "nose2", "tox", "nox"}
+_PKG_TEST_RUNNERS = {"npm", "pnpm", "yarn", "bun"}
+_SUB_TEST_RUNNERS = {"cargo", "go", "deno", "dotnet", "mvn", "mvnw", "gradle", "gradlew", "make", "swift", "mix", "dart", "flutter"}
+_RUN_PREFIXES = {"poetry", "pipenv", "pdm", "hatch", "rye"}  # <工具> run <指令>
+_EXEC_PREFIXES = {"npx", "bunx", "pnpx", "uvx"}  # <工具> <指令>
+PIPESTATUS_RE = re.compile(r"PIPESTATUS|pipestatus")
+_BASH_FAMILY = re.compile(r"(?i)(?:^|[\s\"'/\\(&;|])(?:ba|z|da|k)?sh(?:\.exe)?[\"']?\s")
+
+
+def _exe_name(tok: str) -> str:
+    return re.split(r"[/\\]", tok)[-1].lower()
+
+
+def _strip_wrappers(toks: list[str]) -> list[str]:
+    t = list(toks)
+    while t:
+        if ENV_ASSIGN.fullmatch(t[0]) or t[0].lower() in WRAPPERS:
+            t.pop(0)
+        elif re.fullmatch(r"(?i)cmd(?:\.exe)?", t[0]) and len(t) > 1 and t[1].lower() in ("/c", "/k"):
+            t = t[2:]
+        else:
+            break
+    return t
+
+
+def _is_test_command(toks: list[str], _depth: int = 0) -> bool:
+    """這段指令是不是在跑測試：pytest、python -m pytest／unittest、uv run …、npm／pnpm／yarn／bun test、
+    cargo／go test、vitest、jest，以及 OmniKit 自己的 --selftest。"""
+    t = _strip_wrappers(toks)
+    if not t or _depth > 3:
+        return False
+    if "--selftest" in t:
+        return True
+    exe = _exe_name(t[0]).removesuffix(".exe").removesuffix(".cmd").removesuffix(".bat").removesuffix(".ps1")
+    if exe in TEST_EXES:
+        return True
+    if exe == "uv":
+        i = 1
+        while i < len(t) and t[i].startswith("-"):
+            i += 2 if t[i] in _UV_RUN_VALUE_FLAGS else 1
+        if i >= len(t) or t[i] != "run":
+            return False
+        i += 1
+        while i < len(t) and t[i].startswith("-"):
+            if t[i] == "--":
+                i += 1
+                break
+            i += 2 if t[i] in _UV_RUN_VALUE_FLAGS else 1
+        return _is_test_command(t[i:], _depth + 1)
+    if exe in _RUN_PREFIXES:
+        return len(t) > 2 and t[1] == "run" and _is_test_command(t[2:], _depth + 1)
+    if exe in _EXEC_PREFIXES:
+        rest = [x for x in t[1:] if not x.startswith("-")]
+        return _is_test_command(rest, _depth + 1)
+    if re.fullmatch(r"python(?:3(?:\.\d+)?)?|py", exe):
+        for i, a in enumerate(t[1:], start=1):
+            if a == "-m" and i + 1 < len(t):
+                return t[i + 1] in _PY_TEST_MODULES
+            if a.startswith("-m") and len(a) > 2:
+                return a[2:] in _PY_TEST_MODULES
+            if not a.startswith("-"):
+                return False
+        return False
+    args = [x for x in t[1:] if not x.startswith("-")]
+    if exe in _PKG_TEST_RUNNERS:
+        if exe in ("pnpm", "yarn") and args[:1] in (["exec"], ["dlx"]):
+            return _is_test_command(args[1:], _depth + 1)
+        if args[:1] in (["test"], ["t"]):
+            return True
+        return len(args) >= 2 and args[0] in ("run", "run-script") and (args[1] == "test" or args[1].startswith("test:"))
+    if exe in _SUB_TEST_RUNNERS:
+        return args[:1] == ["test"]
+    return False
+
+
+def _is_masking_filter(toks: list[str], shell: str) -> bool:
+    t = _strip_wrappers(toks)
+    if not t:
+        return False
+    raw = _exe_name(t[0])
+    exe = raw.removesuffix(".exe")
+    if shell == "powershell":
+        return exe in PIPE_FILTERS_PS or (raw.endswith((".exe", ".com")) and raw.rsplit(".", 1)[0] in _PS_NATIVE_IF_EXE)
+    return exe in PIPE_FILTERS_POSIX
+
+
+def _pipefail_toggle(toks: list[str]) -> bool | None:
+    """`set -o pipefail`、`set -euo pipefail`、`set -Eeuxo pipefail` 回 True；`set +o pipefail` 回 False；不相干回 None。"""
+    t = _strip_wrappers(toks)
+    if not t or t[0] != "set":
+        return None
+    state = None
+    for a, b in pairwise(t[1:]):
+        if b == "pipefail" and re.fullmatch(r"[-+][A-Za-z]*o", a):
+            state = a.startswith("-")
+    return state
+
+
+def pipe_mask_reason(cmd: str, shell: str = "bash", _depth: int = 0):
+    """測試指令接 pipe 給 tail／grep／findstr…，沒開 pipefail 也沒看 PIPESTATUS，測試失敗會被回報成成功：回傳原因，否則 None。
+    shell="powershell" 只擋接原生過濾指令（見上方實測）；bash -c '…' 這類巢狀外殼照 bash 規則遞迴檢查。"""
+    cmd = cmd or ""
+    if _depth < 3:
+        for m in NESTED.finditer(cmd):
+            if _BASH_FAMILY.search(cmd[m.start():m.start(1)] + " "):  # 只看外殼名稱，不看引號裡的內容
+                why = pipe_mask_reason(m.group(1)[1:-1].replace('\\"', '"'), "bash", _depth + 1)
+                if why:
+                    return why
+    segs = _split_shell_segments_ops(cmd)
+    pipefail = False
+    i = 0
+    while i < len(segs):
+        j = i
+        while j < len(segs) - 1 and segs[j][1] == "|":
+            j += 1
+        pipeline = [_shell_tokens(s) for s, _ in segs[i:j + 1]]
+        if len(pipeline) == 1:
+            toggle = _pipefail_toggle(pipeline[0])
+            if toggle is not None:
+                pipefail = toggle
+        else:
+            test_at = next((k for k, toks in enumerate(pipeline[:-1]) if _is_test_command(toks)), None)
+            if test_at is not None and any(_is_masking_filter(toks, shell) for toks in pipeline[test_at + 1:]):
+                rest = "\n".join(s for s, _ in segs[i:])
+                if shell == "powershell":
+                    return ("測試指令接 pipe 給原生過濾指令（findstr、tail、grep…）時，PowerShell 的 $LASTEXITCODE 會變成過濾指令的 0，"
+                            "測試失敗也回報成功")
+                if not pipefail and not PIPESTATUS_RE.search(rest):
+                    return "測試指令接 pipe 給 tail／head／grep／tee 這類指令時，管線結束碼是最後一段的，測試失敗也會回報成功"
+        i = j + 1
     return None
 
 
@@ -765,6 +923,14 @@ def handle(data: dict, runner=None, env=None):
             if why:
                 record_tripwire("git-bypass", sid, agy, env)
                 return deny(f"{why}。請修好讓檢查通過，不要繞過；真的要跳過請使用者自己下指令。", agy)
+            guard = str(env.get("OMNIKIT_PIPE_GUARD", "")).lower()
+            why = None if guard == "allow" or guard in OFF else pipe_mask_reason(
+                inp.get("command") or "", "powershell" if tool == "PowerShell" else "bash")
+            if why:
+                record_tripwire("pipe-mask", sid, agy, env)
+                return deny(f"{why}（假綠燈）。請改成：Bash 先 `set -o pipefail`（或之後印 ${{PIPESTATUS[0]}}）、"
+                            "把輸出寫檔再讀（pytest > out.txt 2>&1; tail out.txt）、或用測試框架原生的精簡旗標"
+                            "（pytest -q --tb=short、vitest --reporter=dot）。使用者明確要放行時，請他設 OMNIKIT_PIPE_GUARD=allow。", agy)
         why = secret_read_reason(tool, inp, cwd=data.get("cwd") if isinstance(data.get("cwd"), str) else None)
         if why:
             record_tripwire("secret-read", sid, agy, env)
@@ -814,6 +980,35 @@ def handle(data: dict, runner=None, env=None):
     return None
 
 
+HOOK_ERRORS_FILE = "hook-errors.jsonl"
+HOOK_ERRORS_MAX_BYTES = 512 * 1024  # 記錄檔超過就不再追加（doctor 照樣讀得到），避免壞掉時無限長大
+HOOK_ERROR_MSG_MAX = 160
+_LONG_TOKEN = re.compile(r"[A-Za-z0-9_\-+/=.]{24,}")
+
+
+def hook_errors_path(env=None) -> Path:
+    env = os.environ if env is None else env
+    raw = env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")
+    return (Path(raw) if raw else Path.home() / ".omnikit") / "harness" / HOOK_ERRORS_FILE
+
+
+def record_hook_error(hook: str, exc: BaseException, env=None) -> None:
+    """hook 照樣 fail-open 回 0，但把這次靜默失效記一行（ts、hook、例外類型、截斷到 160 字的訊息），給 doctor 計數。
+    不記 stdin、指令或使用者訊息；訊息裡 24 字以上的長字串（可能是 token）一律遮掉。記錄本身失敗也安靜略過。"""
+    try:
+        p = hook_errors_path(env)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        if p.is_file() and p.stat().st_size > HOOK_ERRORS_MAX_BYTES:
+            return
+        msg = _LONG_TOKEN.sub("<redacted>", " ".join(str(exc).split()))[:HOOK_ERROR_MSG_MAX]
+        row = {"ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), "hook": hook,
+               "exc_type": type(exc).__name__, "msg": msg}
+        with p.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:  # noqa: BLE001  記錄失敗也不能卡住對話
+        return
+
+
 def main() -> int:
     try:
         if os.environ.get("OMNIKIT_HARNESS", "").lower() in OFF:
@@ -822,7 +1017,8 @@ def main() -> int:
         out = handle(data)
         if out is not None:
             sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
-    except Exception:  # noqa: BLE001  檢查壞掉不能卡住對話
+    except Exception as e:  # noqa: BLE001  檢查壞掉不能卡住對話，但要記下來給 doctor 計數
+        record_hook_error("harness_hooks", e)
         return 0
     return 0
 
@@ -1048,14 +1244,60 @@ def selftest() -> int:
        and handle({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": "x"}) is None)
 
     # 整支跑起來：stdin → stdout、OMNIKIT_HARNESS=off 關掉、壞 JSON 安靜結束
+    pipe_block = [
+        ("Bash", "pytest | tail -n 20"), ("Bash", "uv run pytest tests -q | tail -5"),
+        ("Bash", "python -m pytest -x 2>&1 | grep FAILED"), ("Bash", "cd 'app' && pytest | tail -n 20"),
+        ("Bash", "npm test | head"), ("Bash", "npm run test | tee out.log"), ("Bash", "pnpm test | rg fail"),
+        ("Bash", "yarn test | tail"), ("Bash", "bun test | tail"), ("Bash", "cargo test | tail"), ("Bash", "go test ./... | grep -v ok"),
+        ("Bash", "npx vitest run | tail"), ("Bash", "jest | tail"), ("Bash", "python -m unittest discover | tail"),
+        ("Bash", "py -m pytest | findstr FAILED"), ("Bash", "uv run engine/scripts/doctor.py --selftest | tail -3"),
+        ("Bash", "uv run --with pytest --with pyyaml python -m pytest tests -q | tail -n 5"),
+        ("Bash", "pytest | tail; echo done"), ("Bash", "pytest |& tail"), ("Bash", "bash -c 'pytest | tail'"),
+        ("Bash", "set -o pipefail; bash -c 'pytest | tail'"), ("Bash", "pytest | tail || exit 1"),
+        ("Bash", "cd app\npytest -q | tail -n 3"), ("Bash", "set +o pipefail; set -o pipefail; set +o pipefail; pytest | tail"),
+        ("PowerShell", "python -m pytest | findstr FAILED"), ("PowerShell", "pytest | tail -n 20"),
+        ("PowerShell", "uv run pytest | Select-Object -Last 5 | findstr x"), ("PowerShell", "npm test | tee.exe log.txt"),
+    ]
+    pipe_allow = [
+        ("Bash", "set -o pipefail && pytest | tail"), ("Bash", "set -euo pipefail; pytest | tail -n 20"),
+        ("Bash", "set -Eeuxo pipefail\npytest | tail"), ("Bash", "pytest | tail; echo ${PIPESTATUS[0]}"),
+        ("Bash", "pytest | tail; exit ${PIPESTATUS[0]}"), ("Bash", "bash -o pipefail -c 'pytest | tail'"),
+        ("Bash", "bash -lc 'set -o pipefail; pytest | tail'"), ("Bash", "echo \"pytest | tail\""),
+        ("Bash", "pytest || tail log.txt"), ("Bash", "git log | head"), ("Bash", "rg foo | tail"), ("Bash", "pytest -q --tb=short"),
+        ("Bash", "pytest > out.txt 2>&1; tail out.txt"), ("Bash", "cat log | grep pytest | tail"),
+        ("Bash", "npm run build | tail"), ("Bash", "go vet ./... | head"), ("Bash", "python script.py | tail"),
+        ("Bash", "pytest | python summarize.py"), ("Bash", "echo 'npm test | head' > notes.txt"),
+        ("PowerShell", "python -m pytest | Select-Object -Last 20"), ("PowerShell", "pytest | Select-String FAILED"),
+        ("PowerShell", "npm test | Tee-Object -FilePath log.txt"), ("PowerShell", "pytest | tee log.txt"),
+        ("PowerShell", "git log | findstr fix"),
+    ]
+    missed = [c for t, c in pipe_block if not denied(pre(t, command=c))]
+    ok(f"pipe 假綠燈：測試指令接 tail／head／grep／tee／findstr（含複合指令、巢狀 bash -c、PowerShell 原生過濾）全擋（漏擋 {missed}）",
+       not missed)
+    wrong = [c for t, c in pipe_allow if denied(pre(t, command=c))]
+    ok(f"pipe 假綠燈不誤擋：pipefail、PIPESTATUS、引號內文字、||、非測試指令、PowerShell cmdlet 收尾放行（誤擋 {wrong}）", not wrong)
+    r_relax = handle({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "pytest | tail"}},
+                     env={"OMNIKIT_PIPE_GUARD": "allow"})
+    a_pipe = handle({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": "pytest | tail"}}}, env={})
+    ok("pipe 假綠燈：OMNIKIT_PIPE_GUARD=allow 放行；Antigravity run_command 回 decision=deny",
+       r_relax is None and a_pipe.get("decision") == "deny" and "pipefail" in a_pipe.get("reason", ""))
+
     me = str(Path(__file__).resolve())
     payload = json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash",
                           "tool_input": {"command": "git commit --no-verify"}}).encode("utf-8")
-    r_on = subprocess.run([sys.executable, me], input=payload, capture_output=True)
-    r_off = subprocess.run([sys.executable, me], input=payload, capture_output=True, env={**os.environ, "OMNIKIT_HARNESS": "off"})
-    r_bad = subprocess.run([sys.executable, me], input=b"{not json", capture_output=True)
-    ok("hook 進出：擋的時候印 permissionDecision deny、可關閉、壞輸入 exit 0 不印",
-       r_on.returncode == 0 and b'"deny"' in r_on.stdout and r_off.stdout == b"" and r_bad.returncode == 0 and r_bad.stdout == b"")
+    with tempfile.TemporaryDirectory() as tmp:
+        iso = {**os.environ, "OMNIKIT_STATE_DIR": tmp}
+        iso.pop("OMNIKIT_STATE", None)
+        r_on = subprocess.run([sys.executable, me], input=payload, capture_output=True, env=iso)
+        r_off = subprocess.run([sys.executable, me], input=payload, capture_output=True, env={**iso, "OMNIKIT_HARNESS": "off"})
+        r_bad = subprocess.run([sys.executable, me], input=b"{not json", capture_output=True, env=iso)
+        ok("hook 進出：擋的時候印 permissionDecision deny、可關閉、壞輸入 exit 0 不印",
+           r_on.returncode == 0 and b'"deny"' in r_on.stdout and r_off.stdout == b"" and r_bad.returncode == 0 and r_bad.stdout == b"")
+        err_p = Path(tmp) / "harness" / HOOK_ERRORS_FILE
+        rows = [json.loads(x) for x in err_p.read_text("utf-8").splitlines()] if err_p.is_file() else []
+        ok("hook 靜默失效：壞輸入仍 exit 0，但記一行 hook-errors.jsonl（hook、例外類型，不含 stdin 原文）",
+           len(rows) == 1 and rows[0]["hook"] == "harness_hooks" and rows[0]["exc_type"] == "JSONDecodeError"
+           and "not json" not in err_p.read_text("utf-8"))
 
     print(f"\n{'harness_hooks.py selftest：全部通過' if not failures else f'harness_hooks.py selftest：{len(failures)} 項失敗'}")
     return 1 if failures else 0
