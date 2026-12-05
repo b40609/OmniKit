@@ -26,6 +26,8 @@ App 下次自己啟動時仍會用新版重寫，兩者不衝突。
 """
 from __future__ import annotations
 
+import functools
+import json
 import os
 import re
 import subprocess
@@ -36,9 +38,10 @@ from pathlib import Path
 
 PACKAGE = "OpenAI.Codex"
 NAME_PAT = r"OpenAI\.Codex_(?P<ver>\d+(?:\.\d+){1,3})_(?:x64|arm64|x86|neutral)__[0-9a-z]{13}"
-# 完整安裝路徑：磁碟代號、同一種分隔符串起的各層、最後一層是套件資料夾名
-PATH_RE = re.compile(r"(?P<prefix>[A-Za-z]:(?P<sep>\\\\|\\|/)(?:[^\\/\"';\r\n]+(?P=sep))*?)(?P<name>" + NAME_PAT + r")(?![\w.])",
-                     re.IGNORECASE)
+# 完整安裝路徑：（磁碟代號）、同一種分隔符串起的各層、最後一層是套件資料夾名，後面緊接分隔符、引號、清單分隔或結尾。
+# 不含磁碟代號的 POSIX 絕對路徑也認，讓 Linux CI 的自測（暫存目錄在 /tmp）走同一套邏輯。
+PATH_RE = re.compile(r"(?P<prefix>(?:[A-Za-z]:)?(?P<sep>\\\\|\\|/)(?:[^\\/\"';\r\n]+(?P=sep))*?)(?P<name>" + NAME_PAT
+                     + r")(?=[\\/\"';,\]\s]|$)", re.IGNORECASE)
 NAME_RE = re.compile(NAME_PAT, re.IGNORECASE)
 BACKUP_TAG = ".bak-codexapp-"
 HOOK_TIMEOUT = 4  # SessionStart 裡查 Appx 最多等幾秒（t3_watch 整支要在 hook 的 30 秒內）
@@ -54,14 +57,45 @@ def codex_dirs(home: Path | None = None, environ=None) -> list[Path]:
     return list(dict.fromkeys(dirs))
 
 
-def _version_key(p: Path):
-    parts = p.name.split(".")
-    if all(x.isdigit() for x in parts):
-        return (1, tuple(int(x) for x in parts), 0.0)
+# 照 Codex 的 active_plugin_version（codex-rs/core-plugin-common/src/installed.rs）：合法的版本資料夾名中，
+# 有 "local" 就用 local，否則取最大者；兩邊都是 semver 時照 semver 比，否則照字串比。
+DEFAULT_PLUGIN_VERSION = "local"
+VERSION_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.+-]+")
+SEMVER_RE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?")
+
+
+def _semver(v: str):
+    m = SEMVER_RE.fullmatch(v)
+    if not m:
+        return None
+    pre = tuple((0, int(x), "") if x.isdigit() else (1, 0, x) for x in m.group(4).split(".")) if m.group(4) else None
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))), pre, m.group(5) or ""
+
+
+def compare_plugin_versions(left: str, right: str) -> int:
+    a, b = _semver(left), _semver(right)
+    if a is None or b is None:
+        return (left > right) - (left < right)
+    if a[0] != b[0]:
+        return (a[0] > b[0]) - (a[0] < b[0])
+    if a[1] != b[1]:  # 沒有 prerelease 的比有的大
+        if a[1] is None or b[1] is None:
+            return 1 if a[1] is None else -1
+        return (a[1] > b[1]) - (a[1] < b[1])
+    return (a[2] > b[2]) - (a[2] < b[2])
+
+
+def active_plugin_version(base: Path) -> str | None:
     try:
-        return (0, (), p.stat().st_mtime)
+        names = [e.name for e in base.iterdir() if e.is_dir()]
     except OSError:
-        return (0, (), 0.0)
+        return None
+    names = [n for n in names if n not in (".", "..") and VERSION_SEGMENT_RE.fullmatch(n)]
+    if not names:
+        return None
+    if DEFAULT_PLUGIN_VERSION in names:
+        return DEFAULT_PLUGIN_VERSION
+    return max(names, key=functools.cmp_to_key(compare_plugin_versions))
 
 
 def enabled_plugins(cfg: Path) -> set[str]:
@@ -78,7 +112,8 @@ def enabled_plugins(cfg: Path) -> set[str]:
 
 def target_files(dirs: list[Path]) -> list[Path]:
     """Codex App 會寫入安裝路徑、且 Codex 啟動時真的會讀的設定檔：config.toml，
-    以及已啟用 plugin 最新版本快取的 .mcp.json（停用的 plugin、舊版本快取不算）。"""
+    以及已啟用 plugin 目前生效版本（active_plugin_version）快取的 .mcp.json（停用的 plugin、非生效版本不算）。
+    同一個實體檔（T3 shadow home 以 symlink 指回共用設定）只列一次。"""
     out = []
     for d in dirs:
         cfg = d / "config.toml"
@@ -88,16 +123,22 @@ def target_files(dirs: list[Path]) -> list[Path]:
         cache = d / "plugins" / "cache"
         for key in sorted(enabled_plugins(cfg)):
             name, _, pub = key.partition("@")
-            pdir = cache / pub / name
-            try:
-                versions = [v for v in pdir.iterdir() if v.is_dir()] if pub and pdir.is_dir() else []
-            except OSError:
+            if not pub:
                 continue
-            if versions:
-                mcp = max(versions, key=_version_key) / ".mcp.json"
-                if mcp.is_file():
-                    out.append(mcp)
-    return out
+            ver = active_plugin_version(cache / pub / name)
+            mcp = cache / pub / name / ver / ".mcp.json" if ver else None
+            if mcp and mcp.is_file():
+                out.append(mcp)
+    seen, uniq = set(), []
+    for f in out:
+        try:
+            key = os.path.normcase(str(f.resolve()))
+        except OSError:
+            key = os.path.normcase(str(f))
+        if key not in seen:
+            seen.add(key)
+            uniq.append(f)
+    return uniq
 
 
 def _real(prefix: str, sep: str, name: str) -> Path:
@@ -158,26 +199,48 @@ def installed_location(run=subprocess.run, timeout: float = 15) -> str | None:
     return loc if NAME_RE.search(Path(loc).name or "") else None
 
 
+def _tmp_for(path: Path) -> Path:
+    return path.with_name(f"{path.name}.codexapp-{os.getpid()}.tmp")
+
+
+def _drop(tmp: Path) -> None:
+    try:
+        tmp.unlink()
+    except OSError:
+        pass
+
+
 def _write_atomic(path: Path, data: bytes) -> None:
-    tmp = path.with_name(f"{path.name}.codexapp-{os.getpid()}.tmp")
+    tmp = _tmp_for(path)
     try:
         tmp.write_bytes(data)
         os.replace(tmp, path)
     finally:
         if tmp.exists():
-            try:
-                tmp.unlink()
-            except OSError:
-                pass
+            _drop(tmp)
 
 
 def _render(loc: str, sep: str) -> str:
     return loc.replace("\\", "/").replace("/", sep)
 
 
+def rewrite(text: str, new: str, is_dir=Path.is_dir) -> str:
+    """只改「比對到、且資料夾已不存在」的那幾段完整安裝路徑，其他位元組（含別處同名但有效的路徑）一律不動。"""
+    def sub(m):
+        if is_dir(_real(m.group("prefix"), m.group("sep"), m.group("name"))):
+            return m.group(0)
+        return _render(new, m.group("sep"))
+    return PATH_RE.sub(sub, text)
+
+
 def heal(files: list[Path], *, is_dir=Path.is_dir, locate=installed_location, before_replace=None) -> dict:
     """把過期安裝路徑換成目前安裝的。回傳 {"stale": {檔: [(原文, 分隔符, 版本)]}, "new": 新路徑或 None,
-    "fixed": [檔], "errors": [(檔, 原因)]}。before_replace 只給自測模擬「讀完到換上之間檔案被改」。"""
+    "fixed": [檔], "errors": [(檔, 原因)]}。before_replace 只給自測模擬「讀完到換上之間檔案被改」。
+
+    寫入順序：備份（暫存檔再換名）→ 新內容寫進暫存檔 → 重讀原檔、與一開始讀到的不同就放棄 → os.replace。
+    重讀與 os.replace 之間仍有極短的空窗：兩個沒有共用鎖的寫入者在任何檔案系統上都無法完全排除，
+    這裡把空窗壓到只剩一次 replace；萬一撞上，備份檔仍保有修復前的內容。
+    設定檔是 symlink（T3 shadow home 指回共用設定）時改它指向的實體檔，不把連結換成實體檔。"""
     stale = scan(files, is_dir)
     result = {"stale": stale, "new": None, "fixed": [], "errors": []}
     if not stale:
@@ -188,26 +251,31 @@ def heal(files: list[Path], *, is_dir=Path.is_dir, locate=installed_location, be
         return result
     result["new"] = new
     for f, olds in stale.items():
+        tmp = None
         try:
-            raw = f.read_bytes()
-            text = raw.decode("utf-8")
-            for old, sep, _ in olds:
-                text = text.replace(old, _render(new, sep))
-            data = text.encode("utf-8")
+            real = f.resolve() if f.is_symlink() else f
+            raw = real.read_bytes()
+            data = rewrite(raw.decode("utf-8"), new, is_dir).encode("utf-8")
             if data == raw:
                 continue
-            bak = f.with_name(f"{f.name}{BACKUP_TAG}{olds[0][2]}")
+            bak = real.with_name(f"{real.name}{BACKUP_TAG}{olds[0][2]}")
             if not bak.exists():
                 _write_atomic(bak, raw)  # 備份要嘛完整、要嘛不存在，不會留半截被當成完整備份
+            tmp = _tmp_for(real)
+            tmp.write_bytes(data)
             if before_replace:
-                before_replace(f)
-            if f.read_bytes() != raw:
+                before_replace(real)
+            if real.read_bytes() != raw:
                 result["errors"].append((f, "檔案剛被其他程式（多半是 Codex App）改過，這次不動，下次開對話再修"))
                 continue
-            _write_atomic(f, data)
+            os.replace(tmp, real)
+            tmp = None
             result["fixed"].append(f)
         except (OSError, UnicodeDecodeError) as e:
             result["errors"].append((f, str(e)))
+        finally:
+            if tmp is not None and tmp.exists():
+                _drop(tmp)
     return result
 
 
@@ -230,6 +298,7 @@ def hook_message(home: Path | None = None, environ=None, *, is_dir=Path.is_dir, 
 
 
 def selftest() -> int:
+    """跨平台：測試路徑一律用原生寫法（Windows 是 C:\\...、Linux CI 是 /tmp/...），TOML／JSON 跳脫另外組。"""
     fails = []
 
     def ok(name, cond):
@@ -237,98 +306,108 @@ def selftest() -> int:
         if not cond:
             fails.append(name)
 
+    def esc(s):  # TOML 基本字串／JSON 的反斜線跳脫（Linux 路徑沒有反斜線，原樣）
+        return s.replace("\\", "\\\\")
+
     old, new = "OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0", "OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0"
-    bs = "\\"
     with tempfile.TemporaryDirectory() as t:
         t = Path(t)
         wa, home = t / "WindowsApps", t / "home"
         (wa / new).mkdir(parents=True)
-        new_loc = str(wa / new)
+        new_loc, old_loc = str(wa / new), str(wa / old)
+        old_exe, new_exe = str(wa / old / "app" / "node_repl.exe"), str(wa / new / "app" / "node_repl.exe")
         codex = home / ".codex"
         cache = codex / "plugins" / "cache" / "openai-bundled"
         mcp = cache / "unified-computer-use" / "26.1120.50957" / ".mcp.json"
-        mcp.parent.mkdir(parents=True)
-        old_mcp = cache / "unified-computer-use" / "26.1117.1" / ".mcp.json"
-        old_mcp.parent.mkdir(parents=True)
+        older = cache / "unified-computer-use" / "26.1117.31558" / ".mcp.json"
         off_mcp = cache / "visualize" / "1.0.0" / ".mcp.json"
-        off_mcp.parent.mkdir(parents=True)
-        wa_s = str(wa)
-        wa_j = wa_s.replace(bs, bs * 2)
-        toml = (f"notify = [ \"{wa_j}{bs*2}{old}{bs*2}app{bs*2}x.exe\", \"turn-ended\" ]\r\n"
-                f"[mcp_servers.node_repl]\r\ncommand = '{wa_s}{bs}{old}{bs}app{bs}node_repl.exe'\r\n"
+        for p in (mcp, older, off_mcp):
+            p.parent.mkdir(parents=True)
+        toml = (f"notify = [ \"{esc(old_exe)}\", \"turn-ended\" ]\r\n"
+                f"[mcp_servers.node_repl]\r\ncommand = '{old_exe}'\r\n"
+                f"[mcp_servers.node_repl.env]\r\nP = '{codex};{old_loc}{os.sep}node_modules'\r\n"
                 f"[mcp_servers.t3]\r\nurl = \"http://127.0.0.1:3773/mcp\"\r\n"
                 f"[plugins.\"unified-computer-use@openai-bundled\"]\r\nenabled = true\r\n"
                 f"[plugins.\"visualize@openai-bundled\"]\r\nenabled = false\r\n")
         (codex / "config.toml").write_bytes(toml.encode("utf-8"))
-        js = '{"mcpServers": {"cua_repl": {"command": "' + wa_j.replace(bs, bs) + bs * 2 + old + bs * 2 + 'node_repl.exe", "note": "中文"}}}'
-        for p in (mcp, old_mcp, off_mcp):
+        js = json.dumps({"mcpServers": {"cua_repl": {"command": old_exe, "note": "中文"}}}, ensure_ascii=False)
+        for p in (mcp, older, off_mcp):
             p.write_text(js, encoding="utf-8")
         files = target_files([codex])
-        ok("只掃 config.toml 與已啟用 plugin 最新版本的 .mcp.json（停用、舊版本快取不算）",
+        ok("只掃 config.toml 與已啟用 plugin 生效版本的 .mcp.json（停用、非生效版本不算）",
            files == [codex / "config.toml", mcp])
-        st = scan(files)
-        ok("舊資料夾不存在：兩個檔都標成過期", list(st) == [codex / "config.toml", mcp])
+        ok("舊資料夾不存在：兩個檔都標成過期", list(scan(files)) == [codex / "config.toml", mcp])
 
         calls = []
         res = heal(files, locate=lambda: calls.append(1) or new_loc)
-        want_toml = toml.replace(f"{wa_j}{bs*2}{old}", new_loc.replace(bs, bs * 2)).replace(f"{wa_s}{bs}{old}", new_loc)
-        ok("修好兩個檔，只換安裝路徑（CRLF、其他段落、中文一字不動；TOML 跳脫與原字串各自保持寫法）",
+        doc = tomllib.loads((codex / "config.toml").read_text(encoding="utf-8"))
+        want_toml = toml.replace(esc(old_exe), esc(new_exe)).replace(old_loc, new_loc)
+        ok("修好兩個檔，只換安裝路徑（CRLF、其他段落、中文一字不動；跳脫與原字串各自保持寫法）",
            res["fixed"] == [codex / "config.toml", mcp]
            and (codex / "config.toml").read_bytes() == want_toml.encode("utf-8")
-           and mcp.read_text(encoding="utf-8") == js.replace(wa_j + bs * 2 + old, new_loc.replace(bs, bs * 2)))
+           and doc["notify"][0] == new_exe and doc["mcp_servers"]["node_repl"]["command"] == new_exe
+           and doc["mcp_servers"]["node_repl"]["env"]["P"] == f"{codex};{new_loc}{os.sep}node_modules"
+           and json.loads(mcp.read_text(encoding="utf-8"))["mcpServers"]["cua_repl"] == {"command": new_exe, "note": "中文"})
         bak = codex / f"config.toml{BACKUP_TAG}26.1120.6357.0"
         ok("留了完整的原檔備份", bak.read_bytes() == toml.encode("utf-8"))
         ok("修完再跑：不再查 Appx、不改檔", heal(files, locate=lambda: calls.append(1) or new_loc)["fixed"] == []
            and len(calls) == 1)
 
-        # 審查 #1：別處（非安裝位置）有同名資料夾且路徑有效，不得被改
-        portable = t / "portable" / old / "independent.exe"
-        portable.parent.mkdir(parents=True)
-        portable.touch()
+        # 生效版本照 Codex 的 active_plugin_version：有 local 用 local；否則 semver 最大；非 semver 照字串比
+        pv = t / "pv"
+        for v in ("26.1117.31558", "26.1120.50957", "26.999.1"):
+            (pv / "a" / v).mkdir(parents=True)
+        (pv / "b" / "26.1120.50957").mkdir(parents=True)
+        (pv / "b" / "local").mkdir()
+        (pv / "c" / "1.0.0-beta").mkdir(parents=True)
+        (pv / "c" / "1.0.0").mkdir()
+        ok("生效版本：semver 最大、有 local 優先、正式版大於 prerelease",
+           active_plugin_version(pv / "a") == "26.1120.50957" and active_plugin_version(pv / "b") == "local"
+           and active_plugin_version(pv / "c") == "1.0.0" and active_plugin_version(pv / "none") is None)
+
+        # 第 1 輪 #1／第 2 輪 #2：別處同名（或名稱只是前綴）的有效路徑一律不動
+        for d in ("portable", f"x{os.sep}{old}-portable", f"y{os.sep}{old}_portable"):
+            (t / d).mkdir(parents=True, exist_ok=True)
+            (t / d / "independent.exe").touch()
+        keep = [str(t / "portable" / "independent.exe"), str(t / "x" / f"{old}-portable" / "independent.exe"),
+                str(t / "y" / f"{old}_portable" / "independent.exe")]
+        (t / "portable" / old).mkdir()
+        keep.append(str(t / "portable" / old))
         cfg2 = t / "scope" / "config.toml"
         cfg2.parent.mkdir()
-        cfg2.write_text(f"[a]\ncommand = '{wa_s}{bs}{old}{bs}x.exe'\n[b]\ncommand = '{portable}'\n", encoding="utf-8")
-        heal([cfg2], locate=lambda: new_loc)
+        cfg2.write_text(f"a = '{old_exe}'\n" + "".join(f"k{i} = '{p}'\n" for i, p in enumerate(keep)), encoding="utf-8")
+        r2 = heal([cfg2], locate=lambda: new_loc)
         doc2 = tomllib.loads(cfg2.read_text(encoding="utf-8"))
-        ok("審查 #1：只改過期的那條，別處同名資料夾的有效路徑不動",
-           doc2["b"]["command"] == str(portable) and new in doc2["a"]["command"])
+        ok("別處同名、名稱前綴相同（-portable、_portable）的有效路徑不動，只改過期那條",
+           r2["fixed"] == [cfg2] and doc2["a"] == new_exe and [doc2[f"k{i}"] for i in range(len(keep))] == keep)
 
-        # 審查 #5：安裝在其他磁碟區（Appx 回報的 InstallLocation 不在預設 WindowsApps）
+        # 第 1 輪 #5：安裝在其他磁碟區（Appx 回報的 InstallLocation 不在預設 WindowsApps）
         other = t / "D" / "WindowsApps" / new
         other.mkdir(parents=True)
         cfg5 = t / "vol" / "config.toml"
         cfg5.parent.mkdir()
-        cfg5.write_text(f"[a]\ncommand = '{other}{bs}x.exe'\n[b]\ncommand = '{wa_s}{bs}{old}{bs}x.exe'\n", encoding="utf-8")
-        ok("審查 #5：其他磁碟區上存在的安裝路徑不判過期", [o for o, _, _ in scan([cfg5])[cfg5]] == [f"{wa_s}{bs}{old}"])
+        cfg5.write_text(f"a = '{other}{os.sep}x.exe'\nb = '{old_loc}{os.sep}x.exe'\n", encoding="utf-8")
+        ok("其他磁碟區上存在的安裝路徑不判過期", [o for o, _, _ in scan([cfg5])[cfg5]] == [old_loc])
         heal([cfg5], locate=lambda: str(other))
-        doc5 = tomllib.loads(cfg5.read_text(encoding="utf-8"))
-        ok("審查 #5：改指 Appx 回報的完整 InstallLocation", doc5["b"]["command"] == f"{other}{bs}x.exe")
+        ok("改指 Appx 回報的完整 InstallLocation", tomllib.loads(cfg5.read_text(encoding="utf-8"))["b"] == f"{other}{os.sep}x.exe")
 
-        # 以 ; 分隔的路徑清單（NODE_REPL_TRUSTED_CODE_PATHS）：前一段不得被併進安裝路徑
-        cfg_l = t / "list" / "config.toml"
-        cfg_l.parent.mkdir()
-        cfg_l.write_text(f"P = '{codex};{new_loc}{bs}node_modules;{wa_s}{bs}{old}{bs}node_modules'\n", encoding="utf-8")
-        ok("; 分隔的路徑清單：有效的那段不判過期，只抓過期的那段",
-           [o for o, _, _ in scan([cfg_l])[cfg_l]] == [f"{wa_s}{bs}{old}"])
-        heal([cfg_l], locate=lambda: new_loc)
-        ok("; 分隔的路徑清單：修完各段都有效",
-           tomllib.loads(cfg_l.read_text(encoding="utf-8"))["P"] == f"{codex};{new_loc}{bs}node_modules;{new_loc}{bs}node_modules")
-
-        # 審查 #2：讀完到換上之間 Codex App 存了新設定，不得蓋掉
+        # 第 2 輪 #3：新內容寫進暫存檔之後、換上之前 Codex App 存了新設定：不得蓋掉，也不留暫存檔
         cfg_r = t / "race" / "config.toml"
         cfg_r.parent.mkdir()
-        cfg_r.write_text(f"command = '{wa_s}{bs}{old}{bs}x.exe'\n", encoding="utf-8")
+        cfg_r.write_text(f"model = \"initial\"\na = '{old_exe}'\n", encoding="utf-8")
 
         def app_saves(p):
-            p.write_text(f"model = \"app-new\"\ncommand = '{wa_s}{bs}{old}{bs}x.exe'\n", encoding="utf-8")
+            assert any(x.name.endswith(".tmp") for x in p.parent.iterdir())  # 暫存檔已寫好
+            p.write_text(f"model = \"app-new\"\na = '{old_exe}'\n", encoding="utf-8")
         res_r = heal([cfg_r], locate=lambda: new_loc, before_replace=app_saves)
-        ok("審查 #2：檔案在修復途中被改過就放棄，保留 App 剛存的內容",
-           res_r["fixed"] == [] and res_r["errors"] and "app-new" in cfg_r.read_text(encoding="utf-8"))
+        ok("修復途中被改過就放棄，保留 App 剛存的內容、不留暫存檔",
+           res_r["fixed"] == [] and res_r["errors"] and "app-new" in cfg_r.read_text(encoding="utf-8")
+           and not [x for x in cfg_r.parent.iterdir() if x.name.endswith(".tmp")])
 
-        # 審查 #3：備份走暫存檔再換名，寫到一半失敗不會留下半截備份
+        # 第 1 輪 #3：備份走暫存檔再換名，寫到一半失敗不留半截備份
         cfg_b = t / "bak" / "config.toml"
         cfg_b.parent.mkdir()
-        cfg_b.write_text(f"command = '{wa_s}{bs}{old}{bs}x.exe'\n", encoding="utf-8")
+        cfg_b.write_text(f"a = '{old_exe}'\n", encoding="utf-8")
         real_wb = Path.write_bytes
 
         def flaky(self, data):
@@ -342,28 +421,49 @@ def selftest() -> int:
         finally:
             Path.write_bytes = real_wb
         bak_b = cfg_b.with_name(f"config.toml{BACKUP_TAG}26.1120.6357.0")
-        ok("審查 #3：備份寫入失敗：不留半截備份、原檔不動、回報錯誤",
+        ok("備份寫入失敗：不留半截備份、原檔不動、回報錯誤",
            not bak_b.exists() and res_b["fixed"] == [] and res_b["errors"] and old in cfg_b.read_text(encoding="utf-8"))
-        res_b2 = heal([cfg_b], locate=lambda: new_loc)
-        ok("審查 #3：重試時備份完整", res_b2["fixed"] == [cfg_b] and old in bak_b.read_text(encoding="utf-8"))
+        ok("重試時備份完整", heal([cfg_b], locate=lambda: new_loc)["fixed"] == [cfg_b] and old in bak_b.read_text(encoding="utf-8"))
+
+        # 第 2 輪 #5：T3 shadow home 的 config.toml 是指回共用設定的 symlink：改實體檔、連結保持連結、備份不進 shadow
+        shared, shadow = t / "shared", t / "shadow"
+        shared.mkdir()
+        shadow.mkdir()
+        (shared / "config.toml").write_text(f"a = '{old_exe}'\n", encoding="utf-8")
+        try:
+            os.symlink(shared / "config.toml", shadow / "config.toml")
+            linked = True
+        except OSError:
+            linked = False  # 不能建 symlink 的環境（未開開發人員模式的 Windows）：下面改測 resolve 後的結果
+        if linked:
+            res_s = heal([shadow / "config.toml"], locate=lambda: new_loc)
+            ok("symlink 設定檔：改到實體檔、連結仍是連結、shadow 不多出備份",
+               res_s["fixed"] == [shadow / "config.toml"] and (shadow / "config.toml").is_symlink()
+               and new_exe in (shared / "config.toml").read_text(encoding="utf-8")
+               and sorted(x.name for x in shadow.iterdir()) == ["config.toml"]
+               and (shared / f"config.toml{BACKUP_TAG}26.1120.6357.0").is_file())
+            ok("同一實體檔經不同路徑只列一次",
+               len(target_files([shared, shadow])) == 1)
+        else:
+            ok("（此環境不能建 symlink）實體檔照常修復", heal([shared / "config.toml"], locate=lambda: new_loc)["fixed"])
 
         # 查不到目前安裝、或回報的資料夾不存在：不動檔
         cfg_n = t / "none" / "config.toml"
         cfg_n.parent.mkdir()
-        cfg_n.write_text(f"command = '{wa_s}{bs}{old}{bs}x.exe'\n", encoding="utf-8")
+        cfg_n.write_text(f"a = '{old_exe}'\n", encoding="utf-8")
         before = cfg_n.read_bytes()
         r1 = heal([cfg_n], locate=lambda: None)
         r2 = heal([cfg_n], locate=lambda: str(wa / "OpenAI.Codex_27.1.1.0_x64__2p2nqsd0c76g0"))
         ok("查不到目前安裝或資料夾不存在：不改檔、回報錯誤",
            r1["errors"] and r2["errors"] and cfg_n.read_bytes() == before)
 
-        # 審查 #4：Appx 查詢逾時要遵守呼叫端給的秒數
+        # 第 1 輪 #4：Appx 查詢逾時要遵守呼叫端給的秒數
         seen = {}
 
         def fake_run(cmd, **kw):
             seen["timeout"] = kw.get("timeout")
             raise subprocess.TimeoutExpired(cmd, kw.get("timeout"))
-        ok("審查 #4：Appx 查詢逾時回 None 並使用指定秒數",
+        ok("Appx 查詢逾時回 None 並使用指定秒數",
            installed_location(run=fake_run, timeout=HOOK_TIMEOUT) is None and seen["timeout"] == HOOK_TIMEOUT)
         ok("Appx 回報的路徑取完整 InstallLocation",
            installed_location(run=lambda c, **k: subprocess.CompletedProcess(c, 0, f"{new_loc}\r\n", "")) == new_loc)
