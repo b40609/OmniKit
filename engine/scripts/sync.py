@@ -569,7 +569,7 @@ def sync_antigravity_skills(env: Env, src_root: Path, skipped: set[str], check_o
             if not check_only:
                 atomic_write_json(sj, new_doc)
     legacy_dir = env.home / ".gemini" / "config" / "skills"
-    if legacy_dir.is_dir():
+    if not skip_sj_write and legacy_dir.is_dir():
         for item in sorted(legacy_dir.iterdir()):
             if is_link(item) and is_omnikit_skill(item.name):
                 diffs.append(f"清理舊連結：{item}")

@@ -247,23 +247,45 @@ def test_sy06_multi_account_drift_protection_and_restore(tmp_path: Path) -> None
     assert "# main-hand-edit" in main_md.read_text(encoding="utf-8")
     assert (home / ".claude-new" / "CLAUDE.md").is_file()
 
-    # R1-B1 回歸：Codex 主檔漂移 + 舊版 skillshare rules-codex 存在 + 額外 Codex 目錄含無區塊手寫規則 -> 絕不因升格主檔而遭 legacy 整份洗掉
+    # R1-B1 / R2-B2 真實紅綠對照回歸：
+    # 1) 首次同步時只有主目錄 .codex；2) 主檔受管區塊被手改進入 drifted；
+    # 3) 之後才新增額外目錄 .codex-sub 且已有無區塊手寫 AGENTS.md（不在 drifted 亦非空檔）；
+    # 4) 舊版 skillshare rules-codex 存在時，background sync 絕不得將 .codex-sub 升格為主檔套用 legacy 整份洗掉手寫內容
     (home / ".codex").mkdir(parents=True, exist_ok=True)
-    (home / ".codex-sub").mkdir(parents=True, exist_ok=True)
-    t3_s.write_text(json.dumps({"providerInstances": {
-        "cx_sub": {"driver": "codex", "config": {"homePath": "~/.codex-sub"}},
-    }}), encoding="utf-8")
     sync.run_sync(env, profile="default", agents_override=["codex"], take_over=True, do_skills=False, do_mcp=False)
     main_cx = home / ".codex" / "AGENTS.md"
-    sub_cx = home / ".codex-sub" / "AGENTS.md"
     main_cx.write_text(main_cx.read_text(encoding="utf-8").replace("安全底線", "安全底線\n# codex-main-drift"), encoding="utf-8")
-    sub_cx.write_text("# pure user custom codex rules without omnikit block\n", encoding="utf-8")
+
+    (home / ".codex-sub").mkdir(parents=True, exist_ok=True)
+    sub_cx = home / ".codex-sub" / "AGENTS.md"
+    custom_txt = "# pure user custom codex rules without omnikit block\n"
+    sub_cx.write_text(custom_txt, encoding="utf-8")
+    t3_s.write_text(json.dumps({"providerInstances": {
+        "cl_sub": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-sub"}},
+        "cl_new": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-new"}},
+        "cx_sub": {"driver": "codex", "config": {"homePath": "~/.codex-sub"}},
+    }}), encoding="utf-8")
+    assert kit.drifted_rule_keys(state, home, environ=iso_env) >= {"rule:codex"}
+    assert "rule:codex:.codex-sub" not in kit.drifted_rule_keys(state, home, environ=iso_env)
+
     legacy_ss = tmp_path / "legacy-skillshare.yaml"
     legacy_ss.write_text("targets:\n  - name: rules-codex\n", encoding="utf-8")
-    with mock.patch.object(sync.profiles, "SKILLSHARE_CONFIG", legacy_ss):
+    apply_calls: list[dict[str, object]] = []
+    orig_apply = sync.profiles.apply
+
+    def spy_apply(*a: object, **kw: object) -> list[str]:
+        kw.setdefault("skillshare_config", legacy_ss)
+        apply_calls.append({"paths": dict(kw.get("paths") or {}), "codex_extra": list(kw.get("codex_extra") or [])})  # type: ignore[arg-type]
+        return orig_apply(*a, **kw)  # type: ignore[arg-type]
+
+    with mock.patch.object(sync.profiles, "SKILLSHARE_CONFIG", legacy_ss), \
+         mock.patch.object(sync.profiles, "apply", side_effect=spy_apply):
         sync.run_sync(env, agents_override=["codex"], do_skills=False, do_mcp=False, background=True)
     assert "# codex-main-drift" in main_cx.read_text(encoding="utf-8")
     assert sub_cx.read_text(encoding="utf-8") == "# pure user custom codex rules without omnikit block\n"
+    assert len(apply_calls) == 1
+    assert apply_calls[0]["paths"]["codex"] is None  # type: ignore[index]
+    assert apply_calls[0]["codex_extra"] == [sub_cx]
 
 
 def test_sy07_subprocess_timeout_and_missing_binary(tmp_path: Path) -> None:

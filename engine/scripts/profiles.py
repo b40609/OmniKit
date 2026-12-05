@@ -372,8 +372,10 @@ def is_ours(content):
     return content.lstrip().startswith(HEADER)
 
 
-def connected(state, paths=None, skillshare_config=SKILLSHARE_CONFIG):
+def connected(state, paths=None, skillshare_config=None):
     """接上了哪些 agent：優先看 config.json（無帳本同步器）或舊 agents.json；都沒有就從現有受管區塊推斷。"""
+    if skillshare_config is None:
+        skillshare_config = SKILLSHARE_CONFIG
     paths = paths or RULES
     for fname in ("config.json", "agents.json"):
         try:
@@ -383,9 +385,9 @@ def connected(state, paths=None, skillshare_config=SKILLSHARE_CONFIG):
         except (OSError, ValueError, AttributeError):
             pass
     agents = ["claude-code"]
-    codex = paths["codex"]
+    codex = paths.get("codex")
     legacy_ss = skillshare_config.exists() and CODEX_EXTRA.search(text(skillshare_config))
-    if legacy_ss or (codex.exists() and (is_ours(text(codex)) or BLOCK.search(text(codex)))):
+    if legacy_ss or (codex is not None and codex.exists() and (is_ours(text(codex)) or BLOCK.search(text(codex)))):
         agents.append("codex")
     gem = paths.get("antigravity")
     if gem and gem.exists() and BLOCK.search(text(gem)):
@@ -560,12 +562,14 @@ def disconnect_block(path):
     return lines
 
 
-def apply(data, state, paths=None, wanted=None, agents=None, take_over=False, skillshare_config=SKILLSHARE_CONFIG,
+def apply(data, state, paths=None, wanted=None, agents=None, take_over=False, skillshare_config=None,
           claude_extra=None, codex_extra=None, new_extra=()):
     """接上 profile，回傳要印給使用者看的訊息。take_over：第一次接上（install），可以接手並備份原本的規則。
     claude_extra、codex_extra：預設目錄以外也要放受管區塊的 CLAUDE.md、AGENTS.md（其他帳號或啟動器的設定目錄，
     見 homes.py）；沒給而且用的是這台的真實路徑（paths 沒給）時，自己找。
     new_extra：這次才找到的其他設定目錄的規則檔，跟 take_over 一樣可以接手（同步時新找到的帳號也要接上）。"""
+    if skillshare_config is None:
+        skillshare_config = SKILLSHARE_CONFIG
     if claude_extra is None:
         claude_extra = [h / "CLAUDE.md" for h in claude_homes()] if paths is None else []
     if codex_extra is None:
