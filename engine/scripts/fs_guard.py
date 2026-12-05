@@ -122,9 +122,15 @@ def matches(globs, rel, abspath, anywhere=False):
             if gk != "." and not gk.startswith(".." + os.sep) and _under(rel_k, gk):
                 return True
         wild = any(ch in g for ch in WILDCARDS)
-        if (wild or anywhere) and fnmatch.fnmatch(name, g):
+        g_rel = g.replace("\\", "/") if (os.name == "nt" and not _is_abs(g)) else g
+        while not _is_abs(g) and g_rel.startswith("./"):
+            g_rel = g_rel[2:]
+        if (wild or anywhere) and (fnmatch.fnmatch(name, g) or (g_rel and fnmatch.fnmatch(name, g_rel))):
             return True
-        if wild and (fnmatch.fnmatch(abspath, g) or any(fnmatch.fnmatch(c, g) for c in _rel_candidates(rel))):
+        if wild and (
+            fnmatch.fnmatch(abspath, g)
+            or any(fnmatch.fnmatch(c, g) or (g_rel and fnmatch.fnmatch(c, g_rel)) for c in _rel_candidates(rel))
+        ):
             return True
     return False
 
@@ -267,7 +273,7 @@ def take_snapshot(roots, ignores=(), prev=None, full_hash=False, exclude=(), def
 
 def load_snapshot(path):
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
         raise SnapshotError(f"讀不到快照 {path}：{e}") from e
     if not isinstance(data, dict) or data.get("tool") != "fs_guard" or data.get("spec") != SPEC:
@@ -315,6 +321,17 @@ def compare(before, after, allow=(), defaults=None):
     # Windows 路徑不分大小寫：C:\ 與 c:\ 的快照要對得上
     bk = {os.path.normcase(p): p for p in bf}
     ak = {os.path.normcase(p): p for p in af}
+    watch_roots = []
+    seen_roots = set()
+    for snap in (before, after):
+        for rinfo in (snap.get("roots") or []):
+            rp = rinfo.get("path") if isinstance(rinfo, dict) else None
+            if isinstance(rp, str) and rp:
+                r_abs = os.path.abspath(rp)
+                rk = os.path.normcase(r_abs)
+                if rk not in seen_roots:
+                    seen_roots.add(rk)
+                    watch_roots.append((rk, r_abs))
     allowed, unallowed, unreadable, default_allowed = [], [], [], []
     for key in sorted(set(bk) | set(ak)):
         bp, ap = bk.get(key), ak.get(key)
@@ -333,10 +350,18 @@ def compare(before, after, allow=(), defaults=None):
                 continue
             kind = "unverified" if same is None else "modified"
         rel = (a or b).get("rel", os.path.basename(path))
+        path_abs = os.path.abspath(path)
+        path_k = os.path.normcase(path_abs)
+        rels_to_check = [rel]
+        for rk, r_abs in watch_roots:
+            if path_k != rk and _under(path_k, rk):
+                crel = os.path.relpath(path_abs, r_abs).replace(os.sep, "/")
+                if crel not in rels_to_check:
+                    rels_to_check.append(crel)
         item = {"kind": kind, "path": path, "rel": rel}
         if note:
             item["note"] = note
-        if matches(allow, rel, path):
+        if any(matches(allow, cr, path) for cr in rels_to_check):
             allowed.append(item)
         elif defaults and _append_only(rel) and (kind == "added" or (kind == "modified" and _appended(b, a))):
             default_allowed.append(item)
