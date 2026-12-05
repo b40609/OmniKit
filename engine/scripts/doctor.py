@@ -52,6 +52,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import claude_allow
+import codex_app_paths
 import edition
 import homes
 import profiles
@@ -428,6 +429,21 @@ def check_t3_health(home: Path, agents: list[str], environ: dict | None = None) 
         out.append(row("T3 健康", lbl, "plugins/omnikit", OK if hp.is_file() else FAIL,
                        "護欄與 MCP 薄 plugin 已就位" if hp.is_file() else "缺少薄 plugin：跑 sync.py sync"))
     return out
+
+
+def check_codex_app_paths(codex_dirs: list[Path], environ: dict | None = None) -> list[dict]:
+    """Codex App 自動更新後，Codex 設定（config.toml、plugin 快取 .mcp.json）還指著已移除的舊版安裝資料夾
+    （node_repl／cua_repl MCP 會啟動失敗）。t3_watch 開對話時會自動修；這裡只檢查、不改檔。"""
+    files = codex_app_paths.target_files(codex_dirs)
+    if not any(codex_app_paths.FOLDER_RE.search(f.read_text(encoding="utf-8", errors="replace"))
+               for f in files if f.is_file()):
+        return []  # 沒裝 Codex App 或沒啟用它的 MCP：不列
+    stale = codex_app_paths.scan(files, codex_app_paths.windows_apps(environ))
+    if not stale:
+        return [row("MCP", "Codex", "Codex App 安裝路徑", OK, "node_repl／cua_repl 等 MCP 指向的 Codex App 資料夾都存在")]
+    where = "；".join(f"{f}（{'、'.join(n)}）" for f, n in stale.items())
+    return [row("MCP", "Codex", "Codex App 安裝路徑", FAIL,
+                f"指向已移除的舊版 Codex App：{where}；跑 uv run engine/scripts/codex_app_paths.py fix（下次開對話也會自動修）")]
 
 
 def check_t3_codex_shadow_isolation(home: Path, agents: list[str], environ: dict | None = None) -> list[dict]:
@@ -1649,6 +1665,8 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_permissions_and_hooks(env, agents, claude_dirs, codex_dirs)
     rows += check_t3_health(env.home, agents, environ)
     rows += check_t3_codex_shadow_isolation(env.home, agents, environ)
+    if "codex" in agents:
+        rows += check_codex_app_paths(codex_dirs, environ)
     rows += check_ephemeral_marketplaces(env.home, agents, claude_dirs, codex_dirs, environ)
     rows += check_t3_settlement_guard(env.home, environ=environ)
     rows += check_t3_privacy(env.home)
@@ -1873,6 +1891,23 @@ def selftest() -> int:
             "codex_rel": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": ".codex-rel"}},
             "codex_off": {"driver": "codex", "enabled": False, "config": {"setupMode": "managed"}},
         }}), encoding="utf-8")
+        # Codex App 自動更新後設定裡的舊安裝路徑（codex_app_paths.py）：沒提到不列、資料夾在判 OK、被移除判 FAIL 附修復指令
+        wa = base / "pf" / "WindowsApps"
+        old_pkg = "OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0"
+        cx = base / "cxapp" / ".codex"
+        cx.mkdir(parents=True)
+        (cx / "config.toml").write_text("[mcp_servers.t3]\nurl = \"http://127.0.0.1:3773/mcp\"\n", encoding="utf-8")
+        cx_env = {"ProgramW6432": str(base / "pf")}
+        none_rows = check_codex_app_paths([cx], cx_env)
+        (cx / "config.toml").write_text(f"[mcp_servers.node_repl]\ncommand = '{wa / old_pkg / 'node_repl.exe'}'\n", encoding="utf-8")
+        stale_rows = check_codex_app_paths([cx], cx_env)
+        (wa / old_pkg).mkdir(parents=True)
+        fresh_rows = check_codex_app_paths([cx], cx_env)
+        check("Codex App 安裝路徑：沒提到不列、被移除判 FAIL 附 fix 指令、資料夾在判 OK",
+              none_rows == []
+              and [r["status"] for r in stale_rows] == [FAIL] and "codex_app_paths.py fix" in stale_rows[0]["detail"]
+              and [r["status"] for r in fresh_rows] == [OK])
+
         iso_rows = {r["agent"]: r for r in check_t3_codex_shadow_isolation(home, ["codex"])}
         check("T3 Codex 隔離與衝突檢查：主實例 shadowHomePath 與無 homePath overlay 衝突判 FAIL、direct 不誤報 shadow 錯誤、無衝突判 OK",
               set(iso_rows) == {
