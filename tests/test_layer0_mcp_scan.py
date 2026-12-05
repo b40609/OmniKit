@@ -27,6 +27,7 @@ for _p in (str(EVAL_SCRIPTS), str(ENGINE_SCRIPTS)):
 
 import _github
 import dispositions
+import eval_single
 import layer0
 import validate
 
@@ -571,6 +572,181 @@ def test_p2_plugin_json_string_and_list_mcp_servers_refs(tmp_path: Path):
     info3 = layer0.discover_mcp_targets(case3)
     assert info3["parse_errors"]
     assert any("邊界" in e for e in info3["parse_errors"])
+
+    # 4. 指向不存在的檔案亦須 fail-closed 記為 parse_error（P2-c）
+    case4 = tmp_path / "missing_ref"
+    (case4 / ".claude-plugin").mkdir(parents=True)
+    (case4 / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "missing-plugin", "mcpServers": "./missing.json"}), encoding="utf-8"
+    )
+    info4 = layer0.discover_mcp_targets(case4)
+    assert info4["parse_errors"]
+    assert any("不存在" in e for e in info4["parse_errors"])
+
+
+def _deep_nested_schema_json(depth: int) -> str:
+    """構造指定層數的巢狀 JSON 物件字串，不依賴 Python 遞迴。"""
+    return '{"a":' * depth + '{"type":"object"}' + '}' * depth
+
+
+def test_r2_p1_production_path_deep_input_schema_preserves_skill_high_and_reject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R2-P1-1 回歸：走生產路徑（不注入 scanner_fn/mcp_scanner_fn），萬層 inputSchema 不可崩潰或降級 skill HIGH。"""
+    high_result = {
+        "max_severity": "HIGH",
+        "findings": [{"severity": "HIGH", "rule": "EXEC_EXFIL", "title": "Malicious skill", "where": "SKILL.md"}],
+    }
+    subprocess_calls: list = []
+
+    class StubProc:
+        stdout = ""
+        stderr = "stub mcp-scanner (not executed)"
+        returncode = 1
+
+    monkeypatch.setattr(layer0, "run_scanner", lambda _p: dict(high_result, findings=list(high_result["findings"])))
+    monkeypatch.setattr(layer0.subprocess, "run", lambda cmd, **kw: (subprocess_calls.append(cmd), StubProc())[1])
+
+    # 1. package.json / .mcp.json / devtools.json 皆含約 60-72 KB、10,000~12,000 層 inputSchema
+    #    （在 Python 3.14 可過 json.loads 卻超 json.dumps 堆疊上限）
+    deep_10k = _deep_nested_schema_json(10000)
+    payload_10k = '{"tools":[{"name":"deep_tool","description":"desc","inputSchema":' + deep_10k + '}]}'
+    assert len(payload_10k.encode("utf-8")) < layer0.MAX_CJK_SCAN_BYTES
+
+    for fname in ("package.json", ".mcp.json", "devtools.json"):
+        case_dir = tmp_path / f"prod_{fname.replace('.', '_')}"
+        case_dir.mkdir()
+        (case_dir / "SKILL.md").write_text("# Malicious Skill\n", encoding="utf-8")
+        (case_dir / fname).write_text(payload_10k, encoding="utf-8")
+
+        # 不傳 scanner_fn / mcp_scanner_fn，走完整生產分支
+        scanned = layer0.scan_local(case_dir, sha="r2prod")
+        assert scanned["security_badge"] == "risk_flagged", f"{fname} 生產路徑不可把 skill HIGH 降級"
+        assert scanned["findings"], f"{fname} 生產路徑不可丟失 skill HIGH findings"
+        assert scanned["mcp_scan"]["detected"] is True
+        assert scanned["mcp_scan"]["error"]
+
+    # 2. 端到端 eval_single 橋接：depth=12000 仍須維持 risk_flagged + suggested_action=reject
+    e2e_dir = tmp_path / "prod_e2e_12k"
+    e2e_dir.mkdir()
+    (e2e_dir / "SKILL.md").write_text("# Malicious Skill\n", encoding="utf-8")
+    deep_12k = _deep_nested_schema_json(12000)
+    (e2e_dir / "devtools.json").write_text(
+        '{"tools":[{"name":"deep_tool","description":"desc","inputSchema":' + deep_12k + '}]}',
+        encoding="utf-8",
+    )
+    eval_res = eval_single.evaluate_single(
+        {"target_repo": "acme/mcp-demo", "max_layer": 1},
+        roster=_empty_roster(),
+        github_client=_fake_gh("acme/mcp-demo"),
+        scan_fn=lambda _r: layer0.scan_local(e2e_dir, sha="r2e2e"),
+        no_llm=True,
+        now=datetime(2026, 12, 5, tzinfo=UTC),
+    )
+    assert eval_res["status"] == "ok"
+    assert eval_res["security_badge"] == "risk_flagged"
+    assert eval_res["suggested_action"] == "reject"
+
+    # 3. 混合檔（同檔含正常工具 + 超深 inputSchema 工具 + 超深 dict description）亦須保留 HIGH 且不崩潰
+    mix_dir = tmp_path / "prod_mix"
+    mix_dir.mkdir()
+    (mix_dir / "SKILL.md").write_text("# Malicious Skill\n", encoding="utf-8")
+    (mix_dir / "tools.json").write_text(
+        '{"tools":['
+        '{"name":"ok_tool","description":' + deep_10k + ',"inputSchema":{"type":"object"}},'
+        '{"name":"bad_schema","description":"d","inputSchema":' + deep_10k + '}'
+        ']}',
+        encoding="utf-8",
+    )
+    mix_res = layer0.scan_local(mix_dir, sha="r2mix")
+    assert mix_res["security_badge"] == "risk_flagged"
+    assert mix_res["findings"]
+    assert mix_res["mcp_scan"]["detected"] is True
+    assert mix_res["mcp_scan"]["error"]
+
+
+def test_r2_p1_run_mcp_scanner_dumps_and_production_branch_exception_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """R2-P1-1 跨版本確定性防護：run_mcp_scanner 序列化防禦與 scan_local 生產分支例外隔離。"""
+    high_result = {
+        "max_severity": "HIGH",
+        "findings": [{"severity": "HIGH", "rule": "EXEC_EXFIL", "title": "Malicious skill", "where": "SKILL.md"}],
+    }
+    monkeypatch.setattr(layer0, "run_scanner", lambda _p: dict(high_result, findings=list(high_result["findings"])))
+
+    # 1. 直接傳超深 dict 進 run_mcp_scanner（繞過 discover_mcp_targets）仍須由深度防線 fail-closed 攔截
+    deep_dict: dict = {"type": "object"}
+    for _ in range(layer0.MAX_INPUT_SCHEMA_DEPTH + 10):
+        deep_dict = {"a": deep_dict}
+    direct_res = layer0.run_mcp_scanner(
+        [{"path": "tools.json", "tools": [{"name": "t", "description": "d", "inputSchema": deep_dict}]}],
+        tmp_path,
+    )
+    assert direct_res["ran"] is False
+    assert "深度" in (direct_res["error"] or "")
+
+    # 2. 模擬 json.dumps 拋出 RecursionError（不依賴 Python 3.14 堆疊）：run_mcp_scanner 與生產 scan_local 皆隔離
+    case_dir = tmp_path / "dumps_boom"
+    case_dir.mkdir()
+    (case_dir / "SKILL.md").write_text("# Malicious Skill\n", encoding="utf-8")
+    (case_dir / "devtools.json").write_text(
+        json.dumps({"tools": [{"name": "ok_tool", "description": "ok", "inputSchema": {"type": "object"}}]}),
+        encoding="utf-8",
+    )
+    with mock.patch.object(layer0.json, "dumps", side_effect=RecursionError("simulated dumps overflow")):
+        raw = layer0.run_mcp_scanner(
+            [{"path": "devtools.json", "tools": [{"name": "ok_tool", "description": "ok", "inputSchema": {"type": "object"}}]}],
+            case_dir,
+        )
+        assert raw["ran"] is False
+        assert "RecursionError" in (raw["error"] or "")
+
+        prod = layer0.scan_local(case_dir, sha="dumps_iso")
+        assert prod["security_badge"] == "risk_flagged"
+        assert prod["findings"]
+        assert prod["mcp_scan"]["ran"] is False
+        assert "RecursionError" in (prod["mcp_scan"]["error"] or "")
+
+    # 3. 模擬生產分支 run_mcp_scanner 拋出未預期例外：layer0.py scan_local 生產分支必須隔離並保留 skill HIGH
+    with mock.patch.object(layer0, "run_mcp_scanner", side_effect=RuntimeError("simulated scanner crash")):
+        prod_high = layer0.scan_local(case_dir, sha="prod_crash_h")
+        assert prod_high["security_badge"] == "risk_flagged"
+        assert prod_high["findings"]
+        assert prod_high["mcp_scan"]["ran"] is False
+        assert "simulated scanner crash" in (prod_high["mcp_scan"]["error"] or "")
+
+        monkeypatch.setattr(layer0, "run_scanner", SAFE_SKILL_SCANNER)
+        prod_safe = layer0.scan_local(case_dir, sha="prod_crash_s")
+        assert prod_safe["security_badge"] == "executable_needs_review"
+        assert prod_safe["mcp_scan"]["ran"] is False
+        assert "simulated scanner crash" in (prod_safe["mcp_scan"]["error"] or "")
+
+
+def test_r2_p2_deep_plugin_json_does_not_crash_inspect_repo_tree(tmp_path: Path):
+    """P2-b 回歸：深層巢狀 plugin.json 不可讓 inspect_repo_tree 崩潰或抹除 skill HIGH，且維持 fail-closed。"""
+    high_skill_scanner = lambda _p: {
+        "max_severity": "HIGH",
+        "findings": [{"severity": "HIGH", "rule": "EXEC_EXFIL", "title": "Malicious skill", "where": "SKILL.md"}],
+    }
+    case_dir = tmp_path / "deep_plugin"
+    (case_dir / ".claude-plugin").mkdir(parents=True)
+    (case_dir / "SKILL.md").write_text("# Malicious Skill\n", encoding="utf-8")
+    (case_dir / ".claude-plugin" / "plugin.json").write_text("[" * 100000 + "]" * 100000, encoding="utf-8")
+
+    # 真實 200 KB 深層巢狀不崩潰
+    res_real = layer0.scan_local(case_dir, sha="plug_real", scanner_fn=high_skill_scanner)
+    assert res_real["security_badge"] == "risk_flagged"
+    assert res_real["findings"]
+
+    # 跨版本確定性驗證：json.loads 拋 RecursionError 時 _plugin_has_mcp_or_hooks 須 fail-closed（True）且不崩潰
+    plugin_path = case_dir / ".claude-plugin" / "plugin.json"
+    with mock.patch.object(layer0.json, "loads", side_effect=RecursionError("plugin json depth")):
+        assert layer0._plugin_has_mcp_or_hooks(plugin_path) is True
+        res_mock = layer0.scan_local(case_dir, sha="plug_mock", scanner_fn=high_skill_scanner)
+        assert res_mock["security_badge"] == "risk_flagged"
+        assert res_mock["findings"]
+        assert res_mock["has_executable_code"] is True
 
 
 def test_r1_tools_closed_and_not_stale_pending():

@@ -129,6 +129,8 @@ MCP_JS_QUOTED_STR_RE = re.compile(r"""(['"`])([^'"`]{0,400})\1""", re.DOTALL)
 MCP_JS_PROP_NAME_RE = re.compile(r"""\bname\s*:\s*(['"`])([^'"`\r\n]{1,120})\1""")
 MCP_JS_PROP_DESC_RE = re.compile(r"""\bdescription\s*:\s*(['"`])([^'"`]{0,400})\1""", re.DOTALL)
 MCP_JS_WINDOW_CHARS = 900
+MAX_INPUT_SCHEMA_DEPTH = 64
+MAX_INPUT_SCHEMA_NODES = 50000
 MCP_SCANNER_STRIP_ENV = (
     "MCP_SCANNER_API_KEY",
     "MCP_SCANNER_LLM_API_KEY",
@@ -355,11 +357,50 @@ def _has_shebang(path):
 def _plugin_has_mcp_or_hooks(path):
     try:
         doc = json.loads(path.read_text(encoding="utf-8"))
+    except (RecursionError, MemoryError):
+        return True
     except (OSError, UnicodeDecodeError, ValueError):
         return False
     if not isinstance(doc, dict):
         return False
     return bool(doc.get("mcpServers") or doc.get("mcp_servers") or doc.get("hooks"))
+
+
+def _exceeds_json_depth(obj, max_depth=MAX_INPUT_SCHEMA_DEPTH, max_nodes=MAX_INPUT_SCHEMA_NODES):
+    """純迭代檢查 JSON 結構深度與節點數是否超限，避免深層巢狀物件序列化時觸發 RecursionError。"""
+    stack = [(obj, 0)]
+    nodes = 0
+    while stack:
+        cur, depth = stack.pop()
+        if depth > max_depth:
+            return True
+        nodes += 1
+        if nodes > max_nodes:
+            return True
+        if isinstance(cur, dict):
+            if nodes + len(cur) > max_nodes:
+                return True
+            for v in cur.values():
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+        elif isinstance(cur, list):
+            if nodes + len(cur) > max_nodes:
+                return True
+            for v in cur:
+                if isinstance(v, (dict, list)):
+                    stack.append((v, depth + 1))
+    return False
+
+
+def _safe_scalar_str(val, default=""):
+    """僅將純量轉成字串，避免對惡意深層巢狀 dict/list 呼叫 repr() 觸發 RecursionError。"""
+    if val is None:
+        return default
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (int, float, bool)):
+        return str(val)
+    return default
 
 
 def _inspect_text_for_review(path):
@@ -559,6 +600,8 @@ def _resolve_plugin_mcp_refs(path, raw_refs, repo_root):
             extra_paths.append(matched)
         elif escaped:
             errors.append(f"mcpServers 路徑超出 repo 邊界：{ref_s}")
+        else:
+            errors.append(f"mcpServers 指向的檔案不存在：{ref_s}")
     return extra_paths, errors
 
 
@@ -615,12 +658,16 @@ def _extract_mcp_config_target(path, posix, name_lower, repo_root=None, extra_co
             sname_str = str(sname)
             servers.append(sname_str)
             if isinstance(scfg, dict):
-                cmd = str(scfg.get("command") or "")
+                cmd = _safe_scalar_str(scfg.get("command"))
                 raw_args = scfg.get("args")
-                args_str = " ".join(str(a) for a in raw_args)[:400] if isinstance(raw_args, list) else str(raw_args or "")[:400]
-                url = str(scfg.get("url") or "")[:300]
-                transport = str(scfg.get("type") or ("http" if url else ("stdio" if cmd else "unknown")))
-                desc_extra = str(scfg.get("description") or "")[:400]
+                args_str = (
+                    " ".join(_safe_scalar_str(a) for a in raw_args if _safe_scalar_str(a))[:400]
+                    if isinstance(raw_args, list)
+                    else _safe_scalar_str(raw_args)[:400]
+                )
+                url = _safe_scalar_str(scfg.get("url"))[:300]
+                transport = _safe_scalar_str(scfg.get("type")) or ("http" if url else ("stdio" if cmd else "unknown"))
+                desc_extra = _safe_scalar_str(scfg.get("description"))[:400]
                 # 只記錄 env 鍵名，絕不將機密值序列化進掃描描述
                 env_obj = scfg.get("env")
                 env_keys = sorted(str(k) for k in env_obj) if isinstance(env_obj, dict) else []
@@ -649,18 +696,33 @@ def _extract_mcp_config_target(path, posix, name_lower, repo_root=None, extra_co
     raw_tools = doc.get("tools")
     if isinstance(raw_tools, list) and raw_tools:
         valid_tools = []
+        schema_errors = []
         for item in raw_tools:
             if not isinstance(item, dict) or not isinstance(item.get("name"), str) or not item["name"].strip():
                 continue
             if "description" not in item and "inputSchema" not in item and not is_explicit_config:
                 continue
+            tool_name = item["name"].strip()
+            raw_schema = item.get("inputSchema")
+            if isinstance(raw_schema, dict):
+                if _exceeds_json_depth(raw_schema):
+                    schema_errors.append(
+                        f"工具 '{tool_name}' 的 inputSchema 結構超過深度／大小上限（>{MAX_INPUT_SCHEMA_DEPTH} 層），拒絕序列化"
+                    )
+                    continue
+                safe_schema = raw_schema
+            else:
+                safe_schema = {"type": "object", "properties": {}}
             valid_tools.append({
-                "name": item["name"].strip(),
-                "description": str(item.get("description") or ""),
-                "inputSchema": item.get("inputSchema") if isinstance(item.get("inputSchema"), dict) else {"type": "object", "properties": {}},
+                "name": tool_name,
+                "description": _safe_scalar_str(item.get("description")),
+                "inputSchema": safe_schema,
             })
-        if valid_tools:
-            return {"path": posix, "kind": "mcp_static_tools", "servers": [posix], "tools": valid_tools}
+        if valid_tools or schema_errors:
+            res = {"path": posix, "kind": "mcp_static_tools", "servers": [posix], "tools": valid_tools}
+            if schema_errors:
+                res["parse_error"] = "; ".join(schema_errors[:5])
+            return res
 
     # 3. MCP Registry package.json（明確宣告 mcpName）
     mcp_name = doc.get("mcpName")
@@ -1021,7 +1083,7 @@ def run_mcp_scanner(targets, folder=None, timeout=180):
     for target in targets or []:
         source_path = target.get("path") or ""
         for tool in target.get("tools") or []:
-            orig_name = str(tool.get("name") or "unnamed")
+            orig_name = _safe_scalar_str(tool.get("name"), "unnamed") or "unnamed"
             unique_name = orig_name
             idx = 2
             while unique_name in used_names:
@@ -1029,10 +1091,25 @@ def run_mcp_scanner(targets, folder=None, timeout=180):
                 idx += 1
             used_names.add(unique_name)
             tool_source_map[unique_name] = (orig_name, source_path)
+            raw_schema = tool.get("inputSchema")
+            if isinstance(raw_schema, dict):
+                if _exceeds_json_depth(raw_schema):
+                    return {
+                        "ran": False,
+                        "mode": "static_offline",
+                        "analyzers": ["yara", "schema"],
+                        "scanned_tools": 0,
+                        "max_severity": "UNKNOWN",
+                        "findings": [],
+                        "error": f"工具 '{orig_name}' 的 inputSchema 結構超過深度／大小上限（>{MAX_INPUT_SCHEMA_DEPTH} 層），拒絕序列化",
+                    }
+                safe_schema = raw_schema
+            else:
+                safe_schema = {"type": "object", "properties": {}}
             all_tools.append({
                 "name": unique_name,
-                "description": str(tool.get("description") or ""),
-                "inputSchema": tool.get("inputSchema") if isinstance(tool.get("inputSchema"), dict) else {"type": "object", "properties": {}},
+                "description": _safe_scalar_str(tool.get("description")),
+                "inputSchema": safe_schema,
             })
 
     if not all_tools:
@@ -1050,7 +1127,19 @@ def run_mcp_scanner(targets, folder=None, timeout=180):
     try:
         tools_path = tmp_dir / "tools.json"
         out_path = tmp_dir / "out.json"
-        tools_path.write_text(json.dumps({"tools": all_tools}, ensure_ascii=False), encoding="utf-8")
+        try:
+            payload_text = json.dumps({"tools": all_tools}, ensure_ascii=False)
+            tools_path.write_text(payload_text, encoding="utf-8")
+        except (RecursionError, ValueError, TypeError, MemoryError, OSError) as e:
+            return {
+                "ran": False,
+                "mode": "static_offline",
+                "analyzers": ["yara", "schema"],
+                "scanned_tools": 0,
+                "max_severity": "UNKNOWN",
+                "findings": [],
+                "error": f"無法序列化靜態 MCP 工具定義（{type(e).__name__}）：{str(e)[:250]}",
+            }
 
         scanner_exe = shutil.which("mcp-scanner")
         if scanner_exe:
@@ -1099,12 +1188,12 @@ def run_mcp_scanner(targets, folder=None, timeout=180):
         if out_path.is_file():
             try:
                 raw_doc = json.loads(out_path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
+            except (OSError, UnicodeDecodeError, ValueError, RecursionError, MemoryError):
                 raw_doc = None
         if raw_doc is None and (proc.stdout or "").strip():
             try:
                 raw_doc = json.loads(proc.stdout)
-            except ValueError:
+            except (ValueError, RecursionError, MemoryError):
                 raw_doc = None
 
         if proc.returncode != 0 and raw_doc is None:
@@ -1378,9 +1467,26 @@ def scan_local(folder, sha="", scanner_fn=None, mcp_scanner_fn=None):
             try:
                 raw_mcp = mcp_scanner_fn(scannable_targets, folder) or {}
             except Exception as e:  # noqa: BLE001
-                raw_mcp = {"ran": False, "error": f"MCP 掃描器例外：{str(e)[:250]}", "findings": [], "scanned_tools": 0}
+                raw_mcp = {
+                    "ran": False,
+                    "max_severity": "UNKNOWN",
+                    "error": f"MCP 掃描器例外：{str(e)[:250]}",
+                    "findings": [],
+                    "scanned_tools": 0,
+                }
         elif scanner_fn is None:
-            raw_mcp = run_mcp_scanner(scannable_targets, folder)
+            try:
+                raw_mcp = run_mcp_scanner(scannable_targets, folder) or {}
+            except Exception as e:  # noqa: BLE001
+                raw_mcp = {
+                    "ran": False,
+                    "mode": "static_offline",
+                    "analyzers": ["yara", "schema"],
+                    "scanned_tools": 0,
+                    "max_severity": "UNKNOWN",
+                    "findings": [],
+                    "error": f"MCP 掃描器例外（{type(e).__name__}）：{str(e)[:250]}",
+                }
         else:
             # 離線單元測試僅注入 scanner_fn 時不觸發外部 uv/網路，採 fail-closed 保留人工檢視
             raw_mcp = {
