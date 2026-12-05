@@ -86,14 +86,20 @@ def record_tripwire(rule: str, session_id: str, agy: bool = False, env=None) -> 
 # ---------- 1. 防繞過 ----------
 
 SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\||\n|`|\$\(")
-ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=\S*")
+ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 # 包在別的指令後面的 git：time、nice、nohup、exec、PowerShell 的 &、cmd /c、括號與大括號
 WRAPPERS = {"env", "command", "sudo", "time", "nice", "nohup", "exec", "&", "call", "start"}
-# 外殼把整串指令放在引號裡交給下一層：bash -c '…'、bash -lc '…'、sh -c "…"、pwsh -Command "…"、cmd /c "…"
+# 外殼把整串指令放在引號裡交給下一層：bash -c '…'、bash.exe -c '…'、"C:/Program Files/Git/bin/bash.exe" -c "…"、
+# bash -o pipefail -c '…'、pwsh -Command "…"、cmd /c "…"
+_SHELL_BIN = r"(?:(?:ba|z|da|k)?sh|cmd|pwsh|powershell)(?:\.exe)?"
 NESTED = re.compile(
-    r"(?i)(?:^|[\s(&;|])[\"']?(?:[^\s\"'&;|]*[/\\])?"
-    r"(?:(?:ba|z|da|k)?sh|cmd(?:\.exe)?|pwsh(?:\.exe)?|powershell(?:\.exe)?)[\"']?"
-    r"(?:\s+-{1,2}\w+)*?\s+(?:-[A-Za-z]*c|/c|/k|-command|-c(?:ommand)?)\s+(\"(?:\\.|[^\"\\])*\"|'[^']*')"
+    r"(?i)(?:^|[\s(&;|])"
+    r"(?:\"(?:[^\"&;|]*[/\\])?" + _SHELL_BIN + r"\""
+    r"|'(?:[^'&;|]*[/\\])?" + _SHELL_BIN + r"'"
+    r"|(?:[^\s\"'&;|]*[/\\])?" + _SHELL_BIN + r")"
+    r"(?:\s+(?:[-+][A-Za-z]*o\s+\w+|-(?:ExecutionPolicy|ep|WindowStyle)\s+\w+|-{1,2}[\w-]+))*?"
+    r"\s+(?:-[A-Za-z]*c|/c|/k|-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)"
+    r"\s+(\"(?:\\.|[^\"\\])*\"|'[^']*')"
 )
 # 在同一串指令裡先設好跳過變數：export HUSKY=0、$env:HUSKY="0"、set SKIP=ruff、GIT_CONFIG_KEY_0=core.hooksPath
 SKIP_VAR = re.compile(r"(?i)(?:\bexport\s+|\$env:|\bset\s+)(HUSKY|SKIP|PREK_SKIP|PRE_COMMIT_ALLOW_NO_CONFIG)\s*=\s*[\"']?([^\s\"';]*)")
@@ -127,8 +133,8 @@ def _split_shell_segments(cmd: str) -> list[str]:
 
 
 def _split_shell_segments_ops(cmd: str) -> list[tuple[str, str]]:
-    """同 _split_shell_segments，但每段附上緊接在後的分隔符（"|"、"||"、"&&"、";"、"\\n"、"`"、"$("；最後一段為 ""），
-    讓 pipe 假綠燈檢查分得出單一 | 管線與 || 邏輯或。"""
+    """同 _split_shell_segments，但每段附上緊接在後的分隔符（"|"、"|&"、"||"、"&&"、";"、"\\n"、"`"、"$("；最後一段為 ""），
+    讓 pipe 假綠燈檢查分得出單一 |／|& 管線與 || 邏輯或。"""
     segs: list[tuple[str, str]] = []
     buf: list[str] = []
     i, n = 0, len(cmd)
@@ -180,7 +186,7 @@ def _split_shell_segments_ops(cmd: str) -> list[tuple[str, str]]:
             while i < n and cmd[i] != "\n":
                 i += 1
             continue
-        if cmd[i:i + 2] in ("&&", "||", "$("):
+        if cmd[i:i + 2] in ("&&", "||", "|&", "$("):
             flush(cmd[i:i + 2])
             i += 2
             continue
@@ -390,19 +396,57 @@ PIPE_FILTERS_POSIX = {"tail", "head", "grep", "egrep", "fgrep", "rg", "findstr",
                       "uniq", "cut", "awk", "gawk", "sed", "wc", "column", "tr"}
 # PowerShell 裡 tee／sort／cat／select／sls 是 cmdlet 別名（不改 $LASTEXITCODE），只列真的會跑原生執行檔的名字
 PIPE_FILTERS_PS = {"findstr", "tail", "head", "grep", "egrep", "fgrep", "rg", "sed", "awk", "gawk", "wc", "cut", "uniq", "less"}
-_PS_NATIVE_IF_EXE = {"tee", "sort", "cat", "more"}  # 寫成 tee.exe、sort.exe 時才是原生執行檔
+_PS_NATIVE_IF_EXE = {"tee", "sort", "cat", "more"}  # 帶路徑或寫成 tee.exe／.com／.cmd／.bat 時才是原生執行檔
+_WIN_EXE_SUFFIXES = (".exe", ".com", ".cmd", ".bat")
 TEST_EXES = {"pytest", "py.test", "vitest", "jest", "mocha", "ava", "phpunit", "rspec", "ctest", "tox", "nox", "nose2"}
 _PY_TEST_MODULES = {"pytest", "unittest", "nose2", "tox", "nox"}
 _PKG_TEST_RUNNERS = {"npm", "pnpm", "yarn", "bun"}
 _SUB_TEST_RUNNERS = {"cargo", "go", "deno", "dotnet", "mvn", "mvnw", "gradle", "gradlew", "make", "swift", "mix", "dart", "flutter"}
 _RUN_PREFIXES = {"poetry", "pipenv", "pdm", "hatch", "rye"}  # <工具> run <指令>
 _EXEC_PREFIXES = {"npx", "bunx", "pnpx", "uvx"}  # <工具> <指令>
-PIPESTATUS_RE = re.compile(r"PIPESTATUS|pipestatus")
-_BASH_FAMILY = re.compile(r"(?i)(?:^|[\s\"'/\\(&;|])(?:ba|z|da|k)?sh(?:\.exe)?[\"']?\s")
+_COMMON_VALUE_FLAGS = {
+    "-C", "--prefix", "--cwd", "--dir", "--directory",
+    "--file", "--makefile", "--manifest-path", "--project", "--project-dir",
+    "--package-path", "--config", "--config-file", "--settings", "--settings-file",
+    "--build-file", "--env-file", "--target-dir", "--workspace", "--filter",
+    "--store-dir", "--cache-dir", "--cache-folder", "--userconfig", "--registry",
+    "--loglevel", "--script-shell", "--projects", "--activate-profiles",
+}
+_TOOL_VALUE_FLAGS: dict[str, set[str]] = {
+    "npm": {"-w"},
+    "pnpm": {"-F"},
+    "bun": {"-c", "-r", "-d"},
+    "make": {"-f", "-I", "-o", "-W"},
+    "cargo": {"-Z"},
+    "mvn": {"-f", "-s", "-gs", "-P", "-pl", "-T"},
+    "mvnw": {"-f", "-s", "-gs", "-P", "-pl", "-T"},
+    "gradle": {"-p", "-b", "-c", "-I", "-g", "-x"},
+    "gradlew": {"-p", "-b", "-c", "-I", "-g", "-x"},
+    "dotnet": {"-c", "-f", "-r", "-o", "-v"},
+    "deno": {"-c"},
+    "swift": {"-c"},
+    "dart": {"-d", "-t"},
+    "flutter": {"-d", "-t"},
+    "npx": {"-p", "--package", "-c", "--call"},
+    "pnpx": {"-p", "--package", "-c", "--call"},
+    "bunx": {"-p", "--package"},
+    "uvx": {"--from", "--with", "--with-editable", "--with-requirements", "-w", "-p", "--python", "--index-url"},
+}
+PIPESTATUS_RE = re.compile(r"\$\{?(?:PIPESTATUS|pipestatus)\b")
+_BASH_EXE_RE = re.compile(r"(?i)(?:ba|z|da|k)?sh(?:\.exe)?")
+_PS_EXE_RE = re.compile(r"(?i)(?:pwsh|powershell)(?:\.exe)?")
+_ABS_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|[/\\])")
 
 
 def _exe_name(tok: str) -> str:
     return re.split(r"[/\\]", tok)[-1].lower()
+
+
+def _strip_exe_suffix(name: str) -> tuple[str, bool]:
+    for suf in _WIN_EXE_SUFFIXES:
+        if name.endswith(suf):
+            return name[:-len(suf)], True
+    return name, False
 
 
 def _strip_wrappers(toks: list[str]) -> list[str]:
@@ -417,15 +461,45 @@ def _strip_wrappers(toks: list[str]) -> list[str]:
     return t
 
 
+def _value_flags_for(exe: str) -> set[str]:
+    extra = _TOOL_VALUE_FLAGS.get(exe)
+    return _COMMON_VALUE_FLAGS | extra if extra else _COMMON_VALUE_FLAGS
+
+
+def _first_positional_index(toks: list[str], value_flags: set[str], start: int = 1) -> int:
+    i = start
+    while i < len(toks) and toks[i].startswith("-"):
+        if toks[i] == "--":
+            return i + 1
+        i += 2 if toks[i] in value_flags else 1
+    return i
+
+
+def _positional_args(toks: list[str], value_flags: set[str]) -> list[str]:
+    out: list[str] = []
+    i = 0
+    while i < len(toks):
+        a = toks[i]
+        if a == "--":
+            break
+        if a.startswith("-"):
+            i += 2 if a in value_flags else 1
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
 def _is_test_command(toks: list[str], _depth: int = 0) -> bool:
     """這段指令是不是在跑測試：pytest、python -m pytest／unittest、uv run …、npm／pnpm／yarn／bun test、
-    cargo／go test、vitest、jest，以及 OmniKit 自己的 --selftest。"""
+    cargo／go test、vitest、jest，以及 Python／.py 腳本的 --selftest。"""
     t = _strip_wrappers(toks)
     if not t or _depth > 3:
         return False
-    if "--selftest" in t:
-        return True
-    exe = _exe_name(t[0]).removesuffix(".exe").removesuffix(".cmd").removesuffix(".bat").removesuffix(".ps1")
+    raw_exe = _exe_name(t[0])
+    if raw_exe.endswith((".py", ".pyw")):
+        return "--selftest" in t[1:]
+    exe, _ = _strip_exe_suffix(raw_exe.removesuffix(".ps1"))
     if exe in TEST_EXES:
         return True
     if exe == "uv":
@@ -435,47 +509,91 @@ def _is_test_command(toks: list[str], _depth: int = 0) -> bool:
         if i >= len(t) or t[i] != "run":
             return False
         i += 1
+        uv_module = False
         while i < len(t) and t[i].startswith("-"):
             if t[i] == "--":
                 i += 1
                 break
+            if t[i] in ("-m", "--module"):
+                uv_module = True
+                i += 1
+                continue
             i += 2 if t[i] in _UV_RUN_VALUE_FLAGS else 1
+        if i >= len(t):
+            return False
+        if uv_module:
+            return t[i] in _PY_TEST_MODULES or "--selftest" in t[i + 1:]
         return _is_test_command(t[i:], _depth + 1)
     if exe in _RUN_PREFIXES:
-        return len(t) > 2 and t[1] == "run" and _is_test_command(t[2:], _depth + 1)
+        i = _first_positional_index(t, _value_flags_for(exe))
+        return i + 1 < len(t) and t[i] == "run" and _is_test_command(t[i + 1:], _depth + 1)
     if exe in _EXEC_PREFIXES:
-        rest = [x for x in t[1:] if not x.startswith("-")]
-        return _is_test_command(rest, _depth + 1)
+        i = _first_positional_index(t, _value_flags_for(exe))
+        return i < len(t) and _is_test_command(t[i:], _depth + 1)
     if re.fullmatch(r"python(?:3(?:\.\d+)?)?|py", exe):
-        for i, a in enumerate(t[1:], start=1):
-            if a == "-m" and i + 1 < len(t):
-                return t[i + 1] in _PY_TEST_MODULES
-            if a.startswith("-m") and len(a) > 2:
-                return a[2:] in _PY_TEST_MODULES
-            if not a.startswith("-"):
+        i = 1
+        while i < len(t):
+            a = t[i]
+            if a == "-c" or (a.startswith("-c") and len(a) > 2):
                 return False
+            if a == "-m" and i + 1 < len(t):
+                return t[i + 1] in _PY_TEST_MODULES or "--selftest" in t[i + 2:]
+            if a.startswith("-m") and len(a) > 2:
+                return a[2:] in _PY_TEST_MODULES or "--selftest" in t[i + 1:]
+            if a == "--":
+                return i + 1 < len(t) and "--selftest" in t[i + 2:]
+            if a.startswith("-"):
+                i += 2 if a in _PY_VALUE_FLAGS else 1
+                continue
+            return "--selftest" in t[i + 1:]
         return False
-    args = [x for x in t[1:] if not x.startswith("-")]
+    vflags = _value_flags_for(exe)
     if exe in _PKG_TEST_RUNNERS:
-        if exe in ("pnpm", "yarn") and args[:1] in (["exec"], ["dlx"]):
-            return _is_test_command(args[1:], _depth + 1)
+        first_i = _first_positional_index(t, vflags)
+        if first_i < len(t) and exe in ("pnpm", "yarn") and t[first_i] in ("exec", "dlx"):
+            sub = t[first_i + 1:]
+            if sub[:1] == ["--"]:
+                sub = sub[1:]
+            return _is_test_command(sub, _depth + 1)
+        args = _positional_args(t[1:], vflags)
         if args[:1] in (["test"], ["t"]):
             return True
         return len(args) >= 2 and args[0] in ("run", "run-script") and (args[1] == "test" or args[1].startswith("test:"))
     if exe in _SUB_TEST_RUNNERS:
-        return args[:1] == ["test"]
+        return _positional_args(t[1:], vflags)[:1] == ["test"]
     return False
+
+
+def _match_masking_filter_token(cmd_tok: str, shell: str) -> bool:
+    raw = _exe_name(cmd_tok)
+    exe, has_native_ext = _strip_exe_suffix(raw)
+    if shell == "powershell":
+        has_path = ("/" in cmd_tok) or ("\\" in cmd_tok)
+        return exe in PIPE_FILTERS_PS or ((has_native_ext or has_path) and exe in _PS_NATIVE_IF_EXE)
+    return exe in PIPE_FILTERS_POSIX
 
 
 def _is_masking_filter(toks: list[str], shell: str) -> bool:
     t = _strip_wrappers(toks)
     if not t:
         return False
-    raw = _exe_name(t[0])
-    exe = raw.removesuffix(".exe")
-    if shell == "powershell":
-        return exe in PIPE_FILTERS_PS or (raw.endswith((".exe", ".com")) and raw.rsplit(".", 1)[0] in _PS_NATIVE_IF_EXE)
-    return exe in PIPE_FILTERS_POSIX
+    cmd_tok = t[0]
+    if shell == "powershell" and cmd_tok.startswith("&") and len(cmd_tok) > 1:
+        cmd_tok = cmd_tok[1:]
+    if _match_masking_filter_token(cmd_tok, shell):
+        return True
+    # PowerShell 未加引號且含空白的原生路徑（如 C:\Program Files\Git\usr\bin\tee log.txt）
+    if shell == "powershell" and ("\\" in cmd_tok or "/" in cmd_tok) and "." not in _exe_name(cmd_tok):
+        joined = cmd_tok
+        for nxt in t[1:]:
+            if _ABS_PATH_PREFIX_RE.match(nxt) or ("\\" not in nxt and "/" not in nxt):
+                break
+            joined = f"{joined} {nxt}"
+            if _match_masking_filter_token(joined, shell):
+                return True
+            if "." in _exe_name(nxt):
+                break
+    return False
 
 
 def _pipefail_toggle(toks: list[str]) -> bool | None:
@@ -490,37 +608,102 @@ def _pipefail_toggle(toks: list[str]) -> bool | None:
     return state
 
 
-def pipe_mask_reason(cmd: str, shell: str = "bash", _depth: int = 0):
+def _subshell_parens(seg: str) -> tuple[int, int]:
+    """掃描單一段落引號外的 ( 與 )：回傳 (詞首連續左括號數, 詞首之後的淨括號變化 opens - closes)。"""
+    i, n = 0, len(seg)
+    leading = 0
+    while i < n and (seg[i].isspace() or seg[i] == "("):
+        if seg[i] == "(":
+            leading += 1
+        i += 1
+    delta = 0
+    quote: str | None = None
+    while i < n:
+        ch = seg[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n and seg[i + 1] in ('"', "\\", "$", "`"):
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+        elif ch == "(":
+            delta += 1
+        elif ch == ")":
+            delta -= 1
+        i += 1
+    return leading, delta
+
+
+def pipe_mask_reason(cmd: str, shell: str = "bash", _depth: int = 0, _init_pipefail: bool = False):
     """測試指令接 pipe 給 tail／grep／findstr…，沒開 pipefail 也沒看 PIPESTATUS，測試失敗會被回報成成功：回傳原因，否則 None。
-    shell="powershell" 只擋接原生過濾指令（見上方實測）；bash -c '…' 這類巢狀外殼照 bash 規則遞迴檢查。"""
+    shell="powershell" 只擋接原生過濾指令（見上方實測）；bash -c／pwsh -Command 這類巢狀外殼依目標外殼遞迴檢查。"""
     cmd = cmd or ""
     if _depth < 3:
         for m in NESTED.finditer(cmd):
-            if _BASH_FAMILY.search(cmd[m.start():m.start(1)] + " "):  # 只看外殼名稱，不看引號裡的內容
-                why = pipe_mask_reason(m.group(1)[1:-1].replace('\\"', '"'), "bash", _depth + 1)
+            header = cmd[m.start():m.start(1)].lstrip(" \t\r\n(&;|")
+            hdr_toks = _shell_tokens(header)
+            sh_exe = _exe_name(hdr_toks[0]) if hdr_toks else ""
+            raw_inner = m.group(1)
+            inner = raw_inner[1:-1]
+            if raw_inner.startswith('"'):
+                inner = inner.replace('\\"', '"')
+            if _BASH_EXE_RE.fullmatch(sh_exe):
+                nested_pf = False
+                for a, b in pairwise(hdr_toks[1:]):
+                    if b == "pipefail" and re.fullmatch(r"[-+][A-Za-z]*o", a):
+                        nested_pf = a.startswith("-")
+                why = pipe_mask_reason(inner, "bash", _depth + 1, _init_pipefail=nested_pf)
+                if why:
+                    return why
+            elif _PS_EXE_RE.fullmatch(sh_exe):
+                why = pipe_mask_reason(inner, "powershell", _depth + 1)
                 if why:
                     return why
     segs = _split_shell_segments_ops(cmd)
-    pipefail = False
+    pf_stack = [_init_pipefail]
     i = 0
     while i < len(segs):
         j = i
-        while j < len(segs) - 1 and segs[j][1] == "|":
+        while j < len(segs) - 1 and segs[j][1] in ("|", "|&"):
             j += 1
+        lead_open, _ = _subshell_parens(segs[i][0])
+        for _ in range(lead_open):
+            pf_stack.append(pf_stack[-1])
         pipeline = [_shell_tokens(s) for s, _ in segs[i:j + 1]]
         if len(pipeline) == 1:
             toggle = _pipefail_toggle(pipeline[0])
             if toggle is not None:
-                pipefail = toggle
+                pf_stack[-1] = toggle
         else:
             test_at = next((k for k, toks in enumerate(pipeline[:-1]) if _is_test_command(toks)), None)
             if test_at is not None and any(_is_masking_filter(toks, shell) for toks in pipeline[test_at + 1:]):
-                rest = "\n".join(s for s, _ in segs[i:])
                 if shell == "powershell":
                     return ("測試指令接 pipe 給原生過濾指令（findstr、tail、grep…）時，PowerShell 的 $LASTEXITCODE 會變成過濾指令的 0，"
                             "測試失敗也回報成功")
-                if not pipefail and not PIPESTATUS_RE.search(rest):
+                after = "\n".join(s for s, _ in segs[j + 1:])
+                if not pf_stack[-1] and not PIPESTATUS_RE.search(after):
                     return "測試指令接 pipe 給 tail／head／grep／tee 這類指令時，管線結束碼是最後一段的，測試失敗也會回報成功"
+        for k in range(i, j + 1):
+            k_lead, k_delta = _subshell_parens(segs[k][0])
+            net = (0 if k == i else k_lead) + k_delta
+            if net > 0:
+                for _ in range(net):
+                    pf_stack.append(pf_stack[-1])
+            elif net < 0:
+                for _ in range(-net):
+                    if len(pf_stack) > 1:
+                        pf_stack.pop()
+        if segs[j][1] == "$(":
+            pf_stack.append(pf_stack[-1])
         i = j + 1
     return None
 
@@ -536,11 +719,19 @@ SECRET_NAME = re.compile(
 SECRET_DIR = re.compile(r"(?i)(?:^|[/\\])\.t3[/\\]caches[/\\][^/\\]+\.json$")
 # 這些 OmniKit 程式自己會讀 ~/.t3/caches，僅以本倉 account_pool.py 的正規實體路徑為唯一信任依據（不接受倉外同名或同尾路徑）
 _OWN_ACCOUNT_POOL_PATH = (Path(__file__).resolve().parent / "account_pool.py").resolve()
-_UV_RUN_VALUE_FLAGS = {"--with", "--with-editable", "--with-requirements", "--python", "-p",
-                       "--directory", "--project", "--env-file", "--from", "--index-url",
-                       "--extra-index-url", "--find-links", "--cache-dir", "--config-file",
-                       "--python-preference", "--link-mode", "--color"}
-_PY_VALUE_FLAGS = {"-X", "-W"}
+_UV_RUN_VALUE_FLAGS = {"-w", "--with", "--with-editable", "--with-requirements", "--with-path",
+                       "--group", "--no-group", "--only-group", "--extra", "--no-extra",
+                       "--no-editable-package", "--package", "--python", "-p", "--python-platform",
+                       "--directory", "--working-dir", "--project", "--env-file", "--from",
+                       "--index", "--default-index", "-i", "--index-url", "--extra-index-url",
+                       "-f", "--find-links", "--cache-dir", "--config-file",
+                       "--python-preference", "--link-mode", "--color", "--allow-insecure-host",
+                       "--resolution", "--prerelease", "--fork-strategy",
+                       "--exclude-newer", "--exclude-newer-package", "--no-sources-package",
+                       "--refresh-package", "--reinstall-package",
+                       "-C", "--config-setting", "--config-settings-package",
+                       "--no-build-isolation-package", "--no-build-package", "--no-binary-package"}
+_PY_VALUE_FLAGS = {"-X", "-W", "--check-hash-based-pycs"}
 
 
 def _is_trusted_account_pool(target: str, cwd: str | None = None) -> bool:

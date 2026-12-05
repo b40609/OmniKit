@@ -1302,13 +1302,17 @@ def check_hook_errors(state: Path, now: datetime | None = None) -> list[dict]:
     近 30 天 0 次是 OK；有就 WARN，列各 hook 次數與最近一次的例外類型（純唯讀）。"""
     item = "hook 靜默失效計數"
     p = state / "harness" / "hook-errors.jsonl"
-    if not p.is_file():
-        return [row("自我迭代", "", item, OK, "0 次（harness_hooks、claim_check 沒有吞掉的例外）")]
+    try:
+        if not p.is_file():
+            return [row("自我迭代", "", item, OK, "0 次（harness_hooks、claim_check 沒有吞掉的例外）")]
+        raw_text = p.read_text("utf-8", errors="replace")
+    except OSError as e:
+        return [row("自我迭代", "", item, WARN, f"無法讀取記錄檔 {p}（{type(e).__name__}: {e}）")]
     cutoff = ((now or datetime.now(UTC)) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
     counts: dict[str, int] = {}
     total = 0
     last: dict = {}
-    for line in p.read_text("utf-8", errors="replace").splitlines():
+    for line in raw_text.splitlines():
         try:
             d = json.loads(line)
         except ValueError:

@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -71,6 +73,41 @@ BASH_BLOCK = [
     "bash -c 'pytest | tail'",
     "set -o pipefail; bash -c 'pytest | tail'",  # 外層 pipefail 不會傳進 bash -c 的新 shell
     "set -o pipefail; set +o pipefail; pytest | tail",
+    # R1 P1-3：環境變數含空白值、python -X/-W、uv run 吃值旗標
+    'PYTEST_ADDOPTS="-v -s" pytest | tail -n 20',
+    'NODE_OPTIONS="--max-old-space-size=4096 --trace-warnings" npm test | tail',
+    "python -X utf8 -m pytest | tail -n 20",
+    "python -W ignore -m pytest | tail -n 20",
+    "uv run -w pyyaml python -m pytest | tail -n 20",
+    "uv run --group dev pytest | tail -n 20",
+    "uv run --extra test --working-dir app pytest | tail -n 20",
+    "uv run -m pytest | tail -n 20",
+    "python -X utf8 engine/scripts/doctor.py --selftest | tail",
+    "engine/scripts/doctor.py --selftest | tail",
+    # R1 P1-4：bash.exe、帶空白引號路徑、-o errexit、PIPESTATUS 假命中、|& 無空白、子 shell pipefail
+    "bash.exe -c 'pytest | tail'",
+    '"C:/Program Files/Git/bin/bash.exe" -c "pytest | tail"',
+    "bash -o errexit -c 'pytest | tail'",
+    "bash -o pipefail -c 'set +o pipefail; pytest | tail'",
+    "bash -o pipefail +o pipefail -c 'pytest | tail'",
+    "pytest tests/test_pipestatus.py | tail -n 20",
+    "pytest -k pipestatus | tail -n 20",
+    "pytest | grep pipestatus",
+    "pytest | tail; echo pipestatus",
+    "echo ${PIPESTATUS[0]}; pytest | tail",
+    "pytest |&tail -n 5",
+    "(set -o pipefail); pytest | tail -n 20",
+    "(set -o pipefail && echo ok); pytest | tail -n 20",
+    "(set -o pipefail; pytest | tail); pytest | tail",
+    "echo $(set -o pipefail); pytest | tail",
+    'pwsh -NoProfile -Command "pytest | findstr FAILED"',
+    # P1-2 正向防漏：吃值旗標後面真的接 test 仍要擋
+    "make -C app test | tail",
+    "make -s test | tail",
+    "npm --prefix app test | tail",
+    "npm -s test | tail",
+    "pnpm -C app test | tail",
+    "go -C app test ./... | head",
 ]
 BASH_ALLOW = [
     "set -o pipefail && pytest | tail",
@@ -81,8 +118,12 @@ BASH_ALLOW = [
     "pytest | tail; echo ${PIPESTATUS[0]}",
     "pytest | tail; exit ${PIPESTATUS[0]}",
     "pytest | tail; echo $pipestatus[1]",
+    "pytest | tail; rc=$PIPESTATUS",
     "bash -o pipefail -c 'pytest | tail'",
+    "bash -eo pipefail -c 'pytest | tail'",
     "bash -lc 'set -o pipefail; pytest | tail'",
+    "(set -o pipefail && pytest | tail)",
+    "set -o pipefail; (set +o pipefail); pytest | tail",
     'echo "pytest | tail"',
     "echo 'npm test | head' > notes.txt",
     "pytest || tail log.txt",
@@ -94,6 +135,19 @@ BASH_ALLOW = [
     "python script.py | tail",
     "pytest -q --tb=short",
     "pytest > out.txt 2>&1; tail out.txt",
+    # R1 P1-2：不誤擋搜尋 --selftest 與含 -C test／--prefix test 目錄參數的正常指令
+    "rg -- --selftest engine/scripts | head -n 20",
+    "grep -rn -- --selftest engine/ | head",
+    "git grep -- --selftest | head",
+    "echo --selftest | grep self",
+    "make -C test build | tail",
+    "make -f test.mk build | tail",
+    "go -C test vet ./... | head",
+    "npm --prefix test run build | tail",
+    "pnpm -C test lint | tail",
+    "cargo --manifest-path test/Cargo.toml check | tail",
+    "dotnet --project test build | tail",
+    'pwsh -NoProfile -Command "pytest | Select-Object -Last 5"',
 ]
 PS_BLOCK = [
     "python -m pytest | findstr FAILED",
@@ -101,6 +155,17 @@ PS_BLOCK = [
     "uv run pytest | Select-Object -Last 5 | findstr x",
     "npm test | tee.exe log.txt",
     "cd app; npm test | grep fail",
+    # R1 P1-4：帶路徑原生 tee、.com/.cmd/.bat 副檔名、巢狀 pwsh -Command
+    r"pytest | C:\Program Files\Git\usr\bin\tee log.txt",
+    r"pytest | & 'C:\Program Files\Git\usr\bin\tee' log.txt",
+    r'pytest | &"C:\Program Files\Git\usr\bin\tee" log.txt',
+    r"pytest | C:\tools\findstr.exe C:\logs\a.txt",
+    "pytest | ./tee log.txt",
+    "pytest | findstr.com FAILED",
+    "pytest | rg.cmd FAILED",
+    "pytest | tee.bat log.txt",
+    'pwsh -NoProfile -Command "pytest | findstr FAILED"',
+    'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "pytest | findstr FAILED"',
 ]
 PS_ALLOW = [
     "python -m pytest | Select-Object -Last 20",
@@ -110,6 +175,8 @@ PS_ALLOW = [
     "pytest | Out-String",
     "git log | findstr fix",
     "Write-Output 'pytest | findstr x'",
+    'pwsh -NoProfile -Command "pytest | Select-Object -Last 5"',
+    r"pytest | C:\scripts\summarize.py sub\out.txt",
 ]
 
 
@@ -159,6 +226,7 @@ def test_pipe_guard_records_tripwire_without_command_text(tmp_path: Path) -> Non
 def test_segment_ops_keep_pipe_vs_or_and_old_split_unchanged() -> None:
     ops = hh._split_shell_segments_ops("a | b || c && d; e\nf")
     assert ops == [("a", "|"), ("b", "||"), ("c", "&&"), ("d", ";"), ("e", "\n"), ("f", "")]
+    assert hh._split_shell_segments_ops("pytest |&tail -n 5") == [("pytest", "|&"), ("tail -n 5", "")]
     assert hh._split_shell_segments("a | b || c && d; e\nf") == ["a", "b", "c", "d", "e", "f"]
     assert hh._split_shell_segments('echo "x | y" | tail') == ['echo "x | y"', "tail"]
 
@@ -250,6 +318,49 @@ def test_doctor_hook_errors_ok_when_none_or_stale(tmp_path: Path) -> None:
                  + "not json\n", encoding="utf-8")
     rows = doctor.check_hook_errors(tmp_path)
     assert rows[0]["status"] == doctor.OK and "累計 1 次" in rows[0]["detail"]
+
+
+def test_doctor_hook_errors_unreadable_degrades_to_warn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """R1 P1-1：hook-errors.jsonl 不可讀（PermissionError / OSError）時安全降級回 WARN，不讓 doctor.collect 崩潰。"""
+    p = tmp_path / "harness" / "hook-errors.jsonl"
+    p.parent.mkdir(parents=True)
+    p.write_text('{"ts":"2026-12-05T00:00:00Z","hook":"harness_hooks","exc_type":"RuntimeError","msg":"x"}\n',
+                 encoding="utf-8")
+    # 1. 跨平台：模擬 read_text / is_file 拋 PermissionError
+    orig_read_text = Path.read_text
+    def deny_read(self, *args, **kwargs):
+        if self == p:
+            raise PermissionError(13, "Permission denied", str(self))
+        return orig_read_text(self, *args, **kwargs)
+    monkeypatch.setattr(Path, "read_text", deny_read)
+    rows = doctor.check_hook_errors(tmp_path)
+    assert len(rows) == 1 and rows[0]["status"] == doctor.WARN
+    assert "PermissionError" in rows[0]["detail"] and str(p) in rows[0]["detail"]
+    monkeypatch.undo()
+
+    orig_is_file = Path.is_file
+    def deny_stat(self):
+        if self == p:
+            raise PermissionError(13, "Access denied", str(self))
+        return orig_is_file(self)
+    monkeypatch.setattr(Path, "is_file", deny_stat)
+    rows_stat = doctor.check_hook_errors(tmp_path)
+    assert len(rows_stat) == 1 and rows_stat[0]["status"] == doctor.WARN
+    assert "PermissionError" in rows_stat[0]["detail"] and str(p) in rows_stat[0]["detail"]
+    monkeypatch.undo()
+
+    # 2. Windows 實機無 mock：用真實 icacls /deny 拒絕目前使用者讀取
+    if os.name == "nt":
+        user = os.environ.get("USERNAME") or os.getlogin()
+        try:
+            r = subprocess.run(["icacls", str(p), "/inheritance:r", "/deny", f"{user}:(R)"],
+                               capture_output=True, check=False)
+            assert r.returncode == 0, f"icacls /deny 失敗：{r.stderr}"
+            rows_acl = doctor.check_hook_errors(tmp_path)
+            assert len(rows_acl) == 1 and rows_acl[0]["status"] == doctor.WARN
+            assert "PermissionError" in rows_acl[0]["detail"] and str(p) in rows_acl[0]["detail"]
+        finally:
+            subprocess.run(["icacls", str(p), "/grant", f"{user}:F"], capture_output=True, check=False)
 
 
 def test_doctor_collect_wires_hook_errors() -> None:
