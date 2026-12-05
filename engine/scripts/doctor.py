@@ -434,14 +434,15 @@ def check_t3_health(home: Path, agents: list[str], environ: dict | None = None) 
 def check_codex_app_paths(codex_dirs: list[Path], environ: dict | None = None) -> list[dict]:
     """Codex App 自動更新後，Codex 設定（config.toml、plugin 快取 .mcp.json）還指著已移除的舊版安裝資料夾
     （node_repl／cua_repl MCP 會啟動失敗）。t3_watch 開對話時會自動修；這裡只檢查、不改檔。"""
-    files = codex_app_paths.target_files(codex_dirs)
-    if not any(codex_app_paths.FOLDER_RE.search(f.read_text(encoding="utf-8", errors="replace"))
-               for f in files if f.is_file()):
-        return []  # 沒裝 Codex App 或沒啟用它的 MCP：不列
-    stale = codex_app_paths.scan(files, codex_app_paths.windows_apps(environ))
+    try:
+        stale, mentioned = codex_app_paths.inspect(codex_app_paths.target_files(codex_dirs))
+    except OSError as e:
+        return [row("MCP", "Codex", "Codex App 安裝路徑", UNKNOWN, f"讀不到 Codex 設定：{e}")]
+    if not mentioned:
+        return []  # 沒裝 Codex App、或啟用中的設定沒用到它的路徑：不列
     if not stale:
         return [row("MCP", "Codex", "Codex App 安裝路徑", OK, "node_repl／cua_repl 等 MCP 指向的 Codex App 資料夾都存在")]
-    where = "；".join(f"{f}（{'、'.join(n)}）" for f, n in stale.items())
+    where = "；".join(f"{f}（{'、'.join(o for o, _, _ in olds)}）" for f, olds in stale.items())
     return [row("MCP", "Codex", "Codex App 安裝路徑", FAIL,
                 f"指向已移除的舊版 Codex App：{where}；跑 uv run engine/scripts/codex_app_paths.py fix（下次開對話也會自動修）")]
 
@@ -1907,6 +1908,30 @@ def selftest() -> int:
               none_rows == []
               and [r["status"] for r in stale_rows] == [FAIL] and "codex_app_paths.py fix" in stale_rows[0]["detail"]
               and [r["status"] for r in fresh_rows] == [OK])
+        (wa / old_pkg).rmdir()
+        # PR #54 審查 #6：只裝 CLI、plugin 停用，只剩舊快取提到已移除的安裝路徑：不誤報
+        (cx / "config.toml").write_text('[plugins."unified-computer-use@openai-bundled"]\nenabled = false\n', encoding="utf-8")
+        cached = cx / "plugins" / "cache" / "openai-bundled" / "unified-computer-use" / "1.0.0" / ".mcp.json"
+        cached.parent.mkdir(parents=True)
+        cached.write_text(json.dumps({"mcpServers": {"cua_repl": {"command": str(wa / old_pkg / "node_repl.exe")}}}),
+                          encoding="utf-8")
+        disabled_rows = check_codex_app_paths([cx], cx_env)
+        # 審查 #7：設定檔暫時被鎖（PermissionError）：略過該檔，doctor 不中止
+        (cx / "config.toml").write_text('[plugins."unified-computer-use@openai-bundled"]\nenabled = true\n', encoding="utf-8")
+        real_rb = Path.read_bytes
+
+        def locked(self):
+            if self.name == ".mcp.json":
+                raise PermissionError(13, "locked")
+            return real_rb(self)
+        Path.read_bytes = locked
+        try:
+            locked_rows = check_codex_app_paths([cx], cx_env)
+        finally:
+            Path.read_bytes = real_rb
+        enabled_rows = check_codex_app_paths([cx], cx_env)
+        check("Codex App 安裝路徑：停用 plugin 的舊快取不誤報、檔案被鎖不中止、啟用後照常判 FAIL",
+              disabled_rows == [] and locked_rows == [] and [r["status"] for r in enabled_rows] == [FAIL])
 
         iso_rows = {r["agent"]: r for r in check_t3_codex_shadow_isolation(home, ["codex"])}
         check("T3 Codex 隔離與衝突檢查：主實例 shadowHomePath 與無 homePath overlay 衝突判 FAIL、direct 不誤報 shadow 錯誤、無衝突判 OK",

@@ -274,10 +274,11 @@ def _codex_app_paths() -> str | None:
 def run(fn=check, stdin_text: str = "", heal=None):
     """跑一次 hook；回傳（exit code, 輸出）。heal 只由 main() 注入（自測不碰真家目錄的 Codex 設定）。"""
     try:
-        msg = fn()
+        # 先修（查 Appx 最多 codex_app_paths.HOOK_TIMEOUT 秒），再做可能等到 20 秒的 T3 檢查，整支壓在 hook 的 30 秒內
         fixed = heal() if heal else None
+        msg = fn()
         hot = _mem_hot_for_codex(stdin_text)
-        combined = "\n\n".join(part for part in (msg, fixed, hot) if part)
+        combined = "\n\n".join(part for part in (fixed, msg, hot) if part)
         return 0, output(combined) if combined else ""
     except Exception:  # noqa: BLE001
         # 檢查壞掉不能干擾對話
