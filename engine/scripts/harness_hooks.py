@@ -1263,10 +1263,9 @@ def _test_preserves_failure(test_op: str, rest_segs: list[tuple[str, str, int, i
     - 接 `;`／換行時，須後續有明確 exit／return。"""
     if not rest_segs:
         return True
-    if test_op == "&&":
+    if test_op == "&&" and all(op == "&&" for _, op, _, _ in rest_segs[:-1]):
         # 若後續全為 && 串接，失敗時會一路短路回傳非 0
-        if all(op == "&&" for _, op, _, _ in rest_segs[:-1]):
-            return True
+        return True
     if test_op == "||":
         if _seg_head_cmd(rest_segs[0][0]) in _EXIT_CONSUME_CMDS:
             return True
@@ -1322,9 +1321,11 @@ def _checks_pipestatus_next(segs: list[tuple[str, str, int, int]], pipe_start: i
             t_head = _seg_head_cmd(t_seg)
             if t_head in _EXIT_CONSUME_CMDS:
                 return True
-            if t_head in _TEST_CONSUME_CMDS or t_exp.lstrip().startswith(("((", "[[", "[ ")):
-                if _test_preserves_failure(t_op, tail_segs[idx_off + 1:]):
-                    return True
+            if (
+                (t_head in _TEST_CONSUME_CMDS or t_exp.lstrip().startswith(("((", "[[", "[ ")))
+                and _test_preserves_failure(t_op, tail_segs[idx_off + 1:])
+            ):
+                return True
         return False
 
     return False
