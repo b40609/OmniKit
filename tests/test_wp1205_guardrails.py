@@ -138,6 +138,11 @@ BASH_BLOCK = [
     "timeout -k 2s -- 8s env -- bash -c 'python -m unittest __x__ |&tail -n 1'",
     "timeout 8s pytest | tail -n 5",
     "env -- pytest | tail -n 5",
+    # wp-1205-a-r3fix R1 補齊：陣列擷取錯索引、|| echo 洗成 0、非算術字面 PIPESTATUS[0]
+    'python -m unittest __x__ |&tail -n 1; status=("${PIPESTATUS[@]}"); exit "${status[1]}"',
+    'python -m unittest __x__ |&tail -n 1; [ "${PIPESTATUS[0]}" -eq 0 ] || echo "tests failed"',
+    'python -m unittest __x__ |&tail -n 1; [ "${PIPESTATUS[0]}" -eq 0 ] && echo passed || echo failed',
+    'python -m unittest __x__ |&tail -n 1; exit "PIPESTATUS[0]"',
 ]
 BASH_ALLOW = [
     "set -o pipefail && pytest | tail",
@@ -149,6 +154,10 @@ BASH_ALLOW = [
     "pytest | tail; exit $pipestatus[1]",
     "pytest | tail; rc=$PIPESTATUS; exit $rc",
     'pytest | tail; [ "${PIPESTATUS[0]}" -eq 0 ]',
+    'python -m unittest __x__ |&tail -n 1; [ "${PIPESTATUS[0]}" -eq 0 ] && echo passed',
+    'python -m unittest __x__ |&tail -n 1; [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1',
+    'python -m unittest __x__ |&tail -n 1; [ "${PIPESTATUS[0]}" -eq 0 ] || { echo failed; exit 1; }',
+    "python -m unittest __x__ |&tail -n 1; (( PIPESTATUS[0] == 0 ))",
     'pytest | tail; status=("${PIPESTATUS[@]}"); exit "${status[0]}"',
     'echo hi | pytest | tail; exit "${PIPESTATUS[1]}"',
     'python -m unittest __x__ |&tail -n 1; exit "${PIPESTATUS[0]}"',
@@ -226,6 +235,8 @@ PS_BLOCK = [
     "if ($false) { Write-Output hi } elseif ($true) { python -m unittest __x__ 2>&1 | findstr FAILED }",
     "try { Write-Output hi } catch { python -m unittest __x__ 2>&1 | findstr FAILED }",
     "if ($false) { Write-Output hi } else { python -m unittest __x__ 2>&1 } | findstr FAILED",
+    "& { if ($false) { Write-Output hi } else { python -m unittest __x__ 2>&1 } } | findstr FAILED",
+    ". { if ($false) { Write-Output hi } else { python -m unittest __x__ 2>&1 } } | findstr FAILED",
     "pwsh -NoProfile -Command '& { python -m unittest __x__ 2>&1 | findstr FAILED; exit $LASTEXITCODE }'",
 ]
 PS_ALLOW = [
@@ -241,6 +252,7 @@ PS_ALLOW = [
     "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 } | Select-Object -First 5",
     "pwsh -NoProfile -Command { Write-Output hi } | findstr hi",
     "if ($false) { Write-Output hi } else { Write-Output bye } | findstr bye",
+    "& { if ($false) { Write-Output hi } else { Write-Output bye } } | findstr bye",
     "if ($false) { Write-Output hi } else { python -m unittest __x__ 2>&1 | Select-Object -First 5 }",
     'Write-Output "pwsh -Command \'pytest | findstr FAILED\'" | findstr pwsh',
     r"pytest | C:\scripts\summarize.py sub\out.txt",

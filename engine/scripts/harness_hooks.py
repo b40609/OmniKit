@@ -371,12 +371,15 @@ def _strip_control_prefix_meta(meta: list[tuple[str, bool, int]]) -> list[tuple[
 
 
 def _iter_control_block_bodies(seg: str, seg_start: int) -> list[tuple[str, int]]:
-    """若段落以控制結構開頭（如 `if (...) { ... } else { ... }`、`try { ... } catch { ... }`）且含引號外已閉合 `{ ... }` 區塊，
-    逐一擷取各頂層區塊內容與起始偏移；一般指令回傳空清單。"""
+    """若段落以控制結構或 PowerShell 呼叫區塊開頭（如 `if (...) { ... } else { ... }`、`try { ... } catch { ... }`、
+    `& { ... }`、`. { ... }`）且含引號外已閉合 `{ ... }` 區塊，逐一擷取各頂層區塊內容與起始偏移；一般指令回傳空清單。"""
     meta = _shell_tokens_meta(seg)
-    if not meta or meta[0][1]:
+    idx0 = 0
+    while idx0 < len(meta) and not meta[idx0][1] and meta[idx0][0] in ("&", "."):
+        idx0 += 1
+    if idx0 >= len(meta) or meta[idx0][1]:
         return []
-    first = meta[0][0]
+    first = meta[idx0][0]
     if first not in ("{", "}") and first.lower() not in (_CTRL_BLOCK_KEYWORDS | _CTRL_PREFIX_KEYWORDS):
         return []
     bodies: list[tuple[str, int]] = []
@@ -1180,34 +1183,39 @@ def _expandable_shell_text(seg: str) -> str:
 _PIPESTATUS_REF_RE = re.compile(
     r"\$\{(PIPESTATUS|pipestatus)(?:\[([^\]]+)\])?\}"
     r"|\$(PIPESTATUS|pipestatus)(?:\[([^\]]+)\])?(?![\w])"
-    r"|\b(PIPESTATUS|pipestatus)\[([^\]]+)\]"
 )
+_ARITH_EXPR_RE = re.compile(r"\(\(([^)]*)\)\)")
+_ARITH_PIPESTATUS_RE = re.compile(r"\b(PIPESTATUS|pipestatus)\[([^\]]+)\]")
 _VAR_ASSIGN_RE = re.compile(
     r"^\s*(?:(?:local|declare|typeset|export|readonly)(?:\s+-[A-Za-z]+)*\s+)?([A-Za-z_][A-Za-z0-9_]*)="
 )
 _EXIT_CONSUME_CMDS = {"exit", "return"}
+_FAIL_CONSUME_CMDS = {"exit", "return", "false"}
 _TEST_CONSUME_CMDS = {"test", "[", "[[", "(("}
+
+
+def _index_matches(idx: str | None, test_at: int, *, one_based: bool) -> bool:
+    if idx is None:
+        return True if one_based else (test_at == 0)
+    s = idx.strip()
+    if s in ("@", "*"):
+        return True
+    if s.isdigit():
+        return int(s) == (test_at + 1 if one_based else test_at)
+    return False
 
 
 def _pipestatus_matches_index(exp: str, test_at: int) -> bool:
     """檢查可展開文字中的 PIPESTATUS（Bash 0-based）／pipestatus（zsh 1-based）是否指向測試段索引 test_at。
-    錯讀過濾指令（如 `test_at=0` 卻讀 `${PIPESTATUS[1]}`）回 False。"""
+    錯讀過濾指令（如 `test_at=0` 卻讀 `${PIPESTATUS[1]}`）或非算術式裸字面（如 `exit "PIPESTATUS[0]"`）回 False。"""
     for m in _PIPESTATUS_REF_RE.finditer(exp):
-        name = m.group(1) or m.group(3) or m.group(5)
-        idx = m.group(2) if m.group(1) else (m.group(4) if m.group(3) else m.group(6))
-        if name == "PIPESTATUS":
-            if idx is None:
-                if test_at == 0:
-                    return True
-            else:
-                s = idx.strip()
-                if s in ("@", "*") or (s.isdigit() and int(s) == test_at):
-                    return True
-        else:  # zsh pipestatus (1-based)
-            if idx is None:
-                return True
-            s = idx.strip()
-            if s in ("@", "*") or (s.isdigit() and int(s) == test_at + 1):
+        name = m.group(1) or m.group(3)
+        idx = m.group(2) if m.group(1) else m.group(4)
+        if _index_matches(idx, test_at, one_based=(name == "pipestatus")):
+            return True
+    for am in _ARITH_EXPR_RE.finditer(exp):
+        for m in _ARITH_PIPESTATUS_RE.finditer(am.group(1)):
+            if _index_matches(m.group(2), test_at, one_based=(m.group(1) == "pipestatus")):
                 return True
     return False
 
@@ -1219,14 +1227,58 @@ def _seg_uses_var(exp: str, var: str) -> bool:
     ))
 
 
+def _array_var_matches_index(exp: str, var: str, test_at: int, *, one_based: bool) -> bool:
+    """當整個 PIPESTATUS／pipestatus 陣列被存進陣列變數 `var` 時，檢查後續引用是否對準測試段索引 test_at。"""
+    v = re.escape(var)
+    ref_re = re.compile(rf"\$\{{{v}(?:\[([^\]]+)\])?\}}|\${v}(?:\[([^\]]+)\])?(?![\w])")
+    for m in ref_re.finditer(exp):
+        idx = m.group(1) if m.group(0).startswith("${") else m.group(2)
+        if _index_matches(idx, test_at, one_based=one_based):
+            return True
+    arith_re = re.compile(rf"\b{v}\[([^\]]+)\]")
+    for am in _ARITH_EXPR_RE.finditer(exp):
+        for m in arith_re.finditer(am.group(1)):
+            if _index_matches(m.group(1), test_at, one_based=one_based):
+                return True
+    return False
+
+
 def _seg_reassigned_var(exp: str, var: str) -> bool:
     m = _VAR_ASSIGN_RE.match(exp)
     return bool(m and m.group(1) == var)
 
 
+def _seg_head_cmd(seg: str) -> str:
+    toks = _strip_wrappers(
+        [v for v, q, _ in _strip_control_prefix_meta(_shell_tokens_meta(seg)) if q or v not in ("{", "}")]
+    )
+    return toks[0] if toks else ""
+
+
+def _test_preserves_failure(test_op: str, rest_segs: list[tuple[str, str, int, int]]) -> bool:
+    """條件判定段（test／[／[[／((）是否確實保留失敗結束碼：
+    - 位於末段：True。
+    - 接 `&&` 且其後皆為 `&&` 串接至末段（失敗時短路跳過）：True。
+    - 接 `||` 時，必須在失敗分支以 exit／return／false 收尾（`|| echo failed` 會把失敗碼洗成 0，回 False）。
+    - 接 `;`／換行時，須後續有明確 exit／return。"""
+    if not rest_segs:
+        return True
+    if test_op == "&&":
+        # 若後續全為 && 串接，失敗時會一路短路回傳非 0
+        if all(op == "&&" for _, op, _, _ in rest_segs[:-1]):
+            return True
+    if test_op == "||":
+        if _seg_head_cmd(rest_segs[0][0]) in _EXIT_CONSUME_CMDS:
+            return True
+        if _seg_head_cmd(rest_segs[-1][0]) in _FAIL_CONSUME_CMDS:
+            return True
+    return any(_seg_head_cmd(s) in _EXIT_CONSUME_CMDS for s, _, _, _ in rest_segs)
+
+
 def _checks_pipestatus_next(segs: list[tuple[str, str, int, int]], pipe_start: int, pipe_end: int, test_at: int) -> bool:
     """只認緊鄰在管線後的單一下一段真正展開對應測試端索引的 $PIPESTATUS／${PIPESTATUS[test_at]}／$pipestatus[test_at+1]，
-    且確實透過 exit／return／test 傳遞或判定失敗碼（不放行只 echo、錯讀過濾指令索引、或存變數後未傳遞而由 echo 覆寫成 0）。"""
+    且確實透過 exit／return／test 傳遞或判定失敗碼（不放行只 echo、錯讀過濾指令索引、陣列擷取後取錯索引、
+    `|| echo` 洗成 0、或存變數後未傳遞）。"""
     if pipe_end + 1 >= len(segs) or segs[pipe_end][1] not in (";", "\n", "&&", "||"):
         return False
     lead_open, _ = _subshell_parens(segs[pipe_start][0])
@@ -1243,46 +1295,35 @@ def _checks_pipestatus_next(segs: list[tuple[str, str, int, int]], pipe_start: i
     if not _pipestatus_matches_index(exp, test_at):
         return False
 
-    nxt_toks = _strip_wrappers(
-        [v for v, q, _ in _strip_control_prefix_meta(_shell_tokens_meta(nxt_seg)) if q or v not in ("{", "}")]
-    )
-    head = nxt_toks[0] if nxt_toks else ""
+    head = _seg_head_cmd(nxt_seg)
     if head in _EXIT_CONSUME_CMDS:
         return True
     if head in _TEST_CONSUME_CMDS or exp.lstrip().startswith(("((", "[[", "[ ")):
-        if pipe_end + 1 == len(segs) - 1 or nxt_op in ("&&", "||"):
-            return True
-        # 若後面緊接 if/then 或有 exit/return 仍算有效判定
-        return any(
-            (_strip_wrappers(_shell_tokens(s))[:1] or [""])[0] in _EXIT_CONSUME_CMDS
-            for s, _, _, _ in segs[pipe_end + 2:]
-        )
+        return _test_preserves_failure(nxt_op, segs[pipe_end + 2:])
 
-    # 變數賦值模式：rc=${PIPESTATUS[0]}; ...; exit $rc（後續須真正以 $rc 退出或於末段判定，且未先覆寫 $rc）
+    # 變數賦值模式：rc=${PIPESTATUS[0]} 或 status=("${PIPESTATUS[@]}")
     m_var = _VAR_ASSIGN_RE.match(exp)
     if m_var:
         var = m_var.group(1)
+        rhs = exp[m_var.end():]
+        captured_array = ("[@]" in rhs or "[*]" in rhs or rhs.lstrip().startswith("("))
+        captured_one_based = ("pipestatus" in rhs and "PIPESTATUS" not in rhs)
         tail_segs = segs[pipe_end + 2:]
         for idx_off, (t_seg, t_op, _, _) in enumerate(tail_segs):
             t_exp = _expandable_shell_text(t_seg)
             if _seg_reassigned_var(t_exp, var):
                 return False
-            if not _seg_uses_var(t_exp, var):
-                continue
-            t_toks = _strip_wrappers(
-                [v for v, q, _ in _strip_control_prefix_meta(_shell_tokens_meta(t_seg)) if q or v not in ("{", "}")]
+            uses_var = (
+                _array_var_matches_index(t_exp, var, test_at, one_based=captured_one_based)
+                if captured_array else _seg_uses_var(t_exp, var)
             )
-            t_head = t_toks[0] if t_toks else ""
+            if not uses_var:
+                continue
+            t_head = _seg_head_cmd(t_seg)
             if t_head in _EXIT_CONSUME_CMDS:
                 return True
             if t_head in _TEST_CONSUME_CMDS or t_exp.lstrip().startswith(("((", "[[", "[ ")):
-                is_last = (idx_off == len(tail_segs) - 1)
-                if is_last or t_op in ("&&", "||"):
-                    return True
-                if any(
-                    (_strip_wrappers(_shell_tokens(s))[:1] or [""])[0] in _EXIT_CONSUME_CMDS
-                    for s, _, _, _ in tail_segs[idx_off + 1:]
-                ):
+                if _test_preserves_failure(t_op, tail_segs[idx_off + 1:]):
                     return True
         return False
 
