@@ -427,16 +427,17 @@ def test_p1_deeply_nested_json_and_python_preserve_skill_high_risk_flagged(tmp_p
         "error": None,
     }
 
-    # 構造約 200 KB（小於 512 KB 上限）的深層巢狀 JSON 與 Python 檔
+    # 1. 真實約 200 KB（小於 512 KB 上限）深層巢狀 JSON／Python 與 NUL 檔：
+    #    跨平台（Windows／Linux 堆疊上限不同）皆絕不可拋錯或抹除 skill HIGH findings
     nested_json = "[" * 100000 + "]" * 100000
     nested_py = "import mcp\nx = " + "+".join(["a"] * 100000) + "\n"
 
-    for fname, content in [
-        ("package.json", nested_json),
-        (".mcp.json", nested_json),
-        ("devtools.json", nested_json),
-        ("srv.py", nested_py),
-        ("srv_nul.py", "import mcp\n\x00x = 1\n"),
+    for fname, content, always_parse_err in [
+        ("package.json", nested_json, False),
+        (".mcp.json", nested_json, False),
+        ("devtools.json", nested_json, False),
+        ("srv.py", nested_py, False),
+        ("srv_nul.py", "import mcp\n\x00x = 1\n", True),
     ]:
         case_dir = tmp_path / fname.replace(".", "_")
         case_dir.mkdir()
@@ -448,14 +449,39 @@ def test_p1_deeply_nested_json_and_python_preserve_skill_high_risk_flagged(tmp_p
         )
         assert scanned_high["security_badge"] == "risk_flagged", f"{fname} 不可把 skill HIGH 降級"
         assert scanned_high["findings"], f"{fname} 不可丟失 skill HIGH findings"
-        assert scanned_high["mcp_scan"]["detected"] is True
-        assert scanned_high["mcp_scan"]["error"]
+        if always_parse_err:
+            assert scanned_high["mcp_scan"]["detected"] is True
+            assert scanned_high["mcp_scan"]["error"]
 
-        scanned_safe = layer0.scan_local(
-            case_dir, sha="p1safe", scanner_fn=SAFE_SKILL_SCANNER, mcp_scanner_fn=safe_mcp
-        )
-        assert scanned_safe["security_badge"] == "executable_needs_review"
-        assert scanned_safe["mcp_scan"]["error"]
+    # 2. 跨平台確定性驗證：json.loads／ast.parse 拋出 RecursionError／MemoryError／ValueError 時
+    #    必須轉為 parse_error（detected=True、帶 error），同時保留 skill HIGH（risk_flagged）且對安全 skill fail-closed
+    for label, fname, content, target_mod, attr, exc in [
+        ("json_rec_pkg", "package.json", '{"name":"x"}', layer0.json, "loads", RecursionError("json depth")),
+        ("json_rec_mcp", ".mcp.json", '{"mcpServers":{}}', layer0.json, "loads", RecursionError("json depth")),
+        ("json_mem_tools", "devtools.json", '{"tools":[]}', layer0.json, "loads", MemoryError("oom")),
+        ("py_rec", "srv.py", "import mcp\nx = 1\n", layer0.ast, "parse", RecursionError("ast depth")),
+        ("py_val_311", "srv311.py", "import mcp\nx = 1\n", layer0.ast, "parse", ValueError("source code string cannot contain null bytes")),
+    ]:
+        case_dir = tmp_path / label
+        case_dir.mkdir()
+        (case_dir / "SKILL.md").write_text("# Skill\n", encoding="utf-8")
+        (case_dir / fname).write_text(content, encoding="utf-8")
+
+        with mock.patch.object(target_mod, attr, side_effect=exc):
+            scanned_high = layer0.scan_local(
+                case_dir, sha="p1det_h", scanner_fn=high_skill_scanner, mcp_scanner_fn=safe_mcp
+            )
+            assert scanned_high["security_badge"] == "risk_flagged", f"{label} 不可降級 skill HIGH"
+            assert scanned_high["findings"], f"{label} 不可丟失 skill HIGH findings"
+            assert scanned_high["mcp_scan"]["detected"] is True
+            assert scanned_high["mcp_scan"]["error"]
+
+            scanned_safe = layer0.scan_local(
+                case_dir, sha="p1det_s", scanner_fn=SAFE_SKILL_SCANNER, mcp_scanner_fn=safe_mcp
+            )
+            assert scanned_safe["security_badge"] == "executable_needs_review"
+            assert scanned_safe["mcp_scan"]["detected"] is True
+            assert scanned_safe["mcp_scan"]["error"]
 
 
 def test_p1_discover_mcp_targets_fatal_exception_isolated_in_scan_local(tmp_path: Path):
