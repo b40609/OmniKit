@@ -54,7 +54,8 @@ SCRIPTS = list(dict.fromkeys(script for _, script, _ in HOOKS))
 # 這些事件的 hook 直接用直譯器跑（exec form，見 hook_python.py）；SessionStart 照舊走 uv run：
 # home_watch 要在直譯器被移除時還能跑起來，在背景重跑 sync 修好其他 hook
 DIRECT_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Stop", "SubagentStop"})
-# 不注入開局 additionalContext 之純背景目錄巡檢 hook 設為 async: true，免除開對話阻塞 ~500 ms
+# home_watch 不注入開局 additionalContext 且自啟 detached sync --background；設為 async: true 免除開對話阻塞 ~500 ms
+# （依 Claude Code hooks 文件，async hook 的 systemMessage 延後於下輪交模型而非即時畫面，過程紀錄於 home_watch.log）
 ASYNC_HOOKS = frozenset({("SessionStart", WATCH)})
 STATUSLINE_SCRIPT = "dispatch.py"
 GRANT = "uv run engine/scripts/sync.py approvals --grant <名稱>"

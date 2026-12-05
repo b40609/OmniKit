@@ -708,14 +708,17 @@ def resolve_drift(
                     agent_for_key = "codex"
             if not agent_for_key:
                 raise ValueError(f"未知的規則目標：{drift_id}")
-            paths = {
-                "claude-code": target_path if (agent_for_key == "claude-code" and target_path is not None) else h / ".claude" / "CLAUDE.md",
-                "codex": target_path if (agent_for_key == "codex" and target_path is not None) else h / ".codex" / "AGENTS.md",
+            is_extra_rule = drift_id.startswith(("rule:claude-code:", "rule:codex:"))
+            paths: dict[str, Path | None] = {
+                "claude-code": None if (is_extra_rule and agent_for_key == "claude-code") else (h / ".claude" / "CLAUDE.md"),
+                "codex": None if (is_extra_rule and agent_for_key == "codex") else (h / ".codex" / "AGENTS.md"),
                 "antigravity": h / ".gemini" / "GEMINI.md",
             }
             profiles.apply(
                 repo_root / "data", base, paths=paths, wanted=want_p,
-                agents=[agent_for_key], take_over=True, claude_extra=[], codex_extra=[],
+                agents=[agent_for_key], take_over=True,
+                claude_extra=[target_path] if (is_extra_rule and agent_for_key == "claude-code" and target_path is not None) else [],
+                codex_extra=[target_path] if (is_extra_rule and agent_for_key == "codex" and target_path is not None) else [],
             )
             app["adopted"] = [x for x in (app.get("adopted") or []) if x != drift_id]
             app.get("snoozed", {}).pop(drift_id, None)

@@ -147,7 +147,10 @@ def remove_dir_link(path: Path) -> None:
         try:
             retry(os.rmdir, path)
         except NotADirectoryError:
-            retry(os.unlink, path)
+            if stat.S_ISLNK(os.lstat(path).st_mode):
+                retry(os.unlink, path)
+            else:
+                raise
     else:
         retry(os.unlink, path)
 
@@ -541,6 +544,7 @@ def sync_antigravity_skills(env: Env, src_root: Path, skipped: set[str], check_o
     want_entry = {"path": want_path, **({"exclude": sorted(skipped)} if skipped else {})}
     doc: dict = {}
     has_valid_file = False
+    skip_sj_write = False
     if sj.is_file():
         raw_sj = sj.read_bytes()
         if raw_sj.strip():
@@ -548,19 +552,22 @@ def sync_antigravity_skills(env: Env, src_root: Path, skipped: set[str], check_o
                 loaded = json.loads(raw_sj.decode("utf-8-sig"))
             except (UnicodeDecodeError, ValueError) as exc:
                 diffs.append(f"警告：{sj} JSON 損毀或格式錯誤（{exc}），略過更新以避免覆寫")
-                return diffs
-            if not isinstance(loaded, dict):
-                diffs.append(f"警告：{sj} 頂層非 JSON 物件，略過更新以避免覆寫")
-                return diffs
-            doc = loaded
-            has_valid_file = True
-    entries = list(doc.get("entries") or []) if isinstance(doc.get("entries"), list) else []
-    kept = [e for e in entries if not (isinstance(e, dict) and _is_our_agy_skills_entry(str(e.get("path", "")), env))]
-    new_doc = {**doc, "entries": [*kept, want_entry]}
-    if new_doc != doc or not has_valid_file:
-        diffs.append(f"更新 Antigravity skills.json：{want_path}")
-        if not check_only:
-            atomic_write_json(sj, new_doc)
+                skip_sj_write = True
+            else:
+                if not isinstance(loaded, dict):
+                    diffs.append(f"警告：{sj} 頂層非 JSON 物件，略過更新以避免覆寫")
+                    skip_sj_write = True
+                else:
+                    doc = loaded
+                    has_valid_file = True
+    if not skip_sj_write:
+        entries = list(doc.get("entries") or []) if isinstance(doc.get("entries"), list) else []
+        kept = [e for e in entries if not (isinstance(e, dict) and _is_our_agy_skills_entry(str(e.get("path", "")), env))]
+        new_doc = {**doc, "entries": [*kept, want_entry]}
+        if new_doc != doc or not has_valid_file:
+            diffs.append(f"更新 Antigravity skills.json：{want_path}")
+            if not check_only:
+                atomic_write_json(sj, new_doc)
     legacy_dir = env.home / ".gemini" / "config" / "skills"
     if legacy_dir.is_dir():
         for item in sorted(legacy_dir.iterdir()):
@@ -1611,24 +1618,22 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
             else:
                 codex_extra_active.append(d)
 
-        claude_primary = env.home / ".claude" / "CLAUDE.md"
+        claude_primary: Path | None = env.home / ".claude" / "CLAUDE.md"
         claude_extra_paths = [d / "CLAUDE.md" for d in claude_extra_active]
-        codex_primary = env.home / ".codex" / "AGENTS.md"
+        codex_primary: Path | None = env.home / ".codex" / "AGENTS.md"
         codex_extra_paths = [d / "AGENTS.md" for d in codex_extra_active]
 
         if protect and drifted:
             if "rule:claude-code" in drifted and "claude-code" in rule_agents:
                 lines.append("同步保護：偵測到 Claude Code 規則受管區塊有外部手改，已保留手改不覆寫")
                 if claude_extra_paths:
-                    claude_primary = claude_extra_paths[0]
-                    claude_extra_paths = claude_extra_paths[1:]
+                    claude_primary = None
                 else:
                     rule_agents.remove("claude-code")
             if "rule:codex" in drifted and "codex" in rule_agents:
                 lines.append("同步保護：偵測到 Codex 規則受管區塊有外部手改，已保留手改不覆寫")
                 if codex_extra_paths:
-                    codex_primary = codex_extra_paths[0]
-                    codex_extra_paths = codex_extra_paths[1:]
+                    codex_primary = None
                 else:
                     rule_agents.remove("codex")
             if ("rule:antigravity-shared" in drifted or "rule:antigravity-personal" in drifted) and "antigravity" in rule_agents:
@@ -1823,6 +1828,7 @@ def disconnect(env: Env) -> list[str]:
         raw_sj = sj.read_bytes()
         if not raw_sj.strip():
             retry(sj.unlink)
+            lines.append("已移除空白的 Antigravity skills.json")
         else:
             try:
                 doc = json.loads(raw_sj.decode("utf-8-sig"))

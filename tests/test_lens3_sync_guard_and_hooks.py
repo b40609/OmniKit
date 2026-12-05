@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tomllib
@@ -178,16 +179,26 @@ def test_sy04_sy05_cp950_rule_copy_and_file_symlink(tmp_path: Path) -> None:
     assert any("已刷新" in s for s in out_ok)
     assert (pdir / "AGENTS.md").read_bytes() == b"# v2 utf8\n"
 
-    # SY-05：Windows 下 remove_dir_link 遇到 file symlink（NotADirectoryError）退回 os.unlink，不刪目標檔
+    # SY-05：Windows 下 remove_dir_link 遇到真 file symlink（S_ISLNK）退回 os.unlink；非 symlink 則拋出不誤刪
     target_f = tmp_path / "real_target.txt"
     target_f.write_text("keep-me", encoding="utf-8")
     fake_link = tmp_path / "omnikit-stale-link"
     fake_link.write_text("link-placeholder", encoding="utf-8")
+    fake_lstat = mock.Mock(st_mode=stat.S_IFLNK | 0o777)
     with mock.patch.object(sync.os, "name", "nt"), \
-         mock.patch.object(sync.os, "rmdir", side_effect=NotADirectoryError("not a dir")):
+         mock.patch.object(sync.os, "rmdir", side_effect=NotADirectoryError("not a dir")), \
+         mock.patch.object(sync.os, "lstat", return_value=fake_lstat):
         sync.remove_dir_link(fake_link)
     assert not fake_link.exists()
     assert target_f.read_text(encoding="utf-8") == "keep-me"
+
+    non_symlink = tmp_path / "onedrive-placeholder"
+    non_symlink.write_text("user-file", encoding="utf-8")
+    with mock.patch.object(sync.os, "name", "nt"), \
+         mock.patch.object(sync.os, "rmdir", side_effect=NotADirectoryError("not a dir")), \
+         pytest.raises(NotADirectoryError):
+        sync.remove_dir_link(non_symlink)
+    assert non_symlink.read_text(encoding="utf-8") == "user-file"
 
 
 def test_sy06_multi_account_drift_protection_and_restore(tmp_path: Path) -> None:
@@ -235,6 +246,24 @@ def test_sy06_multi_account_drift_protection_and_restore(tmp_path: Path) -> None
     sync.run_sync(env, agents_override=["claude-code"], do_skills=False, do_mcp=False, background=True)
     assert "# main-hand-edit" in main_md.read_text(encoding="utf-8")
     assert (home / ".claude-new" / "CLAUDE.md").is_file()
+
+    # R1-B1 回歸：Codex 主檔漂移 + 舊版 skillshare rules-codex 存在 + 額外 Codex 目錄含無區塊手寫規則 -> 絕不因升格主檔而遭 legacy 整份洗掉
+    (home / ".codex").mkdir(parents=True, exist_ok=True)
+    (home / ".codex-sub").mkdir(parents=True, exist_ok=True)
+    t3_s.write_text(json.dumps({"providerInstances": {
+        "cx_sub": {"driver": "codex", "config": {"homePath": "~/.codex-sub"}},
+    }}), encoding="utf-8")
+    sync.run_sync(env, profile="default", agents_override=["codex"], take_over=True, do_skills=False, do_mcp=False)
+    main_cx = home / ".codex" / "AGENTS.md"
+    sub_cx = home / ".codex-sub" / "AGENTS.md"
+    main_cx.write_text(main_cx.read_text(encoding="utf-8").replace("安全底線", "安全底線\n# codex-main-drift"), encoding="utf-8")
+    sub_cx.write_text("# pure user custom codex rules without omnikit block\n", encoding="utf-8")
+    legacy_ss = tmp_path / "legacy-skillshare.yaml"
+    legacy_ss.write_text("targets:\n  - name: rules-codex\n", encoding="utf-8")
+    with mock.patch.object(sync.profiles, "SKILLSHARE_CONFIG", legacy_ss):
+        sync.run_sync(env, agents_override=["codex"], do_skills=False, do_mcp=False, background=True)
+    assert "# codex-main-drift" in main_cx.read_text(encoding="utf-8")
+    assert sub_cx.read_text(encoding="utf-8") == "# pure user custom codex rules without omnikit block\n"
 
 
 def test_sy07_subprocess_timeout_and_missing_binary(tmp_path: Path) -> None:

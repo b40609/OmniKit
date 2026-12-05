@@ -73,7 +73,7 @@ SKILLSHARE_CONFIG = Path(os.environ.get("APPDATA", HOME)) / "skillshare" / "conf
 DEFAULT = "default"
 NAME = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 BEGIN, END = "<!-- omnikit:rules:begin -->", "<!-- omnikit:rules:end -->"
-BLOCK = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.S)
+BLOCK = re.compile(re.escape(BEGIN) + r".*?" + re.escape(END), re.DOTALL)
 HEADER = "<!-- 由 OmniKit 產生，不要手改："
 CANARY = "看不到 OmniKit 安全底線內容時，先告訴使用者跑 omnikit doctor（uv run engine/scripts/doctor.py）"
 CODEX_EXTRA = re.compile(r"(?m)^\s*- name: rules-codex\s*$")
@@ -541,7 +541,7 @@ def disconnect_block(path):
     if not path.exists() or not BLOCK.search(text(path)):
         return []
     rest = BLOCK.sub("", text(path), count=1)
-    rest = rest[1:] if rest.startswith("\n") else rest
+    rest = rest.removeprefix("\n")
     saved = path.with_name(path.name + ".pre-omnikit")
     if not rest.strip():
         if saved.exists():
@@ -590,7 +590,8 @@ def apply(data, state, paths=None, wanted=None, agents=None, take_over=False, sk
     done, notes = [], []
     if "claude-code" in agents:
         block = claude_block(data, state, name)
-        connect_claude(paths["claude-code"], block)
+        if paths.get("claude-code") is not None:
+            connect_claude(paths["claude-code"], block)
         for extra in claude_extra:
             connect_claude(extra, block)
         done.append(NAMES["claude-code"] + (f"（另外 {len(claude_extra)} 個設定目錄：{'、'.join(str(p.parent) for p in claude_extra)}）"
@@ -600,8 +601,10 @@ def apply(data, state, paths=None, wanted=None, agents=None, take_over=False, sk
             raise SystemExit(f"Codex 規則達 {len(content.encode('utf-8')):,} bytes，超過預設上限 {CODEX_MAX_FILE_BYTES:,} bytes")
         legacy = skillshare_config.exists() and CODEX_EXTRA.search(text(skillshare_config)) is not None
         connected_codex = []
-        for path, grab, old_copy in [(paths["codex"], take_over, legacy)] + [
-                (p, take_over or os.path.normcase(str(p)) in new_extra, False) for p in codex_extra]:
+        codex_targets = ([(paths["codex"], take_over, legacy)] if paths.get("codex") is not None else []) + [
+            (p, take_over or os.path.normcase(str(p)) in new_extra, False) for p in codex_extra
+        ]
+        for path, grab, old_copy in codex_targets:
             status, saved = connect_codex(path, content, grab, old_copy)
             if status == "skipped":
                 notes.append(f"{path} 的 OmniKit 區塊被拿掉了，沒有加回去；要接上請重跑 install.ps1")
@@ -609,7 +612,7 @@ def apply(data, state, paths=None, wanted=None, agents=None, take_over=False, sk
                 connected_codex.append(path)
             if saved:
                 notes.append(f"已備份原本的 Codex 規則：{saved}（原本的規則留在區塊外，照常生效）")
-        others = [str(p.parent) for p in connected_codex if p != paths["codex"]]
+        others = [str(p.parent) for p in connected_codex if p != paths.get("codex")]
         if connected_codex:
             done.append(NAMES["codex"] + (f"（另外 {len(others)} 個設定目錄：{'、'.join(others)}）" if others else ""))
     if "antigravity" in agents:
@@ -651,7 +654,7 @@ def tracked_profiles(repo):
     """repo 裡有進版本控制的 profile 名稱（維護者 commit 的）。不是 git repo 或沒有 git：回空集合。"""
     try:
         r = subprocess.run(["git", "-C", str(repo), "ls-files", "-z", "--", "data/profiles"],
-                           capture_output=True, timeout=30)
+                           capture_output=True, timeout=30, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return set()
     if r.returncode != 0:
