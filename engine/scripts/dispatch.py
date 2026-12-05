@@ -3671,14 +3671,15 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
     if not track_hint and len(text.encode("utf-8")) <= limit:
         return text
 
-    # 完整指令放不下時，恢復原說明文字並優先保留提示（若已落盤 brief_id，保底保留短版 --from-brief 指令絕不靜默遺失）。
+    # 完整指令放不下時，恢復原說明文字並優先保留提示（若已落盤 brief_id，優先保留傳入 runner 或 _runner() 絕對路徑之短指令）。
     rows = original
     if b.get("brief_id"):
         bid = b["brief_id"]
         verdict_tpl = "--verdict <pass|fail|partial|skipped>"
-        short_cmd = f"收尾 log：uv run engine/skills/omnikit-dispatch/scripts/run.py log --from-brief {bid} {verdict_tpl}"
-        if len(short_cmd.encode("utf-8")) > limit:
-            short_cmd = f"log --from-brief {bid} {verdict_tpl}"[:limit]
+        short_cmd = f"收尾 log：{runner} log --from-brief {bid} {verdict_tpl}"
+        if len(short_cmd.encode("utf-8")) > max(0, limit - 48):
+            abs_cmd = f"收尾 log：{_runner()} log --from-brief {bid} {verdict_tpl}"
+            short_cmd = abs_cmd if len(abs_cmd.encode("utf-8")) <= limit else f"log --from-brief {bid} {verdict_tpl}"[:limit]
         budget = max(0, limit - len(short_cmd.encode("utf-8")) - 1)
         body = render(keep - command_rows)
         if track_hint:
@@ -4036,7 +4037,7 @@ def main(argv=None):
                 # Claude Code 在 Windows 上用 Git Bash 跑狀態列指令；優先找 Git Bash，避開未裝發行版的 System32\bash.exe（WSL stub）
                 git_bash = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
                 bash = (str(git_bash) if git_bash.is_file() else shutil.which("bash")) if os.name == "nt" else None
-                r = subprocess.run([bash, "-c", args.then] if bash else args.then, shell=not bash, input=raw, capture_output=True, timeout=5, check=False)
+                r = subprocess.run([bash, "-c", args.then] if bash else args.then, shell=not bash, input=raw, capture_output=True, timeout=15, check=False)
                 sys.stdout.buffer.write(r.stdout)
             except Exception:  # noqa: BLE001, S110  狀態列任何錯誤都安靜結束
                 pass

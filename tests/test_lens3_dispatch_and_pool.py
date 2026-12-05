@@ -113,6 +113,13 @@ def test_d08_d11_brief_text_keeps_brief_id_and_statusline_safe(tmp_path: Path, m
     txt = dispatch.brief_text(b_tracked, runner=long_runner, limit=600)
     assert len(txt.encode("utf-8")) <= 600
     assert "--from-brief b20261204-120000-abcdef" in txt
+    assert dispatch._runner() in txt
+
+    # 當傳入之外部專案絕對路徑 runner 本身放得下時，保底分支必須原樣保留該 runner（修 R1-B2）
+    ext_runner = "uv run C:/external/tools/omnikit/run.py"
+    txt_ext = dispatch.brief_text(b_tracked, runner=ext_runner, limit=320)
+    assert len(txt_ext.encode("utf-8")) <= 320
+    assert f"{ext_runner} log --from-brief b20261204-120000-abcdef" in txt_ext
 
     # D-11：statusline --then 子行程異常或逾時均安靜回 0 不吐 Traceback
     monkeypatch.setattr(sys, "stdin", io.TextIOWrapper(io.BytesIO(b"{}"), encoding="utf-8"))
@@ -193,6 +200,10 @@ def test_p04_p06_p10_classify_priority_and_stale_quota() -> None:
     assert account_pool.classify_error("Build timed out after 429 ms on worker pool")["kind"] == "other"
     assert account_pool.classify_error("HTTP 401 Unauthorized")["kind"] == "auth_expired"
     assert account_pool.classify_error("429 Too Many Requests: rate limit exceeded")["kind"] == "rate_limit"
+    assert account_pool.classify_error('{"error":{"code":401,"message":"invalid credentials"}}')["kind"] == "auth_expired"
+    assert account_pool._extract_http_code('{"status":503}') == 503
+    assert account_pool.classify_error('{"code":429}')["kind"] == "rate_limit"
+    assert account_pool.classify_error('{"code":429,"message":"Resource exhausted"}')["kind"] == "quota_exhausted"
 
     # P-06：priority 策略過了 5 分鐘切換冷卻後立即切回第一順位，不受遲滯或無快照黏著鎖死
     t0 = datetime(2026, 12, 4, 6, 0, 0, tzinfo=UTC)

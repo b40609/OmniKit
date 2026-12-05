@@ -223,7 +223,7 @@ def _extract_retry_seconds(text):
 
 
 _HTTP_EXPLICIT_RE = re.compile(
-    r"\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s+code)?|code|error|err)\s*[:=#]?\s*(401|403|429|5\d\d)\b"
+    r"""\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s+code)?|code|error|err)["']?\s*[:=#]?\s*(401|403|429|5\d\d)\b"""
 )
 _HTTP_BARE_RE = re.compile(
     r"(?:(?P<prev>[a-z_]+)\s+)?(?<![#/\w.:-])\b(?P<code>401|403|429|5\d\d)\b(?![.\d%])(?:\s*(?P<next>[a-z_]+))?"
@@ -1598,7 +1598,8 @@ def burn_candidates(rows, mine, quotas, state_doc, *, within_hours=None, min_rem
             q = effective_agy_quota(acc, iid, home)
             buckets = list(((q or {}).get("buckets") or {}).keys()) or [None]
             for b in buckets:
-                if is_blocked(state_doc, iid, driver=drv, bucket=b or "default", now=now_dt)[0]:
+                check_buckets = (b, "gemini") if b in ("argon", "carbon") else (b or "default",)
+                if any(is_blocked(state_doc, iid, driver=drv, bucket=cb, now=now_dt)[0] for cb in check_buckets):
                     continue
                 st = _agy_bucket_status(q, b, now_dt) if b else None
                 ok = st and not st["stale"] and not st["weekly_reset_passed"]
