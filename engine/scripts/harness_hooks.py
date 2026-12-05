@@ -87,20 +87,21 @@ def record_tripwire(rule: str, session_id: str, agy: bool = False, env=None) -> 
 
 SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\||\n|`|\$\(")
 ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
-# 包在別的指令後面的 git：time、nice、nohup、exec、PowerShell 的 &、cmd /c、括號與大括號
+# 包在別的指令後面的 wrapper：time、nice、nohup、exec、PowerShell 的 &、call、start
 WRAPPERS = {"env", "command", "sudo", "time", "nice", "nohup", "exec", "&", "call", "start"}
-# 外殼把整串指令放在引號裡交給下一層：bash -c '…'、bash.exe -c '…'、"C:/Program Files/Git/bin/bash.exe" -c "…"、
-# bash -o pipefail -c '…'、pwsh -Command "…"、cmd /c "…"
-_SHELL_BIN = r"(?:(?:ba|z|da|k)?sh|cmd|pwsh|powershell)(?:\.exe)?"
-NESTED = re.compile(
-    r"(?i)(?:^|[\s(&;|])"
-    r"(?:\"(?:[^\"&;|]*[/\\])?" + _SHELL_BIN + r"\""
-    r"|'(?:[^'&;|]*[/\\])?" + _SHELL_BIN + r"'"
-    r"|(?:[^\s\"'&;|]*[/\\])?" + _SHELL_BIN + r")"
-    r"(?:\s+(?:[-+][A-Za-z]*o\s+\w+|-(?:ExecutionPolicy|ep|WindowStyle)\s+\w+|-{1,2}[\w-]+))*?"
-    r"\s+(?:-[A-Za-z]*c|/c|/k|-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?)"
-    r"\s+(\"(?:\\.|[^\"\\])*\"|'[^']*')"
-)
+_BASH_EXE_RE = re.compile(r"(?i)(?:ba|z|da|k)?sh(?:\.exe)?")
+_PS_EXE_RE = re.compile(r"(?i)(?:pwsh|powershell)(?:\.exe)?")
+_CMD_EXE_RE = re.compile(r"(?i)cmd(?:\.exe)?")
+_BASH_VALUE_LONG_FLAGS = {"--rcfile", "--init-file"}
+_PS_VALUE_FLAGS = {
+    "-executionpolicy", "-ep", "-windowstyle", "-w", "-inputformat", "-if",
+    "-outputformat", "-of", "-workingdirectory", "-wd", "-configurationname",
+    "-config", "-settingsfile", "-custompipename", "-version", "-v",
+}
+_PS_CMD_FLAG_RE = re.compile(r"(?i)^-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$")
+_PS_SKIP_FLAGS = {"-file", "-f", "-encodedcommand", "-ec", "-e", "-enc"}
+_CTRL_BLOCK_KEYWORDS = {"if", "elseif", "elif", "else", "try", "catch", "finally", "while", "until", "for", "foreach", "switch"}
+_CTRL_PREFIX_KEYWORDS = {"then", "else", "do", "if", "elif", "!"}
 # 在同一串指令裡先設好跳過變數：export HUSKY=0、$env:HUSKY="0"、set SKIP=ruff、GIT_CONFIG_KEY_0=core.hooksPath
 SKIP_VAR = re.compile(r"(?i)(?:\bexport\s+|\$env:|\bset\s+)(HUSKY|SKIP|PREK_SKIP|PRE_COMMIT_ALLOW_NO_CONFIG)\s*=\s*[\"']?([^\s\"';]*)")
 GIT_CONFIG_ENV = re.compile(r"(?i)\bGIT_CONFIG_(?:KEY_\d+|PARAMETERS)\s*=\s*[\"']?[^\"'\s]*core\.hookspath")
@@ -135,32 +136,52 @@ def _split_shell_segments(cmd: str) -> list[str]:
 def _split_shell_segments_ops(cmd: str) -> list[tuple[str, str]]:
     """同 _split_shell_segments，但每段附上緊接在後的分隔符（"|"、"|&"、"||"、"&&"、";"、"\\n"、"`"、"$("；最後一段為 ""），
     讓 pipe 假綠燈檢查分得出單一 |／|& 管線與 || 邏輯或。"""
-    segs: list[tuple[str, str]] = []
+    return [(s, op) for s, op, _, _ in _split_shell_segments_spans(cmd)]
+
+
+def _split_shell_segments_spans(cmd: str) -> list[tuple[str, str, int, int]]:
+    """同 _split_shell_segments_ops，並回傳每段在 cmd 中的 (start, end) 索引，供逐段精準解析巢狀外殼與 PowerShell { ... } script block。"""
+    segs: list[tuple[str, str, int, int]] = []
     buf: list[str] = []
+    buf_start: int | None = None
+    buf_end = 0
     i, n = 0, len(cmd)
     quote: str | None = None
 
+    def add(start_idx: int, text: str):
+        nonlocal buf_start, buf_end
+        if buf_start is None:
+            buf_start = start_idx
+        buf.append(text)
+        buf_end = start_idx + len(text)
+
     def flush(op: str = ""):
-        s = "".join(buf).strip()
-        if s:
-            segs.append((s, op))
+        nonlocal buf_start, buf_end
+        raw = "".join(buf)
+        s = raw.strip()
+        if s and buf_start is not None:
+            ltrim = len(raw) - len(raw.lstrip())
+            rtrim = len(raw) - len(raw.rstrip())
+            segs.append((s, op, buf_start + ltrim, buf_end - rtrim))
         buf.clear()
+        buf_start = None
+        buf_end = 0
 
     while i < n:
         ch = cmd[i]
         if quote == "'":
-            buf.append(ch)
+            add(i, ch)
             if ch == "'":
                 quote = None
             i += 1
             continue
         if quote == '"':
             if ch == "\\" and i + 1 < n and cmd[i + 1] in ('"', "\\", "$", "`"):
-                buf.append(cmd[i:i + 2])
+                add(i, cmd[i:i + 2])
                 i += 2
                 continue
             if ch == '"':
-                buf.append(ch)
+                add(i, ch)
                 quote = None
                 i += 1
                 continue
@@ -172,16 +193,16 @@ def _split_shell_segments_ops(cmd: str) -> list[tuple[str, str]]:
                 flush("`")
                 i += 1
                 continue
-            buf.append(ch)
+            add(i, ch)
             i += 1
             continue
         # 引號外
         if ch in ("'", '"'):
             quote = ch
-            buf.append(ch)
+            add(i, ch)
             i += 1
             continue
-        if ch == "#" and (not buf or buf[-1].isspace() or buf[-1] in ("(", "{")):
+        if ch == "#" and (not buf or buf[-1][-1].isspace() or buf[-1][-1] in ("(", "{")):
             # 行尾註解直到換行
             while i < n and cmd[i] != "\n":
                 i += 1
@@ -194,10 +215,263 @@ def _split_shell_segments_ops(cmd: str) -> list[tuple[str, str]]:
             flush(ch)
             i += 1
             continue
-        buf.append(ch)
+        add(i, ch)
         i += 1
     flush()
     return segs
+
+
+def _shell_tokens_meta(seg: str) -> list[tuple[str, bool, int]]:
+    """引號感知分詞並附 (token, 是否有引號, 在 seg 中的起始偏移)；引號外的 { 與 } 獨立輸出，供識別 PowerShell script block。"""
+    toks: list[tuple[str, bool, int]] = []
+    cur: list[str] = []
+    has_tok = False
+    quoted = False
+    tok_start = 0
+    i, n = 0, len(seg)
+    quote: str | None = None
+
+    def emit():
+        nonlocal has_tok, quoted
+        if has_tok:
+            toks.append(("".join(cur), quoted, tok_start))
+            cur.clear()
+            has_tok = False
+            quoted = False
+
+    while i < n:
+        ch = seg[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n and seg[i + 1] == '"':
+                cur.append('"')
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            else:
+                cur.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            if not has_tok:
+                tok_start = i
+            quote = ch
+            has_tok = True
+            quoted = True
+            i += 1
+            continue
+        if ch == "#" and not has_tok:
+            break
+        if ch.isspace() or ch in ("(", ")"):
+            emit()
+            i += 1
+            continue
+        if ch in ("{", "}"):
+            emit()
+            toks.append((ch, False, i))
+            i += 1
+            continue
+        if not has_tok:
+            tok_start = i
+        cur.append(ch)
+        has_tok = True
+        i += 1
+    emit()
+    return toks
+
+
+def _extract_balanced_braces(cmd: str, open_pos: int) -> tuple[str, int] | None:
+    """從 cmd[open_pos] == '{' 起掃描平衡大括號區塊（忽略單雙引號內的 { 與 } 及詞首 # 註解），回傳 (區塊內容, 閉括號索引)。"""
+    if open_pos < 0 or open_pos >= len(cmd) or cmd[open_pos] != "{":
+        return None
+    depth = 0
+    quote: str | None = None
+    i, n = open_pos, len(cmd)
+    while i < n:
+        ch = cmd[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < n and cmd[i + 1] == "'":
+                    i += 2  # PowerShell 單引號內的 '' 跳脫
+                    continue
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            if ch in ("`", "\\") and i + 1 < n and cmd[i + 1] in ('"', "`", "\\", "$"):
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            continue
+        if ch == "#" and (i == open_pos or cmd[i - 1].isspace() or cmd[i - 1] in ("{", "(")):
+            while i < n and cmd[i] != "\n":
+                i += 1
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return cmd[open_pos + 1:i], i
+        i += 1
+    return None
+
+
+def _strip_control_prefix_meta(meta: list[tuple[str, bool, int]]) -> list[tuple[str, bool, int]]:
+    """剝除控制結構語句前綴（如 PowerShell 的 `if ($true) { ... }`、`try { ... }`，或 Bash 的 `then`/`else`/`do`/`!`），
+    讓區塊內真正執行的主指令與巢狀外殼可被辨識，絕不觸及 echo／rg 等一般指令。"""
+    m = list(meta)
+    while m:
+        val, is_q, _ = m[0]
+        if not is_q and val == "{":
+            m.pop(0)
+            continue
+        low = val.lower()
+        if not is_q and low in _CTRL_BLOCK_KEYWORDS:
+            brace_i = next((idx for idx, (tv, tq, _) in enumerate(m[1:], start=1) if not tq and tv == "{"), None)
+            if brace_i is not None:
+                m = m[brace_i + 1:]
+                continue
+        if not is_q and low in _CTRL_PREFIX_KEYWORDS:
+            m.pop(0)
+            continue
+        break
+    return m
+
+
+def _extract_nested_shell(cmd: str, seg: str, seg_start: int) -> tuple[str, str, bool, int | None] | None:
+    """只針對單一已切段指令的真實主指令解析巢狀外殼（絕不掃描 printf／echo／rg 引號內的範例文字）。
+    回傳 (外殼家族 'bash'|'powershell'|'cmd', 內層命令字串, 是否以選項開啟 pipefail, script block 閉括號索引或 None)。"""
+    meta = _strip_control_prefix_meta(_shell_tokens_meta(seg))
+    while meta:
+        val, is_q, _ = meta[0]
+        if (not is_q and val == "{") or ENV_ASSIGN.fullmatch(val) or (not is_q and val.lower() in WRAPPERS):
+            meta.pop(0)
+        else:
+            break
+    if not meta:
+        return None
+    head = meta[0][0]
+    if head.startswith("&") and len(head) > 1:
+        head = head[1:]
+    sh_exe = _exe_name(head)
+
+    if _BASH_EXE_RE.fullmatch(sh_exe):
+        init_pf = False
+        saw_c = False
+        idx = 1
+        while idx < len(meta):
+            val, is_q, _ = meta[idx]
+            if not is_q and val == "--":
+                return ("bash", meta[idx + 1][0], init_pf, None) if (saw_c and idx + 1 < len(meta)) else None
+            if not is_q and val in _BASH_VALUE_LONG_FLAGS:
+                idx += 2
+                continue
+            if not is_q and re.fullmatch(r"[-+][A-Za-z]+", val):
+                has_o = "o" in val[1:]
+                has_c = val.startswith("-") and "c" in val[1:]
+                if has_o:
+                    if idx + 1 >= len(meta):
+                        return None
+                    if meta[idx + 1][0] == "pipefail":
+                        init_pf = val.startswith("-")
+                    idx += 2
+                else:
+                    idx += 1
+                if has_c:
+                    saw_c = True
+                continue
+            if not is_q and val.startswith("--"):
+                idx += 1
+                continue
+            return ("bash", val, init_pf, None) if saw_c else None
+        return None
+
+    if _PS_EXE_RE.fullmatch(sh_exe):
+        idx = 1
+        while idx < len(meta):
+            val, is_q, pos = meta[idx]
+            if not is_q and val == "{":
+                # PowerShell 允許省略 -Command 直接傳 script block：pwsh -NoProfile { ... }
+                blk = _extract_balanced_braces(cmd, seg_start + pos)
+                return ("powershell", blk[0], False, blk[1]) if blk else None
+            if is_q or not val.startswith("-"):
+                return None
+            low = val.lower()
+            if low in _PS_SKIP_FLAGS:
+                return None
+            if ":" in val:
+                flag_part, _, rest_part = val.partition(":")
+                flag_low = flag_part.lower()
+                if flag_low in _PS_SKIP_FLAGS:
+                    return None
+                if _PS_CMD_FLAG_RE.fullmatch(flag_part):
+                    if rest_part:
+                        return None if rest_part == "-" else ("powershell", rest_part, False, None)
+                    # -Command: <下一個參數>
+                elif flag_low in _PS_VALUE_FLAGS:
+                    idx += 1 if rest_part else 2
+                    continue
+                else:
+                    idx += 1
+                    continue
+            elif low in _PS_VALUE_FLAGS:
+                idx += 2
+                continue
+            elif not _PS_CMD_FLAG_RE.fullmatch(val):
+                idx += 1
+                continue
+            # 解析 -Command 後方的實際參數（支援 & { ... }、{ ... }、引號字串與裸命令）
+            idx += 1
+            if idx >= len(meta):
+                return None
+            if (not meta[idx][1] and meta[idx][0] == "&"
+                    and idx + 1 < len(meta) and not meta[idx + 1][1] and meta[idx + 1][0] == "{"):
+                idx += 1
+            nxt_val, nxt_q, nxt_pos = meta[idx]
+            if not nxt_q and nxt_val == "{":
+                blk = _extract_balanced_braces(cmd, seg_start + nxt_pos)
+                return ("powershell", blk[0], False, blk[1]) if blk else None
+            if not nxt_q and nxt_val == "-":
+                return None
+            if nxt_q and idx == len(meta) - 1:
+                return ("powershell", nxt_val, False, None)
+            if nxt_q:
+                return ("powershell", " ".join(v for v, _, _ in meta[idx:]), False, None)
+            return ("powershell", seg[nxt_pos:], False, None)
+        return None
+
+    if _CMD_EXE_RE.fullmatch(sh_exe):
+        idx = 1
+        while idx < len(meta):
+            val, is_q, _ = meta[idx]
+            if not is_q and val.lower() in ("/c", "/k"):
+                if idx + 1 >= len(meta):
+                    return None
+                nxt_val, nxt_q, nxt_pos = meta[idx + 1]
+                if nxt_q and idx + 1 == len(meta) - 1:
+                    return ("cmd", nxt_val, False, None)
+                return ("cmd", seg[nxt_pos:], False, None)
+            if not is_q and val.startswith("/"):
+                idx += 1
+                continue
+            return None
+        return None
+
+    return None
 
 
 def _shell_tokens(seg: str) -> list[str]:
@@ -341,11 +615,20 @@ def bypass_reason(cmd: str, _depth: int = 0):
     """git 指令有繞過 hook 的寫法就回傳原因，沒有就 None。"""
     cmd = cmd or ""
     if _depth < 3:
-        for m in NESTED.finditer(cmd):
-            inner = m.group(1)[1:-1]
-            why = bypass_reason(inner.replace('\\"', '"'), _depth + 1)
-            if why:
-                return why
+        spans = _split_shell_segments_spans(cmd)
+        idx = 0
+        while idx < len(spans):
+            seg, _, seg_start, _ = spans[idx]
+            nested = _extract_nested_shell(cmd, seg, seg_start)
+            if nested is not None:
+                _, inner, _, close_pos = nested
+                why = bypass_reason(inner, _depth + 1)
+                if why:
+                    return why
+                if close_pos is not None:
+                    while idx + 1 < len(spans) and spans[idx + 1][2] <= close_pos:
+                        idx += 1
+            idx += 1
     if GIT_CONFIG_ENV.search(cmd):
         return "用 GIT_CONFIG_KEY_n／GIT_CONFIG_PARAMETERS 換掉 core.hooksPath 會跳過 pre-commit 門禁"
     segments = list(_git_segments(cmd))
@@ -433,8 +716,6 @@ _TOOL_VALUE_FLAGS: dict[str, set[str]] = {
     "uvx": {"--from", "--with", "--with-editable", "--with-requirements", "-w", "-p", "--python", "--index-url"},
 }
 PIPESTATUS_RE = re.compile(r"\$\{?(?:PIPESTATUS|pipestatus)\b")
-_BASH_EXE_RE = re.compile(r"(?i)(?:ba|z|da|k)?sh(?:\.exe)?")
-_PS_EXE_RE = re.compile(r"(?i)(?:pwsh|powershell)(?:\.exe)?")
 _ABS_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|[/\\])")
 
 
@@ -643,68 +924,144 @@ def _subshell_parens(seg: str) -> tuple[int, int]:
     return leading, delta
 
 
+def _expandable_shell_text(seg: str) -> str:
+    """只保留 Bash 中會進行 $ 變數展開的文字：剝除單引號區段 '...' 與被反斜線跳脫的字元（如 \\$）。"""
+    out: list[str] = []
+    i, n = 0, len(seg)
+    quote: str | None = None
+    while i < n:
+        ch = seg[i]
+        if quote == "'":
+            if ch == "'":
+                quote = None
+                out.append(" ")  # 避免 $'...' 與後方字元黏合成假變數名
+            i += 1
+            continue
+        if quote == '"':
+            if ch == "\\" and i + 1 < n and seg[i + 1] in ("$", "`", '"', "\\", "\n"):
+                out.append(" ")
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "'":
+            quote = "'"
+            i += 1
+            continue
+        if ch == '"':
+            quote = '"'
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            out.append(" ")
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _checks_pipestatus_next(segs: list[tuple[str, str, int, int]], pipe_start: int, pipe_end: int) -> bool:
+    """只認緊鄰在管線後的單一下一段真正展開 $PIPESTATUS／${PIPESTATUS...}／$pipestatus。
+    中間先執行其他指令（如 `:`、`echo done`）、使用單引號或反斜線字面、或管線位於已閉合的子 shell (...) 內，皆不放行。"""
+    if pipe_end + 1 >= len(segs) or segs[pipe_end][1] not in (";", "\n", "&&", "||"):
+        return False
+    lead_open, _ = _subshell_parens(segs[pipe_start][0])
+    if lead_open > 0:
+        bal = lead_open
+        for k in range(pipe_start, pipe_end + 1):
+            kl, kd = _subshell_parens(segs[k][0])
+            bal += (0 if k == pipe_start else kl) + kd
+        if bal <= 0:
+            return False
+    return bool(PIPESTATUS_RE.search(_expandable_shell_text(segs[pipe_end + 1][0])))
+
+
+def _nested_runs_test(inner: str, _depth: int = 0) -> bool:
+    """檢查巢狀外殼內層是否包含直接執行的測試指令（供外層如 `pwsh -Command { pytest } | findstr` 判斷）。"""
+    if _depth > 2:
+        return False
+    for seg in _split_shell_segments(inner):
+        toks = [v for v, q, _ in _strip_control_prefix_meta(_shell_tokens_meta(seg)) if q or v not in ("{", "}")]
+        if _is_test_command(toks):
+            return True
+    return False
+
+
 def pipe_mask_reason(cmd: str, shell: str = "bash", _depth: int = 0, _init_pipefail: bool = False):
     """測試指令接 pipe 給 tail／grep／findstr…，沒開 pipefail 也沒看 PIPESTATUS，測試失敗會被回報成成功：回傳原因，否則 None。
-    shell="powershell" 只擋接原生過濾指令（見上方實測）；bash -c／pwsh -Command 這類巢狀外殼依目標外殼遞迴檢查。"""
+    shell="powershell" 只擋接原生過濾指令（見上方實測）；bash -c／pwsh -Command（含 { ... } script block）皆逐段由真實主指令遞迴檢查。"""
     cmd = cmd or ""
-    if _depth < 3:
-        for m in NESTED.finditer(cmd):
-            header = cmd[m.start():m.start(1)].lstrip(" \t\r\n(&;|")
-            hdr_toks = _shell_tokens(header)
-            sh_exe = _exe_name(hdr_toks[0]) if hdr_toks else ""
-            raw_inner = m.group(1)
-            inner = raw_inner[1:-1]
-            if raw_inner.startswith('"'):
-                inner = inner.replace('\\"', '"')
-            if _BASH_EXE_RE.fullmatch(sh_exe):
-                nested_pf = False
-                for a, b in pairwise(hdr_toks[1:]):
-                    if b == "pipefail" and re.fullmatch(r"[-+][A-Za-z]*o", a):
-                        nested_pf = a.startswith("-")
-                why = pipe_mask_reason(inner, "bash", _depth + 1, _init_pipefail=nested_pf)
-                if why:
-                    return why
-            elif _PS_EXE_RE.fullmatch(sh_exe):
-                why = pipe_mask_reason(inner, "powershell", _depth + 1)
-                if why:
-                    return why
-    segs = _split_shell_segments_ops(cmd)
+    segs = _split_shell_segments_spans(cmd)
     pf_stack = [_init_pipefail]
     i = 0
     while i < len(segs):
-        j = i
-        while j < len(segs) - 1 and segs[j][1] in ("|", "|&"):
-            j += 1
-        lead_open, _ = _subshell_parens(segs[i][0])
+        pipe_start = i
+        # 將單段或以 |／|& 串接的邏輯管線組成單元；PowerShell { ... } script block 跨越的碎片段落併入單一邏輯單元
+        units: list[tuple[list[str], bool, int, int, bool]] = []  # (toks, is_test, start_idx, end_idx, is_brace_block)
+        cur = i
+        while cur < len(segs):
+            seg_txt, _, seg_start, _ = segs[cur]
+            end_idx = cur
+            toks = [v for v, q, _ in _strip_control_prefix_meta(_shell_tokens_meta(seg_txt)) if q or v not in ("{", "}")]
+            is_test = False
+            is_brace_block = False
+            nested = _extract_nested_shell(cmd, seg_txt, seg_start) if _depth < 3 else None
+            if nested is not None and nested[0] in ("bash", "powershell"):
+                kind, inner, nested_pf, close_pos = nested
+                why = pipe_mask_reason(inner, kind, _depth + 1, _init_pipefail=nested_pf if kind == "bash" else False)
+                if why:
+                    return why
+                if close_pos is not None:
+                    is_brace_block = True
+                    while end_idx + 1 < len(segs) and segs[end_idx + 1][2] <= close_pos:
+                        end_idx += 1
+                is_test = _nested_runs_test(inner)
+            else:
+                is_test = _is_test_command(toks)
+            units.append((toks, is_test, cur, end_idx, is_brace_block))
+            if end_idx < len(segs) - 1 and segs[end_idx][1] in ("|", "|&"):
+                cur = end_idx + 1
+            else:
+                break
+        pipe_end = units[-1][3]
+        lead_open, _ = _subshell_parens(segs[pipe_start][0])
         for _ in range(lead_open):
             pf_stack.append(pf_stack[-1])
-        pipeline = [_shell_tokens(s) for s, _ in segs[i:j + 1]]
-        if len(pipeline) == 1:
-            toggle = _pipefail_toggle(pipeline[0])
-            if toggle is not None:
-                pf_stack[-1] = toggle
+        if len(units) == 1:
+            if not units[0][4]:
+                toggle = _pipefail_toggle(units[0][0])
+                if toggle is not None:
+                    pf_stack[-1] = toggle
         else:
-            test_at = next((k for k, toks in enumerate(pipeline[:-1]) if _is_test_command(toks)), None)
-            if test_at is not None and any(_is_masking_filter(toks, shell) for toks in pipeline[test_at + 1:]):
+            test_at = next((k for k, (_, is_t, _, _, _) in enumerate(units[:-1]) if is_t), None)
+            if test_at is not None and any(_is_masking_filter(toks, shell) for toks, _, _, _, _ in units[test_at + 1:]):
                 if shell == "powershell":
                     return ("測試指令接 pipe 給原生過濾指令（findstr、tail、grep…）時，PowerShell 的 $LASTEXITCODE 會變成過濾指令的 0，"
                             "測試失敗也回報成功")
-                after = "\n".join(s for s, _ in segs[j + 1:])
-                if not pf_stack[-1] and not PIPESTATUS_RE.search(after):
+                if not pf_stack[-1] and not _checks_pipestatus_next(segs, pipe_start, pipe_end):
                     return "測試指令接 pipe 給 tail／head／grep／tee 這類指令時，管線結束碼是最後一段的，測試失敗也會回報成功"
-        for k in range(i, j + 1):
-            k_lead, k_delta = _subshell_parens(segs[k][0])
-            net = (0 if k == i else k_lead) + k_delta
-            if net > 0:
-                for _ in range(net):
-                    pf_stack.append(pf_stack[-1])
-            elif net < 0:
-                for _ in range(-net):
-                    if len(pf_stack) > 1:
-                        pf_stack.pop()
-        if segs[j][1] == "$(":
+        for _, _, u_start, u_end, is_blk in units:
+            if is_blk:
+                continue  # script block 內部的括號屬 PowerShell 作用域，不影響外層 bash pf_stack
+            for k in range(u_start, u_end + 1):
+                k_lead, k_delta = _subshell_parens(segs[k][0])
+                net = (0 if k == pipe_start else k_lead) + k_delta
+                if net > 0:
+                    for _ in range(net):
+                        pf_stack.append(pf_stack[-1])
+                elif net < 0:
+                    for _ in range(-net):
+                        if len(pf_stack) > 1:
+                            pf_stack.pop()
+        if segs[pipe_end][1] == "$(":
             pf_stack.append(pf_stack[-1])
-        i = j + 1
+        i = pipe_end + 1
     return None
 
 

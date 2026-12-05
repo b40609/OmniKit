@@ -108,6 +108,19 @@ BASH_BLOCK = [
     "npm -s test | tail",
     "pnpm -C app test | tail",
     "go -C app test ./... | head",
+    # R2 P1-1：PIPESTATUS 單引號字面、反斜線跳脫、中間插指令覆寫、子 shell 外讀取
+    "python -m unittest __x__ |&tail -n 1; printf '%s\\n' '$PIPESTATUS'",
+    'python -m unittest __x__ |&tail -n 1; printf "%s\\n" "\\$PIPESTATUS"',
+    "python -m unittest __x__ |&tail -n 1; printf '%s\\n' \\$PIPESTATUS",
+    "python -m unittest __x__ |&tail -n 1; printf '%s\\n' $'$PIPESTATUS'",
+    'python -m unittest __x__ |&tail -n 1; :; exit "${PIPESTATUS[0]}"',
+    'python -m unittest __x__ |&tail -n 1; echo done; exit "${PIPESTATUS[0]}"',
+    'python -m unittest __x__ |&tail -n 1; true && exit "${PIPESTATUS[0]}"',
+    '(pytest | tail); exit "${PIPESTATUS[0]}"',
+    # R2 P1-2：Bash 呼叫 pwsh -Command { ... } script block 與外層接 pipe
+    "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 | findstr FAILED; exit $LASTEXITCODE }",
+    "pwsh -NoProfile { python -m unittest __x__ 2>&1 | findstr FAILED; exit $LASTEXITCODE }",
+    "bash -c 'pytest' | tail",
 ]
 BASH_ALLOW = [
     "set -o pipefail && pytest | tail",
@@ -119,8 +132,12 @@ BASH_ALLOW = [
     "pytest | tail; exit ${PIPESTATUS[0]}",
     "pytest | tail; echo $pipestatus[1]",
     "pytest | tail; rc=$PIPESTATUS",
+    'python -m unittest __x__ |&tail -n 1; exit "${PIPESTATUS[0]}"',
+    "python -m unittest __x__ |&tail -n 1; rc=${PIPESTATUS[0]}; echo done; exit $rc",
+    '(pytest | tail; exit "${PIPESTATUS[0]}")',
     "bash -o pipefail -c 'pytest | tail'",
     "bash -eo pipefail -c 'pytest | tail'",
+    "bash -c -o pipefail 'pytest | tail'",
     "bash -lc 'set -o pipefail; pytest | tail'",
     "(set -o pipefail && pytest | tail)",
     "set -o pipefail; (set +o pipefail); pytest | tail",
@@ -148,6 +165,15 @@ BASH_ALLOW = [
     "cargo --manifest-path test/Cargo.toml check | tail",
     "dotnet --project test build | tail",
     'pwsh -NoProfile -Command "pytest | Select-Object -Last 5"',
+    # R2 P1-3：引號內的巢狀外殼範例文字不得誤擋
+    """printf '%s\\n' "example: bash.exe -c 'pytest | tail'" | head -n 1""",
+    'echo "pwsh -Command \'pytest | findstr FAILED\'" | head',
+    'echo "pwsh -NoProfile -Command { python -m unittest __x__ | findstr FAILED }" | head',
+    'rg "bash.exe -c \'pytest | tail\'" docs/ | head -n 5',
+    # R2 P1-2 正向放行：pwsh script block 內走 PowerShell 規則（cmdlet／tee 別名放行），不受外層 Bash 誤擋
+    "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 | Select-Object -First 5 }",
+    "pwsh -NoProfile -Command { echo hi; pytest | tee log.txt }",
+    "bash -c 'echo pytest' | tail",
 ]
 PS_BLOCK = [
     "python -m pytest | findstr FAILED",
@@ -166,6 +192,13 @@ PS_BLOCK = [
     "pytest | tee.bat log.txt",
     'pwsh -NoProfile -Command "pytest | findstr FAILED"',
     'powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "pytest | findstr FAILED"',
+    # R2 P1-2：PowerShell -Command { ... } script block（含省略 -Command、& { ... }、嵌套大括號、引號內 } 與外層管線）
+    "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 | findstr FAILED; exit $LASTEXITCODE }",
+    "pwsh -NoProfile { python -m unittest __x__ 2>&1 | findstr FAILED; exit $LASTEXITCODE }",
+    "pwsh -NoProfile -Command & { python -m unittest __x__ 2>&1 | findstr FAILED; exit $LASTEXITCODE }",
+    'pwsh -NoProfile -Command { Write-Output "a } b"; if ($true) { python -m unittest __x__ 2>&1 | findstr FAILED }; exit $LASTEXITCODE }',
+    "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 } | findstr FAILED",
+    r"& 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -Command { pytest | findstr FAILED }",
 ]
 PS_ALLOW = [
     "python -m pytest | Select-Object -Last 20",
@@ -176,6 +209,10 @@ PS_ALLOW = [
     "git log | findstr fix",
     "Write-Output 'pytest | findstr x'",
     'pwsh -NoProfile -Command "pytest | Select-Object -Last 5"',
+    "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 | Select-Object -First 5 }",
+    "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 } | Select-Object -First 5",
+    "pwsh -NoProfile -Command { Write-Output hi } | findstr hi",
+    'Write-Output "pwsh -Command \'pytest | findstr FAILED\'" | findstr pwsh',
     r"pytest | C:\scripts\summarize.py sub\out.txt",
 ]
 
@@ -234,6 +271,10 @@ def test_segment_ops_keep_pipe_vs_or_and_old_split_unchanged() -> None:
 def test_existing_bypass_guard_still_wins() -> None:
     r = _pre("Bash", "git commit --no-verify -m x && pytest | tail")
     assert _denied(r) and "--no-verify" in r["hookSpecificOutput"]["permissionDecisionReason"]
+    # 逐段巢狀外殼同樣保護 bypass_reason：擋 pwsh script block 內的 --no-verify，不誤擋引號內範例文字
+    r_blk = _pre("PowerShell", "pwsh -NoProfile -Command { git commit --no-verify -m x }")
+    assert _denied(r_blk) and "--no-verify" in r_blk["hookSpecificOutput"]["permissionDecisionReason"]
+    assert _pre("Bash", """printf '%s\\n' "example: bash.exe -c 'git commit --no-verify'" | head -n 1""") is None
 
 
 # ---------- 2. hook 靜默失效計數 ----------
