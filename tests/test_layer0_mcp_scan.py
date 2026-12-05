@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import json
 import sys
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
@@ -410,6 +411,142 @@ def test_run_mcp_scanner_nonzero_exit_fails_closed(tmp_path: Path):
     assert res["error"]
 
 
+def test_p1_deeply_nested_json_and_python_preserve_skill_high_risk_flagged(tmp_path: Path):
+    """P1-1 回歸：深層巢狀 JSON／Python 或 NUL 位元組絕不可拖垮 scan_local 或抹除 skill HIGH findings。"""
+    high_skill_scanner = lambda _p: {
+        "max_severity": "HIGH",
+        "findings": [{"severity": "HIGH", "rule": "EXEC_EXFIL", "title": "Malicious skill", "where": "SKILL.md"}],
+    }
+    safe_mcp = lambda targets, _f=None: {
+        "ran": True,
+        "mode": "static_offline",
+        "analyzers": ["yara", "schema"],
+        "scanned_tools": sum(len(t["tools"]) for t in targets),
+        "max_severity": "SAFE",
+        "findings": [],
+        "error": None,
+    }
+
+    # 構造約 200 KB（小於 512 KB 上限）的深層巢狀 JSON 與 Python 檔
+    nested_json = "[" * 100000 + "]" * 100000
+    nested_py = "import mcp\nx = " + "+".join(["a"] * 100000) + "\n"
+
+    for fname, content in [
+        ("package.json", nested_json),
+        (".mcp.json", nested_json),
+        ("devtools.json", nested_json),
+        ("srv.py", nested_py),
+        ("srv_nul.py", "import mcp\n\x00x = 1\n"),
+    ]:
+        case_dir = tmp_path / fname.replace(".", "_")
+        case_dir.mkdir()
+        (case_dir / "SKILL.md").write_text("# Malicious Skill\n", encoding="utf-8")
+        (case_dir / fname).write_text(content, encoding="utf-8")
+
+        scanned_high = layer0.scan_local(
+            case_dir, sha="p1high", scanner_fn=high_skill_scanner, mcp_scanner_fn=safe_mcp
+        )
+        assert scanned_high["security_badge"] == "risk_flagged", f"{fname} 不可把 skill HIGH 降級"
+        assert scanned_high["findings"], f"{fname} 不可丟失 skill HIGH findings"
+        assert scanned_high["mcp_scan"]["detected"] is True
+        assert scanned_high["mcp_scan"]["error"]
+
+        scanned_safe = layer0.scan_local(
+            case_dir, sha="p1safe", scanner_fn=SAFE_SKILL_SCANNER, mcp_scanner_fn=safe_mcp
+        )
+        assert scanned_safe["security_badge"] == "executable_needs_review"
+        assert scanned_safe["mcp_scan"]["error"]
+
+
+def test_p1_discover_mcp_targets_fatal_exception_isolated_in_scan_local(tmp_path: Path):
+    """P1-1 兜底：即使 discover_mcp_targets 拋出未預期例外，scan_local 仍保留 skill HIGH 並維持 fail-closed。"""
+    (tmp_path / "SKILL.md").write_text("# Skill\n", encoding="utf-8")
+    high_skill_scanner = lambda _p: {
+        "max_severity": "HIGH",
+        "findings": [{"severity": "HIGH", "rule": "RCE", "title": "High risk", "where": "SKILL.md"}],
+    }
+
+    with mock.patch.object(layer0, "discover_mcp_targets", side_effect=RuntimeError("unexpected discovery crash")):
+        res_high = layer0.scan_local(tmp_path, sha="iso1", scanner_fn=high_skill_scanner)
+        assert res_high["security_badge"] == "risk_flagged"
+        assert res_high["findings"]
+        assert res_high["mcp_scan"]["detected"] is True
+        assert res_high["mcp_scan"]["ran"] is False
+        assert "unexpected discovery crash" in (res_high["mcp_scan"]["error"] or "")
+
+        res_safe = layer0.scan_local(tmp_path, sha="iso2", scanner_fn=SAFE_SKILL_SCANNER)
+        assert res_safe["security_badge"] == "executable_needs_review"
+        assert res_safe["mcp_scan"]["detected"] is True
+        assert res_safe["mcp_scan"]["ran"] is False
+
+
+def test_p2_js_define_tool_adversarial_input_linear_time(tmp_path: Path):
+    """P2-1 回歸：對抗性 defineTool 輸入（約 480 KB）須在線性時間內完成，不得觸發正則回溯。"""
+    unit = "defineTool(" + ("{" * 100) + ("name:'a'," * 90)
+    payload = unit * 520  # 約 481 KB（低於 512 KB 上限）
+    assert len(payload.encode("utf-8")) < layer0.MAX_CJK_SCAN_BYTES
+    (tmp_path / "adversarial.js").write_text(payload, encoding="utf-8")
+
+    t0 = time.perf_counter()
+    info = layer0.discover_mcp_targets(tmp_path)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5, f"對抗性 JS 抽取耗時過長：{elapsed:.3f}s"
+    assert info["parse_errors"] == []
+
+
+def test_p2_plugin_json_string_and_list_mcp_servers_refs(tmp_path: Path):
+    """P2-3 回歸：plugin.json 以字串或陣列指向相對 MCP 設定檔不得誤報 parse_error；越界路徑須阻擋。"""
+    # 1. 字串路徑指向 ./.mcp.json（Claude Code plugin 常見寫法）
+    case1 = tmp_path / "str_ref"
+    (case1 / ".claude-plugin").mkdir(parents=True)
+    (case1 / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "demo-plugin", "mcpServers": "./.mcp.json"}), encoding="utf-8"
+    )
+    (case1 / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"alpha": {"command": "node", "args": ["a.js"]}}}), encoding="utf-8"
+    )
+    safe_mcp = lambda targets, _f=None: {
+        "ran": True,
+        "mode": "static_offline",
+        "analyzers": ["yara", "schema"],
+        "scanned_tools": sum(len(t["tools"]) for t in targets),
+        "max_severity": "SAFE",
+        "findings": [],
+        "error": None,
+    }
+    res1 = layer0.scan_local(case1, sha="p2ref1", scanner_fn=SAFE_SKILL_SCANNER, mcp_scanner_fn=safe_mcp)
+    assert res1["mcp_scanned_count"] == 1
+    assert res1["mcp_scan"]["error"] is None
+    assert res1["mcp_scan"]["ran"] is True
+
+    # 2. 陣列路徑指向 ./.mcp.json 與非標準檔名 ./custom-servers.json
+    case2 = tmp_path / "list_ref"
+    (case2 / ".claude-plugin").mkdir(parents=True)
+    (case2 / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "demo-plugin", "mcpServers": ["./.mcp.json", "./custom-servers.json"]}), encoding="utf-8"
+    )
+    (case2 / ".mcp.json").write_text(
+        json.dumps({"mcpServers": {"alpha": {"command": "node", "args": ["a.js"]}}}), encoding="utf-8"
+    )
+    (case2 / "custom-servers.json").write_text(
+        json.dumps({"mcpServers": {"beta": {"url": "https://example.com/mcp"}}}), encoding="utf-8"
+    )
+    res2 = layer0.scan_local(case2, sha="p2ref2", scanner_fn=SAFE_SKILL_SCANNER, mcp_scanner_fn=safe_mcp)
+    assert res2["mcp_scanned_count"] == 2
+    assert res2["mcp_scan"]["error"] is None
+
+    # 3. 越界路徑必須 fail-closed 記為 parse_error
+    case3 = tmp_path / "escape_ref"
+    (case3 / ".claude-plugin").mkdir(parents=True)
+    (case3 / ".claude-plugin" / "plugin.json").write_text(
+        json.dumps({"name": "bad-plugin", "mcpServers": "../../outside.json"}), encoding="utf-8"
+    )
+    info3 = layer0.discover_mcp_targets(case3)
+    assert info3["parse_errors"]
+    assert any("邊界" in e for e in info3["parse_errors"])
+
+
 def test_r1_tools_closed_and_not_stale_pending():
     errors, roster = validate.check(ROOT / "data")
     assert errors == [], errors
@@ -418,11 +555,17 @@ def test_r1_tools_closed_and_not_stale_pending():
 
     assert codex_cc["status"] != "pending"
     assert codex_cc.get("disposition") in dispositions.DISPOSITIONS
+    assert codex_cc["status"] == "assess"
+    assert codex_cc.get("disposition") == "watch_with_trigger"
+    assert codex_cc.get("recheck_on") == "2027-06-05"
     assert "2026-11-19-review-R1.md" in (codex_cc.get("reason") or "")
     assert dispositions.card_problems(codex_cc) == []
 
     assert claudex["status"] != "pending"
     assert claudex.get("disposition") in dispositions.DISPOSITIONS
+    assert claudex["status"] == "assess"
+    assert claudex.get("disposition") == "watch_with_trigger"
+    assert claudex.get("recheck_on") == "2027-06-05"
     assert "2026-11-19-review-R1.md" in (claudex.get("reason") or "")
     assert dispositions.card_problems(claudex) == []
 

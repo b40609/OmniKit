@@ -120,14 +120,15 @@ MCP_PY_IMPORT_RE = re.compile(
 MCP_JS_IMPORT_RE = re.compile(
     r"(?:@modelcontextprotocol/(?:sdk|server|core)\b|McpServer\b|ListToolsRequestSchema\b|CallToolRequestSchema\b|define(?:Page)?Tool\s*\()"
 )
-MCP_JS_TOOL_RE = re.compile(
-    r"""(?:\.(?:tool|registerTool)\s*\(\s*['"`]([^'"`]+)['"`]\s*,\s*(?:['"`]([^'"`]{0,400})['"`]|\{[^}]{0,600}?description\s*:\s*['"`]([^'"`]{0,400})['"`]))""",
-    re.DOTALL,
+# 無巢狀量詞之 O(N) 線性定位與屬性抽取正則（避免對抗性 JS 觸發回溯 DoS）
+MCP_JS_TOOL_HEAD_RE = re.compile(
+    r"""\.(?:tool|registerTool)\s*\(\s*(['"`])([^'"`\r\n]{1,120})\1\s*,"""
 )
-MCP_JS_DEFINE_TOOL_RE = re.compile(
-    r"""define(?:Page)?Tool\s*\(.{0,120}?\{[^}]{0,800}?name\s*:\s*['"`]([^'"`]+)['"`][^}]{0,800}?description\s*:\s*['"`]([^'"`]{0,400})['"`]""",
-    re.DOTALL,
-)
+MCP_JS_DEFINE_HEAD_RE = re.compile(r"\bdefine(?:Page)?Tool\s*\(")
+MCP_JS_QUOTED_STR_RE = re.compile(r"""(['"`])([^'"`]{0,400})\1""", re.DOTALL)
+MCP_JS_PROP_NAME_RE = re.compile(r"""\bname\s*:\s*(['"`])([^'"`\r\n]{1,120})\1""")
+MCP_JS_PROP_DESC_RE = re.compile(r"""\bdescription\s*:\s*(['"`])([^'"`]{0,400})\1""", re.DOTALL)
+MCP_JS_WINDOW_CHARS = 900
 MCP_SCANNER_STRIP_ENV = (
     "MCP_SCANNER_API_KEY",
     "MCP_SCANNER_LLM_API_KEY",
@@ -517,9 +518,53 @@ def _safe_read_utf8(path, max_bytes=MAX_CJK_SCAN_BYTES):
         return None, f"無法以 UTF-8 讀取（{e}）"
 
 
-def _extract_mcp_config_target(path, posix, name_lower):
+def _resolve_plugin_mcp_refs(path, raw_refs, repo_root):
+    """解析 plugin.json 中字串或字串陣列形式的 mcpServers 路徑參照，防止逃逸 repo 根目錄。"""
+    refs = [raw_refs] if isinstance(raw_refs, str) else list(raw_refs)
+    extra_paths = []
+    errors = []
+    if repo_root is None:
+        return extra_paths, errors
+    root_resolved = Path(repo_root).resolve()
+    base_dirs = [path.parent]
+    if path.parent.name.lower() in (".claude-plugin", ".codex-plugin") and path.parent.parent != path.parent:
+        base_dirs.append(path.parent.parent)
+
+    for ref in refs:
+        if not isinstance(ref, str):
+            errors.append("mcpServers 陣列含非字串項目")
+            continue
+        ref_s = ref.strip()
+        if not ref_s:
+            continue
+        if Path(ref_s).is_absolute():
+            errors.append(f"mcpServers 路徑不可為絕對路徑：{ref_s}")
+            continue
+        matched = None
+        escaped = False
+        for base in base_dirs:
+            try:
+                cand = (base / ref_s).resolve()
+            except OSError:
+                continue
+            try:
+                cand.relative_to(root_resolved)
+            except ValueError:
+                escaped = True
+                continue
+            if cand.is_file():
+                matched = cand
+                break
+        if matched is not None:
+            extra_paths.append(matched)
+        elif escaped:
+            errors.append(f"mcpServers 路徑超出 repo 邊界：{ref_s}")
+    return extra_paths, errors
+
+
+def _extract_mcp_config_target(path, posix, name_lower, repo_root=None, extra_config_queue=None, force_mcp=False):
     """純唯讀解析 MCP 設定檔或預先產生的 tools/list 靜態 JSON（絕不執行任何設定內指令）。"""
-    is_explicit_config = name_lower in MCP_SERVER_CONFIG_NAMES or ("mcp" in name_lower and path.suffix.lower() == ".json")
+    is_explicit_config = force_mcp or name_lower in MCP_SERVER_CONFIG_NAMES or ("mcp" in name_lower and path.suffix.lower() == ".json")
     is_plugin = name_lower == "plugin.json"
     is_pkg_json = name_lower == "package.json"
     is_tools_candidate = "tools" in name_lower and path.suffix.lower() == ".json"
@@ -534,6 +579,8 @@ def _extract_mcp_config_target(path, posix, name_lower):
 
     try:
         doc = json.loads(text)
+    except (RecursionError, MemoryError) as e:
+        return {"path": posix, "kind": "mcp_config", "servers": [], "tools": [], "parse_error": f"JSON 解析失敗（{type(e).__name__}）：{str(e)[:200]}"}
     except ValueError as e:
         if is_explicit_config:
             return {"path": posix, "kind": "mcp_config", "servers": [], "tools": [], "parse_error": f"JSON 解析失敗：{e}"}
@@ -551,6 +598,14 @@ def _extract_mcp_config_target(path, posix, name_lower):
             servers_obj = doc[key]
             break
     if servers_obj is not None:
+        # Claude Code plugin.json 常見寫法："mcpServers": "./.mcp.json" 或 ["./.mcp.json", ...]
+        if is_plugin and isinstance(servers_obj, (str, list)):
+            extra_paths, ref_errors = _resolve_plugin_mcp_refs(path, servers_obj, repo_root)
+            if extra_config_queue is not None:
+                extra_config_queue.extend(extra_paths)
+            if ref_errors:
+                return {"path": posix, "kind": "mcp_config", "servers": [], "tools": [], "parse_error": "; ".join(ref_errors)}
+            return None
         if not isinstance(servers_obj, dict):
             return {"path": posix, "kind": "mcp_config", "servers": [], "tools": [], "parse_error": "mcpServers 欄位不是物件"}
         if not servers_obj:
@@ -644,13 +699,14 @@ def _extract_python_mcp_source(path, posix):
         return None
     try:
         tree = ast.parse(text, filename=posix)
-    except SyntaxError as e:
-        return {"path": posix, "kind": "mcp_source", "servers": [posix], "tools": [], "parse_error": f"Python AST 解析失敗：{e.msg}"}
+        nodes = list(ast.walk(tree))
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
+        return {"path": posix, "kind": "mcp_source", "servers": [posix], "tools": [], "parse_error": f"Python AST 解析失敗（{type(e).__name__}）：{str(e)[:200]}"}
 
     servers = []
     tools = []
     has_mcp_import = False
-    for node in ast.walk(tree):
+    for node in nodes:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name == "mcp" or alias.name.startswith("mcp.") or alias.name == "fastmcp":
@@ -728,24 +784,55 @@ def _extract_python_mcp_source(path, posix):
 
 
 def _extract_js_mcp_source(path, posix):
-    """純靜態文字抽取 JS/TS MCP server 原始碼中的工具定義（絕不執行）。"""
+    """純靜態 O(N) 線性抽取 JS/TS MCP server 原始碼中的工具定義（絕不執行、無巢狀量詞回溯）。"""
     text, read_err = _safe_read_utf8(path)
     if read_err is not None or not MCP_JS_IMPORT_RE.search(text):
         return None
 
     tools = []
     seen_names = set()
-    for m in MCP_JS_TOOL_RE.finditer(text):
-        tname = m.group(1).strip()
-        tdesc = (m.group(2) or m.group(3) or "").strip()
-        if tname and tname not in seen_names:
-            seen_names.add(tname)
-            tools.append({"name": tname, "description": tdesc, "inputSchema": {"type": "object", "properties": {}}})
-    for m in MCP_JS_DEFINE_TOOL_RE.finditer(text):
-        tname, tdesc = m.group(1).strip(), m.group(2).strip()
-        if tname and tname not in seen_names:
-            seen_names.add(tname)
-            tools.append({"name": tname, "description": tdesc, "inputSchema": {"type": "object", "properties": {}}})
+
+    # 1. .tool("name", "desc" | { description: "desc" }) 與 .registerTool(...)
+    for m in MCP_JS_TOOL_HEAD_RE.finditer(text):
+        tname = m.group(2).strip()
+        if not tname or tname in seen_names:
+            continue
+        window = text[m.end():m.end() + MCP_JS_WINDOW_CHARS].lstrip()
+        tdesc = ""
+        if window.startswith(("'", '"', "`")):
+            qm = MCP_JS_QUOTED_STR_RE.match(window)
+            if qm:
+                tdesc = qm.group(2).strip()
+        elif window.startswith("{"):
+            dm = MCP_JS_PROP_DESC_RE.search(window[:600])
+            if dm:
+                tdesc = dm.group(2).strip()
+        else:
+            continue
+        seen_names.add(tname)
+        tools.append({"name": tname, "description": tdesc, "inputSchema": {"type": "object", "properties": {}}})
+
+    # 2. defineTool(...) / definePageTool(...)：先定位呼叫開頭再切固定窗格線性解析
+    define_hits = list(MCP_JS_DEFINE_HEAD_RE.finditer(text))
+    for i, m in enumerate(define_hits):
+        next_start = define_hits[i + 1].start() if i + 1 < len(define_hits) else len(text)
+        window = text[m.end():min(m.end() + MCP_JS_WINDOW_CHARS, next_start)]
+        brace = window.find("{", 0, 120)
+        if brace == -1:
+            continue
+        body = window[brace + 1:]
+        nm = MCP_JS_PROP_NAME_RE.search(body)
+        if not nm:
+            continue
+        tname = nm.group(2).strip()
+        if not tname or tname in seen_names:
+            continue
+        dm = MCP_JS_PROP_DESC_RE.search(body[nm.end():])
+        if not dm:
+            continue
+        tdesc = dm.group(2).strip()
+        seen_names.add(tname)
+        tools.append({"name": tname, "description": tdesc, "inputSchema": {"type": "object", "properties": {}}})
 
     has_server_ctor = bool(re.search(r"\bnew\s+(?:McpServer|Server)\s*\(|ListToolsRequestSchema\b", text))
     if not tools and not has_server_ctor:
@@ -762,8 +849,18 @@ def _extract_js_mcp_source(path, posix):
 def discover_mcp_targets(folder):
     """純唯讀盤點目標目錄內的 MCP 設定檔、靜態 tools JSON 與 MCP server 原始碼，絕不執行外部程式碼。"""
     folder = Path(folder)
+    root_resolved = folder.resolve()
     targets = []
     parse_errors = []
+    scanned_paths = set()
+    extra_config_queue = []
+
+    def _record_target(target, posix):
+        if target is None:
+            return
+        targets.append(target)
+        if target.get("parse_error"):
+            parse_errors.append(f"{posix}: {target['parse_error']}")
 
     for path in sorted(folder.rglob("*")):
         if not path.is_file():
@@ -775,19 +872,70 @@ def discover_mcp_targets(folder):
         name_lower = path.name.lower()
         suffix_lower = path.suffix.lower()
 
-        target = None
-        if suffix_lower == ".json":
-            target = _extract_mcp_config_target(path, posix, name_lower)
-        elif suffix_lower == ".py":
-            target = _extract_python_mcp_source(path, posix)
-        elif suffix_lower in {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"}:
-            target = _extract_js_mcp_source(path, posix)
+        # 拒絕跟隨指向 repo 外的 symlink
+        if path.is_symlink():
+            try:
+                path.resolve().relative_to(root_resolved)
+            except (OSError, ValueError):
+                _record_target(
+                    {"path": posix, "kind": "mcp_config" if suffix_lower == ".json" else "mcp_source", "servers": [], "tools": [], "parse_error": "symlink 指向 repo 邊界外，拒絕讀取"},
+                    posix,
+                )
+                continue
 
-        if target is None:
+        target = None
+        try:
+            if suffix_lower == ".json":
+                target = _extract_mcp_config_target(
+                    path, posix, name_lower, repo_root=root_resolved, extra_config_queue=extra_config_queue
+                )
+            elif suffix_lower == ".py":
+                target = _extract_python_mcp_source(path, posix)
+            elif suffix_lower in {".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"}:
+                target = _extract_js_mcp_source(path, posix)
+        except (ValueError, SyntaxError, RecursionError, MemoryError, OSError) as e:
+            target = {
+                "path": posix,
+                "kind": "mcp_config" if suffix_lower == ".json" else "mcp_source",
+                "servers": [],
+                "tools": [],
+                "parse_error": f"靜態解析失敗（{type(e).__name__}）：{str(e)[:200]}",
+            }
+        except Exception as e:  # noqa: BLE001
+            target = {
+                "path": posix,
+                "kind": "mcp_config" if suffix_lower == ".json" else "mcp_source",
+                "servers": [],
+                "tools": [],
+                "parse_error": f"未預期靜態解析例外（{type(e).__name__}）：{str(e)[:200]}",
+            }
+
+        if target is not None:
+            scanned_paths.add(posix)
+            _record_target(target, posix)
+
+    # 補掃 plugin.json 指向的非標準檔名 MCP 設定檔（已限於 repo 內且去重）
+    for ref_path in extra_config_queue:
+        try:
+            ref_posix = ref_path.resolve().relative_to(root_resolved).as_posix()
+        except (OSError, ValueError):
             continue
-        targets.append(target)
-        if target.get("parse_error"):
-            parse_errors.append(f"{posix}: {target['parse_error']}")
+        if ref_posix in scanned_paths:
+            continue
+        scanned_paths.add(ref_posix)
+        try:
+            target = _extract_mcp_config_target(
+                ref_path, ref_posix, ref_path.name.lower(), repo_root=root_resolved, force_mcp=True
+            )
+        except Exception as e:  # noqa: BLE001
+            target = {
+                "path": ref_posix,
+                "kind": "mcp_config",
+                "servers": [],
+                "tools": [],
+                "parse_error": f"靜態解析失敗（{type(e).__name__}）：{str(e)[:200]}",
+            }
+        _record_target(target, ref_posix)
 
     server_count = sum(max(len(t.get("servers") or []), 1 if t.get("tools") else 0) for t in targets)
     tool_count = sum(len(t.get("tools") or []) for t in targets)
@@ -1157,9 +1305,21 @@ def scan_local(folder, sha="", scanner_fn=None, mcp_scanner_fn=None):
         skills.append({"path": rel_dir, **scanner(skill_dir)})
     findings = summarize(skills)
 
-    mcp_info = discover_mcp_targets(folder)
+    try:
+        mcp_info = discover_mcp_targets(folder)
+        mcp_discover_err = None
+    except Exception as e:  # noqa: BLE001
+        mcp_discover_err = f"MCP 目標盤點失敗（{type(e).__name__}）：{str(e)[:250]}"
+        mcp_info = {
+            "targets": [],
+            "server_count": 0,
+            "tool_count": 0,
+            "files": [],
+            "parse_errors": [mcp_discover_err],
+        }
+
     mcp_targets = mcp_info["targets"]
-    mcp_detected = bool(mcp_targets)
+    mcp_detected = bool(mcp_targets) or bool(mcp_discover_err)
     target_summaries = [
         {
             "path": t["path"],
@@ -1171,7 +1331,22 @@ def scan_local(folder, sha="", scanner_fn=None, mcp_scanner_fn=None):
         for t in mcp_targets[:MAX_INDICATORS_REPORTED]
     ]
 
-    if not mcp_detected:
+    if mcp_discover_err:
+        mcp_scan = {
+            "detected": True,
+            "servers_detected": 0,
+            "scanned_count": 0,
+            "tools_extracted": 0,
+            "files": [],
+            "targets": [],
+            "ran": False,
+            "mode": "static_offline",
+            "analyzers": ["yara", "schema"],
+            "max_severity": "UNKNOWN",
+            "findings": [],
+            "error": mcp_discover_err,
+        }
+    elif not mcp_detected:
         mcp_scan = {
             "detected": False,
             "servers_detected": 0,
