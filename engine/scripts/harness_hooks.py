@@ -1184,14 +1184,14 @@ _PIPESTATUS_REF_RE = re.compile(
     r"\$\{(PIPESTATUS|pipestatus)(?:\[([^\]]+)\])?\}"
     r"|\$(PIPESTATUS|pipestatus)(?:\[([^\]]+)\])?(?![\w])"
 )
-_ARITH_EXPR_RE = re.compile(r"\(\(([^)]*)\)\)")
-_ARITH_PIPESTATUS_RE = re.compile(r"\b(PIPESTATUS|pipestatus)\[([^\]]+)\]")
+_ARITH_EXPR_RE = re.compile(r"^\s*\(\((.+)\)\)\s*$")
+_ARITH_PIPESTATUS_RE = re.compile(r"^(PIPESTATUS|pipestatus)\[([^\]]+)\]$")
 _VAR_ASSIGN_RE = re.compile(
     r"^\s*(?:(?:local|declare|typeset|export|readonly)(?:\s+-[A-Za-z]+)*\s+)?([A-Za-z_][A-Za-z0-9_]*)="
 )
 _EXIT_CONSUME_CMDS = {"exit", "return"}
-_FAIL_CONSUME_CMDS = {"exit", "return", "false"}
-_TEST_CONSUME_CMDS = {"test", "[", "[[", "(("}
+_TEST_CONSUME_CMDS = {"test", "[", "[["}
+_ZERO_EQ_OPS = {"-eq", "=", "=="}
 
 
 def _index_matches(idx: str | None, test_at: int, *, one_based: bool) -> bool:
@@ -1205,79 +1205,239 @@ def _index_matches(idx: str | None, test_at: int, *, one_based: bool) -> bool:
     return False
 
 
-def _pipestatus_matches_index(exp: str, test_at: int) -> bool:
+def _pipestatus_matches_index(exp: str, test_at: int, *, allow_wildcard: bool = True) -> bool:
     """檢查可展開文字中的 PIPESTATUS（Bash 0-based）／pipestatus（zsh 1-based）是否指向測試段索引 test_at。
-    錯讀過濾指令（如 `test_at=0` 卻讀 `${PIPESTATUS[1]}`）或非算術式裸字面（如 `exit "PIPESTATUS[0]"`）回 False。"""
+    只接受明確變數展開（$...），非算術裸字面一律回 False。"""
     for m in _PIPESTATUS_REF_RE.finditer(exp):
         name = m.group(1) or m.group(3)
         idx = m.group(2) if m.group(1) else m.group(4)
+        if not allow_wildcard and idx is not None and idx.strip() in ("@", "*"):
+            continue
         if _index_matches(idx, test_at, one_based=(name == "pipestatus")):
             return True
-    for am in _ARITH_EXPR_RE.finditer(exp):
-        for m in _ARITH_PIPESTATUS_RE.finditer(am.group(1)):
-            if _index_matches(m.group(2), test_at, one_based=(m.group(1) == "pipestatus")):
-                return True
     return False
 
 
-def _seg_uses_var(exp: str, var: str) -> bool:
-    return bool(re.search(
-        rf"(?:\$\{{?{re.escape(var)}(?:[\[\}}:]|(?![\w]))|\(\([^)]*\b{re.escape(var)}\b)",
-        exp,
-    ))
+def _is_pipestatus_scalar_token(tok_exp: str, test_at: int) -> bool:
+    """單一 token 必須恰好展開對應測試端索引的 PIPESTATUS／pipestatus 單一純量值（不可為 [@] 或雜訊字面）。"""
+    s = tok_exp.strip().strip('"')
+    m = _PIPESTATUS_REF_RE.fullmatch(s)
+    if not m:
+        return False
+    name = m.group(1) or m.group(3)
+    idx = m.group(2) if m.group(1) else m.group(4)
+    if idx is not None and idx.strip() in ("@", "*"):
+        return False
+    return _index_matches(idx, test_at, one_based=(name == "pipestatus"))
 
 
-def _array_var_matches_index(exp: str, var: str, test_at: int, *, one_based: bool) -> bool:
-    """當整個 PIPESTATUS／pipestatus 陣列被存進陣列變數 `var` 時，檢查後續引用是否對準測試段索引 test_at。"""
+def _is_var_scalar_token(tok_exp: str, var: str, test_at: int, *, captured_array: bool, one_based: bool) -> bool:
+    """單一 token 必須恰好展開已擷取的純量變數 $var，或陣列變數對應測試端索引的 ${var[test_at]}。"""
+    s = tok_exp.strip().strip('"')
     v = re.escape(var)
-    ref_re = re.compile(rf"\$\{{{v}(?:\[([^\]]+)\])?\}}|\${v}(?:\[([^\]]+)\])?(?![\w])")
-    for m in ref_re.finditer(exp):
-        idx = m.group(1) if m.group(0).startswith("${") else m.group(2)
-        if _index_matches(idx, test_at, one_based=one_based):
-            return True
-    arith_re = re.compile(rf"\b{v}\[([^\]]+)\]")
-    for am in _ARITH_EXPR_RE.finditer(exp):
-        for m in arith_re.finditer(am.group(1)):
-            if _index_matches(m.group(1), test_at, one_based=one_based):
-                return True
+    m = re.fullmatch(rf"\$\{{{v}(?:\[([^\]]+)\])?\}}|\${v}(?:\[([^\]]+)\])?", s)
+    if not m:
+        return False
+    idx = m.group(1) if s.startswith("${") else m.group(2)
+    if captured_array:
+        if idx is not None and idx.strip() in ("@", "*"):
+            return False
+        return _index_matches(idx, test_at, one_based=one_based)
+    return idx is None
+
+
+def _is_arith_target_zero_check(exp: str, target_is_valid) -> bool:
+    """只認單一算術式 `(( target == 0 ))`、`(( 0 == target ))` 或 `(( ! target ))`；拒絕 >= 0、= 0、|| 1 等放水運算。"""
+    m = _ARITH_EXPR_RE.match(exp)
+    if not m:
+        return False
+    body = m.group(1).strip()
+    if body.startswith("!"):
+        return target_is_valid(body[1:].strip())
+    parts = body.split("==")
+    if len(parts) != 2:
+        return False
+    lhs, rhs = parts[0].strip(), parts[1].strip()
+    if lhs == "0":
+        return target_is_valid(rhs)
+    if rhs == "0":
+        return target_is_valid(lhs)
     return False
 
 
-def _seg_reassigned_var(exp: str, var: str) -> bool:
-    m = _VAR_ASSIGN_RE.match(exp)
-    return bool(m and m.group(1) == var)
+def _bash_exp_words(exp: str) -> list[str]:
+    """在空白切分已展開文字，保留完整 `${...}` 變數展開語法，去除群組 `{`/`}` 與尾端外層閉合 `)`。"""
+    words: list[str] = []
+    for raw in exp.split():
+        w = raw
+        while w.startswith("{") and not w.startswith("${"):
+            w = w[1:]
+        while w.endswith("}") and "${" not in w:
+            w = w[:-1]
+        while w.endswith(")") and "(" not in w:
+            w = w[:-1]
+        if w:
+            words.append(w)
+    return _strip_wrappers(words)
 
 
-def _seg_head_cmd(seg: str) -> str:
-    toks = _strip_wrappers(
-        [v for v, q, _ in _strip_control_prefix_meta(_shell_tokens_meta(seg)) if q or v not in ("{", "}")]
+def _is_strict_zero_check(seg: str, exp: str, test_at: int, *, var: str | None = None,
+                          captured_array: bool = False, one_based: bool = False) -> bool:
+    """嚴格白名單判定：只接受測試端狀態嚴格等於 0 的 `[ x -eq 0 ]`／`test x -eq 0`／`[[ x == 0 ]]`／`(( x == 0 ))`／`(( ! x ))`。"""
+    def _arith_target(term: str) -> bool:
+        t = term.strip()
+        if t.startswith("$"):
+            return (
+                _is_var_scalar_token(t, var, test_at, captured_array=captured_array, one_based=one_based)
+                if var is not None else _is_pipestatus_scalar_token(t, test_at)
+            )
+        if var is not None:
+            if captured_array:
+                am = re.fullmatch(rf"{re.escape(var)}\[([^\]]+)\]", t)
+                if not am:
+                    return False
+                idx = am.group(1).strip()
+                return idx not in ("@", "*") and _index_matches(idx, test_at, one_based=one_based)
+            return t == var
+        am = _ARITH_PIPESTATUS_RE.fullmatch(t)
+        if not am:
+            return False
+        idx = am.group(2).strip()
+        return idx not in ("@", "*") and _index_matches(idx, test_at, one_based=(am.group(1) == "pipestatus"))
+
+    if _is_arith_target_zero_check(exp, _arith_target):
+        return True
+
+    toks = _bash_exp_words(exp)
+    if not toks:
+        return False
+    if toks[0] == "[" and len(toks) == 5 and toks[-1] == "]":
+        args = toks[1:4]
+    elif toks[0] == "[[" and len(toks) == 5 and toks[-1] == "]]":
+        args = toks[1:4]
+    elif toks[0] == "test" and len(toks) == 4:
+        args = toks[1:4]
+    else:
+        return False
+    lhs, op, rhs = args
+    if op not in _ZERO_EQ_OPS:
+        return False
+    target_tok = rhs if lhs == "0" else (lhs if rhs == "0" else None)
+    if target_tok is None:
+        return False
+    return (
+        _is_var_scalar_token(target_tok, var, test_at, captured_array=captured_array, one_based=one_based)
+        if var is not None else _is_pipestatus_scalar_token(target_tok, test_at)
     )
-    return toks[0] if toks else ""
+
+
+def _seg_mutates_var(raw_seg: str, exp: str, var: str) -> bool:
+    """偵測任一種覆寫或清除純量／陣列元素變數的語法（var=、var[i]=、var+=、unset var、(( var=... ))、let、read）。"""
+    v = re.escape(var)
+    if re.match(
+        rf"^\s*(?:(?:local|declare|typeset|export|readonly)(?:\s+-[A-Za-z]+)*\s+)?{v}(?:\[[^\]]*\])?\+?=",
+        exp,
+    ):
+        return True
+    if re.search(rf"(?:^|\s)(?:unset|read)\b.*\b{v}\b", raw_seg):
+        return True
+    if re.search(rf"\(\([^)]*(?:\b{v}(?:\[[^\]]*\])?\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)|(?:\+\+|--)\s*{v}\b)", exp):
+        return True
+    return bool(re.match(rf"^\s*let\b.*\b{v}(?:\[[^\]]*\])?\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)", exp))
+
+
+def _seg_head_and_args(exp: str) -> list[str]:
+    return _bash_exp_words(exp)
+
+
+def _is_nonzero_literal_exit(toks: list[str]) -> bool:
+    return (
+        len(toks) == 2
+        and toks[0] in _EXIT_CONSUME_CMDS
+        and toks[1].isdigit()
+        and 1 <= int(toks[1]) <= 255
+    )
 
 
 def _test_preserves_failure(test_op: str, rest_segs: list[tuple[str, str, int, int]]) -> bool:
-    """條件判定段（test／[／[[／((）是否確實保留失敗結束碼：
+    """嚴格封閉式白名單檢查條件判定段（test／[／[[／((）是否確實保留非零失敗碼：
     - 位於末段：True。
-    - 接 `&&` 且其後皆為 `&&` 串接至末段（失敗時短路跳過）：True。
-    - 接 `||` 時，必須在失敗分支以 exit／return／false 收尾（`|| echo failed` 會把失敗碼洗成 0，回 False）。
-    - 接 `;`／換行時，須後續有明確 exit／return。"""
+    - 接 `&&` 且其後全程為 `&&` 串接至末段（失敗時短路回非 0）：True。
+    - 接 `||`：只認 (1) 單一 `|| exit <1..255>`／`|| return <1..255>`／`|| false`；
+      (2) 封閉群組 `|| { ...; exit <1..255>; }`（群組後無其他指令、無條件退出）；
+      (3) 封閉群組 `|| { rc=$?; ...; exit "$rc"; }`（群組首段立刻純賦值保存 `$?` 且未覆寫，末段無條件以 `$rc` 退出）。
+    - 其餘（如 `|| echo failed`、`|| { echo failed; exit $?; }`、`; echo done; exit`）一律 False。"""
     if not rest_segs:
         return True
-    if test_op == "&&" and all(op == "&&" for _, op, _, _ in rest_segs[:-1]):
-        # 若後續全為 && 串接，失敗時會一路短路回傳非 0
+    if test_op == "&&":
+        return all(op == "&&" for _, op, _, _ in rest_segs[:-1])
+    if test_op != "||":
+        return False
+
+    first_raw = rest_segs[0][0]
+    first_exp = _expandable_shell_text(first_raw)
+    first_toks = _seg_head_and_args(first_exp)
+    if len(rest_segs) == 1:
+        if first_raw.lstrip().startswith("("):
+            return False
+        return _is_nonzero_literal_exit(first_toks) or first_toks == ["false"]
+
+    # 多段必須全部封閉在單一 `{ ... }` 群組內，不可在 `}` 後再接其他指令
+    if not first_raw.lstrip().startswith("{") or not rest_segs[-1][0].rstrip().endswith("}"):
+        return False
+    depth = 0
+    for idx_g, (g_seg, _, _, _) in enumerate(rest_segs):
+        for tv, tq, _ in _shell_tokens_meta(g_seg):
+            if not tq and tv == "{":
+                depth += 1
+            elif not tq and tv == "}":
+                depth -= 1
+                if depth == 0 and idx_g < len(rest_segs) - 1:
+                    return False
+    if depth != 0:
+        return False
+
+    # 切段遇到 `; }` 會多出尾端純 `}` 空段；往回找最後一個有實際指令的有效段
+    eff_idx = len(rest_segs) - 1
+    while eff_idx >= 0 and not _seg_head_and_args(_expandable_shell_text(rest_segs[eff_idx][0])):
+        eff_idx -= 1
+    if eff_idx < 0:
+        return False
+    last_raw = rest_segs[eff_idx][0]
+    if last_raw.lstrip().startswith("("):
+        return False
+    if eff_idx > 0 and rest_segs[eff_idx - 1][1] not in (";", "\n"):
+        return False
+    last_exp = _expandable_shell_text(last_raw)
+    last_toks = _seg_head_and_args(last_exp)
+    if _is_nonzero_literal_exit(last_toks) or last_toks == ["false"]:
         return True
-    if test_op == "||":
-        if _seg_head_cmd(rest_segs[0][0]) in _EXIT_CONSUME_CMDS:
-            return True
-        if _seg_head_cmd(rest_segs[-1][0]) in _FAIL_CONSUME_CMDS:
-            return True
-    return any(_seg_head_cmd(s) in _EXIT_CONSUME_CMDS for s, _, _, _ in rest_segs)
+
+    # 封閉群組首段立刻純賦值保存 $?：|| { rc=$?; echo failed; exit "$rc"; }
+    first_inner = first_exp.lstrip()[1:]
+    m_rc = _VAR_ASSIGN_RE.match(first_inner)
+    if m_rc:
+        rc_rhs_words = first_inner[m_rc.end():].split()
+        if len(rc_rhs_words) == 1 and rc_rhs_words[0] in ("$?", "${?}"):
+            rc_var = m_rc.group(1)
+            for mid_seg, _, _, _ in rest_segs[1:eff_idx]:
+                if _seg_mutates_var(mid_seg, _expandable_shell_text(mid_seg), rc_var):
+                    return False
+            if (
+                len(last_toks) == 2
+                and last_toks[0] in _EXIT_CONSUME_CMDS
+                and _is_var_scalar_token(last_toks[1], rc_var, 0, captured_array=False, one_based=False)
+            ):
+                return True
+    return False
 
 
 def _checks_pipestatus_next(segs: list[tuple[str, str, int, int]], pipe_start: int, pipe_end: int, test_at: int) -> bool:
-    """只認緊鄰在管線後的單一下一段真正展開對應測試端索引的 $PIPESTATUS／${PIPESTATUS[test_at]}／$pipestatus[test_at+1]，
-    且確實透過 exit／return／test 傳遞或判定失敗碼（不放行只 echo、錯讀過濾指令索引、陣列擷取後取錯索引、
-    `|| echo` 洗成 0、或存變數後未傳遞）。"""
+    """嚴格窄白名單：只認緊鄰管線後的單一下一段真正展開對應測試端索引的 PIPESTATUS／pipestatus，
+    且透過以下三種可證明保留失敗碼的方式之一消費：
+    1. 直接 `exit`/`return` 帶該測試端純量索引（如 `exit "${PIPESTATUS[0]}"`）；
+    2. 嚴格等於 0 判定（`[ "${PIPESTATUS[0]}" -eq 0 ]`、`(( PIPESTATUS[0] == 0 ))`）配封閉後續；
+    3. 純賦值存進未覆寫變數（純量或陣列）後，無條件以對應變數做 `exit`/`return` 或嚴格等於 0 判定。"""
     if pipe_end + 1 >= len(segs) or segs[pipe_end][1] not in (";", "\n", "&&", "||"):
         return False
     lead_open, _ = _subshell_parens(segs[pipe_start][0])
@@ -1291,43 +1451,57 @@ def _checks_pipestatus_next(segs: list[tuple[str, str, int, int]], pipe_start: i
 
     nxt_seg, nxt_op, _, _ = segs[pipe_end + 1]
     exp = _expandable_shell_text(nxt_seg)
-    if not _pipestatus_matches_index(exp, test_at):
-        return False
 
-    head = _seg_head_cmd(nxt_seg)
-    if head in _EXIT_CONSUME_CMDS:
+    # 白名單 1：直接 exit / return 帶對應測試端純量索引（不可包在子 shell 內）
+    nxt_toks = _seg_head_and_args(exp)
+    if (
+        not nxt_seg.lstrip().startswith("(")
+        and len(nxt_toks) == 2
+        and nxt_toks[0] in _EXIT_CONSUME_CMDS
+        and _is_pipestatus_scalar_token(nxt_toks[1], test_at)
+    ):
         return True
-    if head in _TEST_CONSUME_CMDS or exp.lstrip().startswith(("((", "[[", "[ ")):
+
+    # 白名單 2：緊鄰段本身就是嚴格等於 0 判定
+    if _is_strict_zero_check(nxt_seg, exp, test_at):
         return _test_preserves_failure(nxt_op, segs[pipe_end + 2:])
 
-    # 變數賦值模式：rc=${PIPESTATUS[0]} 或 status=("${PIPESTATUS[@]}")
+    # 白名單 3：純賦值存進變數（純量 rc=${PIPESTATUS[0]} 或陣列 status=("${PIPESTATUS[@]}")，不可後黏其他指令）
     m_var = _VAR_ASSIGN_RE.match(exp)
-    if m_var:
-        var = m_var.group(1)
-        rhs = exp[m_var.end():]
-        captured_array = ("[@]" in rhs or "[*]" in rhs or rhs.lstrip().startswith("("))
-        captured_one_based = ("pipestatus" in rhs and "PIPESTATUS" not in rhs)
-        tail_segs = segs[pipe_end + 2:]
-        for idx_off, (t_seg, t_op, _, _) in enumerate(tail_segs):
-            t_exp = _expandable_shell_text(t_seg)
-            if _seg_reassigned_var(t_exp, var):
-                return False
-            uses_var = (
-                _array_var_matches_index(t_exp, var, test_at, one_based=captured_one_based)
-                if captured_array else _seg_uses_var(t_exp, var)
-            )
-            if not uses_var:
-                continue
-            t_head = _seg_head_cmd(t_seg)
-            if t_head in _EXIT_CONSUME_CMDS:
+    if not m_var:
+        return False
+    var = m_var.group(1)
+    rhs = exp[m_var.end():].strip()
+    captured_array = rhs.startswith("(")
+    if captured_array:
+        if not rhs.endswith(")") or not _pipestatus_matches_index(rhs, test_at):
+            return False
+    else:
+        rhs_words = rhs.split()
+        if len(rhs_words) != 1 or not _is_pipestatus_scalar_token(rhs_words[0], test_at):
+            return False
+    captured_one_based = ("pipestatus" in rhs and "PIPESTATUS" not in rhs)
+    tail_segs = segs[pipe_end + 2:]
+    prev_op = nxt_op
+    for idx_off, (t_seg, t_op, _, _) in enumerate(tail_segs):
+        t_exp = _expandable_shell_text(t_seg)
+        if _seg_mutates_var(t_seg, t_exp, var):
+            return False
+        unconditional = (prev_op in (";", "\n")) and not t_seg.lstrip().startswith("(")
+        if unconditional:
+            t_toks = _seg_head_and_args(t_exp)
+            if (
+                len(t_toks) == 2
+                and t_toks[0] in _EXIT_CONSUME_CMDS
+                and _is_var_scalar_token(t_toks[1], var, test_at, captured_array=captured_array, one_based=captured_one_based)
+            ):
                 return True
             if (
-                (t_head in _TEST_CONSUME_CMDS or t_exp.lstrip().startswith(("((", "[[", "[ ")))
+                _is_strict_zero_check(t_seg, t_exp, test_at, var=var, captured_array=captured_array, one_based=captured_one_based)
                 and _test_preserves_failure(t_op, tail_segs[idx_off + 1:])
             ):
                 return True
-        return False
-
+        prev_op = t_op
     return False
 
 
