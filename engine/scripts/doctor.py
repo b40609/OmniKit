@@ -1297,6 +1297,44 @@ def check_tripwire_stats(state: Path) -> list[dict]:
     return [row("自我迭代", "", "護欄絆線命中計數", OK, detail)]
 
 
+def check_hook_errors(state: Path, now: datetime | None = None) -> list[dict]:
+    """彙總 <狀態目錄>/harness/hook-errors.jsonl：harness_hooks／claim_check 例外時照樣 fail-open 回 0，但每次記一行。
+    近 30 天 0 次是 OK；有就 WARN，列各 hook 次數與最近一次的例外類型（純唯讀）。"""
+    item = "hook 靜默失效計數"
+    p = state / "harness" / "hook-errors.jsonl"
+    try:
+        if not p.is_file():
+            return [row("自我迭代", "", item, OK, "0 次（harness_hooks、claim_check 沒有吞掉的例外）")]
+        raw_text = p.read_text("utf-8", errors="replace")
+    except OSError as e:
+        return [row("自我迭代", "", item, WARN, f"無法讀取記錄檔 {p}（{type(e).__name__}: {e}）")]
+    cutoff = ((now or datetime.now(UTC)) - timedelta(days=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    counts: dict[str, int] = {}
+    total = 0
+    last: dict = {}
+    for line in raw_text.splitlines():
+        try:
+            d = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(d, dict):
+            continue
+        total += 1
+        if str(d.get("ts") or "") < cutoff:
+            continue
+        hook = str(d.get("hook") or "?")
+        counts[hook] = counts.get(hook, 0) + 1
+        if str(d.get("ts") or "") >= str(last.get("ts") or ""):
+            last = d
+    recent = sum(counts.values())
+    if not recent:
+        return [row("自我迭代", "", item, OK, f"近 30 天 0 次（累計 {total} 次）")]
+    per = "、".join(f"{k}={v}" for k, v in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
+    detail = (f"近 30 天 {recent} 次／累計 {total} 次（{per}）；最近一次 {last.get('hook', '?')} "
+              f"{last.get('exc_type', '?')}（{last.get('ts', '?')}）：{str(last.get('msg') or '')[:80]}；記錄檔 {p}")
+    return [row("自我迭代", "", item, WARN, detail)]
+
+
 def check_papercuts(state: Path) -> list[dict]:
     """彙總 ~/.omnikit/harness/papercuts-state.json 的真實翻車與回歸重開狀態（純唯讀）。"""
     import papercut
@@ -1656,6 +1694,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_repo_invariants(sync.resolve_real_repo(env.repo, env.state))
     rows += check_startup_token_audit(env, agents, claude_dirs, codex_dirs, environ)
     rows += check_tripwire_stats(env.state)
+    rows += check_hook_errors(env.state)
     rows += check_papercuts(env.state)
     rows += check_warroom(env.state, env=env, claude_dirs=claude_dirs)
     rows += check_mem_health(env, agents, claude_dirs, codex_dirs)
@@ -1988,6 +2027,22 @@ def selftest() -> int:
               and bloat_audit["status"] == WARN
               and "claudeAgent_gone_old" in bloat_audit["detail"]
               and "worktrees" in bloat_audit["detail"])
+
+        # hook 靜默失效計數：沒有記錄檔 OK；harness_hooks／claim_check 真的吞掉例外後判 WARN 並列各 hook 次數與最近例外類型
+        he_state = base / "hook-errors-state"
+        he_none = check_hook_errors(he_state)
+        he_env = {**os.environ, "OMNIKIT_STATE_DIR": str(he_state)}
+        he_env.pop("OMNIKIT_STATE", None)
+        he_env.pop("OMNIKIT_CLAIM_CHECK", None)
+        he_env.pop("OMNIKIT_HARNESS", None)
+        for script in ("harness_hooks.py", "claim_check.py"):
+            subprocess.run([sys.executable, str(Path(__file__).resolve().parent / script)], input=b"{broken",
+                           capture_output=True, env=he_env, timeout=60, check=False)
+        he_rows = check_hook_errors(he_state)
+        check("hook 靜默失效：無記錄 OK；harness_hooks 與 claim_check 吞掉例外後 doctor 判 WARN 並顯示各 hook 次數",
+              he_none[0]["status"] == OK and he_rows[0]["status"] == WARN
+              and "harness_hooks=1" in he_rows[0]["detail"] and "claim_check=1" in he_rows[0]["detail"]
+              and "JSONDecodeError" in he_rows[0]["detail"])
 
     failed = [n for n, ok in checks if not ok]
     for name, ok in checks:
