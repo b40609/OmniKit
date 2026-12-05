@@ -1311,11 +1311,11 @@ def _is_strict_zero_check(seg: str, exp: str, test_at: int, *, var: str | None =
     toks = _bash_exp_words(exp)
     if not toks:
         return False
-    if toks[0] == "[" and len(toks) == 5 and toks[-1] == "]":
-        args = toks[1:4]
-    elif toks[0] == "[[" and len(toks) == 5 and toks[-1] == "]]":
-        args = toks[1:4]
-    elif toks[0] == "test" and len(toks) == 4:
+    if (
+        (toks[0] == "[" and len(toks) == 5 and toks[-1] == "]")
+        or (toks[0] == "[[" and len(toks) == 5 and toks[-1] == "]]")
+        or (toks[0] == "test" and len(toks) == 4)
+    ):
         args = toks[1:4]
     else:
         return False
