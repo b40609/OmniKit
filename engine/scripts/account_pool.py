@@ -41,14 +41,11 @@ import math
 import os
 import re
 import shutil
-import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -225,16 +222,47 @@ def _extract_retry_seconds(text):
     return None
 
 
+_HTTP_EXPLICIT_RE = re.compile(
+    r"""\b(?:http(?:/\d(?:\.\d)?)?|status(?:\s+code)?|code|error|err)["']?\s*[:=#]?\s*(401|403|429|5\d\d)\b"""
+)
+_HTTP_BARE_RE = re.compile(
+    r"(?:(?P<prev>[a-z_]+)\s+)?(?<![#/\w.:-])\b(?P<code>401|403|429|5\d\d)\b(?![.\d%])(?:\s*(?P<next>[a-z_]+))?"
+)
+_NON_HTTP_PREV_WORDS = frozenset({
+    "line", "lines", "col", "column", "row", "char", "character", "offset", "pos", "position",
+    "port", "pid", "uid", "gid", "id", "step", "steps", "item", "items", "page", "pages",
+    "after", "in", "for", "within", "took", "elapsed", "total", "count", "max", "min", "limit",
+    "version", "pr", "issue", "build", "run",
+})
+_NON_HTTP_NEXT_UNITS = frozenset({
+    "ms", "msec", "msecs", "millisecond", "milliseconds", "us", "ns",
+    "s", "sec", "secs", "second", "seconds", "m", "min", "mins", "minute", "minutes",
+    "h", "hr", "hrs", "hour", "hours", "d", "day", "days",
+    "b", "kb", "mb", "gb", "tb", "byte", "bytes",
+    "token", "tokens", "char", "chars", "line", "lines", "item", "items",
+    "file", "files", "test", "tests", "passed", "failed", "skipped", "worker", "workers",
+})
+
+
+def _extract_http_code(low: str) -> int | None:
+    m_exp = _HTTP_EXPLICIT_RE.search(low)
+    if m_exp:
+        return int(m_exp.group(1))
+    for m in _HTTP_BARE_RE.finditer(low):
+        prev_w = m.group("prev")
+        next_w = m.group("next")
+        if prev_w in _NON_HTTP_PREV_WORDS or next_w in _NON_HTTP_NEXT_UNITS:
+            continue
+        return int(m.group("code"))
+    return None
+
+
 def classify_error(text, status_code=None, model=None, now=None):
     """把供應商／T3／CLI 的錯誤原文分類成正交狀態種類。回傳 dict，不含敏感資訊。"""
     now_dt = utc_now(now)
     raw = str(text or "")
     low = raw.lower()
-    code = int(status_code) if status_code is not None else None
-    if code is None:
-        m = re.search(r"\b(?:http|status|code|error)?\s*(401|403|429|5\d\d)\b", low)
-        if m:
-            code = int(m.group(1))
+    code = int(status_code) if status_code is not None else _extract_http_code(low)
     url = safe_https_url(raw)
     iso_m = ISO_TS.search(raw)
     retry_sec = _extract_retry_seconds(raw)
@@ -521,9 +549,13 @@ def record_ok(state, instance, *, driver=None, model=None, bucket=None, now=None
                 acc[k] = None
                 cleared.append(k)
         b = bucket or (bucket_of(driver, model) if (driver or model) else None)
-        if b and b in acc["cooldowns"]:
-            acc["cooldowns"].pop(b, None)
-            cleared.append(f"cooldown:{b}")
+        to_clear = [b] if b else []
+        if b and b != "default":
+            to_clear.append("default")
+        for ck in to_clear:
+            if ck in acc["cooldowns"]:
+                acc["cooldowns"].pop(ck, None)
+                cleared.append(f"cooldown:{ck}")
         m = norm_model(model)
         if m and m in acc["forbidden_models"]:
             acc["forbidden_models"].pop(m, None)
@@ -639,6 +671,8 @@ def load_dispatch_state(state, *, home=None, now=None):
             if any(type(p) not in (int, float) or not math.isfinite(p) or p <= 0 for p in pcts):
                 return False
         return True
+
+    import sqlite3
 
     try:
         with closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.5)) as conn:
@@ -1392,6 +1426,8 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
             h_rem = None  # 5 小時窗口已過，不算見底
         if w_reset and w_reset <= now_dt:
             w_rem = None
+        if q.get("status") == "stale" and w_reset is None:
+            w_rem = None  # 無重置時間之過期快照無法確認是否仍在同週視窗，不得永久鎖死為見底（修 P-10）
         h_out, w_out = h_rem is not None and h_rem <= 0, w_rem is not None and w_rem <= 0
         depleted = h_out or w_out
         depleted_why = None
@@ -1477,6 +1513,9 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
         elif cur_ok and within_cd:
             chosen = cur
             reason = f"防震盪冷卻中（距上次切換不到 {SWITCH_COOLDOWN_SEC // 60} 分鐘）：維持 {cur['instance']}"
+        elif strat == "priority":
+            # priority 策略明確要求依 profile 順位優先：已過 5 分鐘切換冷卻後直接切回最高順位 best，不受遲滯或無快照黏著鎖死（修 P-06）
+            pass
         elif cur_ok and best["w_rem"] is not None and cur["w_rem"] is not None:
             gap = best["w_rem"] - cur["w_rem"]
             earlier = (strat == "weekly-first" and best["w_reset_ts"] is not None and cur["w_reset_ts"] is not None
@@ -1547,9 +1586,9 @@ def burn_candidates(rows, mine, quotas, state_doc, *, within_hours=None, min_rem
         end = accounts.access_end(r)
         if end is not None and end <= now_dt:
             continue  # 訂閱已到期
-        if is_blocked(state_doc, iid, driver=drv, now=now_dt)[0]:
-            continue
         if drv in QUOTA_DRIVERS:
+            if is_blocked(state_doc, iid, driver=drv, now=now_dt)[0]:
+                continue
             q = qmap.get(iid) or {}
             fresh = q.get("status") == "ok"
             consider(drv, iid, "claude" if drv == "claudeAgent" else "codex", q.get("weekly_remaining_pct") if fresh else None,
@@ -1559,6 +1598,9 @@ def burn_candidates(rows, mine, quotas, state_doc, *, within_hours=None, min_rem
             q = effective_agy_quota(acc, iid, home)
             buckets = list(((q or {}).get("buckets") or {}).keys()) or [None]
             for b in buckets:
+                check_buckets = (b, "gemini") if b in ("argon", "carbon") else (b or "default",)
+                if any(is_blocked(state_doc, iid, driver=drv, bucket=cb, now=now_dt)[0] for cb in check_buckets):
+                    continue
                 st = _agy_bucket_status(q, b, now_dt) if b else None
                 ok = st and not st["stale"] and not st["weekly_reset_passed"]
                 consider(drv, iid, b, st["weekly_remaining_pct"] if ok else None,
@@ -2039,6 +2081,9 @@ def send_notification(alerts, mode="hook", *, env=None, runner=None, poster=None
         if poster is not None:
             ok = poster(url, payload)
             return {"sent": bool(ok), "mode": mode, "reason": None if ok else "webhook 推播失敗"}
+        import urllib.error
+        import urllib.request
+
         req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "User-Agent": "omnikit-pool"})
         try:
             with urllib.request.urlopen(req, timeout=10) as resp:

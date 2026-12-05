@@ -1945,14 +1945,20 @@ def effort_trial_stats(name, tr, projected, pol=None):
               and p.get("verdict") != "skipped" and p.get("class") == tr.get("class")
               and p.get("thinking") in (arm, base) and p.get("model_ok") is not None]
     tagged.sort(key=sample_order_key)
-    seen_work, unique, dropped = set(), [], dict.fromkeys((arm, base), 0)
+    seen_work, seen_raw, unique, dropped = set(), set(), [], dict.fromkeys((arm, base), 0)
     for p in tagged:
         wid = sample_work_key(p)
-        if wid and wid in seen_work:
-            dropped[p["thinking"]] += 1
-            continue
         if wid:
+            if wid in seen_work:
+                dropped[p["thinking"]] += 1
+                continue
             seen_work.add(wid)
+        else:
+            rkey = json.dumps(p, sort_keys=True, ensure_ascii=False, default=str)
+            if rkey in seen_raw:
+                dropped[p["thinking"]] += 1
+                continue
+            seen_raw.add(rkey)
         unique.append(p)
     reviews = linked_cross_reviews(projected, pol, exclude_trial=name)
 
@@ -2839,7 +2845,21 @@ def run_agy(pol, args, mine=None):
         custom_agent=getattr(args, "custom_agent", None),
     )
     t0 = time.monotonic()
-    r = subprocess.run(cmd, cwd=args.cwd, capture_output=True, timeout=args.timeout + 120)
+    try:
+        r = subprocess.run(cmd, cwd=args.cwd, capture_output=True, timeout=args.timeout + 120, check=False)
+    except subprocess.TimeoutExpired as exc:
+        raw_out = ((exc.stdout or b"") + (exc.stderr or b"")).decode("utf-8", "replace")
+        out = {"ok": False, "error": f"agy 執行逾時（超過 {args.timeout + 120} 秒）", "raw": raw_out[-2000:],
+               "model": model, "elapsed_seconds": round(time.monotonic() - t0), "exit_code": 124}
+        out.update(agy_marks(result))
+        out["headless_note"] = "這次走無頭模式，T3 看不到；偏好是 visible 的使用者，回報要寫明原因（T3 沒在跑、使用者同意）"
+        return out
+    except OSError as exc:
+        out = {"ok": False, "error": f"agy 啟動失敗：{exc}", "raw": "",
+               "model": model, "elapsed_seconds": round(time.monotonic() - t0), "exit_code": 127}
+        out.update(agy_marks(result))
+        out["headless_note"] = "這次走無頭模式，T3 看不到；偏好是 visible 的使用者，回報要寫明原因（T3 沒在跑、使用者同意）"
+        return out
     out = agy_result((r.stdout + r.stderr).decode("utf-8", "replace"))
     out.update({"model": model, "elapsed_seconds": round(time.monotonic() - t0), "exit_code": r.returncode})
     out.update(agy_marks(result))
@@ -3141,6 +3161,11 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
             "forced_by": reason_clean, "effective_work_id": eff_wid}
 
 
+def _trial_ts_sort_key(r):
+    dt = record_time(r)
+    return (1, dt.timestamp(), "") if dt is not None else (0, 0.0, str(r.get("ts") or ""))
+
+
 def brief_block_assignments(pol, mine, rows=(), pendings=(), work_id=None, *, project=None):
     """個人層 brief_trials 啟用的深化區塊配對試行：{名稱: {control: bool, why: str}}。
     同工作包沿用同一臂；無紀錄從注入臂（control=False）開始。"""
@@ -3149,7 +3174,7 @@ def brief_block_assignments(pol, mine, rows=(), pendings=(), work_id=None, *, pr
     for name, _tr in active_brief_trials(pol, mine).items():
         tagged = [r for r in list(rows) + list(pendings)
                   if isinstance(r, dict) and (r.get("trial") == name or r.get("brief_trial") == name)]
-        tagged.sort(key=lambda r: str(r.get("ts") or ""))
+        tagged.sort(key=_trial_ts_sort_key)
         prev = next((r for r in reversed(tagged) if work_key and sample_work_key(r) == work_key), None)
         if prev:
             ctrl = bool(prev.get("control") or prev.get("brief_control"))
@@ -3296,7 +3321,7 @@ def effort_assignments(pol, mine, rows=(), pendings=(), work_id=None, *, project
         arms = (tr["arm"], tr["baseline"])
         tagged = [r for r in list(rows) + list(pendings)
                   if isinstance(r, dict) and r.get("effort_trial") == name and r.get("thinking") in arms]
-        tagged.sort(key=lambda r: str(r.get("ts") or ""))
+        tagged.sort(key=_trial_ts_sort_key)
         prev = next((r for r in reversed(tagged) if work_key and sample_work_key(r) == work_key), None)
         if prev:
             out[name] = {"thinking": prev["thinking"], "why": f"同一個工作包 {work_id} 沿用上次的 {prev['thinking']}"}
@@ -3646,12 +3671,25 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
     if not track_hint and len(text.encode("utf-8")) <= limit:
         return text
 
-    # 完整指令放不下時，恢復原說明文字並優先保留提示。
-    if command_rows and not b.get("brief_id"):
+    # 完整指令放不下時，恢復原說明文字並優先保留提示（若已落盤 brief_id，優先保留傳入 runner 或 _runner() 絕對路徑之短指令）。
+    rows = original
+    if b.get("brief_id"):
+        bid = b["brief_id"]
+        verdict_tpl = "--verdict <pass|fail|partial|skipped>"
+        short_cmd = f"收尾 log：{runner} log --from-brief {bid} {verdict_tpl}"
+        if len(short_cmd.encode("utf-8")) > max(0, limit - 48):
+            abs_cmd = f"收尾 log：{_runner()} log --from-brief {bid} {verdict_tpl}"
+            short_cmd = abs_cmd if len(abs_cmd.encode("utf-8")) <= limit else f"log --from-brief {bid} {verdict_tpl}"[:limit]
+        budget = max(0, limit - len(short_cmd.encode("utf-8")) - 1)
+        body = render(keep - command_rows)
+        if track_hint:
+            body = "\n".join(filter(None, (track_hint, body)))
+        trimmed_body = body.encode("utf-8")[:budget].decode("utf-8", errors="ignore").rstrip()
+        return f"{trimmed_body}\n{short_cmd}" if trimmed_body else short_cmd.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+    if command_rows:
         reason = track_hint or "log 指令超出顯示上限。"
         retry = "要記錄主路由，請移除 --author-class 並加上 --track。" if r is not None and not is_review_target else "請用相同參數加上 --track。"
         track_hint = reason + retry
-    rows = original
     text = "\n".join(filter(None, (track_hint, render(keep - command_rows))))
     return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
@@ -3775,15 +3813,29 @@ def apply_pending(args, pending, pol=None, now=None):
     # 顯式改用 brief 印的備援（--class 等於 pending 的 backup.class）：備援的欄位與試行標記取代主路由的（PR #30 複審 P2）
     bk = pending.get("backup") if isinstance(pending.get("backup"), dict) else None
     if bk and explicit_cls and explicit_cls != pending.get("class") and explicit_cls == bk.get("class"):
-        pending = {**{k: v for k, v in pending.items() if k not in ("effort_trial", "trial")},
-                   **{k: bk[k] for k in ("class", "model", "thinking", "channel", "instance", "trial", "effort_trial")
-                      if isinstance(bk.get(k), str) and bk[k]}}
+        has_bk_trial = isinstance(bk.get("trial"), str) and bool(bk.get("trial"))
+        has_brief_trial = isinstance(pending.get("brief_trial"), str) and bool(pending.get("brief_trial"))
+        drop_keys = {"effort_trial", "trial", "control", "brief_control"} if has_bk_trial else (
+            {"effort_trial"} if has_brief_trial else {"effort_trial", "trial"}
+        )
+        merged = {**{k: v for k, v in pending.items() if k not in drop_keys},
+                  **{k: bk[k] for k in ("class", "model", "thinking", "channel", "instance", "trial", "effort_trial")
+                     if isinstance(bk.get(k), str) and bk[k]}}
+        if has_brief_trial and not has_bk_trial:
+            merged["trial"] = pending["brief_trial"]
+        pending = merged
     pending_cls = pending.get("class")
     driver_changed = False
-    if pol and explicit_cls and pending_cls and explicit_cls != pending_cls:
-        classes = pol.get("model_classes") or {}
-        if explicit_cls in classes and pending_cls in classes:
-            driver_changed = classes[explicit_cls].get("driver") != classes[pending_cls].get("driver")
+    classes = (pol or {}).get("model_classes") or {}
+    if (
+        pol
+        and explicit_cls
+        and pending_cls
+        and explicit_cls != pending_cls
+        and explicit_cls in classes
+        and pending_cls in classes
+    ):
+        driver_changed = classes[explicit_cls].get("driver") != classes[pending_cls].get("driver")
 
     if getattr(args, "task", None) is None and isinstance(pending.get("task"), str) and pending["task"]:
         args.task = pending["task"]
@@ -3793,7 +3845,13 @@ def apply_pending(args, pending, pol=None, now=None):
         args.cls = pending_cls
     if not driver_changed:
         if getattr(args, "thinking", None) is None and isinstance(pending.get("thinking"), str) and pending["thinking"]:
-            args.thinking = pending["thinking"]
+            cand_th = pending["thinking"]
+            eff_cls = getattr(args, "cls", None)
+            if eff_cls and eff_cls in classes and cand_th in THINKING:
+                max_th = classes[eff_cls].get("max_thinking", "max")
+                if max_th in THINKING and THINKING.index(cand_th) > THINKING.index(max_th):
+                    cand_th = max_th
+            args.thinking = cand_th
         if explicit_channel is None and isinstance(pending.get("channel"), str) and pending["channel"]:
             args.channel = pending["channel"]
         if explicit_inst is None and explicit_channel != "native" and isinstance(pending.get("instance"), str) and pending["instance"]:
@@ -3830,7 +3888,12 @@ def apply_pending(args, pending, pol=None, now=None):
             return args
         if started.tzinfo is None:
             started = started.replace(tzinfo=UTC)
-        args.duration_sec = max(0.0, round(((now or datetime.now(UTC)) - started).total_seconds(), 1))
+        cur_now = now or datetime.now(UTC)
+        if cur_now.tzinfo is None:
+            cur_now = cur_now.replace(tzinfo=UTC)
+        else:
+            cur_now = cur_now.astimezone(UTC)
+        args.duration_sec = max(0.0, round((cur_now - started).total_seconds(), 1))
     return args
 
 
@@ -3970,11 +4033,14 @@ def main(argv=None):
         except Exception:  # noqa: BLE001
             pass
         if args.then:
-            # Claude Code 在 Windows 上用 Git Bash 跑狀態列指令；優先找 Git Bash，避開未裝發行版的 System32\bash.exe（WSL stub）
-            git_bash = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
-            bash = (str(git_bash) if git_bash.is_file() else shutil.which("bash")) if os.name == "nt" else None
-            r = subprocess.run([bash, "-c", args.then] if bash else args.then, shell=not bash, input=raw, capture_output=True)
-            sys.stdout.buffer.write(r.stdout)
+            try:
+                # Claude Code 在 Windows 上用 Git Bash 跑狀態列指令；優先找 Git Bash，避開未裝發行版的 System32\bash.exe（WSL stub）
+                git_bash = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Git" / "bin" / "bash.exe"
+                bash = (str(git_bash) if git_bash.is_file() else shutil.which("bash")) if os.name == "nt" else None
+                r = subprocess.run([bash, "-c", args.then] if bash else args.then, shell=not bash, input=raw, capture_output=True, timeout=15, check=False)
+                sys.stdout.buffer.write(r.stdout)
+            except Exception:  # noqa: BLE001, S110  狀態列任何錯誤都安靜結束
+                pass
         elif snap and "seven_day" in snap:
             print(f"Claude 本週 {float(snap['seven_day'].get('used_percentage', 0)):.0f}%")
         return 0
