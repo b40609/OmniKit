@@ -45,12 +45,12 @@ from typing import Any
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import edition  # noqa: E402
+import edition
 import file_lock
-import homes  # noqa: E402
-import profiles  # noqa: E402
-import statedir  # noqa: E402
-from fsretry import retry  # noqa: E402
+import homes
+import profiles
+import statedir
+from fsretry import retry
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA_VERSION = 1
@@ -459,7 +459,23 @@ def _block_hash(path: Path) -> str | None:
     return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 
 
-def managed_rule_targets(home: Path | None = None, state: Path | None = None) -> list[tuple[str, str, Path]]:
+def extra_rule_key(agent: str, folder: Path, home: Path) -> str:
+    """回傳額外設定目錄受管規則區塊之穩定漂移追蹤鍵（家目錄下取相對路徑，跨槽取規範化雜湊）。"""
+    try:
+        rel = folder.resolve().relative_to(home.resolve()).as_posix()
+        if rel and rel != "." and not rel.startswith(".."):
+            return f"rule:{agent}:{rel}"
+    except (OSError, ValueError):
+        pass
+    norm = os.path.normcase(str(homes.canonical(folder)))
+    return f"rule:{agent}:@{hashlib.sha256(norm.encode('utf-8')).hexdigest()[:12]}"
+
+
+def managed_rule_targets(
+    home: Path | None = None,
+    state: Path | None = None,
+    environ: Any = None,
+) -> list[tuple[str, str, Path]]:
     h = home if home is not None else Path.home()
     s = state if state is not None else statedir.state_dir()
     cfg_p = s / "config.json"
@@ -477,6 +493,24 @@ def managed_rule_targets(home: Path | None = None, state: Path | None = None) ->
     if "antigravity" in agents and (h / ".gemini").is_dir():
         out.append(("rule:antigravity-shared", "Antigravity 共用規則區塊（~/.gemini/AGENTS.md）", h / ".gemini" / "AGENTS.md"))
         out.append(("rule:antigravity-personal", "Antigravity 個人規則區塊（~/.gemini/GEMINI.md）", h / ".gemini" / "GEMINI.md"))
+
+    found = homes.discover(h, environ)
+    seen_paths = {os.path.normcase(str(homes.canonical(p))) for _, _, p in out}
+    for f in found:
+        if not f.writable or not f.path.is_dir():
+            continue
+        if f.agent == "claude-code" and "claude-code" in agents:
+            target = f.path / "CLAUDE.md"
+            norm_t = os.path.normcase(str(homes.canonical(target)))
+            if norm_t not in seen_paths:
+                seen_paths.add(norm_t)
+                out.append((extra_rule_key("claude-code", f.path, h), f"Claude Code 額外規則區塊（{target}）", target))
+        elif f.agent == "codex" and "codex" in agents:
+            target = f.path / "AGENTS.md"
+            norm_t = os.path.normcase(str(homes.canonical(target)))
+            if norm_t not in seen_paths:
+                seen_paths.add(norm_t)
+                out.append((extra_rule_key("codex", f.path, h), f"Codex 額外規則區塊（{target}）", target))
     return out
 
 
@@ -486,6 +520,7 @@ def record_applied_snapshot(
     *,
     preserve_keys: set[str] | None = None,
     reset_adopted: bool = False,
+    environ: Any = None,
 ) -> dict[str, Any]:
     """記錄目前受管區塊與 profile 指紋至 applied.json；preserve_keys 內的目標保留舊指紋不覆蓋（供背景同步與保護外部手改用）。"""
     base = state if state is not None else statedir.state_dir()
@@ -494,7 +529,7 @@ def record_applied_snapshot(
     keep = preserve_keys or set()
     kdoc = load(base)
     files_map: dict[str, str] = {}
-    for key, _label, path in managed_rule_targets(home, base):
+    for key, _label, path in managed_rule_targets(home, base, environ=environ):
         if key in keep and key in prev_files:
             files_map[key] = prev_files[key]
             continue
@@ -520,7 +555,13 @@ def _is_snoozed(snoozed: Any, key: str, today_iso: str) -> bool:
     return isinstance(until, str) and bool(until) and until > today_iso
 
 
-def detect_drift(state: Path | None = None, home: Path | None = None, *, today: str | None = None) -> list[dict[str, Any]]:
+def detect_drift(
+    state: Path | None = None,
+    home: Path | None = None,
+    *,
+    today: str | None = None,
+    environ: Any = None,
+) -> list[dict[str, Any]]:
     """三方比對偵測外部手改漂移（背景 sync 遇有漂移的項目應略過覆寫）。"""
     base = state if state is not None else statedir.state_dir()
     h = home if home is not None else Path.home()
@@ -545,33 +586,37 @@ def detect_drift(state: Path | None = None, home: Path | None = None, *, today: 
 
     # 2. 檢查受管規則區塊是否與上次套用指紋不同
     recorded_files = app.get("files") or {}
-    for key, label, path in managed_rule_targets(h, base):
+    for key, label, path in managed_rule_targets(h, base, environ=environ):
         prev_hash = recorded_files.get(key)
         if not prev_hash:
             continue
         cur_hash = _block_hash(path)
-        if cur_hash is not None and cur_hash != prev_hash:
-            if not _is_snoozed(snoozed, key, today_iso):
-                detail = "受管區塊已被移除" if cur_hash == "MISSING_BLOCK" else "受管區塊內容被外部手動修改"
-                drifts.append({
-                    "id": key,
-                    "kind": "rule_block",
-                    "title": f"{label}：{detail}",
-                    "path": str(path),
-                    "observed": cur_hash,
-                    "expected": prev_hash,
-                })
+        if cur_hash is not None and cur_hash != prev_hash and not _is_snoozed(snoozed, key, today_iso):
+            detail = "受管區塊已被移除" if cur_hash == "MISSING_BLOCK" else "受管區塊內容被外部手動修改"
+            drifts.append({
+                "id": key,
+                "kind": "rule_block",
+                "title": f"{label}：{detail}",
+                "path": str(path),
+                "observed": cur_hash,
+                "expected": prev_hash,
+            })
     return drifts
 
 
-def drifted_rule_keys(state: Path | None = None, home: Path | None = None) -> set[str]:
+def drifted_rule_keys(
+    state: Path | None = None,
+    home: Path | None = None,
+    *,
+    environ: Any = None,
+) -> set[str]:
     """回傳目前所有被外部手改過、或使用者已按「採用外部修改 (adopted)」的規則目標 key（背景與一般前景同步皆不覆寫）。"""
     base = state if state is not None else statedir.state_dir()
     h = home if home is not None else Path.home()
     app = load_applied(base)
     recorded_files = app.get("files") or {}
     out: set[str] = {str(x) for x in (app.get("adopted") or []) if str(x).startswith("rule:")}
-    for key, _label, path in managed_rule_targets(h, base):
+    for key, _label, path in managed_rule_targets(h, base, environ=environ):
         prev_hash = recorded_files.get(key)
         if not prev_hash:
             continue
@@ -588,6 +633,7 @@ def resolve_drift(
     state: Path | None = None,
     home: Path | None = None,
     repo_root: Path = ROOT,
+    environ: Any = None,
 ) -> dict[str, Any]:
     """處理漂移橫幅三選一：adopt（採用現況並持續保護）／restore（僅還原該目標成面板設定）／snooze（暫緩 7 天）。"""
     base = state if state is not None else statedir.state_dir()
@@ -607,12 +653,12 @@ def resolve_drift(
             pfile_choice = profiles.chosen(base) or "default"
             if action == "adopt":
                 _patch_in_lock(base, active_profile=pfile_choice)
-                record_applied_snapshot(base, h, preserve_keys=drifted_rule_keys(base, h))
+                record_applied_snapshot(base, h, preserve_keys=drifted_rule_keys(base, h, environ=environ), environ=environ)
                 return {"ok": True, "id": drift_id, "action": "adopt", "active_profile": pfile_choice}
             kdoc = load(base)
             want_p = str(kdoc.get("active_profile") or "default")
             _patch_in_lock(base, active_profile=want_p)
-            if homes.is_real_home(h):
+            if homes.is_real_home(h) and environ is None:
                 profiles.apply(repo_root / "data", base, wanted=want_p)
             else:
                 # 隔離家目錄：規則只寫進 h；不帶 paths 會落到 profiles.RULES（真家目錄）與真環境找到的其他帳號
@@ -625,14 +671,14 @@ def resolve_drift(
                         "antigravity": h / ".gemini" / "GEMINI.md",
                     },
                     wanted=want_p,
-                    claude_extra=[d / "CLAUDE.md" for d in homes.extra("claude-code", h)],
-                    codex_extra=[d / "AGENTS.md" for d in homes.extra("codex", h)],
+                    claude_extra=[d / "CLAUDE.md" for d in homes.extra("claude-code", h, environ)],
+                    codex_extra=[d / "AGENTS.md" for d in homes.extra("codex", h, environ)],
                 )
-            record_applied_snapshot(base, h, preserve_keys=drifted_rule_keys(base, h))
+            record_applied_snapshot(base, h, preserve_keys=drifted_rule_keys(base, h, environ=environ), environ=environ)
             return {"ok": True, "id": drift_id, "action": "restore", "active_profile": want_p}
 
         if drift_id.startswith("rule:"):
-            targets = {k: p for k, _, p in managed_rule_targets(h, base)}
+            targets = {k: p for k, _, p in managed_rule_targets(h, base, environ=environ)}
             target_path = targets.get(drift_id)
             if action == "adopt":
                 if target_path:
@@ -646,7 +692,7 @@ def resolve_drift(
                 save_applied(base, app)
                 return {"ok": True, "id": drift_id, "action": "adopt"}
 
-            # restore：僅單獨還原指定的這一個 Agent 規則檔，不連坐改寫其他家的手改區塊（修盲審 P1-2）
+            # restore：僅單獨還原指定的這一個規則檔，不連坐改寫其他家或其他帳號目錄的手改區塊（修盲審 P1-2 與 SY-06）
             kdoc = load(base)
             want_p = str(kdoc.get("active_profile") or "default")
             agent_for_key = {
@@ -655,14 +701,22 @@ def resolve_drift(
                 "rule:antigravity-shared": "antigravity",
                 "rule:antigravity-personal": "antigravity",
             }.get(drift_id)
+            if not agent_for_key and target_path is not None:
+                if drift_id.startswith("rule:claude-code:"):
+                    agent_for_key = "claude-code"
+                elif drift_id.startswith("rule:codex:"):
+                    agent_for_key = "codex"
             if not agent_for_key:
                 raise ValueError(f"未知的規則目標：{drift_id}")
             paths = {
-                "claude-code": h / ".claude" / "CLAUDE.md",
-                "codex": h / ".codex" / "AGENTS.md",
+                "claude-code": target_path if (agent_for_key == "claude-code" and target_path is not None) else h / ".claude" / "CLAUDE.md",
+                "codex": target_path if (agent_for_key == "codex" and target_path is not None) else h / ".codex" / "AGENTS.md",
                 "antigravity": h / ".gemini" / "GEMINI.md",
             }
-            profiles.apply(repo_root / "data", base, paths=paths, wanted=want_p, agents=[agent_for_key], take_over=True)
+            profiles.apply(
+                repo_root / "data", base, paths=paths, wanted=want_p,
+                agents=[agent_for_key], take_over=True, claude_extra=[], codex_extra=[],
+            )
             app["adopted"] = [x for x in (app.get("adopted") or []) if x != drift_id]
             app.get("snoozed", {}).pop(drift_id, None)
             if target_path:
@@ -959,9 +1013,10 @@ def apply_tool_toggle(
                             f"再執行 `$env:CODEX_HOME='{xdir}'; codex login` 或 `CODEX_HOME={xdir} codex login` 重新登入）"
                         )
                     else:
+                        import tomllib
+
                         import codex_hooks
                         import sync
-                        import tomllib
 
                         cfg_p = xdir / "config.toml"
                         if not cfg_p.is_file():

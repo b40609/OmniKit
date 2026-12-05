@@ -54,6 +54,8 @@ SCRIPTS = list(dict.fromkeys(script for _, script, _ in HOOKS))
 # 這些事件的 hook 直接用直譯器跑（exec form，見 hook_python.py）；SessionStart 照舊走 uv run：
 # home_watch 要在直譯器被移除時還能跑起來，在背景重跑 sync 修好其他 hook
 DIRECT_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Stop", "SubagentStop"})
+# 不注入開局 additionalContext 之純背景目錄巡檢 hook 設為 async: true，免除開對話阻塞 ~500 ms
+ASYNC_HOOKS = frozenset({("SessionStart", WATCH)})
 STATUSLINE_SCRIPT = "dispatch.py"
 GRANT = "uv run engine/scripts/sync.py approvals --grant <名稱>"
 LATEST = "Claude 的權限規則、hook 與狀態列已是最新。"
@@ -140,17 +142,26 @@ def hook_entry(event: str, script: str, timeout: int, scripts_root: Path | None 
     否則照舊 `uv run --script`。exec_form=None 時看這台 claude 的版本（2.1.139 起支援）。"""
     sroot = scripts_root or (ROOT / "engine" / "scripts")
     path = sroot / script
+    is_async = (event, script) in ASYNC_HOOKS
     if event in DIRECT_EVENTS:
         if exec_form is None:
             exec_form = hook_python.claude_exec_ok()
         py = hook_python.python_for(path) if exec_form else None
         if py:
-            return hook_python.claude_entry(py, path.as_posix(), timeout)
-    return {"type": "command", "command": hook_command(script, scripts_root=scripts_root), "timeout": timeout}
+            ent = hook_python.claude_entry(py, path.as_posix(), timeout)
+            if is_async:
+                ent["async"] = True
+            return ent
+    ent: dict = {"type": "command", "command": hook_command(script, scripts_root=scripts_root), "timeout": timeout}
+    if is_async:
+        ent["async"] = True
+    return ent
 
 
 def same_hook(a: dict, b: dict) -> bool:
-    return a.get("command") == b.get("command") and (a.get("args") or None) == (b.get("args") or None)
+    return (a.get("command") == b.get("command")
+            and (a.get("args") or None) == (b.get("args") or None)
+            and bool(a.get("async")) == bool(b.get("async")))
 
 
 def nudge_command() -> str:
@@ -230,6 +241,10 @@ def add_hook(settings: dict, event: str, script: str, timeout: int, scripts_root
             h["args"] = list(want["args"])
         else:
             h.pop("args", None)
+        if want.get("async"):
+            h["async"] = True
+        else:
+            h.pop("async", None)
     if not ours:
         group = {"hooks": [dict(want)]}
         if MATCHERS.get((event, script)):
