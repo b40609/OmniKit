@@ -27,6 +27,7 @@ App 下次自己啟動時仍會用新版重寫，兩者不衝突。
 from __future__ import annotations
 
 import functools
+import itertools
 import json
 import os
 import re
@@ -38,10 +39,12 @@ from pathlib import Path
 
 PACKAGE = "OpenAI.Codex"
 NAME_PAT = r"OpenAI\.Codex_(?P<ver>\d+(?:\.\d+){1,3})_(?:x64|arm64|x86|neutral)__[0-9a-z]{13}"
-# 完整安裝路徑：（磁碟代號）、同一種分隔符串起的各層、最後一層是套件資料夾名，後面緊接分隔符、引號、清單分隔或結尾。
+# 完整安裝路徑：（磁碟代號）、同一種分隔符串起的各層、最後一層是套件資料夾名，後面緊接分隔符、引號、; 清單分隔或行尾。
 # 不含磁碟代號的 POSIX 絕對路徑也認，讓 Linux CI 的自測（暫存目錄在 /tmp）走同一套邏輯。
+# 空白不算結尾（「OpenAI.Codex_… Portable」這類資料夾不是安裝路徑）；另見 _is_stale 的整段路徑存在檢查。
 PATH_RE = re.compile(r"(?P<prefix>(?:[A-Za-z]:)?(?P<sep>\\\\|\\|/)(?:[^\\/\"';\r\n]+(?P=sep))*?)(?P<name>" + NAME_PAT
-                     + r")(?=[\\/\"';,\]\s]|$)", re.IGNORECASE)
+                     + r")(?=[\\/\"';\r\n]|$)", re.IGNORECASE)
+TOKEN_END_RE = re.compile(r"[\"';\r\n]")
 NAME_RE = re.compile(NAME_PAT, re.IGNORECASE)
 BACKUP_TAG = ".bak-codexapp-"
 HOOK_TIMEOUT = 4  # SessionStart 裡查 Appx 最多等幾秒（t3_watch 整支要在 hook 的 30 秒內）
@@ -64,30 +67,61 @@ VERSION_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.+-]+")
 SEMVER_RE = re.compile(r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?")
 
 
+def _cmp(a, b) -> int:
+    return (a > b) - (a < b)
+
+
+def _ident_key(x: str):
+    """Rust semver 的 prerelease／build 識別字排序：純數字照數值（同值時字串較長＝前導零多的較大）、
+    純數字小於非純數字、其他照 ASCII。"""
+    return (0, int(x), len(x), "") if x.isdigit() else (1, 0, 0, x)
+
+
+def _dotted(s: str):
+    return tuple(_ident_key(x) for x in s.split("."))  # tuple 比較：前綴相同時較短的較小
+
+
 def _semver(v: str):
     m = SEMVER_RE.fullmatch(v)
     if not m:
         return None
-    pre = tuple((0, int(x), "") if x.isdigit() else (1, 0, x) for x in m.group(4).split(".")) if m.group(4) else None
-    return (int(m.group(1)), int(m.group(2)), int(m.group(3))), pre, m.group(5) or ""
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))), m.group(4) or "", m.group(5) or ""
 
 
 def compare_plugin_versions(left: str, right: str) -> int:
+    """照 Rust semver::Version 的 Ord：major.minor.patch → prerelease（沒有的較大）→ build metadata（沒有的較小）。
+    任一邊不是 semver 就照字串比（同 Codex 的 compare_plugin_versions）。"""
     a, b = _semver(left), _semver(right)
     if a is None or b is None:
-        return (left > right) - (left < right)
+        return _cmp(left, right)
     if a[0] != b[0]:
-        return (a[0] > b[0]) - (a[0] < b[0])
-    if a[1] != b[1]:  # 沒有 prerelease 的比有的大
-        if a[1] is None or b[1] is None:
-            return 1 if a[1] is None else -1
-        return (a[1] > b[1]) - (a[1] < b[1])
-    return (a[2] > b[2]) - (a[2] < b[2])
+        return _cmp(a[0], b[0])
+    if a[1] != b[1]:
+        if not a[1] or not b[1]:
+            return 1 if not a[1] else -1
+        return _cmp(_dotted(a[1]), _dotted(b[1]))
+    if a[2] != b[2]:
+        if not a[2] or not b[2]:
+            return -1 if not a[2] else 1
+        return _cmp(_dotted(a[2]), _dotted(b[2]))
+    return 0
+
+
+def _plain_dir(e: os.DirEntry) -> bool:
+    """Codex 用 entry.file_type().is_dir()（不跟隨連結）：symlink、junction 等 reparse point 都不算版本目錄。"""
+    try:
+        if not e.is_dir(follow_symlinks=False) or e.is_symlink():
+            return False
+        attrs = getattr(e.stat(follow_symlinks=False), "st_file_attributes", 0)
+        return not attrs & 0x400  # FILE_ATTRIBUTE_REPARSE_POINT
+    except OSError:
+        return False
 
 
 def active_plugin_version(base: Path) -> str | None:
     try:
-        names = [e.name for e in base.iterdir() if e.is_dir()]
+        with os.scandir(base) as it:
+            names = [e.name for e in it if _plain_dir(e)]
     except OSError:
         return None
     names = [n for n in names if n not in (".", "..") and VERSION_SEGMENT_RE.fullmatch(n)]
@@ -99,7 +133,8 @@ def active_plugin_version(base: Path) -> str | None:
 
 
 def enabled_plugins(cfg: Path) -> set[str]:
-    """config.toml 裡 enabled = true 的 plugin（"<plugin>@<發行者>"）。讀不到或格式壞掉就當沒有。"""
+    """config.toml 裡啟用中的 plugin（"<plugin>@<發行者>"）。Codex 對具名 plugin 的 enabled 預設為 true，
+    所以只有明寫 enabled = false 的才算停用。讀不到或格式壞掉就當沒有。"""
     try:
         doc = tomllib.loads(cfg.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -107,7 +142,7 @@ def enabled_plugins(cfg: Path) -> set[str]:
     plugins = doc.get("plugins") if isinstance(doc, dict) else None
     if not isinstance(plugins, dict):
         return set()
-    return {k for k, v in plugins.items() if isinstance(v, dict) and v.get("enabled") is True}
+    return {k for k, v in plugins.items() if isinstance(v, dict) and v.get("enabled", True) is not False}
 
 
 def target_files(dirs: list[Path]) -> list[Path]:
@@ -145,15 +180,29 @@ def _real(prefix: str, sep: str, name: str) -> Path:
     return Path(prefix.replace(sep, "\\") + name) if os.name == "nt" else Path(prefix.replace(sep, "/") + name)
 
 
+def _is_stale(m: re.Match, is_dir=Path.is_dir) -> bool:
+    """這一處比對是不是過期的安裝路徑：安裝資料夾不存在，而且從這裡到字串／清單項目結尾的整段路徑也不存在
+    （整段路徑存在＝它其實是別的有效路徑，例如資料夾名剛好以套件名開頭，絕不能改）。"""
+    if is_dir(_real(m.group("prefix"), m.group("sep"), m.group("name"))):
+        return False
+    rest = m.string[m.end():]
+    end = TOKEN_END_RE.search(rest)
+    tail = rest[:end.start()] if end else rest
+    if tail.strip(m.group("sep")):
+        native = "\\" if os.name == "nt" else "/"
+        full = (m.group("prefix") + m.group("name") + tail).replace(m.group("sep"), native)
+        if os.path.lexists(full):
+            return False
+    return True
+
+
 def stale_paths(text: str, is_dir=Path.is_dir) -> list[tuple[str, str, str]]:
     """文字裡提到、但磁碟上已不存在的 Codex App 安裝路徑：[(原文寫法, 分隔符, 版本)]（去重、保留順序）。"""
     out, seen = [], set()
     for m in PATH_RE.finditer(text):
         raw = m.group("prefix") + m.group("name")
-        if raw in seen:
-            continue
-        seen.add(raw)
-        if not is_dir(_real(m.group("prefix"), m.group("sep"), m.group("name"))):
+        if raw not in seen and _is_stale(m, is_dir):
+            seen.add(raw)
             out.append((raw, m.group("sep"), m.group("ver")))
     return out
 
@@ -227,9 +276,7 @@ def _render(loc: str, sep: str) -> str:
 def rewrite(text: str, new: str, is_dir=Path.is_dir) -> str:
     """只改「比對到、且資料夾已不存在」的那幾段完整安裝路徑，其他位元組（含別處同名但有效的路徑）一律不動。"""
     def sub(m):
-        if is_dir(_real(m.group("prefix"), m.group("sep"), m.group("name"))):
-            return m.group(0)
-        return _render(new, m.group("sep"))
+        return _render(new, m.group("sep")) if _is_stale(m, is_dir) else m.group(0)
     return PATH_RE.sub(sub, text)
 
 
@@ -364,13 +411,36 @@ def selftest() -> int:
         ok("生效版本：semver 最大、有 local 優先、正式版大於 prerelease",
            active_plugin_version(pv / "a") == "26.1120.50957" and active_plugin_version(pv / "b") == "local"
            and active_plugin_version(pv / "c") == "1.0.0" and active_plugin_version(pv / "none") is None)
+        # 第 3 輪 #2：build metadata 照 Rust semver（數字照數值、數字 < 非數字、前綴短者小、沒有 build 最小）
+        chain = ["1.0.0", "1.0.0+demo", "1.0.0+demo.85", "1.0.0+demo.90", "1.0.0+demo.090", "1.0.0+demo.200",
+                 "1.0.0+demo.1a0", "1.0.0+demo.a", "1.0.0+memo"]
+        ok("build metadata 排序與 Rust semver 文件的範例一致",
+           all(compare_plugin_versions(a, b) < 0 for a, b in itertools.pairwise(chain))
+           and compare_plugin_versions("1.2.3+10", "1.2.3+2") > 0)
+        for v in ("1.2.3+2", "1.2.3+10"):
+            (pv / "d" / v).mkdir(parents=True)
+        ok("build metadata：選 1.2.3+10", active_plugin_version(pv / "d") == "1.2.3+10")
+        # 第 3 輪 #2：版本目錄是 symlink（例如指向別處的 local）不算，Codex 用不跟隨連結的 file_type
+        (pv / "e" / "2.0.0").mkdir(parents=True)
+        try:
+            os.symlink(pv / "e" / "2.0.0", pv / "e" / "local", target_is_directory=True)
+            ok("symlink 的 local 版本目錄不算，選實體的 2.0.0", active_plugin_version(pv / "e") == "2.0.0")
+        except OSError:
+            ok("（此環境不能建 symlink）實體版本目錄照常選到", active_plugin_version(pv / "e") == "2.0.0")
+        # 第 3 輪 #3：[plugins."x@y"] 沒寫 enabled 時 Codex 預設啟用
+        cfg_p = t / "pd" / "config.toml"
+        cfg_p.parent.mkdir()
+        cfg_p.write_text('[plugins."a@p"]\n[plugins."b@p"]\nenabled = false\n[plugins."c@p"]\nenabled = true\n',
+                         encoding="utf-8")
+        ok("沒寫 enabled 的 plugin 視為啟用、明寫 false 的不算", enabled_plugins(cfg_p) == {"a@p", "c@p"})
 
         # 第 1 輪 #1／第 2 輪 #2：別處同名（或名稱只是前綴）的有效路徑一律不動
-        for d in ("portable", f"x{os.sep}{old}-portable", f"y{os.sep}{old}_portable"):
+        for d in ("portable", f"x{os.sep}{old}-portable", f"y{os.sep}{old}_portable", f"z{os.sep}{old} Portable",
+                  f"w{os.sep}{old};x"):
             (t / d).mkdir(parents=True, exist_ok=True)
             (t / d / "independent.exe").touch()
         keep = [str(t / "portable" / "independent.exe"), str(t / "x" / f"{old}-portable" / "independent.exe"),
-                str(t / "y" / f"{old}_portable" / "independent.exe")]
+                str(t / "y" / f"{old}_portable" / "independent.exe"), str(t / "z" / f"{old} Portable" / "independent.exe")]
         (t / "portable" / old).mkdir()
         keep.append(str(t / "portable" / old))
         cfg2 = t / "scope" / "config.toml"
@@ -378,7 +448,7 @@ def selftest() -> int:
         cfg2.write_text(f"a = '{old_exe}'\n" + "".join(f"k{i} = '{p}'\n" for i, p in enumerate(keep)), encoding="utf-8")
         r2 = heal([cfg2], locate=lambda: new_loc)
         doc2 = tomllib.loads(cfg2.read_text(encoding="utf-8"))
-        ok("別處同名、名稱前綴相同（-portable、_portable）的有效路徑不動，只改過期那條",
+        ok("別處同名、名稱前綴相同（-portable、_portable、空白 Portable）的有效路徑不動，只改過期那條",
            r2["fixed"] == [cfg2] and doc2["a"] == new_exe and [doc2[f"k{i}"] for i in range(len(keep))] == keep)
 
         # 第 1 輪 #5：安裝在其他磁碟區（Appx 回報的 InstallLocation 不在預設 WindowsApps）
