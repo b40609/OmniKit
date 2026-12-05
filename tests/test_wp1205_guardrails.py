@@ -121,6 +121,23 @@ BASH_BLOCK = [
     "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 | findstr FAILED; exit $LASTEXITCODE }",
     "pwsh -NoProfile { python -m unittest __x__ 2>&1 | findstr FAILED; exit $LASTEXITCODE }",
     "bash -c 'pytest' | tail",
+    # R3 P1-1：錯讀過濾指令索引、只 echo、或存變數後未傳遞退出碼（實跑皆回 0 假綠燈）
+    'python -m unittest __x__ |&tail -n 1; exit "${PIPESTATUS[1]}"',
+    "python -m unittest __x__ |&tail -n 1; rc=${PIPESTATUS[0]}; echo done",
+    "python -m unittest __x__ |&tail -n 1; rc=${PIPESTATUS[0]}; echo $rc",
+    "python -m unittest __x__ |&tail -n 1; rc=${PIPESTATUS[0]}; rc=0; exit $rc",
+    "pytest | tail; echo ${PIPESTATUS[0]}",
+    "pytest | tail; echo $pipestatus[1]",
+    "pytest | tail; rc=$PIPESTATUS",
+    'pytest | tail; exit "$pipestatus[2]"',
+    'echo hi | pytest | tail; exit "${PIPESTATUS[0]}"',
+    # R3 P1-3：env -- 與 timeout 包裝巢狀外殼或直接包測試指令
+    "env -- bash -c 'python -m unittest __x__ |&tail -n 1'",
+    "env -i LANG=C -- bash -c 'python -m unittest __x__ |&tail -n 1'",
+    "timeout 8s bash -c 'python -m unittest __x__ |&tail -n 1'",
+    "timeout -k 2s -- 8s env -- bash -c 'python -m unittest __x__ |&tail -n 1'",
+    "timeout 8s pytest | tail -n 5",
+    "env -- pytest | tail -n 5",
 ]
 BASH_ALLOW = [
     "set -o pipefail && pytest | tail",
@@ -128,13 +145,17 @@ BASH_ALLOW = [
     "set -euo pipefail; pytest | tail -n 20",
     "set -eo pipefail\npytest | tail",
     "set -Eeuxo pipefail; uv run pytest | tail",
-    "pytest | tail; echo ${PIPESTATUS[0]}",
     "pytest | tail; exit ${PIPESTATUS[0]}",
-    "pytest | tail; echo $pipestatus[1]",
-    "pytest | tail; rc=$PIPESTATUS",
+    "pytest | tail; exit $pipestatus[1]",
+    "pytest | tail; rc=$PIPESTATUS; exit $rc",
+    'pytest | tail; [ "${PIPESTATUS[0]}" -eq 0 ]',
+    'pytest | tail; status=("${PIPESTATUS[@]}"); exit "${status[0]}"',
+    'echo hi | pytest | tail; exit "${PIPESTATUS[1]}"',
     'python -m unittest __x__ |&tail -n 1; exit "${PIPESTATUS[0]}"',
     "python -m unittest __x__ |&tail -n 1; rc=${PIPESTATUS[0]}; echo done; exit $rc",
     '(pytest | tail; exit "${PIPESTATUS[0]}")',
+    "command -v pytest | head",
+    "command -v bash | head",
     "bash -o pipefail -c 'pytest | tail'",
     "bash -eo pipefail -c 'pytest | tail'",
     "bash -c -o pipefail 'pytest | tail'",
@@ -199,6 +220,13 @@ PS_BLOCK = [
     'pwsh -NoProfile -Command { Write-Output "a } b"; if ($true) { python -m unittest __x__ 2>&1 | findstr FAILED }; exit $LASTEXITCODE }',
     "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 } | findstr FAILED",
     r"& 'C:\Program Files\PowerShell\7\pwsh.exe' -NoProfile -Command { pytest | findstr FAILED }",
+    # R3 P1-2：PowerShell 同行 else / elseif / catch 分支（無分號、有分號、及外層管線）
+    "if ($false) { Write-Output hi } else { python -m unittest __x__ 2>&1 | findstr FAILED }",
+    "if ($false) { Write-Output hi; } else { python -m unittest __x__ 2>&1 | findstr FAILED }",
+    "if ($false) { Write-Output hi } elseif ($true) { python -m unittest __x__ 2>&1 | findstr FAILED }",
+    "try { Write-Output hi } catch { python -m unittest __x__ 2>&1 | findstr FAILED }",
+    "if ($false) { Write-Output hi } else { python -m unittest __x__ 2>&1 } | findstr FAILED",
+    "pwsh -NoProfile -Command '& { python -m unittest __x__ 2>&1 | findstr FAILED; exit $LASTEXITCODE }'",
 ]
 PS_ALLOW = [
     "python -m pytest | Select-Object -Last 20",
@@ -212,6 +240,8 @@ PS_ALLOW = [
     "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 | Select-Object -First 5 }",
     "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 } | Select-Object -First 5",
     "pwsh -NoProfile -Command { Write-Output hi } | findstr hi",
+    "if ($false) { Write-Output hi } else { Write-Output bye } | findstr bye",
+    "if ($false) { Write-Output hi } else { python -m unittest __x__ 2>&1 | Select-Object -First 5 }",
     'Write-Output "pwsh -Command \'pytest | findstr FAILED\'" | findstr pwsh',
     r"pytest | C:\scripts\summarize.py sub\out.txt",
 ]
@@ -249,6 +279,23 @@ def test_pipe_guard_escape_hatch_and_antigravity() -> None:
     agy_ok = hh.handle({"hookEventName": "PreToolUse",
                         "toolCall": {"name": "run_command", "args": {"CommandLine": "set -o pipefail; npm test | tail"}}}, env={})
     assert agy_ok == {"decision": "allow"}
+
+
+def test_bypass_nested_wrapper_and_control_branches_no_regression() -> None:
+    """R3 P1-3 與 P1-2：env --、timeout 與 else 分支包住 git commit --no-verify 絕不可退步放行。"""
+    for cmd in [
+        "env -- bash -c 'git commit --no-verify -m x'",
+        "env -i LANG=C -- bash -c 'git commit --no-verify -m x'",
+        "timeout 8s bash -c 'git commit --no-verify -m x'",
+        "timeout -k 2s -- 8s env -- bash -c 'git commit --no-verify -m x'",
+        "env -- git commit --no-verify -m x",
+        "timeout 8s git commit --no-verify -m x",
+        "if ($false) { Write-Output hi } else { git commit --no-verify -m x }",
+    ]:
+        assert _denied(_pre("Bash", cmd)), f"應攔截：{cmd}"
+    # 引號內範例文字仍須放行，不得退回整串盲掃
+    assert _pre("Bash", """printf '%s\\n' "example: timeout 8s bash -c 'git commit --no-verify'" | head -n 1""") is None
+    assert _pre("Bash", "command -v git | head") is None
 
 
 def test_pipe_guard_records_tripwire_without_command_text(tmp_path: Path) -> None:
