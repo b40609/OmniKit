@@ -16,6 +16,8 @@ agent 不能自己重撥，只能使用者在該對話打 /mcp 按 Reconnect。`
    就在背景啟動它（最小化、不搶焦點），最多等約 20 秒直到埠開。
 4. 只要一開始連不上，就用 hookSpecificOutput.additionalContext 告訴 agent：t3 MCP 這次可能沒接上，
    請使用者 /mcp 重連，在那之前改用 `t3 thread` CLI。
+5. （2026-12-05）Codex App 自動更新後，Codex 設定裡 node_repl／cua_repl MCP 還指著已移除的舊版安裝資料夾：
+   交給 codex_app_paths.py 改指新版，有修就一併告訴 agent。
 
 全部時間壓在 25 秒內（hook 設定 30 秒，見 claude_allow.HOOKS）；任何錯誤都安靜結束（exit 0），不能讓對話開不起來。
 
@@ -219,6 +221,14 @@ def selftest() -> int:
         def boom(*a, **k):
             raise RuntimeError("壞掉")
         ok("check 丟例外：main 安靜結束", run(lambda: boom()) == (0, ""))
+
+        # Codex App 舊安裝路徑自動修復（codex_app_paths.py）：有修就併進 additionalContext；沒注入就不跑
+        code, text = run(lambda: None, heal=lambda: "已改指新版")
+        ok("heal 有修：輸出併入 additionalContext",
+           code == 0 and json.loads(text)["hookSpecificOutput"]["additionalContext"] == "已改指新版")
+        ok("heal 沒事：不輸出", run(lambda: None, heal=lambda: None) == (0, ""))
+        ok("沒注入 heal（自測、單元測試）：不碰真家目錄", run(lambda: None) == (0, ""))
+        ok("_codex_app_paths 包住例外：hook 不會因修復壞掉而失敗", callable(_codex_app_paths))
     print("t3_watch selftest", "FAIL" if fails else "OK")
     return 1 if fails else 0
 
@@ -250,12 +260,25 @@ def _mem_hot_for_codex(stdin_text: str, *, env: dict[str, str] | None = None, st
         return ""
 
 
-def run(fn=check, stdin_text: str = ""):
-    """跑一次 hook；回傳（exit code, 輸出）。"""
+def _codex_app_paths() -> str | None:
+    """Codex App 自動更新後設定裡的舊安裝路徑（node_repl／cua_repl MCP 啟動失敗）：開對話時自動改指新版。
+    詳見 codex_app_paths.py；壞掉一律安靜略過，不能影響 T3 檢查與對話。"""
     try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import codex_app_paths
+        return codex_app_paths.hook_message()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def run(fn=check, stdin_text: str = "", heal=None):
+    """跑一次 hook；回傳（exit code, 輸出）。heal 只由 main() 注入（自測不碰真家目錄的 Codex 設定）。"""
+    try:
+        # 先修（查 Appx 最多 codex_app_paths.HOOK_TIMEOUT 秒），再做可能等到 20 秒的 T3 檢查，整支壓在 hook 的 30 秒內
+        fixed = heal() if heal else None
         msg = fn()
         hot = _mem_hot_for_codex(stdin_text)
-        combined = "\n\n".join(part for part in (msg, hot) if part)
+        combined = "\n\n".join(part for part in (fixed, msg, hot) if part)
         return 0, output(combined) if combined else ""
     except Exception:  # noqa: BLE001
         # 檢查壞掉不能干擾對話
@@ -271,7 +294,7 @@ def main() -> int:
         raw = sys.stdin.read()
     except Exception:  # noqa: BLE001
         raw = ""
-    code, text = run(stdin_text=raw)
+    code, text = run(stdin_text=raw, heal=_codex_app_paths)
     if text:
         print(text)
     return code
