@@ -91,7 +91,10 @@ def discover_pool(home=None, state=None, data=None, environ=None, which=shutil.w
     api_env = detect_api_env(env)
     terms = accounts.load_terms(data)
 
-    inv = accounts.discover_env_models(home=home, state=state, data=data, t3=t3, environ=env, now=now)
+    try:
+        inv = accounts.discover_env_models(home=home, state=state, data=data, t3=t3, environ=env, now=now)
+    except (OSError, ValueError):
+        inv = {"instances": {}, "errors": []}
     inv_insts = inv.get("instances") or {}
     try:
         pol = dispatch.policy(data)

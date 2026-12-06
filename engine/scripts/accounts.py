@@ -276,7 +276,7 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
             if cache_file.is_file():
                 try:
                     proj = cachescan.project_t3_cache_models(cache_file)
-                except (OSError, cachescan.CacheFormatError) as e:
+                except (OSError, UnicodeDecodeError, cachescan.CacheFormatError) as e:
                     errors.append(f"{iid}: T3 快取格式異常（{e}），已保留上一份有效掃描結果")
                     if iid in prev_insts and isinstance(prev_insts[iid], dict):
                         kept = dict(prev_insts[iid])
@@ -326,7 +326,7 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
             if mc.is_file():
                 try:
                     proj = cachescan.project_codex_models_cache(mc)
-                except (OSError, cachescan.CacheFormatError) as e:
+                except (OSError, UnicodeDecodeError, cachescan.CacheFormatError) as e:
                     errors.append(f"{iid}: Codex 快取格式異常（{e}），已保留上一份有效掃描結果")
                     if iid in prev_insts and isinstance(prev_insts[iid], dict):
                         kept = dict(prev_insts[iid])
@@ -338,6 +338,8 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
             drv_roles = role_models(pol, "codex") if pol is not None else None
             for m in norm_models:
                 st, why = model_status(m["id"], mids, mine, rates, drv_roles, driver="codex")
+                if st == "keep" and norm(m["id"]) in opt_in_hidden:
+                    st, why = "filtered", "選配類別（opt_in），個人層未宣告"
                 m["filter_status"] = st
                 if why:
                     m["filter_why"] = why
@@ -740,6 +742,8 @@ def probe_plan(catalog, rows, mine, rates, only=None, roles=None, pol=None, *,
     if catalog is None:
         inv = discover_env_models(home=home, state=state, data=data, mine=mine, pol=pol, rates=rates,
                                   environ=environ, now=now)
+        if state is not None and inv.get("instances"):
+            save_inventory(state, inv)
         catalog = _inventory_to_catalog(inv)
         auto_only = True
     known = by_id(rows)
@@ -790,7 +794,12 @@ def probe_plan(catalog, rows, mine, rates, only=None, roles=None, pol=None, *,
                     age_days = (now_dt - checked_dt).days if checked_dt else 0
                     if not fp_changed:
                         reason = cinfo.get("deny_reason") or cinfo.get("note") or "先前探測權限拒絕"
-                        if checked_dt and age_days >= DENIED_REPROBE_DAYS:
+                        if not old_fp and cur_fp:
+                            reprobe_cands.append({
+                                "model": mid,
+                                "why": f"先前拒絕紀錄缺少模型清單指紋（{reason}），若方案已變更可帶 --reprobe 重測",
+                            })
+                        elif checked_dt and age_days >= DENIED_REPROBE_DAYS:
                             reprobe_cands.append({
                                 "model": mid,
                                 "why": f"已拒絕超過 {age_days} 天（{reason}），若方案已升級可帶 --reprobe 重測",
@@ -799,6 +808,8 @@ def probe_plan(catalog, rows, mine, rates, only=None, roles=None, pol=None, *,
                         continue
             opt, lv = top_level(m.get("options"))
             step = {"model": mid, "option": opt, "level": lv, "label": m.get("label")}
+            if cur_fp:
+                step["models_fingerprint"] = cur_fp
             if m.get("inject_options"):
                 step["inject_options"] = dict(m["inject_options"])
             elif drv == "codex":
@@ -831,7 +842,7 @@ def probe_steps_text(plan):
     lines = ["探測步驟（T3 MCP；同供應商嚴格序列 1 條 1 條跑，絕不並發；一個實例一條對話）：",
              "  1. t3_thread_launch 開對話（providerInstanceId＝實例、第一個模型、程度照下表；Codex 有 serviceTier 必帶 default），送：" + PROBE_PROMPT,
              "  2. 其餘模型：t3_thread_configure 換模型與程度 → t3_thread_send（mode queue）同一句 → t3_thread_wait",
-             "  3. 記每個模型：能不能用、回覆的規則版本、耗時（失敗附 error_text）；寫成 JSON 交給 probe-record",
+             "  3. 記每個模型：能不能用、回覆的規則版本、耗時（失敗附 error_text，建議保留該實例之 models_fingerprint；未填時 probe-record 會自動從本機環境快照補齊）；寫成 JSON 交給 probe-record",
              "  4. t3_thread_organize 帶 action settle 結案，回讀確認 settled: true"]
     for p in plan:
         lines.append(f"\n{p['instance']}（{p['label']}）{'' if p['registered'] else '【profile 沒登記】'}")
@@ -888,6 +899,8 @@ def _classify_probe_status(r):
         return "denied", err_kind or err_text[:120]
     if err_kind in _TRANSIENT_KINDS:
         return "transient_error", err_kind or err_text[:120]
+    if "user location" in low and "not supported" in low:
+        return "transient_error", "hard_forbidden"
     if any(p in low for p in _DENY_PATTERNS):
         return "denied", err_kind or err_text[:120]
     if any(w in low for w in ("429", "timeout", "temporar", "rate limit", "overloaded")):
@@ -895,14 +908,22 @@ def _classify_probe_status(r):
     return "denied" if ("403" in low or "forbidden" in low) else "transient_error", err_kind or err_text[:120]
 
 
-def record(state, results, now=None):
+def record(state, results, now=None, *, inventory=None, home=None, environ=None):
     """results：[{instance, model, ok, level?, rules_version?, seconds?, note?, error_text?, error_kind?, status?, models_fingerprint?}]。
-    同實例同模型以新的為準；並依狀態機寫入 verified／denied／transient_error。"""
+    同實例同模型以新的為準；並依狀態機寫入 verified／denied／transient_error。
+    若某筆未提供 models_fingerprint，依序從 inventory 參數、state/dispatch/inventory.json 或顯式 home 自動補齊。"""
     for r in results:
         if not isinstance(r, dict) or not r.get("instance") or not r.get("model") or "ok" not in r:
             raise ValueError(f"每一筆要有 instance、model、ok：{r}")
     base = Path(state)
     ts = (now or datetime.now(UTC)).isoformat(timespec="seconds")
+    inv_insts = (inventory or {}).get("instances") if isinstance(inventory, dict) else None
+    if inv_insts is None:
+        loaded_inv = load_inventory(base)
+        inv_insts = loaded_inv.get("instances") if isinstance(loaded_inv, dict) else {}
+    if not inv_insts and home is not None:
+        auto_inv = discover_env_models(home=home, state=base, environ=environ, now=now)
+        inv_insts = auto_inv.get("instances") or {}
     with file_lock.reentrant_file_lock(base / "locks" / "capabilities.lock"):
         m = load_matrix(base)
         for r in results:
@@ -918,6 +939,10 @@ def record(state, results, now=None):
                 {k: r[k] for k in ("ok", "level", "rules_version", "seconds", "note", "models_fingerprint") if k in r}
                 | {"status": status, "checked_at": ts}
             )
+            if not rec_entry.get("models_fingerprint"):
+                auto_fp = ((inv_insts or {}).get(r["instance"]) or {}).get("models_fingerprint")
+                if auto_fp:
+                    rec_entry["models_fingerprint"] = auto_fp
             if status == "denied" and reason:
                 rec_entry["deny_reason"] = reason
             inst["models"][r["model"]] = rec_entry
@@ -1091,7 +1116,12 @@ def main(argv=None):
         return 1 if errs else 0
     if args.cmd == "probe-record":
         results = json.loads(Path(args.file).read_text(encoding="utf-8"))
-        m = record(state, results)
+        t3_now = t3_instances()
+        pol_now = dispatch.policy(data)
+        inv_now = discover_env_models(state=state, data=data, t3=t3_now, mine=mine, pol=pol_now, rates=rates_index())
+        if inv_now.get("instances"):
+            save_inventory(state, inv_now)
+        m = record(state, results, inventory=inv_now)
         print(f"已寫進 {matrix_path(state)}：{len(results)} 筆，{len(m)} 個實例")
         return 0
     t3 = t3_instances()

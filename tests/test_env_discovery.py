@@ -251,12 +251,24 @@ def test_corrupt_cache_preserves_previous_inventory(tmp_path: Path, monkeypatch:
     accounts.save_inventory(state, inv1)
     assert [m["id"] for m in inv1["instances"]["ag_a"]["models"]] == ["gemini-4-neon"]
 
-    # 破壞快取檔
+    # 破壞快取檔（壞 JSON）
     (home / ".t3" / "caches" / "ag_a.json").write_text('{"models": [broken', encoding="utf-8")
     inv2 = accounts.discover_env_models(home=home, state=state, data=ROOT / "data", environ={})
     assert len(inv2["errors"]) == 1 and "ag_a" in inv2["errors"][0]
     assert inv2["instances"]["ag_a"]["stale_fallback"] is True
     assert [m["id"] for m in inv2["instances"]["ag_a"]["models"]] == ["gemini-4-neon"]
+
+    # P1-1 回歸：非合法 UTF-8 位元組快取（如中斷寫入或 UTF-16），絕不崩潰也不洩漏原始位元組，須走 stale_fallback
+    canary_bytes = b"CANARY_UTF8_SECRET_999"
+    (home / ".t3" / "caches" / "ag_a.json").write_bytes(b'{"auth":"' + canary_bytes + b'\xff\xfe","models":[]}')
+    inv3 = accounts.discover_env_models(home=home, state=state, data=ROOT / "data", environ={})
+    assert len(inv3["errors"]) == 1 and "ag_a" in inv3["errors"][0]
+    assert canary_bytes.decode("ascii") not in inv3["errors"][0]
+    assert inv3["instances"]["ag_a"]["stale_fallback"] is True
+    assert [m["id"] for m in inv3["instances"]["ag_a"]["models"]] == ["gemini-4-neon"]
+    # pool_setup.discover_pool 遇非 UTF-8 快取亦不得崩潰
+    pool = pool_setup.discover_pool(home=home, state=state, data=ROOT / "data", environ={})
+    assert any(i["id"] == "ag_a" for i in pool["instances"])
 
 
 def test_probe_state_machine_verified_denied_reprobe_and_owner_guard(
@@ -313,6 +325,8 @@ def test_probe_state_machine_verified_denied_reprobe_and_owner_guard(
             {"instance": "cl_a", "model": "temp-quota", "ok": False, "error_text": "5-hour usage limit reached, resets at 2026-12-01T10:00:00Z"},
             {"instance": "cl_a", "model": "temp-verify", "ok": False, "error_text": "validation_required: verify your account"},
             {"instance": "cl_a", "model": "temp-region", "ok": False, "error_text": "403 location not supported"},
+            {"instance": "cl_a", "model": "temp-user-loc", "ok": False,
+             "error_text": "403 PERMISSION_DENIED: User location is not supported for the API use."},
             {"instance": "cl_a", "model": "temp-model-unsupported", "ok": False, "error_text": "model is not supported on your tier"},
         ],
         now=t0,
@@ -324,6 +338,7 @@ def test_probe_state_machine_verified_denied_reprobe_and_owner_guard(
     assert mat["cl_a"]["models"]["temp-quota"]["status"] == "transient_error"
     assert mat["cl_a"]["models"]["temp-verify"]["status"] == "transient_error"
     assert mat["cl_a"]["models"]["temp-region"]["status"] == "transient_error"
+    assert mat["cl_a"]["models"]["temp-user-loc"]["status"] == "transient_error"
     assert mat["cl_a"]["models"]["temp-model-unsupported"]["status"] == "denied"
 
     # 5 天後、指紋未變：cl_friend 被拒排；cl_a 兩個都跳過，steps=0
@@ -379,3 +394,100 @@ def test_unverified_probe_hint_and_nudge_first_turn_only(tmp_path: Path, monkeyp
     assert called == []
     one_turn = [{"type": "user", "message": {"role": "user", "content": "a"}}]
     assert session_nudge.discovery_alerts(one_turn, check=lambda: "發現 1 個未驗證模型格") == ["發現 1 個未驗證模型格"]
+
+
+def test_r1_regressions_auto_fingerprint_text_current_value_and_codex_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1 審查回歸：record 未帶指紋會從 inventory 自動補填並隨清單變動解除 denied；自由文字 currentValue 不外洩；codex_local 套用 opt_in。"""
+    home = tmp_path / "home"
+    state = tmp_path / "state"
+    monkeypatch.delenv("T3CODE_HOME", raising=False)
+    t0 = datetime(2026, 12, 1, tzinfo=UTC)
+
+    # P1-2：先跑 probe_plan 寫出初始 inventory，接著 record() 不主動傳 models_fingerprint
+    _write_t3_env(
+        home,
+        {"cx_a": {"driver": "codex", "displayName": "Codex", "enabled": True}},
+        {
+            "cx_a": {
+                "instanceId": "cx_a",
+                "driver": "codex",
+                "models": [
+                    {
+                        "slug": "gpt-x",
+                        "capabilities": {
+                            "optionDescriptors": [
+                                {"id": "apiKey", "type": "text", "currentValue": "CANARY_FREE_TEXT_SECRET"},
+                                {
+                                    "id": "reasoningEffort",
+                                    "type": "select",
+                                    "currentValue": "high",
+                                    "options": [{"id": "high", "isDefault": True}],
+                                },
+                            ]
+                        },
+                    }
+                ],
+            }
+        },
+    )
+    mine = {"instances": {"cx_a": {"driver": "codex", "classes": ["codex-sol"], "owner": "self", "tos_ack": "ok"}}}
+    pol = dispatch.policy(ROOT / "data")
+    rows = accounts.registry(accounts.t3_instances(home / ".t3" / "userdata"), mine, accounts.load_terms(ROOT / "data"))
+
+    # 步驟 1：probe_plan 寫入初始 inventory（同時驗證自由文字 currentValue 未外洩進 inventory.json）
+    p0 = accounts.probe_plan(None, rows, mine, None, pol=pol, state=state, home=home, data=ROOT / "data", environ={}, now=t0)
+    assert [s["model"] for s in p0[0]["steps"]] == ["gpt-x"]
+    assert p0[0]["steps"][0].get("models_fingerprint")
+    inv_txt = accounts.inventory_path(state).read_text(encoding="utf-8")
+    assert "CANARY_FREE_TEXT_SECRET" not in inv_txt
+
+    # 步驟 2：record() 刻意不帶 models_fingerprint，仍自動從 inventory.json 補齊
+    accounts.record(
+        state,
+        [{"instance": "cx_a", "model": "gpt-x", "ok": False, "error_text": "403 Forbidden: model gpt-x is not allowed for your plan"}],
+        now=t0,
+    )
+    mat = accounts.load_matrix(state)
+    assert mat["cx_a"]["models"]["gpt-x"]["status"] == "denied"
+    assert mat["cx_a"]["models"]["gpt-x"].get("models_fingerprint") == p0[0]["models_fingerprint"]
+
+    # 步驟 3：模型清單未變 → 跳過 gpt-x
+    p1 = accounts.probe_plan(None, rows, mine, None, pol=pol, state=state, home=home, data=ROOT / "data",
+                             environ={}, now=t0 + timedelta(days=2))
+    assert p1[0]["steps"] == []
+
+    # 步驟 4：方案升級後快取新增 gpt-y-new（指紋改變）→ gpt-x 自動解除 denied 回到 steps
+    _write_t3_env(
+        home,
+        {"cx_a": {"driver": "codex", "displayName": "Codex", "enabled": True}},
+        {
+            "cx_a": {
+                "instanceId": "cx_a",
+                "driver": "codex",
+                "models": [{"slug": "gpt-x"}, {"slug": "gpt-y-new"}],
+            }
+        },
+    )
+    p2 = accounts.probe_plan(None, rows, mine, None, pol=pol, state=state, home=home, data=ROOT / "data",
+                             environ={}, now=t0 + timedelta(days=2))
+    assert {s["model"] for s in p2[0]["steps"]} == {"gpt-x", "gpt-y-new"}
+
+    # P2-4：codex_local 套用 opt_in 過濾
+    home2 = tmp_path / "home_local"
+    (home2 / ".codex").mkdir(parents=True)
+    (home2 / ".codex" / "models_cache.json").write_text(
+        json.dumps({"models": [{"slug": "gpt-optin-test"}, {"slug": "gpt-6.2-sol"}]}),
+        encoding="utf-8",
+    )
+    fake_pol = {
+        "model_classes": {
+            "codex-sol": {"driver": "codex", "model": "gpt-6.2-sol"},
+            "codex-secret": {"driver": "codex", "model": "gpt-optin-test", "opt_in": True},
+        }
+    }
+    inv_local = accounts.discover_env_models(home=home2, state=tmp_path / "st_local", pol=fake_pol, environ={})
+    by_mid = {m["id"]: m for m in inv_local["instances"]["codex"]["models"]}
+    assert by_mid["gpt-optin-test"]["filter_status"] == "filtered"
+    assert by_mid["gpt-6.2-sol"]["filter_status"] == "keep"

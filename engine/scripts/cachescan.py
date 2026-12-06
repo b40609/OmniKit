@@ -138,7 +138,14 @@ def top_keys(
         path = Path(source)
         if path.stat().st_size > max_bytes:
             raise CacheFormatError("快取檔太大，不讀")
-        text = path.read_text(encoding="utf-8")
+        raw = path.read_bytes()
+        bad_utf8, text = False, ""
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            bad_utf8 = True  # 不在 except 內 raise，避免 __context__ 夾帶含檔案原始位元組的 UnicodeDecodeError.object
+        if bad_utf8:
+            raise CacheFormatError("快取檔不是合法的 UTF-8")
     text = text.removeprefix("\ufeff")
     i = _skip_ws(text, 0)
     if i >= len(text) or text[i] != "{":
@@ -197,21 +204,31 @@ def top_key(
     return got[key]
 
 
+SAFE_CURRENT_VALUE_TYPES = frozenset({"select", "enum", "boolean", "toggle"})
+SAFE_CURRENT_VALUE_IDS = frozenset({
+    "effort",
+    "thought_level",
+    "reasoningEffort",
+    "reasoning_effort",
+    "variant",
+    "serviceTier",
+})
+
+
 def _project_option_descriptor(raw: Any) -> dict[str, Any] | None:
-    """白名單投影單一 optionDescriptor，剔除任何非白名單屬性（如 apiKey／auth／secret）。"""
+    """白名單投影單一 optionDescriptor，剔除任何非白名單屬性（如 apiKey／auth／secret）
+    與自由文字型欄位的 currentValue，避免使用者設定值外洩。"""
     if not isinstance(raw, dict):
         return None
     oid = raw.get("id")
     if not isinstance(oid, str) or not oid.strip():
         return None
-    entry: dict[str, Any] = {"id": oid.strip()}
+    clean_id = oid.strip()
+    entry: dict[str, Any] = {"id": clean_id}
     for k in ("label", "type", "role"):
         v = raw.get(k)
         if isinstance(v, str) and v.strip():
             entry[k] = v.strip()
-    cv = raw.get("currentValue")
-    if isinstance(cv, (str, bool)):
-        entry["currentValue"] = cv
     opts_raw = raw.get("options")
     if isinstance(opts_raw, list):
         opts: list[dict[str, Any]] = []
@@ -240,6 +257,16 @@ def _project_option_descriptor(raw: Any) -> dict[str, Any] | None:
             entry["values"] = vals
         if isinstance(raw.get("default"), (str, bool)):
             entry["default"] = raw["default"]
+    cv = raw.get("currentValue")
+    allowed_vals = set(entry.get("values") or [])
+    if isinstance(cv, bool):
+        entry["currentValue"] = cv
+    elif isinstance(cv, str):
+        otype = str(entry.get("type") or "").lower()
+        if (otype in SAFE_CURRENT_VALUE_TYPES and cv in allowed_vals) or (
+            clean_id in SAFE_CURRENT_VALUE_IDS and (not allowed_vals or cv in allowed_vals)
+        ):
+            entry["currentValue"] = cv
     return entry
 
 
@@ -362,6 +389,12 @@ def selftest() -> int:
                                 {"id": "default", "label": "Standard"},
                                 {"id": "priority", "label": "Fast", "isDefault": True},
                             ],
+                            "currentValue": "priority",
+                        },
+                        {
+                            "id": "apiKey",
+                            "type": "text",
+                            "currentValue": c3,
                         },
                     ],
                 },
@@ -376,6 +409,21 @@ def selftest() -> int:
     assert proj["models"][0]["options"][0]["values"] == ["medium", "high"]
     assert proj["models"][0]["options"][0]["default"] == "medium"
     assert proj["models"][0]["options"][1]["default"] == "priority"
+    assert proj["models"][0]["options"][1]["currentValue"] == "priority"
+    assert "currentValue" not in proj["models"][0]["options"][2]
+
+    # 非合法 UTF-8 位元組快取：統一轉 CacheFormatError 且 __context__ 為 None（不夾帶原始位元組）
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        bad_bin = Path(td) / "bad.json"
+        bad_bin.write_bytes(b'{"auth":"' + c1.encode("ascii") + b'\xff\xfe","models":[]}')
+        caught_utf8 = None
+        try:
+            top_keys(bad_bin, {"models"})
+        except CacheFormatError as e:
+            caught_utf8 = e
+        assert caught_utf8 is not None and caught_utf8.__context__ is None
+        assert c1 not in str(caught_utf8) and not hasattr(caught_utf8, "object")
 
     # Unicode 跳脫鍵名等價比對
     esc = '{"auth": "' + c1 + '", "\\u0075sageLimits": {"windows": []}}'

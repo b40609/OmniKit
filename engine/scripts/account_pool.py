@@ -294,7 +294,8 @@ def classify_error(text, status_code=None, model=None, now=None):
                 "advice": "需要本人點驗證連結解鎖，不當作永久封禁"}
 
     # 地區／出口限制
-    if ("location not supported" in low or "region is not supported" in low
+    if ("location not supported" in low or "location is not supported" in low
+            or "region is not supported" in low or "region not supported" in low
             or "not available in your country" in low or "unsupported_country" in low):
         return {"kind": "hard_forbidden", "retry_same": False, "url": url, "resets_at": None,
                 "model": norm_model(model) or None, "summary": summary,
