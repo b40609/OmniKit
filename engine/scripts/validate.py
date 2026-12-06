@@ -28,11 +28,11 @@ pre-commit 與 CI 也不該因為這台的個人檔案失敗。看板用的 prof
       --strict-skills：Skill Linter 的軟警告也算失敗（預設只提醒；硬規則 SKL-001 到 SKL-008 一律阻斷）
 """
 import argparse
-import os
 import ast
 import itertools
 import json
 import math
+import os
 import re
 import sys
 from collections import Counter
