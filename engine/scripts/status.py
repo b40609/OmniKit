@@ -1237,9 +1237,14 @@ def main(argv: list[str] | None = None) -> int:
     if getattr(args, "json", False):
         print(json.dumps(res, ensure_ascii=False))
     else:
-        msg = res.get("note") or res.get("message") or res.get("reason") or res.get("error") or json.dumps(res, ensure_ascii=False)
-        print(msg)
+        print("\n".join(text_result_lines(res)))
     return 0 if res.get("ok", True) else 1
+
+
+def text_result_lines(res: dict[str, Any]) -> list[str]:
+    """非 --json 模式要印的行：主訊息之後，save 的 warnings（單行超過 500 字元、超標特批放行）逐行印出，不再只放在 JSON 裡。"""
+    msg = res.get("note") or res.get("message") or res.get("reason") or res.get("error") or json.dumps(res, ensure_ascii=False)
+    return [str(msg)] + [f"警告：{w}" for w in res.get("warnings") or []]
 
 
 if __name__ == "__main__":

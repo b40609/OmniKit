@@ -17,7 +17,8 @@
 誤擋的代價是多一輪：agent 收到提示後重新收尾，第二次一定放行（stop_hook_active），不會無限迴圈。
 
 輸出：要擋時印 {"decision": "block", "reason": ...}（Claude Code 與 Codex 都吃這個格式），不擋什麼都不印。
-任何錯誤都安靜結束（exit 0），檢查壞掉不能卡住對話。環境變數 OMNIKIT_CLAIM_CHECK=off 可以整個關掉（例如跑叫用測試時）。
+任何錯誤都安靜結束（exit 0），檢查壞掉不能卡住對話；每次靜默失效記一行到 <狀態目錄>/harness/hook-errors.jsonl
+（格式同 harness_hooks.record_hook_error），doctor 顯示次數。環境變數 OMNIKIT_CLAIM_CHECK=off 可以整個關掉（例如跑叫用測試時）。
 
 註冊：install.ps1 經 claude_allow.py 寫進每個 Claude 設定目錄 settings.json 的 hooks.Stop，
 經 codex_hooks.py 寫進 ~/.codex/config.toml 的 [[hooks.Stop]]（Codex 要使用者在 /hooks 信任後才會執行）。
@@ -263,9 +264,19 @@ def main() -> int:
             _record_tripwire(result.claims[0][0] if result.claims else "claim", str(data.get("session_id") or ""))
             sys.stdout.buffer.write(json.dumps({"decision": "block", "reason": reason_for(result)},
                                                ensure_ascii=False).encode("utf-8"))
-    except Exception:
+    except Exception as e:  # noqa: BLE001  檢查壞掉不能卡住對話，但要記下來給 doctor 計數
+        _record_hook_error(e)
         return 0
     return 0
+
+
+def _record_hook_error(exc: BaseException) -> None:
+    """跟 harness_hooks 共用同一個記錄檔與格式（<狀態目錄>/harness/hook-errors.jsonl）；只在出錯時才匯入，正常路徑零成本。"""
+    try:
+        from harness_hooks import record_hook_error
+        record_hook_error("claim_check", exc)
+    except Exception:  # noqa: BLE001  記錄失敗也不能卡住對話
+        return
 
 
 # ---- --check 與 --scan：人工看判斷 ----
@@ -498,7 +509,9 @@ def hook_selftest() -> bool:
     import subprocess
     import tempfile
 
-    base = {k: v for k, v in os.environ.items() if k != "OMNIKIT_CLAIM_CHECK"}
+    state_tmp = tempfile.TemporaryDirectory()  # 壞輸入會記 hook-errors.jsonl：導到暫存目錄，不碰這台真的 ~/.omnikit
+    base = {k: v for k, v in os.environ.items() if k not in ("OMNIKIT_CLAIM_CHECK", "OMNIKIT_STATE")}
+    base["OMNIKIT_STATE_DIR"] = state_tmp.name
 
     def run(payload, env=None, raw=None):
         data = raw if raw is not None else json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -512,6 +525,10 @@ def hook_selftest() -> bool:
     ok &= run({"last_assistant_message": bad}, {"OMNIKIT_CLAIM_CHECK": "off"}) == (0, "")
     ok &= run({"last_assistant_message": "已完成。"}) == (0, "")
     ok &= run(None, raw=b"not json") == (0, "")
+    err_p = Path(state_tmp.name) / "harness" / "hook-errors.jsonl"
+    err_rows = [json.loads(x) for x in err_p.read_text("utf-8").splitlines()] if err_p.is_file() else []
+    ok &= len(err_rows) == 1 and err_rows[0]["hook"] == "claim_check" and err_rows[0]["exc_type"] == "JSONDecodeError"
+    state_tmp.cleanup()
     with tempfile.TemporaryDirectory() as d:
         claude = Path(d) / "c.jsonl"
         lines = [{"type": "user", "message": {"content": "幫我派給 T3"}},

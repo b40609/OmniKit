@@ -1,5 +1,6 @@
 """確定性護欄 hook（engine/scripts/harness_hooks.py）的 pytest：不誤擋正常開發指令、Stop 不無限迴圈。"""
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -58,9 +59,12 @@ def test_stop_never_loops(tmp_path, monkeypatch):
     assert second is None
 
 
-def test_cli_silent_on_garbage():
+def test_cli_silent_on_garbage(tmp_path):
+    # 壞輸入會記一行 hook-errors.jsonl：狀態目錄導到 tmp_path，不碰這台真的 ~/.omnikit
+    env = {k: v for k, v in os.environ.items() if k != "OMNIKIT_STATE"}
+    env["OMNIKIT_STATE_DIR"] = str(tmp_path)
     r = subprocess.run([sys.executable, str(ROOT / "engine" / "scripts" / "harness_hooks.py")],
-                       input=b"\xff\xfe not json", capture_output=True)
+                       input=b"\xff\xfe not json", capture_output=True, env=env)
     assert r.returncode == 0 and r.stdout == b""
 
 
