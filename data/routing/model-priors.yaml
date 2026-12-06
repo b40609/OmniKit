@@ -1,0 +1,137 @@
+# OmniKit 通用模型先驗表（Routing v4，0 bytes 常駐規則開銷）
+# 規則：
+# 1. 本檔僅存放離散能力序位（T1 頂規 / T2 強主力 / T3 中階均衡 / T4 輕量快模）或 null（未知），
+#    嚴禁存放 0..1 連續分數或非白名單商業評測數值。
+# 2. tier 依序號比較，數字越小越強（T1 < T2 < T3 < T4；<= T2 表示 {T1, T2}，<= T3 表示 {T1, T2, T3}）。
+# 3. 每一筆條目必填 source、license、checked；非開放白名單來源只允許 kind: citation 且不得攜帶分數或 tiers。
+schema_version: 1
+checked: "2026-12-06"
+stale_days: 90
+tier_order: [T1, T2, T3, T4]
+allowed_licenses:
+  - MIT
+  - Apache-2.0
+  - CC-BY-4.0
+  - CC0-1.0
+
+# 模型別名正規化（大小寫不敏感，去思考後綴後比對）
+aliases:
+  claude-fable: claude-fable-5-2
+  claude-opus: claude-opus-5-5
+  claude-sonnet: claude-sonnet-5-5
+  gemini-carbon: gemini-4-carbon
+  gemini-pro: gemini-4-neon
+  gemini-fast: gemini-4-hydrogen
+  gemini-orchestrator: gemini-pro-orchestrator-neon
+  antigravity-opus: claude-opus-5-5
+  codex-astra: gpt-6.2-astra
+  codex-sol: gpt-6.2-sol
+  codex-terra: gpt-6.1-terra
+  codex-luna: gpt-6-luna
+  gpt-5-codex: gpt-6.2-sol
+
+models:
+  claude-fable-5-2:
+    family: claude
+    tiers: {coding: T1, reasoning: T1, review: T1}
+    at: high
+    cost_band: high
+    source: omnikit-baseline
+    license: MIT
+    checked: "2026-12-06"
+  claude-opus-5-5:
+    family: claude
+    tiers: {coding: T1, reasoning: T1, review: T1}
+    at: xhigh
+    cost_band: high
+    source: models.dev
+    license: MIT
+    checked: "2026-12-06"
+  claude-sonnet-5-5:
+    family: claude
+    tiers: {coding: T3, reasoning: T3, review: T3}
+    at: high
+    cost_band: medium
+    source: models.dev
+    license: MIT
+    checked: "2026-12-06"
+  gemini-4-carbon:
+    family: gemini
+    tiers: {coding: T1, reasoning: T1, review: T1}
+    at: high
+    cost_band: high
+    source: omnikit-baseline
+    license: MIT
+    checked: "2026-12-06"
+  gemini-4-neon:
+    family: gemini
+    tiers: {coding: T2, reasoning: T2, review: T2}
+    at: xhigh
+    cost_band: medium
+    source: omnikit-baseline
+    license: MIT
+    checked: "2026-12-06"
+  gemini-4-hydrogen:
+    family: gemini
+    tiers: {coding: T3, reasoning: T3, review: T3}
+    at: xhigh
+    cost_band: low
+    source: omnikit-baseline
+    license: MIT
+    checked: "2026-12-06"
+  gemini-pro-orchestrator-neon:
+    family: gemini
+    tiers: {coding: T2, reasoning: T2, review: T2}
+    at: xhigh
+    cost_band: medium
+    source: omnikit-baseline
+    license: MIT
+    checked: "2026-12-06"
+  gemini-3.8-flash:
+    family: gemini
+    tiers: {coding: T4, reasoning: T4, review: T4}
+    at: high
+    cost_band: low
+    source: models.dev
+    license: MIT
+    checked: "2026-12-06"
+  gpt-6.2-astra:
+    family: codex
+    tiers: {coding: T1, reasoning: T1, review: T1}
+    at: xhigh
+    cost_band: high
+    source: models.dev
+    license: MIT
+    checked: "2026-12-06"
+  gpt-6.2-sol:
+    family: codex
+    tiers: {coding: T2, reasoning: T2, review: T2}
+    at: high
+    cost_band: medium
+    source: models.dev
+    license: MIT
+    checked: "2026-12-06"
+  gpt-6.1-terra:
+    family: codex
+    tiers: {coding: T3, reasoning: T3, review: T3}
+    at: high
+    cost_band: low
+    source: models.dev
+    license: MIT
+    checked: "2026-12-06"
+  gpt-6-luna:
+    family: codex
+    tiers: {coding: T4, reasoning: T4, review: T4}
+    at: high
+    cost_band: low
+    source: models.dev
+    license: MIT
+    checked: "2026-12-06"
+  # 非開放授權外部榜單僅留引用出處（kind: citation，零數值分數；本機可選配抓進 ~/.omnikit/dispatch/benchmarks.json）
+  external-reference-artificial-analysis:
+    kind: citation
+    source: artificialanalysis.ai
+    license: proprietary-no-redistribution
+    url: https://artificialanalysis.ai/
+    checked: "2026-12-06"
+    note: 僅供本機使用者選配透過 ARTIFICIAL_ANALYSIS_API_KEY 抓入私有快取，嚴禁將其分數提交至公開倉庫
