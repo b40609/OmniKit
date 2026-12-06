@@ -3503,7 +3503,8 @@ def effective_policy(pol, state=None):
     return eff
 
 
-def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, effort=None, brief_blocks=None):
+def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, effort=None, brief_blocks=None,
+               override_floor=False, data=None, state=None):
     """從 resolved() 的分派表挑這個任務類型要用的：第 1 個沒跳過、接這個任務的主路由（route），加最多 1 個備援；
     有前置（prework）就附第一個能派的；給了作者類別就附審查選項（第一個不同家模型的第二意見；額度到期改判只附成
     burn_extra 附加工作提示，不當審查，最後再過 cross_family_review_guard 驗作者家族）。
@@ -3657,7 +3658,11 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
            "antigravity_finish": list(AGY_FINISH_SHORT) if any(x["driver"] == "antigravity" for x in picked) else None}
     if bt_name:
         out.update({"brief_trial": bt_name, "brief_control": bt_ctrl, "brief_trial_why": bt_why})
-    return out
+    usable_opts = [_apply_effort(pol, mine, _brief_option(pol, mine, u), level, effort) for u in usable]
+    import routing_compiler
+    return routing_compiler.evaluate_floor_gate(
+        pol, out, data=data, state=state, usable_routes=usable_opts, override_floor=override_floor,
+    )
 
 
 def _runner():
@@ -3687,18 +3692,27 @@ def refactor_checklist(desc):
 
 
 def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
-    """brief 的純文字輸出，UTF-8 不超過 limit bytes。log 指令整行保留，放不下就提示改用 --track。"""
+    """brief 的純文字輸出，UTF-8 不超過 limit bytes（pinned 高風險硬停首行優先於極小 limit 永不截斷）。log 指令整行保留，放不下就提示改用 --track。"""
     p, verdict = b.get("primary"), "--verdict <pass|fail|partial|skipped>"
     rows = []  # (優先序, 文字)：0 是必要，數字越小越先保留；輸出照加入的順序
-    command_rows = set()
+    command_rows, pinned_rows = set(), set()
     track_hint = ""
 
-    def add(text, rank=0, *, command=False):
+    def add(text, rank=0, *, command=False, pinned=False):
         if command:
             command_rows.add(len(rows))
+        if pinned:
+            pinned_rows.add(len(rows))
         rows.append((rank, text))
 
+    fb = b.get("floor_blocked")
+    if isinstance(fb, dict) and fb.get("headline"):
+        add(fb["headline"], 0, pinned=True)
     add(f"brief：{b['task']} → {b['level_name']}（{b['level']}）；profile {b.get('profile') or '—'}")
+    if b.get("floor_override"):
+        add(b["floor_override"], 0)
+    elif b.get("floor_warning"):
+        add(b["floor_warning"], 1)
     if p:
         add(_brief_line("主路由", p))
         if p.get("when"):
@@ -3731,6 +3745,8 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
         if be:  # 額度到期改判只當附加工作：不算審查、不取代上面的跨家審查，放不下先裁
             add(f"  附加工作（額度快到期，不算審查）：{be['class']}（{be['model']}）{be['thinking_name']} {be['thinking']}"
                 f"{options_text(be)}；實例 {'、'.join(_clip(i, 24) for i in be['instances'][:2])}", 5)
+        if b.get("single_vendor_high_risk_gate"):
+            add(b["single_vendor_high_risk_gate"], 1)
     if p and p.get("effort_trial"):
         add(f"降檔閘 {p['effort_trial']}：這次是 {p['thinking']} 臂（{_clip(p.get('effort_why'), 40)}）；"
             f"兩臂 {' 對 '.join(p.get('effort_arms') or ())}，同一個工作包不換臂")
@@ -3813,7 +3829,7 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
     over = len(render(keep).encode("utf-8")) - limit
     original = rows.copy()
     if over > 0:
-        prose = sorted(keep - command_rows, key=lambda i: -len(rows[i][1].encode("utf-8")))
+        prose = sorted(keep - command_rows - pinned_rows, key=lambda i: -len(rows[i][1].encode("utf-8")))
         for i in prose:
             if over <= 0:
                 break
@@ -3846,6 +3862,12 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
         reason = track_hint or "log 指令超出顯示上限。"
         retry = "要記錄主路由，請移除 --author-class 並加上 --track。" if r is not None and not is_review_target else "請用相同參數加上 --track。"
         track_hint = reason + retry
+    if pinned_rows:
+        pin_txt = render(pinned_rows)
+        rest_txt = "\n".join(filter(None, (track_hint, render(keep - command_rows - pinned_rows))))
+        rem_b = max(0, limit - len(pin_txt.encode("utf-8")) - 1)
+        tail = rest_txt.encode("utf-8")[:rem_b].decode("utf-8", errors="ignore").rstrip()
+        return f"{pin_txt}\n{tail}" if tail else pin_txt
     text = "\n".join(filter(None, (track_hint, render(keep - command_rows))))
     return text.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
@@ -3880,6 +3902,8 @@ def write_pending(state, b, now=None):
         role = "reviewer"
         route_target = "review"
     else:
+        if isinstance(b.get("floor_blocked"), dict) and b["floor_blocked"].get("headline"):
+            raise SystemExit(b["floor_blocked"]["headline"])
         picked = b.get("primary")
         if not picked:
             raise SystemExit("這一級沒有可派的主路由，沒有東西可以追蹤（--track）；跑 show 看每個選項跳過的原因")
@@ -4110,6 +4134,8 @@ def main(argv=None):
                    help="任務說明（一句話即可）：含「重構／重寫／refactor／rewrite」時加印 fix commit 檢核表提示")
     p.add_argument("--force-review", default=None, metavar="理由",
                    help="跨家審查超過 3 輪硬斷路器後，僅在使用者明確特批加審時傳入授權理由放行")
+    p.add_argument("--override-floor", action="store_true",
+                   help="高風險職務未達能力下限時，經使用者明確拍板覆寫放行")
     p.add_argument("--json", action="store_true")
     sub.add_parser("check")
     p = p_log = sub.add_parser("log")
@@ -4183,18 +4209,26 @@ def main(argv=None):
     p_pl = sub.add_parser("plan", help="產出分工變更提案至 pending-plan.json（薄轉呼叫 routing_compiler）")
     p_pl.add_argument("--json", action="store_true")
     p_ap = sub.add_parser("apply", help="簽核套用 pending-plan.json 並備份舊版（薄轉呼叫 routing_compiler）")
+    p_ap.add_argument("--force", action="store_true")
     p_ap.add_argument("--json", action="store_true")
     p_rb = sub.add_parser("rollback", help="從 plan-history 還原已簽核分工計畫（薄轉呼叫 routing_compiler）")
     p_rb.add_argument("--version", help="指定 plan-history 內的備份檔名")
     p_rb.add_argument("--json", action="store_true")
+    p_df = sub.add_parser("diff", help="每週差異提醒（薄轉呼叫 routing_compiler digest）")
+    p_df.add_argument("--days", type=int, default=7)
+    p_df.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         return selftest()
-    if args.cmd in ("import-v3", "plan", "apply", "rollback"):
+    if args.cmd in ("import-v3", "plan", "apply", "rollback", "diff"):
         import routing_compiler
-        rc_argv = [args.cmd]
+        rc_argv = ["digest" if args.cmd == "diff" else args.cmd]
         if getattr(args, "version", None):
             rc_argv += ["--version", args.version]
+        if args.cmd == "diff":
+            rc_argv += ["--days", str(args.days)]
+        if getattr(args, "force", False):
+            rc_argv.append("--force")
         if getattr(args, "json", False):
             rc_argv.append("--json")
         return routing_compiler.main(rc_argv)
@@ -4275,7 +4309,8 @@ def main(argv=None):
                 if active_brief_trials(eff_pol, mine):
                     bblocks = brief_block_assignments(eff_pol, mine, hist_rows, pend_rows, args.work, project=project)
                 b = brief_pick(eff_pol, mine, live["table"], live["burn"], args.task, args.author_class,
-                               manual=live.get("manual"), effort=effort, brief_blocks=bblocks)
+                               manual=live.get("manual"), effort=effort, brief_blocks=bblocks,
+                               override_floor=args.override_floor, data=data, state=state)
                 target_pdir = _resolve_brief_project_dir(state, project) if is_rev_req else None
                 tamper_alert = test_tampering_alert_for(target_pdir) if (is_rev_req and target_pdir is not None) else None
                 b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,

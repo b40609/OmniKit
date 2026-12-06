@@ -910,7 +910,9 @@ ROUTING_FORBIDDEN_SCORE_KEYS = frozenset({"score", "scores", "metrics", "benchma
 ROUTING_TOP_ALLOWED_KEYS = frozenset({
     "schema_version", "checked", "stale_days", "tier_order", "allowed_licenses", "aliases", "models",
 })
-_NUMERIC_STR_RE = re.compile(r"^\s*[+-]?(?:\d+\.\d+|\d+(?:\.\d+)?%)\s*$")
+_NUMERIC_STR_RE = re.compile(
+    r"^\s*[+-]?(?:\d+(?:[.,]\d+)?%?|\d+(?:\.\d+)?\s*/\s*\d+(?:\.\d+)?)\s*$"
+)
 _BENCHMARK_SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", ".pytest_cache", ".ruff_cache"})
 
 
@@ -950,7 +952,11 @@ def check_routing_priors(data: Path) -> list[str]:
                     f"{show(priors_path)}: 頂層含未授權鍵 {', '.join(extra_top)}（僅允許 {sorted(ROUTING_TOP_ALLOWED_KEYS)}）"
                 )
             for top_k, top_v in doc.items():
-                if top_k in ("schema_version", "stale_days", "models"):
+                if top_k == "models":
+                    continue
+                if top_k in ("schema_version", "stale_days"):
+                    if not isinstance(top_v, int) or isinstance(top_v, bool) or top_v <= 0:
+                        errors.append(f"{show(priors_path)}: 頂層鍵 {top_k} 必須為正整數（禁止夾帶物件／清單／分數）")
                     continue
                 if _contains_numeric_score(top_v):
                     errors.append(f"{show(priors_path)}: 頂層鍵 {top_k} 禁止夾帶任何數值分數")

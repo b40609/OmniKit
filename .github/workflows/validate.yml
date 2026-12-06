@@ -79,9 +79,9 @@ jobs:
       - run: uv run engine/scripts/account_pool.py --selftest
       - run: uv run engine/scripts/account_pool.py status > /dev/null
       - run: uv run engine/scripts/account_pool.py failover > /dev/null
-      - run: uv run engine/scripts/model_eval.py --selftest
-      - run: uv run engine/scripts/model_eval.py suite > /dev/null
-      - run: uv run engine/scripts/model_eval.py diff > /dev/null
+      - run: uv run engine/scripts/routing_compiler.py --selftest
+      - run: uv run engine/scripts/routing_compiler.py digest > /dev/null
+      - run: uv run engine/scripts/dispatch.py diff > /dev/null
       - run: uv run engine/scripts/pool_setup.py --selftest
       - run: uv run engine/scripts/pool_setup.py recommend > /dev/null
       # 飽和式調研：帳本、停止條件、各管道的解析（假的 gh 與網路）

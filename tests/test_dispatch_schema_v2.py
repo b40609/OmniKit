@@ -1,6 +1,6 @@
 """Phase 1 單元測試：dispatch.py 去噪計量 Schema v2、源頭寫入防呆、v1 非破壞性回溯瀑布流、
 複合缺陷覆寫保護（Defect-Override Guard）、Wilson CI、annotations.jsonl 覆寫、
-log.fields 契約漂移檢查、model_eval.py weekly_diff 去噪對接與 backfill-audit 零寫改驗證。
+log.fields 契約漂移檢查、routing_compiler.py digest 去噪對接與 backfill-audit 零寫改驗證。
 
 嚴守 PR #14 隔離鐵律：所有狀態讀寫均隔離在 pytest tmp_path，絕不觸碰真實家目錄設定。
 """
@@ -22,8 +22,8 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import dispatch  # noqa: E402
-import model_eval  # noqa: E402
 import profiles  # noqa: E402
+import routing_compiler  # noqa: E402
 
 POL = dispatch.policy(ROOT / "data")
 T0 = datetime(2026, 11, 29, 8, 0, tzinfo=UTC)
@@ -697,7 +697,7 @@ def test_annotations_override_without_mutating_log(isolated_state: Path):
     assert rep["defect_total"] == 0
 
 
-# ---------- 5. check() 偵測 log.fields 漂移 與 model_eval.py weekly_diff 去噪不誤退 ----------
+# ---------- 5. check() 偵測 log.fields 漂移 與 routing_compiler.py digest 去噪不誤退 ----------
 
 
 def test_check_detects_log_fields_drift():
@@ -716,14 +716,20 @@ def test_trials_and_weekly_diff_denoise_quota_and_verify_catches(isolated_state:
     # 若不扣噪：試用模型 29 筆含 5 筆撞額度 fail + 3 筆 verify 抓蟲 fail + 1 筆 eval fail -> first_pass 僅 20/29 = 69.0%（誤退回！）
     # 去噪後：5 筆撞額度 model_ok=None 排除、1 筆 eval 排除、3 筆 verify 抓蟲 model_ok=True -> 去噪良率 23/23 = 100%
     # （Wilson 95% CI 下限 0.8569 > 0.85，不誤退且觸發 ceiling_warn！）
-    tr_doc = model_eval.load_trials(isolated_state)
-    tr_doc["models"]["claude-sonnet-5-5"] = {
-        "status": "trial",
-        "role": "medium",
-        "baseline": "claude-opus",
-        "smoke": {},
-    }
-    model_eval.save_trials(isolated_state, tr_doc, now=T0)
+    tr_file = isolated_state / "dispatch" / "trials.json"
+    tr_file.parent.mkdir(parents=True, exist_ok=True)
+    tr_file.write_text(json.dumps({
+        "schema_version": 1,
+        "updated_at": T0.isoformat(timespec="seconds"),
+        "models": {
+            "claude-sonnet-5-5": {
+                "status": "trial",
+                "role": "medium",
+                "baseline": "claude-opus",
+                "smoke": {},
+            }
+        },
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
 
     lp = dispatch.log_path(isolated_state)
     # 20 筆正常 pass
@@ -828,7 +834,7 @@ def test_trials_and_weekly_diff_denoise_quota_and_verify_catches(isolated_state:
     assert tr_res["trial_n"] == 23 and tr_res["trial_rate"] == 1.0
     assert tr_res["raw_trial_n"] == 29 and round(tr_res["raw_trial_rate"], 4) == round(20 / 29, 4)
 
-    diff = model_eval.weekly_diff(
+    diff = routing_compiler.digest(
         isolated_state,
         ROOT / "data",
         {"thinking_preference": "max_available"},
@@ -909,11 +915,13 @@ def test_context_respects_config_repo_and_blocks_silent_fallback(isolated_state:
 def test_p1_1_quality_escalation_credits_initial_model_and_matches_weekly_diff(isolated_state: Path):
     """P1-1：Sonnet 20 過＋10 筆品質升級改 Opus 過關，Opus 10 過；clean_table / stats / weekly_diff 三處必須一致判定退回。"""
     lp = dispatch.log_path(isolated_state)
-    model_eval.save_trials(
-        isolated_state,
-        {"models": {"claude-sonnet-5-5": {"status": "trial", "role": "medium", "baseline": "claude-opus", "smoke": {}}}},
-        now=T0,
-    )
+    tr_file = isolated_state / "dispatch" / "trials.json"
+    tr_file.parent.mkdir(parents=True, exist_ok=True)
+    tr_file.write_text(json.dumps({
+        "schema_version": 1,
+        "updated_at": T0.isoformat(timespec="seconds"),
+        "models": {"claude-sonnet-5-5": {"status": "trial", "role": "medium", "baseline": "claude-opus", "smoke": {}}},
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
     for i in range(20):
         dispatch.append(lp, dispatch.make_record(
             POL, _ns(task="docs", cls="claude-sonnet", thinking="medium", verdict="pass"),
@@ -937,7 +945,7 @@ def test_p1_1_quality_escalation_credits_initial_model_and_matches_weekly_diff(i
     assert clean_by_model["claude-opus-5-5"]["ok"] == 10 and clean_by_model["claude-opus-5-5"]["n"] == 10
     assert st["trials"]["sonnet-trial"][0]["revert"] is True
 
-    diff = model_eval.weekly_diff(isolated_state, ROOT / "data", {}, days=7, now=T0)
+    diff = routing_compiler.digest(isolated_state, ROOT / "data", {}, days=7, now=T0)
     by_kind = {it["kind"]: it for it in diff["items"]}
     assert "trial_demote" in by_kind and "trial_promote" not in by_kind
 
