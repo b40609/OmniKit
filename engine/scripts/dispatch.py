@@ -634,8 +634,12 @@ def check(pol, mine=None):
                     if not isinstance(tr, dict) or tr.get("kind") != "brief_block":
                         errors.append(f"個人層 brief_trials：共用層 trials 沒有這個深化區塊試行（kind: brief_block）：{tname}")
         if mine.get("pins") is not None:
+            import accounts
             import routing_compiler
-            errors.extend(routing_compiler.validate_pins(pol, mine))
+            repo_data = Path(__file__).resolve().parents[2] / "data"
+            terms_doc = accounts.load_terms(repo_data) if repo_data.is_dir() else None
+            priors_doc = routing_compiler.load_priors(repo_data) if repo_data.is_dir() else None
+            errors.extend(routing_compiler.validate_pins(pol, mine, terms=terms_doc, priors=priors_doc))
         overrides = mine.get("effort_overrides")
         if overrides is not None:
             if not isinstance(overrides, dict):
@@ -893,7 +897,8 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                              "superseded_for": superseded_for, "standby": standby,
                              "opt_in_missing": opt_in_missing, "fallback_for": o.get("fallback_for"), "unverified": unverified,
                              "skip": bool(filtered) or single_vendor_skip or bool(superseded) or not inst,
-                             "trial": o.get("trial"), "pending": o.get("pending"), "note": o.get("note"), "role": o.get("role")})
+                             "trial": o.get("trial"), "pending": o.get("pending"), "note": o.get("note"), "role": o.get("role"),
+                             "duty": o.get("duty"), "tier": o.get("tier")})
         out[level] = {"name": lv.get("name", level), "tasks": tasks, "options": rows}
     return out
 
@@ -3478,6 +3483,8 @@ def effective_policy(pol, state=None):
                     "max_thinking": "xhigh",
                 }
     eff["model_classes"] = eff_classes
+    if isinstance(plan_doc.get("model_tiers"), dict):
+        eff["_model_tiers"] = dict(plan_doc["model_tiers"])
     eff_levels = {}
     for lv_name, lv in (pol.get("levels") or {}).items():
         lv_cp = dict(lv)
@@ -3486,8 +3493,11 @@ def effective_policy(pol, state=None):
             if valid_routes:
                 lv_cp["route"] = valid_routes
         if isinstance(reviews_map, dict) and isinstance(reviews_map.get(lv_name), list):
-            valid_revs = [o for o in reviews_map[lv_name] if isinstance(o, dict) and o.get("class") in eff_classes]
-            lv_cp["second_opinion"] = valid_revs
+            raw_revs = reviews_map[lv_name]
+            valid_revs = [o for o in raw_revs if isinstance(o, dict) and o.get("class") in eff_classes]
+            # P2-4：原計畫非空卻全因類別改名被篩空時，保留靜態 second_opinion 免靜默關閉審查
+            if valid_revs or not raw_revs:
+                lv_cp["second_opinion"] = valid_revs
         eff_levels[lv_name] = lv_cp
     eff["levels"] = eff_levels
     return eff
@@ -3545,7 +3555,7 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
             fam, author_model = model_family(pol, author_class), classes[author_class]["model"]
 
             def _family_ok(o):
-                """不同家、不同模型、接這個任務；選項寫了 author_families 的只審那幾家的產出。"""
+                """不同家、不同模型、接這個任務；選項寫了 author_families 的只審那幾家的產出；編譯計畫另強制 tier 門檻。"""
                 if o["kind"] != "second_opinion" or not takes(o):
                     return False
                 if model_family(pol, o["class"]) == fam or o["model"] == author_model:
@@ -3553,7 +3563,19 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                 if o.get("author_families") and fam not in o["author_families"]:
                     return False
                 # 政策明訂 gemini-pro（Neon）僅作審 Claude Opus 的備援，不得降級審 Claude Fable
-                return not (author_class == "claude-fable" and o["class"] == "gemini-pro")
+                if author_class == "claude-fable" and o["class"] == "gemini-pro":
+                    return False
+                # P1-3：來自編譯器計畫的審查選項帶 tier 欄位時，強制守住 reviewer_code <= T3 與 reviewer_arch <= author_tier
+                if o.get("tier") is not None:
+                    import routing_compiler
+                    rev_duty = o.get("duty") or (duty_for(task, author_class=author_class) if task in TASK_DUTY_MAP else None)
+                    if rev_duty == "reviewer_code" and not routing_compiler.tier_meets_floor(o["tier"], "T3"):
+                        return False
+                    if rev_duty == "reviewer_arch":
+                        author_tier = (pol.get("_model_tiers") or {}).get(author_class)
+                        if not routing_compiler.check_reviewer_arch_eligible(o["tier"], author_tier):
+                            return False
+                return True
 
             def _standby(o):
                 """主選項只審特定家族（例如 Fable 只審 Gemini）而作者不在其中時，被它取代的備援（Opus xhigh）照樣能用。"""

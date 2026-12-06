@@ -907,6 +907,10 @@ def _skills_root_for(data: Path) -> Path | None:
 ROUTING_ALLOWED_LICENSES = frozenset({"MIT", "Apache-2.0", "CC-BY-4.0", "CC0-1.0"})
 ROUTING_VALID_TIERS = frozenset({"T1", "T2", "T3", "T4"})
 ROUTING_FORBIDDEN_SCORE_KEYS = frozenset({"score", "scores", "metrics", "benchmark", "benchmarks", "elo", "rating"})
+ROUTING_TOP_ALLOWED_KEYS = frozenset({
+    "schema_version", "checked", "stale_days", "tier_order", "allowed_licenses", "aliases", "models",
+})
+_NUMERIC_STR_RE = re.compile(r"^\s*[+-]?(?:\d+\.\d+|\d+(?:\.\d+)?%)\s*$")
 _BENCHMARK_SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", ".pytest_cache", ".ruff_cache"})
 
 
@@ -915,6 +919,8 @@ def _contains_numeric_score(val) -> bool:
         return False
     if isinstance(val, (int, float)):
         return True
+    if isinstance(val, str):
+        return bool(_NUMERIC_STR_RE.match(val))
     if isinstance(val, dict):
         return any(_contains_numeric_score(v) for v in val.values())
     if isinstance(val, list):
@@ -924,10 +930,11 @@ def _contains_numeric_score(val) -> bool:
 
 def check_routing_priors(data: Path) -> list[str]:
     """G-01 授權白名單與私有基準檔機械守門：
-    1. data/routing/model-priors.yaml 必填 source/license/checked；
-    2. 非白名單授權僅許 kind: citation 且不得攜帶數值分數或 tiers；
-    3. 白名單條目只允許離散序位 T1..T4 或 null，禁止 0..1 連續分數；
-    4. 嚴禁公開倉庫內出現本機私有快取 benchmarks.json。"""
+    1. data/routing/model-priors.yaml 頂層僅允許白名單元資料鍵，禁止偷塞額外榜單或數值；
+    2. 每一筆 models 必填 source/license/checked；
+    3. 所有 kind: citation（不論授權）與非白名單授權一律禁止 tiers 與任何數值／小數分數；
+    4. 白名單非 citation 條目僅允許離散序位 T1..T4 或 null，禁止連續數值分數；
+    5. 嚴禁公開倉庫內出現本機私有快取 benchmarks.json。"""
     errors: list[str] = []
     priors_path = data / "routing" / "model-priors.yaml"
     if priors_path.is_file():
@@ -937,6 +944,16 @@ def check_routing_priors(data: Path) -> list[str]:
             errors.append(f"{show(priors_path)}: YAML 無法解析：{e}")
             doc = None
         if isinstance(doc, dict):
+            extra_top = sorted(set(doc.keys()) - ROUTING_TOP_ALLOWED_KEYS)
+            if extra_top:
+                errors.append(
+                    f"{show(priors_path)}: 頂層含未授權鍵 {', '.join(extra_top)}（僅允許 {sorted(ROUTING_TOP_ALLOWED_KEYS)}）"
+                )
+            for top_k, top_v in doc.items():
+                if top_k in ("schema_version", "stale_days", "models"):
+                    continue
+                if _contains_numeric_score(top_v):
+                    errors.append(f"{show(priors_path)}: 頂層鍵 {top_k} 禁止夾帶任何數值分數")
             models = doc.get("models")
             if not isinstance(models, dict) or not models:
                 errors.append(f"{show(priors_path)}: models 必須為非空對照表")
@@ -962,21 +979,21 @@ def check_routing_priors(data: Path) -> list[str]:
                         errors.append(
                             f"{show(priors_path)}: models.{mid} 含禁止的原始數值分數鍵 {', '.join(bad_keys)}"
                         )
-                    if lic not in ROUTING_ALLOWED_LICENSES:
-                        if kind != "citation":
+                    if kind == "citation" or lic not in ROUTING_ALLOWED_LICENSES:
+                        if lic not in ROUTING_ALLOWED_LICENSES and kind != "citation":
                             errors.append(
                                 f"{show(priors_path)}: models.{mid} 授權「{lic}」不在開放白名單 "
                                 f"{sorted(ROUTING_ALLOWED_LICENSES)} 內，必須標記 kind: citation 且不得含分數"
                             )
                         if "tiers" in entry and entry["tiers"] is not None:
                             errors.append(
-                                f"{show(priors_path)}: models.{mid} 非白名單授權不得攜帶 tiers 欄位"
+                                f"{show(priors_path)}: models.{mid}（citation 或非白名單授權）不得攜帶 tiers 欄位"
                             )
                         if _contains_numeric_score(entry):
                             errors.append(
-                                f"{show(priors_path)}: models.{mid} 非白名單授權不得攜帶任何數值分數"
+                                f"{show(priors_path)}: models.{mid}（citation 或非白名單授權）不得攜帶任何數值分數"
                             )
-                    elif kind != "citation":
+                    else:
                         tiers = entry.get("tiers")
                         if not isinstance(tiers, dict) or not tiers:
                             errors.append(f"{show(priors_path)}: models.{mid} 缺少離散序位 tiers 對照表")

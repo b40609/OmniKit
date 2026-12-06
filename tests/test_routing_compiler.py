@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -285,12 +286,39 @@ def test_beta_posterior_three_conditions_and_plan_apply_rollback(tmp_path: Path)
     assert old_c["n_raw"] == 24 and old_c["n_eff"] < 8.0
     assert routing_compiler.should_propose_swap(old_c, i_post)[0] is False
 
-    # 完整簽核流：import-v3 → plan（寫 pending）→ apply（備份 plan-history）→ rollback 秒退
+    # 完整簽核流：先驗 P1-1（零 log 與現任勝出皆不產提案），再以挑戰者 24 筆勝出觸發 plan → apply → rollback
     state = tmp_path / "flow"
     mine = dispatch.personal(dispatch.SAMPLE_PROFILE)
     routing_compiler.import_v3(ROOT / "data", state, POL, mine, now=now)
-    p_res = routing_compiler.plan(ROOT / "data", state, POL, mine, now=now, rows=rows)
+    p_empty = routing_compiler.plan(ROOT / "data", state, POL, mine, now=now, rows=[])
+    assert p_empty["has_pending"] is False and p_empty["diffs"] == []
+    assert not routing_compiler.pending_plan_path(state).exists()
+
+    # 現任（gemini-4-neon xhigh）勝過挑戰者（claude-opus-5-5 high）時，不應提出替換
+    p_inc_wins = routing_compiler.plan(ROOT / "data", state, POL, mine, now=now, rows=rows)
+    assert p_inc_wins["has_pending"] is False
+
+    # 挑戰者（claude-opus-5-5 high）24 筆全過勝過現任（gemini-4-neon xhigh）24 筆 10 過 14 敗 -> 滿足三條件才提案
+    challenger_rows: list[dict] = []
+    for i in range(24):
+        ts = (now - timedelta(days=i % 10)).isoformat(timespec="seconds")
+        challenger_rows.append({
+            "schema_version": 2, "origin": "field", "role": "reviewer", "task": "code-small",
+            "level": "medium", "class": "gemini-pro", "model": "gemini-4-neon", "thinking": "high",
+            "judged_model": "claude-opus-5-5", "judged_thinking": "high",
+            "verdict": "pass", "subject_pass": True, "review_findings": 0,
+            "project": "Demo", "work_id": f"win-opus-{i}", "ts": ts,
+        })
+        challenger_rows.append({
+            "schema_version": 2, "origin": "field", "role": "reviewer", "task": "code-small",
+            "level": "medium", "class": "claude-opus", "model": "claude-opus-5-5", "thinking": "high",
+            "judged_model": "gemini-4-neon", "judged_thinking": "xhigh",
+            "verdict": "pass", "subject_pass": (i < 10), "review_findings": 0 if i < 10 else 2,
+            "project": "Demo", "work_id": f"lose-neon-{i}", "ts": ts,
+        })
+    p_res = routing_compiler.plan(ROOT / "data", state, POL, mine, now=now, rows=challenger_rows)
     assert p_res["has_pending"] is True and routing_compiler.pending_plan_path(state).is_file()
+    assert any("claude-opus" in e["reason"] for e in p_res["evidence"])
     # plan 尚未 apply 前，compiled-plan.json 仍維持原 import-v3
     assert routing_compiler.load_compiled_plan(state)["source"] == "import-v3"
     a_res = routing_compiler.apply(state, now=now)
@@ -371,3 +399,205 @@ def test_pins_validation_and_pr2_review_five_p2_regressions(tmp_path: Path) -> N
     assert err1 is None and doc1["models"]["claude-opus-5-5"]["tiers"]["coding"] == "T1"
     doc2, err2 = routing_compiler.refresh_benchmarks(bm_st, lambda: (_ for _ in ()).throw(RuntimeError("network down")))
     assert err2 is not None and doc2["models"]["claude-opus-5-5"]["tiers"]["coding"] == "T1"
+
+
+def test_r1_p1_2_pins_cannot_bypass_hard_floor_or_terms_and_task_key_works(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR-3 R1 P1-2 / P2-1 / P2-2：pin 嚴禁繞過高風險硬下限與規約 forbidden；任務名作鍵必生效。"""
+    mine = dispatch.personal(dispatch.SAMPLE_PROFILE)
+
+    # 1. T3 模型（claude-sonnet）不可 pin 到硬下限 T1 之 architect，validate_pins / check / compile_plan 全擋
+    m_arch = {**mine, "pins": {"architect": "claude-sonnet"}}
+    v_errs = routing_compiler.validate_pins(POL, m_arch, priors=PRIORS)
+    assert v_errs and any("硬下限" in e and "architect" in e for e in v_errs)
+    assert any("硬下限" in e for e in dispatch.check(POL, m_arch))
+    with pytest.raises(ValueError, match="硬下限"):
+        routing_compiler.compile_plan(POL, m_arch, PRIORS)
+
+    # 2. T3 模型（gemini-fast）不可 pin 到硬下限 T2 之 verifier
+    m_ver = {**mine, "pins": {"verifier": "gemini-fast"}}
+    assert any("verifier" in e and "硬下限" in e for e in routing_compiler.validate_pins(POL, m_ver, priors=PRIORS))
+
+    # 3. 任務名作鍵（orders -> risk-lead）且達 T1 硬下限必通過並置頂
+    m_task = {
+        "instances": {
+            "cl_a": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "ok"},
+            "ag_a": {"driver": "antigravity", "classes": ["gemini-carbon"], "owner": "self", "tos_ack": "ok"},
+        },
+        "pins": {"orders": "claude-opus"},
+    }
+    assert routing_compiler.validate_pins(POL, m_task, priors=PRIORS) == []
+    cp = routing_compiler.compile_plan(POL, m_task, PRIORS)
+    assert cp["duties"]["risk-lead"]["candidates"][0]["class"] == "claude-opus"
+    assert cp["duties"]["risk-lead"]["candidates"][0]["pinned"] is True
+
+    # 4. P2-1：dispatch.check 傳入 terms 擋下 forbidden pin（包含未列該 driver 實例的預設 auth_mode）
+    import accounts
+
+    monkeypatch.setattr(accounts, "terms_row", lambda _t, _d, _a=None: ("test", {"auto_dispatch": "forbidden"}))
+    m_forbid = {"pins": {"lead": "claude-opus"}}  # 無 instances 也必以預設 auth_mode 攔截
+    chk_errs = dispatch.check(POL, m_forbid)
+    assert any("provider-terms.md" in e and "forbidden" in e for e in chk_errs)
+
+
+def test_r1_p1_3_compiled_reviewer_arch_enforces_tier_and_preserves_governance_flags(tmp_path: Path) -> None:
+    """PR-3 R1 P1-3：reviewer_arch 排除 T3/T4、保留 usage_gate/author_families，且 brief_pick 強制 <= author_tier。"""
+    mine_full = {
+        "instances": {
+            "cl_a": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-sonnet", "claude-fable"], "owner": "self", "tos_ack": "ok"},
+            "ag_a": {"driver": "antigravity", "classes": ["gemini-carbon", "gemini-pro", "gemini-fast"], "owner": "self", "tos_ack": "ok"},
+            "cx_a": {"driver": "codex", "classes": ["codex-sol", "codex-luna"], "owner": "self", "tos_ack": "ok"},
+        },
+        "opt_in_classes": ["claude-fable"],
+        "visibility": "visible",
+    }
+    cp = routing_compiler.compile_plan(POL, mine_full, PRIORS, status="accepted")
+
+    # 1. high/architecture 審查清單絕不含 T3/T4（gemini-fast / claude-sonnet / codex-luna）
+    high_revs = cp["reviews_by_level"]["high"]
+    high_classes = [o["class"] for o in high_revs]
+    assert "gemini-fast" not in high_classes
+    assert "claude-sonnet" not in high_classes
+    assert "codex-luna" not in high_classes
+    # 治理欄位保留：codex-sol 維持 usage_gate=below_threshold；claude-fable 維持 author_families=['gemini']
+    sol_opt = next(o for o in high_revs if o["class"] == "codex-sol")
+    assert sol_opt.get("usage_gate") == "below_threshold"
+    fable_opt = next(o for o in high_revs if o["class"] == "claude-fable")
+    assert fable_opt.get("author_families") == ["gemini"]
+
+    # 2. 寫入 compiled-plan.json 並走 effective_policy -> resolved -> brief_pick 端到端實測
+    state = tmp_path / "st"
+    cpath = routing_compiler.compiled_plan_path(state)
+    cpath.parent.mkdir(parents=True, exist_ok=True)
+    cpath.write_text(json.dumps(cp, ensure_ascii=False, indent=2), encoding="utf-8")
+    eff = dispatch.effective_policy(POL, state)
+
+    # 2a. 作者 claude-opus（T1），所有 T1 跨家不可用（只剩 T2 gemini-pro / codex-sol 與 T3 gemini-fast）-> 絕不降級誤派
+    mine_no_t1_cross = {
+        "instances": {
+            "cl_a": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "ok"},
+            "ag_a": {"driver": "antigravity", "classes": ["gemini-pro", "gemini-fast"], "owner": "self", "tos_ack": "ok"},
+            "cx_a": {"driver": "codex", "classes": ["codex-sol"], "owner": "self", "tos_ack": "ok"},
+        },
+        "visibility": "visible",
+    }
+    t_no_t1 = dispatch.resolved(eff, mine_no_t1_cross, "claude")
+    rev_t1 = dispatch.brief_pick(eff, mine_no_t1_cross, t_no_t1, None, "major-change", "claude-opus")["review"]
+    assert rev_t1["source"] == "none", f"T1 作者不應降級派 T2/T3 審查：{rev_t1}"
+
+    # 2b. 作者 gemini-pro（T2），只剩 codex-sol（T2）時，用量未超標可派、超標受 usage_gate 攔截
+    mine_t2 = {
+        "instances": {
+            "ag_a": {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "ok"},
+            "cx_a": {"driver": "codex", "classes": ["codex-sol"], "owner": "self", "tos_ack": "ok"},
+        },
+        "visibility": "visible",
+    }
+    t_ok = dispatch.resolved(eff, mine_t2, "antigravity", usage={"cx_a": {"pct": 30.0, "threshold": 70, "over": False}})
+    rev_ok = dispatch.brief_pick(eff, mine_t2, t_ok, None, "major-change", "gemini-pro")["review"]
+    assert rev_ok["source"] == "cross_vendor" and rev_ok["class"] == "codex-sol"
+
+    t_over = dispatch.resolved(eff, mine_t2, "antigravity", usage={"cx_a": {"pct": 85.0, "threshold": 70, "over": True}})
+    rev_over = dispatch.brief_pick(eff, mine_t2, t_over, None, "major-change", "gemini-pro")["review"]
+    assert rev_over["source"] == "none"
+
+
+def test_r1_p1_4_g01_blocks_citation_scores_and_extra_top_keys(tmp_path: Path) -> None:
+    """PR-3 R1 P1-4：MIT+citation 夾帶分數／字串分數，或 models 外頂層夾帶 leaderboard，validate 必全擋。"""
+    # 1. R1 重現腳本 A（頂層 leaderboard + MIT citation 帶 tiers/quality_index）
+    d1 = tmp_path / "repro_a" / "data"
+    (d1 / "routing").mkdir(parents=True)
+    (d1 / "routing" / "model-priors.yaml").write_text(
+        "leaderboard: {gpt-x: 0.93, claude-y: 0.88}\n"
+        "models:\n"
+        "  m1:\n"
+        "    kind: citation\n"
+        "    source: artificialanalysis.ai\n"
+        "    license: MIT\n"
+        "    checked: '2026-12-01'\n"
+        "    tiers: {coding: 0.93}\n"
+        "    quality_index: 0.88\n",
+        encoding="utf-8",
+    )
+    errs1 = validate.check_routing_priors(d1)
+    assert any("leaderboard" in e for e in errs1)
+    assert any("citation" in e and "tiers" in e for e in errs1)
+    assert any("quality_index" in e or "分數" in e for e in errs1)
+
+    # 2. 字串偽裝分數（"0.93" / "92%"）亦必擋
+    d2 = tmp_path / "str_score" / "data"
+    (d2 / "routing").mkdir(parents=True)
+    (d2 / "routing" / "model-priors.yaml").write_text(
+        "schema_version: 1\n"
+        "models:\n"
+        "  m2:\n"
+        "    kind: citation\n"
+        "    source: models.dev\n"
+        "    license: MIT\n"
+        "    checked: '2026-12-06'\n"
+        "    note: '0.93'\n",
+        encoding="utf-8",
+    )
+    errs2 = validate.check_routing_priors(d2)
+    assert errs2 and any("0.93" in e or "數值" in e for e in errs2)
+
+
+def test_r1_p2_apply_hash_guard_multi_rollback_fallback_and_judged_model(tmp_path: Path) -> None:
+    """PR-3 R1 P2-3 / P2-4 / P2-5：apply 基準雜湊防盲蓋、連續多步 rollback、審查全篩空回退、缺 judged_model 不錯歸審查者。"""
+    now = datetime(2026, 12, 6, 10, 0, tzinfo=UTC)
+    state = tmp_path / "st_p2"
+    mine = dispatch.personal(dispatch.SAMPLE_PROFILE)
+    routing_compiler.import_v3(ROOT / "data", state, POL, mine, now=now)
+
+    # 1. P2-3a：plan 之後現行計畫被外部改寫，apply 預設拒覆蓋，--force 才放行
+    mine_p1 = {**mine, "pins": {"builder": "claude-opus"}}
+    res1 = routing_compiler.plan(ROOT / "data", state, POL, mine_p1, now=now + timedelta(seconds=1), rows=[])
+    assert res1["has_pending"] is True
+    cpath = routing_compiler.compiled_plan_path(state)
+    tampered = json.loads(cpath.read_text(encoding="utf-8"))
+    tampered["external_edit"] = True
+    cpath.write_text(json.dumps(tampered, ensure_ascii=False, indent=2), encoding="utf-8")
+    with pytest.raises(ValueError, match="拒絕盲覆蓋"):
+        routing_compiler.apply(state, now=now + timedelta(seconds=2))
+    ap1 = routing_compiler.apply(state, now=now + timedelta(seconds=3), force=True)
+    assert ap1["applied"] is True
+
+    # 2. P2-3b：再簽核第二版，接著連續 rollback 兩次應分別退回 v1（compiler）與 v0（import-v3），且留下 pre-rollback 備份
+    mine_p2 = {**mine, "pins": {"lead": "claude-opus"}}
+    res2 = routing_compiler.plan(ROOT / "data", state, POL, mine_p2, now=now + timedelta(seconds=4), rows=[])
+    assert res2["has_pending"] is True
+    ap2 = routing_compiler.apply(state, now=now + timedelta(seconds=5))
+    assert ap2["applied"] is True
+
+    rb1 = routing_compiler.rollback(state, now=now + timedelta(seconds=6))
+    assert rb1["rolled_back"] is True and rb1["pre_rollback_backup"] is not None
+    assert Path(rb1["pre_rollback_backup"]).name.startswith("pre-rollback-")
+    assert routing_compiler.load_compiled_plan(state)["source"] == "compiler"
+
+    rb2 = routing_compiler.rollback(state, now=now + timedelta(seconds=7))
+    assert rb2["rolled_back"] is True and rb2["restored_from"] != rb1["restored_from"]
+    assert routing_compiler.load_compiled_plan(state)["source"] == "import-v3"
+
+    # 3. P2-4：compiled-plan.json 審查清單原非空但所指類別全改名消失時，effective_policy 回退保留靜態 second_opinion
+    st_fb = tmp_path / "st_fb"
+    fb_path = routing_compiler.compiled_plan_path(st_fb)
+    fb_path.parent.mkdir(parents=True, exist_ok=True)
+    fb_path.write_text(json.dumps({
+        "status": "accepted",
+        "routes_by_level": {},
+        "reviews_by_level": {"high": [{"class": "renamed-removed-model", "thinking": "high"}]},
+    }, ensure_ascii=False), encoding="utf-8")
+    eff_fb = dispatch.effective_policy(POL, st_fb)
+    assert eff_fb["levels"]["high"]["second_opinion"] == POL["levels"]["high"]["second_opinion"]
+
+    # 4. P2-5：非 verify 審查缺 judged_model 且 subject_pass=False 時跳過，不錯歸審查者自己模型
+    missing_jm_rows = [
+        {
+            "schema_version": 2, "origin": "field", "role": "reviewer", "task": "code-small",
+            "level": "medium", "class": "claude-opus", "model": "claude-opus-5-5", "thinking": "high",
+            "verdict": "pass", "subject_pass": False, "review_findings": 3,
+            "project": "Demo", "work_id": f"no-jm-{i}", "ts": now.isoformat(timespec="seconds"),
+        }
+        for i in range(5)
+    ]
+    posts_jm = routing_compiler.compute_posteriors(missing_jm_rows, POL, PRIORS, now=now)
+    assert posts_jm == {}

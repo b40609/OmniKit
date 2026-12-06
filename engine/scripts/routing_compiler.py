@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import hashlib
 import json
 import math
 import sys
@@ -467,14 +468,22 @@ def compute_posteriors(
         duty = _project_duty_from_record(proj)
         if duty is None:
             continue
-        # 審查者評的是被審模型（若審人本身表現另計；此處針對 judged_model 歸屬作者模型，或 verify 歸屬執行模型）
-        target_model = proj.get("judged_model") if (proj.get("role") == "reviewer" and proj.get("task") != "verify" and proj.get("judged_model")) else proj.get("model")
-        if not target_model:
+        # P2-5：非 verify 審查紀錄缺少顯式 judged_model 時（project_record 會預設回填審查者自身 model），
+        # 直接略過，絕不把被審者通過與否錯算到審查者模型
+        if proj.get("role") == "reviewer" and proj.get("task") != "verify":
+            raw_jm = raw.get("judged_model")
+            proj_jm = proj.get("judged_model")
+            if not raw_jm and (not proj_jm or proj_jm == proj.get("model")):
+                continue
+            target_model = raw_jm or proj_jm
+            eval_duty = dispatch.duty_for(str(proj["task"]))
+        else:
+            target_model = proj.get("model")
+            eval_duty = duty
+        if not target_model or not eval_duty:
             continue
         cm = canonical_model(str(target_model), priors)
         tband = _thinking_band(proj.get("judged_thinking") or proj.get("thinking"))
-        # 審查者評的是作者執行該任務的品質 → 歸回該任務的執行職務（若無 judged_model 則維持審查職務）
-        eval_duty = dispatch.duty_for(str(proj["task"])) if (proj.get("role") == "reviewer" and proj.get("task") != "verify" and proj.get("judged_model")) else duty
         ts = _parse_dt(proj.get("ts")) or now_dt
         wid = str(proj.get("work_id") or "").strip()
         if not wid or wid == dispatch.UNSCOPED_REVIEW_WORK_ID:
@@ -549,8 +558,36 @@ def should_propose_swap(challenger: dict[str, Any] | None, incumbent: dict[str, 
 
 # ---------- 確定性字典序編譯器 ----------
 
-def validate_pins(pol: dict[str, Any], mine: dict[str, Any] | None, terms: dict[str, Any] | None = None) -> list[str]:
-    """檢查個人 dispatch.md 的 pins 欄位：必須指向存在類別且不得違反 provider-terms.md 的 forbidden。"""
+def _pin_for_duty(pins_raw: dict[str, Any], duty: str) -> tuple[str | None, str | None]:
+    """同時支援以職務名或映射到該職務的任務名設定 pins（職務名優先）。"""
+    spec = pins_raw.get(duty)
+    if spec is None:
+        for task_name, (exec_d, _rev_d) in dispatch.TASK_DUTY_MAP.items():
+            if exec_d == duty and task_name in pins_raw:
+                spec = pins_raw[task_name]
+                break
+    if isinstance(spec, str):
+        return spec, None
+    if isinstance(spec, dict):
+        cls_name = spec.get("class")
+        th = spec.get("thinking")
+        return (cls_name if isinstance(cls_name, str) else None), (th if isinstance(th, str) else None)
+    return None, None
+
+
+def validate_pins(
+    pol: dict[str, Any],
+    mine: dict[str, Any] | None,
+    terms: dict[str, Any] | None = None,
+    priors: dict[str, Any] | None = None,
+    *,
+    benchmarks: dict[str, Any] | None = None,
+    now: datetime | None = None,
+) -> list[str]:
+    """檢查個人 dispatch.md 的 pins 欄位：
+    1. 指向存在模型類別且不得預設 max/ultra；
+    2. 不得違反 provider-terms.md 的 auto_dispatch: forbidden（含未列實例時以預設 auth_mode 檢查）；
+    3. 針對 hard_stop 高風險職務（architect/risk-lead/verifier），不得 pin 未達硬下限之弱模型或未知模型（P1-2）。"""
     pins = (mine or {}).get("pins")
     if pins is None:
         return []
@@ -558,6 +595,15 @@ def validate_pins(pol: dict[str, Any], mine: dict[str, Any] | None, terms: dict[
         return ["pins 必須是對照表（鍵為職務或任務名，值為類別名或 {class, thinking}）"]
     classes = (pol or {}).get("model_classes") or {}
     valid_targets = set(dispatch.DUTIES.keys()) | set(dispatch.TASK_DUTY_MAP.keys())
+    default_data = Path(__file__).resolve().parents[2] / "data"
+    if terms is None and default_data.is_dir():
+        try:
+            terms = accounts.load_terms(default_data)
+        except (OSError, ValueError):
+            terms = None
+    if priors is None and default_data.is_dir():
+        priors = load_priors(default_data)
+
     errs: list[str] = []
     for target, spec in pins.items():
         if target not in valid_targets:
@@ -575,20 +621,39 @@ def validate_pins(pol: dict[str, Any], mine: dict[str, Any] | None, terms: dict[
                 errs.append(f"pins.{target}.thinking 不可預設為 {th}")
         if terms:
             drv = classes[cls_name].get("driver")
-            # 若個人實例中該 driver 全部被規約 forbidden，則 pin 違法
             insts = [
                 sp for sp in ((mine or {}).get("instances") or {}).values()
                 if isinstance(sp, dict) and sp.get("driver") == drv
             ]
             if insts:
-                all_forbid = True
-                for sp in insts:
-                    _, term = accounts.terms_row(terms, drv, sp.get("auth_mode"))
-                    if term.get("auto_dispatch") != "forbidden":
-                        all_forbid = False
-                        break
-                if all_forbid:
-                    errs.append(f"pins.{target}：{cls_name} 違反 provider-terms.md（auto_dispatch: forbidden）")
+                all_forbid = all(
+                    accounts.terms_row(terms, drv, sp.get("auth_mode"))[1].get("auto_dispatch") == "forbidden"
+                    for sp in insts
+                )
+            else:
+                all_forbid = accounts.terms_row(terms, drv, None)[1].get("auto_dispatch") == "forbidden"
+            if all_forbid:
+                errs.append(f"pins.{target}：{cls_name} 違反 provider-terms.md（auto_dispatch: forbidden）")
+        # P1-2：檢查高風險硬下限，pin 不得繞過 hard_stop（architect / risk-lead / verifier）
+        duty_name = target if target in dispatch.DUTIES else dispatch.duty_for(target)
+        if duty_name and priors is not None:
+            dspec = dispatch.duty_spec(duty_name)
+            floor_tier = dspec.get("floor_tier")
+            if dspec.get("on_miss") == "hard_stop" and floor_tier:
+                axis = DUTY_AXIS.get(duty_name, "reasoning")
+                pr = resolve_model_prior(str(classes[cls_name].get("model") or ""), priors, benchmarks, now=now)
+                t_val = pr["tiers"].get(axis)
+                if not tier_meets_floor(t_val, str(floor_tier)):
+                    errs.append(
+                        f"pins.{target}：{cls_name}（{t_val or '未知 null'}）未達高風險職務 {duty_name} 硬下限 <= {floor_tier}"
+                    )
+            elif duty_name == "reviewer_code" and floor_tier:
+                pr = resolve_model_prior(str(classes[cls_name].get("model") or ""), priors, benchmarks, now=now)
+                t_val = pr["tiers"].get("review")
+                if not tier_meets_floor(t_val, str(floor_tier)):
+                    errs.append(
+                        f"pins.{target}：{cls_name}（{t_val or '未知 null'}）未達 reviewer_code 硬下限 <= {floor_tier}"
+                    )
     return errs
 
 
@@ -768,8 +833,8 @@ def compile_plan(
     now: datetime | None = None,
     status: str = "pending",
 ) -> dict[str, Any]:
-    """確定性字典序編譯器：產出含 duties、routes_by_level、reviews_by_level 與 candidates_explained 之分工計畫。"""
-    pin_errs = validate_pins(pol, mine, terms)
+    """確定性字典序編譯器：產出含 duties、routes_by_level、reviews_by_level、model_tiers 與 candidates_explained 之分工計畫。"""
+    pin_errs = validate_pins(pol, mine, terms=terms, priors=priors, benchmarks=benchmarks, now=now)
     if pin_errs:
         raise ValueError("；".join(pin_errs))
 
@@ -791,9 +856,7 @@ def compile_plan(
         floor_tier = spec["floor_tier"]
         on_miss = str(spec["on_miss"])
         axis = DUTY_AXIS[duty]
-        pin_spec = pins_raw.get(duty)
-        pin_cls = pin_spec if isinstance(pin_spec, str) else (pin_spec.get("class") if isinstance(pin_spec, dict) else None)
-        pin_th = pin_spec.get("thinking") if isinstance(pin_spec, dict) else None
+        pin_cls, pin_th = _pin_for_duty(pins_raw, duty)
 
         eligible: list[dict[str, Any]] = []
         degraded_pool: list[dict[str, Any]] = []
@@ -825,17 +888,17 @@ def compile_plan(
                 ),
             }
 
-            if is_pinned:
-                eligible.append(entry)
-                duty_exp.append({"class": c["class"], "decision": "selected_pin", "why": entry["why"]})
-            elif on_miss == "hard_stop":
-                # 高風險硬下限（risk-lead / architect / verifier）：未知模型必被排除
+            if on_miss == "hard_stop":
+                # P1-2：步驟 1 硬下限先於步驟 2 pin；未知或未達下限模型必被排除
                 if meets and has_evidence:
                     eligible.append(entry)
-                    duty_exp.append({"class": c["class"], "decision": "eligible", "why": entry["why"]})
+                    duty_exp.append({"class": c["class"], "decision": "selected_pin" if is_pinned else "eligible", "why": entry["why"]})
                 else:
                     duty_exp.append({"class": c["class"], "decision": "excluded_floor",
                                      "why": f"未達硬下限 <= {floor_tier}（目前 {tier or '未知 null'}）"})
+            elif is_pinned:
+                eligible.append(entry)
+                duty_exp.append({"class": c["class"], "decision": "selected_pin", "why": entry["why"]})
             elif on_miss == "degrade_warn":
                 if meets and has_evidence:
                     eligible.append(entry)
@@ -883,7 +946,28 @@ def compile_plan(
         }
         explained[duty] = duty_exp
 
-    # 審查端（依級別鍵保存，職務僅作標籤；守住 P1-A 與 P1-B <= T3 方向）
+    # 建立模型 review tier 對照表（供 brief_pick::_family_ok 強制執行 reviewer_arch <= author_tier）
+    model_tiers: dict[str, str | None] = {}
+    for cname, cfg in ((pol or {}).get("model_classes") or {}).items():
+        if isinstance(cfg, dict):
+            pr = resolve_model_prior(str(cfg.get("model") or ""), priors, benchmarks, now=now_dt)
+            model_tiers[cname] = pr["tiers"].get("review")
+    for c in cands:
+        model_tiers[c["class"]] = c["tiers"].get("review")
+
+    def _inherit_policy_flags(lv_name: str, kind: str, cls_name: str, driver: str, item: dict[str, Any]) -> dict[str, Any]:
+        """P1-3：繼承既有政策選項之 usage_gate、author_families、fallback_for、trial、when 等治理欄位。"""
+        orig_list = ((pol.get("levels") or {}).get(lv_name) or {}).get(kind) or []
+        orig = next((o for o in orig_list if isinstance(o, dict) and o.get("class") == cls_name), None)
+        if orig:
+            for fk in ("usage_gate", "author_families", "fallback_for", "trial", "when"):
+                if orig.get(fk) is not None and fk not in item:
+                    item[fk] = copy.deepcopy(orig[fk])
+        elif kind == "second_opinion" and driver == "codex":
+            item["usage_gate"] = "below_threshold"
+        return item
+
+    # 審查端（依級別鍵保存，職務僅作標籤；守住 P1-A、P1-B <= T3 與 P1-3 reviewer_arch <= T2/author_tier）
     reviews_by_level: dict[str, list[dict[str, Any]]] = {}
     review_floor_audit: dict[str, list[dict[str, Any]]] = {}
     for lv_name, rev_duty in LEVEL_REVIEW_DUTY.items():
@@ -896,42 +980,45 @@ def compile_plan(
                 t = c["tiers"].get("review")
                 if tier_meets_floor(t, "T3"):
                     th = _pick_thinking("reviewer_code", c["class"], c["cls_spec"], pol, mine, c["supported_thinking"])
-                    rev_cands.append((COST_RANK.get(c["cost_band"], 2), TIER_RANK[t], c["class"], {
+                    opt_item = _inherit_policy_flags(lv_name, "second_opinion", c["class"], c["driver"], {
                         "class": c["class"],
                         "thinking": th,
                         "tasks": ["ui-small", "code-small"],
                         "duty": "reviewer_code",
                         "tier": t,
                         "role": f"一般程式跨家唯讀審查（reviewer_code，{t}）",
-                    }))
+                    })
+                    rev_cands.append((COST_RANK.get(c["cost_band"], 2), TIER_RANK[t], c["class"], opt_item))
                     audit_rows.append({"class": c["class"], "tier": t, "eligible": True, "why": f"符合 reviewer_code <= T3（{t}）"})
                 else:
                     audit_rows.append({"class": c["class"], "tier": t, "eligible": False, "why": f"未達 reviewer_code <= T3（目前 {t or '未知 null'}）"})
             rev_cands.sort(key=lambda x: (x[0], x[1], x[2]))
             lv_opts = [x[3] for x in rev_cands]
         else:
-            # reviewer_arch：能力不得低於作者（依品質序排列；未知 null 模型不進）
+            # P1-3：reviewer_arch 僅納入具備強深度審查能力之 <= T2（T1/T2），嚴禁收進 T3/T4；
+            # 並在 brief_pick::_family_ok 依 author_tier 進一步執行 <= author_tier 檢查
             rev_cands = []
             for c in cands:
                 t = c["tiers"].get("review")
-                if t in TIER_RANK:
+                if tier_meets_floor(t, "T2"):
                     th = _pick_thinking("reviewer_arch", c["class"], c["cls_spec"], pol, mine, c["supported_thinking"])
-                    rev_cands.append((TIER_RANK[t], COST_RANK.get(c["cost_band"], 2), c["class"], {
+                    opt_item = _inherit_policy_flags(lv_name, "second_opinion", c["class"], c["driver"], {
                         "class": c["class"],
                         "thinking": th,
                         "duty": "reviewer_arch",
                         "tier": t,
                         "role": f"跨家深度唯讀審查（reviewer_arch，{t}）",
-                    }))
+                    })
+                    rev_cands.append((TIER_RANK[t], COST_RANK.get(c["cost_band"], 2), c["class"], opt_item))
                     audit_rows.append({"class": c["class"], "tier": t, "eligible": True, "why": f"可審 tier >= {t} 之作者（作者未知時須 <= T2）"})
                 else:
-                    audit_rows.append({"class": c["class"], "tier": None, "eligible": False, "why": "未知模型不可擔任 reviewer_arch"})
+                    audit_rows.append({"class": c["class"], "tier": t, "eligible": False, "why": f"未達 reviewer_arch 基礎門檻 <= T2（目前 {t or '未知 null'}）"})
             rev_cands.sort(key=lambda x: (x[0], x[1], x[2]))
             lv_opts = [x[3] for x in rev_cands]
         reviews_by_level[lv_name] = lv_opts
         review_floor_audit[lv_name] = audit_rows
 
-    # 依各級任務產出 routes_by_level（供 brief 唯讀消費）
+    # 依各級任務產出 routes_by_level（供 brief 唯讀消費，並保留 trial／usage_gate／when 欄位）
     routes_by_level: dict[str, list[dict[str, Any]]] = {}
     for lv_name in ("medium", "high", "higher", "verify", "architecture"):
         lv_tasks = [t for t, ts_spec in (pol.get("tasks") or {}).items() if ts_spec.get("level") == lv_name]
@@ -942,12 +1029,12 @@ def compile_plan(
         route_items: list[dict[str, Any]] = []
         for d, d_tasks in duty_groups.items():
             for cand in duties_out[d]["candidates"]:
-                item = {
+                item = _inherit_policy_flags(lv_name, "route", cand["class"], cand["driver"], {
                     "class": cand["class"],
                     "thinking": cand["thinking"],
                     "duty": d,
                     "note": cand["why"],
-                }
+                })
                 if len(duty_groups) > 1:
                     item["tasks"] = list(d_tasks)
                 route_items.append(item)
@@ -958,6 +1045,7 @@ def compile_plan(
         "status": status,
         "source": "compiler",
         "created_at": ts,
+        "model_tiers": model_tiers,
         "duties": duties_out,
         "routes_by_level": routes_by_level,
         "reviews_by_level": reviews_by_level,
@@ -1082,6 +1170,21 @@ def diff_plans(old_plan: dict[str, Any], new_plan: dict[str, Any]) -> list[dict[
     return diffs
 
 
+def _file_sha256(path: Path) -> str | None:
+    if not path.is_file():
+        return None
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return None
+
+
+def _class_to_canonical(cls_name: str, pol: dict[str, Any], priors: dict[str, Any]) -> str:
+    cfg = ((pol or {}).get("model_classes") or {}).get(cls_name) or {}
+    mid = cfg.get("model") or cls_name.removeprefix("auto:")
+    return canonical_model(str(mid), priors)
+
+
 def plan(
     data: Path | str,
     state: Path | str,
@@ -1091,7 +1194,13 @@ def plan(
     now: datetime | None = None,
     rows: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """產出分工變更提案：只自動填補空缺職務／級別；既有主力或審查變動一律寫進 pending-plan.json 等使用者 apply。"""
+    """產出分工變更提案（嚴守 P1-1 三條件門檻）：
+    - 空缺職務／級別自動填補；
+    - 既有非空級別之主力替換，僅於以下三種授權情境之一成立時才寫進 pending-plan.json：
+      (1) 使用者設定了新的 pins；
+      (2) 現任主力已從可用／合規候選中消失（被排除、停權或 denied）；
+      (3) 挑戰者與現任於該職務同時滿足 should_propose_swap 三條件（n_raw >= 20 AND n_eff >= 8.0 AND 90% CI 不重疊）。
+    零證據時絕不依字母序替換既有主力。"""
     base = Path(state)
     pol = pol or dispatch.policy(data)
     priors = load_priors(data)
@@ -1112,7 +1221,6 @@ def plan(
     if current is None:
         current = import_v3(data, None, pol, mine, now=now, write=False)
 
-    # 僅自動填補空缺級別；既有非空級別任何差異全部落進 pending-plan.json
     filled_vacancies: list[str] = []
     merged_current = copy.deepcopy(current)
     for section in ("routes_by_level", "reviews_by_level"):
@@ -1123,26 +1231,151 @@ def plan(
                 cur_sec[lv] = copy.deepcopy(items)
                 filled_vacancies.append(f"{section}.{lv}")
 
-    changes = diff_plans(merged_current, candidate)
+    proposed = copy.deepcopy(merged_current)
+    proposed["source"] = "compiler"
+    proposed["duties"] = candidate["duties"]
+    proposed["model_tiers"] = candidate["model_tiers"]
+    proposed["review_floor_audit"] = candidate["review_floor_audit"]
+    proposed["candidates_explained"] = candidate["candidates_explained"]
+
+    pins_raw = (mine or {}).get("pins") or {}
+    opt_in_declared = set((mine or {}).get("opt_in_classes") or [])
+    declared_classes: set[str] = set()
+    for sp in ((mine or {}).get("instances") or {}).values():
+        if isinstance(sp, dict) and sp.get("usage_scope") != "manual_only":
+            declared_classes.update(sp.get("classes") or [])
+    evidence_notes: list[dict[str, str]] = []
+
+    # 逐級檢查執行路由是否符合三條件之一才提出變更
+    for lv_name, cur_items in (merged_current.get("routes_by_level") or {}).items():
+        if not cur_items:
+            continue
+        lv_tasks = [t for t, ts_spec in (pol.get("tasks") or {}).items() if ts_spec.get("level") == lv_name]
+        lv_duties = list(dict.fromkeys(dispatch.duty_for(t) for t in lv_tasks if t in dispatch.TASK_DUTY_MAP))
+        new_items = copy.deepcopy(cur_items)
+        changed_lv = False
+        for duty in lv_duties:
+            if not duty:
+                continue
+            duty_tasks = {t for t in lv_tasks if dispatch.duty_for(t) == duty}
+            # 找出這個職務目前實際啟用、排第一的現任選項（跳過使用者未 opt-in 的 opt_in 類別）
+            inc_idx = None
+            first_match = None
+            for idx, it in enumerate(new_items):
+                it_tasks = set(it.get("tasks") or [])
+                if not it_tasks or (it_tasks & duty_tasks):
+                    if first_match is None:
+                        first_match = idx
+                    ic = str(it.get("class") or "")
+                    if ((pol.get("model_classes") or {}).get(ic) or {}).get("opt_in") and ic not in opt_in_declared and ic not in declared_classes:
+                        continue
+                    inc_idx = idx
+                    break
+            if inc_idx is None:
+                inc_idx = first_match
+            if inc_idx is None:
+                continue
+            inc = new_items[inc_idx]
+            inc_cls = str(inc.get("class") or "")
+            inc_th = str(inc.get("thinking") or "high")
+            cand_list = (candidate["duties"].get(duty) or {}).get("candidates") or []
+            valid_cls = {c["class"] for c in cand_list}
+
+            # 條件 1：使用者明確 pin
+            pin_cls, pin_th = _pin_for_duty(pins_raw, duty)
+            if pin_cls and pin_cls in valid_cls and (pin_cls != inc_cls or (pin_th and pin_th != inc_th)):
+                chosen_c = next(c for c in cand_list if c["class"] == pin_cls)
+                promoted = {"class": pin_cls, "thinking": pin_th or chosen_c["thinking"], "duty": duty, "note": "手動 pin 置頂"}
+                if len(lv_duties) > 1:
+                    promoted["tasks"] = sorted(duty_tasks)
+                new_items.insert(inc_idx, promoted)
+                changed_lv = True
+                evidence_notes.append({"target": f"routes_by_level.{lv_name}({duty})", "reason": f"使用者手動 pin -> {pin_cls}"})
+                continue
+
+            # 條件 2：現任已從可用／合規候選池消失（淘汰／停權／denied／移出實例）；跳過純 opt_in 避免無環境變化時亂換
+            if (
+                inc_cls not in valid_cls
+                and cand_list
+                and not ((pol.get("model_classes") or {}).get(inc_cls) or {}).get("opt_in")
+            ):
+                repl = cand_list[0]
+                promoted = {"class": repl["class"], "thinking": repl["thinking"], "duty": duty, "note": "現任已不可用，改由編譯首選接替"}
+                if len(lv_duties) > 1:
+                    promoted["tasks"] = sorted(duty_tasks)
+                new_items[inc_idx] = promoted
+                changed_lv = True
+                evidence_notes.append({"target": f"routes_by_level.{lv_name}({duty})", "reason": f"現任 {inc_cls} 已不可用 -> {repl['class']}"})
+                continue
+
+            # 條件 3：後驗三條件（n_raw >= 20 AND n_eff >= 8.0 AND Beta 90% CI 不重疊）
+            # 按 (duty, model, thinking_band) 獨立比對，並掃描挑戰者在 log 中所有合規（非 max/ultra、未禁用）實測檔位
+            inc_cm = _class_to_canonical(inc_cls, pol, priors)
+            inc_post = _candidate_posterior(posts, duty, inc_cm, inc_th)
+            cur_lv_classes = {str(it.get("class") or "") for it in new_items}
+            best_win: tuple[tuple[float, int], dict[str, Any], str, str] | None = None
+            for ch in cand_list:
+                if ch["class"] == inc_cls:
+                    continue
+                ch_cm = _class_to_canonical(ch["class"], pol, priors)
+                forbid_ch = dispatch.forbidden_thinking(pol, ch["class"], mine) if ch["class"] in (pol.get("model_classes") or {}) else set()
+                observed_bands = [ch["thinking"]]
+                for (p_duty, p_cm, p_tb) in posts:
+                    if (
+                        p_duty == duty
+                        and p_cm == ch_cm
+                        and p_tb not in observed_bands
+                        and p_tb not in dispatch.MANUAL_ONLY_THINKING
+                        and p_tb not in forbid_ch
+                        and p_tb in dispatch.THINKING
+                    ):
+                        observed_bands.append(p_tb)
+                for tb in observed_bands:
+                    ch_post = _candidate_posterior(posts, duty, ch_cm, tb)
+                    ok_swap, why_swap = should_propose_swap(ch_post, inc_post)
+                    if ok_swap and ch_post is not None:
+                        rank_key = (float(ch_post.get("lo90", 0.0)), 1 if ch["class"] in cur_lv_classes else 0)
+                        if best_win is None or rank_key > best_win[0]:
+                            best_win = (rank_key, ch, tb, why_swap)
+            if best_win is not None:
+                _, ch, win_th, why_swap = best_win
+                promoted = {"class": ch["class"], "thinking": win_th, "duty": duty, "note": f"後驗勝出：{why_swap}"}
+                if len(lv_duties) > 1:
+                    promoted["tasks"] = sorted(duty_tasks)
+                new_items.insert(inc_idx, promoted)
+                changed_lv = True
+                evidence_notes.append({"target": f"routes_by_level.{lv_name}({duty})", "reason": f"{ch['class']}({win_th}) 勝過 {inc_cls}({inc_th})：{why_swap}"})
+        if changed_lv:
+            proposed["routes_by_level"][lv_name] = new_items
+
+    changes = diff_plans(merged_current, proposed)
     if filled_vacancies and compiled_plan_path(base).is_file():
         with file_lock.reentrant_file_lock(base / "locks" / "routing-plan.lock"):
             file_lock.atomic_write_text(compiled_plan_path(base), json.dumps(merged_current, ensure_ascii=False, indent=2))
 
     if changes:
         pending_doc = {
-            **candidate,
+            **proposed,
             "status": "pending",
             "diffs": changes,
+            "evidence": evidence_notes,
             "filled_vacancies": filled_vacancies,
+            "base_plan_sha256": _file_sha256(compiled_plan_path(base)),
         }
         with file_lock.reentrant_file_lock(base / "locks" / "routing-plan.lock"):
             file_lock.atomic_write_text(pending_plan_path(base), json.dumps(pending_doc, ensure_ascii=False, indent=2))
-        return {"has_pending": True, "diffs": changes, "filled_vacancies": filled_vacancies, "pending_path": str(pending_plan_path(base))}
-    return {"has_pending": False, "diffs": [], "filled_vacancies": filled_vacancies, "pending_path": None}
+        return {
+            "has_pending": True,
+            "diffs": changes,
+            "evidence": evidence_notes,
+            "filled_vacancies": filled_vacancies,
+            "pending_path": str(pending_plan_path(base)),
+        }
+    return {"has_pending": False, "diffs": [], "evidence": [], "filled_vacancies": filled_vacancies, "pending_path": None}
 
 
-def apply(state: Path | str, *, now: datetime | None = None) -> dict[str, Any]:
-    """將 pending-plan.json 簽核生效：先備份現行 compiled-plan.json 至 plan-history/，再原子寫入新計畫並移除 pending。"""
+def apply(state: Path | str, *, now: datetime | None = None, force: bool = False) -> dict[str, Any]:
+    """將 pending-plan.json 簽核生效：驗證基準雜湊、先備份現行 compiled-plan.json 至 plan-history/，再原子寫入新計畫並移除 pending。"""
     base = Path(state)
     ppath = pending_plan_path(base)
     if not ppath.is_file():
@@ -1152,6 +1385,10 @@ def apply(state: Path | str, *, now: datetime | None = None) -> dict[str, Any]:
     with file_lock.reentrant_file_lock(base / "locks" / "routing-plan.lock"):
         pending_doc = json.loads(ppath.read_text(encoding="utf-8-sig"))
         cpath = compiled_plan_path(base)
+        expected_sha = pending_doc.get("base_plan_sha256")
+        actual_sha = _file_sha256(cpath)
+        if expected_sha and actual_sha and actual_sha != expected_sha and not force:
+            raise ValueError("現行 compiled-plan.json 已在產出提案後被修改，拒絕盲覆蓋；請重新執行 plan 或傳入 --force")
         backup_path: str | None = None
         if cpath.is_file():
             hdir = plan_history_dir(base)
@@ -1160,35 +1397,61 @@ def apply(state: Path | str, *, now: datetime | None = None) -> dict[str, Any]:
             file_lock.atomic_write_text(bfile, cpath.read_text(encoding="utf-8"))
             backup_path = str(bfile)
         accepted = {**pending_doc, "status": "accepted", "applied_at": now_dt.isoformat(timespec="seconds")}
-        accepted.pop("diffs", None)
+        for k in ("diffs", "base_plan_sha256"):
+            accepted.pop(k, None)
         file_lock.atomic_write_text(cpath, json.dumps(accepted, ensure_ascii=False, indent=2))
         ppath.unlink(missing_ok=True)
     return {"applied": True, "compiled_path": str(compiled_plan_path(base)), "backup_path": backup_path}
 
 
 def rollback(state: Path | str, version: str | None = None, *, now: datetime | None = None) -> dict[str, Any]:
-    """從 plan-history/ 還原指定或上一份已簽核分工計畫。"""
+    """從 plan-history/ 還原指定或上一份已簽核分工計畫：還原前先備份當下計畫，並支援連續多步退回。"""
     base = Path(state)
     hdir = plan_history_dir(base)
     if not hdir.is_dir():
         raise FileNotFoundError(f"沒有歷史備份目錄：{hdir}")
-    hist_files = sorted(hdir.glob("*.json"))
-    if not hist_files:
+    all_files = sorted(hdir.glob("*.json"))
+    if not all_files:
         raise FileNotFoundError("plan-history 內沒有可還原的歷史版本")
-    if version:
-        target = next((f for f in hist_files if f.name == version or f.stem == version), None)
-        if target is None:
-            raise FileNotFoundError(f"找不到指定歷史版本：{version}")
-    else:
-        target = hist_files[-1]
+    cpath = compiled_plan_path(base)
     now_dt = now or datetime.now(UTC)
+    stamp = now_dt.strftime("%Y%m%d-%H%M%S-%f")
+
     with file_lock.reentrant_file_lock(base / "locks" / "routing-plan.lock"):
+        cur_doc = load_compiled_plan(base)
+        if version:
+            target = next((f for f in all_files if f.name == version or f.stem == version), None)
+            if target is None:
+                raise FileNotFoundError(f"找不到指定歷史版本：{version}")
+        else:
+            # 連續退回依已簽核歷史鏈往前跳，跳過 pre-rollback 快照以免陷入無限循環
+            chain = [f for f in all_files if not f.name.startswith("pre-rollback-")]
+            if not chain:
+                raise FileNotFoundError("plan-history 內沒有可還原的歷史版本")
+            cur_from = (cur_doc or {}).get("rolled_back_from")
+            if cur_from and any(f.name == cur_from for f in chain):
+                idx = [f.name for f in chain].index(cur_from)
+                if idx == 0:
+                    raise FileNotFoundError(f"已退至最早歷史版本（{cur_from}），沒有更早的備份可還原")
+                target = chain[idx - 1]
+            else:
+                target = chain[-1]
+        pre_backup: str | None = None
+        if cpath.is_file():
+            pre_file = hdir / f"pre-rollback-{stamp}.json"
+            file_lock.atomic_write_text(pre_file, cpath.read_text(encoding="utf-8"))
+            pre_backup = str(pre_file)
         doc = json.loads(target.read_text(encoding="utf-8-sig"))
         doc["status"] = "accepted"
         doc["rolled_back_at"] = now_dt.isoformat(timespec="seconds")
         doc["rolled_back_from"] = target.name
-        file_lock.atomic_write_text(compiled_plan_path(base), json.dumps(doc, ensure_ascii=False, indent=2))
-    return {"rolled_back": True, "restored_from": target.name, "compiled_path": str(compiled_plan_path(base))}
+        file_lock.atomic_write_text(cpath, json.dumps(doc, ensure_ascii=False, indent=2))
+    return {
+        "rolled_back": True,
+        "restored_from": target.name,
+        "pre_rollback_backup": pre_backup,
+        "compiled_path": str(cpath),
+    }
 
 
 # ---------- CLI 與自我測試 ----------
@@ -1224,12 +1487,15 @@ def selftest() -> int:
         v3 = import_v3(data, st, pol, mine)
         assert v3["status"] == "accepted" and v3["source"] == "import-v3"
         assert load_compiled_plan(st) is not None
-        res = plan(data, st, pol, mine, rows=[])
-        if res["has_pending"]:
-            ap_res = apply(st)
-            assert ap_res["applied"] and ap_res["backup_path"] is not None
-            rb_res = rollback(st)
-            assert rb_res["rolled_back"] and load_compiled_plan(st)["source"] == "import-v3"
+        res0 = plan(data, st, pol, mine, rows=[])
+        assert res0["has_pending"] is False, f"零 log 不應亂產提案：{res0}"
+        mine_pin = {**mine, "pins": {"builder": "claude-opus"}}
+        res = plan(data, st, pol, mine_pin, rows=[])
+        assert res["has_pending"] is True, f"明確 pin 應產待簽核提案：{res}"
+        ap_res = apply(st)
+        assert ap_res["applied"] and ap_res["backup_path"] is not None
+        rb_res = rollback(st)
+        assert rb_res["rolled_back"] and load_compiled_plan(st)["source"] == "import-v3"
 
     print("routing_compiler.py selftest：全部通過")
     return 0
@@ -1242,7 +1508,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("import-v3").add_argument("--json", action="store_true")
     sub.add_parser("bootstrap").add_argument("--json", action="store_true")
     sub.add_parser("plan").add_argument("--json", action="store_true")
-    sub.add_parser("apply").add_argument("--json", action="store_true")
+    p_ap = sub.add_parser("apply")
+    p_ap.add_argument("--force", action="store_true", help="忽略基準計畫雜湊變更強制套用")
+    p_ap.add_argument("--json", action="store_true")
     p_rb = sub.add_parser("rollback")
     p_rb.add_argument("--version", help="指定 plan-history 內的備份檔名")
     p_rb.add_argument("--json", action="store_true")
@@ -1252,35 +1520,39 @@ def main(argv: list[str] | None = None) -> int:
     data, state, _name, folder = dispatch.context()
     pol = dispatch.policy(data)
     mine = dispatch.personal(folder)
-    if args.cmd == "import-v3":
-        doc = import_v3(data, state, pol, mine)
-        print(json.dumps(doc, ensure_ascii=False, indent=2) if args.json else f"已將現行 v3 路由原樣轉存為 {compiled_plan_path(state)}（status: accepted）")
-        return 0
-    if args.cmd == "bootstrap":
-        doc, created = bootstrap(data, state, pol, mine)
-        msg = f"已初始化分工計畫：{compiled_plan_path(state)}" if created else f"已存在分工計畫（未覆蓋）：{compiled_plan_path(state)}"
-        print(json.dumps(doc, ensure_ascii=False, indent=2) if args.json else msg)
-        return 0
-    if args.cmd == "plan":
-        res = plan(data, state, pol, mine)
-        if args.json:
-            print(json.dumps(res, ensure_ascii=False, indent=2))
-        elif res["has_pending"]:
-            print(f"已產出待簽核提案（{len(res['diffs'])} 項變動）：{res['pending_path']}")
-            for d in res["diffs"]:
-                print(f"  - {d['label']}：{d['before']} -> {d['after']}")
-            print("確認無誤後執行 apply 套用（自動備份舊版，隨時可 rollback）")
-        else:
-            print("現行已簽核分工計畫無須變更。")
-        return 0
-    if args.cmd == "apply":
-        res = apply(state)
-        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"已套用新分工計畫：{res['compiled_path']}（舊版備份：{res['backup_path'] or '無'}）")
-        return 0
-    if args.cmd == "rollback":
-        res = rollback(state, version=args.version)
-        print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"已還原分工計畫：{res['restored_from']} -> {res['compiled_path']}")
-        return 0
+    try:
+        if args.cmd == "import-v3":
+            doc = import_v3(data, state, pol, mine)
+            print(json.dumps(doc, ensure_ascii=False, indent=2) if args.json else f"已將現行 v3 路由原樣轉存為 {compiled_plan_path(state)}（status: accepted）")
+            return 0
+        if args.cmd == "bootstrap":
+            doc, created = bootstrap(data, state, pol, mine)
+            msg = f"已初始化分工計畫：{compiled_plan_path(state)}" if created else f"已存在分工計畫（未覆蓋）：{compiled_plan_path(state)}"
+            print(json.dumps(doc, ensure_ascii=False, indent=2) if args.json else msg)
+            return 0
+        if args.cmd == "plan":
+            res = plan(data, state, pol, mine)
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif res["has_pending"]:
+                print(f"已產出待簽核提案（{len(res['diffs'])} 項變動）：{res['pending_path']}")
+                for d in res["diffs"]:
+                    print(f"  - {d['label']}：{d['before']} -> {d['after']}")
+                print("確認無誤後執行 apply 套用（自動備份舊版，隨時可 rollback）")
+            else:
+                print("現行已簽核分工計畫無須變更。")
+            return 0
+        if args.cmd == "apply":
+            res = apply(state, force=bool(args.force))
+            print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"已套用新分工計畫：{res['compiled_path']}（舊版備份：{res['backup_path'] or '無'}）")
+            return 0
+        if args.cmd == "rollback":
+            res = rollback(state, version=args.version)
+            print(json.dumps(res, ensure_ascii=False, indent=2) if args.json else f"已還原分工計畫：{res['restored_from']} -> {res['compiled_path']}")
+            return 0
+    except (ValueError, FileNotFoundError) as exc:
+        print(f"錯誤：{exc}", file=sys.stderr)
+        return 1
     ap.print_help()
     return 2
 
