@@ -156,6 +156,10 @@ BASH_BLOCK = [
     "python -m unittest __x__ |&tail -n 1; rc=${PIPESTATUS[0]}; (exit $rc); echo done",
     "python -m unittest __x__ |&tail -n 1; rc=${PIPESTATUS[0]}; false && exit $rc; echo done",
     'python -m unittest __x__ |&tail -n 1; [ "${PIPESTATUS[0]}" -eq 0 ] || { false && exit 1; }',
+    # wp-1205-a-r3fix R3 終補：管線結尾 || 在未開 pipefail 時右側不執行（假綠燈），以及算術式 >= 0 防誤放
+    'python -m unittest __x__ |&tail -n 1 || exit "${PIPESTATUS[0]}"',
+    'python -m unittest __x__ |&tail -n 1 || [ "${PIPESTATUS[0]}" -eq 0 ]',
+    "python -m unittest __x__ |&tail -n 1; rc=${PIPESTATUS[0]}; (( rc >= 0 ))",
 ]
 BASH_ALLOW = [
     "set -o pipefail && pytest | tail",
@@ -219,6 +223,9 @@ BASH_ALLOW = [
     "pwsh -NoProfile -Command { python -m unittest __x__ 2>&1 | Select-Object -First 5 }",
     "pwsh -NoProfile -Command { echo hi; pytest | tee log.txt }",
     "bash -c 'echo pytest' | tail",
+    # wp-1205-a-r3fix R3 終補：儲存 PIPESTATUS 後使用 Bash 雙括號算術式 (( ... )) 嚴格等於 0 判定
+    "python -m unittest __x__ |&tail -n 1; rc=${PIPESTATUS[0]}; (( rc == 0 ))",
+    'python -m unittest __x__ |&tail -n 1; status=("${PIPESTATUS[@]}"); (( ! status[0] ))',
 ]
 PS_BLOCK = [
     "python -m pytest | findstr FAILED",

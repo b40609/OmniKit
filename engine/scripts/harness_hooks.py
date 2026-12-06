@@ -1438,7 +1438,7 @@ def _checks_pipestatus_next(segs: list[tuple[str, str, int, int]], pipe_start: i
     1. 直接 `exit`/`return` 帶該測試端純量索引（如 `exit "${PIPESTATUS[0]}"`）；
     2. 嚴格等於 0 判定（`[ "${PIPESTATUS[0]}" -eq 0 ]`、`(( PIPESTATUS[0] == 0 ))`）配封閉後續；
     3. 純賦值存進未覆寫變數（純量或陣列）後，無條件以對應變數做 `exit`/`return` 或嚴格等於 0 判定。"""
-    if pipe_end + 1 >= len(segs) or segs[pipe_end][1] not in (";", "\n", "&&", "||"):
+    if pipe_end + 1 >= len(segs) or segs[pipe_end][1] not in (";", "\n", "&&"):
         return False
     lead_open, _ = _subshell_parens(segs[pipe_start][0])
     if lead_open > 0:
@@ -1487,7 +1487,8 @@ def _checks_pipestatus_next(segs: list[tuple[str, str, int, int]], pipe_start: i
         t_exp = _expandable_shell_text(t_seg)
         if _seg_mutates_var(t_seg, t_exp, var):
             return False
-        unconditional = (prev_op in (";", "\n")) and not t_seg.lstrip().startswith("(")
+        t_strip = t_seg.lstrip()
+        unconditional = (prev_op in (";", "\n")) and not (t_strip.startswith("(") and not t_strip.startswith("(("))
         if unconditional:
             t_toks = _seg_head_and_args(t_exp)
             if (
