@@ -125,6 +125,12 @@ levels:
         tasks: [ui-small, code-small]
         trial: gpt-shadow
         note: GPT 可選備援（影子試行）：日常多檔／UI 用 GPT-6.2-Sol high
+    second_opinion:
+      - {class: gemini-pro, thinking: high, tasks: [ui-small, code-small], role: 一般程式跨家唯讀審查（reviewer_code：審 Claude／GPT 小改與 UI 改動用 Neon high，省 Carbon 額度）}
+      - {class: gemini-carbon, thinking: high, tasks: [ui-small, code-small], role: 一般程式跨家唯讀審查備援（Neon 不可用時用 Carbon high）}
+      - {class: claude-opus, thinking: high, tasks: [ui-small, code-small], role: 一般程式跨家唯讀審查（審 Gemini／GPT 小改與 UI 改動用 Opus high）}
+      - {class: claude-sonnet, thinking: high, tasks: [ui-small, code-small], trial: sonnet-trial, role: 一般程式跨家唯讀審查省額度備援（Sonnet high）}
+      - {class: codex-sol, thinking: high, tasks: [ui-small, code-small], usage_gate: below_threshold, role: GPT 可選一般程式審查者（審 Claude 或 Gemini 小改與 UI 改動用 Sol high）}
   high:
     name: 高
     prework:
