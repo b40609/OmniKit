@@ -31,6 +31,7 @@
   uv run engine/scripts/accounts.py --selftest
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -40,7 +41,8 @@ from datetime import UTC, date, datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import dispatch  # noqa: E402  同一個資料夾：讀 Markdown 裡的 yaml 區塊、政策、profile
+import cachescan
+import dispatch  # 同一個資料夾：讀 Markdown 裡的 yaml 區塊、政策、profile
 import file_lock
 from fsretry import retry
 
@@ -48,6 +50,10 @@ THINKING = dispatch.THINKING
 PERMS = ("allowed", "needs_ack", "forbidden")
 VERDICTS = ("ok", "caution", "avoid", "unknown")
 SCOPES = ("auto_dispatch", "fallback_only", "manual_only")
+PRIMARY_DRIVERS = ("antigravity", "claudeAgent", "codex")
+THINKING_OPTION_IDS = ("thought_level", "effort", "reasoningEffort", "reasoning_effort", "variant")
+PROBE_STATUSES = ("listed", "verified", "denied", "transient_error", "stale")
+DENIED_REPROBE_DAYS = 30
 TERMS_STALE_DAYS = 90
 LEVEL_SUFFIX = re.compile(r"-(low|medium|high|xhigh)$")
 
@@ -143,6 +149,252 @@ def load_matrix(state):
         return parsed if isinstance(parsed, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def inventory_path(state):
+    return Path(state) / "dispatch" / "inventory.json"
+
+
+def load_inventory(state):
+    try:
+        parsed = json.loads(retry(inventory_path(state).read_bytes).decode("utf-8-sig"))
+        return parsed if isinstance(parsed, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_inventory(state, doc):
+    base = Path(state)
+    with file_lock.reentrant_file_lock(base / "locks" / "inventory.lock"):
+        file_lock.atomic_write_text(inventory_path(base), json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    return doc
+
+
+def models_fingerprint(model_ids):
+    """對實例可見模型集合算穩定指紋（供 denied 狀態在方案升級改變模型清單時解除）。"""
+    cleaned = sorted({str(m).strip().lower() for m in (model_ids or []) if str(m).strip()})
+    if not cleaned:
+        return ""
+    return hashlib.sha256("\n".join(cleaned).encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_model_entry(raw_m, driver=None):
+    """將白名單投影後的模型條目正規化為發現層統一格式（含思考檔位與 serviceTier 自動偵測）。"""
+    mid = str(raw_m.get("id") or "").strip()
+    opts = list(raw_m.get("options") or [])
+    opt_id, top_lv, vals, default_lv = None, None, [], None
+    inject_options = {}
+    for o in opts:
+        oid = o.get("id")
+        if oid in THINKING_OPTION_IDS and opt_id is None:
+            ovals = [v for v in (o.get("values") or []) if isinstance(v, str)]
+            known_vals = [v for v in ovals if v in THINKING]
+            if ovals:
+                opt_id = oid
+                vals = ovals
+                if known_vals:
+                    top_lv = max(known_vals, key=THINKING.index)
+                dval = o.get("default") or o.get("currentValue")
+                if isinstance(dval, str) and dval in ovals:
+                    default_lv = dval
+        elif oid == "serviceTier":
+            st_vals = [v for v in (o.get("values") or []) if isinstance(v, str)]
+            if "default" in st_vals:
+                inject_options["serviceTier"] = "default"
+    entry = {
+        "id": mid,
+        "label": raw_m.get("label") or mid,
+        "thinking_option": opt_id,
+        "thinking_values": vals,
+        "default_thinking": default_lv,
+        "max_thinking": top_lv,
+        "options": opts,
+    }
+    if inject_options:
+        entry["inject_options"] = inject_options
+    return entry
+
+
+def _opt_in_models(pol, mine):
+    """回傳屬於選配類別（opt_in: true）且個人層未顯式宣告的模型集合（自動發現須排除）。"""
+    declared = set((mine or {}).get("opt_in_classes") or [])
+    for spec in ((mine or {}).get("instances") or {}).values():
+        if isinstance(spec, dict):
+            declared.update(spec.get("classes") or [])
+    out = set()
+    for cname, cfg in ((pol or {}).get("model_classes") or {}).items():
+        if isinstance(cfg, dict) and cfg.get("opt_in") and cname not in declared:
+            m = cfg.get("model")
+            if isinstance(m, str) and m.strip():
+                out.add(norm(m))
+    return out
+
+
+def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None, pol=None, rates=None,
+                        environ=None, now=None):
+    """零耗額四來源環境發現（Routing v4 PR-1）：
+    1. t3_cache：經 cachescan.project_t3_cache_models 白名單讀 ~/.t3/caches/<實例>.json（絕不讀 auth/token）；
+       非三大 driver（如 opencode）同步辨識列出但標 manual_only。格式損毀時保留上一份有效 inventory.json 並記 errors。
+    2. codex_local：無 T3 時經 cachescan.project_codex_models_cache 讀 ~/.codex/models_cache.json（含額外 CODEX_HOME）。
+    3. claude_local：無 T3 時讀 ~/.claude（及額外 CLAUDE_CONFIG_DIR）推導非 opt_in Claude 模型與 effort 梯。
+    4. passive_verified：合併 dispatch.verified_pairs(state) 與 capabilities.json 已通過格作為零耗額已驗證訊號。
+    """
+    import homes
+
+    home_p = Path(home) if home else homes.HOME
+    env = os.environ if environ is None else environ
+    t3_base = homes.t3_base_dir(home_p, env)
+    t3_raw = t3_instances(t3_base / "userdata") if t3 is None else t3
+    prev_inv = load_inventory(state) if state is not None else {}
+    prev_insts = prev_inv.get("instances") if isinstance(prev_inv.get("instances"), dict) else {}
+    matrix = load_matrix(state) if state is not None else {}
+    passive = dispatch.verified_pairs(state) if state is not None else set()
+    if pol is None and data is not None:
+        try:
+            pol = dispatch.policy(data)
+        except (OSError, ValueError):
+            pol = None
+    if rates is None:
+        rates = rates_index(t3_base / "userdata")
+    opt_in_hidden = _opt_in_models(pol, mine)
+    ts = (now or datetime.now(UTC)).isoformat(timespec="seconds")
+
+    instances_out = {}
+    errors = []
+
+    if t3_raw is not None:
+        cache_dir = t3_base / "caches"
+        for iid, spec in t3_raw.items():
+            if not isinstance(spec, dict) or not spec.get("enabled", True):
+                continue
+            if not re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
+                continue
+            drv = spec.get("driver") or "unknown"
+            cache_file = cache_dir / f"{iid}.json"
+            source = "t3_cache"
+            proj = None
+            if cache_file.is_file():
+                try:
+                    proj = cachescan.project_t3_cache_models(cache_file)
+                except (OSError, UnicodeDecodeError, cachescan.CacheFormatError) as e:
+                    errors.append(f"{iid}: T3 快取格式異常（{e}），已保留上一份有效掃描結果")
+                    if iid in prev_insts and isinstance(prev_insts[iid], dict):
+                        kept = dict(prev_insts[iid])
+                        kept["stale_fallback"] = True
+                        instances_out[iid] = kept
+                        continue
+            raw_models = (proj or {}).get("models") or []
+            norm_models = [_normalize_model_entry(m, driver=drv) for m in raw_models]
+            mids = [m["id"] for m in norm_models]
+            drv_roles = role_models(pol, drv) if pol is not None and drv in PRIMARY_DRIVERS else None
+            for m in norm_models:
+                st, why = model_status(m["id"], mids, mine, rates, drv_roles, driver=drv)
+                if st == "keep" and norm(m["id"]) in opt_in_hidden:
+                    st, why = "filtered", "選配類別（opt_in），個人層未宣告"
+                m["filter_status"] = st
+                if why:
+                    m["filter_why"] = why
+                cap_info = ((matrix.get(iid) or {}).get("models") or {}).get(m["id"])
+                if (iid, m["id"]) in passive or (isinstance(cap_info, dict) and cap_info.get("ok") is True):
+                    m["probe_status"] = "verified"
+                elif isinstance(cap_info, dict) and cap_info.get("status") in PROBE_STATUSES:
+                    m["probe_status"] = cap_info["status"]
+                    if cap_info.get("deny_reason"):
+                        m["deny_reason"] = cap_info["deny_reason"]
+                else:
+                    m["probe_status"] = "listed"
+            is_primary = drv in PRIMARY_DRIVERS
+            instances_out[iid] = {
+                "id": iid,
+                "driver": drv,
+                "label": spec.get("label") or iid,
+                "source": source if proj is not None else "t3_settings_only",
+                "checked_at": (proj or {}).get("checkedAt") or ts,
+                "primary_driver": is_primary,
+                "default_usage_scope": "auto_dispatch" if is_primary else "manual_only",
+                "tos_status": "managed" if is_primary else "unverified_external",
+                "models_fingerprint": models_fingerprint(mids),
+                "models": norm_models,
+            }
+    else:
+        found_homes = homes.discover(home_p, env)
+        codex_dirs = ([home_p / ".codex"] if (home_p / ".codex").is_dir() else []) + homes.extra("codex", home_p, env, found_homes)
+        for idx, cdir in enumerate(codex_dirs):
+            iid = "codex" if idx == 0 else f"codex_{cdir.name.lstrip('.')}"
+            mc = cdir / "models_cache.json"
+            proj = None
+            if mc.is_file():
+                try:
+                    proj = cachescan.project_codex_models_cache(mc)
+                except (OSError, UnicodeDecodeError, cachescan.CacheFormatError) as e:
+                    errors.append(f"{iid}: Codex 快取格式異常（{e}），已保留上一份有效掃描結果")
+                    if iid in prev_insts and isinstance(prev_insts[iid], dict):
+                        kept = dict(prev_insts[iid])
+                        kept["stale_fallback"] = True
+                        instances_out[iid] = kept
+                        continue
+            norm_models = [_normalize_model_entry(m, driver="codex") for m in ((proj or {}).get("models") or [])]
+            mids = [m["id"] for m in norm_models]
+            drv_roles = role_models(pol, "codex") if pol is not None else None
+            for m in norm_models:
+                st, why = model_status(m["id"], mids, mine, rates, drv_roles, driver="codex")
+                if st == "keep" and norm(m["id"]) in opt_in_hidden:
+                    st, why = "filtered", "選配類別（opt_in），個人層未宣告"
+                m["filter_status"] = st
+                if why:
+                    m["filter_why"] = why
+                m["probe_status"] = "verified" if (iid, m["id"]) in passive else "listed"
+            instances_out[iid] = {
+                "id": iid,
+                "driver": "codex",
+                "label": cdir.name,
+                "source": "codex_local",
+                "checked_at": (proj or {}).get("checkedAt") or ts,
+                "primary_driver": True,
+                "default_usage_scope": "auto_dispatch",
+                "tos_status": "managed",
+                "models_fingerprint": models_fingerprint(mids),
+                "models": norm_models,
+            }
+        claude_dirs = ([home_p / ".claude"] if (home_p / ".claude").is_dir() else []) + homes.extra("claude-code", home_p, env, found_homes)
+        for idx, cdir in enumerate(claude_dirs):
+            iid = "claudeAgent" if idx == 0 else f"claude_{cdir.name.lstrip('.')}"
+            norm_models = []
+            for cfg in ((pol or {}).get("model_classes") or {}).values():
+                if not isinstance(cfg, dict) or cfg.get("driver") != "claudeAgent":
+                    continue
+                if cfg.get("opt_in") and norm(cfg.get("model") or "") in opt_in_hidden:
+                    continue
+                mid = cfg.get("model")
+                if not mid:
+                    continue
+                opts = [{"id": "effort", "values": ["low", "medium", "high", "xhigh", "max"],
+                         "default": cfg.get("default_thinking") or "medium"}]
+                nm = _normalize_model_entry({"id": mid, "label": mid, "options": opts}, driver="claudeAgent")
+                nm["filter_status"] = "keep"
+                nm["probe_status"] = "verified" if (iid, mid) in passive else "listed"
+                norm_models.append(nm)
+            mids = [m["id"] for m in norm_models]
+            instances_out[iid] = {
+                "id": iid,
+                "driver": "claudeAgent",
+                "label": cdir.name,
+                "source": "claude_local",
+                "checked_at": ts,
+                "primary_driver": True,
+                "default_usage_scope": "auto_dispatch",
+                "tos_status": "managed",
+                "models_fingerprint": models_fingerprint(mids),
+                "models": norm_models,
+            }
+
+    return {
+        "schema_version": 1,
+        "scanned_at": ts,
+        "has_t3": t3_raw is not None,
+        "instances": instances_out,
+        "errors": errors,
+    }
 
 
 # ---------- 名冊與規約 ----------
@@ -436,40 +688,150 @@ def instance_models(state, catalog=None):
 # ---------- 探測 ----------
 
 def top_level(options):
-    """模型選項裡思考程度的最高檔（T3 的 thought_level 或 effort）。"""
+    """模型選項裡思考程度的最高檔（支援 thought_level、effort、reasoningEffort、reasoning_effort、variant）。"""
     for o in options or []:
-        if o.get("id") in ("thought_level", "effort", "reasoning_effort"):
+        if o.get("id") in THINKING_OPTION_IDS:
             vals = [v for v in o.get("values") or [] if v in THINKING]
             if vals:
                 return o["id"], max(vals, key=THINKING.index)
     return None, None
 
 
-def probe_plan(catalog, rows, mine, rates, only=None, roles=None, pol=None):
-    """每個實例要測的模型與程度；被過濾的模型跳過並寫原因。只排 T3 裡啟用的 Antigravity 與 Claude 實例。"""
+def _parse_iso_dt(val):
+    if not isinstance(val, str) or not val.strip():
+        return None
+    try:
+        dt = datetime.fromisoformat(val.strip())
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def _inventory_to_catalog(inv):
+    """將 discover_env_models 結果轉為 probe_plan 可消費之 catalog 形狀。"""
+    providers = []
+    for iid, rec in (inv.get("instances") or {}).items():
+        drv = rec.get("driver")
+        providers.append({
+            "providerInstanceId": iid,
+            "driverKind": drv,
+            "displayName": rec.get("label") or iid,
+            "canRunChildTask": drv in PRIMARY_DRIVERS,
+            "models_fingerprint": rec.get("models_fingerprint") or "",
+            "models": [
+                {
+                    "id": m["id"],
+                    "label": m.get("label"),
+                    "options": m.get("options") or [],
+                    "inject_options": m.get("inject_options") or {},
+                }
+                for m in (rec.get("models") or [])
+            ],
+        })
+    return {"providers": providers}
+
+
+def probe_plan(catalog, rows, mine, rates, only=None, roles=None, pol=None, *,
+               state=None, auto_only=False, reprobe=False, now=None, home=None, data=None, environ=None):
+    """每個實例要測的模型與程度；支援 antigravity、claudeAgent 與 codex 三大 driver。
+
+    - 傳入 catalog 且 state=None、auto_only=False：保持向下相容。
+    - catalog=None：零耗額呼叫 discover_env_models 自動探索本機快取，且自動套用 auto_only=True（僅排 owner: self 合規自動派實例，
+      同供應商嚴格序列 concurrency=1）與 capabilities.json 差量狀態機。
+    """
+    if catalog is None:
+        inv = discover_env_models(home=home, state=state, data=data, mine=mine, pol=pol, rates=rates,
+                                  environ=environ, now=now)
+        if state is not None and inv.get("instances"):
+            save_inventory(state, inv)
+        catalog = _inventory_to_catalog(inv)
+        auto_only = True
     known = by_id(rows)
+    matrix = load_matrix(state) if state is not None else {}
+    passive = dispatch.verified_pairs(state) if state is not None else set()
+    opt_in_hidden = _opt_in_models(pol, mine)
+    now_dt = now or datetime.now(UTC)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+
     plan = []
     for p in (catalog or {}).get("providers") or []:
         iid = p.get("providerInstanceId")
         if only and iid not in only:
             continue
         drv = p.get("driverKind")
-        if drv not in ("antigravity", "claudeAgent") or not p.get("canRunChildTask"):
+        if drv not in PRIMARY_DRIVERS or not p.get("canRunChildTask"):
+            continue
+        reg_row = known.get(iid)
+        if auto_only and (
+            not reg_row or reg_row.get("owner") != "self" or not can_auto(reg_row, "auto_dispatch")[0]
+        ):
             continue
         drv_roles = role_models(pol, drv) if pol is not None else roles
         models = p.get("models") or []
         avail = [m["id"] for m in models]
-        steps, skipped = [], []
+        cur_fp = p.get("models_fingerprint") or models_fingerprint(avail)
+        inst_cap = (matrix.get(iid) or {}).get("models") or {}
+        steps, skipped, reprobe_cands = [], [], []
         for m in models:
-            st, why = model_status(m["id"], avail, mine, rates, drv_roles, driver=drv)
+            mid = m["id"]
+            st, why = model_status(mid, avail, mine, rates, drv_roles, driver=drv)
             if st == "filtered":
-                skipped.append({"model": m["id"], "why": why})
+                skipped.append({"model": mid, "why": why})
                 continue
+            if norm(mid) in opt_in_hidden:
+                skipped.append({"model": mid, "why": "選配類別（opt_in），個人層未宣告"})
+                continue
+            if state is not None:
+                cinfo = inst_cap.get(mid) if isinstance(inst_cap.get(mid), dict) else {}
+                if (iid, mid) in passive or cinfo.get("ok") is True or cinfo.get("status") == "verified":
+                    skipped.append({"model": mid, "why": "已驗證可用（跳過重複探測）"})
+                    continue
+                if not reprobe and cinfo.get("status") == "denied":
+                    old_fp = cinfo.get("models_fingerprint") or ""
+                    checked_dt = _parse_iso_dt(cinfo.get("checked_at"))
+                    fp_changed = bool(cur_fp and old_fp and cur_fp != old_fp)
+                    age_days = (now_dt - checked_dt).days if checked_dt else 0
+                    if not fp_changed:
+                        reason = cinfo.get("deny_reason") or cinfo.get("note") or "先前探測權限拒絕"
+                        if not old_fp and cur_fp:
+                            reprobe_cands.append({
+                                "model": mid,
+                                "why": f"先前拒絕紀錄缺少模型清單指紋（{reason}），若方案已變更可帶 --reprobe 重測",
+                            })
+                        elif checked_dt and age_days >= DENIED_REPROBE_DAYS:
+                            reprobe_cands.append({
+                                "model": mid,
+                                "why": f"已拒絕超過 {age_days} 天（{reason}），若方案已升級可帶 --reprobe 重測",
+                            })
+                        skipped.append({"model": mid, "why": f"已拒絕（{reason}）"})
+                        continue
             opt, lv = top_level(m.get("options"))
-            steps.append({"model": m["id"], "option": opt, "level": lv, "label": m.get("label")})
-        plan.append({"instance": iid, "label": p.get("displayName"), "registered": iid in known and known[iid]["registered"],
-                     "steps": steps, "skipped": skipped,
-                     "note": "catalog 沒列模型：用 orchestrator_capabilities 的 search 帶這個實例 id 再抓一次" if not models else ""})
+            step = {"model": mid, "option": opt, "level": lv, "label": m.get("label")}
+            if cur_fp:
+                step["models_fingerprint"] = cur_fp
+            if m.get("inject_options"):
+                step["inject_options"] = dict(m["inject_options"])
+            elif drv == "codex":
+                for o in m.get("options") or []:
+                    if o.get("id") == "serviceTier" and "default" in (o.get("values") or []):
+                        step["inject_options"] = {"serviceTier": "default"}
+                        break
+            steps.append(step)
+        entry = {
+            "instance": iid,
+            "driver": drv,
+            "label": p.get("displayName"),
+            "registered": iid in known and known[iid]["registered"],
+            "concurrency": 1,
+            "models_fingerprint": cur_fp,
+            "steps": steps,
+            "skipped": skipped,
+            "note": "catalog 沒列模型：用 orchestrator_capabilities 的 search 帶這個實例 id 再抓一次" if not models else "",
+        }
+        if reprobe_cands:
+            entry["reprobe_candidates"] = reprobe_cands
+        plan.append(entry)
     return plan
 
 
@@ -477,29 +839,91 @@ PROBE_PROMPT = ("探測：只回一行「OK <模型> <你目前讀到的 OmniKit
 
 
 def probe_steps_text(plan):
-    lines = ["探測步驟（T3 MCP；一個實例一條對話，同一條對話輪流換模型）：",
-             "  1. t3_thread_launch 開對話（providerInstanceId＝實例、第一個模型、程度照下表），送：" + PROBE_PROMPT,
+    lines = ["探測步驟（T3 MCP；同供應商嚴格序列 1 條 1 條跑，絕不並發；一個實例一條對話）：",
+             "  1. t3_thread_launch 開對話（providerInstanceId＝實例、第一個模型、程度照下表；Codex 有 serviceTier 必帶 default），送：" + PROBE_PROMPT,
              "  2. 其餘模型：t3_thread_configure 換模型與程度 → t3_thread_send（mode queue）同一句 → t3_thread_wait",
-             "  3. 記每個模型：能不能用、回覆的規則版本、耗時；寫成 JSON 交給 probe-record",
+             "  3. 記每個模型：能不能用、回覆的規則版本、耗時（失敗附 error_text，建議保留該實例之 models_fingerprint；未填時 probe-record 會自動從本機環境快照補齊）；寫成 JSON 交給 probe-record",
              "  4. t3_thread_organize 帶 action settle 結案，回讀確認 settled: true"]
     for p in plan:
         lines.append(f"\n{p['instance']}（{p['label']}）{'' if p['registered'] else '【profile 沒登記】'}")
         if p["note"]:
             lines.append(f"  {p['note']}")
         for s in p["steps"]:
-            lines.append(f"  - {s['model']}：{s['option'] or '沒有程度選項'} {s['level'] or ''}".rstrip())
+            extra = f" + {s['inject_options']}" if s.get("inject_options") else ""
+            lines.append(f"  - {s['model']}：{s['option'] or '沒有程度選項'} {s['level'] or ''}{extra}".rstrip())
         for s in p["skipped"]:
             lines.append(f"  - 跳過 {s['model']}：{s['why']}")
+        for rc in p.get("reprobe_candidates") or []:
+            lines.append(f"  - 可重測（未自動排入）{rc['model']}：{rc['why']}")
     return "\n".join(lines)
 
 
-def record(state, results, now=None):
-    """results：[{instance, model, ok, level?, rules_version?, seconds?, note?}]。同實例同模型以新的為準。"""
+_DENY_PATTERNS = (
+    "requires usage credits",
+    "model_forbidden",
+    "model is not supported",
+    "model not supported",
+    "does not have access",
+    "permission denied",
+    "plan does not include",
+    "unavailable for your account",
+)
+_DENY_KINDS = frozenset({"model_forbidden"})
+_TRANSIENT_KINDS = frozenset({
+    "rate_limit",
+    "quota_exhausted",
+    "timeout_15min",
+    "auth_expired",
+    "validation_required",
+    "tos_banned",
+    "hard_forbidden",
+})
+
+
+def _classify_probe_status(r):
+    """依探測結果分類狀態機：verified / denied / transient_error。
+    額度窗滿（quota_exhausted）、驗證鎖（validation_required）、登入過期（auth_expired）歸 transient_error，
+    避免暫時或帳號層異常把單一模型誤標 30 天 denied。"""
+    if r.get("status") in PROBE_STATUSES:
+        return r["status"], r.get("deny_reason") or r.get("note") or ""
+    if r.get("ok") is True:
+        return "verified", ""
+    err_kind = r.get("error_kind") or ""
+    err_text = str(r.get("error_text") or r.get("note") or "")
+    if not err_kind and err_text:
+        import account_pool
+        cls = account_pool.classify_error(err_text, status_code=r.get("status_code"), model=r.get("model"))
+        err_kind = (cls or {}).get("kind") or ""
+    low = err_text.lower()
+    if err_kind in _DENY_KINDS:
+        return "denied", err_kind or err_text[:120]
+    if err_kind in _TRANSIENT_KINDS:
+        return "transient_error", err_kind or err_text[:120]
+    if "user location" in low and "not supported" in low:
+        return "transient_error", "hard_forbidden"
+    if any(p in low for p in _DENY_PATTERNS):
+        return "denied", err_kind or err_text[:120]
+    if any(w in low for w in ("429", "timeout", "temporar", "rate limit", "overloaded")):
+        return "transient_error", err_kind or err_text[:120]
+    return "denied" if ("403" in low or "forbidden" in low) else "transient_error", err_kind or err_text[:120]
+
+
+def record(state, results, now=None, *, inventory=None, home=None, environ=None):
+    """results：[{instance, model, ok, level?, rules_version?, seconds?, note?, error_text?, error_kind?, status?, models_fingerprint?}]。
+    同實例同模型以新的為準；並依狀態機寫入 verified／denied／transient_error。
+    若某筆未提供 models_fingerprint，依序從 inventory 參數、state/dispatch/inventory.json 或顯式 home 自動補齊。"""
     for r in results:
         if not isinstance(r, dict) or not r.get("instance") or not r.get("model") or "ok" not in r:
             raise ValueError(f"每一筆要有 instance、model、ok：{r}")
     base = Path(state)
     ts = (now or datetime.now(UTC)).isoformat(timespec="seconds")
+    inv_insts = (inventory or {}).get("instances") if isinstance(inventory, dict) else None
+    if inv_insts is None:
+        loaded_inv = load_inventory(base)
+        inv_insts = loaded_inv.get("instances") if isinstance(loaded_inv, dict) else {}
+    if not inv_insts and home is not None:
+        auto_inv = discover_env_models(home=home, state=base, environ=environ, now=now)
+        inv_insts = auto_inv.get("instances") or {}
     with file_lock.reentrant_file_lock(base / "locks" / "capabilities.lock"):
         m = load_matrix(base)
         for r in results:
@@ -510,12 +934,49 @@ def record(state, results, now=None):
             if not isinstance(inst.get("models"), dict):
                 inst["models"] = {}
             inst["checked_at"] = ts
-            inst["models"][r["model"]] = (
-                {k: r[k] for k in ("ok", "level", "rules_version", "seconds", "note") if k in r}
-                | {"checked_at": ts}
+            status, reason = _classify_probe_status(r)
+            rec_entry = (
+                {k: r[k] for k in ("ok", "level", "rules_version", "seconds", "note", "models_fingerprint") if k in r}
+                | {"status": status, "checked_at": ts}
             )
+            if not rec_entry.get("models_fingerprint"):
+                auto_fp = ((inv_insts or {}).get(r["instance"]) or {}).get("models_fingerprint")
+                if auto_fp:
+                    rec_entry["models_fingerprint"] = auto_fp
+            if status == "denied" and reason:
+                rec_entry["deny_reason"] = reason
+            inst["models"][r["model"]] = rec_entry
         file_lock.atomic_write_text(matrix_path(base), json.dumps(m, ensure_ascii=False, indent=2))
     return m
+
+
+def unverified_probe_hint(state, data, home=None, mine=None, *, now=None, environ=None, t3=None):
+    """零耗額唯讀檢查：找出合規自動派實例上尚未驗證的新模型格，回傳 (單行提示或 None, 快取錯誤列表)。
+    絕不自動發起任何探測請求。"""
+    import homes
+
+    home_p = Path(home) if home else homes.HOME
+    env = os.environ if environ is None else environ
+    t3_base = homes.t3_base_dir(home_p, env)
+    t3_raw = t3_instances(t3_base / "userdata") if t3 is None else t3
+    terms = load_terms(data)
+    pol = dispatch.policy(data)
+    rates = rates_index(t3_base / "userdata")
+    inv = discover_env_models(home=home_p, state=state, data=data, t3=t3_raw, mine=mine, pol=pol, rates=rates,
+                              environ=env, now=now)
+    rows = registry(t3_raw, mine, terms, now=now)
+    plan = probe_plan(_inventory_to_catalog(inv), rows, mine, rates, pol=pol, state=state, auto_only=True, now=now)
+    pending_cells = sum(len(p["steps"]) for p in plan)
+    reprobe_cnt = sum(len(p.get("reprobe_candidates") or []) for p in plan)
+    parts = []
+    if pending_cells > 0:
+        parts.append(f"發現 {pending_cells} 個未驗證模型格")
+    if reprobe_cnt > 0:
+        parts.append(f"{reprobe_cnt} 個已拒絕模型滿 {DENIED_REPROBE_DAYS} 天可重測")
+    hint = None
+    if parts:
+        hint = f"{'、'.join(parts)}；請執行 uv run engine/scripts/accounts.py probe-plan 檢視並驗證（絕不背景自動探測）"
+    return hint, list(inv.get("errors") or [])
 
 
 # ---------- 給 dispatch.py show 用 ----------
@@ -629,12 +1090,16 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     p = sub.add_parser("scan")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("discover")
+    p.add_argument("--save", action="store_true", help="將零耗額發現結果寫入 ~/.omnikit/dispatch/inventory.json")
+    p.add_argument("--json", action="store_true")
     p = sub.add_parser("models")
     p.add_argument("--catalog")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("probe-plan")
-    p.add_argument("--catalog", required=True)
+    p.add_argument("--catalog", help="選填：外部 orchestrator_capabilities JSON 檔；省略時自動零耗額讀取本機環境快取")
     p.add_argument("--instance", action="append")
+    p.add_argument("--reprobe", action="store_true", help="強制將先前 denied 模型重新排入探測")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("probe-record")
     p.add_argument("--file", required=True)
@@ -651,7 +1116,12 @@ def main(argv=None):
         return 1 if errs else 0
     if args.cmd == "probe-record":
         results = json.loads(Path(args.file).read_text(encoding="utf-8"))
-        m = record(state, results)
+        t3_now = t3_instances()
+        pol_now = dispatch.policy(data)
+        inv_now = discover_env_models(state=state, data=data, t3=t3_now, mine=mine, pol=pol_now, rates=rates_index())
+        if inv_now.get("instances"):
+            save_inventory(state, inv_now)
+        m = record(state, results, inventory=inv_now)
         print(f"已寫進 {matrix_path(state)}：{len(results)} 筆，{len(m)} 個實例")
         return 0
     t3 = t3_instances()
@@ -663,6 +1133,21 @@ def main(argv=None):
         if t3 is None:
             print("（這台讀不到 T3 的 settings.json，只列 profile 登記的實例）")
         print(json.dumps(rows, ensure_ascii=False, indent=2) if args.json else scan_text(rows))
+        return 0
+    if args.cmd == "discover":
+        inv = discover_env_models(state=state, data=data, t3=t3, mine=mine, pol=pol, rates=rates)
+        if args.save:
+            save_inventory(state, inv)
+        if args.json:
+            print(json.dumps(inv, ensure_ascii=False, indent=2))
+        else:
+            for iid, rec in inv["instances"].items():
+                keep = sum(m.get("filter_status") == "keep" for m in rec["models"])
+                ver = sum(m.get("probe_status") == "verified" for m in rec["models"])
+                tag = "" if rec["primary_driver"] else "［非三大 driver，預設 manual_only］"
+                print(f"{iid}（{rec['driver']}，{rec['source']}）{tag}：可見 {len(rec['models'])} 個模型（保留 {keep}、已驗證 {ver}）")
+            for err in inv["errors"]:
+                print(f"警告：{err}")
         return 0
     catalog = json.loads(Path(args.catalog).read_text(encoding="utf-8")) if getattr(args, "catalog", None) else None
     if args.cmd == "models":
@@ -684,7 +1169,8 @@ def main(argv=None):
                 print("（讀不到 T3 的模型單價表，只套 profile 的 exclude_models）")
         return 0
     if args.cmd == "probe-plan":
-        plan = probe_plan(catalog, rows, mine, rates, set(args.instance or []) or None, roles, pol=pol)
+        plan = probe_plan(catalog, rows, mine, rates, set(args.instance or []) or None, roles, pol=pol,
+                          state=state, auto_only=(catalog is None), reprobe=bool(getattr(args, "reprobe", False)), data=data)
         print(json.dumps(plan, ensure_ascii=False, indent=2) if args.json else probe_steps_text(plan))
         return 0
     ap.print_help()

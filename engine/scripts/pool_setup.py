@@ -91,6 +91,16 @@ def discover_pool(home=None, state=None, data=None, environ=None, which=shutil.w
     api_env = detect_api_env(env)
     terms = accounts.load_terms(data)
 
+    try:
+        inv = accounts.discover_env_models(home=home, state=state, data=data, t3=t3, environ=env, now=now)
+    except (OSError, ValueError):
+        inv = {"instances": {}, "errors": []}
+    inv_insts = inv.get("instances") or {}
+    try:
+        pol = dispatch.policy(data)
+    except (OSError, ValueError):
+        pol = None
+
     # 整理候選實例（先收 T3 裡啟用的，沒有 T3 就從獨立設定目錄推）
     instances = []
     if t3:
@@ -99,32 +109,41 @@ def discover_pool(home=None, state=None, data=None, environ=None, which=shutil.w
             if drv not in ("antigravity", "claudeAgent", "codex") or not spec.get("enabled", True):
                 continue
             auth, term = accounts.terms_row(terms, drv, spec.get("auth_mode"))
+            vis = [m["id"] for m in ((inv_insts.get(iid) or {}).get("models") or [])]
+            inf_cls = infer_classes_for_instance(drv, vis, pol)
             instances.append({
                 "id": iid, "driver": drv, "label": spec.get("label") or iid, "source": "t3",
                 "auth_mode": auth, "config_dir": spec.get("home_path"),
                 "verdict": term.get("verdict"), "auto_dispatch": term.get("auto_dispatch"),
                 "auto_select": term.get("auto_select"), "default_scope": "manual_only",
+                "visible_models": vis, "inferred_classes": inf_cls,
             })
     else:
         for idx, cdir in enumerate(claude_dirs):
             iid = "claudeAgent" if idx == 0 else f"claude_{cdir.name.lstrip('.')}"
             auth = "api-key" if api_env["anthropic_api_key"] else "subscription"
             _, term = accounts.terms_row(terms, "claudeAgent", auth)
+            vis = [m["id"] for m in ((inv_insts.get(iid) or {}).get("models") or [])]
+            inf_cls = infer_classes_for_instance("claudeAgent", vis, pol)
             instances.append({
                 "id": iid, "driver": "claudeAgent", "label": cdir.name, "source": "config_dir",
                 "auth_mode": auth, "config_dir": str(cdir),
                 "verdict": term.get("verdict"), "auto_dispatch": term.get("auto_dispatch"),
                 "auto_select": term.get("auto_select"), "default_scope": "manual_only",
+                "visible_models": vis, "inferred_classes": inf_cls,
             })
         for idx, cdir in enumerate(codex_dirs):
             iid = "codex" if idx == 0 else f"codex_{cdir.name.lstrip('.')}"
             auth = "api-key" if api_env["openai_api_key"] else "subscription"
             _, term = accounts.terms_row(terms, "codex", auth)
+            vis = [m["id"] for m in ((inv_insts.get(iid) or {}).get("models") or [])]
+            inf_cls = infer_classes_for_instance("codex", vis, pol)
             instances.append({
                 "id": iid, "driver": "codex", "label": cdir.name, "source": "config_dir",
                 "auth_mode": auth, "config_dir": str(cdir),
                 "verdict": term.get("verdict"), "auto_dispatch": term.get("auto_dispatch"),
                 "auto_select": term.get("auto_select"), "default_scope": "manual_only",
+                "visible_models": vis, "inferred_classes": inf_cls,
             })
 
     return {
@@ -210,6 +229,28 @@ DEFAULT_CLASSES_BY_DRIVER = {
 }
 
 
+def infer_classes_for_instance(driver, visible_models, pol=None, opt_in=()):
+    """依實測可見模型交集推導實例應登記之類別（Routing v4 PR-1）：
+    有掃到可見模型清單時，只保留模型落在可見清單內的類別（例如僅有 Hydrogen 的帳號只拿 [gemini-fast]，
+    絕不盲灌 5 類）；掃不到可見清單時才退回 DEFAULT_CLASSES_BY_DRIVER。"""
+    defaults = list(DEFAULT_CLASSES_BY_DRIVER.get(driver, []))
+    vis_norm = {accounts.norm(m) for m in (visible_models or []) if str(m).strip()}
+    if not vis_norm or not isinstance(pol, dict):
+        return defaults
+    mc = pol.get("model_classes") or {}
+    opt_set = set(opt_in or ())
+    matched = []
+    for cname, cfg in mc.items():
+        if not isinstance(cfg, dict) or cfg.get("driver") != driver:
+            continue
+        if cfg.get("opt_in") and cname not in opt_set:
+            continue
+        m = cfg.get("model")
+        if isinstance(m, str) and accounts.norm(m) in vis_norm:
+            matched.append(cname)
+    return matched
+
+
 def validate_pool_answers(answers, data):
     """檢查訪談產生的帳號池答案，嚴格套規約表與 dispatch.check。回傳錯誤列表。"""
     errors = []
@@ -279,10 +320,19 @@ def render_dispatch_md(answers, data, today=None):
         doc["include_models"] = list(answers["include_models"])
     if answers.get("opt_in_classes"):
         doc["opt_in_classes"] = list(answers["opt_in_classes"])
+    pol = dispatch.policy(data)
+    opt_in = tuple(answers.get("opt_in_classes") or ())
     insts = {}
     for iid, spec in (answers.get("instances") or {}).items():
         scope = spec.get("usage_scope", "manual_only")
-        classes = list(spec.get("classes") or ([] if scope == "manual_only" else DEFAULT_CLASSES_BY_DRIVER.get(spec["driver"], [])))
+        if spec.get("classes"):
+            classes = list(spec["classes"])
+        elif scope == "manual_only":
+            classes = []
+        elif spec.get("visible_models"):
+            classes = infer_classes_for_instance(spec["driver"], spec["visible_models"], pol, opt_in=opt_in)
+        else:
+            classes = list(DEFAULT_CLASSES_BY_DRIVER.get(spec["driver"], []))
         entry = {
             "driver": spec["driver"],
             "account": spec.get("account") or iid,
@@ -299,7 +349,6 @@ def render_dispatch_md(answers, data, today=None):
         insts[iid] = entry
     doc["instances"] = insts
 
-    pol = dispatch.policy(data)
     errs = dispatch.check(pol, doc)
     if errs:
         raise ValueError("產生的 dispatch.md 未通過政策檢查：\n" + "\n".join(f"- {e}" for e in errs))
