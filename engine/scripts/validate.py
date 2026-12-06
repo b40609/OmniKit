@@ -28,6 +28,7 @@ pre-commit 與 CI 也不該因為這台的個人檔案失敗。看板用的 prof
       --strict-skills：Skill Linter 的軟警告也算失敗（預設只提醒；硬規則 SKL-001 到 SKL-008 一律阻斷）
 """
 import argparse
+import os
 import ast
 import itertools
 import json
@@ -903,8 +904,110 @@ def _skills_root_for(data: Path) -> Path | None:
     return ROOT / "engine" / "skills" if data.resolve() == (ROOT / "data").resolve() else None
 
 
+ROUTING_ALLOWED_LICENSES = frozenset({"MIT", "Apache-2.0", "CC-BY-4.0", "CC0-1.0"})
+ROUTING_VALID_TIERS = frozenset({"T1", "T2", "T3", "T4"})
+ROUTING_FORBIDDEN_SCORE_KEYS = frozenset({"score", "scores", "metrics", "benchmark", "benchmarks", "elo", "rating"})
+_BENCHMARK_SKIP_DIRS = frozenset({".git", ".venv", "__pycache__", "node_modules", ".pytest_cache", ".ruff_cache"})
+
+
+def _contains_numeric_score(val) -> bool:
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)):
+        return True
+    if isinstance(val, dict):
+        return any(_contains_numeric_score(v) for v in val.values())
+    if isinstance(val, list):
+        return any(_contains_numeric_score(v) for v in val)
+    return False
+
+
+def check_routing_priors(data: Path) -> list[str]:
+    """G-01 授權白名單與私有基準檔機械守門：
+    1. data/routing/model-priors.yaml 必填 source/license/checked；
+    2. 非白名單授權僅許 kind: citation 且不得攜帶數值分數或 tiers；
+    3. 白名單條目只允許離散序位 T1..T4 或 null，禁止 0..1 連續分數；
+    4. 嚴禁公開倉庫內出現本機私有快取 benchmarks.json。"""
+    errors: list[str] = []
+    priors_path = data / "routing" / "model-priors.yaml"
+    if priors_path.is_file():
+        try:
+            doc = load_yaml(priors_path)
+        except (OSError, yaml.YAMLError) as e:
+            errors.append(f"{show(priors_path)}: YAML 無法解析：{e}")
+            doc = None
+        if isinstance(doc, dict):
+            models = doc.get("models")
+            if not isinstance(models, dict) or not models:
+                errors.append(f"{show(priors_path)}: models 必須為非空對照表")
+            else:
+                for mid, entry in models.items():
+                    if not isinstance(entry, dict):
+                        errors.append(f"{show(priors_path)}: models.{mid} 必須是對照表")
+                        continue
+                    for req in ("source", "license", "checked"):
+                        v = entry.get(req)
+                        if not isinstance(v, str) or not v.strip():
+                            errors.append(f"{show(priors_path)}: models.{mid} 缺少必填欄位 {req}")
+                    chk = entry.get("checked")
+                    if isinstance(chk, str) and chk.strip():
+                        try:
+                            dt_date.fromisoformat(chk.strip())
+                        except ValueError:
+                            errors.append(f"{show(priors_path)}: models.{mid}.checked 日期不合法「{chk}」")
+                    lic = str(entry.get("license") or "").strip()
+                    kind = str(entry.get("kind") or "prior").strip()
+                    bad_keys = sorted(ROUTING_FORBIDDEN_SCORE_KEYS & set(entry.keys()))
+                    if bad_keys:
+                        errors.append(
+                            f"{show(priors_path)}: models.{mid} 含禁止的原始數值分數鍵 {', '.join(bad_keys)}"
+                        )
+                    if lic not in ROUTING_ALLOWED_LICENSES:
+                        if kind != "citation":
+                            errors.append(
+                                f"{show(priors_path)}: models.{mid} 授權「{lic}」不在開放白名單 "
+                                f"{sorted(ROUTING_ALLOWED_LICENSES)} 內，必須標記 kind: citation 且不得含分數"
+                            )
+                        if "tiers" in entry and entry["tiers"] is not None:
+                            errors.append(
+                                f"{show(priors_path)}: models.{mid} 非白名單授權不得攜帶 tiers 欄位"
+                            )
+                        if _contains_numeric_score(entry):
+                            errors.append(
+                                f"{show(priors_path)}: models.{mid} 非白名單授權不得攜帶任何數值分數"
+                            )
+                    elif kind != "citation":
+                        tiers = entry.get("tiers")
+                        if not isinstance(tiers, dict) or not tiers:
+                            errors.append(f"{show(priors_path)}: models.{mid} 缺少離散序位 tiers 對照表")
+                        else:
+                            for axis, tval in tiers.items():
+                                if tval is not None and (not isinstance(tval, str) or tval not in ROUTING_VALID_TIERS):
+                                    errors.append(
+                                        f"{show(priors_path)}: models.{mid}.tiers.{axis} 僅允許 T1–T4 或 null，禁止連續數值：{tval!r}"
+                                    )
+                        if _contains_numeric_score({k: v for k, v in entry.items() if k != "schema_version"}):
+                            errors.append(
+                                f"{show(priors_path)}: models.{mid} 禁止於公開先驗表夾帶連續數值分數"
+                            )
+        elif doc is not None:
+            errors.append(f"{show(priors_path)}: 頂層必須是 YAML 對照表")
+
+    # 掃描公開倉庫嚴禁存在 benchmarks.json 私有快取檔
+    scan_root = data.parent if (data.parent / "engine").is_dir() else data
+    for cur, dirs, files in os.walk(scan_root):
+        dirs[:] = [d for d in dirs if d not in _BENCHMARK_SKIP_DIRS]
+        for fname in files:
+            if fname.lower() == "benchmarks.json":
+                found_p = Path(cur) / fname
+                errors.append(
+                    f"{show(found_p)}: 禁止將本機私有基準快取 benchmarks.json 提交進公開倉庫（應置於 ~/.omnikit/dispatch/）"
+                )
+    return errors
+
+
 def check_governance(data: Path, skills_root: Path | None = None) -> list[str]:
-    """Commit 與 CI 治理檢查（patches.yaml、review_on 標記語法、eval_doc 參照、常駐預算棘輪、Skill Linter 硬規則 SKL-001 到 SKL-008），與執行期 check() 解耦。"""
+    """Commit 與 CI 治理檢查（patches.yaml、review_on 標記語法、eval_doc 參照、model-priors 授權白名單、常駐預算棘輪、Skill Linter 硬規則 SKL-001 到 SKL-008），與執行期 check() 解耦。"""
     if skills_root is None:
         skills_root = _skills_root_for(data)
     skill_errors, _ = check_skills(
@@ -916,6 +1019,7 @@ def check_governance(data: Path, skills_root: Path | None = None) -> list[str]:
         check_patches(data)
         + check_review_markers(data)
         + check_baseline_eval_docs(data)
+        + check_routing_priors(data)
         + check_budget(data, skills_root)[0]
         + skill_errors
     )

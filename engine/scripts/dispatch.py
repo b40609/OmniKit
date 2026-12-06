@@ -181,14 +181,23 @@ TASK_DUTY_MAP: dict[str, tuple[str, str]] = {
 }
 
 
-def duty_for(task: str, *, author_class: str | None = None, role: str | None = None) -> str:
-    """將 14 任務 × 有／無 --author-class（或歷史紀錄 role）唯一映射到 9 個無廠牌內部職務。"""
+def duty_for(task: str, *, author_class: str | None = None, role: str | None = None, target: str | None = None) -> str | None:
+    """將 14 任務 × 有／無 --author-class（或歷史紀錄 role）唯一映射到 9 個無廠牌內部職務。
+    prework／judge 紀錄回傳 None，避免污染執行與審查後驗；verify 支援 target=='review' 區分 verifier 與 reviewer_arch。"""
     if task not in TASK_DUTY_MAP:
         raise ValueError(f"未知任務類型（不在 28 格職務映射表內）：{task}")
     exec_duty, rev_duty = TASK_DUTY_MAP[task]
     if str(author_class or "").strip():
         return rev_duty
-    if role == "reviewer" and task != "verify":
+    if role in ("prework", "judge"):
+        return None
+    if task == "verify":
+        if target == "review":
+            return rev_duty
+        if role == "author":
+            return None
+        return exec_duty
+    if role == "reviewer":
         return rev_duty
     return exec_duty
 
@@ -624,6 +633,9 @@ def check(pol, mine=None):
                     tr = trials.get(tname)
                     if not isinstance(tr, dict) or tr.get("kind") != "brief_block":
                         errors.append(f"個人層 brief_trials：共用層 trials 沒有這個深化區塊試行（kind: brief_block）：{tname}")
+        if mine.get("pins") is not None:
+            import routing_compiler
+            errors.extend(routing_compiler.validate_pins(pol, mine))
         overrides = mine.get("effort_overrides")
         if overrides is not None:
             if not isinstance(overrides, dict):
@@ -1233,7 +1245,7 @@ def _clamp_thinking_for_class(cls_spec, thinking):
     return thinking
 
 
-def make_record(pol, args, version, profile, project, now=None):
+def make_record(pol, args, version, profile, project, now=None, *, mine=None):
     """命令列參數 → 一筆 Schema v2 紀錄；不合政策或違反源頭防呆的直接失敗（SystemExit），不寫半筆。"""
     tasks, classes = pol["tasks"], pol["model_classes"]
     lacking = [flag for flag, key in (("--task", "task"), ("--class", "cls"), ("--thinking", "thinking"))
@@ -1443,7 +1455,7 @@ def make_record(pol, args, version, profile, project, now=None):
     raw_instance = getattr(args, "instance", None)
     if not raw_channel and raw_instance and raw_instance != "native":
         drv = classes[args.cls].get("driver")
-        ext_chans = [c for c in brief_channels(pol, None, drv, raw_instance) if c != "native"]
+        ext_chans = [c for c in brief_channels(pol, mine, drv, raw_instance) if c != "native"]
         channel = ext_chans[0] if ext_chans else T3_CHANNELS[0]
     else:
         channel = raw_channel or "native"
@@ -2280,7 +2292,10 @@ def stats(pol, rows, annotations=None):
         tagged_only = bool(tr.get("require_tag"))
 
         def in_trial(r, name=name, tagged_only=tagged_only):
-            return not tagged_only or trial_sample_ok(pol, name, r)
+            if tagged_only:
+                return trial_sample_ok(pol, name, r)
+            # 非 require_tag 試行（如 sonnet-trial）：一般程式碼審查者（role=reviewer 且非 verify）不混入作者／基準統計
+            return not (r.get("role") == "reviewer" and r.get("task") != "verify")
         clean_mine = [p for p in clean_field if p.get("class") in tcls and in_trial(p)]
         raw_mine = [r for r in judged if r.get("class") in tcls and in_trial(r)]
         # 額度證據看這個試行標記、而且派送時路由、檔位、角色對得上的實地派送（撞額度後換手給別的類別、judged_model
@@ -2301,9 +2316,9 @@ def stats(pol, rows, annotations=None):
             label = sub.get("class") or label_all
             # 樣本去重：每個 work_id 只算最早一筆、完全相同的重複紀錄只算一筆（require_tag 的試行與基準都套）
             a = [p for p in clean_mine if match(p) and mine_cls(p)]
-            b = [p for p in clean_field if p.get("class") == tr["baseline"] and match(p)]
+            b = [p for p in clean_field if p.get("class") == tr["baseline"] and match(p) and (tagged_only or in_trial(p))]
             raw_a = [r for r in raw_mine if match(r) and mine_cls(r)]
-            raw_b = [r for r in judged if r.get("class") == tr["baseline"] and match(r)]
+            raw_b = [r for r in judged if r.get("class") == tr["baseline"] and match(r) and (tagged_only or in_trial(r))]
             if tagged_only:
                 a, b, raw_a, raw_b = (dedupe_samples(x) for x in (a, b, raw_a, raw_b))
             ok_a = sum(1 for p in a if p.get("model_ok") is True)
@@ -3430,6 +3445,54 @@ def _apply_effort(pol, mine, opt, level, assign):
     return opt
 
 
+def effective_policy(pol, state=None):
+    """唯讀套用已簽核 compiled-plan.json（status in accepted/bootstrap）；無檔或毀損時原樣回傳 pol，絕不寫檔。"""
+    if state is None:
+        return pol
+    cpath = Path(state) / "dispatch" / "compiled-plan.json"
+    if not cpath.is_file():
+        return pol
+    try:
+        plan_doc = json.loads(cpath.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return pol
+    if not isinstance(plan_doc, dict) or plan_doc.get("status") not in ("accepted", "bootstrap"):
+        return pol
+    routes_map = plan_doc.get("routes_by_level")
+    reviews_map = plan_doc.get("reviews_by_level")
+    if not isinstance(routes_map, dict) and not isinstance(reviews_map, dict):
+        return pol
+    eff = dict(pol)
+    eff_classes = dict(pol.get("model_classes") or {})
+    # 若計畫包含環境新發現的 auto:<slug> 類別，動態補齊類別定義供 resolved() 解析
+    for duty_info in (plan_doc.get("duties") or {}).values():
+        if not isinstance(duty_info, dict):
+            continue
+        for c in duty_info.get("candidates") or []:
+            cname = c.get("class")
+            if isinstance(cname, str) and cname.startswith("auto:") and cname not in eff_classes and c.get("driver") and c.get("model"):
+                eff_classes[cname] = {
+                    "driver": c["driver"],
+                    "model": c["model"],
+                    "default_thinking": c.get("thinking") or "high",
+                    "max_thinking": "xhigh",
+                }
+    eff["model_classes"] = eff_classes
+    eff_levels = {}
+    for lv_name, lv in (pol.get("levels") or {}).items():
+        lv_cp = dict(lv)
+        if isinstance(routes_map, dict) and isinstance(routes_map.get(lv_name), list):
+            valid_routes = [o for o in routes_map[lv_name] if isinstance(o, dict) and o.get("class") in eff_classes]
+            if valid_routes:
+                lv_cp["route"] = valid_routes
+        if isinstance(reviews_map, dict) and isinstance(reviews_map.get(lv_name), list):
+            valid_revs = [o for o in reviews_map[lv_name] if isinstance(o, dict) and o.get("class") in eff_classes]
+            lv_cp["second_opinion"] = valid_revs
+        eff_levels[lv_name] = lv_cp
+    eff["levels"] = eff_levels
+    return eff
+
+
 def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, effort=None, brief_blocks=None):
     """從 resolved() 的分派表挑這個任務類型要用的：第 1 個沒跳過、接這個任務的主路由（route），加最多 1 個備援；
     有前置（prework）就附第一個能派的；給了作者類別就附審查選項（第一個不同家模型的第二意見；額度到期改判只附成
@@ -3463,7 +3526,7 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
     pre = next((o for o in lv["options"] if o["kind"] == "prework" and takes(o) and not o["skip"]), None)
     review = None
     if author_class:
-        has_second_opinion = any(o["kind"] == "second_opinion" for o in lv["options"])
+        has_second_opinion = any(o["kind"] == "second_opinion" and takes(o) for o in lv["options"])
         if not has_second_opinion:
             review = {"source": "none", "author_class": author_class,
                       "why": "這一級政策沒有設第二意見審查"}
@@ -3873,7 +3936,7 @@ def read_pending(state, brief_id):
     return doc, path
 
 
-def apply_pending(args, pending, pol=None, now=None):
+def apply_pending(args, pending, pol=None, now=None, *, mine=None):
     """把 pending 的欄位補進沒顯式給的 log 參數；沒給 --duration-sec 就用現在減 brief 的時間。直接改 args。
     覆寫保護：
     - 顯式傳 --channel native 且沒給 --instance 時，instance 固定為 native，不沿用 pending 的外部實例；
@@ -3932,7 +3995,7 @@ def apply_pending(args, pending, pol=None, now=None):
     elif explicit_channel is None and explicit_inst and explicit_inst != "native" and getattr(args, "channel", None) in (None, "native"):
         # 呼叫方顯式指定外部實例（例如 claudeAgent）但沒給 --channel：不沿用 pending 的 native 造成矛盾紀錄
         drv = ((pol or {}).get("model_classes") or {}).get(getattr(args, "cls", None), {}).get("driver")
-        ext_chans = [c for c in brief_channels(pol or {}, None, drv, explicit_inst) if c != "native"]
+        ext_chans = [c for c in brief_channels(pol or {}, mine, drv, explicit_inst) if c != "native"]
         args.channel = ext_chans[0] if ext_chans else T3_CHANNELS[0]
     if getattr(args, "work", None) is None and isinstance(pending.get("work_id"), str) and pending["work_id"]:
         args.work = pending["work_id"]
@@ -4093,9 +4156,26 @@ def main(argv=None):
     p.add_argument("--result-file", help="任務說明沒指定交付位置時寫在這裡，完成標記是它加 .done（預設在暫存資料夾）")
     p.add_argument("--log-file")
     p.add_argument("--custom-agent", dest="custom_agent", default=None, help="已禁用：Antigravity 自訂 --agent 扣額為預設 Agent 的 4 倍，傳入即拒絕執行")
+    p_iv3 = sub.add_parser("import-v3", help="將現行 v3 路由與各級審查清單原樣轉存為 compiled-plan.json（薄轉呼叫 routing_compiler）")
+    p_iv3.add_argument("--json", action="store_true")
+    p_pl = sub.add_parser("plan", help="產出分工變更提案至 pending-plan.json（薄轉呼叫 routing_compiler）")
+    p_pl.add_argument("--json", action="store_true")
+    p_ap = sub.add_parser("apply", help="簽核套用 pending-plan.json 並備份舊版（薄轉呼叫 routing_compiler）")
+    p_ap.add_argument("--json", action="store_true")
+    p_rb = sub.add_parser("rollback", help="從 plan-history 還原已簽核分工計畫（薄轉呼叫 routing_compiler）")
+    p_rb.add_argument("--version", help="指定 plan-history 內的備份檔名")
+    p_rb.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         return selftest()
+    if args.cmd in ("import-v3", "plan", "apply", "rollback"):
+        import routing_compiler
+        rc_argv = [args.cmd]
+        if getattr(args, "version", None):
+            rc_argv += ["--version", args.version]
+        if getattr(args, "json", False):
+            rc_argv.append("--json")
+        return routing_compiler.main(rc_argv)
     if args.cmd == "statusline":  # 狀態列：任何錯誤都安靜，不能干擾畫面
         raw = sys.stdin.buffer.read()
         snap = None
@@ -4123,13 +4203,14 @@ def main(argv=None):
         print("\n".join(errors) if errors else f"分派政策沒有問題（profile：{name}）")
         return 1 if errors else 0
     if args.cmd == "brief":
-        live = live_view(pol, mine, data, state, args.agent, args.burn)
+        eff_pol = effective_policy(pol, state)
+        live = live_view(eff_pol, mine, data, state, args.agent, args.burn)
         project = args.project or project_name()
         is_rev_req = bool(args.author_class) or args.task == "verify"
         need_hist = bool(
             is_rev_req
-            or active_effort_trials(pol, mine)
-            or active_brief_trials(pol, mine)
+            or active_effort_trials(eff_pol, mine)
+            or active_brief_trials(eff_pol, mine)
         )
         reserved_slot: tuple[str, str] | None = None
         if args.track and is_rev_req and write_pending is _ORIG_WRITE_PENDING:
@@ -4146,7 +4227,7 @@ def main(argv=None):
                     mem_pends = list(_MEMORY_TRACKED_REVIEWS.get(id(hist_rows), ()))
                     pend_rows = disk_pends + mem_pends
                     breaker = enforce_review_circuit_breaker(
-                        pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
+                        eff_pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
                         work_id=args.work, project=project, force_reason=args.force_review,
                     )
                     eff_w = (breaker or {}).get("effective_work_id") or (
@@ -4161,17 +4242,17 @@ def main(argv=None):
                     mem_pends = list(_MEMORY_TRACKED_REVIEWS.get(id(hist_rows), ())) if need_hist else []
                     pend_rows = (disk_pends + mem_pends) if need_hist else ()
                     breaker = enforce_review_circuit_breaker(
-                        pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
+                        eff_pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
                         work_id=args.work, project=project, force_reason=args.force_review,
                     )
             try:
                 effort = None
-                if active_effort_trials(pol, mine):  # 降檔閘沒啟用就不讀紀錄，brief 行為跟原本一樣
-                    effort = effort_assignments(pol, mine, hist_rows, pend_rows, args.work, project=project)
+                if active_effort_trials(eff_pol, mine):  # 降檔閘沒啟用就不讀紀錄，brief 行為跟原本一樣
+                    effort = effort_assignments(eff_pol, mine, hist_rows, pend_rows, args.work, project=project)
                 bblocks = None
-                if active_brief_trials(pol, mine):
-                    bblocks = brief_block_assignments(pol, mine, hist_rows, pend_rows, args.work, project=project)
-                b = brief_pick(pol, mine, live["table"], live["burn"], args.task, args.author_class,
+                if active_brief_trials(eff_pol, mine):
+                    bblocks = brief_block_assignments(eff_pol, mine, hist_rows, pend_rows, args.work, project=project)
+                b = brief_pick(eff_pol, mine, live["table"], live["burn"], args.task, args.author_class,
                                manual=live.get("manual"), effort=effort, brief_blocks=bblocks)
                 target_pdir = _resolve_brief_project_dir(state, project) if is_rev_req else None
                 tamper_alert = test_tampering_alert_for(target_pdir) if (is_rev_req and target_pdir is not None) else None
@@ -4240,13 +4321,13 @@ def main(argv=None):
             pending_file = None
             if args.from_brief:
                 pending, pending_file = read_pending(state, args.from_brief)
-                apply_pending(args, pending, pol=pol)
+                apply_pending(args, pending, pol=pol, mine=mine)
             missing = [flag for flag, key in (("--task", "task"), ("--class", "cls"), ("--thinking", "thinking"))
                        if not getattr(args, key, None)]
             if missing:  # 這三個原本是 argparse 的 required；有 --from-brief 時可以由 pending 補，所以改在這裡檢查
                 p_log.error(f"缺少必填參數：{'、'.join(missing)}"
                             + ("（pending 檔也沒有這些欄位）" if args.from_brief else "（或用 --from-brief <brief_id> 由 brief --track 的紀錄帶入）"))
-            rec = make_record(pol, args, rules_version(data), name, project_name())
+            rec = make_record(pol, args, rules_version(data), name, project_name(), mine=mine)
             if not args.dry_run:
                 append(log_path(state), rec)
                 if pending_file is not None:
