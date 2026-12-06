@@ -27,11 +27,11 @@ uv run scripts/run.py show
   - `record-error`／`record-ok`／`pause`／`unpause`／`clear`／`alerts`：記錯誤或成功、手動暫停、清除狀態、檢視或發送通知（`validation_required`、`auth_expired`、`tos_banned` 也會由 `session_nudge.py` 在主線第一回合顯示一行提醒）。
 - 新帳號或新模型要探測時：用 T3 MCP 的 `orchestrator_capabilities`（`search` 帶實例 id）存成 JSON，跑 `uv run engine/scripts/accounts.py probe-plan --catalog <檔>` 照印出的步驟做（一個實例一條對話、輪流換模型、最後 settle），結果寫成 JSON 交給 `accounts.py probe-record --file <檔>`。
 - `accounts.py scan` 看每個實例的完整原因；`accounts.py check` 檢查規約表欄位與是否超過 90 天沒重查。
-- 評測、試用與每週差異（帳號池第三階段，`engine/scripts/model_eval.py`）：
-  - `suite`／`smoke-plan --model <id> --levels high,xhigh`／`smoke-grade --file <答案 JSON>`：8 題確定性自動批改煙霧題組（`data/evals/model-smoke-suite.yaml`，Python 題受限隔離子行程跑測資、JSON 題精準比對，不靠 LLM 評審）。
-  - `compare --model <id> --a high --b xhigh`：同題配對比較兩種思考程度的通過率與耗時。
-  - `trials --sync`／`trial-set`：從能力矩陣自動抓新模型進試用狀態檔 `~/.omnikit/dispatch/trials.json`。
-  - `diff`：每週差異提醒（待測新模型、滿 20 筆委派紀錄的試用模型升級／下架建議、近 7 天撞額度與 `thinking_preference` 體檢、規約表時效）。
+- 分工編譯、簽核、動態升級鏈與每週差異（Routing v4，`engine/scripts/routing_compiler.py`）：
+  - `import-v3`／`bootstrap`：既有使用者原樣轉存現行路由與各級審查清單至 `~/.omnikit/dispatch/compiled-plan.json`（升版當天零變化）；全新無設定使用者用 `bootstrap`。
+  - `plan`／`apply [--force]`／`rollback [--version <檔>]`：僅於明確 `pins`、現任不可用或 Beta 後驗三條件（`n_raw >= 20`、`n_eff >= 8.0`、90% CI 不重疊）成立時寫入 `pending-plan.json`，簽核自動備份進 `plan-history/`，隨時可秒退。
+  - `escalate --task <類型> --class <類別> --thinking <檔位>`：依職務動態產生單調升級鏈（同模型升一檔不碰 `max`/`ultra` → 同職務候選下一名 → 換家一次 → `stop`），適用含自動發現新模型（`auto:<slug>`）。
+  - `digest [--days 7]`（或 `run.py diff`）：每週差異提醒（未驗證新模型、待簽核提案、舊試用檔相容判定、實地良率觸頂提醒、近 7 天撞額度與 `thinking_preference` 體檢、規約表時效與 `papercut` 回歸）。
 
 ## 本週 Claude／Codex 用量與多帳號額度視圖
 

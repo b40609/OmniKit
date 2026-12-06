@@ -18,8 +18,8 @@ for p in (str(SCRIPTS), str(EVAL_SCRIPTS)):
 
 import doctor
 import done_check
-import model_eval
 import papercut
+import routing_compiler
 import skill_eval
 import validate
 
@@ -228,7 +228,7 @@ def test_papercut_guards_lifecycle_and_cross_provider_capture(tmp_path: Path):
     assert out_dc is None
     assert len(papercut.list_papercuts(st_dc)) == 1
 
-    # doctor.check_papercuts 與 model_eval.weekly_diff 連動（含 regression_reopened 升級 WARN）
+    # doctor.check_papercuts 與 routing_compiler.digest 連動（含 regression_reopened 升級 WARN）
     res_ok = papercut.resolve_papercut(st, pc_id, commit="abcdef1", now=t0 + timedelta(minutes=10))
     assert res_ok["ok"] is True
     reopen = papercut.capture_from_stop(
@@ -242,7 +242,7 @@ def test_papercut_guards_lifecycle_and_cross_provider_capture(tmp_path: Path):
     doc_rows = doctor.check_papercuts(st)
     assert len(doc_rows) == 1 and doc_rows[0]["status"] == doctor.WARN and pc_id in doc_rows[0]["detail"]
 
-    diff = model_eval.weekly_diff(st, ROOT / "data", mine={}, days=7, now=t0 + timedelta(hours=1))
+    diff = routing_compiler.digest(st, ROOT / "data", mine={}, days=7, now=t0 + timedelta(hours=1))
     kinds = {it["kind"] for it in diff["items"]}
     assert "papercut_reopened" in kinds
 
