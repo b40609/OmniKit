@@ -306,6 +306,34 @@ def account_alerts(entries: list[dict], due=None) -> list[str]:
     return [msg] if msg else []
 
 
+def discovery_alerts(entries: list[dict], check=None) -> list[str]:
+    """主線第一回合零耗額查環境快取有無未驗證新模型格或快取損毀；只印單行提示，絕不自動發探測。"""
+    if not first_turn(entries):
+        return []
+    try:
+        if check is None:
+            sys.path.insert(0, str(Path(__file__).resolve().parent))
+            import accounts
+            import dispatch
+            import profiles
+            import statedir
+            sdir = statedir.STATE
+            data = profiles.DATA
+            pname, _ = profiles.resolve(data, sdir)
+            pfolder = profiles.folder(data, sdir, pname)
+            mine = dispatch.personal(pfolder) if pfolder else None
+            if not mine:
+                return []
+            hint, errs = accounts.unverified_probe_hint(sdir, data, mine=mine)
+            if errs:
+                return [f"環境模型快取異常（{errs[0]}）"]
+            return [hint] if hint else []
+        msg = check()
+        return [msg] if msg else []
+    except Exception:  # noqa: BLE001
+        return []
+
+
 def insights(entries: list[dict], msgs: list[str], due=None) -> list[str]:
     """Claude Code 這一回合有「已推送」的提醒時，順便問 tips.py 要不要提醒跑 /insights；任何錯誤都當成沒有。"""
     if is_codex(entries) or PUSHED not in msgs:
@@ -333,6 +361,7 @@ def main() -> int:
         msgs = codex_nudge(entries, data.get("turn_id"), sid, sdir) if is_codex(entries) else nudge(entries, sid, sdir)
         msgs += insights(entries, msgs)
         msgs += account_alerts(entries)
+        msgs += discovery_alerts(entries)
         msgs += notice(entries)
         try:
             import transcript_parser

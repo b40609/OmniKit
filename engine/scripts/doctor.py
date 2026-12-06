@@ -1645,6 +1645,12 @@ def check_startup_token_audit(
             ]
             if bad_insts:
                 bloat_notes.append(f"profile({pname})/dispatch.md 含已過期或不在 T3 之殭屍實例：{'、'.join(bad_insts[:4])}")
+            probe_hint, cache_errs = _acc_mod.unverified_probe_hint(
+                env.state, real_repo / "data", home=env.home, mine=mine_d, environ=environ, t3=live_insts,
+            )
+            bloat_notes.extend(cache_errs[:3])
+            if probe_hint:
+                out.append(row("開局預算審計", "", "環境模型發現與探測提示", OK, probe_hint))
     except (OSError, ValueError, KeyError, AttributeError, TypeError, _yaml_mod.YAMLError, SystemExit):
         pass
 
