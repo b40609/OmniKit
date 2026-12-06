@@ -86,13 +86,13 @@ _OMNIKIT_SCRIPTS_DIR = Path(__file__).resolve().parent
 _KNOWN_ENGINE_SCRIPTS: frozenset[str] = frozenset(
     p.name.lower() for p in _OMNIKIT_SCRIPTS_DIR.glob("*.py")
 ) | frozenset({
-    "accounts.py", "account_pool.py", "build.py", "capabilities.py", "claim_check.py",
+    "accounts.py", "account_pool.py", "build.py", "cachescan.py", "capabilities.py", "claim_check.py",
     "claude_allow.py", "codex_hooks.py", "competitor_watch.py", "dispatch.py",
     "dispositions.py", "doctor.py", "done_check.py", "edition.py", "fs_guard.py",
     "fsretry.py", "harness_hooks.py", "home_watch.py", "homes.py", "hook_bench.py",
-    "hook_python.py", "kit.py", "mem.py", "model_eval.py", "module_new.py",
+    "hook_python.py", "kit.py", "mem.py", "module_new.py",
     "now_tick.py", "papercut.py", "pool_setup.py", "privacy_rules.py", "profile_new.py",
-    "profiles.py", "scan.py", "session_nudge.py", "stale_check.py", "statedir.py",
+    "profiles.py", "routing_compiler.py", "scan.py", "session_nudge.py", "stale_check.py", "statedir.py",
     "status.py", "sync.py", "t3_privacy.py", "tips.py", "transcript_parser.py",
     "validate.py", "warroom_hook.py", "wiring_audit.py",
 })
