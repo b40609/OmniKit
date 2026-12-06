@@ -149,6 +149,63 @@ STALE_HOURS = 12  # 快照超過這麼久，用量可能偏低（週用量只會
 # 自我測試用的假個人層（2026-11-27）：個人 profile 不進公開 repo，自測與 tests/ 改讀這份，實例名與帳號名都是假的
 SAMPLE_PROFILE = Path(__file__).resolve().parent / "testdata" / "profile-sample"
 
+# Routing v4（PR-2）：9 個無廠牌內部職務與完整 28 格（14 任務 × 有／無 --author-class）映射單一來源
+# tier 依序號比較，數字越小越強（T1 頂規、T2 強主力、T3 中階均衡、T4 輕量快模）
+DUTIES: dict[str, dict[str, object]] = {
+    "scout": {"goal": "economy", "floor_tier": None, "on_miss": "fallback", "cross_vendor": False},
+    "builder": {"goal": "economy", "floor_tier": None, "on_miss": "fallback", "cross_vendor": False},
+    "lead": {"goal": "quality", "floor_tier": "T2", "on_miss": "degrade_warn", "cross_vendor": False},
+    "risk-lead": {"goal": "quality", "floor_tier": "T1", "on_miss": "hard_stop", "cross_vendor": False},
+    "debugger": {"goal": "quality", "floor_tier": "T2", "on_miss": "degrade_warn", "cross_vendor": False},
+    "verifier": {"goal": "quality", "floor_tier": "T2", "on_miss": "hard_stop", "cross_vendor": False},
+    "architect": {"goal": "quality", "floor_tier": "T1", "on_miss": "hard_stop", "cross_vendor": False},
+    "reviewer_code": {"goal": "economy", "floor_tier": "T3", "on_miss": "none_with_manual", "cross_vendor": True},
+    "reviewer_arch": {"goal": "quality", "floor_tier": "author", "on_miss": "none_with_manual", "cross_vendor": True},
+}
+TASK_DUTY_MAP: dict[str, tuple[str, str]] = {
+    # task: (執行職務, 審查職務)
+    "docs": ("scout", "reviewer_code"),
+    "readonly": ("scout", "reviewer_code"),
+    "ui-small": ("builder", "reviewer_code"),
+    "code-small": ("builder", "reviewer_code"),
+    "synthesis": ("lead", "reviewer_arch"),
+    "major-change": ("lead", "reviewer_arch"),
+    "design-decision": ("lead", "reviewer_arch"),
+    "accounting": ("risk-lead", "reviewer_arch"),
+    "risk": ("risk-lead", "reviewer_arch"),
+    "orders": ("risk-lead", "reviewer_arch"),
+    "hard-bug": ("debugger", "reviewer_arch"),
+    "acceptance-loop": ("debugger", "reviewer_arch"),
+    "verify": ("verifier", "reviewer_arch"),
+    "architecture": ("architect", "reviewer_arch"),
+}
+
+
+def duty_for(task: str, *, author_class: str | None = None, role: str | None = None) -> str:
+    """將 14 任務 × 有／無 --author-class（或歷史紀錄 role）唯一映射到 9 個無廠牌內部職務。"""
+    if task not in TASK_DUTY_MAP:
+        raise ValueError(f"未知任務類型（不在 28 格職務映射表內）：{task}")
+    exec_duty, rev_duty = TASK_DUTY_MAP[task]
+    if str(author_class or "").strip():
+        return rev_duty
+    if role == "reviewer" and task != "verify":
+        return rev_duty
+    return exec_duty
+
+
+def duty_role(task: str, *, author_class: str | None = None) -> str:
+    """回傳該格的紀錄角色（verify 與所有審查格為 reviewer，其餘執行格為 author；hard-bug 與 verifier 拆開防污染）。"""
+    if task not in TASK_DUTY_MAP:
+        raise ValueError(f"未知任務類型：{task}")
+    return "reviewer" if (str(author_class or "").strip() or task == "verify") else "author"
+
+
+def duty_spec(duty: str) -> dict[str, object]:
+    """回傳指定內部職務之目標、能力下限與未達動作元資料。"""
+    if duty not in DUTIES:
+        raise ValueError(f"未知內部職務：{duty}")
+    return dict(DUTIES[duty])
+
 
 # ---------- 讀政策 ----------
 
@@ -386,6 +443,9 @@ def check(pol, mine=None):
             for o in (lv or {}).get(kind) or []:
                 if o.get("usage_gate") not in (None, "below_threshold"):
                     errors.append(f"levels.{lv_name}.{kind}：usage_gate 只能是 below_threshold：{o.get('usage_gate')}")
+    missing_duties = sorted(set(pol.get("tasks") or {}) - set(TASK_DUTY_MAP))
+    if missing_duties:
+        errors.append(f"tasks 缺少 28 格職務映射（TASK_DUTY_MAP）：{'、'.join(missing_duties)}")
     for name, c in classes.items():
         for k in ("model", "driver", "default_thinking", "max_thinking"):
             if k not in c:
@@ -1379,8 +1439,15 @@ def make_record(pol, args, version, profile, project, now=None):
     else:
         eval_ref = None
 
-    channel = getattr(args, "channel", "native") or "native"
-    instance = getattr(args, "instance", None) or ("native" if channel == "native" else None)
+    raw_channel = getattr(args, "channel", None)
+    raw_instance = getattr(args, "instance", None)
+    if not raw_channel and raw_instance and raw_instance != "native":
+        drv = classes[args.cls].get("driver")
+        ext_chans = [c for c in brief_channels(pol, None, drv, raw_instance) if c != "native"]
+        channel = ext_chans[0] if ext_chans else T3_CHANNELS[0]
+    else:
+        channel = raw_channel or "native"
+    instance = raw_instance or ("native" if channel == "native" else None)
 
     # 降檔閘（kind: effort 的試行）：只記這筆屬於哪一個閘，臂從 thinking 判斷；類別與檔位要對得上，免得錯記污染比較
     effort_trial = getattr(args, "effort_trial", None) or None
@@ -3477,6 +3544,9 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                                              "thinking": sv.get("thinking"), "options": dict(classes[rc].get("options") or {}),
                                              "instances": rinst}
     review = cross_family_review_guard(pol, author_class, review)
+    active_duty = duty_for(task, author_class=author_class) if task in TASK_DUTY_MAP else None
+    if review is not None and active_duty:
+        review["duty"] = active_duty
     prework = _brief_option(pol, mine, pre) if pre else None
     picked = [x for x in (primary, backup, prework, review) if x and x.get("driver")]
     is_rev = bool(author_class) or task == "verify"
@@ -3493,7 +3563,8 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                     gate_text = None
                 break
     rev_rule = review_prompt_rule_for(pol) if (task == "verify" or (review and review.get("class"))) else None
-    out = {"task": task, "level": level, "level_name": lv.get("name", level), "primary": primary, "backup": backup,
+    out = {"task": task, "level": level, "level_name": lv.get("name", level), "duty": active_duty,
+           "primary": primary, "backup": backup,
            "prework": prework, "review": review, "skipped": skipped,
            "effort_trial": (primary or {}).get("effort_trial"),
            "falsifiable_gate": gate_text,
@@ -3858,7 +3929,7 @@ def apply_pending(args, pending, pol=None, now=None):
             args.instance = pending["instance"]
     if getattr(args, "channel", None) == "native" and explicit_inst is None:
         args.instance = "native"
-    elif explicit_channel is None and explicit_inst and explicit_inst != "native" and getattr(args, "channel", None) == "native":
+    elif explicit_channel is None and explicit_inst and explicit_inst != "native" and getattr(args, "channel", None) in (None, "native"):
         # 呼叫方顯式指定外部實例（例如 claudeAgent）但沒給 --channel：不沿用 pending 的 native 造成矛盾紀錄
         drv = ((pol or {}).get("model_classes") or {}).get(getattr(args, "cls", None), {}).get("driver")
         ext_chans = [c for c in brief_channels(pol or {}, None, drv, explicit_inst) if c != "native"]
