@@ -143,6 +143,10 @@ def test_dynamic_escalation_chain_auto_slug_monotonic_to_stop_without_max_ultra(
         ("major-change", "auto:vendor-x/new-reasoner", "high"),
         ("orders", "gemini-carbon", "high"),
         ("code-small", "codex-sol", "medium"),
+        ("code-small", "claude-opus", "xhigh"),
+        ("code-small", "gemini-fast", "xhigh"),
+        ("code-small", "claude-sonnet", "medium"),
+        ("code-small", "auto:x/y", "ultra"),
     ):
         chain = routing_compiler.dynamic_escalation_chain(
             POL, mine, task, start_cls, start_th, priors=PRIORS, inventory=inv,
@@ -150,15 +154,30 @@ def test_dynamic_escalation_chain_auto_slug_monotonic_to_stop_without_max_ultra(
         assert chain["terminated_with_stop"] is True
         assert chain["steps"] and chain["steps"][-1]["to"] == "stop"
         seen: set[tuple[str, str]] = {(start_cls, start_th)}
+        prev_fam = chain["start"]["family"]
+        prev_tier = chain["start"].get("tier")
         cross_count = 0
         for stp in chain["steps"]:
-            if stp["reason"] == "cross_vendor_once":
-                cross_count += 1
             if isinstance(stp["to"], dict):
                 key = (stp["to"]["class"], stp["to"]["thinking"])
                 assert key not in seen, f"升級鏈出現循環：{chain}"
                 seen.add(key)
                 assert stp["to"]["thinking"] not in dispatch.MANUAL_ONLY_THINKING
+                # P1-1：嚴格單調，換模型升級目標不可為未知 null，且絕不降級至比前一步更弱之 tier
+                nxt_tier = stp["to"].get("tier")
+                if stp["reason"] != "step_up_thinking":
+                    assert nxt_tier in routing_compiler.TIER_RANK, f"換模型升級目標不可為未知 tier：{stp}"
+                if prev_tier in routing_compiler.TIER_RANK:
+                    assert nxt_tier in routing_compiler.TIER_RANK
+                    assert routing_compiler.TIER_RANK[nxt_tier] <= routing_compiler.TIER_RANK[prev_tier], (
+                        f"違反單調升級（{prev_tier} -> {nxt_tier}）：{chain}"
+                    )
+                prev_tier = nxt_tier
+                # nit-2：依實際 family 變化計算跨家次數
+                nxt_fam = stp["to"]["family"]
+                if nxt_fam != prev_fam:
+                    cross_count += 1
+                    prev_fam = nxt_fam
         assert cross_count <= 1, f"跨家切換不應超過一次：{chain}"
 
 
@@ -287,3 +306,75 @@ def test_pr3_r2_three_p2_and_two_nits_closed(tmp_path: Path) -> None:
     routing_compiler.import_v3(ROOT / "data", st4, POL, cl_only, now=t0)
     res4 = routing_compiler.plan(ROOT / "data", st4, POL, cl_only, now=t0 + timedelta(seconds=1), rows=[])
     assert res4["has_pending"] is False and res4["diffs"] == []
+
+
+def test_pr4_r1_monotonic_escalation_floor_backup_and_policy_rules() -> None:
+    """收斂 PR-4 R1 全部 1 P1 + 5 P2 + 4 nit 之反例回歸測試。"""
+    mine_full = {
+        "instances": {
+            "cl_a": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-sonnet"], "owner": "self", "tos_ack": "ok"},
+            "ag_a": {"driver": "antigravity", "classes": ["gemini-carbon", "gemini-pro", "gemini-fast"], "owner": "self", "tos_ack": "ok"},
+            "cx_a": {"driver": "codex", "classes": ["codex-astra", "codex-sol", "codex-terra", "codex-luna"], "owner": "self", "tos_ack": "ok"},
+        },
+    }
+
+    # P1-1：Opus xhigh（T1）在 code-small 絕不退到 Sonnet（T3）或 Hydrogen（T3）
+    ch_opus = routing_compiler.dynamic_escalation_chain(POL, mine_full, "code-small", "claude-opus", "xhigh", priors=PRIORS)
+    visited_cls = [s["to"]["class"] for s in ch_opus["steps"] if isinstance(s["to"], dict)]
+    assert "claude-sonnet" not in visited_cls and "gemini-fast" not in visited_cls and "gemini-pro" not in visited_cls
+
+    # P2-1：primary（gemini-fast T3）不達標但 backup（claude-opus T1）達標，自動升級提拔 claude-opus 不誤停
+    mixed_pol = json.loads(json.dumps(POL))
+    mixed_pol["levels"]["high"]["route"] = [
+        {"class": "gemini-fast", "thinking": "xhigh", "note": "弱主路由"},
+        {"class": "claude-opus", "thinking": "xhigh", "note": "達標備援"},
+    ]
+    tbl_mix = dispatch.resolved(mixed_pol, mine_full, "claude")
+    b_mix = dispatch.brief_pick(mixed_pol, mine_full, tbl_mix, None, "orders", data=ROOT / "data")
+    assert not b_mix.get("floor_blocked")
+    assert b_mix["primary"]["class"] == "claude-opus"
+    assert b_mix.get("floor_warning") and "自動升級" in b_mix["floor_warning"]
+
+    # P2-2：帶 --author-class 審查查詢時，弱主路由仍過下限閘不露出
+    weak_pol = json.loads(json.dumps(POL))
+    weak_pol["levels"]["high"]["route"] = [{"class": "gemini-fast", "thinking": "xhigh"}]
+    weak_mine = {
+        "instances": {
+            "cl_w": {"driver": "claudeAgent", "classes": ["claude-sonnet"], "owner": "self", "tos_ack": "ok"},
+            "ag_w": {"driver": "antigravity", "classes": ["gemini-fast"], "owner": "self", "tos_ack": "ok"},
+        }
+    }
+    tbl_w = dispatch.resolved(weak_pol, weak_mine, "claude")
+    b_rev = dispatch.brief_pick(weak_pol, weak_mine, tbl_w, None, "orders", "claude-sonnet", data=ROOT / "data")
+    assert b_rev.get("floor_blocked") and b_rev["primary"] is None
+
+    # nit-1：空可用路由跑 orders 時，硬停首行不提無效的 --override-floor
+    empty_mine = {"instances": {"ag_only": {"driver": "antigravity", "classes": ["gemini-fast"], "owner": "self", "tos_ack": "ok"}}}
+    tbl_empty = dispatch.resolved(POL, empty_mine, "antigravity")
+    b_empty = dispatch.brief_pick(POL, empty_mine, tbl_empty, None, "orders", data=ROOT / "data")
+    assert b_empty.get("floor_blocked")
+    assert "沒有可派的主路由" in b_empty["floor_blocked"]["headline"]
+    assert "--override-floor" not in b_empty["floor_blocked"]["headline"]
+
+    # P2-3：政策規則層 thinking 與 same 精準生效
+    ch_neon = routing_compiler.dynamic_escalation_chain(POL, mine_full, "code-small", "gemini-pro", "xhigh", priors=PRIORS)
+    assert ch_neon["steps"][0]["to"]["class"] == "claude-opus" and ch_neon["steps"][0]["to"]["thinking"] == "high"
+    ch_sonnet = routing_compiler.dynamic_escalation_chain(POL, mine_full, "code-small", "claude-sonnet", "medium", priors=PRIORS)
+    assert ch_sonnet["steps"][0]["to"]["class"] == "claude-opus" and ch_sonnet["steps"][0]["to"]["thinking"] == "medium"
+    ch_luna = routing_compiler.dynamic_escalation_chain(POL, mine_full, "code-small", "codex-luna", "high", priors=PRIORS)
+    assert ch_luna["steps"][0]["to"]["class"] == "codex-sol" and ch_luna["steps"][0]["to"]["thinking"] == "high"
+
+    # P2-4：forbid_thinking 在政策覆寫與動態升級每一步均生效
+    mine_forbid = {**mine_full, "forbid_thinking": {"claude-opus": ["xhigh"]}}
+    ch_forbid = routing_compiler.dynamic_escalation_chain(POL, mine_forbid, "orders", "claude-opus", "high", priors=PRIORS)
+    for stp in ch_forbid["steps"]:
+        if isinstance(stp["to"], dict) and stp["to"]["class"] == "claude-opus":
+            assert stp["to"]["thinking"] != "xhigh", f"違反 forbid_thinking：{ch_forbid}"
+
+    # P2-5：無 Fable 夾具跑 architecture claude-opus(xhigh) 尊重政策 :230 終點直接 policy_stop
+    ch_nofable = routing_compiler.dynamic_escalation_chain(POL, mine_full, "architecture", "claude-opus", "xhigh", priors=PRIORS)
+    assert ch_nofable["steps"][0]["to"] == "stop" and ch_nofable["steps"][0]["reason"] == "policy_stop"
+
+    # nit-3：compile_plan 候選包含結構化 posterior_qualified 欄位
+    cp = routing_compiler.compile_plan(POL, mine_full, PRIORS)
+    assert all("posterior_qualified" in c for c in cp["duties"]["risk-lead"]["candidates"])

@@ -888,6 +888,7 @@ def compile_plan(
                 "pinned": is_pinned,
                 "has_evidence": has_evidence,
                 "posterior": post,
+                "posterior_qualified": has_qual_post,
                 "why": (
                     "手動 pin 置頂" if is_pinned
                     else (f"合格後驗 lo90={post['lo90']:.3f}" if has_qual_post else (f"先驗 {tier}（{axis}）" if tier else "無先驗與後驗（排末位）"))
@@ -946,7 +947,7 @@ def compile_plan(
             "blocked_capability_floor": blocked_floor,
             "degraded": degraded_used,
             "candidates": [
-                {k: e[k] for k in ("class", "model", "driver", "family", "thinking", "tier", "cost_band", "pinned", "why")}
+                {k: e[k] for k in ("class", "model", "driver", "family", "thinking", "tier", "cost_band", "pinned", "posterior_qualified", "why")}
                 for e in pool
             ],
         }
@@ -1519,16 +1520,19 @@ def evaluate_floor_gate(
     state: Path | str | None = None,
     priors: dict[str, Any] | None = None,
     benchmarks: dict[str, Any] | None = None,
+    usable_routes: list[dict[str, Any]] | None = None,
     override_floor: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """PR-4：於 brief 讀取執行期強制判定高風險能力下限（唯讀零寫檔）與單廠牌高風險守門提示。
 
     規則（spec-v4.md 2.5 節）：
-    - 僅針對執行選路（未帶 --author-class）套用高風險硬下限（risk-lead/architect <= T1、verifier <= T2）；
-      未達標且未傳 --override-floor 時，標記 floor_blocked（供 brief_text 置於永不截斷的第 0 行並標【等你決定】），
-      並撤下 primary/backup 阻止自動派工；傳入 --override-floor 則放行並標註 floor_override。
-    - degrade_warn 職務（lead/debugger <= T2）未達標不停派，附 floor_warning。
+    - 對高風險硬下限職務（risk-lead/architect <= T1、verifier <= T2）與降級提示職務（lead/debugger <= T2），
+      檢核主路由能力（無論是否帶 --author-class，確保主路由不繞過下限閘）。
+    - P2-1：若 primary 不達標但 usable_routes（含 backup 與同級其他可用候選）內有達標候選，自動提拔第一個達標者
+      成為 primary 並附 floor_warning；全部可用候選都不達標才觸發 hard_stop。
+    - hard_stop 未傳 --override-floor 時標記 floor_blocked（供 brief_text 置於永不截斷的第 0 行並標【等你決定】）
+      並撤下 primary/backup；若根本無任何可派主路由，不提示無效的 --override-floor。
     - 帶 --author-class 之審查查詢若落於單廠牌無跨家（source == 'none' 且無 manual）且為高風險任務，
       附 single_vendor_high_risk_gate（確定性驗證閘＋使用者簽核），維持 source: none 不改派同家審查。
     """
@@ -1543,14 +1547,12 @@ def evaluate_floor_gate(
     floor_tier = dspec.get("floor_tier")
     on_miss = str(dspec.get("on_miss") or "allow")
 
-    # 審查查詢（帶 --author-class）：僅在單廠牌高風險無跨家審查時加確定性閘提示，不動主路由
+    # 帶 --author-class 之單廠牌高風險審查查詢：附確定性驗證閘＋使用者簽核提示（仍會續檢主路由下限，見 P2-2）
     rev = out.get("review")
-    if rev is not None:
-        if on_miss == "hard_stop" and rev.get("source") == "none" and not rev.get("manual"):
-            out["single_vendor_high_risk_gate"] = (
-                "高風險單廠牌守門：無跨家審查，改採確定性驗證閘（pytest／fs_guard／done_check）＋使用者簽核"
-            )
-        return out
+    if rev is not None and on_miss == "hard_stop" and rev.get("source") == "none" and not rev.get("manual"):
+        out["single_vendor_high_risk_gate"] = (
+            "高風險單廠牌守門：無跨家審查，改採確定性驗證閘（pytest／fs_guard／done_check）＋使用者簽核"
+        )
 
     if not floor_tier or on_miss == "allow":
         return out
@@ -1559,49 +1561,77 @@ def evaluate_floor_gate(
     pr_doc = priors if priors is not None else (load_priors(data_dir) if data_dir.is_dir() else {"aliases": {}, "models": {}})
     bm_doc = benchmarks if benchmarks is not None else (load_benchmarks(state) if state is not None else None)
     plan_doc = load_compiled_plan(state) if state is not None else None
-
-    primary = out.get("primary")
     axis = DUTY_AXIS.get(exec_duty, "reasoning")
-    actual_tier: str | None = None
-    qualified_in_plan = False
-    if isinstance(primary, dict) and primary.get("model"):
-        resolved_pr = resolve_model_prior(str(primary["model"]), pr_doc, bm_doc, now=now)
-        actual_tier = resolved_pr["tiers"].get(axis)
+
+    def _opt_meets(opt: dict[str, Any] | None) -> tuple[bool, str | None]:
+        if not isinstance(opt, dict) or not opt.get("model"):
+            return False, None
+        resolved_pr = resolve_model_prior(str(opt["model"]), pr_doc, bm_doc, now=now)
+        t_val = resolved_pr["tiers"].get(axis)
+        qual = False
         if isinstance(plan_doc, dict):
             duty_cands = ((plan_doc.get("duties") or {}).get(exec_duty) or {}).get("candidates") or []
-            matched = next((c for c in duty_cands if isinstance(c, dict) and c.get("class") == primary.get("class")), None)
-            if matched and "合格後驗" in str(matched.get("why") or ""):
-                qualified_in_plan = True
+            matched = next((c for c in duty_cands if isinstance(c, dict) and c.get("class") == opt.get("class")), None)
+            if matched and (matched.get("posterior_qualified") is True or "合格後驗" in str(matched.get("why") or "")):
+                qual = True
+        return (tier_meets_floor(t_val, str(floor_tier)) or qual), t_val
 
-    meets = bool(primary) and (tier_meets_floor(actual_tier, str(floor_tier)) or qualified_in_plan)
+    primary = out.get("primary")
+    meets, actual_tier = _opt_meets(primary)
     if meets:
         return out
 
-    actual_label = (
-        f"{primary['class']}（{actual_tier or '未知 null'}）"
-        if isinstance(primary, dict) and primary.get("class")
-        else "無可用模型"
-    )
+    # P2-1：primary 不達標時，先檢查同級其餘可用候選（含 backup）是否有達標者，有就提拔不誤停
+    pool_opts: list[dict[str, Any]] = []
+    if usable_routes:
+        pool_opts = [o for o in usable_routes if isinstance(o, dict)]
+    else:
+        for cand_opt in (primary, out.get("backup")):
+            if isinstance(cand_opt, dict):
+                pool_opts.append(cand_opt)
+    if on_miss == "hard_stop":
+        qual_opts = [o for o in pool_opts if _opt_meets(o)[0]]
+        if qual_opts:
+            promoted = qual_opts[0]
+            next_bk = qual_opts[1] if len(qual_opts) > 1 else None
+            orig_cls = primary.get("class") if isinstance(primary, dict) else "無"
+            out["primary"] = promoted
+            out["backup"] = next_bk
+            out["floor_warning"] = (
+                f"能力下限自動升級：{orig_cls}（{actual_tier or '未知 null'}）未達 {exec_duty} 硬下限 <= {floor_tier}，"
+                f"已由達標候選 {promoted['class']} 接手"
+            )
+            return out
+
+    has_primary = isinstance(primary, dict) and bool(primary.get("class"))
+    actual_label = f"{primary['class']}（{actual_tier or '未知 null'}）" if has_primary else "無可用模型"
     if on_miss == "hard_stop":
         if override_floor:
             out["floor_override"] = (
                 f"已由使用者 --override-floor 覆寫高風險職務 {exec_duty} 硬下限（需求 <= {floor_tier}，實際 {actual_label}）"
             )
         else:
+            if has_primary:
+                headline = (
+                    f"【等你決定】高風險職務 {exec_duty} 硬下限停派：需要 <= {floor_tier}，"
+                    f"目前僅有 {actual_label}；加 --override-floor 才放行"
+                )
+            else:
+                headline = (
+                    f"【等你決定】高風險職務 {exec_duty} 硬下限停派：需要 <= {floor_tier}，"
+                    "這一級目前沒有可派的主路由（請補齊達標實例）"
+                )
             out["floor_blocked"] = {
                 "duty": exec_duty,
                 "floor_tier": str(floor_tier),
-                "actual_class": primary.get("class") if isinstance(primary, dict) else None,
+                "actual_class": primary.get("class") if has_primary else None,
                 "actual_tier": actual_tier,
-                "headline": (
-                    f"【等你決定】高風險職務 {exec_duty} 硬下限停派：需要 <= {floor_tier}，"
-                    f"目前僅有 {actual_label}；加 --override-floor 才放行"
-                ),
+                "headline": headline,
             }
             out["floor_suppressed_primary"] = primary
             out["primary"] = None
             out["backup"] = None
-    elif on_miss == "degrade_warn" and primary:
+    elif on_miss == "degrade_warn" and has_primary:
         out["floor_warning"] = f"能力降級提醒：{exec_duty} 目標 <= {floor_tier}，目前僅 {actual_label}"
     return out
 
@@ -1618,13 +1648,13 @@ def dynamic_escalation_chain(
     inventory: dict[str, Any] | None = None,
     max_steps: int = 16,
 ) -> dict[str, Any]:
-    """PR-4（修 P1-5）：依職務動態產生單調升級鏈，適用所有類別含新發現的 auto:<slug>。
+    """PR-4（修 P1-5 與 PR-4 R1 P1-1/P2-3/P2-4/P2-5）：依職務動態產生嚴格單調升級鏈，適用所有類別含 auto:<slug>。
 
-    順序（嚴格無循環、絕不碰 max/ultra、有限步必抵 stop）：
-    1. 既有 pol['escalation'] 舊類別覆寫優先（若目標合法可用且未走過）；
+    不變量（嚴格單調、絕不往弱模型退、無循環、絕不碰 max/ultra 與 forbid_thinking、有限步必抵 stop）：
+    1. 既有 pol['escalation'] 舊類別覆寫優先（完整解析規則層 thinking/same、when、after_peer、once 與 forbid_thinking）；
     2. 同模型升一檔（不超過模型 max_thinking 與職務上限，且不在 forbid_thinking／MANUAL_ONLY_THINKING）；
-    3. 同職務候選鏈下一名（同家優先）；
-    4. 換家一次（全鏈最多跨家 1 次，避免來回乒乓）；
+    3. 同職務候選鏈下一名（同家優先，嚴格要求已知 tier 且不弱於現任 TIER_RANK[c] <= TIER_RANK[cur]）；
+    4. 換家一次（跨家接手，全鏈最多 1 次，同樣要求已知 tier 且不弱於現任）；
     5. 終點 stop，回報【等你決定】。
     """
     if task_or_duty in dispatch.DUTIES:
@@ -1638,6 +1668,7 @@ def dynamic_escalation_chain(
 
     pr_doc = priors if priors is not None else load_priors(Path(__file__).resolve().parents[2] / "data")
     classes = (pol or {}).get("model_classes") or {}
+    axis = DUTY_AXIS.get(duty, "reasoning")
 
     # 取得該職務合規候選清單（優先使用已傳入的 plan_doc，其次即時編譯，失敗時退回靜態路由）
     duty_cands: list[dict[str, Any]] = []
@@ -1662,6 +1693,18 @@ def dynamic_escalation_chain(
                     })
 
     cand_by_class: dict[str, dict[str, Any]] = {str(c["class"]): c for c in duty_cands if c.get("class")}
+
+    def _class_axis_tier(cls_name: str) -> str | None:
+        if cls_name in cand_by_class and cand_by_class[cls_name].get("tier") in TIER_RANK:
+            return str(cand_by_class[cls_name]["tier"])
+        if cls_name in classes:
+            mid = str(classes[cls_name].get("model") or "")
+        elif cls_name in cand_by_class:
+            mid = str(cand_by_class[cls_name].get("model") or "")
+        else:
+            mid = cls_name.removeprefix("auto:")
+        return resolve_model_prior(mid, pr_doc)["tiers"].get(axis)
+
     # 收集實例實測支援思考檔位
     supported_by_cls: dict[str, set[str]] = {}
     if isinstance(inventory, dict):
@@ -1694,55 +1737,111 @@ def dynamic_escalation_chain(
     cur_cls = start_class
     cur_th = start_thinking if start_thinking in dispatch.THINKING else "high"
     cur_fam = start_family
+    cur_tier = _class_axis_tier(cur_cls)
     visited_states: set[tuple[str, str]] = {(cur_cls, cur_th)}
     visited_classes: set[str] = {cur_cls}
+    used_once_rules: set[int] = set()
     vendor_switched = False
     steps: list[dict[str, Any]] = []
 
-    def _allowed_next_thinking(cls_name: str, th_now: str) -> str | None:
-        if th_now not in dispatch.THINKING:
-            return None
+    def _safe_target_thinking(cls_name: str, wanted_th: str, *, strictly_above: str | None = None) -> str | None:
+        """P2-4：統一檢查 MANUAL_ONLY_THINKING、max_thinking、職務上限、個人 forbid_thinking 與實測支援檔。"""
         cfg = classes.get(cls_name) or {}
         m_max = str(cfg.get("max_thinking") or "xhigh")
         m_cap = dispatch.THINKING.index(m_max) if m_max in dispatch.THINKING else dispatch.THINKING.index("xhigh")
         cap = min(m_cap, duty_cap_idx)
         forbid = dispatch.forbidden_thinking(pol, cls_name, mine) if cls_name in classes else set()
         sup = supported_by_cls.get(cls_name) or set()
-        now_idx = dispatch.THINKING.index(th_now)
-        for nxt_idx in range(now_idx + 1, cap + 1):
-            nxt_th = dispatch.THINKING[nxt_idx]
-            if nxt_th in dispatch.MANUAL_ONLY_THINKING or nxt_th in forbid:
-                continue
-            if sup and nxt_th not in sup:
-                continue
-            return nxt_th
+        min_idx = (dispatch.THINKING.index(strictly_above) + 1) if strictly_above in dispatch.THINKING else 0
+
+        def _ok(th_name: str) -> bool:
+            if th_name not in dispatch.THINKING or th_name in dispatch.MANUAL_ONLY_THINKING or th_name in forbid:
+                return False
+            idx = dispatch.THINKING.index(th_name)
+            if idx < min_idx or idx > cap:
+                return False
+            return not (sup and th_name not in sup)
+
+        if _ok(wanted_th):
+            return wanted_th
+        # 若期望檔位被禁用或超上限：同模型升檔往上找，換模型則優先往附近合法檔找
+        if strictly_above is not None:
+            for idx in range(min_idx, cap + 1):
+                if _ok(dispatch.THINKING[idx]):
+                    return dispatch.THINKING[idx]
+            return None
+        w_idx = dispatch.THINKING.index(wanted_th) if wanted_th in dispatch.THINKING else cap
+        for idx in range(min(w_idx, cap), -1, -1):
+            if _ok(dispatch.THINKING[idx]):
+                return dispatch.THINKING[idx]
+        for idx in range(min(w_idx + 1, cap + 1), cap + 1):
+            if _ok(dispatch.THINKING[idx]):
+                return dispatch.THINKING[idx]
         return None
+
+    def _when_matches(when_text: Any) -> bool:
+        """P2-5：精準解析 dispatch-policy.md escalation.when 條件，尊重舊規則終點語意。"""
+        w = str(when_text or "").strip()
+        if not w:
+            return True
+        if "沒有可用的 Fable" in w or "無可用的 Fable" in w:
+            return "claude-fable" not in cand_by_class
+        if "有可用的 Fable" in w:
+            return "claude-fable" in cand_by_class
+        if "尚未跑過 Carbon" in w:
+            return "gemini-carbon" in cand_by_class and "gemini-carbon" not in visited_classes
+        if "沒有 Claude 實例" in w:
+            return not any(c.get("family") == "claude" for c in duty_cands)
+        if "有 Claude 實例" in w:
+            return any(c.get("family") == "claude" for c in duty_cands)
+        if "沒有 Gemini 實例" in w:
+            return not any(c.get("family") == "gemini" for c in duty_cands)
+        if "有 Gemini" in w:
+            return any(c.get("family") == "gemini" for c in duty_cands)
+        return True
+
+    def _is_monotonic_upgrade(target_tier: str | None) -> bool:
+        """P1-1：升級目標必須有已知 tier，且在職務軸上絕不可比現任更弱（TIER_RANK 數字越小越強）。"""
+        if target_tier not in TIER_RANK:
+            return False
+        if cur_tier not in TIER_RANK:
+            return True
+        return TIER_RANK[target_tier] <= TIER_RANK[cur_tier]
 
     esc_rules = list((pol or {}).get("escalation") or [])
 
     for step_no in range(1, max_steps + 1):
         moved = False
 
-        # 1. 優先比對舊類別政策覆寫規則（from／to 皆相容 str 簡寫與 dict 完整寫法；絕不循環、不碰 max/ultra）
-        for rule in esc_rules:
+        # 1. 優先比對舊類別政策覆寫規則（完整解析規則層 thinking/same、when、after_peer、once 與 forbid_thinking）
+        for r_idx, rule in enumerate(esc_rules):
+            if rule.get("once") and r_idx in used_once_rules:
+                continue
             raw_fr = rule.get("from")
             fr = {"class": raw_fr} if isinstance(raw_fr, str) else (raw_fr if isinstance(raw_fr, dict) else {})
-            raw_to = rule.get("to")
-            to = "stop" if raw_to == "stop" else ({"class": raw_to} if isinstance(raw_to, str) else raw_to)
             if fr.get("class") != cur_cls:
                 continue
             if fr.get("thinking") and fr.get("thinking") != cur_th:
                 continue
             if fr.get("levels") and level not in (fr.get("levels") or []):
                 continue
-            if to == "stop":
-                if rule.get("after_peer") and not vendor_switched:
-                    continue
-                if rule.get("when") and any(c["family"] != cur_fam for c in duty_cands if c["class"] not in visited_classes):
-                    continue
+            if not _when_matches(rule.get("when")):
+                continue
+
+            raw_to = rule.get("to")
+            if raw_to == "stop":
+                if rule.get("after_peer"):
+                    has_unvisited_peer = any(
+                        c["class"] not in visited_classes
+                        and c.get("family") != cur_fam
+                        and _is_monotonic_upgrade(_class_axis_tier(str(c["class"])))
+                        for c in duty_cands
+                    )
+                    if not vendor_switched and has_unvisited_peer:
+                        continue
                 steps.append({
                     "step": step_no,
-                    "from": {"class": cur_cls, "thinking": cur_th},
+                    "from": {"class": cur_cls, "thinking": cur_th, "tier": cur_tier},
                     "to": "stop",
                     "reason": "policy_stop",
                     "why": str(rule.get("why") or "命中政策升級終點，回報【等你決定】"),
@@ -1750,14 +1849,32 @@ def dynamic_escalation_chain(
                 return {
                     "duty": duty,
                     "level": level,
-                    "start": {"class": start_class, "thinking": start_thinking, "family": start_family},
+                    "start": {"class": start_class, "thinking": start_thinking, "family": start_family, "tier": _class_axis_tier(start_class)},
                     "steps": steps,
                     "terminated_with_stop": True,
                 }
-            if isinstance(to, dict) and to.get("class") in cand_by_class:
+
+            if isinstance(raw_to, str):
+                to = {"class": raw_to, "thinking": rule.get("thinking")}
+            elif isinstance(raw_to, dict):
+                to = dict(raw_to)
+            else:
+                continue
+
+            if to.get("class") in cand_by_class:
                 t_cls = str(to["class"])
-                t_th = str(to.get("thinking") or cand_by_class[t_cls].get("thinking") or "high")
-                if t_th in dispatch.MANUAL_ONLY_THINKING or (t_cls, t_th) in visited_states:
+                t_tier = _class_axis_tier(t_cls)
+                if not _is_monotonic_upgrade(t_tier):
+                    continue
+                raw_th = to.get("thinking")
+                if raw_th == "same":
+                    wanted_th = cur_th
+                elif isinstance(raw_th, str) and raw_th:
+                    wanted_th = raw_th
+                else:
+                    wanted_th = str(cand_by_class[t_cls].get("thinking") or "high")
+                t_th = _safe_target_thinking(t_cls, wanted_th, strictly_above=cur_th if t_cls == cur_cls else None)
+                if t_th is None or (t_cls, t_th) in visited_states:
                     continue
                 t_fam = str(cand_by_class[t_cls].get("family") or _infer_family(t_cls, cand_by_class[t_cls].get("model", ""), pol))
                 is_cross = t_fam != cur_fam
@@ -1765,14 +1882,16 @@ def dynamic_escalation_chain(
                     continue
                 if is_cross:
                     vendor_switched = True
+                if rule.get("once"):
+                    used_once_rules.add(r_idx)
                 steps.append({
                     "step": step_no,
-                    "from": {"class": cur_cls, "thinking": cur_th},
-                    "to": {"class": t_cls, "thinking": t_th, "family": t_fam},
+                    "from": {"class": cur_cls, "thinking": cur_th, "tier": cur_tier},
+                    "to": {"class": t_cls, "thinking": t_th, "family": t_fam, "tier": t_tier},
                     "reason": "policy_override",
                     "why": str(rule.get("why") or f"依政策升級規則轉至 {t_cls}({t_th})"),
                 })
-                cur_cls, cur_th, cur_fam = t_cls, t_th, t_fam
+                cur_cls, cur_th, cur_fam, cur_tier = t_cls, t_th, t_fam, t_tier
                 visited_states.add((cur_cls, cur_th))
                 visited_classes.add(cur_cls)
                 moved = True
@@ -1780,13 +1899,13 @@ def dynamic_escalation_chain(
         if moved:
             continue
 
-        # 2. 同模型升一檔（不超過職務／模型上限、絕不碰 max/ultra）
-        nxt_th = _allowed_next_thinking(cur_cls, cur_th)
+        # 2. 同模型升一檔（不超過職務／模型上限、絕不碰 max/ultra 與 forbid_thinking）
+        nxt_th = _safe_target_thinking(cur_cls, cur_th, strictly_above=cur_th)
         if nxt_th and (cur_cls, nxt_th) not in visited_states:
             steps.append({
                 "step": step_no,
-                "from": {"class": cur_cls, "thinking": cur_th},
-                "to": {"class": cur_cls, "thinking": nxt_th, "family": cur_fam},
+                "from": {"class": cur_cls, "thinking": cur_th, "tier": cur_tier},
+                "to": {"class": cur_cls, "thinking": nxt_th, "family": cur_fam, "tier": cur_tier},
                 "reason": "step_up_thinking",
                 "why": f"同模型 {cur_cls} 升一檔思考：{cur_th} -> {nxt_th}",
             })
@@ -1794,54 +1913,73 @@ def dynamic_escalation_chain(
             visited_states.add((cur_cls, cur_th))
             continue
 
-        # 3. 同職務候選鏈下一名（同家優先，尚未試過）
-        same_fam_next = next(
-            (c for c in duty_cands if c["class"] not in visited_classes and c.get("family") == cur_fam),
-            None,
-        )
-        if same_fam_next is not None:
-            t_cls = str(same_fam_next["class"])
-            t_th = str(same_fam_next.get("thinking") or "high")
-            if t_th in dispatch.MANUAL_ONLY_THINKING:
-                t_th = "xhigh"
+        # 3. 同職務候選鏈下一名（同家優先；P1-1 嚴格單調：僅挑已知 tier 且不弱於現任之候選）
+        same_fam_pool = [
+            (TIER_RANK[_class_axis_tier(str(c["class"]))], idx, c)
+            for idx, c in enumerate(duty_cands)
+            if c["class"] not in visited_classes
+            and c.get("family") == cur_fam
+            and _is_monotonic_upgrade(_class_axis_tier(str(c["class"])))
+        ]
+        if cur_cls in [str(c["class"]) for c in duty_cands]:
+            cur_idx = [str(c["class"]) for c in duty_cands].index(cur_cls)
+            # 若同家有更強 tier（rank 更小）直接升；同 tier 則只取排在現任之後者
+            same_fam_pool = [
+                item for item in same_fam_pool
+                if (cur_tier in TIER_RANK and item[0] < TIER_RANK[cur_tier]) or item[1] > cur_idx
+            ]
+        same_fam_pool.sort(key=lambda x: (x[0], x[1]))
+        picked_same = None
+        for _, _, cand in same_fam_pool:
+            t_cls = str(cand["class"])
+            t_th = _safe_target_thinking(t_cls, str(cand.get("thinking") or "high"))
+            if t_th is not None and (t_cls, t_th) not in visited_states:
+                picked_same = (t_cls, t_th, _class_axis_tier(t_cls))
+                break
+        if picked_same is not None:
+            t_cls, t_th, t_tier = picked_same
             steps.append({
                 "step": step_no,
-                "from": {"class": cur_cls, "thinking": cur_th},
-                "to": {"class": t_cls, "thinking": t_th, "family": cur_fam},
+                "from": {"class": cur_cls, "thinking": cur_th, "tier": cur_tier},
+                "to": {"class": t_cls, "thinking": t_th, "family": cur_fam, "tier": t_tier},
                 "reason": "next_candidate_same_family",
-                "why": f"同職務 {duty} 候選鏈下一名（同家 {cur_fam}）：{t_cls}({t_th})",
+                "why": f"同職務 {duty} 候選鏈下一名（同家 {cur_fam}，{t_tier}）：{t_cls}({t_th})",
             })
-            cur_cls, cur_th = t_cls, t_th
+            cur_cls, cur_th, cur_tier = t_cls, t_th, t_tier
             visited_states.add((cur_cls, cur_th))
             visited_classes.add(cur_cls)
             continue
 
-        # 4. 換家一次（跨家接手，全鏈最多 1 次）
+        # 4. 換家一次（跨家接手，全鏈最多 1 次；P1-1 嚴格單調：僅挑已知 tier 且不弱於現任之跨家候選）
         if not vendor_switched:
-            cross_next = next(
-                (
-                    c for c in duty_cands
-                    if c["class"] not in visited_classes
-                    and c.get("family") != cur_fam
-                    and c.get("family") != start_family
-                ),
-                None,
-            )
-            if cross_next is not None:
-                t_cls = str(cross_next["class"])
-                t_th = str(cross_next.get("thinking") or "high")
-                if t_th in dispatch.MANUAL_ONLY_THINKING:
-                    t_th = "xhigh"
-                t_fam = str(cross_next.get("family") or _infer_family(t_cls, cross_next.get("model", ""), pol))
+            cross_pool = [
+                (TIER_RANK[_class_axis_tier(str(c["class"]))], idx, c)
+                for idx, c in enumerate(duty_cands)
+                if c["class"] not in visited_classes
+                and c.get("family") != cur_fam
+                and c.get("family") != start_family
+                and _is_monotonic_upgrade(_class_axis_tier(str(c["class"])))
+            ]
+            cross_pool.sort(key=lambda x: (x[0], x[1]))
+            picked_cross = None
+            for _, _, cand in cross_pool:
+                t_cls = str(cand["class"])
+                t_th = _safe_target_thinking(t_cls, str(cand.get("thinking") or "high"))
+                if t_th is not None and (t_cls, t_th) not in visited_states:
+                    t_fam = str(cand.get("family") or _infer_family(t_cls, cand.get("model", ""), pol))
+                    picked_cross = (t_cls, t_th, t_fam, _class_axis_tier(t_cls))
+                    break
+            if picked_cross is not None:
+                t_cls, t_th, t_fam, t_tier = picked_cross
                 vendor_switched = True
                 steps.append({
                     "step": step_no,
-                    "from": {"class": cur_cls, "thinking": cur_th},
-                    "to": {"class": t_cls, "thinking": t_th, "family": t_fam},
+                    "from": {"class": cur_cls, "thinking": cur_th, "tier": cur_tier},
+                    "to": {"class": t_cls, "thinking": t_th, "family": t_fam, "tier": t_tier},
                     "reason": "cross_vendor_once",
-                    "why": f"同職務 {duty} 換家接手一次（{cur_fam} -> {t_fam}）：{t_cls}({t_th})",
+                    "why": f"同職務 {duty} 換家接手一次（{cur_fam} -> {t_fam}，{t_tier}）：{t_cls}({t_th})",
                 })
-                cur_cls, cur_th, cur_fam = t_cls, t_th, t_fam
+                cur_cls, cur_th, cur_fam, cur_tier = t_cls, t_th, t_fam, t_tier
                 visited_states.add((cur_cls, cur_th))
                 visited_classes.add(cur_cls)
                 continue
@@ -1849,7 +1987,7 @@ def dynamic_escalation_chain(
         # 5. 終點 stop
         steps.append({
             "step": step_no,
-            "from": {"class": cur_cls, "thinking": cur_th},
+            "from": {"class": cur_cls, "thinking": cur_th, "tier": cur_tier},
             "to": "stop",
             "reason": "stop",
             "why": "升級鏈終點：同模型升檔、同職務候選與換家一次皆無法收斂，停下來回報【等你決定】",
@@ -1857,7 +1995,7 @@ def dynamic_escalation_chain(
         return {
             "duty": duty,
             "level": level,
-            "start": {"class": start_class, "thinking": start_thinking, "family": start_family},
+            "start": {"class": start_class, "thinking": start_thinking, "family": start_family, "tier": _class_axis_tier(start_class)},
             "steps": steps,
             "terminated_with_stop": True,
         }
@@ -1865,7 +2003,7 @@ def dynamic_escalation_chain(
     # 防禦性上限收斂（保證不論 max_steps 多小皆必以 stop 結尾）
     steps.append({
         "step": len(steps) + 1,
-        "from": {"class": cur_cls, "thinking": cur_th},
+        "from": {"class": cur_cls, "thinking": cur_th, "tier": cur_tier},
         "to": "stop",
         "reason": "stop_max_steps",
         "why": f"已達升級步數上限（{max_steps}），強制停下來回報【等你決定】",
@@ -1873,7 +2011,7 @@ def dynamic_escalation_chain(
     return {
         "duty": duty,
         "level": level,
-        "start": {"class": start_class, "thinking": start_thinking, "family": start_family},
+        "start": {"class": start_class, "thinking": start_thinking, "family": start_family, "tier": _class_axis_tier(start_class)},
         "steps": steps,
         "terminated_with_stop": True,
     }

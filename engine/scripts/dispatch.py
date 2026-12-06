@@ -3658,8 +3658,11 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
            "antigravity_finish": list(AGY_FINISH_SHORT) if any(x["driver"] == "antigravity" for x in picked) else None}
     if bt_name:
         out.update({"brief_trial": bt_name, "brief_control": bt_ctrl, "brief_trial_why": bt_why})
+    usable_opts = [_apply_effort(pol, mine, _brief_option(pol, mine, u), level, effort) for u in usable]
     import routing_compiler
-    return routing_compiler.evaluate_floor_gate(pol, out, data=data, state=state, override_floor=override_floor)
+    return routing_compiler.evaluate_floor_gate(
+        pol, out, data=data, state=state, usable_routes=usable_opts, override_floor=override_floor,
+    )
 
 
 def _runner():
@@ -3689,7 +3692,7 @@ def refactor_checklist(desc):
 
 
 def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
-    """brief 的純文字輸出，UTF-8 不超過 limit bytes。log 指令整行保留，放不下就提示改用 --track。"""
+    """brief 的純文字輸出，UTF-8 不超過 limit bytes（pinned 高風險硬停首行優先於極小 limit 永不截斷）。log 指令整行保留，放不下就提示改用 --track。"""
     p, verdict = b.get("primary"), "--verdict <pass|fail|partial|skipped>"
     rows = []  # (優先序, 文字)：0 是必要，數字越小越先保留；輸出照加入的順序
     command_rows, pinned_rows = set(), set()
