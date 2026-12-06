@@ -39,12 +39,13 @@ from collections import Counter
 from datetime import date as dt_date
 from pathlib import Path
 
-import dispatch  # 同目錄的 dispatch.py：子任務分派政策的檢查
-import dispositions  # 同目錄的 dispositions.py：工具決定帳的處置對照
-import profiles  # 同目錄的 profiles.py：這台選的 profile
 import yaml
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import best_match
+
+import dispatch  # 同目錄的 dispatch.py：子任務分派政策的檢查
+import dispositions  # 同目錄的 dispositions.py：工具決定帳的處置對照
+import profiles  # 同目錄的 profiles.py：這台選的 profile
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = ROOT / "engine" / "schema"
