@@ -16,6 +16,7 @@
   uv run scripts/cockpit.py register --name <名稱> [--path <目錄>] [--id <代號>] [--parked|--unpark]
   uv run scripts/cockpit.py autostart [--install|--uninstall|--status] [--port 3780] [--no-watchdog]
   uv run scripts/cockpit.py watchdog-tick [--port 3780] [--json]
+  uv run scripts/cockpit.py preview init|list|decision|wait|resolve|reopen ...
   uv run scripts/cockpit.py --selftest
 
 監控者自保（控制平面 L1）：
@@ -49,7 +50,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from engine.cockpit import collector, probes, server
+from engine.cockpit import collector, previews, probes, server
 
 
 def _utf8_stdio() -> None:
@@ -1416,6 +1417,144 @@ def selftest() -> int:
     return 1 if fails else 0
 
 
+def _resolve_cli_project(sdir: Path, project_id: str) -> tuple[dict[str, Any], Path]:
+    cfg = collector.load_config(sdir)
+    entries = collector.discover_projects(sdir, cfg)
+    entry = next((e for e in entries if str(e.get("id") or "").lower() == project_id.lower()), None)
+    if entry is None:
+        raise FileNotFoundError(f"找不到已登記專案：{project_id}")
+    raw_path = str(entry.get("path") or "").strip()
+    p = Path(raw_path) if raw_path else None
+    if p is None or not p.is_dir():
+        raise FileNotFoundError(f"專案尚未設定有效本機目錄：{project_id}")
+    return entry, p
+
+
+def _run_preview_cli(args: argparse.Namespace, sdir: Path) -> int:
+    try:
+        if args.prev_cmd == "init":
+            out = previews.init_preview_manifest(
+                args.dir,
+                title=args.title,
+                summary=args.summary,
+                question=args.question,
+                kind=args.kind,
+                default_viewport=args.viewport,
+                baseline=args.baseline,
+                allow_google_fonts=bool(args.allow_google_fonts),
+            )
+            print(f"已產生預覽清單：{out}")
+            return 0
+
+        if args.prev_cmd == "list":
+            cfg = collector.load_config(sdir)
+            entries = collector.discover_projects(sdir, cfg)
+            rows: list[dict[str, Any]] = []
+            for e in entries:
+                if args.project and str(e["id"]).lower() != args.project.lower():
+                    continue
+                raw_path = str(e.get("path") or "").strip()
+                p = Path(raw_path) if raw_path else None
+                if p is None or not p.is_dir():
+                    continue
+                disc = previews.public_preview_summary(previews.discover_project_previews(p, str(e["id"])))
+                for pk in disc["packs"]:
+                    if args.pending and pk["status"] != "pending":
+                        continue
+                    rows.append({
+                        "project_id": e["id"],
+                        "project_name": e.get("name") or e["id"],
+                        "pack_id": pk["id"],
+                        "title": pk["title"],
+                        "kind": pk["kind"],
+                        "status": pk["status"],
+                        "item_count": pk["item_count"],
+                        "rel_dir": pk["rel_dir"],
+                        "decision": pk.get("decision"),
+                    })
+            if args.json:
+                print(json.dumps({"packs": rows, "count": len(rows)}, ensure_ascii=False, indent=2))
+            elif not rows:
+                print("目前沒有符合條件的預覽包。")
+            else:
+                for r in rows:
+                    print(f"[{r['status']}] {r['project_id']}/{r['pack_id']} — {r['title']} ({r['item_count']} 項, {r['rel_dir']})")
+            return 0
+
+        if args.prev_cmd == "decision":
+            entry, proj_root = _resolve_cli_project(sdir, args.project)
+            pack = previews.find_pack(proj_root, str(entry["id"]), args.pack)
+            if pack is None:
+                print(f"找不到預覽包：{args.project}/{args.pack}", file=sys.stderr)
+                return 1
+            dec = pack.get("decision")
+            if args.json:
+                print(json.dumps({"pack_id": pack["id"], "status": pack["status"], "decision": dec}, ensure_ascii=False, indent=2))
+            elif dec is None:
+                print(f"預覽包 {entry['id']}/{pack['id']} 尚未拍板（status={pack['status']}）。")
+            else:
+                print(previews.format_decision_prompt(str(entry.get("name") or entry["id"]), pack, dec))
+            return 0
+
+        if args.prev_cmd == "wait":
+            entry, proj_root = _resolve_cli_project(sdir, args.project)
+            dec = previews.wait_for_decision(
+                proj_root,
+                str(entry["id"]),
+                args.pack,
+                timeout_s=args.timeout,
+                interval_s=args.interval,
+            )
+            if dec is None:
+                if args.json:
+                    print(json.dumps({"ok": False, "timeout": True}, ensure_ascii=False))
+                else:
+                    print("等待拍板逾時。", file=sys.stderr)
+                return 124
+            if args.json:
+                print(json.dumps({"ok": True, "decision": dec}, ensure_ascii=False, indent=2))
+            else:
+                pack = previews.find_pack(proj_root, str(entry["id"]), args.pack)
+                if pack:
+                    print(previews.format_decision_prompt(str(entry.get("name") or entry["id"]), pack, dec))
+                else:
+                    print(json.dumps(dec, ensure_ascii=False, indent=2))
+            return 0
+
+        if args.prev_cmd == "resolve":
+            entry, proj_root = _resolve_cli_project(sdir, args.project)
+            res = previews.resolve_preview_decision(
+                proj_root,
+                str(entry["id"]),
+                args.pack,
+                expected_decided_at=args.expected_decided_at,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"已標記 {entry['id']}/{args.pack} 決策為 resolved。")
+            return 0
+
+        if args.prev_cmd == "reopen":
+            entry, proj_root = _resolve_cli_project(sdir, args.project)
+            res = previews.save_preview_decision(
+                proj_root,
+                str(entry["id"]),
+                str(entry.get("name") or entry["id"]),
+                args.pack,
+                {"action": "reopen", "note": args.note or ""},
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"已將 {entry['id']}/{args.pack} 重新打開為待挑選（pending）。")
+            return 0
+    except (FileNotFoundError, ValueError, previews.PreviewSecurityError) as exc:
+        print(f"錯誤：{exc}", file=sys.stderr)
+        return 1
+    return 1
+
+
 def main() -> int:
     _utf8_stdio()
     parser = argparse.ArgumentParser(description="OmniKit 本機控制面板（桌面設定商店＋Tailscale 手機 PWA）")
@@ -1471,6 +1610,48 @@ def main() -> int:
     p_wd.add_argument("--host", default="127.0.0.1", help="監聽位址（預設 127.0.0.1）")
     p_wd.add_argument("--port", type=int, default=3780, help="面板的連接埠（預設 3780）")
     p_wd.add_argument("--json", action="store_true", help="輸出 JSON 結果")
+
+    p_prev = sub.add_parser("preview", help="管理與消費跨專案待挑選預覽包（init/list/decision/wait/resolve）")
+    prev_sub = p_prev.add_subparsers(dest="prev_cmd", required=True)
+
+    pp_init = prev_sub.add_parser("init", help="掃描資料夾生成 omnikit.preview.json")
+    pp_init.add_argument("dir", type=Path, help="預覽包資料夾路徑")
+    pp_init.add_argument("--title", default="", help="預覽包標題")
+    pp_init.add_argument("--summary", default="", help="預覽包簡述")
+    pp_init.add_argument("--question", default="", help="要請使用者回答的一句話")
+    pp_init.add_argument("--kind", default="variants", choices=sorted(previews.VALID_KINDS), help="交付物類型")
+    pp_init.add_argument("--viewport", default="desktop", choices=sorted(previews.VALID_VIEWPORTS), help="預設視口")
+    pp_init.add_argument("--baseline", default="", help="現行基準版 item id（畫廊置頂）")
+    pp_init.add_argument("--allow-google-fonts", action="store_true", help="選配：僅放行 Google Fonts 唯讀樣式與字型")
+
+    pp_list = prev_sub.add_parser("list", help="列出已登記本機專案的預覽包")
+    pp_list.add_argument("--project", default=None, help="僅列指定專案代號")
+    pp_list.add_argument("--pending", action="store_true", help="僅列待挑選（pending）預覽包")
+    pp_list.add_argument("--json", action="store_true", help="輸出 JSON")
+
+    pp_dec = prev_sub.add_parser("decision", help="讀取指定預覽包的最新拍板決策")
+    pp_dec.add_argument("project", help="專案代號")
+    pp_dec.add_argument("pack", help="預覽包代號")
+    pp_dec.add_argument("--json", action="store_true", help="輸出 JSON")
+
+    pp_wait = prev_sub.add_parser("wait", help="阻塞等待人類在 Cockpit 完成拍板（收到決策印 JSON 退出 0，逾時退出 124）")
+    pp_wait.add_argument("project", help="專案代號")
+    pp_wait.add_argument("pack", help="預覽包代號")
+    pp_wait.add_argument("--timeout", type=float, default=1800.0, help="最長等待秒數（預設 1800）")
+    pp_wait.add_argument("--interval", type=float, default=1.0, help="輪詢間隔秒數（預設 1.0）")
+    pp_wait.add_argument("--json", action="store_true", help="輸出 JSON")
+
+    pp_res = prev_sub.add_parser("resolve", help="Agent 處理完畢後將決策標記為 resolved")
+    pp_res.add_argument("project", help="專案代號")
+    pp_res.add_argument("pack", help="預覽包代號")
+    pp_res.add_argument("--expected-decided-at", default=None, help="選填：比對決定時間戳防止覆蓋新決定")
+    pp_res.add_argument("--json", action="store_true", help="輸出 JSON")
+
+    pp_reopen = prev_sub.add_parser("reopen", help="將預覽包重新打開為待挑選（pending）")
+    pp_reopen.add_argument("project", help="專案代號")
+    pp_reopen.add_argument("pack", help="預覽包代號")
+    pp_reopen.add_argument("--note", default="", help="選填備註")
+    pp_reopen.add_argument("--json", action="store_true", help="輸出 JSON")
 
     args = parser.parse_args()
     if args.selftest:
@@ -1534,6 +1715,9 @@ def main() -> int:
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0
+
+    if args.cmd == "preview":
+        return _run_preview_cli(args, sdir)
 
     # 預設（或 serve）啟動前景伺服器
     host = getattr(args, "host", "127.0.0.1")
