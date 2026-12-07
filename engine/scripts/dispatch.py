@@ -809,6 +809,7 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
     model_note：模型被淘汰過濾時回原因（整個選項跳過）。
     claude_order：依額度策略排好的 Claude 實例優先順序（工作包邊界挑）。
     orders：其他 driver 的同類排序，{driver: [實例…]}（例如 codex 的 weekly-first）；claude_order 等於 orders["claudeAgent"]。
+      也可用類別名當 key（例如 Antigravity 依額度桶排的 {"gemini-pro": [...]}），類別 key 優先於 driver key。
     verified：verified_pairs 的結果；給了就把選配類別沒實測過的實例標 unverified、排到後面。
     usage：實例 → instance_usage 的結果；選項寫 usage_gate: below_threshold 的，已達門檻的實例移到 blocked。
     depleted：實例 → 原因（account_pool.depleted_instances）；5 小時或每週額度已見底的實例，不論選項都移到 blocked。"""
@@ -832,7 +833,7 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
     def candidates(o, cls):
         """這個選項可以派的實例（依額度策略排序，過 judge、已見底、usage_gate、未實測），回 (實例, 不派的, 未實測)。"""
         inst, blocked = instances_for(pol, mine, o["class"], agent), []
-        order = orders.get(cls["driver"])
+        order = orders.get(o["class"]) or orders.get(cls["driver"])
         if order and inst:
             rank = {iid: idx for idx, iid in enumerate(order)}
             head = [i for i in inst if i == "native"]
@@ -2881,9 +2882,10 @@ def agy_command(exe, brief, model, timeout_s, result_file, log_file=None, spill_
     """長說明寫成檔案、參數只放「讀這個檔照做」：2026-11-16 評審時，約 1.7 萬字的說明放在參數裡，
     有兩份每次都讓呼叫端在 1 秒內靜默結束（結束碼 0、沒有任何輸出），改成檔案指標就正常。
     硬性限制與收尾規定（agy_prefix）一律留在參數裡、放在最前面。
-    2026-12-02 防呆：Antigravity 自訂 `--agent` 扣額為預設 Agent 的 4 倍，一律禁止傳入自訂 agent。"""
+    2026-12-02 防呆、12-07 更正理由：官方 11-27 確認自訂 `--agent` 扣額高於預設 Agent、11-30 撤回加價並改尋其他防濫用機制
+    （antigravity-cli#1890；「4 倍」僅為社群實測），機制未定前照樣一律禁止傳入自訂 agent。"""
     if custom_agent:
-        raise SystemExit("禁止傳入 Antigravity 自訂 --agent（扣額高達預設 Agent 的 4 倍）：一律使用預設通用 Agent ＋ 按需 Skill／規則")
+        raise SystemExit("禁止傳入 Antigravity 自訂 --agent（官方曾對其加價扣額，11-30 撤回但防濫用機制未定）：一律使用預設通用 Agent ＋ 按需 Skill／規則")
     if len(brief) > AGY_INLINE_MAX:
         folder = Path(spill_dir or tempfile.gettempdir()) / "omnikit-agy"
         folder.mkdir(parents=True, exist_ok=True)
@@ -3302,6 +3304,19 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     x_th = pol["usage_signal"].get("codex_weekly_threshold_pct", th)
     x_quotas = account_pool.codex_quotas(state, rows, mine, x_th, state_doc=pdoc)
     x_sel = account_pool.select_claude_instance(rows, mine, x_quotas, pdoc, driver="codex")
+    # Antigravity（N06）：同類別多個實例時依該類別的額度桶排 weekly-first（快到期先燒、冷卻與見底跳過、舊快取排後）
+    a_sel, orders = {}, {"codex": x_sel.get("ordered")}
+    if any(r.get("driver") == "antigravity" for r in rows):
+        shared_agy = account_pool.deskcat_agy_snapshot()
+        for cname, spec in (pol.get("model_classes") or {}).items():
+            if spec.get("driver") != "antigravity":
+                continue
+            bkt = account_pool.bucket_of("antigravity", spec.get("model"))
+            if bkt not in account_pool.AGY_QUOTA_BUCKETS:
+                continue
+            if bkt not in a_sel:
+                a_sel[bkt] = account_pool.select_agy_instances(rows, mine, pdoc, bucket=bkt, shared=shared_agy)
+            orders[cname] = a_sel[bkt]["ordered"]
     plan = account_pool.failover_plan(pol, mine, rows, pdoc, c_quotas)
     alerts = account_pool.pending_alerts(pdoc, rows)
     u = weekly_usage(state, th)  # 這段對話自己（native）的狀態列快照
@@ -3312,7 +3327,7 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     verified = verified_pairs(state)
     depleted = account_pool.depleted_instances(c_sel, x_sel)  # 5 小時或每週額度已見底：主路由與審查都不派
     table = resolved(pol, mine, agent, judge, model_note, claude_order=c_sel.get("ordered"),
-                     verified=verified, usage=per_inst, orders={"codex": x_sel.get("ordered")}, depleted=depleted)
+                     verified=verified, usage=per_inst, orders=orders, depleted=depleted)
     sob = pol.get("second_opinion_burn") or {}
     cands = account_pool.burn_candidates(rows, mine, c_quotas + x_quotas, pdoc, within_hours=sob.get("within_hours"),
                                          min_remaining_pct=sob.get("min_weekly_remaining_pct", 20), forced=list(forced_burn or []))
@@ -3320,6 +3335,7 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     manual = manual_candidates(rows, pdoc)
     return {"rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas, "manual": manual,
             "claude_selection": c_sel, "codex_quotas": x_quotas, "codex_selection": x_sel, "codex_threshold": x_th,
+            "agy_selection": a_sel,
             "failover": plan, "alerts": alerts, "usage": u, "usage_by_instance": per_inst, "depleted": depleted,
             "table": table, "burn": burn}
 
@@ -4203,7 +4219,7 @@ def main(argv=None):
     p.add_argument("--timeout", type=int, default=1800, help="秒")
     p.add_argument("--result-file", help="任務說明沒指定交付位置時寫在這裡，完成標記是它加 .done（預設在暫存資料夾）")
     p.add_argument("--log-file")
-    p.add_argument("--custom-agent", dest="custom_agent", default=None, help="已禁用：Antigravity 自訂 --agent 扣額為預設 Agent 的 4 倍，傳入即拒絕執行")
+    p.add_argument("--custom-agent", dest="custom_agent", default=None, help="已禁用：Antigravity 自訂 --agent（官方曾加價扣額、11-30 撤回，防濫用機制未定），傳入即拒絕執行")
     p_iv3 = sub.add_parser("import-v3", help="將現行 v3 路由與各級審查清單原樣轉存為 compiled-plan.json（薄轉呼叫 routing_compiler）")
     p_iv3.add_argument("--json", action="store_true")
     p_pl = sub.add_parser("plan", help="產出分工變更提案至 pending-plan.json（薄轉呼叫 routing_compiler）")

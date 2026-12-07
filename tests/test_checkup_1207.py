@@ -1,0 +1,216 @@
+"""2026-12-07 體檢收斂：Gemini Neon／Hydrogen 降檔閘、自訂 --agent 文案更正、Antigravity 依額度挑實例（N06）、
+同家動態升級逐級（PR-4 R2 P2）。實例名、帳號名都是假的；個人 profile 不進公開 repo。"""
+import json
+import sys
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "engine" / "scripts"))
+import account_pool as ap
+import dispatch
+import routing_compiler
+
+T0 = datetime(2026, 12, 7, 6, 0, tzinfo=UTC)
+POL = dispatch.policy(ROOT / "data")
+PRIORS = routing_compiler.load_priors(ROOT / "data")
+NEON, HYDRO = "effort-neon-high-vs-xhigh", "effort-hydrogen-high-vs-xhigh"
+GEM_MINE = {
+    "instances": {
+        "ag_a": {"driver": "antigravity", "classes": ["gemini-pro", "gemini-fast"], "owner": "self", "tos_ack": "ok"},
+        "cl_a": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-sonnet"], "owner": "self", "tos_ack": "ok"},
+    },
+    "effort_trials": [NEON, HYDRO],
+    "forbid_thinking": {"gemini": ["low", "medium"]},
+    "thinking_preference": "max_available",
+}
+
+
+# ---------- 1. Neon／Hydrogen 降檔閘 ----------
+
+@pytest.mark.parametrize("name,cls", [(NEON, "gemini-pro"), (HYDRO, "gemini-fast")])
+def test_gemini_effort_trials_registered_with_agreed_thresholds(name, cls):
+    tr = POL["trials"][name]
+    assert {k: tr[k] for k in ("kind", "class", "levels", "arm", "baseline", "min_samples", "min_reviewed",
+                               "max_gap_pp", "min_speedup_pct")} == {
+        "kind": "effort", "class": cls, "levels": ["medium"], "arm": "high", "baseline": "xhigh",
+        "min_samples": 20, "min_reviewed": 10, "max_gap_pp": 10, "min_speedup_pct": 30}
+    assert dispatch.check(POL, GEM_MINE) == []
+    assert set(dispatch.active_effort_trials(POL, GEM_MINE)) == {NEON, HYDRO}
+
+
+@pytest.mark.parametrize("task,cls,name", [("code-small", "gemini-pro", NEON), ("ui-small", "gemini-pro", NEON),
+                                           ("readonly", "gemini-fast", HYDRO), ("docs", "gemini-fast", HYDRO)])
+def test_gemini_effort_trials_alternate_per_work_package_within_brief_budget(task, cls, name):
+    t = dispatch.resolved(POL, GEM_MINE, "claude")
+    first = dispatch.effort_assignments(POL, GEM_MINE, work_id="wp-1", project="P")
+    b1 = dispatch.brief_pick(POL, GEM_MINE, t, None, task, effort=first)
+    assert (b1["primary"]["class"], b1["primary"]["thinking"], b1["primary"]["effort_trial"]) == (cls, "high", name)
+    txt1 = dispatch.brief_text({**b1, "profile": "t", "work_id": "wp-1"})
+    assert f"降檔閘 {name}：這次是 high 臂" in txt1 and len(txt1.encode("utf-8")) <= dispatch.BRIEF_MAX_BYTES
+    author_txt = dispatch.brief_text({**b1, "profile": "t"})  # 作者紀錄樣板要帶這一臂的 --effort-trial
+    assert f"--effort-trial {name}" in author_txt and len(author_txt.encode("utf-8")) <= dispatch.BRIEF_MAX_BYTES
+    log = [{"effort_trial": name, "thinking": "high", "ts": "2026-12-07T01:00:00+00:00", "work_id": "wp-1", "project": "P"}]
+    # 同一個工作包沿用同一臂；下一個工作包換 xhigh 臂
+    assert dispatch.effort_assignments(POL, GEM_MINE, log, work_id="wp-1", project="P")[name]["thinking"] == "high"
+    second = dispatch.effort_assignments(POL, GEM_MINE, log, work_id="wp-2", project="P")
+    assert second[name]["thinking"] == "xhigh"
+    b2 = dispatch.brief_pick(POL, GEM_MINE, t, None, task, effort=second)
+    assert (b2["primary"]["class"], b2["primary"]["thinking"], b2["primary"]["effort_trial"]) == (cls, "xhigh", name)
+    txt2 = dispatch.brief_text({**b2, "profile": "t", "work_id": "wp-2"})
+    assert f"降檔閘 {name}：這次是 xhigh 臂" in txt2 and len(txt2.encode("utf-8")) <= dispatch.BRIEF_MAX_BYTES
+
+
+def test_gemini_effort_trials_skip_other_levels():
+    t = dispatch.resolved(POL, GEM_MINE, "claude")
+    eff = dispatch.effort_assignments(POL, GEM_MINE)
+    for task, v in POL["tasks"].items():
+        if v["level"] == "medium":
+            continue
+        b = dispatch.brief_pick(POL, GEM_MINE, t, None, task, effort=eff)
+        assert (b.get("primary") or {}).get("effort_trial") not in (NEON, HYDRO), task
+
+
+# ---------- 2. 自訂 --agent 文案：保留禁令、更正過時的 4 倍說法 ----------
+
+@pytest.mark.parametrize("rel", ["data/rules/dispatch.md", "data/rules/dispatch-policy.md",
+                                 "engine/skills/omnikit-dispatch/SKILL.md", "AGENTS.md"])
+def test_custom_agent_ban_kept_and_stale_4x_claim_removed(rel):
+    text = (ROOT / rel).read_text(encoding="utf-8")
+    assert "自訂 `--agent`" in text and ("嚴禁" in text or "禁傳" in text)
+    for stale in ("4 倍扣額", "高倍率（4 倍）", "官方確認自訂 `--agent` 扣額為預設 Agent 的 4 倍"):
+        assert stale not in text, f"{rel} 仍有過時說法：{stale}"
+
+
+def test_custom_agent_still_rejected_at_runtime(tmp_path):
+    with pytest.raises(SystemExit):
+        dispatch.agy_command("agy", "hi", "gemini-4-neon-high", 60, tmp_path / "r.md", custom_agent="custom-bot")
+
+
+# ---------- 3. N06：Antigravity 依額度挑實例 ----------
+
+def agy_row(iid):
+    return {"id": iid, "driver": "antigravity", "usage_scope": "auto_dispatch", "enabled": True, "registered": True,
+            "owner": "self", "in_t3": True, "tos_ack": "ok", "auth_mode": "oauth",
+            "terms": {"auto_dispatch": "ok", "verdict": "ok"}}
+
+
+def agy_cache(home, iid, *, age_min, w_used, w_reset, five_used=10):
+    d = home / ".t3" / "caches"
+    d.mkdir(parents=True, exist_ok=True)
+    (d / f"{iid}.json").write_text(json.dumps({
+        "auth": {"email": "never-read@example.test"},
+        "usageLimits": {"checkedAt": ap.iso_utc(T0 - timedelta(minutes=age_min)), "windows": [
+            {"id": "gemini-5h", "usedPercent": five_used, "resetsAt": ap.iso_utc(T0 + timedelta(hours=2))},
+            {"id": "gemini-weekly", "usedPercent": w_used, "resetsAt": ap.iso_utc(w_reset)}]}}), encoding="utf-8")
+
+
+def pick(home, ids, doc=None, **kw):
+    mine = {"instances": {i: {"driver": "antigravity", "classes": ["gemini-pro"]} for i in ids}}
+    return ap.select_agy_instances([agy_row(i) for i in ids], mine, doc or ap._empty_state(), now=T0, home=home,
+                                   shared={}, **kw)
+
+
+def test_agy_cooldown_instance_skipped(tmp_path):
+    agy_cache(tmp_path, "ag_a", age_min=5, w_used=10, w_reset=T0 + timedelta(days=5))
+    agy_cache(tmp_path, "ag_b", age_min=5, w_used=50, w_reset=T0 + timedelta(hours=10))
+    doc = {"accounts": {"ag_b": {"cooldowns": {"gemini": {"kind": "quota_exhausted", "since": ap.iso_utc(T0),
+                                                          "until": ap.iso_utc(T0 + timedelta(hours=3))}}}}}
+    sel = pick(tmp_path, ("ag_b", "ag_a"), doc)
+    assert sel["chosen"] == "ag_a" and sel["ordered"] == ["ag_a"]
+    assert next(c for c in sel["candidates"] if c["instance"] == "ag_b")["eligible"] is False
+    # 冷卻結束後回到排序裡（快到期優先）
+    later = pick(tmp_path, ("ag_b", "ag_a"), {"accounts": {"ag_b": {"cooldowns": {"gemini": {
+        "kind": "quota_exhausted", "since": ap.iso_utc(T0 - timedelta(hours=4)), "until": ap.iso_utc(T0 - timedelta(hours=1))}}}}})
+    assert later["ordered"] == ["ag_b", "ag_a"]
+    # 5 小時窗見底（新鮮觀測）也跳過
+    agy_cache(tmp_path, "ag_b", age_min=5, w_used=50, w_reset=T0 + timedelta(hours=10), five_used=100)
+    assert pick(tmp_path, ("ag_b", "ag_a"))["ordered"] == ["ag_a"]
+
+
+def test_agy_expiring_soon_burns_first(tmp_path):
+    agy_cache(tmp_path, "ag_a", age_min=5, w_used=10, w_reset=T0 + timedelta(days=5))
+    agy_cache(tmp_path, "ag_b", age_min=5, w_used=70, w_reset=T0 + timedelta(hours=20))
+    sel = pick(tmp_path, ("ag_a", "ag_b"))
+    assert sel["ordered"] == ["ag_b", "ag_a"], "profile 排第一的 ag_a 讓給 48 小時內就重置的 ag_b"
+    exp = next(c for c in sel["candidates"] if c["instance"] == "ag_b")
+    assert exp["expiring_soon"] is True and "快到期" in exp["why"]
+    assert "example.test" not in json.dumps(sel, ensure_ascii=False)
+
+
+def test_agy_stale_cache_ranked_after_fresh(tmp_path):
+    agy_cache(tmp_path, "ag_stale", age_min=45, w_used=5, w_reset=T0 + timedelta(hours=6))
+    agy_cache(tmp_path, "ag_a", age_min=5, w_used=10, w_reset=T0 + timedelta(days=5))
+    sel = pick(tmp_path, ("ag_stale", "ag_a"))
+    assert sel["ordered"] == ["ag_a", "ag_stale"], "舊快取視為未知，排在新鮮快取實例之後"
+    st = next(c for c in sel["candidates"] if c["instance"] == "ag_stale")
+    assert st["fresh"] is False and st["expiring_soon"] is False and st["eligible"] is True
+    assert ap.AGY_RANK_FRESH_SEC == 30 * 60
+    # 沒有任何快取的實例同樣排在新鮮實例之後
+    sel2 = pick(tmp_path, ("ag_none", "ag_a"))
+    assert sel2["ordered"] == ["ag_a", "ag_none"]
+
+
+def test_resolved_uses_per_class_agy_order():
+    mine = {"instances": {"ag_a": {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "ok"},
+                          "ag_b": {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "ok"}}}
+    base = dispatch.resolved(POL, mine, "antigravity")
+    neon = next(o for o in base["medium"]["options"] if o["class"] == "gemini-pro" and o["kind"] == "route")
+    assert neon["instances"] == ["ag_a", "ag_b"]
+    t = dispatch.resolved(POL, mine, "antigravity", orders={"gemini-pro": ["ag_b", "ag_a"], "antigravity": ["ag_a", "ag_b"]})
+    neon = next(o for o in t["medium"]["options"] if o["class"] == "gemini-pro" and o["kind"] == "route")
+    assert neon["instances"] == ["ag_b", "ag_a"], "類別 key 優先於 driver key"
+
+
+# ---------- 4. PR-4 R2 P2：同家動態升級依候選鏈逐級 ----------
+
+def test_same_family_escalation_steps_through_middle_tier():
+    pol = json.loads(json.dumps(POL))
+    pol["escalation"] = []  # 只看動態鏈本身
+    duty = dispatch.duty_for("code-small")
+    cands = [
+        {"class": "gemini-carbon", "model": "gemini-4-carbon", "family": "gemini", "tier": "T1", "thinking": "high"},
+        {"class": "gemini-pro", "model": "gemini-4-neon", "family": "gemini", "tier": "T2", "thinking": "xhigh"},
+        {"class": "gemini-fast", "model": "gemini-4-hydrogen", "family": "gemini", "tier": "T3", "thinking": "xhigh"},
+    ]
+    mine = {"instances": {"ag_a": {"driver": "antigravity", "classes": ["gemini-carbon", "gemini-pro", "gemini-fast"],
+                                   "owner": "self", "tos_ack": "ok"}}}
+    ch = routing_compiler.dynamic_escalation_chain(pol, mine, "code-small", "gemini-fast", "xhigh", priors=PRIORS,
+                                                   plan_doc={"duties": {duty: {"candidates": cands}}})
+    moves = [(s["to"]["class"], s["to"]["tier"]) for s in ch["steps"] if isinstance(s["to"], dict)]
+    assert moves == [("gemini-pro", "T2"), ("gemini-carbon", "T1")], f"不可跳過中間層 T2：{ch['steps']}"
+    assert all(s["reason"] == "next_candidate_same_family" for s in ch["steps"][:2])
+    assert ch["terminated_with_stop"] is True and ch["steps"][-1]["to"] == "stop"
+    assert all(s["to"]["thinking"] not in dispatch.MANUAL_ONLY_THINKING for s in ch["steps"] if isinstance(s["to"], dict))
+
+
+def test_same_family_escalation_four_tiers_monotonic_no_cycle():
+    pol = json.loads(json.dumps(POL))
+    pol["escalation"] = []
+    duty = dispatch.duty_for("code-small")
+    cands = [
+        {"class": "claude-opus", "model": "claude-opus-5-5", "family": "claude", "tier": "T1", "thinking": "high"},
+        {"class": "claude-sonnet", "model": "claude-sonnet-5-5", "family": "claude", "tier": "T2", "thinking": "high"},
+        {"class": "auto:claude-mid", "model": "claude-mid", "family": "claude", "tier": "T3", "thinking": "high"},
+        {"class": "auto:claude-low", "model": "claude-low", "family": "claude", "tier": "T4", "thinking": "high"},
+    ]
+    mine = {"instances": {"cl_a": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-sonnet"],
+                                   "owner": "self", "tos_ack": "ok"}},
+            "forbid_thinking": {"claude-opus": ["xhigh"], "claude-sonnet": ["xhigh"]}}
+    ch = routing_compiler.dynamic_escalation_chain(pol, mine, "code-small", "auto:claude-low", "xhigh", priors=PRIORS,
+                                                   plan_doc={"duties": {duty: {"candidates": cands}}})
+    tiers = [s["to"]["tier"] for s in ch["steps"] if isinstance(s["to"], dict) and s["reason"] == "next_candidate_same_family"]
+    assert tiers == ["T3", "T2", "T1"], ch["steps"]
+    seen = set()
+    prev = routing_compiler.TIER_RANK["T4"]
+    for s in ch["steps"]:
+        if isinstance(s["to"], dict):
+            key = (s["to"]["class"], s["to"]["thinking"])
+            assert key not in seen
+            seen.add(key)
+            assert routing_compiler.TIER_RANK[s["to"]["tier"]] <= prev
+            prev = routing_compiler.TIER_RANK[s["to"]["tier"]]
+            assert not (s["to"]["class"].startswith("claude-") and s["to"]["thinking"] == "xhigh"), "forbid_thinking 要生效"
+    assert ch["terminated_with_stop"] is True

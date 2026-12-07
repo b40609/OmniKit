@@ -1653,7 +1653,8 @@ def dynamic_escalation_chain(
     不變量（嚴格單調、絕不往弱模型退、無循環、絕不碰 max/ultra 與 forbid_thinking、有限步必抵 stop）：
     1. 既有 pol['escalation'] 舊類別覆寫優先（完整解析規則層 thinking/same、when、after_peer、once 與 forbid_thinking）；
     2. 同模型升一檔（不超過模型 max_thinking 與職務上限，且不在 forbid_thinking／MANUAL_ONLY_THINKING）；
-    3. 同職務候選鏈下一名（同家優先，嚴格要求已知 tier 且不弱於現任 TIER_RANK[c] <= TIER_RANK[cur]）；
+    3. 同職務候選鏈下一名（同家優先，嚴格要求已知 tier 且不弱於現任 TIER_RANK[c] <= TIER_RANK[cur]；
+       PR-4 R2 P2：現任 tier 已知時由近至遠逐級升級，不跳過中間層）；
     4. 換家一次（跨家接手，全鏈最多 1 次，同樣要求已知 tier 且不弱於現任）；
     5. 終點 stop，回報【等你決定】。
     """
@@ -1923,12 +1924,18 @@ def dynamic_escalation_chain(
         ]
         if cur_cls in [str(c["class"]) for c in duty_cands]:
             cur_idx = [str(c["class"]) for c in duty_cands].index(cur_cls)
-            # 若同家有更強 tier（rank 更小）直接升；同 tier 則只取排在現任之後者
+            # 若同家有更強 tier（rank 更小）可升；同 tier 則只取排在現任之後者
             same_fam_pool = [
                 item for item in same_fam_pool
                 if (cur_tier in TIER_RANK and item[0] < TIER_RANK[cur_tier]) or item[1] > cur_idx
             ]
-        same_fam_pool.sort(key=lambda x: (x[0], x[1]))
+        if cur_tier in TIER_RANK:
+            # PR-4 R2 P2：同家依候選鏈由近至遠逐級升級（T3 -> T2 -> T1），不直接跳到同家最強而跳過中間層；
+            # 距離＝現任 rank − 目標 rank（>= 0，單調不退），同距離照候選鏈順序。
+            same_fam_pool.sort(key=lambda x: (TIER_RANK[cur_tier] - x[0], x[1]))
+        else:
+            # 現任 tier 未知：無從判斷遠近，沿用最強優先（不冒險落到可能比現任弱的候選）
+            same_fam_pool.sort(key=lambda x: (x[0], x[1]))
         picked_same = None
         for _, _, cand in same_fam_pool:
             t_cls = str(cand["class"])

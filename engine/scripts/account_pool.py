@@ -983,6 +983,10 @@ def claude_instance_dirs(home=None, mine=None, t3_raw=None):
 
 WINDOW_KINDS = {"session": "five_hour", "weekly": "seven_day"}  # Codex 快取的視窗種類 → 跟 Claude 同形狀的鍵
 QUOTA_DRIVERS = ("claudeAgent", "codex")  # 用 T3 快取的 5 小時＋週額度、能依 weekly-first 排序的 driver
+# Antigravity 改依額度桶（Gemini Models、Claude & GPT）各自排 weekly-first（select_agy_instances，N06）；
+# 額度來源與見底判定跟 failover_plan 同一套（effective_agy_quota＋_agy_bucket_status），所以不放進 QUOTA_DRIVERS。
+AGY_QUOTA_BUCKETS = ("gemini", "3p")
+AGY_RANK_FRESH_SEC = 30 * 60  # 排序用：額度觀測超過 30 分鐘就當未知、排到新鮮快取的實例後面（見底判定仍照 AGY_STALE_HOURS）
 T3_CACHE_MAX_BYTES = cachescan.T3_CACHE_MAX_BYTES
 _JSON_WS = cachescan._JSON_WS
 CacheFormatError = cachescan.CacheFormatError
@@ -1719,6 +1723,76 @@ def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=N
         "quota_state": q_state,
         "dispatch_allowed": dispatch_allowed,
     }
+
+
+def select_agy_instances(rows, mine, state_doc, *, bucket="gemini", now=None, home=None, shared=None, fresh_sec=None):
+    """Antigravity 同一額度桶的實例依 weekly-first 排序（N06：2026-12-04 預設 Pro 自動實例連撞 Gemini 額度後補上）。
+    只在工作包邊界給排序，不中途換；不探測供應商，只讀 effective_agy_quota（DeskCat 優先，否則 agy /usage 與 T3 快取取較新者）。
+    - 冷卻中（is_blocked，含 T3 拒絕投影）、額度見底（_agy_bucket_status.exhausted）、不能自動派的：不列入 ordered；
+    - 第一優先：新鮮觀測、週重置（或訂閱到期）不到 48 小時、還沒用完 → 快到期的額度先燒完，最快到期排最前；
+    - 其次：新鮮且有重置時間（最快重置排前、剩餘多的排前）→ 新鮮但沒有重置時間；
+    - 觀測時間超過 fresh_sec（預設 AGY_RANK_FRESH_SEC）、標 stale、跨過重置待更新或沒有數字：視為未知，排在新鮮實例之後照 profile 順序。
+    回傳 {bucket, chosen, ordered, reason, candidates}；沒有可派的實例時 chosen 是 None。"""
+    import accounts
+    now_dt = utc_now(now)
+    fresh_sec = AGY_RANK_FRESH_SEC if fresh_sec is None else fresh_sec
+    order = {iid: idx for idx, iid in enumerate(((mine or {}).get("instances") or {}).keys())}
+    shared = deskcat_agy_snapshot(home) if shared is None else shared
+    accs = (state_doc or {}).get("accounts") or {}
+    cands = []
+    for r in rows or []:
+        if r.get("driver") != "antigravity":
+            continue
+        iid = r["id"]
+        auto_ok, auto_why = accounts.can_auto(r, "auto_dispatch", now=now_dt)
+        blk, blk_why, _code = is_blocked(state_doc, iid, driver="antigravity", bucket=bucket, now=now_dt)
+        q = effective_agy_quota(accs.get(iid), iid, home, shared=shared)
+        st = _agy_bucket_status(q, bucket, now_dt)
+        observed = parse_ts((st or {}).get("observed_at"))
+        age_sec = (now_dt - observed).total_seconds() if observed else None
+        fresh = bool(st and not st["stale"] and not st["pending_refresh"] and st["quota_state"] == "known_available"
+                     and age_sec is not None and 0 <= age_sec <= fresh_sec)
+        w_rem = st["weekly_remaining_pct"] if fresh else None
+        w_reset = parse_ts(st["weekly_resets_at"]) if fresh else None
+        end = accounts.access_end(r)
+        ends_first = end is not None and end > now_dt and (w_reset is None or end < w_reset)
+        eff_reset = end if ends_first else w_reset
+        exhausted = bool(st and st["exhausted"])
+        eligible = auto_ok and not blk and not exhausted
+        expiring = bool(eligible and fresh and eff_reset and eff_reset > now_dt
+                        and (eff_reset - now_dt).total_seconds() < EXPIRING_SOON_SEC
+                        and (w_rem is None or w_rem > 0))
+        if not auto_ok:
+            why = auto_why
+        elif blk:
+            why = blk_why
+        elif exhausted:
+            why = f"額度見底（{st['text']}）"
+        elif fresh:
+            why = (f"距重置剩 {fmt_remain(eff_reset, now_dt)}（< 48 小時，快到期的額度先燒完）；" if expiring else "") + (st["text"] or "有新鮮額度")
+        elif st and age_sec is not None and age_sec > fresh_sec:
+            why = f"額度觀測已 {int(age_sec // 60)} 分鐘（> {fresh_sec // 60} 分鐘），視為未知、排在新鮮快取之後"
+        else:
+            why = "尚無可用的額度觀測，視為未知（照 profile 順序）" + (f"；{st['text']}" if st and st["text"] else "")
+        cands.append({"instance": iid, "eligible": eligible, "fresh": fresh, "expiring_soon": expiring,
+                      "w_rem": w_rem, "w_reset_ts": eff_reset.timestamp() if eff_reset else None,
+                      "age_sec": age_sec, "order": order.get(iid, 999), "why": why})
+
+    def sort_key(c):
+        return (
+            0 if c["expiring_soon"] else (1 if (c["fresh"] and c["w_reset_ts"] is not None) else (2 if c["fresh"] else 3)),
+            c["w_reset_ts"] if c["w_reset_ts"] is not None else float("inf"),
+            -(c["w_rem"] if c["w_rem"] is not None else -1.0),
+            c["order"],
+        )
+
+    ranked = sorted((c for c in cands if c["eligible"]), key=sort_key)
+    if not ranked:
+        return {"bucket": bucket, "chosen": None, "ordered": [], "reason": f"沒有可自動派的 Antigravity 實例（{bucket} 桶）",
+                "candidates": cands}
+    best = ranked[0]
+    return {"bucket": bucket, "chosen": best["instance"], "ordered": [c["instance"] for c in ranked],
+            "reason": f"策略 weekly-first（{bucket} 桶）：{best['instance']}（{best['why']}）", "candidates": cands}
 
 
 def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=None, home=None):
@@ -2712,6 +2786,39 @@ def selftest():
            and p_rev_g["steps"][0]["status"] == "skipped" and "跨家審查 Gemini" in p_rev_g["steps"][0]["why"]
            and p_rev_g["steps"][2]["status"] == "available"
            and all(k in p_gen["steps"][-1]["why"] for k in ("antigravity_m1", "antigravity_m5", "antigravity_m6")))
+
+        # N06：Antigravity 同桶多實例依額度 weekly-first（冷卻跳過、快到期優先、舊快取排後）
+        def agy_row(iid):
+            return {"id": iid, "driver": "antigravity", "usage_scope": "auto_dispatch", "enabled": True, "registered": True,
+                    "owner": "self", "in_t3": True, "tos_ack": "ok", "auth_mode": "oauth",
+                    "terms": {"auto_dispatch": "ok", "verdict": "ok"}}
+
+        def agy_cache(h, iid, *, age_min, w_used, w_reset):
+            d = h / ".t3" / "caches"
+            d.mkdir(parents=True, exist_ok=True)
+            (d / f"{iid}.json").write_text(json.dumps({
+                "auth": {"email": "never-read@example.test"},
+                "usageLimits": {"checkedAt": iso_utc(t0 - timedelta(minutes=age_min)), "windows": [
+                    {"id": "gemini-5h", "usedPercent": 10, "resetsAt": iso_utc(t0 + timedelta(hours=2))},
+                    {"id": "gemini-weekly", "usedPercent": w_used, "resetsAt": iso_utc(w_reset)}]}}), encoding="utf-8")
+
+        n06 = Path(tmp) / "n06-home"
+        agy_cache(n06, "ag_a", age_min=5, w_used=10, w_reset=t0 + timedelta(days=5))
+        agy_cache(n06, "ag_b", age_min=5, w_used=60, w_reset=t0 + timedelta(hours=20))
+        agy_cache(n06, "ag_stale", age_min=90, w_used=5, w_reset=t0 + timedelta(hours=6))
+        n06_mine = {"instances": {k: {"driver": "antigravity", "classes": ["gemini-pro"]} for k in ("ag_stale", "ag_a", "ag_b")}}
+        n06_rows = [agy_row(k) for k in ("ag_stale", "ag_a", "ag_b")]
+        s_exp = select_agy_instances(n06_rows, n06_mine, _empty_state(), now=t0, home=n06, shared={})
+        ok("N06 Antigravity 快到期優先：48 小時內重置的 ag_b 排第一，舊快取 ag_stale 排在新鮮實例之後",
+           s_exp["ordered"] == ["ag_b", "ag_a", "ag_stale"] and "example.test" not in json.dumps(s_exp, ensure_ascii=False))
+        cd_doc = {"accounts": {"ag_b": {"cooldowns": {"gemini": {"kind": "quota_exhausted", "since": iso_utc(t0),
+                                                                "until": iso_utc(t0 + timedelta(hours=3))}}}}}
+        s_cd = select_agy_instances(n06_rows, n06_mine, cd_doc, now=t0, home=n06, shared={})
+        ok("N06 Antigravity 冷卻中跳過：ag_b 冷卻不列入排序，改由 ag_a 接手",
+           s_cd["chosen"] == "ag_a" and "ag_b" not in s_cd["ordered"])
+        s_stale = select_agy_instances(n06_rows, n06_mine, _empty_state(), now=t0, home=n06, shared={}, fresh_sec=2 * 3600)
+        ok("N06 Antigravity 新鮮度門檻：90 分鐘前的觀測預設當未知；門檻放寬到 2 小時後 ag_stale（6 小時後重置）才算快到期排第一",
+           s_stale["ordered"][0] == "ag_stale")
 
         # 通知模擬（desktop & webhook 不連網）
         sent_d = send_notification([{"message": "測試"}], "desktop", runner=lambda s: "OmniKit" in s)

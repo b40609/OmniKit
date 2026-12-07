@@ -375,7 +375,9 @@ antigravity_turns:
     主線不限制供應商；Antigravity 主線遇大型任務時採背景子對話或分階段回報節奏，避開單回合 15 分鐘無輸出逾時，遇到橫幅時先檢查完成狀態與交付物再續跑。
   user_in_t3: 使用者自己在 T3 開的對話：看到回報檔已經出現、對話卻還顯示 working，直接按停止。
   no_custom_agent: >-
-    Antigravity 一律跑預設通用 Agent ＋ 按需 Skill／規則，嚴禁建立或傳入自訂 `--agent`（社群實測並獲官方確認自訂 `--agent` 扣額為預設 Agent 的 4 倍）。
+    Antigravity 一律跑預設通用 Agent ＋ 按需 Skill／規則，嚴禁建立或傳入自訂 `--agent`（官方 2026-11-27 確認自訂 agent 扣額高於預設 Agent、
+    2026-11-30 撤回加價並表示改尋其他防濫用機制（google-antigravity/antigravity-cli#1890）；「4 倍」只是社群實測、非官方公告。
+    禁令照舊：計費與防濫用機制仍未定案）。
   pending:
     - 【待驗證】t3_thread_interrupt 能不能立刻收掉這種卡住的回合
     - 【待驗證】中斷會不會把最後那則回覆一起吃掉
@@ -491,7 +493,7 @@ trials:
   # 跨家審查確認的真缺陷率（--review-findings，或同 --work 的實地、不同家審查者 --subject-pass no；同家或 --origin eval 的審查不算；
   # 已審樣本各 >= min_reviewed）兩臂的 Wilson 區間要重疊（沒重疊就不建議，低檔較低也一樣，要放寬先改這裡的門檻）、
   # 低檔中位耗時快 min_speedup_pct% 以上 → stats 印「建議降檔，等你拍板」。絕不自動改個人層 effort_overrides。
-  # 同一套機制適用所有模型；只內建 Opus 一組，其他照下面的範例格式加。
+  # 同一套機制適用所有模型；內建 Opus 與 Gemini Neon／Hydrogen 三組，其他照下面的範例格式加。
   effort-opus-high-vs-xhigh:
     kind: effort
     class: claude-opus
@@ -503,9 +505,31 @@ trials:
     max_gap_pp: 10
     min_speedup_pct: 30
     action: 達標時 stats 印「建議降檔，等你拍板」；改不改 effort_overrides 由使用者決定
+  # Gemini Neon／Hydrogen 降檔閘（2026-12-07 體檢第 2 題定案：保留 xhigh、開實地對照）：medium 級主路由的 Neon（gemini-pro）
+  # 與 Hydrogen（gemini-fast）各自以工作包交替 high／xhigh 兩臂，判定門檻同 Opus 那組；只在個人層 effort_trials 宣告才啟用。
+  effort-neon-high-vs-xhigh:
+    kind: effort
+    class: gemini-pro
+    levels: [medium]
+    arm: high
+    baseline: xhigh
+    min_samples: 20
+    min_reviewed: 10
+    max_gap_pp: 10
+    min_speedup_pct: 30
+    action: 達標時 stats 印「建議降檔，等你拍板」；改不改 effort_overrides 由使用者決定
+  effort-hydrogen-high-vs-xhigh:
+    kind: effort
+    class: gemini-fast
+    levels: [medium]
+    arm: high
+    baseline: xhigh
+    min_samples: 20
+    min_reviewed: 10
+    max_gap_pp: 10
+    min_speedup_pct: 30
+    action: 達標時 stats 印「建議降檔，等你拍板」；改不改 effort_overrides 由使用者決定
   # 範例（未內建；要用時照格式加進 trials 並在個人層 effort_trials 宣告）：
-  #   effort-neon-high-vs-xhigh:     {kind: effort, class: gemini-pro,  levels: [medium], arm: high,   baseline: xhigh, min_samples: 20, min_reviewed: 10, max_gap_pp: 10, min_speedup_pct: 30}
-  #   effort-hydrogen-high-vs-xhigh: {kind: effort, class: gemini-fast, levels: [medium], arm: high,   baseline: xhigh, min_samples: 20, min_reviewed: 10, max_gap_pp: 10, min_speedup_pct: 30}
   #   effort-sol-medium-vs-high:     {kind: effort, class: codex-sol,   levels: [medium], arm: medium, baseline: high,  min_samples: 20, min_reviewed: 10, max_gap_pp: 10, min_speedup_pct: 30}
   # 外部證偽判準注入試行（2026-12-02 Wave 1 定案，對應 Stage 2 裁決 P1-D1 / P2-D2）：
   # 對高級別設計與難題派工（architecture、design-decision、synthesis、hard-bug、acceptance-loop）由 dispatch.py brief 自動注入外部證偽判準段
