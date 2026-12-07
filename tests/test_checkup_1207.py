@@ -353,3 +353,70 @@ def test_dispatch_check_accepts_valid_auto_forbid_thinking_keys_and_rejects_malf
     ) == {"medium"}
     assert any("forbid_thinking 的鍵" in e for e in dispatch.check(pol, {"forbid_thinking": {"auto:": ["medium"]}}))
     assert any("forbid_thinking 的鍵" in e for e in dispatch.check(pol, {"forbid_thinking": {"auto: bad key": ["medium"]}}))
+    assert any("forbid_thinking 的鍵" in e for e in dispatch.check(pol, {"forbid_thinking": {"auto:o3\n": ["medium"]}}))
+
+
+def test_posterior_supported_thinking_isolated_per_driver(tmp_path):
+    """PR #66 R3 P1-1 回歸：後驗掃描不可讓 Antigravity Opus 借用 Claude Code 同名模型的思考檔。"""
+    from unittest.mock import patch
+
+    import accounts
+
+    pol = dispatch.policy(ROOT / "data")
+    classes = pol["model_classes"]
+    opus = classes["antigravity-opus"]["model"]
+    duty = dispatch.duty_for("code-small")
+    inc = next(o for o in pol["levels"]["medium"]["route"] if not o.get("tasks") or "code-small" in o["tasks"])
+    neon = classes[inc["class"]]["model"]
+    opt = min(accounts.THINKING_OPTION_IDS)
+    pr = dict(
+        routing_compiler.load_priors(ROOT / "data"),
+        models={
+            opus: {"tiers": dict.fromkeys(("coding", "reasoning", "review"), "T1")},
+            neon: {"tiers": dict.fromkeys(("coding", "reasoning", "review"), "T2")},
+        },
+    )
+    inv = {"instances": {
+        "ag_opus": {"driver": "antigravity", "models": [{"id": opus, "options": [{"id": opt, "values": ["medium"]}]}]},
+        "ag_neon": {"driver": "antigravity", "models": [{"id": neon, "options": [{"id": opt, "values": [inc["thinking"]]}]}]},
+        "cl_opus": {"driver": "claudeAgent", "models": [{"id": opus, "options": [{"id": opt, "values": ["high"]}]}]},
+    }}
+    mine = {"forbid_thinking": {"claude-opus": ["high"]}}
+    posts = {
+        (duty, routing_compiler.canonical_model(neon, pr), routing_compiler._thinking_band(inc["thinking"])):
+            {"qualified": True, "n_raw": 25, "n_eff": 20.0, "lo90": 0.05, "hi90": 0.25},
+        (duty, routing_compiler.canonical_model(opus, pr), "high"):
+            {"qualified": True, "n_raw": 25, "n_eff": 20.0, "lo90": 0.80, "hi90": 0.95},
+    }
+    with (
+        patch.object(routing_compiler, "load_priors", return_value=pr),
+        patch.object(accounts, "load_inventory", return_value=inv),
+        patch.object(routing_compiler, "compute_posteriors", return_value=posts),
+    ):
+        res = routing_compiler.plan(ROOT / "data", tmp_path, pol, mine, rows=[])
+    if res["has_pending"]:
+        pending = json.loads(Path(res["pending_path"]).read_text(encoding="utf-8"))
+        agy_routes = [(lv, o["thinking"]) for lv, rows in pending["routes_by_level"].items()
+                      for o in rows if o["class"] == "antigravity-opus"]
+        assert ("medium", "high") not in agy_routes, agy_routes
+
+
+def test_antigravity_gpt_oss_respects_codex_forbid_thinking():
+    """PR #66 R3 P1-2 回歸：Antigravity 提供的 gpt-oss-120b 歸屬 codex 家族，必須遵守 codex forbid_thinking。"""
+    import accounts
+
+    pol = dispatch.policy(ROOT / "data")
+    opt = min(accounts.THINKING_OPTION_IDS)
+    model = "gpt-oss-120b"
+    inv = {"instances": {"ag_a": {"driver": "antigravity", "models": [
+        {"id": model, "options": [{"id": opt, "values": ["low", "medium"]}]},
+    ]}}}
+    pr = dict(
+        routing_compiler.load_priors(ROOT / "data"),
+        models={model: {"tiers": dict.fromkeys(("coding", "reasoning", "review"), "T1")}},
+    )
+    mine = {"forbid_thinking": {"codex": ["medium"]}}
+    doc = routing_compiler.compile_plan(pol, mine, pr, inventory=inv)
+    selected = [(lv, row["thinking"]) for lv, rows in doc["routes_by_level"].items()
+                for row in rows if row["class"] == f"auto:{model}"]
+    assert ("medium", "low") in selected and all(th != "medium" for _, th in selected), selected

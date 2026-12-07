@@ -825,7 +825,9 @@ def _extract_candidates(
             if st == "filtered":
                 continue
             pr = resolve_model_prior(mid, priors, benchmarks, now=now)
-            fam = "claude" if "claude" in mid else ("gemini" if "gemini" in mid else ("codex" if drv == "codex" else drv))
+            fam = _infer_family(f"auto:{mid}", mid, pol, driver=drv)
+            if fam == "other":
+                fam = drv
             cands.append({
                 "class": f"auto:{mid}",
                 "model": mid,
@@ -1301,13 +1303,14 @@ def plan(
                 declared_auto_drivers.add(str(sp["driver"]))
     evidence_notes: list[dict[str, str]] = []
 
-    # 收集實例實測支援檔位，供後驗掃描雙重確認不採用不支援或被禁用檔位
-    inv_supported_by_cls: dict[str, set[str]] = {}
+    # 收集實例實測支援檔位（按 driver 隔離），供後驗掃描雙重確認不採用不支援或被禁用檔位
+    inv_supported_by_drv_cls: dict[tuple[str, str], set[str]] = {}
     pol_classes = (pol or {}).get("model_classes") or {}
     if isinstance(inv, dict):
         for irec in (inv.get("instances") or {}).values():
             if not isinstance(irec, dict) or not irec.get("primary_driver", True):
                 continue
+            drv = str(irec.get("driver") or "")
             for m in irec.get("models") or []:
                 if m.get("filter_status") == "filtered" or m.get("probe_status") == "denied":
                     continue
@@ -1320,10 +1323,11 @@ def plan(
                     if str(v) in dispatch.THINKING
                 }
                 if sup:
-                    inv_supported_by_cls.setdefault(f"auto:{mid}", set()).update(sup)
+                    inv_supported_by_drv_cls.setdefault((drv, f"auto:{mid}"), set()).update(sup)
                     for cname, cfg in pol_classes.items():
-                        if accounts.norm(str(cfg.get("model") or "")) == mid:
-                            inv_supported_by_cls.setdefault(cname, set()).update(sup)
+                        cfg_drv = str(cfg.get("driver") or "")
+                        if accounts.norm(str(cfg.get("model") or "")) == mid and (not drv or not cfg_drv or cfg_drv == drv):
+                            inv_supported_by_drv_cls.setdefault((cfg_drv or drv, cname), set()).update(sup)
 
     # 逐級檢查執行路由是否符合三條件之一才提出變更
     for lv_name, cur_items in (merged_current.get("routes_by_level") or {}).items():
@@ -1411,7 +1415,8 @@ def plan(
                 ch_cfg = pol_classes.get(ch["class"]) or {}
                 ch_max_th = str(ch_cfg.get("max_thinking") or "xhigh")
                 ch_max_idx = dispatch.THINKING.index(ch_max_th) if ch_max_th in dispatch.THINKING else dispatch.THINKING.index("xhigh")
-                ch_sup = inv_supported_by_cls.get(ch["class"]) or set()
+                ch_drv = str(ch.get("driver") or ch_cfg.get("driver") or "")
+                ch_sup = inv_supported_by_drv_cls.get((ch_drv, ch["class"])) or set()
 
                 def _band_ok(tb: str, _forbid=forbid_ch, _max_idx=ch_max_idx, _sup=ch_sup) -> bool:
                     return (
@@ -1807,7 +1812,8 @@ def dynamic_escalation_chain(
                 if sup:
                     supported_by_cls[f"auto:{mid}"] = sup
                     for cname, cfg in classes.items():
-                        if accounts.norm(str(cfg.get("model") or "")) == mid:
+                        cfg_drv = str(cfg.get("driver") or "")
+                        if accounts.norm(str(cfg.get("model") or "")) == mid and (not drv or not cfg_drv or cfg_drv == drv):
                             supported_by_cls[cname] = sup
 
     start_model = (

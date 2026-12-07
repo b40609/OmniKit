@@ -693,7 +693,7 @@ def opted_in(pol, mine, cls):
 GEMINI_FAMILY = "gemini"  # 個人層 forbid_thinking 的家族鍵：model 以 gemini- 開頭的類別（含之後新增的）
 CODEX_FAMILY = "codex"    # 2026-11-30：GPT（driver codex 或 model 以 gpt- 開頭）的家族鍵
 FORBID_FAMILY_KEYS = (GEMINI_FAMILY, CODEX_FAMILY)
-AUTO_CLASS_KEY_RE = re.compile(r"^auto:[A-Za-z0-9][A-Za-z0-9._:/-]*$")
+AUTO_CLASS_KEY_RE = re.compile(r"\Aauto:[A-Za-z0-9][A-Za-z0-9._:/-]*\Z")
 # brief --author-class 可以直接寫家族名：claude、gemini、codex（gpt 是 codex 的別名）
 FAMILY_ALIASES = {"claude": "claude", "gemini": "gemini", "codex": "codex", "gpt": "codex"}
 
