@@ -63,4 +63,4 @@ uv run --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -
 - **零遞迴刪除與零覆寫手寫規則**：`engine/scripts/sync.py` 與 `engine/scripts/doctor.py` 原始碼嚴禁呼叫遞迴刪除函式（由 `doctor.py` 靜態守門）；`sync_project_bridges` 僅在目標專案具備 `AGENTS.md` 且完全不存在 `CLAUDE.md` 時以排他模式新建 `@AGENTS.md`，絕不覆寫任何既有手寫 `CLAUDE.md`。
 - **公開倉庫零私密字串**：本倉庫為公開開源專案，程式碼、測試樣本、文件與 commit 訊息嚴禁出現個人帳號實例名、真實信箱、內部機器名、API key 或 token（提交與 CI 皆跑 `gitleaks` 與 `engine/scripts/privacy_rules.py` 掃描；測試一律使用 `ag_main`、`cl_a`、`example` 等假代號）。
 - **隔離分支與 PR 門檻**：`main` 分支受保護，嚴禁直接推送 `main` 或使用 `git commit --no-verify`；所有程式碼修改一律於獨立 git worktree 分支進行，經跨家對等唯讀審查（同一 `work_id` 硬上限 `<= 3` 輪）與 GitHub Actions CI 全綠後合併。
-- **Antigravity 額度與條款防呆**：派送 Antigravity 任務一律使用預設通用 Agent，嚴禁建立或傳入高倍率（4 倍）扣額的自訂 `--agent`；未登記 `owner: self` 之實例一律拒用。
+- **Antigravity 額度與條款防呆**：派送 Antigravity 任務一律使用預設通用 Agent，嚴禁建立或傳入自訂 `--agent`（官方 2026-11-27 確認其扣額高於預設 Agent、11-30 撤回加價並改尋其他防濫用機制，見 antigravity-cli#1890；「4 倍」僅為社群實測）；未登記 `owner: self` 之實例一律拒用。
