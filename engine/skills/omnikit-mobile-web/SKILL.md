@@ -45,9 +45,20 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
 - **確定性檢查優先**：能寫成規則的用確定性工具擋（stylelint 禁用值、ast-grep 規則、axe-core 開 `wcag22aa` 並補 44×44px 觸控目標檢查），不要只靠文字提醒；工具卡在 `data/tools/`，槽位 `static-guardrails`、`mobile-web-verify`。
 - **現代 Web 標準互補（按需）**：寫新互動元件（`<dialog>`、Popover、CSS、表單、無障礙、PWA）或重構舊前端時，可按需執行 `npx modern-web-guidance@1.0.2 legacy-scan .` 或 `search "<主題>"`（需 Node >= 22，`data/tools/modern-web-guidance.yaml`）查 Chrome／Edge／Firefox／MDN 官方最新寫法，再套用本檔 WebKit 行動端底線。
 
+## 待挑選多版樣品與靜態交付物（Cockpit 預覽畫廊）
+
+- **禁止自開臨時 HTTP 伺服器**：產出多版 UI 改版樣品、前後對比頁或靜態 HTML 報告供使用者挑選時，直接輸出到專案內 `.omnikit/previews/<pack>/` 或 `outputs/<pack>/`（每版一子資料夾內含 `index.html`，或平鋪 HTML），不要另起臨時埠或手寫啟動腳本。
+- **CLI 閉環**（透過 `~/.omnikit/current/scripts/cockpit.py` 執行；`uv` 不在 PATH 時用 `%LOCALAPPDATA%\Programs\uv\uv.exe`）：
+  1. 掃描產出清單：`uv run ~/.omnikit/current/scripts/cockpit.py preview init "<pack 目錄>" --title "<標題>" --viewport phone|desktop [--baseline <基準版 id>] [--allow-google-fonts]`
+  2. 確認掛載狀態：`uv run ~/.omnikit/current/scripts/cockpit.py preview list --pending`
+  3. 同步等使用者在 Cockpit 拍板：`uv run ~/.omnikit/current/scripts/cockpit.py preview wait <project> <pack> --json`（收到拍板印 JSON 退出 0，逾時退出 124）；事後讀取用 `preview decision <project> <pack> --json`。
+  4. 依拍板改完後標記結案：`uv run ~/.omnikit/current/scripts/cockpit.py preview resolve <project> <pack>`；重產新版再挑則重跑 `preview init` 或 `preview reopen <project> <pack>`。
+- **沙盒與離線邊界**：Cockpit 單埠 `:3780` 以 `CSP: sandbox`（無 `allow-same-origin`、`connect-src 'none'`）託管預覽，預設純離線零外連；同包相對路徑 JS／CSS／圖片／SVG 皆正常載入，僅在樣品確實需載入 Google Fonts 時才加 `--allow-google-fonts`。
+
 ## 錯誤恢復
 
 | 失敗情境 | 處理方式 |
 |---|---|
 | `playwright-cli` 或 WebKit 瀏覽器未安裝 | 改用專案內 Playwright Python／Node 腳本驗證，若仍缺 WebKit 引擎於完工回執誠實標註未驗項 |
 | 本機 Node < 22 導致 `modern-web-guidance` 無法執行 | 直接改查 MDN 與本檔行動端底線，不強升全域 Node 版本 |
+| `preview list` 看不到剛建立的預覽包 | 確認目標專案已登記於 `~/.omnikit/kit.yaml`，並先跑 `uv run ~/.omnikit/current/scripts/cockpit.py open` 確保本機面板在線 |
