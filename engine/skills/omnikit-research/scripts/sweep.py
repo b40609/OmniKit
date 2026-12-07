@@ -1386,17 +1386,20 @@ def ch_github_topic(keyword, limit, gh, extra_topics=()):
 def with_retry(fn, sleep=None, wait=None, log=None, what=""):
     """跑 fn()；被限速就退避 wait 秒（預設 RETRY_WAIT）重試 1 次，仍失敗照原樣丟出。不是限速的錯誤不重試。
     awesome 展開與 related 的 README、星數排序用（跟 run_channels 各管道同一套，SKILL.md 錯誤恢復表）。
-    log 有給就記一筆「<what>限速，退避後重試 1 次」：重試成功也留下限速紀錄，召回基準才算得到
-    （2026-12-07 R2 審查：只回重試結果，awesome 標頭與 related 的 JSON 都看不出被限速過）。"""
+    log 有給、而且重試成功，就記一筆「<what>限速，退避後重試 1 次成功」，召回基準才算得到（2026-12-07 R2 審查：
+    只回重試結果，awesome 標頭與 related 的 JSON 都看不出被限速過）。重試仍失敗不記：例外會被呼叫端記成錯誤，
+    再記一筆就把同一次限速算成兩次（R3 審查）。"""
     for attempt in (1, 2):
         try:
-            return fn()
+            got = fn()
         except Exception as e:  # 只攔限速重試，其他照丟
             if attempt == 2 or not is_rate_limited(f"{type(e).__name__}: {e}"):
                 raise
-            if log is not None:
-                log.append(f"{what}限速，退避後重試 1 次")
             (sleep or time.sleep)(RETRY_WAIT if wait is None else wait)
+            continue
+        if attempt == 2 and log is not None:
+            log.append(f"{what}限速，退避後重試 1 次成功")
+        return got
     return None
 
 
@@ -1805,8 +1808,12 @@ def run_channels(keyword, limit, topics=(), gh=gh_json, fetch=http_json, exa=exa
                 if attempt == 1 and is_rate_limited(err):
                     sleep(wait)
                     continue
-                kept = clean_rows(partial.rows) if partial else []
-                notes = [safe_text(n) for n in partial.notes] if partial else []
+                kept, notes = [], [safe_text(n) for n in partial.notes] if partial else []
+                if partial:
+                    try:   # 在 except 裡清理，壞列（寫不成 UTF-8）不能讓例外冒出去中止整組（R3 審查）
+                        kept = clean_rows(partial.rows)
+                    except Exception as bad:  # noqa: BLE001 只丟掉部分結果，這個管道照樣記限速錯誤
+                        notes.append(safe_text(f"限速前拿到的列無法輸出（{type(bad).__name__}），丟掉"))
                 if kept:
                     notes.append(f"限速前已拿到 {len(kept)} 筆，照樣印出；這組這個管道仍算限速 degraded")
                 return name, {"rows": kept, "notes": notes, "error": err + ("（重試 1 次仍被限速）" if attempt == 2 else ""),
@@ -3299,8 +3306,22 @@ def selftest_recall(check):
     check("退避後重試成功也留限速紀錄（R2）：awesome 備註、related 的 retried 各 1 筆，結果照常成功",
           not aw_ok["error"] and sum("限速" in n for n in aw_ok["notes"]) == 1
           and any(r.get("entry_of") for r in aw_ok["rows"])
-          and rel_ok.get("retried") == ["readme: 限速，退避後重試 1 次"] and rel_ok["readme_ranked"] and not rel_ok["errors"]
+          and rel_ok.get("retried") == ["readme: 限速，退避後重試 1 次成功"] and rel_ok["readme_ranked"] and not rel_ok["errors"]
           and naps == [4, 4])
+    naps.clear()
+    rel_fail = related("x/list", 0, gh=gh_partial, rank=3, gql=gql_always_limited, sleep=naps.append, wait=4)
+    check("退避後重試仍限速（R3）：只記進 errors、不另記 retried（同一次限速不算兩次）",
+          "retried" not in rel_fail and len(rel_fail["errors"]) == 1 and rel_fail["errors"][0].startswith("rank:")
+          and naps == [4])
+    naps.clear()
+    bad_rl = run_channels("alpha beta", 5, topics=["alpha"], only=["github-keyword", "github-topic"],
+                          gh=lambda a: ([{"fullName": "o/ok", "stargazersCount": 5}] if "--topic" in a else
+                                        [{"fullName": "o/bad", "stargazersCount": 3, "description": chr(0xD800)}]),
+                          gql=gql_always_limited, sleep=naps.append, retry_wait=4)
+    check("限速時保留的列寫不成 UTF-8（R3）：只丟那些列、管道照樣記限速錯誤，其他管道照常入帳",
+          bad_rl["github-keyword"]["rows"] == [] and bad_rl["github-keyword"]["rate_limited"]
+          and any("無法輸出" in n for n in bad_rl["github-keyword"]["notes"])
+          and [r["name"] for r in bad_rl["github-topic"]["rows"]] == ["o/ok"] and naps == [4])
     zero_led = {"groups": []}
     zero_rows = [{"name": "o/unrelated", "stars": 100000, "anchor": True, "anchor_rel": 0, "via": "anchor"},
                  {"name": "o/relevant", "stars": 100, "anchor": True, "anchor_rel": 1, "via": "anchor"}]

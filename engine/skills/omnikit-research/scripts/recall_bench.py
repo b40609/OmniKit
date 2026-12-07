@@ -51,6 +51,8 @@ RATE = re.compile(r"rate[\s_-]?limit|\b429\b|too many requests|限速", re.IGNOR
 # 只跟「最相關的清單走 related」：沒找到清單時 sweep 另印的「不是清單…再走 related」是選用的，模擬 agent 不跟
 HINT = re.compile(r"清單走 related：\s*(uv run scripts/sweep\.py related .+)$", re.MULTILINE)
 BUDGET = 10  # 同量比較：每組看前幾個 repo（A 版每組平均印 7 到 9 個）
+BENCH_TXT = re.compile(r"g\d+(-related)?\.txt")   # run_question 自己寫的每組輸出
+RAW_JSONL = re.compile(r".+-[0-9a-f]{8}\.jsonl")   # sweep.py write_raw 的檔名（slug 加 8 碼雜湊）
 PAPER_HOSTS = ("doi.org", "arxiv.org", "openalex.org", "ssrn.com", "semanticscholar.org", "aclanthology.org")
 
 
@@ -196,17 +198,29 @@ def uv():
     return ["uv", "run", "--quiet"]
 
 
+def clear_outputs(qdir, ledger):
+    """重跑前清掉上一次的輸出：只刪這支腳本與 sweep.py 寫的檔（帳本、g<N>.txt、g<N>-related.txt、帳本 .raw 裡
+    sweep 命名的 jsonl），使用者放在同一個資料夾的其他檔不動（2026-12-07 R3 審查：舊版刪掉所有 *.txt 與 *.jsonl）。
+    回傳刪掉的檔名。"""
+    rawdir = ledger.with_name(ledger.stem + ".raw")
+    targets = [ledger, *(f for f in qdir.glob("*.txt") if BENCH_TXT.fullmatch(f.name)),
+               *(f for f in (rawdir.glob("*.jsonl") if rawdir.exists() else []) if RAW_JSONL.fullmatch(f.name))]
+    gone = []
+    for f in targets:
+        if f.exists():
+            f.unlink()
+            gone.append(f.name)
+    return gone
+
+
 def run_question(q, sweep, out, pace, log=print):
     sweep = Path(sweep).resolve()
     cwd = sweep.parent.parent  # skill 資料夾（related 指令是 scripts/sweep.py 相對路徑）
     qdir = Path(out) / q["id"]
     qdir.mkdir(parents=True, exist_ok=True)
     ledger = qdir / "ledger.json"
-    for old in [ledger, *qdir.glob("*.txt")]:
-        old.unlink(missing_ok=True)
+    clear_outputs(qdir, ledger)
     rawdir = ledger.with_name(ledger.stem + ".raw")
-    for f in rawdir.glob("*.jsonl") if rawdir.exists() else []:
-        f.unlink()
     init = [*uv(), str(sweep), "init", str(ledger), "--question", q["question"], "--level", "L1", "--size", "large",
             "--budget", str(len(q["keywords"]))]
     for s in q["subs"]:
@@ -472,6 +486,18 @@ def selftest():
         got = budget_names(td)
     check(f"同量比較：每組只看前 {BUDGET} 個、related 前 {BUDGET} 名、stderr 不算",
           got == {f"o/r{i}" for i in range(BUDGET)} | {f"l/{i}" for i in range(BUDGET)})
+    with tempfile.TemporaryDirectory() as td:
+        qd = Path(td)
+        (qd / "ledger.raw").mkdir()
+        for name in ("notes.txt", "g1.txt", "g12-related.txt", "ledger.json"):
+            (qd / name).write_text("x", encoding="utf-8")
+        for name in ("keep.jsonl", "alpha_beta-0123abcd.jsonl"):
+            (qd / "ledger.raw" / name).write_text("{}", encoding="utf-8")
+        gone = clear_outputs(qd, qd / "ledger.json")
+        left = sorted(p.name for p in qd.rglob("*") if p.is_file())
+    check("重跑清理（R3）：只刪帳本、g<N>.txt、g<N>-related.txt 與 sweep 命名的 raw 檔，使用者的檔不動",
+          sorted(gone) == ["alpha_beta-0123abcd.jsonl", "g1.txt", "g12-related.txt", "ledger.json"]
+          and left == ["keep.jsonl", "notes.txt"])
     check("bench 題組可讀、三題、每題有龍頭與關鍵字",
           all(q["anchors"] and q["keywords"] for q in json.loads(BENCH.read_text(encoding="utf-8"))["questions"]))
     print(f"\n{'全部通過' if not fails else f'{len(fails)} 項失敗'}")
