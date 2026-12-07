@@ -392,8 +392,30 @@ def expected_skills(root: Path, data: Path, state: Path) -> tuple[list[str], set
     return wanted, skipped
 
 
+def _is_managed_skill_link(item: Path, src_root: Path) -> bool:
+    """驗證目錄連結的目標確實歸屬 OmniKit（目前 src_root、或任一 OmniKit 倉庫／.omnikit/current 下的 engine/skills），
+    避免誤刪或覆蓋使用者自行安裝的同名第三方 skill 連結。"""
+    tgt = link_target(item)
+    if tgt is None:
+        return False
+    if is_inside_dir(tgt, src_root):
+        return True
+    try:
+        resolved = tgt.resolve()
+    except OSError:
+        resolved = tgt
+    parts_low = [p.lower() for p in resolved.parts]
+    if len(parts_low) >= 4 and parts_low[-2] == "skills" and parts_low[-3] == "engine":
+        repo_root = resolved.parents[2]
+        if (repo_root / "data" / "rules" / "baseline.md").is_file():
+            return True
+        if len(parts_low) >= 5 and parts_low[-4] == "current" and parts_low[-5] == ".omnikit":
+            return True
+    return False
+
+
 def sync_dir_junctions(skills_dir: Path, src_root: Path, wanted: list[str], check_only: bool = False) -> list[str]:
-    """在 Claude 或 Codex 的 skills 目錄對帳 omnikit-*、ok 與已退役 ok-* 別名的 Directory Junctions。"""
+    """在 Claude 或 Codex 的 skills 目錄對帳 omnikit-*、ok、omnikit、ambitious 與已退役 ok-* 別名的 Directory Junctions。"""
     diffs = []
     wanted_set = set(wanted)
     if skills_dir.is_dir():
@@ -402,16 +424,23 @@ def sync_dir_junctions(skills_dir: Path, src_root: Path, wanted: list[str], chec
             if not is_omnikit_skill(nm) and not (item.is_dir() and not is_link(item) and (item / LEGACY_MARKER).is_file()):
                 continue
             if nm not in wanted_set:
-                diffs.append(f"移除多餘 skill：{item}")
-                if not check_only:
-                    if is_link(item):
+                if is_link(item):
+                    if not _is_managed_skill_link(item, src_root):
+                        continue
+                    diffs.append(f"移除多餘 skill：{item}")
+                    if not check_only:
                         remove_dir_link(item)
-                    elif not remove_legacy_skill_copy(item, src_root / nm):
+                else:
+                    diffs.append(f"移除多餘 skill：{item}")
+                    if not check_only and not remove_legacy_skill_copy(item, src_root / nm):
                         diffs.append(f"保留含手改內容的舊複製品：{item}")
     for nm in wanted:
         src = src_root / nm
         dest = skills_dir / nm
         if is_link(dest) and same_path(link_target(dest), src):
+            continue
+        if is_link(dest) and not _is_managed_skill_link(dest, src_root):
+            diffs.append(f"略過非 OmniKit 的同名連結：{dest}")
             continue
         diffs.append(f"連結 skill：{dest} -> {src}")
         if not check_only:

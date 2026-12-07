@@ -739,7 +739,7 @@ def skill_dir_residue(skills_root: Path | None) -> tuple[list[str], list[str]]:
       不影響功能（sync 只連有 SKILL.md 的），但會讓人以為還有這些 skill，交給 doctor --prune-empty-skill-dirs 清。
     - 半成品：有其他檔案卻沒有 SKILL.md。sync 與三家 agent 都會靜默略過，等於這個 skill 沒裝，算硬錯誤 SKL-009。
     隱藏資料夾（. 開頭）與快取資料夾本身不算 skill，不列。"""
-    if skills_root is None or not skills_root.is_dir():
+    if skills_root is None or _is_reparse_point(skills_root) or not skills_root.is_dir():
         return [], []
     residue: list[str] = []
     broken: list[str] = []

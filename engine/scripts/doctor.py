@@ -281,11 +281,15 @@ def prune_empty_skill_dirs(skills_root: Path) -> tuple[list[str], list[str]]:
     """清掉 validate.skill_dir_residue 判定的殘留空殼：由深到淺逐層 os.rmdir（非空就失敗，絕不刪檔、不跟進連結）。
     回傳 (已清掉的名稱, 清不掉的「名稱（原因）」)；含快取檔（例如 __pycache__/*.pyc）的會清不掉，列出來讓人確認後手動處理。"""
     import validate
+    if skills_root is None or sync.is_link(skills_root) or not skills_root.is_dir():
+        return [], []
     residue, _ = validate.skill_dir_residue(skills_root)
     done: list[str] = []
     failed: list[str] = []
     for nm in residue:
         top = skills_root / nm
+        if sync.is_link(top):
+            continue
         dirs: list[Path] = []
         stack = [top]
         while stack:
@@ -2174,7 +2178,7 @@ def main() -> int:
     if args.prune_empty_skill_dirs:
         roots: list[Path] = []
         for cand in (env.target_root() / "engine" / "skills", sync.resolve_real_repo(env.repo, env.state) / "engine" / "skills"):
-            if cand.is_dir() and not any(sync.same_path(cand, r) for r in roots):
+            if cand.is_dir() and not sync.is_link(cand) and not any(sync.same_path(cand, r) for r in roots):
                 roots.append(cand)
         rc = 0
         for sroot in roots:

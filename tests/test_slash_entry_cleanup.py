@@ -182,6 +182,43 @@ def test_sync_links_and_retires_omnikit_entry(tmp_path: Path):
     assert sync.is_link(sdir / "ok")
 
 
+def test_prune_empty_skill_dirs_refuses_linked_skills_root(tmp_path: Path):
+    """PR #63 R1 P1-1 回歸：skills_root 本身是 Windows junction／symlink 時絕不穿透刪除目標內目錄。"""
+    outside = tmp_path / "outside"
+    empty = outside / "empty-skill"
+    empty.mkdir(parents=True)
+    linked_root = tmp_path / "skills"
+    sync.make_dir_link(outside, linked_root)
+
+    assert validate.skill_dir_residue(linked_root) == ([], [])
+    done, failed = doctor.prune_empty_skill_dirs(linked_root)
+    assert done == [] and failed == []
+    assert empty.is_dir()
+
+
+def test_sync_dir_junctions_preserves_unmanaged_third_party_omnikit_link(tmp_path: Path):
+    """PR #63 R1 P1-2 回歸：使用者自裝的同名第三方 omnikit 連結，絕不被舊版清理或同步覆蓋移除。"""
+    third_party = tmp_path / "third-party"
+    third_party.mkdir()
+    (third_party / "SKILL.md").write_text("# Third-party\n", encoding="utf-8")
+    src = tmp_path / "src"
+    _mk(src, "omnikit", "OmniKit 總選單。", manual=True)
+    legacy = tmp_path / "old-agent-skills"
+    legacy.mkdir()
+    entry = legacy / "omnikit"
+    sync.make_dir_link(third_party, entry)
+
+    # 清理模式（wanted=[]）保留第三方連結
+    diffs_clean = sync.sync_dir_junctions(legacy, src, [])
+    assert diffs_clean == []
+    assert sync.is_link(entry) and sync.same_path(sync.link_target(entry), third_party)
+
+    # 安裝模式（wanted=['omnikit']）亦不靜默覆蓋第三方連結
+    diffs_install = sync.sync_dir_junctions(legacy, src, ["omnikit"])
+    assert any("略過非 OmniKit" in d for d in diffs_install)
+    assert sync.is_link(entry) and sync.same_path(sync.link_target(entry), third_party)
+
+
 def test_cockpit_shortcuts_point_to_omnikit_menu_and_ambitious():
     import tempfile
 
