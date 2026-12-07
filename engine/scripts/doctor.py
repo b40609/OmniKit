@@ -62,7 +62,7 @@ import t3_privacy
 
 OK, WARN, FAIL, UNKNOWN = "ok", "warn", "fail", "unknown"
 MARK = {OK: "✓", WARN: "！", FAIL: "✗", UNKNOWN: "？"}
-CODEX_SCRIPTS = (claude_allow.NUDGE, claude_allow.CLAIM, claude_allow.T3W, claude_allow.DONE)
+CODEX_SCRIPTS = (claude_allow.NUDGE, claude_allow.CLAIM, claude_allow.T3W, claude_allow.DONE, claude_allow.ANTIROT)
 QUOTED_EXE_RE = re.compile(r'^(?:call\s+)?"([^"]+)"')
 
 
@@ -1333,6 +1333,50 @@ def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], 
     return out
 
 
+def check_anti_rot_health(env: sync.Env, agents: list[str]) -> list[dict]:
+    """Anti-Rot Harness v1 健康檢查：三家防壓縮失真 Hook 接線與盲審壓縮復原 0-byte 隔離金絲雀。"""
+    import anti_rot as anti_rot_mod
+
+    out: list[dict] = []
+    missing: list[str] = []
+    if "claude-code" in agents:
+        has_pc = any(ev == "PreCompact" and sc == claude_allow.ANTIROT for ev, sc, _ in claude_allow.HOOKS)
+        has_sc = (
+            any(ev == "SessionStart" and sc == claude_allow.ANTIROT for ev, sc, _ in claude_allow.HOOKS)
+            and claude_allow.MATCHERS.get(("SessionStart", claude_allow.ANTIROT)) == "compact"
+        )
+        if not (has_pc and has_sc):
+            missing.append("Claude（claude_allow.HOOKS 缺 PreCompact 或 SessionStart[compact]）")
+    if "codex" in agents:
+        if claude_allow.ANTIROT not in CODEX_SCRIPTS:
+            missing.append("Codex（CODEX_SCRIPTS 缺 anti_rot.py）")
+        real_repo = sync.resolve_real_repo(env.repo, env.state)
+        tw = real_repo / "engine" / "scripts" / "t3_watch.py"
+        if tw.is_file() and "render_compact_recovery" not in tw.read_text("utf-8", errors="replace"):
+            missing.append("Codex（t3_watch 未附掛 compact 復原注入）")
+    if "antigravity" in agents:
+        gp = env.home / ".gemini" / "config" / "plugins" / "omnikit" / "hooks.json"
+        if not gp.is_file() or "harness_hooks.py" not in gp.read_text("utf-8", errors="replace"):
+            missing.append("Antigravity（薄 plugin 缺 harness_hooks.py）")
+    out.append(row("防壓縮失真", "", "三家 Anti-Rot 接線", OK if not missing else FAIL,
+                   "PreCompact / SessionStart(compact) / Antigravity 探針接線完整" if not missing else "；".join(missing)))
+
+    c_scratch = anti_rot_mod.handle_session_start_compact(
+        {"hook_event_name": "SessionStart", "source": "compact", "session_id": "canary-blind",
+         "cwd": str(env.home / ".t3" / "scratch" / "wt-blind-canary")},
+        env={}, state_dir=env.state, home=env.home,
+    )
+    c_env_blind = anti_rot_mod.handle_session_start_compact(
+        {"hook_event_name": "SessionStart", "source": "compact", "session_id": "canary-blind",
+         "cwd": str(env.repo)},
+        env={"OMNIKIT_BLIND": "1"}, state_dir=env.state, home=env.home,
+    )
+    iso_ok = (c_scratch == "" and c_env_blind == "")
+    out.append(row("防壓縮失真", "", "壓縮復原盲審 0-byte 金絲雀", OK if iso_ok else FAIL,
+                   "scratch / OMNIKIT_BLIND=1 於 compact 皆為 0 bytes" if iso_ok else "偵測到盲審目錄壓縮復原外洩"))
+    return out
+
+
 def check_tripwire_stats(state: Path) -> list[dict]:
     """彙總 ~/.omnikit/harness/tripwire-hits.jsonl 的護欄絆線命中紀錄（含近 30 天與累計，對話內不跨目錄讀檔）。"""
     from datetime import UTC, datetime, timedelta
@@ -1771,6 +1815,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_papercuts(env.state)
     rows += check_warroom(env.state, env=env, claude_dirs=claude_dirs)
     rows += check_mem_health(env, agents, claude_dirs, codex_dirs)
+    rows += check_anti_rot_health(env, agents)
     rows += state_rows
     if pre:
         rows += preflight(run)

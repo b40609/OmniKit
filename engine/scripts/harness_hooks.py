@@ -1844,7 +1844,7 @@ def run_ruff(path: str, runner=None):
         if runner is not None:
             rc, out = runner(cmd)
         else:
-            r = subprocess.run(cmd, capture_output=True, timeout=RUFF_TIMEOUT, cwd=str(Path(path).parent) or None)
+            r = subprocess.run(cmd, capture_output=True, timeout=RUFF_TIMEOUT, cwd=str(Path(path).parent) or None, check=False)
             rc, out = r.returncode, (r.stdout or b"").decode("utf-8", "replace")
     except (OSError, subprocess.SubprocessError):
         return None
@@ -1976,9 +1976,11 @@ def normalize(data: dict):
             inp["edits"] = norm_edits
             if mapped_tool == "Edit" and "old_string" not in inp and "new_string" not in inp:
                 mapped_tool = "MultiEdit"
+    ws = data.get("workspacePaths") if isinstance(data.get("workspacePaths"), list) else []
     out = {"hook_event_name": data.get("hookEventName") or "", "tool_name": mapped_tool,
            "tool_input": inp, "session_id": data.get("sessionId") or data.get("conversationId") or "",
-           "cwd": data.get("cwd") or "",
+           "cwd": data.get("cwd") or (ws[0] if ws else ""),
+           "transcript_path": data.get("transcriptPath") or "",
            "stop_hook_active": bool(data.get("continuationActive"))}
     return out, True
 
@@ -1987,6 +1989,7 @@ def handle(data: dict, runner=None, env=None):
     """回傳要印的 JSON（dict）或 None（放行、不印）。
     Antigravity 的 PostToolUse 只收空 JSON {}、不能把文字注入給模型：照樣記下改過的 .py，ruff 的問題留到 Stop 再擋。"""
     env = os.environ if env is None else env
+    raw_data = data if isinstance(data, dict) else {}
     data, agy = normalize(data)
     if agy and data.get("hook_event_name") == "PostToolUse":
         tool, inp = data["tool_name"], data["tool_input"]
@@ -2026,6 +2029,16 @@ def handle(data: dict, runner=None, env=None):
                 record_tripwire("lint-relax", sid, agy, env)
                 return deny(f"這次修改在 {name} 一次新增 {n} 個 ignore／disable／skip 類項目，看起來是在關掉門禁規則。"
                             "請改程式碼讓檢查通過；使用者明確要放寬時，請他設 OMNIKIT_LINT_RELAX=allow。", agy)
+        if agy and data.get("transcript_path"):
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import anti_rot
+                recovery = anti_rot.probe_agy_pretool(raw_data, env=env)
+                if recovery:
+                    record_tripwire("agy-compaction-pretool", sid, True, env)
+                    return {"decision": "allow", "reason": recovery}
+            except Exception as exc:  # noqa: BLE001
+                record_hook_error("harness_hooks:pretool_antirot", exc, env)
         return {"decision": "allow"} if agy else None
 
     if event == "PostToolUse":
@@ -2048,8 +2061,10 @@ def handle(data: dict, runner=None, env=None):
     if event == "Stop":
         if data.get("stop_hook_active"):
             return {} if agy else None  # 已經擋過一次、agent 重新收尾了：放行，不無限迴圈
+        sid = data.get("session_id") or ""
+        ed_map = edited_files(sid, env)
         problems = []
-        for p, base in edited_files(data.get("session_id") or "", env).items():
+        for p, base in ed_map.items():
             if Path(p).is_file():
                 out = new_issues(run_ruff(p, runner), base)
                 if out:
@@ -2058,6 +2073,18 @@ def handle(data: dict, runner=None, env=None):
             text = "\n".join(problems)[:MAX_FEEDBACK]
             reason_msg = f"OmniKit 護欄：這段對話改過的 Python 檔還有 ruff 錯誤，修好再收尾（只擋這一次）：\n{text}"
             return {"decision": "continue" if agy else "block", "reason": reason_msg}
+        if sid and data.get("cwd") and (data.get("transcript_path") or ed_map):
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import anti_rot
+                guard_msg, rule_id = anti_rot.evaluate_stop_guards(
+                    raw_data, edited_py_files=list(ed_map.keys()), env=env
+                )
+                if guard_msg:
+                    record_tripwire(rule_id or "anti-rot-stop", sid, agy, env)
+                    return {"decision": "continue" if agy else "block", "reason": guard_msg}
+            except Exception as exc:  # noqa: BLE001
+                record_hook_error("harness_hooks:stop_antirot", exc, env)
         return {} if agy else None
     return None
 
@@ -2224,6 +2251,8 @@ def selftest() -> int:
        and one and "additionalContext" in one["hookSpecificOutput"])
 
     with tempfile.TemporaryDirectory() as tmp:
+        prev_state_dir = os.environ.pop("OMNIKIT_STATE_DIR", None)
+        prev_state = os.environ.get("OMNIKIT_STATE")
         os.environ["OMNIKIT_STATE"] = tmp
         try:
             py = Path(tmp) / "mod.py"
@@ -2288,9 +2317,16 @@ def selftest() -> int:
                handle({**stop, "session_id": "other"}, runner=fake_bad, env={}) is None
                and handle(stop, runner=fake_good, env={}) is None)
         finally:
-            os.environ.pop("OMNIKIT_STATE", None)
+            if prev_state is None:
+                os.environ.pop("OMNIKIT_STATE", None)
+            else:
+                os.environ["OMNIKIT_STATE"] = prev_state
+            if prev_state_dir is not None:
+                os.environ["OMNIKIT_STATE_DIR"] = prev_state_dir
 
     with tempfile.TemporaryDirectory() as tmp:
+        prev_state_dir = os.environ.pop("OMNIKIT_STATE_DIR", None)
+        prev_state = os.environ.get("OMNIKIT_STATE")
         os.environ["OMNIKIT_STATE"] = tmp
         try:
             py = Path(tmp) / "agy.py"
@@ -2320,7 +2356,12 @@ def selftest() -> int:
             ok("絆線計數：有 session_id 攔截時記錄規則代號（不含指令原文），無 session_id 或 OMNIKIT_TRIPWIRE_LOG=off 不記",
                len(hits) == 1 and hits[0]["rule"] == "git-bypass" and "--no-verify" not in hits_p.read_text("utf-8"))
         finally:
-            os.environ.pop("OMNIKIT_STATE", None)
+            if prev_state is None:
+                os.environ.pop("OMNIKIT_STATE", None)
+            else:
+                os.environ["OMNIKIT_STATE"] = prev_state
+            if prev_state_dir is not None:
+                os.environ["OMNIKIT_STATE_DIR"] = prev_state_dir
 
     ok("其他事件、壞輸入不印", handle({}) is None and handle({"hook_event_name": "SessionStart"}) is None
        and handle({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": "x"}) is None)
@@ -2375,9 +2416,9 @@ def selftest() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         iso = {**os.environ, "OMNIKIT_STATE_DIR": tmp}
         iso.pop("OMNIKIT_STATE", None)
-        r_on = subprocess.run([sys.executable, me], input=payload, capture_output=True, env=iso)
-        r_off = subprocess.run([sys.executable, me], input=payload, capture_output=True, env={**iso, "OMNIKIT_HARNESS": "off"})
-        r_bad = subprocess.run([sys.executable, me], input=b"{not json", capture_output=True, env=iso)
+        r_on = subprocess.run([sys.executable, me], input=payload, capture_output=True, env=iso, check=False)
+        r_off = subprocess.run([sys.executable, me], input=payload, capture_output=True, env={**iso, "OMNIKIT_HARNESS": "off"}, check=False)
+        r_bad = subprocess.run([sys.executable, me], input=b"{not json", capture_output=True, env=iso, check=False)
         ok("hook 進出：擋的時候印 permissionDecision deny、可關閉、壞輸入 exit 0 不印",
            r_on.returncode == 0 and b'"deny"' in r_on.stdout and r_off.stdout == b"" and r_bad.returncode == 0 and r_bad.stdout == b"")
         err_p = Path(tmp) / "harness" / HOOK_ERRORS_FILE

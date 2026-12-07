@@ -6,7 +6,7 @@
 # - 補丁（Patch）：補償當代模型或 harness 的能力缺陷。半衰期約 1–3 代模型（或上游修復），只將此類列於本檔追蹤，不在常駐規則內塞額外詮釋文字。
 
 schema_version: 1
-updated_at: '2026-11-26'
+updated_at: '2026-12-08'
 
 patches:
   - id: capability-verify-before-denial
@@ -73,3 +73,12 @@ patches:
     has_hook: null
     why: 上游 T3 AntigravityAdapterV2 寫死 15 分鐘無輸出逾時且偶發回合結束未收合（已移入查表檔，不佔每輪常駐）。
     retire_check: T3 升版改掉寫死的 promptInactivityTimeout 且連續 20 次 Antigravity 委派無卡住紀錄時移除。
+
+  - id: post-compaction-source-reverify
+    file: data/rules/baseline.md
+    section: 誠實回報（壓縮後原件必讀）
+    born_at: '2026-12-08'
+    born_era: claude-opus-5-5 / gemini-4-carbon / gpt-6.2-sol
+    has_hook: engine/scripts/anti_rot.py
+    why: 長對話歷經兩輪壓縮後摘要遺失實體對應與跨專案邊界，導致模型憑摘要把 A 策略張冠李戴為 B 策略並漏答前段清單。
+    retire_check: 三家 CLI 皆原生提供無損結構化壓縮鎖定且 CompAct-Bench 實體與承諾保留率 >= 98% 時檢討縮減常駐文字。

@@ -364,6 +364,17 @@ def main() -> int:
         msgs += discovery_alerts(entries)
         msgs += notice(entries)
         try:
+            import anti_rot
+            wl_msg = anti_rot.check_waterline_transition(
+                {**data, "session_id": sid},
+                agent="codex" if is_codex(entries) else "claude",
+                state_dir=sdir,
+            )
+            if wl_msg and not any("壓縮" in m for m in msgs):
+                msgs.append(wl_msg)
+        except Exception:  # noqa: BLE001, S110  水位提醒失敗不得阻斷 Stop hook
+            pass
+        try:
             import transcript_parser
             reply = transcript_parser.last_message(data)
             if reply and ("考慮" in reply or "considered" in reply.lower()):

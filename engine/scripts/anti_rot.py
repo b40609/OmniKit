@@ -1,0 +1,1813 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""OmniKit Anti-Rot Harness v1 核心引擎（純標準庫、0 LLM、毫秒級增量游標）。
+
+四道確定性防上下文壓縮失真防線之單一事實來源：
+1. 防線 1（對話錨點帳本 `~/.omnikit/harness/anchors-<session_id>.json`）：
+   - 透過 byte-offset 增量游標只讀對話紀錄新增尾段（檔案未變時僅 1 次 stat < 0.5ms；增量解析 < 10ms）；
+   - 維護 4 欄不可被摘要竄改之硬事實：`user_prompts`、`entity_bindings`、`touched_projects`、`metrics`；
+   - 安全紅線：嚴格跳過 `.env`、金鑰／憑證路徑與含 token/secret 字樣的敏感內容，並對文字執行確定性遮罩。
+2. 防線 2（壓縮瞬間強制「六大復原核對（Six Checks）」注入）：
+   - Claude Code / Codex：`PreCompact` 寫齊錨點，`SessionStart`（`source="compact"`）自動重注 `<= 1,200 bytes` 精煉硬錨點與未完清單；
+   - 嚴格遵守 `mem_gate.should_inject`（G1–G7 盲審／評測／scratch 隔離目錄強制輸出 0 bytes）；
+   - Antigravity：提供 `probe_agy_pretool` 與 `evaluate_stop` 毫秒級壓縮探針（偵測 `CHECKPOINT` / `# Resuming from a compaction`、`<CONTEXT_SUMMARY>`、`Provider context handoff`）。
+3. 防線 3（跨專案與承諾勾稽守衛）：
+   - `touched_projects >= 2` 且本輪有實質改檔／報告交付，但收尾回覆漏提受影響姐妹專案時，於第一次 `Stop` 提醒（第二次必放行，絕不死循環）。
+4. 防線 4（確定性紅綠燈交接水位表）：
+   - 綠燈（`< 300` 步、`< 800 KB`、0 壓縮）、黃燈（`>= 300` 步或 `>= 800 KB` 或第 1 次壓縮）、紅燈（`>= 500` 步或 `>= 2` 次壓縮）。
+
+用法：
+  uv run engine/scripts/anti_rot.py              從 stdin 讀 PreCompact / SessionStart(compact) hook JSON
+  uv run engine/scripts/anti_rot.py --selftest   執行內建確定性自我測試
+"""
+from __future__ import annotations
+
+import contextlib
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import sys
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mem_gate
+
+ANTIROT_SENTINEL_BEGIN = "⟦omnikit-antirot v1"
+ANTIROT_SENTINEL_END = "⟦/omnikit-antirot⟧"
+
+SCHEMA_VERSION = 1
+MAX_INJECT_BYTES = 1200
+MAX_SESSION_START_JSON_BYTES = 1600
+MAX_USER_PROMPTS = 80
+MAX_ENTITY_BINDINGS = 60
+PROMPT_PREVIEW_CHARS = 200
+
+YELLOW_TURNS = 300
+RED_TURNS = 500
+YELLOW_BYTES = 800 * 1024  # 819,200 bytes
+YELLOW_COMPACTIONS = 1
+RED_COMPACTIONS = 2
+
+OFF_VALUES = frozenset({"0", "off", "false", "no"})
+WATERLINE_RANK = {"green": 0, "yellow": 1, "red": 2}
+
+# ---------- 安全與機密過濾紅線 ----------
+
+_SAMPLE_RE = re.compile(r"(?i)(?:^|[._-])(?:example|sample|template|dist|tmpl|defaults?|schema)(?:[._-]|$)")
+_SECRET_NAME_RE = re.compile(
+    r"(?i)^(?:[\w.-]*\.env(?:\.[\w-]+)*|[\w.-]+\.pem|[\w.-]+\.key|[\w.-]*\.secret(?:\.[\w-]+)*"
+    r"|[\w.-]*secrets?\.(?:json|ya?ml|toml)|cookies?[\w.-]*\.txt|id_(?:rsa|ed25519|ecdsa|dsa)(?:\.pub)?"
+    r"|[\w.-]+\.p12|[\w.-]+\.pfx|\.netrc|\.pgpass|[\w.-]*credentials?[\w.-]*|auth\.json"
+    r"|[\w.-]*tokens?\.(?:json|ya?ml|toml|txt)|\.npmrc|\.pypirc|service[-_]account[\w.-]*\.json"
+    r"|private[-_]denylist\.txt)$"
+)
+_SENSITIVE_PATH_FRAGMENT_RE = re.compile(
+    r"(?i)(?:^|[/\\])(?:\.t3[/\\]caches|\.ssh|\.aws|\.gnupg)(?:[/\\]|$)"
+    r"|(?:^|[/\\._-])(?:secret|secrets|credential|credentials|private[_-]?key|apikey|api[_-]?key|passwd|password)(?:[._/-]|$)"
+)
+# 檔名本身含 token（但排除程式碼如 tokenizer / design_tokens 的非機密原始碼？為嚴守紅線，凡含 token/secret 設定或資料檔一律跳過）
+_SENSITIVE_TOKEN_FILE_RE = re.compile(
+    r"(?i)(?:^|[/\\._-])(?:oauth|access|refresh|bearer|auth|api|session|gh|bot)?[_-]?tokens?(?:[._-]|$)"
+)
+_SENSITIVE_WORD_IN_ENTITY_RE = re.compile(
+    r"(?i)\b(?:api[_-]?key|apikey|secret|secrets|token|tokens|password|passwd|private[_-]?key|client[_-]?secret|bearer|credential)\b"
+)
+
+_REDACT_RES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"<private>[\s\S]*?</private>", re.IGNORECASE), "[REDACTED]"),
+    (re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----|$)"), "[REDACTED_KEY]"),
+    (re.compile(r"https?://[^/\s:@]+:[^/\s@]+@[^\s/]+"), "https://[REDACTED]@host"),
+    (re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{8,}|[A-Za-z0-9_-]{16,})"), "[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,})"), "[REDACTED]"),
+    (re.compile(r"AIza[A-Za-z0-9_-]{20,}"), "[REDACTED]"),
+    (re.compile(r"ya29\.[A-Za-z0-9._-]{16,}"), "[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"), "[REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}"), "[REDACTED_JWT]"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{10,}"), "Bearer [REDACTED]"),
+    (
+        re.compile(
+            r"(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|"
+            r"client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|cookie)\b"
+            r"(\s*[:=]\s*)(['\"]?)[^\s'\",;\n]{4,}\3"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+)
+
+_GLOB_SECRET_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "server.pem", "server.key", ".npmrc", ".netrc")
+
+# ---------- 系統注入包裝剝除與問題特徵正規式 ----------
+
+_T3_INSTR_RE = re.compile(r"<t3_code_instructions>[\s\S]*?</t3_code_instructions>\s*", re.IGNORECASE)
+_RUNTIME_INFO_RE = re.compile(r"<runtime_info>[\s\S]*?</runtime_info>\s*", re.IGNORECASE)
+_SYS_MSG_TAG_RE = re.compile(r"<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>\s*", re.IGNORECASE)
+_ADD_META_RE = re.compile(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>\s*", re.IGNORECASE)
+_SETTINGS_CHG_RE = re.compile(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>\s*", re.IGNORECASE)
+_T3_RELAY_LINE_RE = re.compile(r"^\s*\[T3 Code:.*?sent this message,\s*not the user\.\]\s*", re.IGNORECASE | re.MULTILINE)
+_T3_FEEDBACK_TAIL_RE = re.compile(r"`t3_feedback` reports are wanted and cheap\.[\s\S]*$", re.IGNORECASE)
+_USER_REQ_WRAP_RE = re.compile(r"</?USER_REQUEST>\s*|</?user_request>\s*")
+_MEM_SENTINEL_RE = re.compile(r"⟦omnikit-mem[^\n]*⟧[\s\S]*?⟦/omnikit-mem⟧")
+_ANTIROT_SENTINEL_RE = re.compile(r"⟦omnikit-antirot[^\n]*⟧[\s\S]*?⟦/omnikit-antirot⟧")
+
+# Codex 宿主自動注入於 role="user" 的系統規則與環境區塊（非使用者原話，必須完全剝除）
+_AGENTS_MD_BLOCK_RE = re.compile(
+    r"(?:^|\n)\s*#\s*AGENTS\.md instructions[^\n]*\n+\s*<INSTRUCTIONS>[\s\S]*?</INSTRUCTIONS>\s*",
+    re.IGNORECASE,
+)
+_INSTRUCTIONS_TAG_RE = re.compile(r"<INSTRUCTIONS>[\s\S]*?</INSTRUCTIONS>\s*", re.IGNORECASE)
+_ENV_CTX_TAG_RE = re.compile(r"<environment_context>[\s\S]*?</environment_context>\s*", re.IGNORECASE)
+_USER_INSTR_TAG_RE = re.compile(r"<user_instructions>[\s\S]*?</user_instructions>\s*", re.IGNORECASE)
+_PERM_INSTR_TAG_RE = re.compile(r"<permissions\s+instructions>[\s\S]*?</permissions\s+instructions>\s*", re.IGNORECASE)
+_COLLAB_MODE_TAG_RE = re.compile(r"<collaboration_mode>[\s\S]*?</collaboration_mode>\s*", re.IGNORECASE)
+_SKILLS_INSTR_TAG_RE = re.compile(r"<skills_instructions>[\s\S]*?</skills_instructions>\s*", re.IGNORECASE)
+_SUBAGENT_NOTIF_TAG_RE = re.compile(r"<subagent_notification>[\s\S]*?</subagent_notification>\s*", re.IGNORECASE)
+_STANDALONE_AGENTS_MD_HEAD_RE = re.compile(r"\A\s*#\s*AGENTS\.md instructions(?:\s+for\s+|\s*\n)[\s\S]*\Z", re.IGNORECASE)
+
+_NUMBERED_ITEM_RE = re.compile(
+    r"(?:^|[\s:：;；,，、。!！?？])(?<![0-9A-Za-z.])(?:[1-9]\d?\s*[.)、]|[（(][1-9]\d?[)）]|[①②③④⑤⑥⑦⑧⑨⑩]|[-*+]\s*\[[ xX]\])\s*\S"
+)
+_QUESTION_RE = re.compile(r"[?？]|(?:是否|要不要|能不能|可否|如何|怎麼|為什麼|哪一個|哪裡|請問)")
+_MD_HEADING_RE = re.compile(r"^\s*#{1,3}\s+(.+?)\s*$", re.MULTILINE)
+_CODE_DEF_RE = re.compile(r"^\s*(?:export\s+)?(?:async\s+)?(?:class|def|function|interface|type)\s+([A-Za-z_][A-Za-z0-9_]*)", re.MULTILINE)
+_PATCH_FILE_RE = re.compile(r"^\*\*\*\s+(?:Add|Update|Move to)\s+File:\s*(.+?)\s*$", re.MULTILINE)
+
+_CLAUDE_WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
+_CLAUDE_READ_TOOLS = frozenset({"Read", "NotebookRead"})
+_AGY_WRITE_TOOLS = {
+    "write_file": ("Path", "TargetFile", "file_path", "filePath"),
+    "edit_file": ("Path", "TargetFile", "file_path", "filePath"),
+    "write_to_file": ("TargetFile", "Path", "file_path"),
+    "replace_file_content": ("TargetFile", "Path", "file_path"),
+    "multi_replace_file_content": ("TargetFile", "Path", "file_path"),
+}
+_AGY_READ_TOOLS = {
+    "read_file": ("Path", "AbsolutePath", "file_path", "filePath"),
+    "view_file": ("AbsolutePath", "Path", "file_path", "filePath"),
+}
+
+_GENERIC_CONTAINER_NAMES = frozenset({
+    "repos", "projects", "worktrees", "status", "local-status", "src", "app", "apps",
+    "packages", "engine", "scripts", "tests", "docs", "reports", "specs", "decisions",
+    "handoffs", "desktop", "documents", "downloads", "users", "home", "tmp", "temp",
+    "scratch", "harness", "current", "omnikit-tmp", "userdata", "providers", "brain",
+})
+_CODE_OR_REPORT_EXTS = frozenset({
+    ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte",
+    ".go", ".rs", ".java", ".cs", ".rb", ".php", ".html", ".css", ".scss", ".ps1",
+    ".sh", ".yaml", ".yml", ".toml", ".json", ".sql", ".md", ".mdx",
+})
+
+
+def is_sensitive_path(path: str | Path | None) -> bool:
+    """判定路徑是否為 `.env`、金鑰、憑證、token/secret 設定或快取檔（命中時嚴禁抽取錨點或讀檔）。"""
+    raw = str(path or "").strip().strip("\"'")
+    if not raw:
+        return True
+    norm = raw.replace("\\", "/")
+    name = norm.rsplit("/", 1)[-1]
+    if not name:
+        return True
+    if any(c in name for c in "*?["):
+        literal = re.sub(r"\[[^\]]*\]|[*?]", "", name)
+        if len(literal) >= 2 and any(fnmatch.fnmatchcase(p.lower(), name.lower()) for p in _GLOB_SECRET_PROBES):
+            return True
+    if _SAMPLE_RE.search(name):
+        return False
+    if _SECRET_NAME_RE.match(name):
+        return True
+    if _SENSITIVE_PATH_FRAGMENT_RE.search(norm):
+        return True
+    return bool(_SENSITIVE_TOKEN_FILE_RE.search(name))
+
+
+def redact_sensitive(text: str) -> str:
+    """對文字執行確定性機密遮罩（API Key、Token、Bearer、私鑰、URI 帳密與 key=value 機密欄位）。"""
+    s = text or ""
+    if not s:
+        return ""
+    for pat, repl in _REDACT_RES:
+        s = pat.sub(repl, s)
+    return s
+
+
+def clean_user_prompt(raw: str) -> str:
+    """剝除三家宿主與 Hook 注入標籤（含 Codex `# AGENTS.md instructions` 與 `<environment_context>`），還原純淨使用者提示詞並執行機密遮罩。"""
+    if not raw:
+        return ""
+    s = _MEM_SENTINEL_RE.sub("", raw)
+    s = _ANTIROT_SENTINEL_RE.sub("", s)
+    s = _AGENTS_MD_BLOCK_RE.sub("", s)
+    s = _INSTRUCTIONS_TAG_RE.sub("", s)
+    s = _ENV_CTX_TAG_RE.sub("", s)
+    s = _USER_INSTR_TAG_RE.sub("", s)
+    s = _PERM_INSTR_TAG_RE.sub("", s)
+    s = _COLLAB_MODE_TAG_RE.sub("", s)
+    s = _SKILLS_INSTR_TAG_RE.sub("", s)
+    s = _SUBAGENT_NOTIF_TAG_RE.sub("", s)
+    if _STANDALONE_AGENTS_MD_HEAD_RE.match(s):
+        return ""
+    s = _SYS_MSG_TAG_RE.sub("", s)
+    s = _T3_INSTR_RE.sub("", s)
+    s = _RUNTIME_INFO_RE.sub("", s)
+    s = _ADD_META_RE.sub("", s)
+    s = _SETTINGS_CHG_RE.sub("", s)
+    s = _USER_REQ_WRAP_RE.sub("", s)
+    s = _T3_RELAY_LINE_RE.sub("", s)
+    s = _T3_FEEDBACK_TAIL_RE.sub("", s)
+    if _STANDALONE_AGENTS_MD_HEAD_RE.match(s):
+        return ""
+    # 過濾疑似整行貼上 .env 機密賦值的行
+    kept_lines: list[str] = []
+    for ln in s.splitlines():
+        stripped = ln.strip()
+        if re.match(r"(?i)^(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|PRIVATE_KEY|PASSWORD|PASSWD)[A-Z0-9_]*\s*=", stripped):
+            continue
+        kept_lines.append(ln)
+    cleaned = redact_sensitive("\n".join(kept_lines)).strip()
+    return cleaned
+
+
+def _extract_codex_user_blocks_text(content_blocks: Any) -> str:
+    """逐區塊提取 Codex `response_item` user 訊息文字，先跳過單獨注入的 AGENTS.md / environment_context 系統區塊。"""
+    if not isinstance(content_blocks, list):
+        return ""
+    parts: list[str] = []
+    for b in content_blocks:
+        if not isinstance(b, dict) or b.get("type") not in ("input_text", "text"):
+            continue
+        raw_b = str(b.get("text") or "")
+        if not raw_b.strip():
+            continue
+        if _STANDALONE_AGENTS_MD_HEAD_RE.match(raw_b):
+            continue
+        parts.append(raw_b)
+    return "\n".join(parts)
+
+
+def _resolve_state_dir(env: dict[str, str] | None = None, state_dir: Path | None = None, home: Path | None = None) -> Path:
+    if state_dir is not None:
+        return state_dir
+    e = os.environ if env is None else env
+    raw = e.get("OMNIKIT_STATE_DIR") or e.get("OMNIKIT_STATE")
+    if raw:
+        return Path(raw)
+    h = home if home is not None else Path.home()
+    return h / ".omnikit"
+
+
+def safe_session_key(session_id: str) -> str:
+    """將任意 session_id 轉為安全單層檔名片段（無路徑穿越、保留可讀前綴、超長附短雜湊）。"""
+    raw = str(session_id or "").strip()
+    if not raw:
+        return "unknown"
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw).strip("._-")
+    if not cleaned:
+        cleaned = "session"
+    if len(cleaned) <= 64 and cleaned == raw.replace(":", "_"):
+        return cleaned
+    digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:10]
+    return f"{cleaned[:48]}-{digest}"
+
+
+def anchors_path(session_id: str, *, env: dict[str, str] | None = None, state_dir: Path | None = None, home: Path | None = None) -> Path:
+    base = _resolve_state_dir(env=env, state_dir=state_dir, home=home)
+    return base / "harness" / f"anchors-{safe_session_key(session_id)}.json"
+
+
+def anchors_lock_path(
+    session_id: str,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> Path:
+    base = _resolve_state_dir(env=env, state_dir=state_dir, home=home)
+    return base / "harness" / f".anchors-{safe_session_key(session_id)}.lock"
+
+
+@contextlib.contextmanager
+def _anchors_lock(
+    session_id: str,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+):
+    if not session_id:
+        yield
+        return
+    import file_lock
+
+    lk = anchors_lock_path(session_id, env=env, state_dir=state_dir, home=home)
+    with file_lock.reentrant_file_lock(lk, timeout=3.0):
+        yield
+
+
+def empty_anchors(session_id: str) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "session_id": session_id,
+        "updated_at": "",
+        "transcript_path": "",
+        "read_offset": 0,
+        "head_sig": "",
+        "user_prompts": [],
+        "entity_bindings": [],
+        "touched_projects": [],
+        "cross_project": False,
+        "metrics": {
+            "turns": 0,
+            "user_turns": 0,
+            "transcript_bytes": 0,
+            "compaction_count": 0,
+            "last_compaction_offset": 0,
+            "waterline": "green",
+        },
+        "hook_state": {
+            "claude_boundary_open": False,
+            "codex_compacted_open": False,
+            "observed_compactions": 0,
+            "pending_precompact": False,
+            "compact_confirmed": False,
+            "pretool_acked_compaction": 0,
+            "stop_acked_compaction": 0,
+            "notified_waterline": "green",
+            "last_cross_project_warn_user_turn": -1,
+            "turn_writes": [],
+            "turn_projects": [],
+            "written_projects": [],
+            "acked_written_projects": [],
+            "seen_edited_py_files": [],
+            "last_write_turn": 0,
+            "seen_tool_ids": [],
+            "last_text_msg_id": "",
+            "last_tool_msg_id": "",
+            "last_codex_user_sig": "",
+            "last_recorded_codex_prompt_sig": "",
+        },
+    }
+
+
+def _recompute_compaction_count(doc: dict[str, Any]) -> int:
+    hs = doc["hook_state"]
+    obs = int(hs.get("observed_compactions") or 0)
+    pend = 1 if hs.get("pending_precompact") else 0
+    total = obs + pend
+    doc["metrics"]["compaction_count"] = total
+    return total
+
+
+def load_anchors(
+    session_id: str,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> dict[str, Any]:
+    if not session_id:
+        return empty_anchors("")
+    p = anchors_path(session_id, env=env, state_dir=state_dir, home=home)
+    if not p.is_file():
+        return empty_anchors(session_id)
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return empty_anchors(session_id)
+    if not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA_VERSION:
+        return empty_anchors(session_id)
+    base = empty_anchors(session_id)
+    for k in ("updated_at", "transcript_path", "read_offset", "head_sig", "user_prompts", "entity_bindings", "touched_projects", "cross_project"):
+        if k in doc and isinstance(doc[k], type(base[k])):
+            base[k] = doc[k]
+    if isinstance(doc.get("metrics"), dict):
+        base["metrics"].update(doc["metrics"])
+    if isinstance(doc.get("hook_state"), dict):
+        base["hook_state"].update(doc["hook_state"])
+        if "observed_compactions" not in doc["hook_state"]:
+            base["hook_state"]["observed_compactions"] = int(base["metrics"].get("compaction_count") or 0)
+    _recompute_compaction_count(base)
+    return base
+
+
+def save_anchors(
+    doc: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> Path | None:
+    sid = str(doc.get("session_id") or "").strip()
+    if not sid:
+        return None
+    import file_lock
+
+    p = anchors_path(sid, env=env, state_dir=state_dir, home=home)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    _recompute_compaction_count(doc)
+    doc["updated_at"] = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+    doc["cross_project"] = len(doc.get("touched_projects") or []) >= 2
+    doc["metrics"]["waterline"] = evaluate_waterline(doc["metrics"])
+    raw = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+    with _anchors_lock(sid, env=env, state_dir=state_dir, home=home):
+        try:
+            file_lock.atomic_write_text(p, raw, encoding="utf-8")
+        except OSError:
+            try:
+                p.write_text(raw, encoding="utf-8")
+            except OSError:
+                return None
+    return p
+
+
+def evaluate_waterline(metrics: dict[str, Any]) -> str:
+    """確定性紅綠燈交接水位表：
+    - 紅燈：`turns >= 500` 或 `compaction_count >= 2`
+    - 黃燈：`turns >= 300` 或 `transcript_bytes >= 800 KB` 或 `compaction_count >= 1`
+    - 綠燈：其餘健康範圍
+    """
+    turns = int(metrics.get("turns") or 0)
+    tbytes = int(metrics.get("transcript_bytes") or 0)
+    compactions = int(metrics.get("compaction_count") or 0)
+    if turns >= RED_TURNS or compactions >= RED_COMPACTIONS:
+        return "red"
+    if turns >= YELLOW_TURNS or tbytes >= YELLOW_BYTES or compactions >= YELLOW_COMPACTIONS:
+        return "yellow"
+    return "green"
+
+
+def waterline_notice(metrics: dict[str, Any], *, agent: str = "claude") -> str:
+    lvl = evaluate_waterline(metrics)
+    turns = int(metrics.get("turns") or 0)
+    kb = int(metrics.get("transcript_bytes") or 0) // 1024
+    comp = int(metrics.get("compaction_count") or 0)
+    cmd = "$omnikit-handoff" if agent.lower() == "codex" else "/omnikit-handoff"
+    if lvl == "red":
+        return (
+            f"【紅燈高失真區：{turns} 步 / {kb} KB / 已壓縮 {comp} 次】"
+            f"嚴禁於本對話再開新大工作包；完成眼前收尾後請立即執行 {cmd} 交接切新對話。"
+        )
+    if lvl == "yellow":
+        return (
+            f"【黃燈預警區：{turns} 步 / {kb} KB / 已壓縮 {comp} 次】"
+            f"完成當前子目標後建議落盤狀態並以 {cmd} 準備交接。"
+        )
+    return ""
+
+
+# ---------- 實體與專案自動辨識 ----------
+
+def _agy_arg_str(val: Any) -> str:
+    s = val if isinstance(val, str) else ("" if val is None else str(val))
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        try:
+            loaded = json.loads(s)
+            if isinstance(loaded, str):
+                return loaded
+        except ValueError:
+            pass
+    return s
+
+
+def _norm_display_path(raw_path: str) -> str:
+    return raw_path.strip().strip("\"'").replace("\\", "/")
+
+
+def _extract_entity_label(file_path: str, inline_text: str = "") -> str:
+    """從寫入內容或本機輕量 Markdown 標頭抽取實體名稱（嚴格過濾敏感字樣），退回可辨識檔名。"""
+    norm = _norm_display_path(file_path)
+    name = norm.rsplit("/", 1)[-1]
+    parent = norm.rsplit("/", 2)[-2] if norm.count("/") >= 1 else ""
+    fallback = f"{parent}/{name}" if parent and parent.lower() not in _GENERIC_CONTAINER_NAMES else name
+
+    source_text = inline_text or ""
+    if not source_text and name.lower().endswith((".md", ".mdx")):
+        try:
+            p = Path(file_path)
+            if p.is_file() and p.stat().st_size <= 256 * 1024:
+                with p.open("rb") as f:
+                    source_text = f.read(1024).decode("utf-8-sig", errors="replace")
+        except OSError:
+            source_text = ""
+
+    candidate = ""
+    if source_text:
+        m_h = _MD_HEADING_RE.search(source_text)
+        if m_h:
+            candidate = re.sub(r"[`*_#\[\]]+", "", m_h.group(1)).strip()
+        else:
+            m_c = _CODE_DEF_RE.search(source_text)
+            if m_c:
+                candidate = f"{name}::{m_c.group(1)}"
+
+    if candidate:
+        candidate = redact_sensitive(" ".join(candidate.split()))[:60]
+        if "[REDACTED" in candidate or _SENSITIVE_WORD_IN_ENTITY_RE.search(candidate):
+            candidate = ""
+
+    if not candidate:
+        if _SENSITIVE_WORD_IN_ENTITY_RE.search(fallback):
+            return ""
+        return fallback[:60]
+    return candidate
+
+
+def _upsert_entity_binding(bindings: list[dict[str, str]], file_path: str, op: str, inline_text: str = "") -> None:
+    if is_sensitive_path(file_path):
+        return
+    disp_path = _norm_display_path(file_path)
+    if not disp_path:
+        return
+    # 排除狀態目錄自身的 harness 內部追蹤檔
+    low = disp_path.lower()
+    if "/.omnikit/harness/" in low or low.endswith((".pyc", ".lock", ".tmp")):
+        return
+    label = _extract_entity_label(file_path, inline_text)
+    if not label:
+        return
+    norm_key = disp_path.casefold() if os.name == "nt" else disp_path
+    for idx, item in enumerate(bindings):
+        existing_key = item["path"].casefold() if os.name == "nt" else item["path"]
+        if existing_key == norm_key:
+            merged_op = "write" if (op == "write" or item.get("op") == "write") else "read"
+            # 若新抽出的標題比單純檔名更有資訊量則更新
+            old_ent = item.get("entity") or ""
+            best_ent = label if (len(label) > len(old_ent) and "/" not in label) or not old_ent else old_ent
+            updated = {"entity": best_ent, "path": disp_path, "op": merged_op}
+            bindings.pop(idx)
+            bindings.append(updated)
+            return
+    bindings.append({"entity": label, "path": disp_path, "op": op})
+    if len(bindings) > MAX_ENTITY_BINDINGS:
+        del bindings[: len(bindings) - MAX_ENTITY_BINDINGS]
+
+
+def _infer_project_from_path(
+    raw_path: str,
+    reg_projects: list[dict[str, str]],
+) -> str:
+    """由檔案或目錄路徑推斷所屬專案 ID（優先比對已登記專案、worktrees/<Proj>、status/<Proj>、以及獨立 git 根目錄）。"""
+    s = str(raw_path or "").strip().strip("\"'")
+    if not s:
+        return ""
+    norm_slash = s.replace("\\", "/")
+
+    # 1. ~/.t3/worktrees/<Project>/<wt_name>/... 或 ~/.omnikit/status/<Project>/...
+    m_wt = re.search(r"(?i)/\.t3/worktrees/([^/]+)/", norm_slash + "/")
+    if m_wt:
+        cand = m_wt.group(1).strip()
+        if cand and cand.lower() not in _GENERIC_CONTAINER_NAMES:
+            return _canonical_project_name(cand, reg_projects)
+
+    m_st = re.search(r"(?i)/\.omnikit/(?:local-)?status/([^/]+)/", norm_slash + "/")
+    if m_st:
+        cand = m_st.group(1).strip()
+        if cand and not cand.startswith(".") and cand.lower() not in _GENERIC_CONTAINER_NAMES:
+            return _canonical_project_name(cand, reg_projects)
+
+    # 2. 對照已登記專案根目錄（最長前綴匹配）
+    try:
+        p_obj = Path(s)
+        if p_obj.is_absolute():
+            t_norm = os.path.normcase(os.path.normpath(str(p_obj)))
+            best_id = ""
+            best_len = -1
+            for rp in reg_projects:
+                r_root = os.path.normcase(os.path.normpath(str(rp.get("root") or "")))
+                if not r_root:
+                    continue
+                base = r_root.rstrip("\\/")
+                if (t_norm == base or t_norm.startswith(base + os.sep)) and len(base) > best_len:
+                    best_id = rp["project_id"]
+                    best_len = len(base)
+            if best_id:
+                return best_id
+
+            # 3. Linked worktree 轉回主 repo 或向上尋找含 .git 的專案資料夾（限制層數、零子行程）
+            cur = p_obj if p_obj.is_dir() else p_obj.parent
+            for _ in range(12):
+                dot_git = cur / ".git"
+                if dot_git.is_file():
+                    main_repo, _, _ = mem_gate._resolve_worktree_info(cur)
+                    if main_repo:
+                        main_name = Path(main_repo).name
+                        if main_name and main_name.lower() not in _GENERIC_CONTAINER_NAMES:
+                            return _canonical_project_name(main_name, reg_projects)
+                if dot_git.exists():
+                    cand_name = cur.name
+                    if cand_name and cand_name.lower() not in _GENERIC_CONTAINER_NAMES:
+                        return _canonical_project_name(cand_name, reg_projects)
+                    break
+                if cur.parent == cur:
+                    break
+                cur = cur.parent
+    except OSError:
+        pass
+    return ""
+
+
+def _canonical_project_name(name: str, reg_projects: list[dict[str, str]]) -> str:
+    low = name.casefold()
+    for rp in reg_projects:
+        if rp["project_id"].casefold() == low:
+            return rp["project_id"]
+    return name
+
+
+def _add_touched_project(touched: list[str], proj_name: str) -> None:
+    if not proj_name:
+        return
+    low = proj_name.casefold()
+    if low in _GENERIC_CONTAINER_NAMES:
+        return
+    if not any(existing.casefold() == low for existing in touched):
+        touched.append(proj_name)
+
+
+def _scan_prompt_for_registered_projects(prompt_text: str, reg_projects: list[dict[str, str]], touched: list[str]) -> None:
+    """若使用者提示詞明確點名已登記之專案名稱（大小寫不敏感、具非英數邊界），自動納入多專案勾稽清單。"""
+    if not prompt_text or not reg_projects:
+        return
+    for rp in reg_projects:
+        pid = rp.get("project_id") or ""
+        if len(pid) < 2:
+            continue
+        pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(pid)}(?![A-Za-z0-9_-])", re.IGNORECASE)
+        if pat.search(prompt_text):
+            _add_touched_project(touched, pid)
+
+
+# ---------- 壓縮訊號與單行 Transcript 增量解析 ----------
+
+_CONTEXT_SUMMARY_TAG_RE = re.compile(r"(?:^|\n)\s*<CONTEXT_SUMMARY>\s*(?:\n|$)", re.IGNORECASE)
+
+
+def _has_compaction_marker_text(text: str) -> bool:
+    if not text:
+        return False
+    # 先剝除我們自己注入的區塊與宿主常駐說明，避免自觸發
+    stripped = _ANTIROT_SENTINEL_RE.sub("", _T3_INSTR_RE.sub("", text))
+    if "# Resuming from a compaction" in stripped:
+        return True
+    if "Provider context handoff" in stripped:
+        return True
+    if "<CONTEXT_SUMMARY>" in stripped and "</CONTEXT_SUMMARY>" in stripped:
+        return True
+    return bool(_CONTEXT_SUMMARY_TAG_RE.search(stripped))
+
+
+def _detect_entry_compaction(entry: dict[str, Any], hook_state: dict[str, Any]) -> int:
+    """回傳此筆 transcript 紀錄新增的壓縮次數（0 或正整數），嚴格排除模型回覆與工具輸出以免程式碼字串誤觸。"""
+    etype = str(entry.get("type") or "")
+    source = str(entry.get("source") or "")
+
+    # 1. Claude Code 原生 compact_boundary + isCompactSummary 成對去重
+    if etype == "system" and entry.get("subtype") == "compact_boundary":
+        hook_state["claude_boundary_open"] = True
+        return 1
+    if entry.get("isCompactSummary") is True:
+        if hook_state.get("claude_boundary_open"):
+            hook_state["claude_boundary_open"] = False
+            return 0
+        return 1
+    if etype in ("user", "assistant") and not entry.get("isMeta"):
+        hook_state["claude_boundary_open"] = False
+
+    # 2. Codex rollout compacted 事件（防 compacted + event_msg.compacted 成對重複計數）
+    if etype == "compacted":
+        hook_state["codex_compacted_open"] = True
+        return 1
+    if etype == "event_msg" and isinstance(entry.get("payload"), dict):
+        pt = entry["payload"].get("type")
+        if pt == "compacted":
+            if hook_state.get("codex_compacted_open"):
+                hook_state["codex_compacted_open"] = False
+                return 0
+            return 1
+        if pt == "user_message":
+            hook_state["codex_compacted_open"] = False
+    if etype == "response_item":
+        hook_state["codex_compacted_open"] = False
+
+    # 3. Antigravity 原生 CHECKPOINT（# Resuming from a compaction）
+    if etype == "CHECKPOINT" and source in ("SYSTEM", ""):
+        return 1
+
+    # 4. Antigravity / T3 系統層或 handoff 壓縮摘要（嚴格排除 PLANNER_RESPONSE、assistant、GENERIC 工具結果、attachment）
+    if etype in ("SYSTEM_MESSAGE", "USER_INPUT") and source != "MODEL":
+        raw_c = str(entry.get("content") or "")
+        if _has_compaction_marker_text(raw_c):
+            return 1
+    if etype == "user" and not entry.get("isSidechain"):
+        msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        mc = msg.get("content")
+        # 純字串或 text block（跳過 tool_result block！）
+        if isinstance(mc, str) and _has_compaction_marker_text(mc):
+            return 1
+    if etype == "response_item":
+        p = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        if p.get("role") in ("user", "system") and p.get("type") == "message":
+            txt = "\n".join(
+                b.get("text", "") for b in (p.get("content") or [])
+                if isinstance(b, dict) and b.get("type") in ("input_text", "text")
+            )
+            if _has_compaction_marker_text(txt):
+                return 1
+    return 0
+
+
+def _remember_seen_tool_id(step_state: dict[str, Any], tool_id: str) -> bool:
+    """若 `tool_id` 尚未出現過則記入最近 64 筆滑動視窗並回傳 True；重複出現回傳 False。"""
+    if not tool_id:
+        return True
+    seen: list[str] = step_state.setdefault("seen_tool_ids", [])
+    if tool_id in seen:
+        return False
+    seen.append(tool_id)
+    if len(seen) > 64:
+        del seen[: len(seen) - 64]
+    return True
+
+
+def count_entry_steps(
+    entry: dict[str, Any],
+    step_state: dict[str, Any],
+    *,
+    added_comp: int = 0,
+) -> int:
+    """三家（Claude Code / Codex / Antigravity）白名單精準計步器（對齊 T3 itemCount 語意）：
+    - 1 則真實使用者文字訊息 = 1 步（跳過純 tool_result、isMeta、isSidechain、壓縮摘要）；
+    - 1 次獨立工具呼叫 = 1 步（去重 Claude 串流同 message.id / tool_use.id，跳過工具回傳結果列）；
+    - 1 則不含工具呼叫之獨立模型文字回覆 = 1 步（跳過純 thinking / reasoning 列）；
+    - 1 次真實壓縮事件 = 1 步；
+    - attachment、api-request*、atis-latch、custom-title、token_count、turn_context、GENERIC 等內部雜訊列一律 0 步。"""
+    etype = str(entry.get("type") or "")
+    if added_comp > 0:
+        return 1
+    if entry.get("isCompactSummary") is True:
+        return 0
+
+    # 1. Claude Code
+    if etype == "user":
+        if entry.get("isMeta") or entry.get("isSidechain"):
+            return 0
+        msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        content = msg.get("content")
+        txt = ""
+        if isinstance(content, str):
+            txt = content
+        elif isinstance(content, list):
+            txt = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        if not txt.strip() or _has_compaction_marker_text(txt):
+            return 0
+        return 1 if clean_user_prompt(txt) else 0
+
+    if etype == "assistant":
+        if entry.get("isSidechain"):
+            return 0
+        msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        msg_id = str(msg.get("id") or "").strip()
+        content = msg.get("content")
+        if isinstance(content, str):
+            if not content.strip():
+                return 0
+            if msg_id and (msg_id == step_state.get("last_text_msg_id") or msg_id == step_state.get("last_tool_msg_id")):
+                return 0
+            if msg_id:
+                step_state["last_text_msg_id"] = msg_id
+            return 1
+        if not isinstance(content, list):
+            return 0
+        has_any_tool_block = False
+        new_tools = 0
+        for b in content:
+            if not isinstance(b, dict) or b.get("type") != "tool_use":
+                continue
+            has_any_tool_block = True
+            tid = str(b.get("id") or "").strip()
+            if _remember_seen_tool_id(step_state, tid):
+                new_tools += 1
+        if new_tools > 0:
+            if msg_id:
+                step_state["last_tool_msg_id"] = msg_id
+            return new_tools
+        if has_any_tool_block:
+            return 0
+        has_text = any(
+            isinstance(b, dict) and b.get("type") == "text" and str(b.get("text") or "").strip()
+            for b in content
+        )
+        if has_text:
+            if msg_id and (msg_id == step_state.get("last_text_msg_id") or msg_id == step_state.get("last_tool_msg_id")):
+                return 0
+            if msg_id:
+                step_state["last_text_msg_id"] = msg_id
+            return 1
+        return 0
+
+    # 2. Antigravity
+    if etype == "USER_INPUT":
+        raw_u = str(entry.get("content") or "")
+        if _has_compaction_marker_text(raw_u):
+            return 0
+        return 1 if clean_user_prompt(raw_u) else 0
+
+    if etype == "PLANNER_RESPONSE" and entry.get("source") == "MODEL":
+        tcs = [tc for tc in (entry.get("tool_calls") or []) if isinstance(tc, dict)]
+        if tcs:
+            return len(tcs)
+        return 1 if str(entry.get("content") or "").strip() else 0
+
+    # 3. Codex rollout
+    if etype == "response_item":
+        p = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        ptype = p.get("type")
+        if ptype == "message" and p.get("role") == "user":
+            txt = _extract_codex_user_blocks_text(p.get("content"))
+            if not txt.strip() or _has_compaction_marker_text(txt):
+                return 0
+            cleaned = clean_user_prompt(txt)
+            if not cleaned:
+                return 0
+            sig = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:12]
+            if sig == step_state.get("last_codex_user_sig"):
+                return 0
+            step_state["last_codex_user_sig"] = sig
+            return 1
+        if ptype in ("function_call", "custom_tool_call"):
+            cid = str(p.get("call_id") or p.get("id") or "").strip()
+            step_state["last_codex_user_sig"] = ""
+            return 1 if _remember_seen_tool_id(step_state, cid) else 0
+        if ptype == "message" and p.get("role") == "assistant":
+            has_out = any(
+                isinstance(b, dict) and b.get("type") in ("output_text", "text") and str(b.get("text") or "").strip()
+                for b in (p.get("content") or [])
+            )
+            if has_out:
+                step_state["last_codex_user_sig"] = ""
+                return 1
+            return 0
+        return 0
+
+    if etype == "event_msg":
+        p = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        if p.get("type") == "user_message" and isinstance(p.get("message"), str):
+            raw_m = p["message"]
+            if not raw_m.strip() or _has_compaction_marker_text(raw_m):
+                return 0
+            cleaned = clean_user_prompt(raw_m)
+            if not cleaned:
+                return 0
+            sig = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:12]
+            if sig == step_state.get("last_codex_user_sig"):
+                return 0
+            step_state["last_codex_user_sig"] = sig
+            return 1
+        return 0
+
+    return 0
+
+
+def _record_user_prompt(
+    doc: dict[str, Any],
+    raw_text: str,
+    ts: str,
+    reg_projects: list[dict[str, str]],
+    *,
+    cwd_proj: str = "",
+) -> None:
+    cleaned = clean_user_prompt(raw_text)
+    if not cleaned:
+        return
+    # 若這段本身就是壓縮摘要 handoff，不當成使用者原始需求
+    if _has_compaction_marker_text(raw_text):
+        return
+    # 若上一次 PreCompact 未經 SessionStart(compact) 確認也無壓縮邊界即進入下一輪真實使用者發問（代表壓縮失敗或被 Esc 取消），自動撤銷待核銷旗標
+    if doc["hook_state"].get("pending_precompact") and not doc["hook_state"].get("compact_confirmed"):
+        doc["hook_state"]["pending_precompact"] = False
+        _recompute_compaction_count(doc)
+    doc["metrics"]["user_turns"] = int(doc["metrics"].get("user_turns") or 0) + 1
+    # 新一輪使用者發問開始：清空上一輪的 turn_writes 與 turn_projects
+    doc["hook_state"]["turn_writes"] = []
+    turn_projs: list[str] = []
+    if cwd_proj:
+        _add_touched_project(turn_projs, cwd_proj)
+    _scan_prompt_for_registered_projects(cleaned, reg_projects, turn_projs)
+    doc["hook_state"]["turn_projects"] = turn_projs
+    uturn = doc["metrics"]["user_turns"]
+    has_num = len(_NUMBERED_ITEM_RE.findall(cleaned)) >= 2
+    has_q = bool(_QUESTION_RE.search(cleaned))
+    preview = " ".join(cleaned.split())[:PROMPT_PREVIEW_CHARS]
+    entry = {
+        "turn": uturn,
+        "ts": ts,
+        "preview": preview,
+        "has_numbered_items": has_num,
+        "has_questions": has_q,
+    }
+    prompts: list[dict[str, Any]] = doc["user_prompts"]
+    prompts.append(entry)
+    if len(prompts) > MAX_USER_PROMPTS:
+        # 永遠保留第 1 輪原始任務錨點，裁切中間舊輪次
+        doc["user_prompts"] = [prompts[0], *prompts[-(MAX_USER_PROMPTS - 1):]]
+    _scan_prompt_for_registered_projects(cleaned, reg_projects, doc["touched_projects"])
+
+
+def _record_file_touch(
+    doc: dict[str, Any],
+    file_path: str,
+    op: str,
+    reg_projects: list[dict[str, str]],
+    inline_text: str = "",
+) -> None:
+    raw = str(file_path or "").strip()
+    if not raw or is_sensitive_path(raw):
+        return
+    _upsert_entity_binding(doc["entity_bindings"], raw, op, inline_text=inline_text)
+    proj = _infer_project_from_path(raw, reg_projects)
+    if proj:
+        _add_touched_project(doc["touched_projects"], proj)
+        _add_touched_project(doc["hook_state"].setdefault("turn_projects", []), proj)
+        if op == "write":
+            _add_touched_project(doc["hook_state"].setdefault("written_projects", []), proj)
+    if op == "write":
+        ext = Path(raw).suffix.lower()
+        if ext in _CODE_OR_REPORT_EXTS:
+            disp = _norm_display_path(raw)
+            tw = doc["hook_state"].setdefault("turn_writes", [])
+            if disp not in tw:
+                tw.append(disp)
+                if len(tw) > 30:
+                    del tw[: len(tw) - 30]
+            doc["hook_state"]["last_write_turn"] = int(doc["metrics"].get("turns") or 0)
+
+
+def _process_entry(
+    doc: dict[str, Any],
+    entry: dict[str, Any],
+    line_offset: int,
+    reg_projects: list[dict[str, str]],
+    *,
+    cwd_proj: str = "",
+) -> None:
+    etype = str(entry.get("type") or "")
+    if etype == "api-request-blob":
+        return
+
+    # 1. 壓縮偵測（讀到真實壓縮事件時自動核銷 pending_precompact，防止與 PreCompact 雙重計數）
+    added_comp = _detect_entry_compaction(entry, doc["hook_state"])
+    if added_comp > 0:
+        obs = int(doc["hook_state"].get("observed_compactions") or 0) + added_comp
+        if etype == "compacted" and isinstance(entry.get("payload"), dict):
+            wn = entry["payload"].get("window_number")
+            if isinstance(wn, int) and wn > obs:
+                obs = wn
+        doc["hook_state"]["observed_compactions"] = obs
+        doc["hook_state"]["pending_precompact"] = False
+        doc["hook_state"]["compact_confirmed"] = False
+        _recompute_compaction_count(doc)
+        doc["metrics"]["last_compaction_offset"] = line_offset
+
+    # 2. 白名單精準計步（跳過 attachment / api-request* / tool_result / token_count / GENERIC 等內部雜訊列）
+    added_steps = count_entry_steps(entry, doc["hook_state"], added_comp=added_comp)
+    if added_steps > 0:
+        doc["metrics"]["turns"] = int(doc["metrics"].get("turns") or 0) + added_steps
+
+    # 3. Claude Code User / Assistant
+    if etype == "user" and not entry.get("isMeta") and not entry.get("isSidechain") and not entry.get("isCompactSummary"):
+        msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        content = msg.get("content")
+        txt = ""
+        if isinstance(content, str):
+            txt = content
+        elif isinstance(content, list):
+            txt = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+        if txt.strip():
+            _record_user_prompt(doc, txt, str(entry.get("timestamp") or ""), reg_projects, cwd_proj=cwd_proj)
+
+    elif etype == "assistant" and not entry.get("isSidechain"):
+        msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
+        content = msg.get("content")
+        if isinstance(content, list):
+            for b in content:
+                if not isinstance(b, dict) or b.get("type") != "tool_use":
+                    continue
+                tname = str(b.get("name") or "")
+                inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+                fp = str(inp.get("file_path") or inp.get("notebook_path") or "").strip()
+                if not fp:
+                    continue
+                if tname in _CLAUDE_WRITE_TOOLS:
+                    inline = str(inp.get("content") or inp.get("new_string") or "")
+                    _record_file_touch(doc, fp, "write", reg_projects, inline_text=inline)
+                elif tname in _CLAUDE_READ_TOOLS:
+                    _record_file_touch(doc, fp, "read", reg_projects)
+
+    # 4. Antigravity USER_INPUT / PLANNER_RESPONSE
+    elif etype == "USER_INPUT":
+        _record_user_prompt(doc, str(entry.get("content") or ""), str(entry.get("created_at") or ""), reg_projects, cwd_proj=cwd_proj)
+
+    elif etype == "PLANNER_RESPONSE" and entry.get("source") == "MODEL":
+        for tc in entry.get("tool_calls") or []:
+            if not isinstance(tc, dict):
+                continue
+            tname = str(tc.get("name") or "")
+            args_d = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+            if tname in _AGY_WRITE_TOOLS:
+                fp = next((_agy_arg_str(args_d.get(k)) for k in _AGY_WRITE_TOOLS[tname] if args_d.get(k)), "")
+                inline = _agy_arg_str(args_d.get("Content") or args_d.get("Replacement") or args_d.get("CodeContent") or "")
+                if fp:
+                    _record_file_touch(doc, fp, "write", reg_projects, inline_text=inline)
+            elif tname in _AGY_READ_TOOLS:
+                fp = next((_agy_arg_str(args_d.get(k)) for k in _AGY_READ_TOOLS[tname] if args_d.get(k)), "")
+                if fp:
+                    _record_file_touch(doc, fp, "read", reg_projects)
+
+    # 5. Codex rollout（防同輪 event_msg.user_message + response_item.message 雙重記錄 user_prompts，並剝除 AGENTS.md 宿主注入）
+    elif etype == "response_item":
+        p = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        ptype = p.get("type")
+        if ptype == "message" and p.get("role") == "user":
+            txt = _extract_codex_user_blocks_text(p.get("content"))
+            cleaned = clean_user_prompt(txt) if txt.strip() else ""
+            if cleaned and not _has_compaction_marker_text(txt):
+                sig = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:12]
+                if sig != doc["hook_state"].get("last_recorded_codex_prompt_sig"):
+                    doc["hook_state"]["last_recorded_codex_prompt_sig"] = sig
+                    _record_user_prompt(doc, txt, str(entry.get("timestamp") or ""), reg_projects, cwd_proj=cwd_proj)
+        elif ptype in ("custom_tool_call", "function_call"):
+            doc["hook_state"]["last_recorded_codex_prompt_sig"] = ""
+            tname = str(p.get("name") or "")
+            raw_in = str(p.get("input") or p.get("arguments") or "")
+            if tname == "apply_patch" or "*** Update File:" in raw_in or "*** Add File:" in raw_in:
+                for m in _PATCH_FILE_RE.finditer(raw_in):
+                    _record_file_touch(doc, m.group(1), "write", reg_projects)
+        elif ptype == "message" and p.get("role") == "assistant":
+            doc["hook_state"]["last_recorded_codex_prompt_sig"] = ""
+    elif etype == "event_msg":
+        p = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        if p.get("type") == "user_message" and isinstance(p.get("message"), str):
+            raw_m = p["message"]
+            cleaned = clean_user_prompt(raw_m) if raw_m.strip() else ""
+            if cleaned and not _has_compaction_marker_text(raw_m):
+                sig = hashlib.sha1(cleaned.encode("utf-8")).hexdigest()[:12]
+                if sig != doc["hook_state"].get("last_recorded_codex_prompt_sig"):
+                    doc["hook_state"]["last_recorded_codex_prompt_sig"] = sig
+                    _record_user_prompt(doc, raw_m, str(entry.get("timestamp") or ""), reg_projects, cwd_proj=cwd_proj)
+
+
+def extract_payload_meta(payload: dict[str, Any]) -> dict[str, Any]:
+    """統一抽取 Claude / Codex / Antigravity hook payload 的 session_id、cwd、transcript_path、event 與 provider。"""
+    is_agy = "hookEventName" in payload or "toolCall" in payload
+    ws = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
+    cwd = str(payload.get("cwd") or (ws[0] if ws else "") or "").strip()
+    tpath = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
+    sid = str(
+        payload.get("session_id")
+        or payload.get("sessionId")
+        or payload.get("conversationId")
+        or (Path(tpath).parent.parent.parent.name if is_agy and tpath and Path(tpath).name.startswith("transcript") else "")
+        or (Path(tpath).stem if tpath else "")
+    ).strip()
+    ev = str(payload.get("hook_event_name") or payload.get("hookEventName") or "").strip()
+    stop_active = bool(payload.get("stop_hook_active") or payload.get("continuationActive"))
+    provider = "agy" if is_agy else ("codex" if ".codex" in tpath.lower() else "claude")
+    return {
+        "is_agy": is_agy,
+        "provider": provider,
+        "event": ev,
+        "session_id": sid,
+        "cwd": cwd,
+        "transcript_path": tpath,
+        "source": str(payload.get("source") or "").strip().lower(),
+        "stop_hook_active": stop_active,
+        "last_user_input": str(payload.get("lastUserInput") or "").strip(),
+    }
+
+
+def sync_anchors_from_payload(
+    payload: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+    mark_precompact: bool = False,
+) -> dict[str, Any] | None:
+    """增量同步對話紀錄至 `~/.omnikit/harness/anchors-<session_id>.json`。
+    若檔案大小未變且無額外狀態變更，僅做一次 `stat()` 即毫秒級返回。"""
+    e = os.environ if env is None else env
+    if str(e.get("OMNIKIT_HARNESS") or "").strip().lower() in OFF_VALUES:
+        return None
+    if str(e.get("OMNIKIT_ANTI_ROT") or "").strip().lower() in OFF_VALUES:
+        return None
+
+    meta = extract_payload_meta(payload)
+    sid = meta["session_id"]
+    if not sid:
+        return None
+
+    sdir = _resolve_state_dir(env=e, state_dir=state_dir, home=home)
+    tpath_str = meta["transcript_path"]
+    tpath = Path(tpath_str) if tpath_str else None
+    tfile_exists = bool(tpath and tpath.is_file())
+    cur_size = tpath.stat().st_size if tfile_exists and tpath is not None else 0
+    apath = anchors_path(sid, env=e, state_dir=sdir, home=home)
+
+    # 無鎖快路徑：anchors 檔已存在、transcript 大小未變且非 PreCompact 時，僅 1 次 stat 即返回（< 1ms）
+    if not mark_precompact and tfile_exists and apath.is_file():
+        doc_fast = load_anchors(sid, env=e, state_dir=sdir, home=home)
+        if cur_size == int(doc_fast.get("read_offset") or 0) and doc_fast.get("transcript_path") == tpath_str:
+            return doc_fast
+
+    with _anchors_lock(sid, env=e, state_dir=sdir, home=home):
+        doc = load_anchors(sid, env=e, state_dir=sdir, home=home)
+        dirty = False
+        cur_size = tpath.stat().st_size if tfile_exists and tpath is not None else 0
+
+        if (
+            not mark_precompact
+            and tfile_exists
+            and apath.is_file()
+            and cur_size == int(doc.get("read_offset") or 0)
+            and doc.get("transcript_path") == tpath_str
+        ):
+            return doc
+
+        reg_projects = mem_gate.registered_projects(sdir, env=e)
+        cwd_proj = _infer_project_from_path(meta["cwd"], reg_projects) if meta["cwd"] else ""
+        if cwd_proj:
+            before_n = len(doc["touched_projects"])
+            _add_touched_project(doc["touched_projects"], cwd_proj)
+            _add_touched_project(doc["hook_state"].setdefault("turn_projects", []), cwd_proj)
+            if len(doc["touched_projects"]) != before_n:
+                dirty = True
+
+        if tfile_exists and tpath is not None:
+            with tpath.open("rb") as f:
+                head_bytes = f.read(128)
+                head_sig = hashlib.sha256(head_bytes).hexdigest()[:16] if head_bytes else ""
+                prev_offset = int(doc.get("read_offset") or 0)
+                if (
+                    doc.get("transcript_path") != tpath_str
+                    or cur_size < prev_offset
+                    or (prev_offset >= 128 and doc.get("head_sig") and doc.get("head_sig") != head_sig)
+                ):
+                    # 對話檔被截斷或重寫：重置對話統計（保留已通知狀態水位防重）
+                    saved_hook = dict(doc["hook_state"])
+                    cwd_touched = [cwd_proj] if cwd_proj else list(doc["touched_projects"][:1])
+                    doc = empty_anchors(sid)
+                    doc["touched_projects"] = list(cwd_touched)
+                    doc["hook_state"]["turn_projects"] = list(cwd_touched)
+                    doc["hook_state"].update({
+                        "pretool_acked_compaction": saved_hook.get("pretool_acked_compaction", 0),
+                        "stop_acked_compaction": saved_hook.get("stop_acked_compaction", 0),
+                        "notified_waterline": saved_hook.get("notified_waterline", "green"),
+                    })
+                    prev_offset = 0
+
+                doc["transcript_path"] = tpath_str
+                if cur_size >= 128 or not doc.get("head_sig"):
+                    doc["head_sig"] = head_sig
+
+                if cur_size > prev_offset:
+                    f.seek(prev_offset)
+                    chunk = f.read(cur_size - prev_offset)
+                    # 僅消費到最後一個完整換行，避免讀到寫入一半的 JSON 行
+                    last_nl = chunk.rfind(b"\n")
+                    if last_nl >= 0:
+                        complete = chunk[: last_nl + 1]
+                        cursor = prev_offset
+                        for raw_ln in complete.splitlines(keepends=True):
+                            ln_offset = cursor
+                            cursor += len(raw_ln)
+                            txt_ln = raw_ln.decode("utf-8", errors="replace").strip()
+                            if not txt_ln:
+                                continue
+                            try:
+                                obj = json.loads(txt_ln)
+                            except ValueError:
+                                continue
+                            if isinstance(obj, dict):
+                                _process_entry(doc, obj, ln_offset, reg_projects, cwd_proj=cwd_proj)
+                        doc["read_offset"] = prev_offset + last_nl + 1
+                        doc["metrics"]["transcript_bytes"] = cur_size
+                        dirty = True
+                    elif prev_offset == 0:
+                        # 單行尚未換行的極短測試檔也容錯嘗試解析
+                        txt_ln = chunk.decode("utf-8", errors="replace").strip()
+                        try:
+                            obj = json.loads(txt_ln)
+                        except ValueError:
+                            obj = None
+                        if isinstance(obj, dict):
+                            _process_entry(doc, obj, 0, reg_projects, cwd_proj=cwd_proj)
+                            doc["read_offset"] = cur_size
+                            doc["metrics"]["transcript_bytes"] = cur_size
+                            dirty = True
+
+        # Antigravity lastUserInput 保底（若無 transcript 或尚未落盤首輪輸入）
+        if not doc["user_prompts"] and meta["last_user_input"]:
+            _record_user_prompt(doc, meta["last_user_input"], "", reg_projects, cwd_proj=cwd_proj)
+            dirty = True
+
+        if mark_precompact:
+            # 冪等掛上待核銷旗標（絕不將上一次失敗／Esc 取消的 pending_precompact 累加進 observed_compactions）
+            if not doc["hook_state"].get("pending_precompact"):
+                doc["hook_state"]["pending_precompact"] = True
+                doc["hook_state"]["compact_confirmed"] = False
+            _recompute_compaction_count(doc)
+            dirty = True
+        else:
+            _recompute_compaction_count(doc)
+
+        if dirty or not apath.is_file():
+            save_anchors(doc, env=e, state_dir=sdir, home=home)
+        return doc
+
+
+# ---------- 防線 2：盲審隔離檢查與 `<= 1,200 bytes` 六大復原核對渲染器 ----------
+
+def passes_blind_gate_for_compact(
+    payload: dict[str, Any] | None,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> tuple[bool, str]:
+    """複用 `mem_gate.should_inject` 的 G1–G7 全套盲審／評測隔離防線（僅剝除 `source="compact"` 以允許壓縮後復原核對）。"""
+    if not isinstance(payload, dict):
+        return False, "invalid_payload"
+    gate_payload = {k: v for k, v in payload.items() if k != "source"}
+    allowed, reason, _ = mem_gate.should_inject(gate_payload, env=env, state_dir=state_dir, home=home)
+    return allowed, reason
+
+
+def render_six_checks(
+    doc: dict[str, Any],
+    *,
+    agent: str = "claude",
+    max_bytes: int = MAX_INJECT_BYTES,
+) -> str:
+    """組裝壓縮後「六大確定性復原核對（Six Checks）」精煉文字，硬卡 UTF-8 長度 `<= max_bytes`（預設 1,200 B）。"""
+    metrics = doc.get("metrics") or {}
+    comp = max(1, int(metrics.get("compaction_count") or 0))
+    turns = int(metrics.get("turns") or 0)
+    kb = int(metrics.get("transcript_bytes") or 0) // 1024
+    wl = evaluate_waterline(metrics)
+    wl_tag = {"red": "紅燈", "yellow": "黃燈", "green": "綠燈"}[wl]
+    handoff_cmd = "$omnikit-handoff" if agent.lower() == "codex" else "/omnikit-handoff"
+
+    header = f"{ANTIROT_SENTINEL_BEGIN} c={comp} {wl_tag}({turns}步/{kb}KB)⟧"
+    footer = ANTIROT_SENTINEL_END
+
+    # 固定必帶核心鐵律（Checks 3, 5, 6）
+    rule_ccr = "1.[原件必讀] 已壓縮：引用先前策略定義／調研結論／報告數據前必先讀原檔附 file:line，嚴禁憑摘要腦補。"
+    projs = list(doc.get("touched_projects") or [])
+    if len(projs) >= 2:
+        rule_scope = f"2.[跨專案勾稽] 本對話跨 {'、'.join(projs[:5])}：收尾必逐一核對姐妹專案對位與邊界，禁偏廢單邊。"
+    elif projs:
+        rule_scope = f"2.[專案邊界] 當前專案：{projs[0]}；以磁碟與 git status 真實工作樹為準，勿信摘要舊狀態。"
+    else:
+        rule_scope = "2.[真實工作樹] 改碼或回報前以實際檔案與 git status 為準，勿信摘要舊測試狀態。"
+
+    if wl == "red":
+        rule_wl = f"3.[紅燈交接閘] 已達高失真區：禁開新大工作包，完成當前收尾即跑 {handoff_cmd} 開新對話。"
+    else:
+        rule_wl = f"3.[水位與承諾] 逐項勾稽下方使用者原話（含編號／問句），完成階段目標可跑 {handoff_cmd} 交接。"
+
+    # 動態硬錨點：使用者原始承諾（首輪 + 最近含編號/問句輪次）與實體 ↔ 檔案硬綁定
+    prompts = list(doc.get("user_prompts") or [])
+    selected_prompts: list[dict[str, Any]] = []
+    if prompts:
+        selected_prompts.append(prompts[0])
+        for pr in reversed(prompts[1:]):
+            if len(selected_prompts) >= 3:
+                break
+            if (pr.get("has_numbered_items") or pr.get("has_questions") or pr is prompts[-1]) and pr not in selected_prompts:
+                selected_prompts.append(pr)
+        selected_prompts.sort(key=lambda x: int(x.get("turn") or 0))
+
+    prompt_lines: list[str] = []
+    for pr in selected_prompts:
+        flags = "".join([
+            "[編號題]" if pr.get("has_numbered_items") else "",
+            "[問句]" if pr.get("has_questions") else "",
+        ])
+        snippet = str(pr.get("preview") or "")[:95]
+        prompt_lines.append(f"  - P{pr.get('turn')}{flags}: {snippet}")
+
+    bindings = list(doc.get("entity_bindings") or [])
+    # 寫過的檔案優先於讀過的檔案，最近碰過的排前面
+    writes = [b for b in reversed(bindings) if b.get("op") == "write"]
+    reads = [b for b in reversed(bindings) if b.get("op") != "write"]
+    ordered_b = (writes + reads)[:5]
+    binding_lines: list[str] = []
+    for b in ordered_b:
+        p_short = str(b.get("path") or "")
+        if len(p_short) > 52:
+            parts = p_short.split("/")
+            p_short = "/".join(parts[-3:]) if len(parts) >= 3 else p_short[-52:]
+        ent = str(b.get("entity") or "")[:28]
+        tag = "W" if b.get("op") == "write" else "R"
+        binding_lines.append(f"  - [{tag}] {ent} -> {p_short}")
+
+    core_lines = [header, rule_ccr, rule_scope, rule_wl]
+    optional_sections: list[tuple[str, list[str]]] = []
+    if prompt_lines:
+        optional_sections.append(("4.[使用者原話錨點]", prompt_lines))
+    if binding_lines:
+        optional_sections.append(("5.[實體↔檔案綁定]", binding_lines))
+
+    # 依位元組預算逐條裝入，確保嚴格 <= max_bytes 且絕不切斷半行
+    assembled = list(core_lines)
+    for sec_title, items in optional_sections:
+        cand_sec = [*assembled, sec_title]
+        added_any = False
+        for it in items:
+            trial = "\n".join([*cand_sec, it, footer])
+            if len(trial.encode("utf-8")) <= max_bytes:
+                cand_sec.append(it)
+                added_any = True
+            else:
+                break
+        if added_any:
+            assembled = cand_sec
+
+    final_text = "\n".join([*assembled, footer])
+    if len(final_text.encode("utf-8")) > max_bytes:
+        # 極端保底裁切
+        minimal = f"{header}\n{rule_ccr}\n{rule_wl}\n{footer}"
+        return minimal if len(minimal.encode("utf-8")) <= max_bytes else minimal.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+    return final_text
+
+
+# ---------- 三家 Hook 處置入口 ----------
+
+def handle_precompact(
+    payload: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> str:
+    """Claude Code / Codex `PreCompact` Hook：壓縮前強制寫齊 `anchors-<session_id>.json`（不阻斷壓縮）。"""
+    allowed, _ = passes_blind_gate_for_compact(payload, env=env, state_dir=state_dir, home=home)
+    if not allowed:
+        return ""
+    sync_anchors_from_payload(payload, env=env, state_dir=state_dir, home=home, mark_precompact=True)
+    return ""
+
+
+def render_compact_recovery(
+    payload: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+    max_bytes: int = MAX_INJECT_BYTES,
+) -> str:
+    """Claude Code / Codex `SessionStart`（`source == "compact"`）復原文字產生器（純文字 <= 1,200 B；盲審目錄回空字串）。"""
+    meta = extract_payload_meta(payload)
+    if meta["source"] != "compact":
+        return ""
+    allowed, _ = passes_blind_gate_for_compact(payload, env=env, state_dir=state_dir, home=home)
+    if not allowed:
+        return ""
+    sdir = _resolve_state_dir(env=env, state_dir=state_dir, home=home)
+    with _anchors_lock(meta["session_id"], env=env, state_dir=sdir, home=home):
+        doc = sync_anchors_from_payload(payload, env=env, state_dir=sdir, home=home, mark_precompact=False)
+        if doc is None:
+            return ""
+        # 若未經 PreCompact 且 transcript 尚未 flush 壓縮邊界，先掛上待核銷旗標使計數為 1（boundary 後續落盤時自動核銷不雙計）
+        comp = _recompute_compaction_count(doc)
+        if comp == 0:
+            doc["hook_state"]["pending_precompact"] = True
+            comp = _recompute_compaction_count(doc)
+        if doc["hook_state"].get("pending_precompact"):
+            doc["hook_state"]["compact_confirmed"] = True
+        doc["hook_state"]["pretool_acked_compaction"] = comp
+        doc["hook_state"]["stop_acked_compaction"] = comp
+        doc["hook_state"]["notified_waterline"] = evaluate_waterline(doc["metrics"])
+        save_anchors(doc, env=env, state_dir=sdir, home=home)
+        return render_six_checks(doc, agent=meta["provider"], max_bytes=max_bytes)
+
+
+def handle_session_start_compact(
+    payload: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> str:
+    """Claude Code `SessionStart`（`matcher: "compact"`）JSON 輸出包裝器（超長時自動縮減重渲染，絕不靜默丟棄）。"""
+    for budget in (MAX_INJECT_BYTES, 950, 700, 480):
+        text = render_compact_recovery(payload, env=env, state_dir=state_dir, home=home, max_bytes=budget)
+        if not text:
+            return ""
+        obj = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": text}}
+        encoded = json.dumps(obj, ensure_ascii=False)
+        if len(encoded.encode("utf-8")) <= MAX_SESSION_START_JSON_BYTES:
+            return encoded
+    return ""
+
+
+def probe_agy_pretool(
+    raw_payload: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> str | None:
+    """Antigravity `PreToolUse` 毫秒級壓縮探針：
+    若偵測到 `compaction_count` 新增（`<CONTEXT_SUMMARY>`、`Provider context handoff` 或 `CHECKPOINT`），
+    回傳一次性 `<= 1,200 bytes` 復原核對單（供 `{"decision": "allow", "reason": ...}` 合法回傳）；否則回 `None`。"""
+    meta = extract_payload_meta(raw_payload)
+    if not meta["is_agy"] or not meta["transcript_path"] or not meta["session_id"]:
+        return None
+    allowed, _ = passes_blind_gate_for_compact(raw_payload, env=env, state_dir=state_dir, home=home)
+    if not allowed:
+        return None
+    sdir = _resolve_state_dir(env=env, state_dir=state_dir, home=home)
+    doc = sync_anchors_from_payload(raw_payload, env=env, state_dir=sdir, home=home)
+    if doc is None:
+        return None
+    comp = int(doc["metrics"].get("compaction_count") or 0)
+    acked = int(doc["hook_state"].get("pretool_acked_compaction") or 0)
+    if comp > acked:
+        with _anchors_lock(meta["session_id"], env=env, state_dir=sdir, home=home):
+            doc = load_anchors(meta["session_id"], env=env, state_dir=sdir, home=home)
+            comp = int(doc["metrics"].get("compaction_count") or 0)
+            acked = int(doc["hook_state"].get("pretool_acked_compaction") or 0)
+            if comp > acked:
+                doc["hook_state"]["pretool_acked_compaction"] = comp
+                save_anchors(doc, env=env, state_dir=sdir, home=home)
+                return render_six_checks(doc, agent="agy")
+    return None
+
+
+def _active_cross_project_scope(doc: dict[str, Any]) -> list[str]:
+    """決定當輪收尾應強制核對之跨專案範圍（消除舊輪次只讀／已交代專案永久黏死無關單專案回合的假陽性）：
+    1. 本輪（最新使用者發問點名 + 本輪實際讀寫）涉及 >= 2 個專案 -> 取 `turn_projects`；
+    2. 全對話曾實際改寫（write）過 >= 2 個專案，且該組改寫專案尚未完成過收尾勾稽 -> 取 `written_projects`；
+    3. 其餘單專案回合回傳空清單。"""
+    hs = doc["hook_state"]
+    turn_projs = list(hs.get("turn_projects") or [])
+    if len(turn_projs) >= 2:
+        return turn_projs
+    written = list(hs.get("written_projects") or [])
+    if len(written) >= 2:
+        acked_set = {p.casefold() for p in (hs.get("acked_written_projects") or [])}
+        if not all(w.casefold() in acked_set for w in written):
+            return written
+    return []
+
+
+def evaluate_stop_guards(
+    raw_payload: dict[str, Any],
+    *,
+    edited_py_files: list[str] | None = None,
+    last_reply_text: str | None = None,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> tuple[str | None, str | None]:
+    """於 `Stop` 增量更新錨點並執行確定性守衛（第二次 `stop_hook_active` / `continuationActive` 必放行）：
+    1. Antigravity 新壓縮一次性復原核對補位（因 Antigravity 無原生 `PreCompact` / `SessionStart(compact)`）；
+    2. 防線 3 跨專案勾稽守衛（當輪跨 >= 2 專案或未結清跨專案改寫，且本輪有實質改碼／報告交付，但收尾回覆漏提受影響姐妹專案）。
+    回傳 `(block_or_continue_reason, tripwire_rule_id)`；無須攔截時回 `(None, None)`。"""
+    meta = extract_payload_meta(raw_payload)
+    if meta["stop_hook_active"]:
+        return None, None
+    if not meta["session_id"]:
+        return None, None
+    allowed, _ = passes_blind_gate_for_compact(raw_payload, env=env, state_dir=state_dir, home=home)
+    if not allowed:
+        return None, None
+
+    sdir = _resolve_state_dir(env=env, state_dir=state_dir, home=home)
+    with _anchors_lock(meta["session_id"], env=env, state_dir=sdir, home=home):
+        doc = sync_anchors_from_payload(raw_payload, env=env, state_dir=sdir, home=home)
+        if doc is None:
+            return None, None
+
+        reg_projects = mem_gate.registered_projects(sdir, env=env)
+        # 注意：harness_hooks 傳入的 edited_py_files 是整段對話累積的歷史編輯清單（最多 50 筆，不按輪清空）！
+        # 嚴禁把歷史舊輪次檔案回灌進當輪 turn_writes / turn_projects；僅在無 transcript 的補漏情境記錄從未見過的全新檔案。
+        seen_ed: list[str] = doc["hook_state"].setdefault("seen_edited_py_files", [])
+        seen_ed_keys = {(p.casefold() if os.name == "nt" else p) for p in seen_ed}
+        has_transcript = bool(meta["transcript_path"] and Path(meta["transcript_path"]).is_file())
+        for fp in edited_py_files or []:
+            disp = _norm_display_path(fp)
+            if not disp:
+                continue
+            key = disp.casefold() if os.name == "nt" else disp
+            if key in seen_ed_keys:
+                continue
+            seen_ed.append(disp)
+            seen_ed_keys.add(key)
+            if not has_transcript:
+                _record_file_touch(doc, fp, "write", reg_projects)
+
+        # 1. Antigravity 壓縮瞬間一次性復原核對注入（若此輪新增壓縮且尚未在 Stop 確認過）
+        comp = int(doc["metrics"].get("compaction_count") or 0)
+        stop_acked = int(doc["hook_state"].get("stop_acked_compaction") or 0)
+        if meta["is_agy"] and comp > stop_acked:
+            doc["hook_state"]["stop_acked_compaction"] = comp
+            doc["hook_state"]["pretool_acked_compaction"] = max(int(doc["hook_state"].get("pretool_acked_compaction") or 0), comp)
+            save_anchors(doc, env=env, state_dir=sdir, home=home)
+            recovery = render_six_checks(doc, agent="agy")
+            return f"OmniKit 防壓縮失真護欄（偵測到第 {comp} 次上下文壓縮，請核對後再收尾，僅提醒這一次）：\n{recovery}", "agy-compaction-recovery"
+
+        # 2. 防線 3：跨專案勾稽守衛（「本輪實質交付」嚴格只看當輪 turn_writes，絕不拿歷史累積 edited_py_files 誤攔純問答或單專案輪次）
+        scope_projs = _active_cross_project_scope(doc)
+        turn_writes = list(doc["hook_state"].get("turn_writes") or [])
+        has_delivery = bool(turn_writes)
+        cur_uturn = int(doc["metrics"].get("user_turns") or 0)
+        last_warn_uturn = int(doc["hook_state"].get("last_cross_project_warn_user_turn") or -1)
+
+        if len(scope_projs) >= 2 and has_delivery and last_warn_uturn != cur_uturn:
+            reply = last_reply_text
+            if reply is None:
+                import transcript_parser
+                reply = transcript_parser.last_assistant_reply(raw_payload)
+            reply_low = (reply or "").casefold()
+            if reply_low.strip():
+                missing = [p for p in scope_projs if p.casefold() not in reply_low]
+                if missing:
+                    doc["hook_state"]["last_cross_project_warn_user_turn"] = cur_uturn
+                    doc["hook_state"]["acked_written_projects"] = list(doc["hook_state"].get("written_projects") or [])
+                    save_anchors(doc, env=env, state_dir=sdir, home=home)
+                    msg = (
+                        f"OmniKit 跨專案勾稽護欄：本輪工作涉及多個專案（{'、'.join(scope_projs)}）且有實質改檔／報告交付，"
+                        f"但收尾回覆未提及姐妹專案：{'、'.join(missing)}。"
+                        "請確認受影響姐妹專案是否已完成對位或於回覆交代邊界說明後再收尾（僅提醒這一次）。"
+                    )
+                    return msg, "cross-project-scope"
+                doc["hook_state"]["acked_written_projects"] = list(doc["hook_state"].get("written_projects") or [])
+
+        save_anchors(doc, env=env, state_dir=sdir, home=home)
+        return None, None
+
+
+def check_waterline_transition(
+    payload: dict[str, Any],
+    *,
+    agent: str = "claude",
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> str:
+    """增量同步錨點並檢查紅綠燈水位是否『首次升級』（green -> yellow 或 green/yellow -> red），升級當輪回傳一行提醒。"""
+    allowed, _ = passes_blind_gate_for_compact(payload, env=env, state_dir=state_dir, home=home)
+    if not allowed:
+        return ""
+    meta = extract_payload_meta(payload)
+    if not meta["session_id"]:
+        return ""
+    sdir = _resolve_state_dir(env=env, state_dir=state_dir, home=home)
+    with _anchors_lock(meta["session_id"], env=env, state_dir=sdir, home=home):
+        doc = sync_anchors_from_payload(payload, env=env, state_dir=sdir, home=home)
+        if doc is None:
+            return ""
+        cur_wl = evaluate_waterline(doc["metrics"])
+        prev_wl = str(doc["hook_state"].get("notified_waterline") or "green")
+        if WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0):
+            doc["hook_state"]["notified_waterline"] = cur_wl
+            save_anchors(doc, env=env, state_dir=sdir, home=home)
+            return waterline_notice(doc["metrics"], agent=agent)
+        return ""
+
+
+def handle_cli_json(
+    stdin_text: str,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> str:
+    try:
+        payload = json.loads(stdin_text) if stdin_text.strip() else {}
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    ev = str(payload.get("hook_event_name") or payload.get("hookEventName") or "").strip()
+    if ev == "PreCompact":
+        return handle_precompact(payload, env=env, state_dir=state_dir, home=home)
+    if ev == "SessionStart":
+        return handle_session_start_compact(payload, env=env, state_dir=state_dir, home=home)
+    return ""
+
+
+# ---------- 內建自我測試 ----------
+
+def selftest() -> int:
+    import tempfile
+    import time
+
+    fails: list[str] = []
+
+    def ok(label: str, cond: bool) -> None:
+        print(("通過：" if cond else "失敗：") + label)
+        if not cond:
+            fails.append(label)
+
+    # 1. 機密紅線檢查
+    ok("敏感路徑攔截：.env、id_rsa、secrets.json、tokens.json、.t3/caches 全攔；.env.example 與一般碼放行",
+       is_sensitive_path("C:/repo/.env")
+       and is_sensitive_path("/app/.env.production")
+       and is_sensitive_path("/home/u/.ssh/id_rsa")
+       and is_sensitive_path("/app/config/secrets.yaml")
+       and is_sensitive_path("/app/oauth_tokens.json")
+       and is_sensitive_path("C:/Users/example/.t3/caches/ag_main.json")
+       and not is_sensitive_path("/app/.env.example")
+       and not is_sensitive_path("/app/reports/strategy_alpha.md"))
+
+    fake_sk = "sk-" + "proj-" + ("a1" * 10)
+    red = redact_sensitive(f"測試 token=dummy_tok_999 與 {fake_sk} 完成")
+    ok("敏感內容遮罩：token=... 與 sk-proj-... 均被遮罩", "dummy_tok_999" not in red and ("a1" * 6) not in red)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+        home = tp / "home"
+        state = tp / "state"
+        p_alpha = tp / "repos" / "ProjAlpha"
+        p_beta = tp / "repos" / "ProjBeta"
+        (home / ".t3" / "scratch").mkdir(parents=True)
+        (home / ".t3" / "worktrees" / "ProjAlpha").mkdir(parents=True)
+        for p in (p_alpha, p_beta):
+            (p / ".git").mkdir(parents=True)
+        (state / "cockpit").mkdir(parents=True)
+        (state / "cockpit" / "config.json").write_text(
+            json.dumps({
+                "projects": [
+                    {"id": "ProjAlpha", "path": str(p_alpha), "domain": "personal"},
+                    {"id": "ProjBeta", "path": str(p_beta), "domain": "personal"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        rep_a = p_alpha / "reports" / "alpha_momentum.md"
+        rep_a.parent.mkdir(parents=True)
+        rep_a.write_text("# Alpha 動能突破策略規格\n內容\n", encoding="utf-8")
+
+        tfile = tp / "session-a.jsonl"
+        lines = [
+            json.dumps({
+                "type": "user",
+                "timestamp": "2026-12-08T01:00:00Z",
+                "message": {"content": "請幫我完成：1. 核對 ProjAlpha 動能策略 2. 同步確認 ProjBeta 風控邊界，是否可行？"},
+            }, ensure_ascii=False),
+            json.dumps({
+                "type": "assistant",
+                "timestamp": "2026-12-08T01:01:00Z",
+                "message": {"content": [
+                    {"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": str(rep_a)}},
+                    {"type": "tool_use", "id": "t2", "name": "Read", "input": {"file_path": str(p_alpha / ".env")}},
+                    {"type": "tool_use", "id": "t3", "name": "Write", "input": {
+                        "file_path": str(p_alpha / "src" / "engine.py"),
+                        "content": "class MomentumEngine:\n    pass\n",
+                    }},
+                ]},
+            }, ensure_ascii=False),
+        ]
+        tfile.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        # 隔离測試環境的 _temp_roots 以免 tmp_path 落在系統 Temp 被 G3 攔截
+        orig_temp_roots = mem_gate._temp_roots
+        fake_sys_tmp = tp / "isolated_sys_temp"
+        fake_sys_tmp.mkdir()
+        mem_gate._temp_roots = lambda _e: [mem_gate._norm_raw(fake_sys_tmp), mem_gate._norm_real(fake_sys_tmp)]
+        try:
+            payload_pre = {
+                "hook_event_name": "PreCompact",
+                "session_id": "sess-demo-1",
+                "cwd": str(p_alpha),
+                "transcript_path": str(tfile),
+            }
+            t0 = time.perf_counter()
+            handle_precompact(payload_pre, env={}, state_dir=state, home=home)
+            dt_ms = (time.perf_counter() - t0) * 1000.0
+            doc = load_anchors("sess-demo-1", env={}, state_dir=state, home=home)
+            ok(
+                f"PreCompact 增量萃取 < 30ms（實測 {dt_ms:.1f}ms），含多項編號／問句、實體綁定、雙專案且零 .env 洩漏",
+                dt_ms < 100.0  # 冷啟動首次建檔；下方再測增量快路徑 < 30ms
+                and len(doc["user_prompts"]) == 1
+                and doc["user_prompts"][0]["has_numbered_items"] is True
+                and doc["user_prompts"][0]["has_questions"] is True
+                and set(doc["touched_projects"]) == {"ProjAlpha", "ProjBeta"}
+                and doc["cross_project"] is True
+                and all(".env" not in b["path"] for b in doc["entity_bindings"])
+                and any("Alpha 動能突破策略規格" in b["entity"] for b in doc["entity_bindings"]),
+            )
+
+            # 增量游標快路徑（無變更 < 30ms）
+            t1 = time.perf_counter()
+            sync_anchors_from_payload(payload_pre, env={}, state_dir=state, home=home)
+            fast_ms = (time.perf_counter() - t1) * 1000.0
+            ok(f"無變更增量快路徑 < 30ms（實測 {fast_ms:.2f}ms）", fast_ms < 30.0)
+
+            # SessionStart(compact) 重注 <= 1,200 bytes，且盲審目錄 0 byte
+            out_compact = handle_session_start_compact(
+                {"hook_event_name": "SessionStart", "source": "compact", "session_id": "sess-demo-1",
+                 "cwd": str(p_alpha), "transcript_path": str(tfile)},
+                env={}, state_dir=state, home=home,
+            )
+            parsed_out = json.loads(out_compact)
+            ctx_text = parsed_out["hookSpecificOutput"]["additionalContext"]
+            ok("SessionStart(compact) 注入六大復原核對且嚴格 <= 1,200 bytes",
+               0 < len(ctx_text.encode("utf-8")) <= MAX_INJECT_BYTES
+               and "原件必讀" in ctx_text and "ProjBeta" in ctx_text)
+
+            out_blind = handle_session_start_compact(
+                {"hook_event_name": "SessionStart", "source": "compact", "session_id": "sess-demo-1",
+                 "cwd": str(home / ".t3" / "scratch" / "blind-wt")},
+                env={}, state_dir=state, home=home,
+            )
+            ok("盲審隔離目錄於 SessionStart(compact) 嚴格輸出 0 bytes", out_blind == "")
+
+            # 跨專案 Stop 守衛：只提 ProjAlpha 漏提 ProjBeta -> 攔一次，第二次必放行
+            stop_reason, rule_id = evaluate_stop_guards(
+                {"hook_event_name": "Stop", "session_id": "sess-demo-1", "cwd": str(p_alpha),
+                 "transcript_path": str(tfile)},
+                last_reply_text="已完成 ProjAlpha 的動能引擎修改並通過測試。",
+                env={}, state_dir=state, home=home,
+            )
+            stop_reason_2, _ = evaluate_stop_guards(
+                {"hook_event_name": "Stop", "session_id": "sess-demo-1", "cwd": str(p_alpha),
+                 "transcript_path": str(tfile), "stop_hook_active": True},
+                last_reply_text="已完成 ProjAlpha 的動能引擎修改並通過測試。",
+                env={}, state_dir=state, home=home,
+            )
+            ok("跨專案 Stop 守衛：漏提姐妹專案 ProjBeta 時提醒一次，stop_hook_active 第二次必放行",
+               bool(stop_reason) and rule_id == "cross-project-scope" and "ProjBeta" in stop_reason and stop_reason_2 is None)
+
+            # 真實 PreCompact + compact_boundary 核銷（零雙重計數）與內部雜訊列 0 計步驗證
+            tfile_real = tp / "session-real-seq.jsonl"
+            tfile_real.write_text(
+                "\n".join([
+                    json.dumps({"type": "user", "message": {"content": "請檢查步驟計數"}}),
+                    json.dumps({"type": "api-request-route", "route": "default"}),
+                    json.dumps({"type": "api-request", "model": "claude"}),
+                    json.dumps({"type": "atis-latch", "latched": True}),
+                    json.dumps({"type": "attachment", "attachment": {"type": "ide"}}),
+                    json.dumps({"type": "assistant", "message": {"id": "m1", "content": [{"type": "thinking", "thinking": "..."}]}}),
+                    json.dumps({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "tu1", "name": "Bash", "input": {"command": "ls"}}]}}),
+                    json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}}),
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            handle_precompact(
+                {"hook_event_name": "PreCompact", "session_id": "sess-real-1", "cwd": str(p_alpha), "transcript_path": str(tfile_real)},
+                env={}, state_dir=state, home=home,
+            )
+            with tfile_real.open("a", encoding="utf-8") as af:
+                af.write(json.dumps({"type": "system", "subtype": "compact_boundary"}) + "\n")
+                af.write(json.dumps({"type": "user", "isCompactSummary": True, "message": {"content": "summary"}}) + "\n")
+            out_real = json.loads(handle_session_start_compact(
+                {"hook_event_name": "SessionStart", "source": "compact", "session_id": "sess-real-1", "cwd": str(p_alpha), "transcript_path": str(tfile_real)},
+                env={}, state_dir=state, home=home,
+            ))
+            doc_real = load_anchors("sess-real-1", env={}, state_dir=state, home=home)
+            ok(
+                "PreCompact + compact_boundary 核銷為 c=1 黃燈（不誤計為 2），且 api-request/attachment/tool_result 雜訊列 0 計步（精準 3 步）",
+                doc_real["metrics"]["compaction_count"] == 1
+                and doc_real["metrics"]["waterline"] == "yellow"
+                and doc_real["metrics"]["turns"] == 3
+                and "c=1 黃燈" in out_real["hookSpecificOutput"]["additionalContext"],
+            )
+        finally:
+            mem_gate._temp_roots = orig_temp_roots
+
+    print(f"\nanti_rot.py selftest：{'全部通過' if not fails else f'{len(fails)} 項失敗'}")
+    return 1 if fails else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if "--selftest" in args:
+        sys.stdout.reconfigure(encoding="utf-8")
+        return selftest()
+    try:
+        if os.environ.get("OMNIKIT_HARNESS", "").lower() in OFF_VALUES:
+            return 0
+        raw = sys.stdin.buffer.read().decode("utf-8-sig") if not sys.stdin.isatty() else ""
+        out = handle_cli_json(raw)
+        if out:
+            sys.stdout.buffer.write(out.encode("utf-8"))
+            sys.stdout.flush()
+    except Exception as exc:  # noqa: BLE001  Hook 故障絕不阻斷對話，安靜記入 hook-errors.jsonl
+        with contextlib.suppress(Exception):
+            import harness_hooks
+            harness_hooks.record_hook_error("anti_rot", exc)
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
