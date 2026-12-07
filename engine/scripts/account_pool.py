@@ -1755,8 +1755,8 @@ def select_agy_instances(rows, mine, state_doc, *, bucket="gemini", now=None, ho
         w_rem = st["weekly_remaining_pct"] if fresh else None
         w_reset = parse_ts(st["weekly_resets_at"]) if fresh else None
         end = accounts.access_end(r)
-        ends_first = end is not None and end > now_dt and (w_reset is None or end < w_reset)
-        eff_reset = end if ends_first else w_reset
+        ends_first = fresh and end is not None and end > now_dt and (w_reset is None or end < w_reset)
+        eff_reset = (end if ends_first else w_reset) if fresh else None
         exhausted = bool(st and st["exhausted"])
         eligible = auto_ok and not blk and not exhausted
         expiring = bool(eligible and fresh and eff_reset and eff_reset > now_dt

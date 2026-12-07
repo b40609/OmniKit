@@ -214,3 +214,61 @@ def test_same_family_escalation_four_tiers_monotonic_no_cycle():
             prev = routing_compiler.TIER_RANK[s["to"]["tier"]]
             assert not (s["to"]["class"].startswith("claude-") and s["to"]["thinking"] == "xhigh"), "forbid_thinking 要生效"
     assert ch["terminated_with_stop"] is True
+
+
+def test_select_agy_instances_unknown_quota_preserves_profile_order_even_with_access_ends(tmp_path):
+    """PR #66 R1 P1-1 回歸：雙帳號皆無新鮮額度觀測時，第二順位即使登記訂閱到期日也絕不壓過第一順位。"""
+    end = (T0 + timedelta(days=90)).isoformat()
+    mine = {
+        "instances": {
+            "ag_a": {"driver": "antigravity", "classes": ["gemini-pro"]},
+            "ag_b": {"driver": "antigravity", "classes": ["gemini-pro"], "access_ends": end},
+        }
+    }
+    rows = [agy_row("ag_a"), {**agy_row("ag_b"), "access_ends": end}]
+    res = ap.select_agy_instances(rows, mine, ap._empty_state(), bucket="gemini", now=T0, home=tmp_path, shared={})
+    assert res["chosen"] == "ag_a"
+    assert res["ordered"] == ["ag_a", "ag_b"]
+    assert all(c["w_reset_ts"] is None for c in res["candidates"])
+    # 舊快取（> 30 分鐘）視同未知，即使 access_ends 在 48 小時內也不可排在第一順位之前
+    soon_end = (T0 + timedelta(hours=24)).isoformat()
+    agy_cache(tmp_path, "ag_b", age_min=45, w_used=10, w_reset=T0 + timedelta(days=5))
+    rows_soon = [agy_row("ag_a"), {**agy_row("ag_b"), "access_ends": soon_end}]
+    res_stale = ap.select_agy_instances(rows_soon, mine, ap._empty_state(), bucket="gemini", now=T0, home=tmp_path, shared={})
+    assert res_stale["chosen"] == "ag_a"
+    assert res_stale["ordered"] == ["ag_a", "ag_b"]
+    assert all(c["w_reset_ts"] is None for c in res_stale["candidates"])
+
+
+def test_dynamic_escalation_auto_class_enforces_personal_forbid_thinking():
+    """PR #66 R1 P1-2 回歸：同家逐級升級遇到僅支援個人禁用檔位的 auto:<slug> 候選時必須跳過，絕不選用禁用檔。"""
+    import accounts
+
+    pol = dispatch.policy(ROOT / "data")
+    mine = {"forbid_thinking": {"gemini": ["low", "medium"]}}
+    models = ("gemini-4-carbon", "gemini-intermediate", "gemini-start")
+    option = min(accounts.THINKING_OPTION_IDS)
+    inventory = {
+        "instances": {
+            "ag_a": {
+                "driver": "antigravity",
+                "models": [
+                    {"id": model, "options": [{"id": option, "values": [thinking]}]}
+                    for model, thinking in zip(models, ("high", "medium", "xhigh"))
+                ],
+            }
+        }
+    }
+    priors = dict(
+        routing_compiler.load_priors(ROOT / "data"),
+        models={model: {"tiers": dict.fromkeys(("coding", "reasoning", "review"), tier)} for model, tier in zip(models, ("T1", "T2", "T3"))},
+    )
+    plan = routing_compiler.compile_plan(pol, mine, priors, inventory=inventory)
+    steps = routing_compiler.dynamic_escalation_chain(
+        pol, mine, "code-small", "auto:gemini-start", "xhigh",
+        priors=priors, inventory=inventory, plan_doc=plan,
+    )["steps"]
+    used = [(s["to"]["class"], s["to"]["thinking"]) for s in steps if isinstance(s["to"], dict)]
+    assert used, steps
+    assert all(th not in mine["forbid_thinking"]["gemini"] for _, th in used), used
+    assert used[0] == ("gemini-carbon", "high")

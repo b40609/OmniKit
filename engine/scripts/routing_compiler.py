@@ -663,6 +663,28 @@ def validate_pins(
     return errs
 
 
+def _forbidden_thinking_for_class(
+    pol: dict[str, Any],
+    cls_name: str,
+    mine: dict[str, Any] | None,
+    *,
+    model: str = "",
+    family: str = "",
+) -> set[str]:
+    """類別或 auto:<slug> 候選的禁用思考檔（同時套用共用與個人家族 forbid_thinking）。"""
+    if cls_name in (pol.get("model_classes") or {}):
+        return dispatch.forbidden_thinking(pol, cls_name, mine)
+    out: set[str] = set()
+    per_forbid = (mine or {}).get("forbid_thinking")
+    if isinstance(per_forbid, dict):
+        c_model = str(model or cls_name.removeprefix("auto:"))
+        c_fam = str(family or _infer_family(cls_name, c_model, pol))
+        for key, ths in per_forbid.items():
+            if (key == cls_name or (key in dispatch.FORBID_FAMILY_KEYS and key == c_fam)) and isinstance(ths, list):
+                out |= {t for t in ths if t in dispatch.THINKING}
+    return out
+
+
 def _pick_thinking(
     duty: str,
     cls_name: str,
@@ -674,7 +696,7 @@ def _pick_thinking(
     """步驟 4：職務安全起手檔 ∩ 實例實測支援檔 ∩ 個人 forbid_thinking（max／ultra 永不預設）。"""
     max_th = str(cls_spec.get("max_thinking") or "xhigh")
     max_idx = dispatch.THINKING.index(max_th) if max_th in dispatch.THINKING else dispatch.THINKING.index("xhigh")
-    forbid = dispatch.forbidden_thinking(pol, cls_name, mine) if cls_name in (pol.get("model_classes") or {}) else set()
+    forbid = _forbidden_thinking_for_class(pol, cls_name, mine, model=str(cls_spec.get("model") or ""))
     sup_set = {s for s in (supported or []) if s in dispatch.THINKING}
     for cand in DUTY_SAFE_THINKING.get(duty, ("high", "xhigh")):
         if cand in dispatch.MANUAL_ONLY_THINKING:
@@ -1336,7 +1358,9 @@ def plan(
                 if ch["class"] == inc_cls:
                     continue
                 ch_cm = _class_to_canonical(ch["class"], pol, priors)
-                forbid_ch = dispatch.forbidden_thinking(pol, ch["class"], mine) if ch["class"] in (pol.get("model_classes") or {}) else set()
+                forbid_ch = _forbidden_thinking_for_class(
+                    pol, ch["class"], mine, model=str(ch.get("model") or ""), family=str(ch.get("family") or ""),
+                )
                 observed_bands = [ch["thinking"]]
                 for (p_duty, p_cm, p_tb) in posts:
                     if (
@@ -1751,7 +1775,10 @@ def dynamic_escalation_chain(
         m_max = str(cfg.get("max_thinking") or "xhigh")
         m_cap = dispatch.THINKING.index(m_max) if m_max in dispatch.THINKING else dispatch.THINKING.index("xhigh")
         cap = min(m_cap, duty_cap_idx)
-        forbid = dispatch.forbidden_thinking(pol, cls_name, mine) if cls_name in classes else set()
+        c_meta = cand_by_class.get(cls_name) or {}
+        forbid = _forbidden_thinking_for_class(
+            pol, cls_name, mine, model=str(c_meta.get("model") or ""), family=str(c_meta.get("family") or ""),
+        )
         sup = supported_by_cls.get(cls_name) or set()
         min_idx = (dispatch.THINKING.index(strictly_above) + 1) if strictly_above in dispatch.THINKING else 0
 
