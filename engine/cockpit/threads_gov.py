@@ -134,7 +134,7 @@ def extract_link_url(link: str | None) -> str:
 
 def load_sidecar_status(state_dir: Path) -> tuple[dict[str, Any], str | None]:
     """讀取 threads.json 並回傳 (doc, error)。檔案不存在不是錯誤；存在但讀失敗或結構壞掉時回報 error。"""
-    empty = {"version": SIDECAR_VERSION, "mainlines": {}}
+    empty = {"version": SIDECAR_VERSION, "mainlines": {}, "deferred": {}}
     path = sidecar_path(state_dir)
     try:
         exists = path.exists()
@@ -163,7 +163,21 @@ def load_sidecar_status(state_dir: Path) -> tuple[dict[str, Any], str | None]:
         if not isinstance(raw_tid, str) or not extract_thread_id(raw_tid):
             return empty, f"threads.json 項目 {k!r} 的 thread_id 無效（應為合法字串，實際為 {type(raw_tid).__name__}）"
         cleaned[str(k)] = v
-    return {"version": SIDECAR_VERSION, "mainlines": cleaned}, None
+    raw_deferred = doc.get("deferred")
+    if raw_deferred is None:
+        raw_deferred = {}
+    if not isinstance(raw_deferred, dict):
+        return empty, "threads.json 的 deferred 欄位應為物件"
+    cleaned_deferred: dict[str, dict[str, Any]] = {}
+    for k, v in raw_deferred.items():
+        if not isinstance(v, dict):
+            return empty, f"threads.json deferred 項目 {k!r} 結構錯誤"
+        raw_tid = v.get("thread_id") or k
+        tid = extract_thread_id(raw_tid) if isinstance(raw_tid, str) else ""
+        if not tid:
+            return empty, f"threads.json deferred 項目 {k!r} 的 thread_id 無效"
+        cleaned_deferred[tid] = v
+    return {"version": SIDECAR_VERSION, "mainlines": cleaned, "deferred": cleaned_deferred}, None
 
 
 def load_sidecar(state_dir: Path, *, strict: bool = False) -> dict[str, Any]:
@@ -196,6 +210,56 @@ def register_mainline(state_dir: Path, project_id: str, thread_id: str, *, now: 
         }
         col.write_utf8_atomic(sidecar_path(state_dir), json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
     return doc["mainlines"][pid]
+
+
+def set_thread_deferred(
+    state_dir: Path,
+    thread_id: str,
+    *,
+    deferred: bool,
+    project_id: str = "",
+    title: str = "",
+    note: str = "",
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """將單條 T3 對話標記為暫緩（稍後處理）或解除暫緩；共用 threads.lock 原子寫入並保留既有 mainlines。
+    若既有 threads.json 讀失敗或結構損毀，直接拋 SidecarReadError 保留原檔、絕不覆寫。"""
+    col = _collector()
+    tid = extract_thread_id(thread_id)
+    if not tid:
+        raise ValueError(f"看不出合法的 T3 thread id：{thread_id!r}")
+    clean_pid = col.validate_project_id(project_id) if str(project_id or "").strip() else ""
+    lock = col.cockpit_dir(state_dir) / "threads.lock"
+    with col.file_lock(lock):
+        doc = load_sidecar(state_dir, strict=True)
+        def_map = dict(doc.get("deferred") or {})
+        entry: dict[str, Any] | None = None
+        if deferred:
+            prev = def_map.get(tid) if isinstance(def_map.get(tid), dict) else {}
+            entry = {
+                "thread_id": tid,
+                "project_id": clean_pid or str(prev.get("project_id") or ""),
+                "title": col.sanitize(title, 140) if title else str(prev.get("title") or ""),
+                "note": col.sanitize(note, 200) if note else str(prev.get("note") or ""),
+                "deferred_at": col.iso_utc(col.utc_now(now)),
+            }
+            def_map[tid] = entry
+        else:
+            def_map.pop(tid, None)
+        doc["deferred"] = def_map
+        col.write_utf8_atomic(sidecar_path(state_dir), json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
+    return {"thread_id": tid, "deferred": bool(deferred), "entry": entry}
+
+
+def deferred_map(state_dir: Path) -> dict[str, dict[str, Any]]:
+    """已手動暫緩的對話映射：thread_id → {thread_id, project_id, title, note, deferred_at}。"""
+    doc, _err = load_sidecar_status(state_dir)
+    return dict(doc.get("deferred") or {})
+
+
+def all_deferred_ids(state_dir: Path) -> set[str]:
+    """所有已手動暫緩的 thread_id 集合（用於 GC 保護）。"""
+    return set(deferred_map(state_dir).keys())
 
 
 def resolve_mainlines(state_dir: Path, now_links: dict[str, str] | None = None) -> tuple[dict[str, dict[str, Any]], set[str], str | None]:
@@ -378,12 +442,14 @@ def recheck_proposal_artifacts(prop: dict[str, Any], *, thread_entry: dict[str, 
 
 
 def evaluate_gc_dry_run(projects: list[dict[str, Any]], mainline_ids: set[str], *, now: datetime | None = None,
-                        log_path: Path | None = None, sidecar_error: str | None = None) -> dict[str, Any]:
+                        log_path: Path | None = None, sidecar_error: str | None = None,
+                        deferred_ids: set[str] | None = None) -> dict[str, Any]:
     """GC 預演（只提案，不 settle）。
 
     硬不變量：
     - sidecar_error 非空時暫停產出任何提案（主線保護名單不明時絕不建議結案）。
     - mainline_ids 裡的 thread 無條件排除（即使 pinned=False 且末句是【完成待收尾】）。
+    - 手動暫緩（deferred_ids／deferred／manual_deferred）或 T3 snoozed 對話無條件排除。
     - open_pr_count 必須明確已知為整數 0（未知不得進入提案）。
     - 工件三件套：log.jsonl 以 thread_id 精確核對、可重查交付、已驗證存在之 `.done` 完成標記。
     """
@@ -392,6 +458,7 @@ def evaluate_gc_dry_run(projects: list[dict[str, Any]], mainline_ids: set[str], 
                 "paused": True, "paused_reason": sidecar_error}
     ref = _collector().utc_now(now)
     log_rows = _read_log_lines(log_path)
+    def_ids = {str(x) for x in (deferred_ids or set()) if x}
     proposals: list[dict[str, Any]] = []
     excluded_mainlines = 0
     checked = 0
@@ -407,6 +474,8 @@ def evaluate_gc_dry_run(projects: list[dict[str, Any]], mainline_ids: set[str], 
                 excluded_mainlines += 1
                 continue
             if th.get("settled") or th.get("pinned") is not False or th.get("snoozed"):
+                continue
+            if th.get("deferred") or th.get("manual_deferred") or tid in def_ids:
                 continue
             if not _known_zero_open_prs(th.get("open_pr_count")):
                 continue
@@ -445,6 +514,8 @@ def detect_sick_threads(projects: list[dict[str, Any]], *, overload_items: int =
     out = []
     for p in projects:
         for th in (p.get("t3") or {}).get("threads") or []:
+            if th.get("deferred") or th.get("manual_deferred") or th.get("snoozed"):
+                continue
             status = str(th.get("status") or "")
             if status not in FAILED_STATES:
                 continue
