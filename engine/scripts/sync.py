@@ -560,7 +560,14 @@ def _is_our_agy_skills_entry(entry_path: str, env: Env) -> bool:
     return norm in candidates or norm.endswith("/.omnikit/current/engine/skills")
 
 
-def sync_antigravity_skills(env: Env, src_root: Path, skipped: set[str], check_only: bool = False) -> list[str]:
+def sync_antigravity_skills(
+    env: Env,
+    src_root: Path,
+    skipped: set[str],
+    check_only: bool = False,
+    *,
+    managed_roots: tuple[Path, ...] = (),
+) -> list[str]:
     """透過 ~/.gemini/config/skills.json 原生參照實體 skills 目錄（T3 自動同步至全部實例），並清理舊版複製品。"""
     diffs = []
     sj = env.home / ".gemini" / "config" / "skills.json"
@@ -596,6 +603,8 @@ def sync_antigravity_skills(env: Env, src_root: Path, skipped: set[str], check_o
     if not skip_sj_write and legacy_dir.is_dir():
         for item in sorted(legacy_dir.iterdir()):
             if is_link(item) and is_omnikit_skill(item.name):
+                if item.name not in RETIRED_OK_ALIASES and not _is_managed_skill_link(item, src_root, managed_roots):
+                    continue
                 diffs.append(f"清理舊連結：{item}")
                 if not check_only:
                     remove_dir_link(item)
@@ -1603,6 +1612,7 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     real_repo = resolve_real_repo(env.repo, env.state)
     env = Env(home=env.home, repo=real_repo, state=env.state, which=env.which, runner=env.runner, environ=env.environ)
     cfg = load_config(env.state)
+    prev_repo_raw = str(cfg.get("repo") or "").strip()
     agents = active_agents(env, agents_override)
     if not agents:
         raise SystemExit("找不到 Claude Code、Codex 或 Antigravity，請先安裝至少一個 agent")
@@ -1685,7 +1695,10 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     if do_skills:
         wanted_skills, skipped = expected_skills(target_root, real_repo / "data", env.state)
         src_skills = target_root / "engine" / "skills"
-        managed_skill_roots = (env.state / "current" / "engine" / "skills", real_repo / "engine" / "skills")
+        managed_roots_list = [env.state / "current" / "engine" / "skills", real_repo / "engine" / "skills"]
+        if prev_repo_raw:
+            managed_roots_list.append(Path(prev_repo_raw) / "engine" / "skills")
+        managed_skill_roots = tuple(managed_roots_list)
         if "claude-code" in agents:
             for d in claude_dirs:
                 diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
@@ -1698,7 +1711,7 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
             if old_agents_skills.is_dir():
                 diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only, managed_roots=managed_skill_roots))
         if "antigravity" in agents:
-            diffs.extend(sync_antigravity_skills(env, src_skills, skipped, check_only=check_only))
+            diffs.extend(sync_antigravity_skills(env, src_skills, skipped, check_only=check_only, managed_roots=managed_skill_roots))
 
     if do_mcp:
         import kit as kit_mod

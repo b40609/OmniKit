@@ -248,6 +248,52 @@ def test_sync_dir_junctions_preserves_unmanaged_third_party_omnikit_link(tmp_pat
     assert sync.same_path(sync.link_target(active2 / "omnikit"), spoof)
 
 
+def test_antigravity_legacy_cleanup_preserves_third_party_and_dev_checkout_switches(tmp_path: Path):
+    """PR #63 R3 回歸：AG 舊目錄保留第三方同名 omnikit 連結；切換開發 checkout（repo-a -> repo-b）時 Codex 連結正確切到 repo-b。"""
+    def _put(path: Path, text: str = "# Fixture\n") -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    # 1. Antigravity 舊目錄保留第三方 omnikit junction
+    agy = tmp_path / "agy"
+    vendor = agy / "vendor" / "SKILL.md"
+    _put(vendor)
+    entry = agy / "home" / ".gemini" / "config" / "skills" / "omnikit"
+    sync.make_dir_link(vendor.parent, entry)
+    repo = agy / "repo"
+    state = agy / "state"
+    _put(state / "profiles" / "default" / "AGENTS.md")
+    _put(repo / "engine" / "skills" / "omnikit" / "SKILL.md", "repo")
+    rc, _ = sync.run_sync(
+        sync.Env(home=agy / "home", repo=repo, state=state, environ={}),
+        agents_override=["antigravity"], dev=True, do_rules=False, do_mcp=False, do_user_plugins=False,
+    )
+    assert rc == 0
+    assert sync.is_link(entry) and sync.same_path(sync.link_target(entry), vendor.parent)
+
+    # 2. 切換開發 checkout（repo-a -> repo-b）時 Codex 連結切到新 repo-b
+    dev = tmp_path / "dev"
+    d_state = dev / "state"
+    _put(d_state / "profiles" / "default" / "AGENTS.md")
+    repo_a = dev / "repo-a"
+    repo_b = dev / "repo-b"
+    _put(repo_a / "engine" / "skills" / "ambitious" / "SKILL.md", "repo-a")
+    _put(repo_b / "engine" / "skills" / "ambitious" / "SKILL.md", "repo-b")
+    rc_a, _ = sync.run_sync(
+        sync.Env(home=dev / "home", repo=repo_a, state=d_state, environ={}),
+        agents_override=["codex"], dev=True, do_rules=False, do_mcp=False, do_user_plugins=False,
+    )
+    assert rc_a == 0
+    skill_md = dev / "home" / ".codex" / "skills" / "ambitious" / "SKILL.md"
+    assert skill_md.read_text(encoding="utf-8") == "repo-a"
+    rc_b, _ = sync.run_sync(
+        sync.Env(home=dev / "home", repo=repo_b, state=d_state, environ={}),
+        agents_override=["codex"], dev=True, do_rules=False, do_mcp=False, do_user_plugins=False,
+    )
+    assert rc_b == 0
+    assert skill_md.read_text(encoding="utf-8") == "repo-b"
+
+
 def test_cockpit_shortcuts_point_to_omnikit_menu_and_ambitious():
     import tempfile
 
