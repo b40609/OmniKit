@@ -425,7 +425,7 @@ def sync_dir_junctions(skills_dir: Path, src_root: Path, wanted: list[str], chec
                 continue
             if nm not in wanted_set:
                 if is_link(item):
-                    if not _is_managed_skill_link(item, src_root):
+                    if nm not in RETIRED_OK_ALIASES and not _is_managed_skill_link(item, src_root):
                         continue
                     diffs.append(f"移除多餘 skill：{item}")
                     if not check_only:
