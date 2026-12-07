@@ -1,7 +1,7 @@
 ---
 name: omnikit
 description: OmniKit 總選單：驗收、交接、破局、體檢、面板等，回編號就做（簡寫 /ok）。
-argument-hint: "[驗收|交接|破局|體檢|瘦身|面板|調研|分派|設定|清點|診斷|卡關]"
+argument-hint: "[驗收|交接|破局|體檢|瘦身|面板|預覽|調研|分派|設定|清點|診斷|卡關]"
 disable-model-invocation: true
 ---
 

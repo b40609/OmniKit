@@ -2010,8 +2010,9 @@ def _save_tag_cache(path: Path | None, entries: dict[str, dict[str, Any]]) -> No
 
 
 def classify_thread(entry: dict[str, Any]) -> str:
-    """單條未結案對話的分流：needs_me / running / harvestable / failed / in_progress / idle。
+    """單條未結案對話的分流：needs_me / running / harvestable / failed / in_progress / deferred / idle。
 
+    正在執行（running）最優先；已手動暫緩或 T3 snooze 者歸為 deferred（稍後處理，不佔待決與收尾）；
     末句標籤優先：【等你決定】【卡住】一律算 needs_me、【進行中】不算可收尾；主線永遠不算可收尾。
     沒讀到標籤（測試、這台沒有 t3、時間預算用完）時退回舊規則：completed，或子代理 idle，算可收尾。
     讀到了但沒有標籤：只有子代理 completed／idle 算可收尾，頂層對話不猜。
@@ -2020,6 +2021,8 @@ def classify_thread(entry: dict[str, Any]) -> str:
     tag = entry.get("status_tag") or ""
     if status in RUNNING_STATES:
         return "running"
+    if entry.get("manual_deferred") or entry.get("deferred") or entry.get("snoozed"):
+        return "deferred"
     if status == "waiting":
         return "needs_me"
     if status in FAILED_STATES:
@@ -2064,6 +2067,7 @@ def probe_t3_threads(
     t3_base_url: str = "",
     t3_runner: Callable[[Path], list[dict[str, Any]] | None] | None = None,
     mainline_ids: set[str] | None = None,
+    deferred_map: dict[str, dict[str, Any]] | None = None,
     t3_show_runner: Callable[[str], str | None] | None = None,
     tag_cache: Path | None = None,
     tag_budget: dict[str, float] | None = None,
@@ -2104,13 +2108,14 @@ def probe_t3_threads(
         return {"available": False, "reason": "略過 T3 探測", "threads": []}
 
     mains = {str(x) for x in (mainline_ids or set()) if x}
+    def_map = deferred_map or {}
     cache = _load_tag_cache(tag_cache) if show is not None else {}
     cache_dirty: dict[str, dict[str, Any]] = {}
     tag_fetched = 0
     tag_deferred = 0
 
     unsettled: list[dict[str, Any]] = []
-    counts = {"running": 0, "needs_me": 0, "failed": 0, "harvestable": 0, "in_progress": 0, "idle": 0}
+    counts = {"running": 0, "needs_me": 0, "failed": 0, "harvestable": 0, "in_progress": 0, "deferred": 0, "idle": 0}
     tag_waiting_count = 0
     overloaded: list[dict[str, Any]] = []
     latest_dt: datetime | None = None
@@ -2132,6 +2137,10 @@ def probe_t3_threads(
         pr_raw = th.get("openPullRequestCount")
         open_pr_count = pr_raw if isinstance(pr_raw, int) and not isinstance(pr_raw, bool) else None
 
+        def_info = def_map.get(tid) if tid else None
+        manual_deferred = isinstance(def_info, dict)
+        is_snoozed = bool(th.get("snoozed"))
+
         entry: dict[str, Any] = {
             "thread_id": tid,
             "title": str(th.get("title") or "未命名對話"),
@@ -2147,8 +2156,12 @@ def probe_t3_threads(
             "parent_thread_id": parent_tid,
             "relationship_to_parent": rel_to_parent,
             "pinned": bool(pinned_raw) if pinned_raw is not None else None,
-            "snoozed": bool(th.get("snoozed")),
+            "snoozed": is_snoozed,
             "snoozed_until": str(th.get("snoozedUntil") or "") or None,
+            "manual_deferred": manual_deferred,
+            "deferred": manual_deferred or is_snoozed,
+            "deferred_at": str(def_info.get("deferred_at") or "") or None if manual_deferred else None,
+            "deferred_note": str(def_info.get("note") or "") if manual_deferred else "",
             "pending_background_tasks": len(th.get("pendingBackgroundTasks") or []),
             "blocked_on_thread_wait": bool(th.get("blockedOnThreadWait")),
             "open_pr_count": open_pr_count,
@@ -2223,6 +2236,7 @@ def probe_t3_threads(
         "failed_count": counts["failed"],
         "ready_to_settle_count": counts["harvestable"],
         "in_progress_count": counts["in_progress"],
+        "deferred_count": counts["deferred"],
         "overloaded_count": len(overloaded),
         "overloaded_threads": overloaded[:5],
         "latest_updated_at": iso_utc(latest_dt),
@@ -2473,6 +2487,7 @@ def collect_project(
     t3_runner: Callable[[Path], list[dict[str, Any]] | None] | None = None,
     runtime_project: dict[str, Any] | None = None,
     mainline: dict[str, Any] | None = None,
+    deferred_threads: dict[str, dict[str, Any]] | None = None,
     t3_show_runner: Callable[[str], str | None] | None = None,
     tag_budget: dict[str, float] | None = None,
 ) -> dict[str, Any]:
@@ -2511,6 +2526,7 @@ def collect_project(
             t3_base_url=cfg["t3_base_url"],
             t3_runner=t3_runner,
             mainline_ids=main_ids,
+            deferred_map=deferred_threads,
             t3_show_runner=t3_show_runner,
             tag_cache=tag_cache_path(state_dir),
             tag_budget=tag_budget,
@@ -2552,10 +2568,30 @@ def collect_project(
     ready_settle_count = int(t3_info.get("ready_to_settle_count") or 0)
     dirty_count = int(git_info.get("dirty_count") or 0)
 
+    from . import previews
+
+    try:
+        raw_previews = (
+            previews.discover_project_previews(local_path, pid)
+            if local_available and local_path
+            else {"packs": [], "pending_count": 0, "total_count": 0}
+        )
+        previews_pub = previews.public_preview_summary(raw_previews)
+    except Exception as exc:  # noqa: BLE001  單一專案預覽掃描失敗絕不可拖垮整個總覽
+        sys.stderr.write(f"[cockpit] 預覽包掃描失敗（{pid}）：{sanitize(exc)}\n")
+        previews_pub = {"packs": [], "pending_count": 0, "total_count": 0}
+
     # 球權分流判定（R1-2：不滿意待改只影響 health＝refining，不再把專案推進「卡在你身上」）
     block_reasons: list[str] = []
     if decisions:
         block_reasons.append(f"{len(decisions)} 件等你決定")
+    if previews_pub["pending_count"] > 0:
+        first_title = next(
+            (pk["title"] for pk in previews_pub["packs"] if pk.get("status") == "pending"),
+            "",
+        )
+        suffix = f"：{sanitize(first_title, 48)}" if first_title else ""
+        block_reasons.append(f"{previews_pub['pending_count']} 組樣品待挑選{suffix}")
     if next_owner == "user":
         block_reasons.append("下一步卡在你身上")
     if waiting_count > 0:
@@ -2615,7 +2651,10 @@ def collect_project(
     if not primary_t3_url and main_url:
         primary_t3_url, primary_reason = main_url, "mainline" if main_thread else "mainline_now_md"
     if not primary_t3_url:
-        latest_link = next((t["link"] for t in threads_list if t.get("link")), "")
+        latest_link = (
+            next((t["link"] for t in threads_list if t.get("link") and not t.get("deferred")), "")
+            or next((t["link"] for t in threads_list if t.get("link")), "")
+        )
         primary_t3_url, primary_reason = latest_link, "latest_thread"
     if not primary_t3_url:
         primary_t3_url, primary_reason = cfg["t3_base_url"], "t3_home"
@@ -2650,6 +2689,7 @@ def collect_project(
                       "title": main_thread.get("title") if main_thread else ""} if main_tid else None),
         "runtime": runtime_project,
         "runtime_counts": runtime_counts,
+        "previews": previews_pub,
     }
 
 
@@ -2831,10 +2871,12 @@ def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_i
 
     now_links = {str(p.get("id")): str(((p.get("now") or {}).get("main_thread")) or "") for p in projects}
     mains, main_ids, sidecar_err = threads_gov.resolve_mainlines(state_dir, now_links)
+    deferred_ids = threads_gov.all_deferred_ids(state_dir)
     sick = threads_gov.detect_sick_threads(projects, overload_items=overload_items, now=now)
     sick_ids = {x["thread_id"] for x in sick}
     attention: list[dict[str, Any]] = []
     running: list[dict[str, Any]] = []
+    deferred_list: list[dict[str, Any]] = []
     for p in projects:
         threads = (p.get("t3") or {}).get("threads") or []
         thread_needs = False
@@ -2854,6 +2896,9 @@ def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_i
                 attention.append(_warroom_item("harvestable", p, th, reason=why, mainline_ids=main_ids))
             elif bucket == "running":
                 running.append(_warroom_item("running", p, th, reason="執行中", mainline_ids=main_ids))
+            elif bucket == "deferred":
+                why = "手動暫緩" if th.get("manual_deferred") else (f"T3 延後至 {th.get('snoozed_until')}" if th.get("snoozed_until") else "T3 延後中")
+                deferred_list.append(_warroom_item("deferred", p, th, reason=why, mainline_ids=main_ids))
         # NOW.md 等你決定／下一步卡你／運行態異常這類專案層理由：沒有對應的單條對話時，掛在主線上
         other = [r for r in p.get("block_reasons") or [] if "對話" not in r]
         if p.get("lane") == "blocked_on_me" and other and not thread_needs:
@@ -2873,9 +2918,11 @@ def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_i
                                             "status_tag", "reason", "provider_instance_id", "model", "updated_at", "open_url")})
     attention.sort(key=lambda it: (KIND_ORDER.get(it["kind"], 9), it.get("updated_at") or "9999"))
     running.sort(key=lambda it: it.get("updated_at") or "", reverse=True)
+    deferred_list.sort(key=lambda it: it.get("updated_at") or "", reverse=True)
     gc = threads_gov.evaluate_gc_dry_run(projects, main_ids, now=now,
                                          log_path=log_path if log_path is not None else state_dir / "dispatch" / "log.jsonl",
-                                         sidecar_error=sidecar_err)
+                                         sidecar_error=sidecar_err,
+                                         deferred_ids=deferred_ids)
     for g in gc["proposals"]:
         g["open_url"] = safe_open_url(g.get("open_url"))
     gc_summary: dict[str, Any] = {
@@ -2889,6 +2936,7 @@ def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_i
         "schema_version": SNAPSHOT_SCHEMA_VERSION,
         "attention_queue": attention,
         "running_threads": running,
+        "deferred_threads": deferred_list,
         "sick_threads": sick,
         "pin_drift": threads_gov.pin_drift(projects, mains),
         "gc_proposals": gc["proposals"],
@@ -3273,11 +3321,14 @@ def collect_overview(
             except OSError:
                 pass
     mains = threads_gov.mainline_map(sdir, now_links)
+    def_threads = threads_gov.deferred_map(sdir)
     budget = {"remaining": float(tag_budget_s)} if tag_budget_s is not None else None
     projects = [
         collect_project(e, state_dir=sdir, cfg=cfg, now=ref_now, t3_runner=t3_runner,
                         runtime_project=runtime_by_id.get(str(e["id"]).lower()),
-                        mainline=mains.get(str(e["id"]).lower()), t3_show_runner=t3_show_runner,
+                        mainline=mains.get(str(e["id"]).lower()),
+                        deferred_threads=def_threads,
+                        t3_show_runner=t3_show_runner,
                         tag_budget=budget)
         for e in entries
     ]
@@ -3296,14 +3347,18 @@ def collect_overview(
     stale_count = 0
     overloaded_total = 0
     settle_total = 0
+    deferred_total = 0
     open_critiques_total = 0
+    pending_previews_total = 0
     for p in projects:
         counts[p["lane"]] += 1
         if p["stale"]:
             stale_count += 1
         overloaded_total += int(p["t3"].get("overloaded_count") or 0)
         settle_total += int(p["t3"].get("ready_to_settle_count") or 0)
+        deferred_total += int(p["t3"].get("deferred_count") or 0)
         open_critiques_total += p["open_critiques_count"]
+        pending_previews_total += int((p.get("previews") or {}).get("pending_count") or 0)
     runtime_total = {k: sum(p["runtime_counts"][k] for p in projects) for k in ("services", "ok", "warn", "bad", "idle")}
 
     b2_section = collect_b2_section(
@@ -3344,10 +3399,12 @@ def collect_overview(
             "stale": stale_count,
             "open_critiques": open_critiques_total,
             "ready_to_settle_threads": settle_total,
+            "deferred_threads": deferred_total,
             "overloaded_threads": overloaded_total,
             "runtime_services": runtime_total["services"],
             "runtime_bad": runtime_total["bad"],
             "runtime_warn": runtime_total["warn"],
+            "pending_previews": pending_previews_total,
         },
         "runtime": {k: v for k, v in runtime.items() if k != "projects"} if isinstance(runtime, dict) else None,
         "projects": projects,
@@ -3403,6 +3460,7 @@ def _ensure_v2_fields(doc: dict[str, Any], *, state_dir: Path) -> None:
             sys.stderr.write(f"[cockpit] 戰情台欄位計算失敗：{sanitize(exc)}\n")
     doc.setdefault("attention_queue", [])
     doc.setdefault("running_threads", [])
+    doc.setdefault("deferred_threads", [])
     doc.setdefault("sick_threads", [])
     doc.setdefault("pin_drift", [])
     doc.setdefault("gc_proposals", [])

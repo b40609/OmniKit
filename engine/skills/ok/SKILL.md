@@ -1,7 +1,7 @@
 ---
 name: ok
 description: OmniKit 總選單：驗收、交接、破局、體檢、面板等，回編號就做（同 /omnikit）。
-argument-hint: "[驗收|交接|破局|體檢|瘦身|面板|調研|分派|設定|清點|診斷|卡關]"
+argument-hint: "[驗收|交接|破局|體檢|瘦身|面板|預覽|調研|分派|設定|清點|診斷|卡關]"
 disable-model-invocation: true
 ---
 
@@ -22,6 +22,7 @@ disable-model-invocation: true
 | `audit`、`體檢` | 照 `ambitious` 的模式 C（等同 `/ambitious audit <後面的字>`）：四維度唯讀體檢，後面的字當範圍 |
 | `sweep`、`瘦身`、`降熵` | 照 `ambitious` 的模式 B（等同 `/ambitious sweep <後面的字>`） |
 | `panel`、`open`、`面板`、`控制台` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 打開本機控制面板並回報網址 |
+| `preview`、`預覽`、`樣品` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py preview list --pending` 列出待挑選預覽包；若附資料夾路徑則照 `omnikit-mobile-web` 預覽畫廊段落執行 `preview init`，再跑 `uv run ~/.omnikit/current/scripts/cockpit.py open` 開啟面板 |
 | `research`、`調研` | 照 `omnikit-research` 做 |
 | `dispatch`、`分派` | 照 `omnikit-dispatch` 做 |
 | `setup`、`設定` | 照 `omnikit-setup` 做（或直接打開本機控制面板修改） |

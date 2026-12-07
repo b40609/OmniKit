@@ -39,9 +39,9 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import collector, probes, reconciler
+from . import collector, previews, probes, reconciler, threads_gov
 
 SCRIPTS_DIR = collector.ROOT / "engine" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -305,11 +305,13 @@ class CockpitApp:
         found = tailnet_hosts() if allowed_hosts is None else allowed_hosts
         self.remote_hosts = {host_name(h) for h in found} - LOCAL_HOSTS
         self.token = token or secrets.token_urlsafe(32)
+        self.preview_secret = previews.load_or_create_preview_secret(self.state_dir, fallback_token=self.token)
         self.instance = secrets.token_hex(8)
         self.version = SERVER_VERSION
         self._lock = threading.Lock()
         self._mutate_lock = threading.Lock()
         self._cache: dict[str, tuple[float, Any]] = {}
+        self._preview_pack_cache: dict[tuple[str, str], tuple[float, Path, str, dict[str, Any]]] = {}
         # 運行態三軸：背景巡檢（start_runtime_poller，只有 serve 會開）或第一次有人來問時掃
         self.probe_system = probe_system or probes.System()
         self.wake = probes.WakeDetector()
@@ -329,9 +331,12 @@ class CockpitApp:
         with self._lock:
             if not keys:
                 self._cache.clear()
+                self._preview_pack_cache.clear()
             else:
                 for k in keys:
                     self._cache.pop(k, None)
+                if "overview" in keys or "previews" in keys:
+                    self._preview_pack_cache.clear()
 
     def _is_isolated_home(self) -> bool:
         return os.path.normcase(str(self.home_dir.resolve())) != os.path.normcase(str(Path.home().resolve()))
@@ -1010,6 +1015,86 @@ class CockpitApp:
             "doctor": doc_after,
         }
 
+    def _resolve_local_project(self, project_id: str) -> tuple[dict[str, Any], Path]:
+        cfg = collector.load_config(self.state_dir)
+        entries = collector.discover_projects(self.state_dir, cfg, default_repo_root=self.default_repo_root)
+        target = next((e for e in entries if str(e.get("id") or "").lower() == project_id.lower()), None)
+        if target is None:
+            raise FileNotFoundError(f"找不到專案：{project_id}")
+        raw_path = str(target.get("path") or "").strip()
+        p = Path(raw_path) if raw_path else None
+        if p is None or not p.is_dir():
+            raise FileNotFoundError(f"專案尚未設定本機目錄或目錄不存在：{project_id}")
+        return target, p
+
+    def _resolve_preview_pack_cached(self, project_id: str, pack_id: str) -> tuple[Path, str, dict[str, Any]]:
+        """5 秒 TTL 預覽路由快取（P2-6）：同頁載入 50 個子資源無須重複掃描所有專案與 NOW.md。"""
+        ckey = (project_id.lower(), pack_id)
+        now_m = time.monotonic()
+        with self._lock:
+            hit = self._preview_pack_cache.get(ckey)
+            if hit is not None and now_m < hit[0]:
+                return hit[1], hit[2], hit[3]
+        entry, proj_root = self._resolve_local_project(project_id)
+        canon_pid = str(entry["id"])
+        pack = previews.find_pack(proj_root, canon_pid, pack_id)
+        if pack is None:
+            raise FileNotFoundError(f"找不到預覽包：{canon_pid}/{pack_id}")
+        ttl = min(5.0, max(0.0, float(self.cache_ttl)))
+        if ttl > 0:
+            with self._lock:
+                self._preview_pack_cache[ckey] = (now_m + ttl, proj_root, canon_pid, pack)
+        return proj_root, canon_pid, pack
+
+    def overview_with_preview_caps(self, ov: dict[str, Any]) -> dict[str, Any]:
+        """僅於 HTTP API 回應時為各專案預覽 URL 動態注入 capability（絕不寫進磁碟 snapshot.json）。"""
+        projects_out = []
+        for p in ov.get("projects") or []:
+            np = dict(p)
+            if isinstance(p.get("previews"), dict):
+                np["previews"] = previews.attach_capabilities(p["previews"], self.preview_secret)
+            projects_out.append(np)
+        return {**ov, "projects": projects_out}
+
+    def get_project_previews(self, project_id: str) -> dict[str, Any]:
+        entry, proj_root = self._resolve_local_project(project_id)
+        raw = previews.discover_project_previews(proj_root, str(entry["id"]))
+        return previews.attach_capabilities(previews.public_preview_summary(raw), self.preview_secret)
+
+    def save_preview_decision(self, project_id: str, pack_id: str, payload: dict[str, Any]) -> dict[str, Any]:
+        entry, proj_root = self._resolve_local_project(project_id)
+        res = previews.save_preview_decision(
+            proj_root,
+            str(entry["id"]),
+            str(entry.get("name") or entry["id"]),
+            pack_id,
+            payload,
+        )
+        self.invalidate("overview", "previews")
+        return res
+
+    def open_preview_windows(self, payload: dict[str, Any], *, server_port: int) -> dict[str, Any]:
+        pid = str(payload.get("project_id") or "").strip()
+        pack_id = str(payload.get("pack_id") or "").strip()
+        if not pid or not pack_id:
+            raise ValueError("缺少 project_id 或 pack_id")
+        entry, proj_root = self._resolve_local_project(pid)
+        canon_pid = str(entry["id"])
+        cap = previews.preview_capability(self.preview_secret, canon_pid, pack_id)
+        item_ids = payload.get("item_ids") if isinstance(payload.get("item_ids"), list) else None
+        layout = str(payload.get("layout") or "phone_row").strip()
+        dry_run = bool(payload.get("dry_run", False))
+        return previews.open_chrome_windows(
+            proj_root,
+            canon_pid,
+            pack_id,
+            server_port=server_port,
+            capability=cap,
+            item_ids=item_ids,
+            layout=layout,
+            dry_run=dry_run,
+        )
+
     def enqueue_reconcile(self, project_id: str) -> dict[str, Any]:
         ov = self.get_overview(force_sync=False)
         target = next((p for p in ov["projects"] if p["id"].lower() == project_id.lower()), None)
@@ -1089,12 +1174,147 @@ def _make_handler(app: CockpitApp):
             remote = (not is_loopback) or (host not in LOCAL_HOSTS) or any(self.headers.get(h) for h in FORWARD_HEADERS)
             return None, remote
 
+        def _send_preview_bytes(
+            self,
+            status: int,
+            body: bytes,
+            content_type: str,
+            *,
+            headers: dict[str, str],
+            head_only: bool = False,
+        ) -> None:
+            if status >= 400:
+                self.close_connection = True
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            for hk, hv in headers.items():
+                self.send_header(hk, hv)
+            if getattr(self, "close_connection", False):
+                self.send_header("Connection", "close")
+            self.end_headers()
+            if not head_only:
+                self.wfile.write(body)
+
+        def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+            """覆寫預設錯誤回應（P2-4）：確保已解析出 /previews/** 路徑之錯誤（如 TRACE 501、431）帶最嚴格 sandbox CSP。"""
+            raw_p = str(getattr(self, "path", "") or "")
+            try:
+                p_only = urlparse(raw_p).path if raw_p else ""
+            except ValueError:
+                p_only = ""
+            if p_only == "/previews" or p_only.startswith("/previews/"):
+                self._send_preview_error(int(code), str(message or "不支援或無效的預覽請求"))
+                return
+            super().send_error(code, message, explain)
+
+        def _send_preview_error(self, status: int, message: str, *, head_only: bool = False) -> None:
+            err_headers = previews.build_preview_headers(is_document=True)
+            body = json.dumps({"error": message}, ensure_ascii=False).encode("utf-8")
+            self._send_preview_bytes(status, body, "application/json; charset=utf-8", headers=err_headers, head_only=head_only)
+
+        def _is_preview_referer(self) -> bool:
+            ref = str(self.headers.get("Referer") or "").strip()
+            if not ref:
+                return False
+            try:
+                rpath = urlparse(ref).path
+            except ValueError:
+                return True
+            return rpath == "/previews" or rpath.startswith("/previews/")
+
+        def _handle_preview_request(self, *, head_only: bool = False) -> None:
+            why, remote = self._access()
+            if why:
+                self._send_preview_error(HTTPStatus.FORBIDDEN, why, head_only=head_only)
+                return
+            raw_host = str(self.headers.get("Host") or "").strip()
+            if not raw_host or not re.fullmatch(r"[A-Za-z0-9._:\[\]-]{1,255}", raw_host):
+                self._send_preview_error(HTTPStatus.FORBIDDEN, "無效的 Host 標頭", head_only=head_only)
+                return
+
+            parsed = urlparse(self.path)
+            raw_path = parsed.path
+            # 格式：/previews/<cap>/<project_id>/<pack_id>/<rel_path...>（P1-2 capability 防跨站讀取資產與探測）
+            if not raw_path.startswith("/previews/"):
+                self._send_preview_error(HTTPStatus.NOT_FOUND, "找不到預覽資源", head_only=head_only)
+                return
+            rest = raw_path[len("/previews/"):]
+            parts = rest.split("/", 3)
+            if len(parts) < 3 or not parts[0] or not parts[1] or not parts[2]:
+                self._send_preview_error(HTTPStatus.NOT_FOUND, "找不到預覽資源", head_only=head_only)
+                return
+
+            raw_cap, raw_pid, raw_pack = parts[0], parts[1], parts[2]
+            raw_rel = parts[3] if len(parts) == 4 else ""
+            if not previews.CAPABILITY_RE.match(raw_cap):
+                self._send_preview_error(HTTPStatus.NOT_FOUND, "找不到預覽資源", head_only=head_only)
+                return
+            if "\\" in raw_pid or "\\" in raw_pack or "%5c" in raw_pid.lower() or "%5c" in raw_pack.lower():
+                self._send_preview_error(HTTPStatus.NOT_FOUND, "找不到預覽資源", head_only=head_only)
+                return
+            pid = unquote(raw_pid)
+            pack_id = unquote(raw_pack)
+            if not previews.PACK_ID_RE.match(pack_id):
+                self._send_preview_error(HTTPStatus.NOT_FOUND, "找不到預覽資源", head_only=head_only)
+                return
+
+            # 先驗證 capability（未通過前一律統一回 404，絕不洩漏專案或預覽包是否存在）
+            expected_cap = previews.preview_capability(app.preview_secret, pid, pack_id)
+            if not hmac.compare_digest(raw_cap, expected_cap):
+                self._send_preview_error(HTTPStatus.NOT_FOUND, "找不到預覽資源", head_only=head_only)
+                return
+
+            try:
+                proj_root, canon_pid, pack = app._resolve_preview_pack_cached(pid, pack_id)
+                # 二次以正規專案代號確認 capability（防大小寫或別名漂移）
+                canon_cap = previews.preview_capability(app.preview_secret, canon_pid, pack_id)
+                if not hmac.compare_digest(raw_cap, canon_cap):
+                    self._send_preview_error(HTTPStatus.NOT_FOUND, "找不到預覽資源", head_only=head_only)
+                    return
+                target, mime, is_doc = previews.safe_resolve_preview_file(proj_root, Path(pack["pack_root"]), raw_rel)
+                xfp = str(self.headers.get("X-Forwarded-Proto") or "").strip().lower()
+                # P2-3 修補：僅於實際 HTTPS 反代（X-Forwarded-Proto: https 或 Tailscale Serve 標頭）時用 https
+                is_https = remote and (
+                    xfp == "https"
+                    or bool(self.headers.get("Tailscale-User-Login"))
+                    or bool(self.headers.get("Tailscale-Headers-Info"))
+                )
+                scheme = "https" if is_https else "http"
+                cockpit_origin = f"{scheme}://{raw_host}"
+                pack_url_prefix = f"{cockpit_origin}/previews/{canon_cap}/{quote(canon_pid, safe='')}/{quote(pack_id, safe='')}/"
+                hdrs = previews.build_preview_headers(
+                    is_document=is_doc,
+                    is_svg=(mime == "image/svg+xml"),
+                    pack_url_prefix=pack_url_prefix,
+                    cockpit_origin=cockpit_origin,
+                    allow_google_fonts=bool(pack.get("allow_google_fonts", False)),
+                    req_origin=str(self.headers.get("Origin") or ""),
+                    sec_fetch_dest=str(self.headers.get("Sec-Fetch-Dest") or ""),
+                )
+                body = target.read_bytes()
+                self._send_preview_bytes(HTTPStatus.OK, body, mime, headers=hdrs, head_only=head_only)
+            except previews.PreviewSecurityError as exc:
+                self._send_preview_error(exc.status, collector.sanitize(exc), head_only=head_only)
+            except previews.PreviewTooLargeError as exc:
+                self._send_preview_error(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, collector.sanitize(exc), head_only=head_only)
+            except FileNotFoundError as exc:
+                self._send_preview_error(HTTPStatus.NOT_FOUND, collector.sanitize(exc), head_only=head_only)
+            except Exception as exc:  # noqa: BLE001
+                sys.stderr.write(f"[cockpit-preview-error] {self.path}: {traceback.format_exc()}\n")
+                self._send_preview_error(HTTPStatus.INTERNAL_SERVER_ERROR, collector.sanitize(exc), head_only=head_only)
+
         def _guard_read(self) -> bool:
             why, _ = self._access()
             if not why and urlparse(self.path).path.startswith("/api/"):
                 sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
                 if sfs and sfs not in ("same-origin", "none"):
                     why = "跨站請求不得讀取控制面板 API"
+                origin = str(self.headers.get("Origin") or "").strip().lower()
+                if not why and origin == "null":
+                    why = "沙盒隔離來源不得讀取控制面板 API"
+                if not why and self._is_preview_referer():
+                    why = "預覽沙盒頁面不得存取控制面板 API"
             if why:
                 self._drain_body()
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": why})
@@ -1110,8 +1330,12 @@ def _make_handler(app: CockpitApp):
             if not why and sfs and sfs not in ("same-origin", "none"):
                 why = "跨站請求已被阻擋（Sec-Fetch-Site 非 same-origin）"
             origin = self.headers.get("Origin")
-            if not why and origin and not _origin_matches_server(origin, self.server.server_address[1]):
+            if not why and origin is not None and (
+                str(origin).strip().lower() == "null" or not _origin_matches_server(origin, self.server.server_address[1])
+            ):
                 why = "來源（Origin）主機或連接埠與目前控制面板不一致"
+            if not why and self._is_preview_referer():
+                why = "預覽沙盒頁面不得發起寫入操作"
             if not why and not hmac.compare_digest(str(self.headers.get(TOKEN_HEADER) or ""), app.token):
                 why = f"缺少或錯誤的 {TOKEN_HEADER}：請重新整理頁面再試"
             if why:
@@ -1162,22 +1386,82 @@ def _make_handler(app: CockpitApp):
             cache = "no-cache" if target.suffix.lower() in (".html", ".js", ".css", ".webmanifest") else "public, max-age=3600"
             self._send_bytes(HTTPStatus.OK, target.read_bytes(), mime, cache_control=cache)
 
+        def do_HEAD(self) -> None:
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/previews" or path.startswith("/previews/"):
+                self._handle_preview_request(head_only=True)
+                return
+            if not self._guard_read():
+                return
+            if path == "/api/health":
+                self._send_bytes(HTTPStatus.OK, b"", "application/json; charset=utf-8")
+                return
+            if path.startswith("/api/"):
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"", "application/json; charset=utf-8")
+                return
+            clean = path.lstrip("/") or "index.html"
+            if clean == "index":
+                clean = "index.html"
+            base = STATIC_DIR.resolve()
+            target = (base / clean).resolve()
+            if (base in target.parents or target == base) and target.is_file():
+                mime = MIME_MAP.get(target.suffix.lower()) or "application/octet-stream"
+                self._send_bytes(HTTPStatus.OK, b"", mime)
+                return
+            self._send_bytes(HTTPStatus.NOT_FOUND, b"", "text/plain; charset=utf-8")
+
+        def do_PUT(self) -> None:
+            parsed = urlparse(self.path)
+            self._drain_body()
+            if parsed.path == "/previews" or parsed.path.startswith("/previews/"):
+                self._send_preview_error(HTTPStatus.METHOD_NOT_ALLOWED, "預覽路由僅允許唯讀 GET/HEAD")
+                return
+            self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "不支援的 HTTP 方法"})
+
+        def do_DELETE(self) -> None:
+            parsed = urlparse(self.path)
+            self._drain_body()
+            if parsed.path == "/previews" or parsed.path.startswith("/previews/"):
+                self._send_preview_error(HTTPStatus.METHOD_NOT_ALLOWED, "預覽路由僅允許唯讀 GET/HEAD")
+                return
+            self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "不支援的 HTTP 方法"})
+
+        def do_OPTIONS(self) -> None:
+            parsed = urlparse(self.path)
+            self._drain_body()
+            if parsed.path == "/previews" or parsed.path.startswith("/previews/"):
+                self._send_preview_error(HTTPStatus.METHOD_NOT_ALLOWED, "預覽路由僅允許唯讀 GET/HEAD")
+                return
+            self._send_json(HTTPStatus.METHOD_NOT_ALLOWED, {"error": "不支援的 HTTP 方法"})
+
         def do_GET(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
             qs = parse_qs(parsed.query)
+
+            if path == "/previews" or path.startswith("/previews/"):
+                self._handle_preview_request(head_only=False)
+                return
 
             if not self._guard_read():
                 return
             try:
                 if path == "/api/session":
                     sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+                    sfm = str(self.headers.get("Sec-Fetch-Mode") or "").strip().lower()
                     if sfs and sfs not in ("same-origin", "none"):
                         self._send_json(HTTPStatus.FORBIDDEN, {"error": "跨站請求不得讀取工作階段憑證"})
                         return
+                    if sfm == "navigate":
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "禁止透過頁面導覽直接讀取工作階段憑證"})
+                        return
                     origin = self.headers.get("Origin")
-                    if origin and not _origin_matches_server(origin, self.server.server_address[1]):
+                    if origin and (str(origin).strip().lower() == "null" or not _origin_matches_server(origin, self.server.server_address[1])):
                         self._send_json(HTTPStatus.FORBIDDEN, {"error": "跨來源請求不得讀取工作階段憑證"})
+                        return
+                    if self._is_preview_referer():
+                        self._send_json(HTTPStatus.FORBIDDEN, {"error": "預覽沙盒頁面不得讀取工作階段憑證"})
                         return
                     _, remote = self._access()
                     self._send_json(
@@ -1210,7 +1494,7 @@ def _make_handler(app: CockpitApp):
 
                 if path == "/api/overview":
                     sync = qs.get("sync", ["0"])[0] in ("1", "true", "yes")
-                    self._send_json(HTTPStatus.OK, app.get_overview(force_sync=sync))
+                    self._send_json(HTTPStatus.OK, app.overview_with_preview_caps(app.get_overview(force_sync=sync)))
                     return
 
                 if path == "/api/snapshot":
@@ -1268,12 +1552,17 @@ def _make_handler(app: CockpitApp):
                         if parts[3] == "probes":
                             self._send_json(HTTPStatus.OK, app.describe_probes(pid))
                             return
+                        if parts[3] == "previews":
+                            self._send_json(HTTPStatus.OK, app.get_project_previews(pid))
+                            return
 
                 if not path.startswith("/api/"):
                     self._serve_static(path.lstrip("/"))
                     return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "找不到 API 端點"})
+            except previews.PreviewSecurityError as exc:
+                self._send_json(exc.status, {"error": collector.sanitize(exc)})
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": collector.sanitize(exc)})
             except FileNotFoundError as exc:
@@ -1285,6 +1574,10 @@ def _make_handler(app: CockpitApp):
         def do_POST(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+            if path == "/previews" or path.startswith("/previews/"):
+                self._drain_body()
+                self._send_preview_error(HTTPStatus.METHOD_NOT_ALLOWED, "預覽路由僅允許唯讀 GET/HEAD")
+                return
             if not self._guard_write():
                 return
             try:
@@ -1461,7 +1754,34 @@ def _make_handler(app: CockpitApp):
                     self._send_json(HTTPStatus.OK, {"ok": True, "stopping": True})
                     return
 
+                if path == "/api/previews/open-windows":
+                    res = app.open_preview_windows(body, server_port=self.server.server_address[1])
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/threads/defer":
+                    if not isinstance(body.get("deferred"), bool):
+                        raise ValueError("deferred 欄位必須為布林值")
+                    res = threads_gov.set_thread_deferred(
+                        app.state_dir,
+                        str(body.get("thread_id") or ""),
+                        deferred=body["deferred"],
+                        project_id=str(body.get("project_id") or ""),
+                        title=str(body.get("title") or ""),
+                        note=str(body.get("note") or ""),
+                    )
+                    app.invalidate("overview")
+                    self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                    return
+
                 parts = [p for p in path.split("/") if p]
+                if len(parts) == 6 and parts[0] == "api" and parts[1] == "projects" and parts[3] == "previews" and parts[5] == "decision":
+                    pid = unquote(parts[2])
+                    pack_id = unquote(parts[4])
+                    res = app.save_preview_decision(pid, pack_id, body)
+                    self._send_json(HTTPStatus.OK, res)
+                    return
+
                 if len(parts) == 4 and parts[0] == "api" and parts[1] == "projects":
                     pid = unquote(parts[2])
                     if parts[3] == "reconcile":
@@ -1494,8 +1814,12 @@ def _make_handler(app: CockpitApp):
                         return
 
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "找不到 API 端點"})
+            except previews.PreviewSecurityError as exc:
+                self._send_json(exc.status, {"error": collector.sanitize(exc)})
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": collector.sanitize(exc)})
+            except threads_gov.SidecarReadError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": collector.sanitize(exc)})
             except FileExistsError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": collector.sanitize(exc)})
             except FileNotFoundError as exc:
@@ -1507,6 +1831,10 @@ def _make_handler(app: CockpitApp):
         def do_PATCH(self) -> None:
             parsed = urlparse(self.path)
             path = parsed.path
+            if path == "/previews" or path.startswith("/previews/"):
+                self._drain_body()
+                self._send_preview_error(HTTPStatus.METHOD_NOT_ALLOWED, "預覽路由僅允許唯讀 GET/HEAD")
+                return
             if not self._guard_write():
                 return
             try:

@@ -305,6 +305,35 @@
     </form>
   </dialog>
 
+  <!-- 專案樣品內嵌預覽與同頁並排比較抽屜（iframe 嚴禁 allow-same-origin） -->
+  <dialog id="dlg-preview" class="modal preview-modal" aria-label="樣品預覽與比較">
+    <div class="pv-dlg-head">
+      <div class="pv-dlg-title-wrap">
+        <h3 id="pv-dlg-title">樣品預覽</h3>
+        <span class="pv-dlg-sub" id="pv-dlg-sub"></span>
+      </div>
+      <div class="pv-dlg-controls">
+        <div class="seg-filters pv-seg" id="pv-mode-switch" role="group" aria-label="預覽模式">
+          <button type="button" class="seg-btn is-active" data-pv-mode="single" aria-pressed="true">單頁</button>
+          <button type="button" class="seg-btn" data-pv-mode="compare" aria-pressed="false">雙欄並排</button>
+        </div>
+        <div class="seg-filters pv-seg" id="pv-vp-switch" role="group" aria-label="預覽寬度">
+          <button type="button" class="seg-btn" data-pv-vp="phone" aria-pressed="false">390</button>
+          <button type="button" class="seg-btn" data-pv-vp="mobile" aria-pressed="false">402</button>
+          <button type="button" class="seg-btn is-active" data-pv-vp="desktop" aria-pressed="true">桌機</button>
+        </div>
+        <a class="btn btn-sm" id="pv-dlg-ext" href="#" target="_blank" rel="noopener noreferrer">滿版新分頁</a>
+        <button type="button" class="btn btn-sm btn-quiet" id="pv-dlg-close">關閉</button>
+      </div>
+    </div>
+    <div class="pv-dlg-chips" id="pv-dlg-chips"></div>
+    <div class="pv-dlg-stage" id="pv-dlg-stage"></div>
+    <div class="pv-dlg-foot">
+      <span class="pv-dlg-kbd" id="pv-dlg-kbd">快捷鍵：← / → 切版 · 1-9 快切 · Space 勾選候選 · X 淘汰 · Esc 關閉</span>
+      <div class="pv-dlg-foot-actions" id="pv-dlg-foot-actions"></div>
+    </div>
+  </dialog>
+
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
   <script src="/app.js" defer></script>
