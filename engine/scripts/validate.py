@@ -25,7 +25,7 @@ pre-commit 與 CI 也不該因為這台的個人檔案失敗。看板用的 prof
 所以預設不讀。有問題的私有模組不載入、列出原因，不算名冊的錯。
 
 用法：uv run engine/scripts/validate.py [--data <資料目錄>] [--strict-skills]
-      --strict-skills：Skill Linter 的軟警告也算失敗（預設只提醒；硬規則 SKL-001 到 SKL-008 一律阻斷）
+      --strict-skills：Skill Linter 的軟警告也算失敗（預設只提醒；硬規則 SKL-001 到 SKL-009 一律阻斷）
 """
 import argparse
 import ast
@@ -34,18 +34,18 @@ import json
 import math
 import os
 import re
+import stat
 import sys
 from collections import Counter
 from datetime import date as dt_date
 from pathlib import Path
 
-import yaml
-from jsonschema import Draft202012Validator
-from jsonschema.exceptions import best_match
-
 import dispatch  # 同目錄的 dispatch.py：子任務分派政策的檢查
 import dispositions  # 同目錄的 dispositions.py：工具決定帳的處置對照
 import profiles  # 同目錄的 profiles.py：這台選的 profile
+import yaml
+from jsonschema import Draft202012Validator
+from jsonschema.exceptions import best_match
 
 ROOT = Path(__file__).resolve().parents[2]
 SCHEMA = ROOT / "engine" / "schema"
@@ -397,6 +397,11 @@ SKILL_COLLISION_THRESHOLD = 0.45
 SKILL_SPLIT_BYTES = 12_000       # 內文超過這麼大卻沒有 references/ 分流：軟警告
 SKILL_CODE_BLOCK_MAX_LINES = 80  # 單一 fenced code block 超過這麼多行：軟警告
 SKILL_EXEC_MIN_LINES = 60        # 超過這麼多行又含指令或 scripts/ 的算「執行型 Skill」
+# 純手動技能（disable-model-invocation: true）的 description 不進模型常駐，只給真人在 / 選單看：超過這個字數就軟警告
+MANUAL_SKILL_DESC_MAX_CHARS = 60
+# engine/skills 底下判斷「殘留空殼」時不算內容的快取資料夾與系統雜檔
+_SKILL_RESIDUE_CACHE_DIRS = frozenset({"__pycache__", ".ruff_cache", ".pytest_cache", ".mypy_cache"})
+_SKILL_RESIDUE_JUNK_FILES = frozenset({"thumbs.db", "desktop.ini", ".ds_store"})
 # frontmatter 欄位白名單：agentskills.io 規格六欄，加上 Claude Code 的 disable-model-invocation 與 argument-hint
 # （argument-hint 是 Claude Code 官方欄位，既有的 ok、omnikit-watch 在用）
 SKILL_ALLOWED_FIELDS = frozenset({
@@ -698,6 +703,60 @@ def _lint_skill_refs(sd: Path, md: Path, text: str, prose: list[tuple[int, str]]
     return errors, warnings
 
 
+def _is_reparse_point(path: Path) -> bool:
+    """符號連結或 Windows junction（reparse point）。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISLNK(st.st_mode) or bool(getattr(st, "st_file_attributes", 0) & 0x400)
+
+
+def _skill_dir_has_content(top: Path) -> bool:
+    """子樹裡有沒有真正的內容：一般檔案（快取資料夾裡的、系統雜檔不算）或任何連結都算有。讀不到就當有，不判成殘留。"""
+    stack = [top]
+    while stack:
+        cur = stack.pop()
+        try:
+            children = list(cur.iterdir())
+        except OSError:
+            return True
+        for ch in children:
+            if _is_reparse_point(ch):
+                return True
+            if ch.is_dir():
+                if ch.name not in _SKILL_RESIDUE_CACHE_DIRS:
+                    stack.append(ch)
+            elif ch.name.lower() not in _SKILL_RESIDUE_JUNK_FILES:
+                return True
+    return False
+
+
+def _has_reparse_ancestor(path: Path) -> bool:
+    """檢查 path 本身或其任何上層祖先是否為 symlink／Windows junction，防止穿過上層連結誤判或誤刪外部目錄。"""
+    return any(_is_reparse_point(p) for p in (path, *path.parents))
+
+
+def skill_dir_residue(skills_root: Path | None) -> tuple[list[str], list[str]]:
+    """engine/skills 底下沒有 SKILL.md 的子資料夾，分兩種回傳 (殘留空殼, 缺 SKILL.md 的半成品)：
+    - 殘留空殼：整棵子樹沒有任何檔案（快取資料夾不算）。git 不追蹤空資料夾，退役 skill 的檔案被刪掉後，
+      資料夾若當下被別的程式佔用（例如 agent 透過 skills 連結監看），Windows 上 rmdir 失敗、git 不報錯就留下空殼。
+      不影響功能（sync 只連有 SKILL.md 的），但會讓人以為還有這些 skill，交給 doctor --prune-empty-skill-dirs 清。
+    - 半成品：有其他檔案卻沒有 SKILL.md。sync 與三家 agent 都會靜默略過，等於這個 skill 沒裝，算硬錯誤 SKL-009。
+    隱藏資料夾（. 開頭）與快取資料夾本身不算 skill，不列。"""
+    if skills_root is None or _has_reparse_ancestor(skills_root) or not skills_root.is_dir():
+        return [], []
+    residue: list[str] = []
+    broken: list[str] = []
+    for sd in sorted(skills_root.iterdir(), key=lambda p: p.name):
+        if sd.name.startswith(".") or sd.name in _SKILL_RESIDUE_CACHE_DIRS or not sd.is_dir():
+            continue
+        if (sd / "SKILL.md").is_file():
+            continue
+        (broken if _is_reparse_point(sd) or _skill_dir_has_content(sd) else residue).append(sd.name)
+    return residue, broken
+
+
 def check_skills(
     skills_root: Path | None,
     *,
@@ -717,7 +776,10 @@ def check_skills(
     - SKL-006：fenced code 以外的內文不得有無上限模糊重試句（同段寫明次數上限或退路才放行）。
     - SKL-007：fenced code 不得有前景睡眠輪詢迴圈。
     - SKL-008：給了 body_max_bytes（budget.yaml 選填鍵 skill_body_max_bytes）時，每份 SKILL.md 的 UTF-8 bytes 不得超過。
-    軟警告（不阻斷 CI；validate.py --strict-skills 才轉成失敗）：缺負面觸發詞、描述 TF-IDF 餘弦相似度 >= 0.45、
+    - SKL-009：skills 根目錄底下有檔案卻沒有 SKILL.md 的資料夾（sync 與三家 agent 都會靜默略過）。
+    軟警告（不阻斷 CI；validate.py --strict-skills 才轉成失敗）：缺負面觸發詞、兩個自動觸發技能的描述 TF-IDF 餘弦相似度 >= 0.45、
+    純手動技能 description 超過 MANUAL_SKILL_DESC_MAX_CHARS 字（只給真人在 / 選單看，要一句白話）、
+    engine/skills 底下沒有任何檔案的殘留空資料夾、
     執行型 Skill 缺驗證步驟、呼叫外部 CLI／MCP 缺結構化錯誤恢復、內文過大未分流或 code block 過長、弱模糊詞多於強約束詞。
     """
     if skills_root is None or not skills_root.is_dir():
@@ -728,6 +790,14 @@ def check_skills(
     engine_scripts = skills_root.parent / "scripts"
     engine_scripts = engine_scripts if engine_scripts.is_dir() else None
     sub_cache: dict = {}
+
+    residue, broken = skill_dir_residue(skills_root)
+    for nm in broken:
+        errors.append(f"{show(skills_root / nm)}: [SKL-009] 資料夾裡有檔案卻沒有 SKILL.md（sync 與三家 agent 都會靜默略過，"
+                      "等於沒裝）：補回 SKILL.md，或把整個資料夾移出 engine/skills")
+    for nm in residue:
+        warnings.append(f"{nm}: engine/skills 底下的殘留空資料夾（沒有任何檔案，多半是退役 skill 刪檔後 git 留下的空殼）："
+                        "確認後跑 uv run engine/scripts/doctor.py --prune-empty-skill-dirs 清掉")
 
     for sd in sorted(skills_root.iterdir()):
         sm = sd / "SKILL.md"
@@ -854,6 +924,9 @@ def check_skills(
         # ---- 軟警告 ----
         if fm.get("disable-model-invocation") is not True and not _NEG_TRIGGER_RE.search(desc):
             warnings.append(f"{sd.name}: description 未含負面觸發界線（建議補「不觸發／不適用」降低誤路由）")
+        if is_manual_only and len(desc) > MANUAL_SKILL_DESC_MAX_CHARS:
+            warnings.append(f"{sd.name}: 純手動技能的 description 有 {len(desc)} 字，超過 {MANUAL_SKILL_DESC_MAX_CHARS} 字"
+                            "（只給真人在 / 下拉選單看：改成一句白話，細節與術語留在內文）")
         body = parts[2]
         _, body_blocks = _split_fences(body)
         has_cmd = bool(body_blocks) or "scripts/" in body
@@ -867,7 +940,8 @@ def check_skills(
         weak, strong = len(_WEAK_WORD_RE.findall(body)), len(_STRONG_WORD_RE.findall(body))
         if weak > strong:
             warnings.append(f"{sd.name}: 弱模糊詞 {weak} 個多於強約束詞 {strong} 個（該做的寫成明確指令）")
-        toks = _skill_tokens(f"{sd.name} {desc}")
+        # 描述碰撞只影響模型自動選 skill：純手動技能由人點名呼叫（例如 /ok 與 /omnikit 是同一個入口），不列入比對
+        toks = _skill_tokens(f"{sd.name} {desc}") if not is_manual_only else []
         if toks:
             docs.append((sd.name, toks))
 
@@ -1030,7 +1104,7 @@ def check_routing_priors(data: Path) -> list[str]:
 
 
 def check_governance(data: Path, skills_root: Path | None = None) -> list[str]:
-    """Commit 與 CI 治理檢查（patches.yaml、review_on 標記語法、eval_doc 參照、model-priors 授權白名單、常駐預算棘輪、Skill Linter 硬規則 SKL-001 到 SKL-008），與執行期 check() 解耦。"""
+    """Commit 與 CI 治理檢查（patches.yaml、review_on 標記語法、eval_doc 參照、model-priors 授權白名單、常駐預算棘輪、Skill Linter 硬規則 SKL-001 到 SKL-009），與執行期 check() 解耦。"""
     if skills_root is None:
         skills_root = _skills_root_for(data)
     skill_errors, _ = check_skills(

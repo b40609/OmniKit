@@ -2,11 +2,24 @@
 
 [← 回到首頁](../README.md) · [安裝說明](install.md) · [使用指南](usage.md) · [子任務分派](dispatch.md) · [維護名冊](maintainer.md)
 
+- [入口分層：手動入口與背景自動](#入口分層手動入口與背景自動)
 - [設計原則](#設計原則)
 - [資料怎麼流](#資料怎麼流)
 - [無帳本對帳與檢查](#無帳本對帳與檢查)
 - [互動架構地圖](#互動架構地圖)
 - [目錄結構](#目錄結構)
+
+## 入口分層：手動入口與背景自動
+
+真人只要記 4 個手動入口（Codex 把 `/` 換成 `$`）：`/omnikit`（簡寫 `/ok`）看全部功能、`/ambitious` 破局（`audit` 體檢、`sweep` 瘦身）、`/ok 驗收`、`/ok 交接`。
+
+| 層 | 有哪些 | 什麼時候動 | 開場 Context |
+|---|---|---|---|
+| 手動入口（純手動 skill） | `omnikit` 與 `ok`（同一個總選單：選單只寫在 `skills/ok/SKILL.md`，`skills/omnikit/SKILL.md` 轉發）、`ambitious`、`omnikit-handoff`、`omnikit-setup`、`omnikit-mem`、`omnikit-watch` | 使用者打斜線指令時才動 | 0 B：`disable-model-invocation: true`（Claude Code、Antigravity 原生支援），Codex 用 `agents/openai.yaml` 的 `allow_implicit_invocation: false`；description 只給真人在 `/` 選單看，所以寫一句白話（Skill Linter 超過 60 字軟警告） |
+| 依話語自動觸發的 skill | `omnikit-verify`、`omnikit-research`、`omnikit-dispatch`、`omnikit-capabilities`、`omnikit-eval`、`omnikit-mobile-web` | 使用者說「驗收」「調研」「做不到」等話時由模型挑 | description 合計受 `data/rules/budget.yaml` 的 `auto_skill_desc_max_bytes` 棘輪管 |
+| 背景護欄與規則 | 安全底線與分派原則（常駐規則）、`harness_hooks.py`、`done_check.py`、`claim_check.py`、`session_nudge.py`、跨對話記憶熱頭 | 每次開對話或呼叫工具時自動 | 常駐規則受位元組預算棘輪管；hook 不佔 Context |
+
+新增手動入口時：`name` 不帶 `omnikit-` 前綴的要加進 `engine/scripts/sync.py` 的 `STANDALONE_OMNIKIT_SKILLS`，sync 才會把它當成 OmniKit 擁有、日後退役時自動清掉連結；`engine/skills/` 底下沒有 `SKILL.md` 的資料夾，有檔案算 Skill Linter 硬錯誤 SKL-009，完全空的殘留（git 刪退役 skill 後留下的空殼）只軟警告，確認後跑 `uv run engine/scripts/doctor.py --prune-empty-skill-dirs` 清掉。
 
 ## 設計原則
 
@@ -106,7 +119,12 @@ engine/                      引擎：不用改
   schema/                    名冊與槽位的 JSON Schema
   scripts/                   安裝與移除（install.ps1／uninstall.ps1）、無帳本同步與健康檢查（sync.py／doctor.py）、profile 與帳號池、子任務分派、能力清點、名冊驗證與看板建置、護欄與提醒 hook
   site/                      看板的樣式與程式、匯出的架構地圖（map.html），以及 README 門面圖的產生器（readme_art.py）
-  skills/ok/                 唯一簡短總入口選單（/ok、$ok，支援編號或白話對應）
+  skills/ok/                 總入口選單的唯一一份（/ok、$ok，支援編號或白話對應）
+  skills/omnikit/            /omnikit、$omnikit：轉發到 skills/ok/SKILL.md 的同一個總選單
+  skills/ambitious/          破局、瘦身（sweep）與四維度體檢（audit）的手動 skill
+  skills/omnikit-verify/     防假完工真機驗收的 skill
+  skills/omnikit-mem/        跨對話記憶（查、寫、撤回定案）的手動 skill
+  skills/omnikit-watch/      OmniKeep 收藏對照巡檢的手動 skill
   skills/omnikit-setup/      訪談建立個人 profile 的 skill
   skills/omnikit-eval/       評估新工具的 skill
   skills/omnikit-handoff/    交接與接手的 skill

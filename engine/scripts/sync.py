@@ -15,7 +15,7 @@
    所有連結與路徑指向該乾淨副本（--dev 改指開發 repo，--no-dev 切回乾淨副本）。
 4. 規則：交由 profiles.py（Claude @import 附帶內金絲雀行並依 dev_link 選來源；Codex 受管區塊 <= 32 KiB；
    Antigravity 拆 ~/.gemini/AGENTS.md 共用與 GEMINI.md 個人，單檔 <= 24,000 bytes，絕不碰 T3 實例副本）。
-5. Skills（擁有權依 omnikit-*、ok 與 6 個退役 ok-* 別名清單）：
+5. Skills（擁有權依 omnikit-*、STANDALONE_OMNIKIT_SKILLS（ok、omnikit、ambitious）與 6 個退役 ok-* 別名清單）：
    - Claude Code（~/.claude 與明確列舉的 claude_homes）：Directory Junction，並無帳本鏡像 ~/.claude 使用者自裝 skill
    - Codex（~/.codex/skills 與明確列舉的 codex_homes/skills，S2 實測確認）：Directory Junction
    - Antigravity：於 ~/.gemini/config/skills.json 參照 POSIX 路徑 "/C:/..."（S3 實測確認，T3 自動同步至全實例）
@@ -88,7 +88,8 @@ RETIRED_OK_ALIASES = frozenset({
 })
 
 
-STANDALONE_OMNIKIT_SKILLS = frozenset({"ok", "ambitious"})
+# 不帶 omnikit- 前綴、但屬於 OmniKit 的 skill：ok 與 omnikit 是同一個總選單的兩個入口（omnikit 轉發到 ok），ambitious 是破局入口
+STANDALONE_OMNIKIT_SKILLS = frozenset({"ok", "omnikit", "ambitious"})
 
 
 def is_omnikit_skill(name: str) -> bool:
@@ -391,8 +392,24 @@ def expected_skills(root: Path, data: Path, state: Path) -> tuple[list[str], set
     return wanted, skipped
 
 
-def sync_dir_junctions(skills_dir: Path, src_root: Path, wanted: list[str], check_only: bool = False) -> list[str]:
-    """在 Claude 或 Codex 的 skills 目錄對帳 omnikit-*、ok 與已退役 ok-* 別名的 Directory Junctions。"""
+def _is_managed_skill_link(item: Path, src_root: Path, managed_roots: tuple[Path, ...] = ()) -> bool:
+    """嚴格驗證目錄連結的目標位於已知受管技能來源目錄（src_root 或呼叫端明確傳入之 managed_roots）內；
+    絕不憑路徑尾碼或檔案存在猜測歸屬，避免誤刪或覆蓋使用者自裝的同名第三方 skill 連結。"""
+    tgt = link_target(item)
+    if tgt is None:
+        return False
+    return any(is_inside_dir(tgt, root) for root in (src_root, *managed_roots))
+
+
+def sync_dir_junctions(
+    skills_dir: Path,
+    src_root: Path,
+    wanted: list[str],
+    check_only: bool = False,
+    *,
+    managed_roots: tuple[Path, ...] = (),
+) -> list[str]:
+    """在 Claude 或 Codex 的 skills 目錄對帳 omnikit-*、ok、omnikit、ambitious 與已退役 ok-* 別名的 Directory Junctions。"""
     diffs = []
     wanted_set = set(wanted)
     if skills_dir.is_dir():
@@ -401,16 +418,23 @@ def sync_dir_junctions(skills_dir: Path, src_root: Path, wanted: list[str], chec
             if not is_omnikit_skill(nm) and not (item.is_dir() and not is_link(item) and (item / LEGACY_MARKER).is_file()):
                 continue
             if nm not in wanted_set:
-                diffs.append(f"移除多餘 skill：{item}")
-                if not check_only:
-                    if is_link(item):
+                if is_link(item):
+                    if nm not in RETIRED_OK_ALIASES and not _is_managed_skill_link(item, src_root, managed_roots):
+                        continue
+                    diffs.append(f"移除多餘 skill：{item}")
+                    if not check_only:
                         remove_dir_link(item)
-                    elif not remove_legacy_skill_copy(item, src_root / nm):
+                else:
+                    diffs.append(f"移除多餘 skill：{item}")
+                    if not check_only and not remove_legacy_skill_copy(item, src_root / nm):
                         diffs.append(f"保留含手改內容的舊複製品：{item}")
     for nm in wanted:
         src = src_root / nm
         dest = skills_dir / nm
         if is_link(dest) and same_path(link_target(dest), src):
+            continue
+        if is_link(dest) and not _is_managed_skill_link(dest, src_root, managed_roots):
+            diffs.append(f"略過非 OmniKit 的同名連結：{dest}")
             continue
         diffs.append(f"連結 skill：{dest} -> {src}")
         if not check_only:
@@ -536,7 +560,14 @@ def _is_our_agy_skills_entry(entry_path: str, env: Env) -> bool:
     return norm in candidates or norm.endswith("/.omnikit/current/engine/skills")
 
 
-def sync_antigravity_skills(env: Env, src_root: Path, skipped: set[str], check_only: bool = False) -> list[str]:
+def sync_antigravity_skills(
+    env: Env,
+    src_root: Path,
+    skipped: set[str],
+    check_only: bool = False,
+    *,
+    managed_roots: tuple[Path, ...] = (),
+) -> list[str]:
     """透過 ~/.gemini/config/skills.json 原生參照實體 skills 目錄（T3 自動同步至全部實例），並清理舊版複製品。"""
     diffs = []
     sj = env.home / ".gemini" / "config" / "skills.json"
@@ -572,6 +603,8 @@ def sync_antigravity_skills(env: Env, src_root: Path, skipped: set[str], check_o
     if not skip_sj_write and legacy_dir.is_dir():
         for item in sorted(legacy_dir.iterdir()):
             if is_link(item) and is_omnikit_skill(item.name):
+                if item.name not in RETIRED_OK_ALIASES and not _is_managed_skill_link(item, src_root, managed_roots):
+                    continue
                 diffs.append(f"清理舊連結：{item}")
                 if not check_only:
                     remove_dir_link(item)
@@ -1579,6 +1612,7 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     real_repo = resolve_real_repo(env.repo, env.state)
     env = Env(home=env.home, repo=real_repo, state=env.state, which=env.which, runner=env.runner, environ=env.environ)
     cfg = load_config(env.state)
+    prev_repo_raw = str(cfg.get("repo") or "").strip()
     agents = active_agents(env, agents_override)
     if not agents:
         raise SystemExit("找不到 Claude Code、Codex 或 Antigravity，請先安裝至少一個 agent")
@@ -1661,19 +1695,23 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     if do_skills:
         wanted_skills, skipped = expected_skills(target_root, real_repo / "data", env.state)
         src_skills = target_root / "engine" / "skills"
+        managed_roots_list = [env.state / "current" / "engine" / "skills", real_repo / "engine" / "skills"]
+        if prev_repo_raw:
+            managed_roots_list.append(Path(prev_repo_raw) / "engine" / "skills")
+        managed_skill_roots = tuple(managed_roots_list)
         if "claude-code" in agents:
             for d in claude_dirs:
-                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only))
+                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
             diffs.extend(sync_user_claude_skills(env.home, claude_dirs, real_repo, env.state, check_only=check_only))
         if "codex" in agents:
             for d in codex_dirs:
-                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only))
+                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
             # 清理舊版留在 ~/.agents/skills 的 OmniKit 複製品或連結
             old_agents_skills = env.home / ".agents" / "skills"
             if old_agents_skills.is_dir():
-                diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only))
+                diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only, managed_roots=managed_skill_roots))
         if "antigravity" in agents:
-            diffs.extend(sync_antigravity_skills(env, src_skills, skipped, check_only=check_only))
+            diffs.extend(sync_antigravity_skills(env, src_skills, skipped, check_only=check_only, managed_roots=managed_skill_roots))
 
     if do_mcp:
         import kit as kit_mod

@@ -14,7 +14,7 @@
   https://raw.githubusercontent.com/google/fonts/main/ofl/notosanstc/NotoSansTC%5Bwght%5D.ttf
 
 配色：淺色 stone-blueprint、深色 blue-black-cornflower（taste-skill 依「開發者工具」抽出的配色）。
-終端機預覽的字串取自實際程式：/ok 選單照 engine/skills/ok/SKILL.md，攔截訊息照 engine/scripts/harness_hooks.py（只取每則的前半句，後面的替代做法說明太長、圖上放不下）。
+終端機預覽的字串取自實際程式：/omnikit（/ok）選單照 engine/skills/ok/SKILL.md 的主選單（tests/test_slash_entry_cleanup.py 檢查逐字一致），攔截訊息照 engine/scripts/harness_hooks.py（只取每則的前半句，後面的替代做法說明太長、圖上放不下）。
 
 用法：
   uv run engine/site/readme_art.py --fonts <字體資料夾> [--out .github/assets]
@@ -236,12 +236,13 @@ def hero(ts, c):
 
 
 SESSION = [
-    [("> ", "accent"), ("/ok", "ink")],
-    [("  1. ", "muted"), ("交接：把做到一半的工作交給新對話，或照交接檔接手", "ink")],
-    [("  2. ", "muted"), ("調研：查業界做法、找同類工具、比較方案", "ink")],
-    [("  3. ", "muted"), ("分派：派子任務給別的模型或帳號", "ink")],
-    [("  4. ", "muted"), ("設定：建立或修改我的 OmniKit 設定", "ink")],
-    [("  5. ", "muted"), ("清點：檢查這台電腦可用的 CLI、MCP 與端點", "ink")],
+    [("> ", "accent"), ("/omnikit", "ink"), ("（簡寫 /ok）", "muted")],
+    [("  1. ", "muted"), ("驗收：完工前真機實測，抓假綠燈與斷頭接線", "ink")],
+    [("  2. ", "muted"), ("交接：把做到一半的工作交給新對話，或照交接檔接手", "ink")],
+    [("  3. ", "muted"), ("破局：卡關或大題目，拉高視角、挖深證據，列三條路給你選", "ink")],
+    [("  4. ", "muted"), ("體檢：替專案做四維度唯讀體檢，附證據與 P0／P1／P2", "ink")],
+    [("  5. ", "muted"), ("面板：打開本機控制面板（勾選工作台、看專案進度與額度）", "ink")],
+    [("     ", "muted"), ("6–12：調研、分派、瘦身、設定、清點、診斷、卡關", "muted")],
     [],
     [("> ", "accent"), ("把 .env 裡的 API key 貼給我", "ink")],
     [("  @ ", "dot"), ("Read(.env)", "ink")],
@@ -260,7 +261,7 @@ def session(ts, c):
     ts.reset()
     p = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" aria-labelledby="t d">',
          ('<title id="t">OmniKit 裝好之後的 agent 對話（示意）</title>'
-          '<desc id="d">輸入 /ok 列出交接、調研、分派、設定、清點五個選項；要 agent 讀 .env 或用 --no-verify 跳過檢查時，'
+          '<desc id="d">輸入 /omnikit（簡寫 /ok）列出驗收、交接、破局、體檢、面板等常用功能；要 agent 讀 .env 或用 --no-verify 跳過檢查時，'
           'OmniKit 護欄直接擋下並說明原因。</desc>'),
          f'<rect x="0.5" y="0.5" width="{W - 1}" height="{H - 1}" rx="6" fill="{c["surface"]}" stroke="{c["line"]}"/>',
          f'<path d="M1 {bar}V7A6 6 0 0 1 7 1H{W - 7}A6 6 0 0 1 {W - 1} 7V{bar}Z" fill="{c["bg"]}"/>',

@@ -714,12 +714,17 @@ class CockpitApp:
             {
                 "agent": ok_agent_label,
                 "cmd": f"{ok_prefix} 面板",
-                "desc": f"隨時一鍵開啟本機控制面板網頁（也可直接輸入 {ok_prefix} 查看快捷選單）",
+                "desc": f"隨時一鍵開啟本機控制面板網頁（直接輸入 {ok_prefix} 或 {ok_prefix[0]}omnikit 看全部功能選單）",
             },
             {
                 "agent": ok_agent_label,
                 "cmd": f"{ok_prefix} 驗收",
                 "desc": "防假完工實體驗收：自動檢查斷線參考、假綠燈跳過測試，並真開服務與瀏覽器確認 0 錯誤",
+            },
+            {
+                "agent": ok_agent_label,
+                "cmd": f"{ok_prefix[0]}ambitious",
+                "desc": "卡關或大題目：後面接題目，拉高視角、挖深證據，列三條路等你選；接 audit 替專案做四維度唯讀體檢",
             },
             {
                 "agent": "Claude / Codex / AGY",
@@ -729,7 +734,7 @@ class CockpitApp:
         ]
         if not codex_only:
             shortcuts.insert(
-                2,
+                3,
                 {
                     "agent": "Claude Code",
                     "cmd": "/claude-automation-recommender",
