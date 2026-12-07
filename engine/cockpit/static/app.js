@@ -41,6 +41,8 @@
     b2InboxFilter: "all",
     b2InboxExpanded: false,
     b2AccountsExpanded: false,
+    // 跨專案對話指揮台
+    deferredDeckOpen: false,
     // 跨專案待挑選樣品與靜態預覽
     previewDraft: {},
     previewArchivedOpen: new Set(),
@@ -158,7 +160,7 @@
 
   function renderThreadCommandDeck(ov) {
     const projects = ov?.projects || [];
-    const buckets = { attention: [], running: [], settle: [] };
+    const buckets = { attention: [], running: [], settle: [], deferred: [] };
     const statusText = {
       waiting: "等你回覆",
       failed: "執行失敗",
@@ -169,6 +171,7 @@
       queued: "排隊中",
       completed: "已完成",
       idle: "待收尾",
+      deferred: "稍後處理",
     };
 
     let t3Available = false;
@@ -177,20 +180,30 @@
       for (const th of (p.t3?.threads || [])) {
         const st = String(th.status || "idle").toLowerCase();
         const tag = String(th.status_tag || "");
+        const manualDeferred = Boolean(th.manual_deferred);
+        const isSnoozed = Boolean(th.snoozed);
+        const snoozedUntil = th.snoozed_until ? String(th.snoozed_until).slice(0, 10) : "";
         const item = {
           projectId: p.id,
           projectName: p.name || p.id,
+          threadId: String(th.thread_id || ""),
           title: th.title || "未命名對話",
           status: st,
           statusLabel: tag || statusText[st] || st,
           updatedAt: th.updated_at || "",
           overloaded: Boolean(th.overloaded),
           isSubagent: Boolean(th.is_subagent),
+          manualDeferred,
+          snoozed: isSnoozed,
+          snoozedUntil,
+          deferredLabel: manualDeferred ? "手動暫緩" : (snoozedUntil ? `T3 延後至 ${snoozedUntil}` : "T3 延後中"),
           link: safeUrl(th.link),
         };
         // 優先採用後端計算好的 bucket，避免無末句標籤的 completed 頂層對話與後端分流不一致；舊快照缺 bucket 時才回退
         const bkt = String(th.bucket || "").toLowerCase();
-        if (bkt === "needs_me" || bkt === "failed") {
+        if (bkt === "deferred") {
+          buckets.deferred.push(item);
+        } else if (bkt === "needs_me" || bkt === "failed") {
           buckets.attention.push(item);
         } else if (bkt === "running" || bkt === "in_progress") {
           buckets.running.push(item);
@@ -198,6 +211,10 @@
           if (!th.is_mainline) buckets.settle.push(item);
         } else if (bkt === "idle") {
           // 後端明確歸為 idle（例如主線或已讀末句但無標籤之頂層對話），不放進可收尾
+        } else if (st === "running" || st === "starting" || st === "preparing" || st === "queued") {
+          buckets.running.push(item);
+        } else if (manualDeferred || th.deferred || isSnoozed) {
+          buckets.deferred.push(item);
         } else if (tag === "【等你決定】" || tag === "【卡住】") {
           buckets.attention.push(item);
         } else if (tag === "【進行中】") {
@@ -206,8 +223,6 @@
           if (!th.is_mainline) buckets.settle.push(item);
         } else if (st === "waiting" || st === "failed" || st === "interrupted") {
           buckets.attention.push(item);
-        } else if (st === "running" || st === "starting" || st === "preparing" || st === "queued") {
-          buckets.running.push(item);
         } else if (!th.is_mainline && (st === "completed" || (st === "idle" && item.isSubagent))) {
           buckets.settle.push(item);
         }
@@ -224,15 +239,17 @@
     buckets.attention.sort(byUrgency);
     buckets.running.sort(byTime);
     buckets.settle.sort(byTime);
+    buckets.deferred.sort(byTime);
 
-    const total = buckets.attention.length + buckets.running.length + buckets.settle.length;
-    if (!total) {
+    const totalActive = buckets.attention.length + buckets.running.length + buckets.settle.length;
+    const totalDeferred = buckets.deferred.length;
+    if (!totalActive && !totalDeferred) {
       return `
         <section class="panel-card cmd-deck-panel" id="thread-command-deck" aria-label="跨專案對話指揮台">
           <div class="cmd-deck-empty">
             <div>
               <h2>跨專案對話指揮台</h2>
-              <p class="muted-sm">${t3Available ? "目前跨專案沒有待回覆、進行中或待收尾的 T3 對話。" : "尚未偵測到作用中的 T3 對話；在專案開啟 T3 後將自動彙整至此。"}</p>
+              <p class="muted-sm">${t3Available ? "目前跨專案沒有待回覆、進行中、待收尾或稍後處理的 T3 對話。" : "尚未偵測到作用中的 T3 對話；在專案開啟 T3 後將自動彙整至此。"}</p>
             </div>
             <button type="button" class="btn btn-sm" data-goto-tab="cockpit">前往專案狀態板</button>
           </div>
@@ -240,9 +257,9 @@
     }
 
     const cols = [
-      { key: "attention", title: "等你回覆／異常", dot: "is-warn", items: buckets.attention, empty: "目前無卡關或待回覆對話" },
-      { key: "running", title: "工作中", dot: "is-live", items: buckets.running, empty: "目前無執行中的背景對話" },
-      { key: "settle", title: "可收尾", dot: "is-done", items: buckets.settle, empty: "目前無待結案對話" },
+      { key: "attention", title: "等你回覆／異常", dot: "is-warn", items: buckets.attention, empty: "目前無卡關或待回覆對話", canDefer: true },
+      { key: "running", title: "工作中", dot: "is-live", items: buckets.running, empty: "目前無執行中的背景對話", canDefer: false },
+      { key: "settle", title: "可收尾", dot: "is-done", items: buckets.settle, empty: "目前無待結案對話", canDefer: true },
     ];
 
     const colHtml = cols.map((col) => {
@@ -252,7 +269,10 @@
         ? shown.map((it) => {
             const age = formatShortAge(it.updatedAt);
             const stCls = (it.status === "failed" || it.status === "interrupted") ? "is-danger" : "";
-            const action = it.link
+            const deferBtn = (col.canDefer && it.threadId)
+              ? `<button type="button" class="btn btn-sm btn-quiet cmd-defer-btn" data-write-only data-defer-thread="${esc(it.threadId)}" data-defer-next="1" data-defer-project="${esc(it.projectId)}" data-defer-title="${esc(it.title)}" title="移到稍後處理（不封存，隨時可叫出）">暫緩</button>`
+              : "";
+            const openAction = it.link
               ? `<a class="btn btn-sm cmd-open-btn" href="${esc(it.link)}" target="_blank" rel="noopener">開啟 ${ICON.ext}</a>`
               : `<button type="button" class="btn btn-sm cmd-open-btn" data-goto-project="${esc(it.projectId)}">檢視</button>`;
             return `
@@ -264,7 +284,7 @@
                   </div>
                   <div class="cmd-thread-title" title="${esc(it.title)}">${esc(it.title)}</div>
                 </div>
-                ${action}
+                <div class="cmd-thread-actions">${deferBtn}${openAction}</div>
               </div>`;
           }).join("")
         : `<p class="cmd-col-empty">${esc(col.empty)}</p>`;
@@ -280,16 +300,55 @@
         </div>`;
     }).join("");
 
+    const deferredOpen = (typeof state !== "undefined" && Boolean(state.deferredDeckOpen)) || totalActive === 0;
+    const deferredHtml = totalDeferred
+      ? `
+        <details class="cmd-deferred-box" id="cmd-deferred-box"${deferredOpen ? " open" : ""}>
+          <summary class="cmd-deferred-summary">
+            <span class="cmd-col-title"><span class="cmd-dot is-deferred" aria-hidden="true"></span>稍後處理（暫緩）</span>
+            <span class="cmd-deferred-hint">不封存、不觸發收尾提醒，有空點「開啟」直接叫出對話</span>
+            <span class="cmd-col-count num">${totalDeferred}</span>
+          </summary>
+          <div class="cmd-deferred-list">
+            ${buckets.deferred.map((it) => {
+              const age = formatShortAge(it.updatedAt);
+              const resumeBtn = (it.manualDeferred && it.threadId)
+                ? `<button type="button" class="btn btn-sm btn-quiet cmd-defer-btn" data-write-only data-defer-thread="${esc(it.threadId)}" data-defer-next="0" data-defer-project="${esc(it.projectId)}" data-defer-title="${esc(it.title)}">移回</button>`
+                : "";
+              const openAction = it.link
+                ? `<a class="btn btn-sm cmd-open-btn" href="${esc(it.link)}" target="_blank" rel="noopener">開啟 ${ICON.ext}</a>`
+                : `<button type="button" class="btn btn-sm cmd-open-btn" data-goto-project="${esc(it.projectId)}">檢視</button>`;
+              return `
+                <div class="cmd-thread-row is-deferred">
+                  <div class="cmd-thread-main">
+                    <div class="cmd-thread-top">
+                      <button type="button" class="cmd-proj-chip" data-goto-project="${esc(it.projectId)}">${esc(it.projectName)}</button>
+                      <span class="cmd-thread-meta">${esc(it.deferredLabel)}${age ? ` · ${esc(age)}` : ""}</span>
+                    </div>
+                    <div class="cmd-thread-title" title="${esc(it.title)}">${esc(it.title)}</div>
+                  </div>
+                  <div class="cmd-thread-actions">${resumeBtn}${openAction}</div>
+                </div>`;
+            }).join("")}
+          </div>
+        </details>`
+      : "";
+
+    const summaryBtnText = totalDeferred
+      ? `專案狀態板（${totalActive} 活躍 · ${totalDeferred} 暫緩）`
+      : `專案狀態板（${totalActive} 條活躍）`;
+
     return `
       <section class="panel-card cmd-deck-panel" id="thread-command-deck" aria-label="跨專案對話指揮台">
         <div class="panel-head cmd-deck-head">
           <div>
             <h2>跨專案對話指揮台</h2>
-            <p>跨專案集中檢視待回覆、執行中與待收尾的 T3 對話，點擊直跳對應會話</p>
+            <p>跨專案集中檢視待回覆、執行中、待收尾與稍後處理的 T3 對話，點擊直跳對應會話</p>
           </div>
-          <button type="button" class="btn btn-sm" data-goto-tab="cockpit">專案狀態板（${total} 條活躍）</button>
+          <button type="button" class="btn btn-sm" data-goto-tab="cockpit">${summaryBtnText}</button>
         </div>
         <div class="cmd-deck-grid">${colHtml}</div>
+        ${deferredHtml}
       </section>`;
   }
 
@@ -2096,18 +2155,31 @@
       : `<p class="empty-muted" style="margin-bottom:12px;">沒有未收斂的不滿意項目</p>`;
 
     const threads = p.t3?.threads || [];
+    const deferredCount = Number(p.t3?.deferred_count || 0);
     const threadsSection = p.t3?.available
       ? `<section class="insp-section">
-          <div class="sec-head"><h3 class="sec-title">T3 未結案對話</h3><span class="sec-aside">${p.t3?.unsettled_count || 0} 條</span></div>
+          <div class="sec-head"><h3 class="sec-title">T3 未結案對話</h3><span class="sec-aside">${p.t3?.unsettled_count || 0} 條${deferredCount ? `（含 ${deferredCount} 條暫緩）` : ""}</span></div>
           ${threads.length ? `<div class="thread-table">${threads.map((t) => {
             const safeTLink = safeUrl(t.link);
+            const isManualDef = Boolean(t.manual_deferred);
+            const isDef = Boolean(t.deferred || isManualDef || t.snoozed);
+            const isRunning = String(t.bucket || "") === "running";
+            const defTag = isDef
+              ? ` <span class="tag">${isManualDef ? "稍後處理" : "T3 延後中"}</span>`
+              : "";
+            const deferBtn = (t.thread_id && !isRunning)
+              ? `<button type="button" class="btn btn-sm btn-quiet" data-write-only data-defer-thread="${esc(t.thread_id)}" data-defer-next="${isManualDef ? "0" : "1"}" data-defer-project="${esc(p.id)}" data-defer-title="${esc(t.title || "")}">${isManualDef ? "移回" : "暫緩"}</button>`
+              : "";
             return `
-            <div class="thread-item">
+            <div class="thread-item${isDef ? " is-deferred" : ""}">
               <div class="thread-main">
-                <div class="thread-name">${t.is_mainline ? "主線 · " : ""}${esc(t.title)}</div>
+                <div class="thread-name">${t.is_mainline ? "主線 · " : ""}${esc(t.title)}${defTag}</div>
                 <div class="thread-sub">${esc(t.status)} · <span class="${t.overloaded ? "is-over" : ""}">${t.item_count} 項${t.overloaded ? "，紀錄較長" : ""}</span>${t.model ? ` · ${esc(t.model)}` : ""}</div>
               </div>
-              ${safeTLink ? `<a class="btn btn-sm" href="${esc(safeTLink)}" target="_blank" rel="noopener">開啟 ${ICON.ext}</a>` : ""}
+              <div class="thread-actions">
+                ${deferBtn}
+                ${safeTLink ? `<a class="btn btn-sm" href="${esc(safeTLink)}" target="_blank" rel="noopener">開啟 ${ICON.ext}</a>` : ""}
+              </div>
             </div>`;
           }).join("")}</div>` : `<p class="empty-muted">沒有未結案的對話</p>`}
         </section>`
@@ -3551,8 +3623,43 @@
       }
     });
 
+    async function handleThreadDeferClick(btn) {
+      const tid = btn.dataset.deferThread;
+      if (!tid) return;
+      const nextDeferred = btn.dataset.deferNext === "1";
+      btn.disabled = true;
+      try {
+        await api("/api/threads/defer", {
+          method: "POST",
+          body: JSON.stringify({
+            thread_id: tid,
+            deferred: nextDeferred,
+            project_id: btn.dataset.deferProject || "",
+            title: btn.dataset.deferTitle || "",
+          }),
+        });
+        if (nextDeferred) state.deferredDeckOpen = true;
+        showToast(nextDeferred ? "已移至「稍後處理」，隨時可點開啟叫出" : "已移回對話清單");
+        await loadOverview(false, true);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
     // 首頁互動（精靈與總覽）
+    $("#home-root").addEventListener("toggle", (e) => {
+      if (e.target && e.target.id === "cmd-deferred-box") {
+        state.deferredDeckOpen = Boolean(e.target.open);
+      }
+    }, true);
     $("#home-root").addEventListener("click", async (e) => {
+      const deferBtn = e.target.closest("[data-defer-thread]");
+      if (deferBtn) {
+        await handleThreadDeferClick(deferBtn);
+        return;
+      }
       if (e.target.closest("[data-b2-refresh]")) {
         void refreshSnapshot();
         return;
@@ -3926,6 +4033,11 @@
         } finally {
           togBtn.disabled = false;
         }
+        return;
+      }
+      const deferBtn = e.target.closest("[data-defer-thread]");
+      if (deferBtn) {
+        await handleThreadDeferClick(deferBtn);
         return;
       }
       const parkBtn = e.target.closest("[data-park]");

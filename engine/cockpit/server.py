@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import collector, previews, probes, reconciler
+from . import collector, previews, probes, reconciler, threads_gov
 
 SCRIPTS_DIR = collector.ROOT / "engine" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -1754,6 +1754,21 @@ def _make_handler(app: CockpitApp):
                     self._send_json(HTTPStatus.OK, res)
                     return
 
+                if path == "/api/threads/defer":
+                    if not isinstance(body.get("deferred"), bool):
+                        raise ValueError("deferred 欄位必須為布林值")
+                    res = threads_gov.set_thread_deferred(
+                        app.state_dir,
+                        str(body.get("thread_id") or ""),
+                        deferred=body["deferred"],
+                        project_id=str(body.get("project_id") or ""),
+                        title=str(body.get("title") or ""),
+                        note=str(body.get("note") or ""),
+                    )
+                    app.invalidate("overview")
+                    self._send_json(HTTPStatus.OK, {"ok": True, **res})
+                    return
+
                 parts = [p for p in path.split("/") if p]
                 if len(parts) == 6 and parts[0] == "api" and parts[1] == "projects" and parts[3] == "previews" and parts[5] == "decision":
                     pid = unquote(parts[2])
@@ -1798,6 +1813,8 @@ def _make_handler(app: CockpitApp):
                 self._send_json(exc.status, {"error": collector.sanitize(exc)})
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": collector.sanitize(exc)})
+            except threads_gov.SidecarReadError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": collector.sanitize(exc)})
             except FileExistsError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": collector.sanitize(exc)})
             except FileNotFoundError as exc:
