@@ -604,8 +604,8 @@ def check(pol, mine=None):
                 errors.append("個人層 forbid_thinking 要是對照表（{模型類別或 gemini: [思考程度…]}），例如 {gemini: [low, medium]}")
             else:
                 for k, ths in per_forbid.items():
-                    if k not in classes and k not in FORBID_FAMILY_KEYS:
-                        errors.append(f"個人層 forbid_thinking 的鍵要是模型類別或家族鍵 {'、'.join(FORBID_FAMILY_KEYS)}：{k}")
+                    if k not in classes and k not in FORBID_FAMILY_KEYS and not is_auto_class_key(k):
+                        errors.append(f"個人層 forbid_thinking 的鍵要是模型類別、auto:<模型> 或家族鍵 {'、'.join(FORBID_FAMILY_KEYS)}：{k}")
                     elif not isinstance(ths, list) or any(t not in THINKING for t in ths):
                         errors.append(f"個人層 forbid_thinking.{k} 要是 {THINKING} 組成的清單：{ths}")
         et = mine.get("effort_trials")
@@ -693,8 +693,14 @@ def opted_in(pol, mine, cls):
 GEMINI_FAMILY = "gemini"  # 個人層 forbid_thinking 的家族鍵：model 以 gemini- 開頭的類別（含之後新增的）
 CODEX_FAMILY = "codex"    # 2026-11-30：GPT（driver codex 或 model 以 gpt- 開頭）的家族鍵
 FORBID_FAMILY_KEYS = (GEMINI_FAMILY, CODEX_FAMILY)
+AUTO_CLASS_KEY_RE = re.compile(r"^auto:[A-Za-z0-9][A-Za-z0-9._:/-]*$")
 # brief --author-class 可以直接寫家族名：claude、gemini、codex（gpt 是 codex 的別名）
 FAMILY_ALIASES = {"claude": "claude", "gemini": "gemini", "codex": "codex", "gpt": "codex"}
+
+
+def is_auto_class_key(key):
+    """判斷是否為編譯器自動發現之模型類別鍵（auto:<slug>）。"""
+    return isinstance(key, str) and bool(AUTO_CLASS_KEY_RE.match(key))
 
 
 def class_family(cls_spec):
@@ -715,15 +721,20 @@ def thinking_option(driver):
     return THINKING_OPTION.get(driver, "thought_level")
 
 
-def forbidden_thinking(pol, cls_name, mine=None):
+def forbidden_thinking(pol, cls_name, mine=None, *, driver=None):
     """這個類別禁用的思考程度：共用層 model_classes.<類別>.forbid_thinking 加上個人層 forbid_thinking。
     個人層寫法（2026-11-29 起共用層不再替 Gemini 禁用 low、medium，由每個人自己選）：
-    forbid_thinking: {gemini: [low, medium], codex: [low], claude-sonnet: [low]}，鍵是模型類別或家族鍵 gemini、codex。"""
+    forbid_thinking: {gemini: [low, medium], codex: [low], claude-sonnet: [low], auto:my-model: [medium]}，鍵是模型類別、auto:<模型> 或家族鍵 gemini、codex。"""
     cls = (pol.get("model_classes") or {}).get(cls_name) or {}
     out = set(cls.get("forbid_thinking") or [])
     per = (mine or {}).get("forbid_thinking")
     if isinstance(per, dict):
-        fam = class_family(cls)
+        if cls:
+            fam = class_family(cls)
+        elif is_auto_class_key(cls_name):
+            fam = class_family({"model": cls_name.removeprefix("auto:"), "driver": driver or ""})
+        else:
+            fam = None
         for key, ths in per.items():
             hit = key == cls_name or (key in FORBID_FAMILY_KEYS and key == fam)
             if hit and isinstance(ths, list):

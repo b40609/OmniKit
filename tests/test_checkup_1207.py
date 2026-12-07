@@ -272,3 +272,84 @@ def test_dynamic_escalation_auto_class_enforces_personal_forbid_thinking():
     assert used, steps
     assert all(th not in mine["forbid_thinking"]["gemini"] for _, th in used), used
     assert used[0] == ("gemini-carbon", "high")
+
+
+def test_compile_plan_and_posterior_exclude_candidate_with_zero_legal_thinking(tmp_path):
+    """PR #66 R2 P1-1 回歸：候選模型所有實測支援檔位皆被禁用時，編譯器不得回填預設檔，後驗掃描亦不得採納。"""
+    from unittest.mock import patch
+
+    import accounts
+
+    pol = dispatch.policy(ROOT / "data")
+    model = "gemini-intermediate"
+    cls_name = f"auto:{model}"
+    option = min(accounts.THINKING_OPTION_IDS)
+    inv = {"instances": {"ag_a": {"driver": "antigravity", "models": [
+        {"id": model, "options": [{"id": option, "values": ["medium"]}]},
+    ]}}}
+    duty = dispatch.duty_for("code-small")
+    inc = next(o for o in pol["levels"]["medium"]["route"] if not o.get("tasks") or "code-small" in o["tasks"])
+    inc_model = pol["model_classes"][inc["class"]]["model"]
+    pr = dict(
+        routing_compiler.load_priors(ROOT / "data"),
+        models={
+            model: {"tiers": dict.fromkeys(("coding", "reasoning", "review"), "T1")},
+            inc_model: {"tiers": dict.fromkeys(("coding", "reasoning", "review"), "T2")},
+        },
+    )
+    mine = {"forbid_thinking": {"gemini": ["low", "medium"]}}
+    plan_doc = routing_compiler.compile_plan(pol, mine, pr, inventory=inv)
+    assert not any(o["class"] == cls_name for o in plan_doc["routes_by_level"]["medium"])
+    assert not any(c["class"] == cls_name for c in plan_doc["duties"][duty]["candidates"])
+    assert any(
+        e["class"] == cls_name and e["decision"] == "excluded_thinking"
+        for e in plan_doc["candidates_explained"][duty]
+    )
+    # 即使連 high 一併禁用且後驗有 high 強證據，plan() 仍絕不提案採用
+    posts = {
+        (duty, routing_compiler.canonical_model(inc_model, pr), routing_compiler._thinking_band(inc["thinking"])):
+            {"qualified": True, "n_raw": 25, "n_eff": 20.0, "lo90": 0.05, "hi90": 0.25},
+        (duty, routing_compiler.canonical_model(model, pr), "high"):
+            {"qualified": True, "n_raw": 25, "n_eff": 20.0, "lo90": 0.80, "hi90": 0.95},
+    }
+    mine_strict = {"forbid_thinking": {"gemini": ["low", "medium", "high"]}}
+    with (
+        patch.object(routing_compiler, "load_priors", return_value=pr),
+        patch.object(accounts, "load_inventory", return_value=inv),
+        patch.object(routing_compiler, "compute_posteriors", return_value=posts),
+    ):
+        res = routing_compiler.plan(ROOT / "data", tmp_path, pol, mine_strict, rows=[])
+    if res["has_pending"]:
+        pending = json.loads(Path(res["pending_path"]).read_text(encoding="utf-8"))
+        assert not [o for o in pending["routes_by_level"]["medium"] if o["class"] == cls_name]
+
+
+def test_codex_driver_auto_model_respects_codex_forbid_thinking():
+    """PR #66 R2 P1-2 回歸：Codex driver 下非 gpt-* 命名之 auto:o3 必須套用 codex 家族 forbid_thinking。"""
+    import accounts
+
+    pol = dispatch.policy(ROOT / "data")
+    option = min(accounts.THINKING_OPTION_IDS)
+    inv = {"instances": {"cx_a": {"driver": "codex", "models": [
+        {"id": "o3", "options": [{"id": option, "values": ["medium", "low"]}]},
+    ]}}}
+    pr = dict(
+        routing_compiler.load_priors(ROOT / "data"),
+        models={"o3": {"tiers": dict.fromkeys(("coding", "reasoning", "review"), "T1")}},
+    )
+    mine = {"forbid_thinking": {"codex": ["medium"]}}
+    assert dispatch.check(pol, mine) == []
+    doc = routing_compiler.compile_plan(pol, mine, pr, inventory=inv)
+    routes = sorted({o["thinking"] for o in doc["routes_by_level"]["medium"] if o["class"] == "auto:o3"})
+    assert routes == ["low"], routes
+
+
+def test_dispatch_check_accepts_valid_auto_forbid_thinking_keys_and_rejects_malformed():
+    """PR #66 R2 P1-3 回歸：dispatch.check 接受合法 auto:<slug> 鍵，同時拒絕空或格式錯誤的鍵。"""
+    pol = dispatch.policy(ROOT / "data")
+    assert dispatch.check(pol, {"forbid_thinking": {"auto:gemini-intermediate": ["medium"]}}) == []
+    assert dispatch.forbidden_thinking(
+        pol, "auto:gemini-intermediate", {"forbid_thinking": {"auto:gemini-intermediate": ["medium"]}}
+    ) == {"medium"}
+    assert any("forbid_thinking 的鍵" in e for e in dispatch.check(pol, {"forbid_thinking": {"auto:": ["medium"]}}))
+    assert any("forbid_thinking 的鍵" in e for e in dispatch.check(pol, {"forbid_thinking": {"auto: bad key": ["medium"]}}))
