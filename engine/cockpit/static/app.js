@@ -41,6 +41,18 @@
     b2InboxFilter: "all",
     b2InboxExpanded: false,
     b2AccountsExpanded: false,
+    // 跨專案待挑選樣品與靜態預覽
+    previewDraft: {},
+    previewArchivedOpen: new Set(),
+    previewDlg: {
+      open: false,
+      pid: null,
+      packId: null,
+      mode: "single",
+      viewport: "desktop",
+      activeId: null,
+      compareIds: [],
+    },
   };
 
   const LANE_ORDER = ["blocked_on_me", "ready_to_settle", "active", "parked"];
@@ -120,6 +132,12 @@
   function safeUrl(raw) {
     const s = String(raw || "").trim();
     return /^https?:\/\//i.test(s) ? s : "";
+  }
+
+  function safePreviewUrl(raw) {
+    const s = String(raw || "").trim();
+    if (!s.startsWith("/previews/") || /[\r\n\0]/.test(s) || s.startsWith("//")) return "";
+    return s;
   }
 
   const stripOwnerTag = (text) => String(text || "").replace(/^\s*【[^】]{1,16}】\s*/, "");
@@ -1515,6 +1533,7 @@
         p.now.next_action?.text || "",
         p.git?.branch || "",
         p.git?.last_subject || "",
+        ...((p.previews?.packs || []).map((pk) => `${pk.title} ${pk.summary} ${pk.question || ""}`)),
       ].join(" ").toLowerCase();
       return hay.includes(term);
     });
@@ -1523,6 +1542,8 @@
   function projectPreviewLine(p) {
     const openCrit = (p.now.critiques || []).find((c) => !c.done);
     if (openCrit) return `待改：${openCrit.pain || openCrit.text}`;
+    const pendPack = (p.previews?.packs || []).find((pk) => pk.status === "pending");
+    if (pendPack) return `待挑選樣品：${pendPack.title}（${pendPack.item_count} 項）`;
     if (p.now.next_action?.text) return stripOwnerTag(p.now.next_action.text);
     if (p.now.conclusions?.[0]) return p.now.conclusions[0];
     if (p.git?.last_subject) return `${p.git.last_hash} ${p.git.last_subject}`;
@@ -1535,6 +1556,8 @@
     }
     const rtBad = (state.runtime ? rtProject(p.id)?.services?.filter((s) => s.level === "bad" && !s.acknowledged).length : p.runtime_counts?.bad) || 0;
     if (rtBad > 0) return { text: `${rtBad} 個服務異常`, cls: "t-danger" };
+    const pendPv = p.previews?.pending_count || 0;
+    if (pendPv > 0) return { text: `待選 ${pendPv} 組`, cls: "t-warn" };
     if (p.open_critiques_count > 0) return { text: `待改 ${p.open_critiques_count}`, cls: "t-warn" };
     const behind = p.git?.commits_since_now || 0;
     if (behind > 0) return { text: `落後 ${behind} 個 commit`, cls: "t-warn" };
@@ -1599,6 +1622,356 @@
   function decisionHtml(text) {
     const m = String(text).match(/^([^：:]{2,60})[：:]\s*([\s\S]+)$/);
     return m ? `<b>${esc(m[1])}</b>：${esc(m[2])}` : esc(text);
+  }
+
+  // ---------- 跨專案待挑選樣品與靜態預覽畫廊 ----------
+  const PV_KIND_LABEL = {
+    variants: "多版樣品",
+    "before-after": "前後對比",
+    report: "互動報告",
+    "screenshot-check": "截圖驗收",
+  };
+  const PV_STATUS_LABEL = {
+    pending: "待你挑選",
+    decided: "已拍板",
+    resolved: "已處理",
+    archived: "已歸檔",
+  };
+  const PV_ACTION_LABEL = {
+    use: "採用選定版本",
+    mix: "混搭以下版本優點",
+    regenerate: "依備註再產一批",
+    reject: "全部退回重設計",
+    acknowledge: "確認已閱報告／驗收",
+  };
+
+  function pvKey(pid, packId) {
+    return `${pid}::${packId}`;
+  }
+
+  function findPreviewPack(pid, packId) {
+    const p = state.overview?.projects?.find((x) => x.id === pid);
+    const pack = p?.previews?.packs?.find((x) => x.id === packId);
+    return p && pack ? { project: p, pack } : null;
+  }
+
+  function getPreviewDraft(pid, pack) {
+    const key = pvKey(pid, pack.id);
+    if (!state.previewDraft[key]) {
+      const dec = pack.decision || {};
+      const defaultAct = pack.kind === "report" ? "acknowledge" : "use";
+      state.previewDraft[key] = {
+        picked: new Set(dec.picked_ids || []),
+        rejected: new Set(dec.rejected_ids || []),
+        itemNotes: { ...(dec.item_notes || {}) },
+        note: String(dec.note || ""),
+        action: PV_ACTION_LABEL[dec.action] ? dec.action : defaultAct,
+        group: "all",
+        hideRejected: false,
+      };
+    }
+    return state.previewDraft[key];
+  }
+
+  function buildPreviewCopyPrompt(project, pack, draft) {
+    const labels = Object.fromEntries((pack.items || []).map((it) => [it.id, it.label]));
+    const picked = [...draft.picked];
+    const rejected = [...draft.rejected];
+    const lines = [
+      `【OmniKit 預覽拍板】專案「${project.name}」／預覽包「${pack.title}」（\`${pack.rel_dir}\`）`,
+      `- 決定：${PV_ACTION_LABEL[draft.action] || draft.action}（\`${draft.action}\`）`,
+    ];
+    if (picked.length) {
+      lines.push(`- 選中版本：${picked.map((i) => `${labels[i] || i} (\`${i}\`)`).join("、")}`);
+    }
+    if (rejected.length) {
+      lines.push(`- 淘汰排除：${rejected.map((i) => `\`${i}\``).join("、")}`);
+    }
+    const noteEntries = Object.entries(draft.itemNotes || {}).filter(([, v]) => String(v || "").trim());
+    if (noteEntries.length) {
+      lines.push("- 分版短評：");
+      for (const [iid, txt] of noteEntries) {
+        lines.push(`  - ${labels[iid] || iid} (\`${iid}\`): ${String(txt).trim()}`);
+      }
+    }
+    if (String(draft.note || "").trim()) {
+      lines.push(`- 總體備註：${String(draft.note).trim()}`);
+    }
+    lines.push(`- 決策檔：\`${pack.rel_dir}/omnikit.preview.decision.json\``);
+    return lines.join("\n");
+  }
+
+  function renderPreviewPackCard(p, pack) {
+    const draft = getPreviewDraft(p.id, pack);
+    const items = pack.items || [];
+    const groups = [...new Set(items.map((it) => it.group).filter(Boolean))];
+    const visibleItems = items.filter((it) => {
+      if (draft.group !== "all" && it.group !== draft.group) return false;
+      if (draft.hideRejected && draft.rejected.has(it.id)) return false;
+      return true;
+    });
+    const isPending = pack.status === "pending";
+    const statusCls = isPending ? "is-pending" : pack.status === "decided" || pack.status === "resolved" ? "is-decided" : "";
+    const pickedCount = draft.picked.size;
+    const rejectedCount = draft.rejected.size;
+    const isWritable = Boolean(state.session.writable);
+
+    const groupBar = groups.length
+      ? `<div class="seg-filters pv-seg" role="group" aria-label="樣品分組">
+          <button type="button" class="seg-btn ${draft.group === "all" ? "is-active" : ""}" data-pv-group="${esc(p.id)}" data-pack="${esc(pack.id)}" data-val="all" aria-pressed="${draft.group === "all"}">全部 (${items.length})</button>
+          ${groups.map((g) => `<button type="button" class="seg-btn ${draft.group === g ? "is-active" : ""}" data-pv-group="${esc(p.id)}" data-pack="${esc(pack.id)}" data-val="${esc(g)}" aria-pressed="${draft.group === g}">${esc(g)}</button>`).join("")}
+        </div>`
+      : "";
+
+    const cardsHtml = visibleItems.map((it) => {
+      const picked = draft.picked.has(it.id);
+      const rejected = draft.rejected.has(it.id);
+      const noteVal = draft.itemNotes[it.id] || "";
+      const simHint = it.similar_to?.length ? `<span class="pv-pill is-sim" title="與 ${esc(it.similar_to.join(", "))} 多項特徵重疊">近似 ${esc(it.similar_to[0])}</span>` : "";
+      const safeU = safePreviewUrl(it.url);
+      return `
+        <article class="pv-card ${picked ? "is-picked" : ""} ${rejected ? "is-rejected" : ""}">
+          <div class="pv-card-top">
+            <div>
+              <div class="pv-card-title">${esc(it.label)}</div>
+              <div class="pv-card-meta">
+                ${it.is_baseline ? `<span class="pv-pill is-baseline">現行基準</span>` : ""}
+                ${it.group ? `<span class="pv-pill">${esc(it.group)}</span>` : ""}
+                ${simHint}
+              </div>
+            </div>
+            <div class="pv-toolbar-group">
+              <button type="button" class="btn btn-sm ${picked ? "btn-primary" : ""}" data-pv-pick="${esc(p.id)}" data-pack="${esc(pack.id)}" data-item="${esc(it.id)}" aria-pressed="${picked}" title="勾選為候選版本">${picked ? "★ 已選" : "☆ 候選"}</button>
+              <button type="button" class="btn btn-sm btn-quiet" data-pv-reject="${esc(p.id)}" data-pack="${esc(pack.id)}" data-item="${esc(it.id)}" aria-pressed="${rejected}" title="${rejected ? "取消淘汰" : "淘汰此版"}">${rejected ? "復原" : "✕"}</button>
+            </div>
+          </div>
+          ${it.desc ? `<p class="pv-card-desc">${esc(it.desc)}</p>` : ""}
+          <div class="pv-card-actions">
+            ${safeU ? `<button type="button" class="btn btn-sm" data-pv-open-dlg="${esc(p.id)}" data-pack="${esc(pack.id)}" data-item="${esc(it.id)}" data-mode="single">預覽</button>` : ""}
+            ${safeU ? `<button type="button" class="btn btn-sm" data-pv-popup="${esc(safeU)}" data-vp="phone" data-title="${esc(it.id)}">手機窗</button>` : ""}
+            ${safeU ? `<button type="button" class="btn btn-sm" data-pv-popup="${esc(safeU)}" data-vp="desktop" data-title="${esc(it.id)}">桌機窗</button>` : ""}
+          </div>
+          <input type="text" class="pv-card-note" data-pv-item-note="${esc(p.id)}" data-pack="${esc(pack.id)}" data-item="${esc(it.id)}" value="${esc(noteVal)}" placeholder="這版單獨短評（例：喜歡底部導覽列）">
+        </article>`;
+    }).join("");
+
+    const decidedBanner = pack.decision && !isPending
+      ? `<div class="pv-decided-summary">
+          <span>上次拍板：<b>${esc(PV_ACTION_LABEL[pack.decision.action] || pack.decision.action)}</b>${pack.decision.picked_ids?.length ? ` · 選定 ${esc(pack.decision.picked_ids.join("、"))}` : ""}${pack.decision.note ? ` · ${esc(pack.decision.note)}` : ""}</span>
+          <div class="pv-toolbar-group">
+            <button type="button" class="btn btn-sm" data-pv-copy="${esc(p.id)}" data-pack="${esc(pack.id)}">${ICON.copy}複製拍板指令</button>
+            ${isWritable ? `<button type="button" class="btn btn-sm btn-quiet" data-pv-quick-act="${esc(p.id)}" data-pack="${esc(pack.id)}" data-act="reopen">重新打開待選</button>` : ""}
+            ${isWritable && pack.status !== "archived" ? `<button type="button" class="btn btn-sm btn-quiet" data-pv-quick-act="${esc(p.id)}" data-pack="${esc(pack.id)}" data-act="archive">歸檔</button>` : ""}
+          </div>
+        </div>`
+      : "";
+
+    const actionOptions = Object.entries(PV_ACTION_LABEL)
+      .map(([k, lbl]) => `<option value="${k}" ${draft.action === k ? "selected" : ""}>${esc(lbl)}</option>`)
+      .join("");
+
+    return `
+      <div class="pv-pack ${isPending ? "is-pending" : ""}" data-pv-pack-root="${esc(pack.id)}">
+        <div class="pv-pack-head">
+          <div>
+            <div class="pv-pack-title-row">
+              <h4 class="pv-pack-title">${esc(pack.title)}</h4>
+              <span class="pv-pill ${statusCls}">${esc(PV_STATUS_LABEL[pack.status] || pack.status)}</span>
+              <span class="pv-pill">${esc(PV_KIND_LABEL[pack.kind] || pack.kind)}</span>
+              <span class="pv-pill">${items.length} 項</span>
+              ${pickedCount ? `<span class="pv-pill is-decided">已選 ${pickedCount}</span>` : ""}
+              ${rejectedCount ? `<span class="pv-pill">已淘汰 ${rejectedCount}</span>` : ""}
+            </div>
+            ${pack.summary ? `<p class="pv-pack-sub">${esc(pack.summary)} · <code>${esc(pack.rel_dir)}</code></p>` : `<p class="pv-pack-sub"><code>${esc(pack.rel_dir)}</code></p>`}
+            ${pack.question ? `<p class="pv-question">${esc(pack.question)}</p>` : ""}
+          </div>
+          <div class="pv-toolbar-group">
+            ${items.length >= 2 ? `<button type="button" class="btn btn-sm" data-pv-open-dlg="${esc(p.id)}" data-pack="${esc(pack.id)}" data-mode="compare">同頁雙欄並排</button>` : ""}
+            ${isWritable && items.length >= 1 ? `<button type="button" class="btn btn-sm" data-pv-chrome="${esc(p.id)}" data-pack="${esc(pack.id)}" data-layout="phone_row" data-write-only title="用本機 Chrome 獨立視窗並排開啟（免彈窗攔截）">Chrome 手機列${pickedCount ? ` (${pickedCount})` : ""}</button>` : ""}
+            ${isWritable && items.length >= 1 ? `<button type="button" class="btn btn-sm" data-pv-chrome="${esc(p.id)}" data-pack="${esc(pack.id)}" data-layout="side_by_side" data-write-only title="用本機 Chrome 雙欄獨立視窗並排開啟">Chrome 雙欄</button>` : ""}
+            ${safePreviewUrl(pack.index_url) ? `<a class="btn btn-sm btn-quiet" href="${esc(safePreviewUrl(pack.index_url))}" target="_blank" rel="noopener noreferrer">原啟動頁 ${ICON.ext}</a>` : ""}
+          </div>
+        </div>
+
+        <div class="pv-toolbar">
+          ${groupBar || `<span class="muted-sm">先點「預覽」或「Chrome 手機列」比對，再勾選候選與留備註拍板</span>`}
+          <div class="pv-toolbar-group">
+            ${rejectedCount ? `<button type="button" class="btn btn-sm btn-quiet" data-pv-hide-rej="${esc(p.id)}" data-pack="${esc(pack.id)}">${draft.hideRejected ? `顯示已淘汰 (${rejectedCount})` : `隱藏已淘汰 (${rejectedCount})`}</button>` : ""}
+          </div>
+        </div>
+
+        <div class="pv-grid">${cardsHtml || `<div class="empty-muted">此篩選條件下沒有項目</div>`}</div>
+
+        ${decidedBanner}
+
+        <div class="pv-decision-bar">
+          <div class="pv-decision-row">
+            <select class="pv-action-select" aria-label="拍板動作" data-pv-action="${esc(p.id)}" data-pack="${esc(pack.id)}">${actionOptions}</select>
+            <input type="text" class="pv-note-input" data-pv-note="${esc(p.id)}" data-pack="${esc(pack.id)}" value="${esc(draft.note)}" placeholder="總體拍板／混搭備註（例：主採 OKX 版，卡片間距改採 Neon-3）">
+            ${isWritable
+              ? `<button type="button" class="btn btn-sm btn-primary" data-pv-submit="${esc(p.id)}" data-pack="${esc(pack.id)}">儲存拍板並複製指令</button>`
+              : `<button type="button" class="btn btn-sm btn-primary" data-pv-copy="${esc(p.id)}" data-pack="${esc(pack.id)}">${ICON.copy}複製拍板回覆（唯讀模式）</button>`}
+          </div>
+        </div>
+      </div>`;
+  }
+
+  function renderPreviewsSection(p) {
+    const packs = p.previews?.packs || [];
+    if (!packs.length) return "";
+    const pendingPacks = packs.filter((pk) => pk.status === "pending");
+    const otherPacks = packs.filter((pk) => pk.status !== "pending");
+    const aside = pendingPacks.length
+      ? `<span class="sec-aside is-you"><span class="ball ball-blocked_on_me"></span>${pendingPacks.length} 組待你挑選</span>`
+      : `<span class="sec-aside">${packs.length} 組紀錄</span>`;
+    return `
+      <section class="insp-section" id="previews-section">
+        <div class="sec-head"><h3 class="sec-title">待挑選樣品與靜態預覽</h3>${aside}</div>
+        ${pendingPacks.map((pk) => renderPreviewPackCard(p, pk)).join("")}
+        ${otherPacks.length ? `
+          <details class="pv-archived-details" data-pv-archived="${esc(p.id)}" ${state.previewArchivedOpen.has(p.id) ? "open" : ""}>
+            <summary>${ICON.chev}已拍板／歸檔預覽包（${otherPacks.length} 組）</summary>
+            ${otherPacks.map((pk) => renderPreviewPackCard(p, pk)).join("")}
+          </details>` : ""}
+      </section>`;
+  }
+
+  function openPreviewDialog(pid, packId, opts = {}) {
+    const found = findPreviewPack(pid, packId);
+    if (!found) return;
+    const { pack } = found;
+    const items = pack.items || [];
+    if (!items.length) return;
+    const draft = getPreviewDraft(pid, pack);
+    const mode = opts.mode === "compare" && items.length >= 2 ? "compare" : "single";
+    const vp = opts.viewport || (pack.default_viewport === "phone" ? "phone" : "desktop");
+    const activeId = opts.itemId && items.some((x) => x.id === opts.itemId) ? opts.itemId : items[0].id;
+    let compareIds = [...draft.picked].filter((id) => items.some((x) => x.id === id)).slice(0, 2);
+    if (compareIds.length < 2) {
+      for (const it of items) {
+        if (!compareIds.includes(it.id)) compareIds.push(it.id);
+        if (compareIds.length >= 2) break;
+      }
+    }
+    state.previewDlg = { open: true, pid, packId, mode, viewport: vp, activeId, compareIds };
+    renderPreviewDialog();
+    const dlg = $("#dlg-preview");
+    if (dlg && !dlg.open) dlg.showModal();
+  }
+
+  function renderPreviewDialog() {
+    const d = state.previewDlg;
+    if (!d.open) return;
+    const found = findPreviewPack(d.pid, d.packId);
+    if (!found) return;
+    const { project, pack } = found;
+    const items = pack.items || [];
+    const draft = getPreviewDraft(d.pid, pack);
+    const activeItem = items.find((x) => x.id === d.activeId) || items[0];
+
+    $("#pv-dlg-title").textContent = `${project.name} · ${pack.title}`;
+    $("#pv-dlg-sub").textContent = d.mode === "compare" ? "同頁雙欄對比（沙盒隔離）" : `${activeItem?.label || ""}（沙盒隔離）`;
+    const extBtn = $("#pv-dlg-ext");
+    const extUrl = safePreviewUrl(activeItem?.url);
+    if (extBtn) {
+      extBtn.href = extUrl || "#";
+      extBtn.hidden = !extUrl;
+    }
+
+    for (const b of $$("#pv-mode-switch [data-pv-mode]")) {
+      const on = b.dataset.pvMode === d.mode;
+      b.classList.toggle("is-active", on);
+      b.setAttribute("aria-pressed", String(on));
+      if (b.dataset.pvMode === "compare") b.disabled = items.length < 2;
+    }
+    for (const b of $$("#pv-vp-switch [data-pv-vp]")) {
+      const on = b.dataset.pvVp === d.viewport;
+      b.classList.toggle("is-active", on);
+      b.setAttribute("aria-pressed", String(on));
+    }
+
+    $("#pv-dlg-chips").innerHTML = items.map((it, idx) => {
+      const isAct = d.mode === "single" ? it.id === d.activeId : d.compareIds.includes(it.id);
+      const cls = [
+        "pv-chip",
+        isAct ? "is-active" : "",
+        draft.picked.has(it.id) ? "is-picked" : "",
+        draft.rejected.has(it.id) ? "is-rejected" : "",
+      ].filter(Boolean).join(" ");
+      return `<button type="button" class="${cls}" data-pv-dlg-chip="${esc(it.id)}">${idx < 9 ? `<span class="num">${idx + 1}</span>` : ""}${esc(it.label)}${it.is_baseline ? " · 基準" : ""}</button>`;
+    }).join("");
+
+    const vpCls = d.viewport === "phone" ? "vp-phone" : d.viewport === "mobile" ? "vp-mobile" : "";
+    const paneHtml = (item, slotIdx) => {
+      const safeU = safePreviewUrl(item?.url);
+      const optsHtml = items.map((x) => `<option value="${esc(x.id)}" ${x.id === item?.id ? "selected" : ""}>${esc(x.label)}${x.is_baseline ? "（基準）" : ""}</option>`).join("");
+      return `
+        <div class="pv-pane ${vpCls}" data-pv-pane-wrap="${slotIdx}" data-item-id="${esc(item?.id || "")}">
+          <div class="pv-pane-bar">
+            ${d.mode === "compare"
+              ? `<select class="pv-pane-select" aria-label="第 ${slotIdx + 1} 欄版本" data-pv-pane-slot="${slotIdx}">${optsHtml}</select>`
+              : `<strong data-pv-pane-title="${slotIdx}">${esc(item?.label || "")}</strong>`}
+            <div class="pv-toolbar-group">
+              <button type="button" class="btn btn-sm ${draft.picked.has(item.id) ? "btn-primary" : ""}" data-pv-dlg-pick="${esc(item.id)}">${draft.picked.has(item.id) ? "★ 已選" : "☆ 候選"}</button>
+              <button type="button" class="btn btn-sm btn-quiet" data-pv-dlg-rej="${esc(item.id)}">${draft.rejected.has(item.id) ? "復原" : "淘汰"}</button>
+            </div>
+          </div>
+          <iframe class="pv-frame" title="${esc(item?.label || "樣品預覽")}" sandbox="allow-scripts allow-forms allow-modals" src="${esc(safeU)}"></iframe>
+        </div>`;
+    };
+
+    const stage = $("#pv-dlg-stage");
+    const desiredSlots = d.mode === "compare"
+      ? [
+          items.find((x) => x.id === d.compareIds[0]) || items[0],
+          items.find((x) => x.id === d.compareIds[1]) || items[1] || items[0],
+        ]
+      : activeItem ? [activeItem] : [];
+    const curPanes = $$("[data-pv-pane-wrap]", stage);
+    const sameStructure = stage.dataset.pvMode === d.mode && curPanes.length === desiredSlots.length;
+
+    // P2-7 修補：勾選／淘汰／切換寬度或只換單欄時不重建其他 iframe，完整保留捲動位置與互動狀態
+    if (sameStructure) {
+      desiredSlots.forEach((slotItem, idx) => {
+        const wrap = curPanes[idx];
+        wrap.classList.toggle("vp-phone", d.viewport === "phone");
+        wrap.classList.toggle("vp-mobile", d.viewport === "mobile");
+        const pickBtn = wrap.querySelector("[data-pv-dlg-pick]");
+        const rejBtn = wrap.querySelector("[data-pv-dlg-rej]");
+        if (pickBtn) {
+          pickBtn.dataset.pvDlgPick = slotItem.id;
+          const isPk = draft.picked.has(slotItem.id);
+          pickBtn.classList.toggle("btn-primary", isPk);
+          pickBtn.textContent = isPk ? "★ 已選" : "☆ 候選";
+        }
+        if (rejBtn) {
+          rejBtn.dataset.pvDlgRej = slotItem.id;
+          rejBtn.textContent = draft.rejected.has(slotItem.id) ? "復原" : "淘汰";
+        }
+        const sel = wrap.querySelector("[data-pv-pane-slot]");
+        if (sel && sel.value !== slotItem.id) sel.value = slotItem.id;
+        const ttl = wrap.querySelector("[data-pv-pane-title]");
+        if (ttl) ttl.textContent = slotItem.label || "";
+        if (wrap.dataset.itemId !== slotItem.id) {
+          wrap.dataset.itemId = slotItem.id;
+          const fr = wrap.querySelector("iframe.pv-frame");
+          const safeU = safePreviewUrl(slotItem.url);
+          if (fr) {
+            fr.title = slotItem.label || "樣品預覽";
+            fr.src = safeU;
+          }
+        }
+      });
+    } else {
+      stage.dataset.pvMode = d.mode;
+      stage.innerHTML = desiredSlots.map((it, idx) => paneHtml(it, idx)).join("");
+    }
+
+    const focusItem = d.mode === "compare" ? (desiredSlots[1] || desiredSlots[0]) : activeItem;
+    $("#pv-dlg-foot-actions").innerHTML = focusItem
+      ? `<button type="button" class="btn btn-sm" data-pv-popup="${esc(safePreviewUrl(focusItem.url))}" data-vp="phone" data-title="${esc(focusItem.id)}">開手機獨立窗</button>
+         <button type="button" class="btn btn-sm" data-pv-popup="${esc(safePreviewUrl(focusItem.url))}" data-vp="desktop" data-title="${esc(focusItem.id)}">開桌機獨立窗</button>`
+      : "";
   }
 
   function renderInspector() {
@@ -1774,6 +2147,8 @@
         <p class="next-lead">${nxt ? esc(stripOwnerTag(nxt.text)) : "尚未填寫下一步，點一下「更新狀態板」即可從本機 Git 狀態補上"}</p>
         ${decisionsHtml}
       </section>
+
+      ${renderPreviewsSection(p)}
 
       <section class="insp-section rt-section" id="rt-section">${runtimeSectionHtml(p)}</section>
 
@@ -3567,8 +3942,279 @@
         } catch (err) {
           showToast(err.message);
         }
+        return;
+      }
+
+      // 跨專案預覽畫廊互動事件
+      const pvGroupBtn = e.target.closest("[data-pv-group]");
+      if (pvGroupBtn) {
+        const found = findPreviewPack(pvGroupBtn.dataset.pvGroup, pvGroupBtn.dataset.pack);
+        if (found) {
+          getPreviewDraft(found.project.id, found.pack).group = pvGroupBtn.dataset.val || "all";
+          renderInspector();
+        }
+        return;
+      }
+      const pvHideRej = e.target.closest("[data-pv-hide-rej]");
+      if (pvHideRej) {
+        const found = findPreviewPack(pvHideRej.dataset.pvHideRej, pvHideRej.dataset.pack);
+        if (found) {
+          const dr = getPreviewDraft(found.project.id, found.pack);
+          dr.hideRejected = !dr.hideRejected;
+          renderInspector();
+        }
+        return;
+      }
+      const pvPick = e.target.closest("[data-pv-pick]");
+      if (pvPick) {
+        const found = findPreviewPack(pvPick.dataset.pvPick, pvPick.dataset.pack);
+        if (found) {
+          const dr = getPreviewDraft(found.project.id, found.pack);
+          const iid = pvPick.dataset.item;
+          if (dr.picked.has(iid)) dr.picked.delete(iid);
+          else { dr.picked.add(iid); dr.rejected.delete(iid); }
+          renderInspector();
+        }
+        return;
+      }
+      const pvRej = e.target.closest("[data-pv-reject]");
+      if (pvRej) {
+        const found = findPreviewPack(pvRej.dataset.pvReject, pvRej.dataset.pack);
+        if (found) {
+          const dr = getPreviewDraft(found.project.id, found.pack);
+          const iid = pvRej.dataset.item;
+          if (dr.rejected.has(iid)) dr.rejected.delete(iid);
+          else { dr.rejected.add(iid); dr.picked.delete(iid); }
+          renderInspector();
+        }
+        return;
+      }
+      const pvOpenDlg = e.target.closest("[data-pv-open-dlg]");
+      if (pvOpenDlg) {
+        openPreviewDialog(pvOpenDlg.dataset.pvOpenDlg, pvOpenDlg.dataset.pack, {
+          itemId: pvOpenDlg.dataset.item || null,
+          mode: pvOpenDlg.dataset.mode || "single",
+        });
+        return;
+      }
+      const pvPopup = e.target.closest("[data-pv-popup]");
+      if (pvPopup) {
+        const u = safePreviewUrl(pvPopup.dataset.pvPopup);
+        if (u) {
+          const isPhone = pvPopup.dataset.vp === "phone";
+          const feat = isPhone ? "popup=yes,noopener,width=418,height=890" : "popup=yes,noopener,width=1360,height=860";
+          window.open(u, `omnikit_pv_${pvPopup.dataset.title || "win"}`, feat);
+        }
+        return;
+      }
+      const pvChrome = e.target.closest("[data-pv-chrome]");
+      if (pvChrome) {
+        const found = findPreviewPack(pvChrome.dataset.pvChrome, pvChrome.dataset.pack);
+        if (!found) return;
+        const dr = getPreviewDraft(found.project.id, found.pack);
+        const picked = [...dr.picked];
+        const fallback = (found.pack.items || []).filter((it) => !dr.rejected.has(it.id)).map((it) => it.id);
+        const itemIds = (picked.length ? picked : fallback).slice(0, 10);
+        pvChrome.disabled = true;
+        try {
+          const res = await api("/api/previews/open-windows", {
+            method: "POST",
+            body: JSON.stringify({
+              project_id: found.project.id,
+              pack_id: found.pack.id,
+              item_ids: itemIds,
+              layout: pvChrome.dataset.layout || "phone_row",
+            }),
+          });
+          showToast(`已開啟 ${res.opened} 個 Chrome 獨立視窗`);
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          pvChrome.disabled = false;
+        }
+        return;
+      }
+      const pvCopy = e.target.closest("[data-pv-copy]");
+      if (pvCopy) {
+        const found = findPreviewPack(pvCopy.dataset.pvCopy, pvCopy.dataset.pack);
+        if (found) {
+          const dr = getPreviewDraft(found.project.id, found.pack);
+          copyText(buildPreviewCopyPrompt(found.project, found.pack, dr), "拍板指令");
+        }
+        return;
+      }
+      const pvQuick = e.target.closest("[data-pv-quick-act]");
+      if (pvQuick) {
+        const found = findPreviewPack(pvQuick.dataset.pvQuickAct, pvQuick.dataset.pack);
+        if (!found) return;
+        const dr = getPreviewDraft(found.project.id, found.pack);
+        pvQuick.disabled = true;
+        try {
+          await api(`/api/projects/${encodeURIComponent(found.project.id)}/previews/${encodeURIComponent(found.pack.id)}/decision`, {
+            method: "POST",
+            body: JSON.stringify({
+              action: pvQuick.dataset.act,
+              picked_ids: [...dr.picked],
+              rejected_ids: [...dr.rejected],
+              item_notes: dr.itemNotes,
+              note: dr.note,
+            }),
+          });
+          showToast(pvQuick.dataset.act === "reopen" ? "已重新打開為待挑選" : "已歸檔預覽包");
+          await loadOverview(false, true);
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          pvQuick.disabled = false;
+        }
+        return;
+      }
+      const pvSubmit = e.target.closest("[data-pv-submit]");
+      if (pvSubmit) {
+        const found = findPreviewPack(pvSubmit.dataset.pvSubmit, pvSubmit.dataset.pack);
+        if (!found) return;
+        const dr = getPreviewDraft(found.project.id, found.pack);
+        pvSubmit.disabled = true;
+        try {
+          const res = await api(`/api/projects/${encodeURIComponent(found.project.id)}/previews/${encodeURIComponent(found.pack.id)}/decision`, {
+            method: "POST",
+            body: JSON.stringify({
+              action: dr.action,
+              picked_ids: [...dr.picked],
+              rejected_ids: [...dr.rejected],
+              item_notes: dr.itemNotes,
+              note: dr.note,
+            }),
+          });
+          if (res.copy_prompt) {
+            await copyText(res.copy_prompt, "拍板結果已存檔並複製指令");
+          } else {
+            showToast("拍板結果已存檔");
+          }
+          await loadOverview(false, true);
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          pvSubmit.disabled = false;
+        }
       }
     });
+
+    $("#inspector-root").addEventListener("input", (e) => {
+      const itemInp = e.target.closest("[data-pv-item-note]");
+      if (itemInp) {
+        const found = findPreviewPack(itemInp.dataset.pvItemNote, itemInp.dataset.pack);
+        if (found) getPreviewDraft(found.project.id, found.pack).itemNotes[itemInp.dataset.item] = itemInp.value;
+        return;
+      }
+      const noteInp = e.target.closest("[data-pv-note]");
+      if (noteInp) {
+        const found = findPreviewPack(noteInp.dataset.pvNote, noteInp.dataset.pack);
+        if (found) getPreviewDraft(found.project.id, found.pack).note = noteInp.value;
+      }
+    });
+
+    $("#inspector-root").addEventListener("change", (e) => {
+      const actSel = e.target.closest("[data-pv-action]");
+      if (actSel) {
+        const found = findPreviewPack(actSel.dataset.pvAction, actSel.dataset.pack);
+        if (found) getPreviewDraft(found.project.id, found.pack).action = actSel.value;
+      }
+    });
+
+    $("#inspector-root").addEventListener("toggle", (e) => {
+      const det = e.target;
+      if (det && det.matches && det.matches("[data-pv-archived]")) {
+        const pid = det.dataset.pvArchived;
+        if (det.open) state.previewArchivedOpen.add(pid);
+        else state.previewArchivedOpen.delete(pid);
+      }
+    }, true);
+
+    // 全寬內嵌預覽與同頁雙欄並排抽屜事件
+    const pvDlg = $("#dlg-preview");
+    if (pvDlg) {
+      $("#pv-dlg-close")?.addEventListener("click", () => {
+        state.previewDlg.open = false;
+        pvDlg.close();
+      });
+      pvDlg.addEventListener("close", () => {
+        state.previewDlg.open = false;
+        const stg = $("#pv-dlg-stage");
+        if (stg) {
+          delete stg.dataset.pvMode;
+          stg.innerHTML = "";
+        }
+        renderInspector();
+      });
+      pvDlg.addEventListener("click", (e) => {
+        const mBtn = e.target.closest("[data-pv-mode]");
+        if (mBtn && !mBtn.disabled) {
+          state.previewDlg.mode = mBtn.dataset.pvMode;
+          renderPreviewDialog();
+          return;
+        }
+        const vBtn = e.target.closest("[data-pv-vp]");
+        if (vBtn) {
+          state.previewDlg.viewport = vBtn.dataset.pvVp;
+          renderPreviewDialog();
+          return;
+        }
+        const chip = e.target.closest("[data-pv-dlg-chip]");
+        if (chip) {
+          const iid = chip.dataset.pvDlgChip;
+          if (state.previewDlg.mode === "compare") {
+            const cur = state.previewDlg.compareIds;
+            if (!cur.includes(iid)) state.previewDlg.compareIds = [cur[0] || iid, iid];
+          } else {
+            state.previewDlg.activeId = iid;
+          }
+          renderPreviewDialog();
+          return;
+        }
+        const pkBtn = e.target.closest("[data-pv-dlg-pick]");
+        if (pkBtn) {
+          const found = findPreviewPack(state.previewDlg.pid, state.previewDlg.packId);
+          if (found) {
+            const dr = getPreviewDraft(found.project.id, found.pack);
+            const iid = pkBtn.dataset.pvDlgPick;
+            if (dr.picked.has(iid)) dr.picked.delete(iid);
+            else { dr.picked.add(iid); dr.rejected.delete(iid); }
+            renderPreviewDialog();
+          }
+          return;
+        }
+        const rjBtn = e.target.closest("[data-pv-dlg-rej]");
+        if (rjBtn) {
+          const found = findPreviewPack(state.previewDlg.pid, state.previewDlg.packId);
+          if (found) {
+            const dr = getPreviewDraft(found.project.id, found.pack);
+            const iid = rjBtn.dataset.pvDlgRej;
+            if (dr.rejected.has(iid)) dr.rejected.delete(iid);
+            else { dr.rejected.add(iid); dr.picked.delete(iid); }
+            renderPreviewDialog();
+          }
+          return;
+        }
+        const pop = e.target.closest("[data-pv-popup]");
+        if (pop) {
+          const u = safePreviewUrl(pop.dataset.pvPopup);
+          if (u) {
+            const isPhone = pop.dataset.vp === "phone";
+            const feat = isPhone ? "popup=yes,noopener,width=418,height=890" : "popup=yes,noopener,width=1360,height=860";
+            window.open(u, `omnikit_pv_${pop.dataset.title || "win"}`, feat);
+          }
+        }
+      });
+      pvDlg.addEventListener("change", (e) => {
+        const sel = e.target.closest("[data-pv-pane-slot]");
+        if (sel) {
+          const slot = Number(sel.dataset.pvPaneSlot);
+          state.previewDlg.compareIds[slot] = sel.value;
+          renderPreviewDialog();
+        }
+      });
+    }
 
     $("#inspector-root").addEventListener("submit", async (e) => {
       const form = e.target.closest("[data-add-critique]");
@@ -3724,6 +4370,56 @@
     });
 
     document.addEventListener("keydown", (e) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (state.previewDlg.open && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "")) {
+        const found = findPreviewPack(state.previewDlg.pid, state.previewDlg.packId);
+        const items = found?.pack?.items || [];
+        if (items.length) {
+          // P2-8 修補：雙欄模式快捷鍵操作右側對照欄（compareIds[1]），單頁模式操作 activeId
+          const isCompare = state.previewDlg.mode === "compare";
+          const targetId = isCompare ? (state.previewDlg.compareIds[1] || items[0].id) : state.previewDlg.activeId;
+          const curIdx = Math.max(0, items.findIndex((x) => x.id === targetId));
+          const setTarget = (nid) => {
+            if (isCompare) state.previewDlg.compareIds[1] = nid;
+            else state.previewDlg.activeId = nid;
+          };
+          if (e.key === "ArrowRight" || e.key === "ArrowLeft") {
+            e.preventDefault();
+            const delta = e.key === "ArrowRight" ? 1 : -1;
+            const next = items[(curIdx + delta + items.length) % items.length];
+            setTarget(next.id);
+            renderPreviewDialog();
+            return;
+          }
+          if (e.key >= "1" && e.key <= "9") {
+            const target = items[Number(e.key) - 1];
+            if (target) {
+              e.preventDefault();
+              setTarget(target.id);
+              renderPreviewDialog();
+              return;
+            }
+          }
+          if (e.key === " ") {
+            e.preventDefault();
+            const dr = getPreviewDraft(found.project.id, found.pack);
+            const iid = items[curIdx].id;
+            if (dr.picked.has(iid)) dr.picked.delete(iid);
+            else { dr.picked.add(iid); dr.rejected.delete(iid); }
+            renderPreviewDialog();
+            return;
+          }
+          if (e.key === "x" || e.key === "X") {
+            e.preventDefault();
+            const dr = getPreviewDraft(found.project.id, found.pack);
+            const iid = items[curIdx].id;
+            if (dr.rejected.has(iid)) dr.rejected.delete(iid);
+            else { dr.rejected.add(iid); dr.picked.delete(iid); }
+            renderPreviewDialog();
+            return;
+          }
+        }
+      }
       if (e.key === "/" && !["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName || "")) {
         e.preventDefault();
         if (state.activeTab === "tools") $("#tools-search")?.focus();
