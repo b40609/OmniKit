@@ -1,0 +1,112 @@
+{
+ "version": 1,
+ "created": "2026-12-07",
+ "note": "召回基準題組：關鍵字照 agent 實際的寫法（中文原話、4 到 9 個詞的英文長查詢、一般說法混用）固定下來，A／B 兩版用同一份；龍頭清單在跑 A 組之前定案，星數 2026-12-07 gh api 實測。aliases 是改名前的舊名（搜尋結果可能還用舊名）。",
+ "questions": [
+  {
+   "id": "q1-quant",
+   "title": "開源系統化量化交易引擎＋英文一線實戰派（2026-12-07 實機翻車題）",
+   "question": "開源的系統化量化交易引擎有哪些，英文一線量化實戰派怎麼做研究到實盤",
+   "subs": ["主流開源引擎與回測框架", "實戰派的研究到實盤流程"],
+   "kinds": [],
+   "keywords": [
+    "系統化 量化交易 引擎 開源",
+    "open source systematic quantitative trading engine",
+    "algorithmic trading backtesting framework python",
+    "event driven backtesting engine live trading open source",
+    "systematic trading research platform practitioner workflow",
+    "quant trading strategy research pipeline vectorized backtest walk forward",
+    "professional quant developer open source trading infrastructure execution",
+    "machine learning alpha factor research platform quantitative investment",
+    "crypto trading bot framework backtest live execution"
+   ],
+   "anchors": [
+    {"repo": "openbq-org/openbb", "aliases": ["openbb-finance/openbb", "openbb-finance/openbbterminal"]},
+    {"repo": "freqtrade/freqtrade"},
+    {"repo": "microsoft/qlib"},
+    {"repo": "vnpy/vnpy"},
+    {"repo": "nautechsystems/nautilus_trader"},
+    {"repo": "wilsonfreitas/awesome-quant"},
+    {"repo": "mementum/backtrader"},
+    {"repo": "quantconnect/lean"},
+    {"repo": "stefan-jansen/machine-learning-for-trading"},
+    {"repo": "hummingbot/hummingbot"},
+    {"repo": "quantopian/zipline"},
+    {"repo": "ai4finance-foundation/finrl"},
+    {"repo": "polakowo/vectorbt"},
+    {"repo": "kernc/backtesting.py"},
+    {"repo": "jesse-ai/jesse"},
+    {"repo": "ranaroussi/quantstats"}
+   ],
+   "practitioner_domains": ["quantstart.com", "robotwealth.com", "hudsonthames.org", "quantocracy.com", "epchan.com",
+                            "epchan.blogspot.com", "quantinsti.com", "alphaarchitect.com", "qoppac.blogspot.com",
+                            "quantpedia.com", "ssrn.com", "arxiv.org", "quantconnect.com", "nautilustrader.io",
+                            "doi.org", "openalex.org"]
+  },
+  {
+   "id": "q2-diagram",
+   "title": "開源架構圖／diagram-as-code 工具",
+   "question": "能把軟體架構或 codebase 畫成圖的開源工具有哪些",
+   "subs": ["diagram as code 的主流工具", "從 codebase 自動產圖的做法"],
+   "kinds": [],
+   "keywords": [
+    "架構圖 工具 開源",
+    "open source architecture diagram as code tool for software systems",
+    "generate architecture diagram from codebase automatically",
+    "diagram as code",
+    "c4 model architecture visualization",
+    "codebase visualization interactive diagram"
+   ],
+   "anchors": [
+    {"repo": "excalidraw/excalidraw"},
+    {"repo": "tt-a1i/archify"},
+    {"repo": "mermaid-js/mermaid"},
+    {"repo": "jgraph/drawio-desktop", "aliases": ["jgraph/drawio"]},
+    {"repo": "tldraw/tldraw"},
+    {"repo": "mingrammer/diagrams"},
+    {"repo": "d2lang/d2", "aliases": ["terrastruct/d2"]},
+    {"repo": "ahmedkhaleel2004/gitdiagram"},
+    {"repo": "plantuml/plantuml"},
+    {"repo": "likec4/likec4"},
+    {"repo": "blushft/go-diagrams"},
+    {"repo": "yuzutech/kroki"}
+   ],
+   "practitioner_domains": ["c4model.com", "structurizr.com", "mermaid.js.org", "d2lang.com", "plantuml.com",
+                            "kroki.io", "likec4.dev", "arxiv.org", "doi.org", "openalex.org"]
+  },
+  {
+   "id": "q3-llm-eval",
+   "title": "開源 AI／LLM 評測框架",
+   "question": "開源的 LLM 與 agent 評測框架有哪些，各自怎麼評",
+   "subs": ["主流評測框架", "評測方法與指標"],
+   "kinds": [],
+   "keywords": [
+    "LLM 評測框架 開源",
+    "open source framework for evaluating large language model applications and agents",
+    "llm evaluation harness benchmark",
+    "rag evaluation metrics faithfulness",
+    "agent evaluation tracing observability",
+    "prompt regression testing"
+   ],
+   "anchors": [
+    {"repo": "langfuse/langfuse"},
+    {"repo": "promptfoo/promptfoo"},
+    {"repo": "comet-ml/opik"},
+    {"repo": "confident-ai/deepeval"},
+    {"repo": "openai/evals"},
+    {"repo": "vibrantlabsai/ragas", "aliases": ["explodinggradients/ragas"]},
+    {"repo": "eleutherai/lm-evaluation-harness"},
+    {"repo": "arize-ai/phoenix"},
+    {"repo": "microsoft/promptflow"},
+    {"repo": "open-compass/opencompass"},
+    {"repo": "giskard-ai/giskard-oss", "aliases": ["giskard-ai/giskard"]},
+    {"repo": "truera/trulens"},
+    {"repo": "ukgovernmentbeis/inspect_ai"},
+    {"repo": "stanford-crfm/helm"},
+    {"repo": "huggingface/lighteval"}
+   ],
+   "practitioner_domains": ["hamel.dev", "eugeneyan.com", "arxiv.org", "doi.org", "openalex.org", "docs.ragas.io",
+                            "promptfoo.dev", "deepeval.com", "langfuse.com", "inspect.aisi.org.uk"]
+  }
+ ]
+}
