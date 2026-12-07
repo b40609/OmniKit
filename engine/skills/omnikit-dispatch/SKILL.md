@@ -29,7 +29,7 @@ uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別�
 
 - 管道照 brief 順序挑第一個成立的：`native`；`delegate_task`（T3 內）、`t3_thread_launch`（T3 外接 MCP）、`t3_cli`（無 MCP）。`agy_cli` 僅使用者偏好 headless 或 T3 未開時用，回報須寫明「這次走無頭模式，T3 看不到」。
 - 不在 T3 裡也能開 T3 對話、指定實例與模型，**不要回答「這裡沒有 T3 工具，沒辦法派」**。
-- 派 Antigravity 時一律用預設通用 Agent（**禁傳 4 倍扣額的自訂 `--agent`**），原樣寫入 brief 四條收尾規定，驗收看 `.done` 標記不空等 15 分鐘。
+- 派 Antigravity 時一律用預設通用 Agent（**禁傳自訂 `--agent`**：官方加價已撤回但防濫用機制未定），原樣寫入 brief 四條收尾規定，驗收看 `.done` 標記不空等 15 分鐘。
 - 第一次接 T3 MCP、`t3 thread` CLI 的寫法、agy 無頭模式、回合卡住怎麼收：讀 `references/channels.md`。
 - 結果一律由主控驗收（讀它改的檔、跑測試），不只看回覆。
 

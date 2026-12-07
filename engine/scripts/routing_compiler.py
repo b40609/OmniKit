@@ -663,6 +663,29 @@ def validate_pins(
     return errs
 
 
+def _forbidden_thinking_for_class(
+    pol: dict[str, Any],
+    cls_name: str,
+    mine: dict[str, Any] | None,
+    *,
+    model: str = "",
+    family: str = "",
+    driver: str = "",
+) -> set[str]:
+    """類別或 auto:<slug> 候選的禁用思考檔（同時套用共用與個人家族 forbid_thinking）。"""
+    if cls_name in (pol.get("model_classes") or {}):
+        return dispatch.forbidden_thinking(pol, cls_name, mine)
+    out: set[str] = set()
+    per_forbid = (mine or {}).get("forbid_thinking")
+    if isinstance(per_forbid, dict):
+        c_model = str(model or cls_name.removeprefix("auto:"))
+        c_fam = str(family or _infer_family(cls_name, c_model, pol, driver=driver))
+        for key, ths in per_forbid.items():
+            if (key == cls_name or (key in dispatch.FORBID_FAMILY_KEYS and key == c_fam)) and isinstance(ths, list):
+                out |= {t for t in ths if t in dispatch.THINKING}
+    return out
+
+
 def _pick_thinking(
     duty: str,
     cls_name: str,
@@ -670,11 +693,18 @@ def _pick_thinking(
     pol: dict[str, Any],
     mine: dict[str, Any] | None,
     supported: list[str] | None = None,
-) -> str:
-    """步驟 4：職務安全起手檔 ∩ 實例實測支援檔 ∩ 個人 forbid_thinking（max／ultra 永不預設）。"""
+    *,
+    family: str = "",
+) -> str | None:
+    """步驟 4：職務安全起手檔 ∩ 實例實測支援檔 ∩ 個人 forbid_thinking（max／ultra 永不預設；無合規檔回 None）。"""
     max_th = str(cls_spec.get("max_thinking") or "xhigh")
     max_idx = dispatch.THINKING.index(max_th) if max_th in dispatch.THINKING else dispatch.THINKING.index("xhigh")
-    forbid = dispatch.forbidden_thinking(pol, cls_name, mine) if cls_name in (pol.get("model_classes") or {}) else set()
+    forbid = _forbidden_thinking_for_class(
+        pol, cls_name, mine,
+        model=str(cls_spec.get("model") or ""),
+        family=family,
+        driver=str(cls_spec.get("driver") or ""),
+    )
     sup_set = {s for s in (supported or []) if s in dispatch.THINKING}
     for cand in DUTY_SAFE_THINKING.get(duty, ("high", "xhigh")):
         if cand in dispatch.MANUAL_ONLY_THINKING:
@@ -693,7 +723,7 @@ def _pick_thinking(
         if sup_set and cand not in sup_set:
             continue
         return cand
-    return str(cls_spec.get("default_thinking") or "high")
+    return None
 
 
 def _extract_candidates(
@@ -795,7 +825,9 @@ def _extract_candidates(
             if st == "filtered":
                 continue
             pr = resolve_model_prior(mid, priors, benchmarks, now=now)
-            fam = "claude" if "claude" in mid else ("gemini" if "gemini" in mid else ("codex" if drv == "codex" else drv))
+            fam = _infer_family(f"auto:{mid}", mid, pol, driver=drv)
+            if fam == "other":
+                fam = drv
             cands.append({
                 "class": f"auto:{mid}",
                 "model": mid,
@@ -871,7 +903,13 @@ def compile_plan(
         for c in cands:
             is_pinned = bool(pin_cls and c["class"] == pin_cls)
             tier = c["tiers"].get(axis)
-            th = pin_th if (is_pinned and pin_th) else _pick_thinking(duty, c["class"], c["cls_spec"], pol, mine, c["supported_thinking"])
+            th = (
+                pin_th if (is_pinned and pin_th)
+                else _pick_thinking(duty, c["class"], c["cls_spec"], pol, mine, c["supported_thinking"], family=c["family"])
+            )
+            if th is None:
+                duty_exp.append({"class": c["class"], "decision": "excluded_thinking", "why": "所有支援思考檔皆被禁用或無合規檔位"})
+                continue
             post = _candidate_posterior(posteriors, duty, c["canonical_model"], th)
             has_qual_post = bool(post and post.get("qualified") and float(post.get("lo90", 0.0)) >= 0.75)
             has_evidence = (tier is not None) or has_qual_post
@@ -986,7 +1024,10 @@ def compile_plan(
             for c in cands:
                 t = c["tiers"].get("review")
                 if tier_meets_floor(t, "T3"):
-                    th = _pick_thinking("reviewer_code", c["class"], c["cls_spec"], pol, mine, c["supported_thinking"])
+                    th = _pick_thinking("reviewer_code", c["class"], c["cls_spec"], pol, mine, c["supported_thinking"], family=c["family"])
+                    if th is None:
+                        audit_rows.append({"class": c["class"], "tier": t, "eligible": False, "why": "所有支援思考檔皆被禁用或無合規檔位"})
+                        continue
                     opt_item = _inherit_policy_flags(lv_name, "second_opinion", c["class"], c["driver"], {
                         "class": c["class"],
                         "thinking": th,
@@ -1008,7 +1049,10 @@ def compile_plan(
             for c in cands:
                 t = c["tiers"].get("review")
                 if tier_meets_floor(t, "T2"):
-                    th = _pick_thinking("reviewer_arch", c["class"], c["cls_spec"], pol, mine, c["supported_thinking"])
+                    th = _pick_thinking("reviewer_arch", c["class"], c["cls_spec"], pol, mine, c["supported_thinking"], family=c["family"])
+                    if th is None:
+                        audit_rows.append({"class": c["class"], "tier": t, "eligible": False, "why": "所有支援思考檔皆被禁用或無合規檔位"})
+                        continue
                     opt_item = _inherit_policy_flags(lv_name, "second_opinion", c["class"], c["driver"], {
                         "class": c["class"],
                         "thinking": th,
@@ -1259,6 +1303,32 @@ def plan(
                 declared_auto_drivers.add(str(sp["driver"]))
     evidence_notes: list[dict[str, str]] = []
 
+    # 收集實例實測支援檔位（按 driver 隔離），供後驗掃描雙重確認不採用不支援或被禁用檔位
+    inv_supported_by_drv_cls: dict[tuple[str, str], set[str]] = {}
+    pol_classes = (pol or {}).get("model_classes") or {}
+    if isinstance(inv, dict):
+        for irec in (inv.get("instances") or {}).values():
+            if not isinstance(irec, dict) or not irec.get("primary_driver", True):
+                continue
+            drv = str(irec.get("driver") or "")
+            for m in irec.get("models") or []:
+                if m.get("filter_status") == "filtered" or m.get("probe_status") == "denied":
+                    continue
+                mid = accounts.norm(str(m.get("id") or ""))
+                sup = {
+                    str(v)
+                    for o in (m.get("options") or [])
+                    if o.get("id") in accounts.THINKING_OPTION_IDS
+                    for v in (o.get("values") or [])
+                    if str(v) in dispatch.THINKING
+                }
+                if sup:
+                    inv_supported_by_drv_cls.setdefault((drv, f"auto:{mid}"), set()).update(sup)
+                    for cname, cfg in pol_classes.items():
+                        cfg_drv = str(cfg.get("driver") or "")
+                        if accounts.norm(str(cfg.get("model") or "")) == mid and (not drv or not cfg_drv or cfg_drv == drv):
+                            inv_supported_by_drv_cls.setdefault((cfg_drv or drv, cname), set()).update(sup)
+
     # 逐級檢查執行路由是否符合三條件之一才提出變更
     for lv_name, cur_items in (merged_current.get("routes_by_level") or {}).items():
         if not cur_items:
@@ -1336,17 +1406,31 @@ def plan(
                 if ch["class"] == inc_cls:
                     continue
                 ch_cm = _class_to_canonical(ch["class"], pol, priors)
-                forbid_ch = dispatch.forbidden_thinking(pol, ch["class"], mine) if ch["class"] in (pol.get("model_classes") or {}) else set()
-                observed_bands = [ch["thinking"]]
+                forbid_ch = _forbidden_thinking_for_class(
+                    pol, ch["class"], mine,
+                    model=str(ch.get("model") or ""),
+                    family=str(ch.get("family") or ""),
+                    driver=str(ch.get("driver") or ""),
+                )
+                ch_cfg = pol_classes.get(ch["class"]) or {}
+                ch_max_th = str(ch_cfg.get("max_thinking") or "xhigh")
+                ch_max_idx = dispatch.THINKING.index(ch_max_th) if ch_max_th in dispatch.THINKING else dispatch.THINKING.index("xhigh")
+                ch_drv = str(ch.get("driver") or ch_cfg.get("driver") or "")
+                ch_sup = inv_supported_by_drv_cls.get((ch_drv, ch["class"])) or set()
+
+                def _band_ok(tb: str, _forbid=forbid_ch, _max_idx=ch_max_idx, _sup=ch_sup) -> bool:
+                    return (
+                        tb in dispatch.THINKING
+                        and tb not in dispatch.MANUAL_ONLY_THINKING
+                        and tb not in _forbid
+                        and dispatch.THINKING.index(tb) <= _max_idx
+                        and (not _sup or tb in _sup)
+                    )
+
+                ch_th = str(ch.get("thinking") or "")
+                observed_bands = [ch_th] if _band_ok(ch_th) else []
                 for (p_duty, p_cm, p_tb) in posts:
-                    if (
-                        p_duty == duty
-                        and p_cm == ch_cm
-                        and p_tb not in observed_bands
-                        and p_tb not in dispatch.MANUAL_ONLY_THINKING
-                        and p_tb not in forbid_ch
-                        and p_tb in dispatch.THINKING
-                    ):
+                    if p_duty == duty and p_cm == ch_cm and p_tb not in observed_bands and _band_ok(p_tb):
                         observed_bands.append(p_tb)
                 for tb in observed_bands:
                     ch_post = _candidate_posterior(posts, duty, ch_cm, tb)
@@ -1489,7 +1573,7 @@ def _load_trials_readonly(state: Path | str) -> dict[str, Any]:
     return {"schema_version": 1, "updated_at": None, "models": {}}
 
 
-def _infer_family(cls_name: str, model_id: str, pol: dict[str, Any]) -> str:
+def _infer_family(cls_name: str, model_id: str, pol: dict[str, Any], *, driver: str = "") -> str:
     classes = (pol or {}).get("model_classes") or {}
     if cls_name in classes:
         return dispatch.class_family(classes[cls_name])
@@ -1498,7 +1582,7 @@ def _infer_family(cls_name: str, model_id: str, pol: dict[str, Any]) -> str:
         return "claude"
     if "gemini" in low:
         return "gemini"
-    if "gpt" in low or "codex" in low:
+    if "gpt" in low or "codex" in low or driver == "codex":
         return "codex"
     return "other"
 
@@ -1653,7 +1737,8 @@ def dynamic_escalation_chain(
     不變量（嚴格單調、絕不往弱模型退、無循環、絕不碰 max/ultra 與 forbid_thinking、有限步必抵 stop）：
     1. 既有 pol['escalation'] 舊類別覆寫優先（完整解析規則層 thinking/same、when、after_peer、once 與 forbid_thinking）；
     2. 同模型升一檔（不超過模型 max_thinking 與職務上限，且不在 forbid_thinking／MANUAL_ONLY_THINKING）；
-    3. 同職務候選鏈下一名（同家優先，嚴格要求已知 tier 且不弱於現任 TIER_RANK[c] <= TIER_RANK[cur]）；
+    3. 同職務候選鏈下一名（同家優先，嚴格要求已知 tier 且不弱於現任 TIER_RANK[c] <= TIER_RANK[cur]；
+       PR-4 R2 P2：現任 tier 已知時由近至遠逐級升級，不跳過中間層）；
     4. 換家一次（跨家接手，全鏈最多 1 次，同樣要求已知 tier 且不弱於現任）；
     5. 終點 stop，回報【等你決定】。
     """
@@ -1705,14 +1790,18 @@ def dynamic_escalation_chain(
             mid = cls_name.removeprefix("auto:")
         return resolve_model_prior(mid, pr_doc)["tiers"].get(axis)
 
-    # 收集實例實測支援思考檔位
+    # 收集實例實測支援思考檔位與 driver
     supported_by_cls: dict[str, set[str]] = {}
+    driver_by_cls: dict[str, str] = {}
     if isinstance(inventory, dict):
         for irec in (inventory.get("instances") or {}).values():
             if not isinstance(irec, dict):
                 continue
+            drv = str(irec.get("driver") or "")
             for m in irec.get("models") or []:
                 mid = accounts.norm(str(m.get("id") or ""))
+                if drv and mid:
+                    driver_by_cls.setdefault(f"auto:{mid}", drv)
                 sup = {
                     str(v)
                     for o in (m.get("options") or [])
@@ -1723,7 +1812,8 @@ def dynamic_escalation_chain(
                 if sup:
                     supported_by_cls[f"auto:{mid}"] = sup
                     for cname, cfg in classes.items():
-                        if accounts.norm(str(cfg.get("model") or "")) == mid:
+                        cfg_drv = str(cfg.get("driver") or "")
+                        if accounts.norm(str(cfg.get("model") or "")) == mid and (not drv or not cfg_drv or cfg_drv == drv):
                             supported_by_cls[cname] = sup
 
     start_model = (
@@ -1731,7 +1821,11 @@ def dynamic_escalation_chain(
         if start_class in classes
         else (str(cand_by_class[start_class]["model"]) if start_class in cand_by_class else start_class.removeprefix("auto:"))
     )
-    start_family = _infer_family(start_class, start_model, pol)
+    start_meta = cand_by_class.get(start_class) or {}
+    start_family = str(
+        start_meta.get("family")
+        or _infer_family(start_class, start_model, pol, driver=str(start_meta.get("driver") or driver_by_cls.get(start_class) or ""))
+    )
     duty_cap_idx = dispatch.THINKING.index(_duty_max_thinking(duty))
 
     cur_cls = start_class
@@ -1750,7 +1844,13 @@ def dynamic_escalation_chain(
         m_max = str(cfg.get("max_thinking") or "xhigh")
         m_cap = dispatch.THINKING.index(m_max) if m_max in dispatch.THINKING else dispatch.THINKING.index("xhigh")
         cap = min(m_cap, duty_cap_idx)
-        forbid = dispatch.forbidden_thinking(pol, cls_name, mine) if cls_name in classes else set()
+        c_meta = cand_by_class.get(cls_name) or {}
+        forbid = _forbidden_thinking_for_class(
+            pol, cls_name, mine,
+            model=str(c_meta.get("model") or ""),
+            family=str(c_meta.get("family") or ""),
+            driver=str(c_meta.get("driver") or driver_by_cls.get(cls_name) or ""),
+        )
         sup = supported_by_cls.get(cls_name) or set()
         min_idx = (dispatch.THINKING.index(strictly_above) + 1) if strictly_above in dispatch.THINKING else 0
 
@@ -1923,12 +2023,18 @@ def dynamic_escalation_chain(
         ]
         if cur_cls in [str(c["class"]) for c in duty_cands]:
             cur_idx = [str(c["class"]) for c in duty_cands].index(cur_cls)
-            # 若同家有更強 tier（rank 更小）直接升；同 tier 則只取排在現任之後者
+            # 若同家有更強 tier（rank 更小）可升；同 tier 則只取排在現任之後者
             same_fam_pool = [
                 item for item in same_fam_pool
                 if (cur_tier in TIER_RANK and item[0] < TIER_RANK[cur_tier]) or item[1] > cur_idx
             ]
-        same_fam_pool.sort(key=lambda x: (x[0], x[1]))
+        if cur_tier in TIER_RANK:
+            # PR-4 R2 P2：同家依候選鏈由近至遠逐級升級（T3 -> T2 -> T1），不直接跳到同家最強而跳過中間層；
+            # 距離＝現任 rank − 目標 rank（>= 0，單調不退），同距離照候選鏈順序。
+            same_fam_pool.sort(key=lambda x: (TIER_RANK[cur_tier] - x[0], x[1]))
+        else:
+            # 現任 tier 未知：無從判斷遠近，沿用最強優先（不冒險落到可能比現任弱的候選）
+            same_fam_pool.sort(key=lambda x: (x[0], x[1]))
         picked_same = None
         for _, _, cand in same_fam_pool:
             t_cls = str(cand["class"])
