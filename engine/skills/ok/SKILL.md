@@ -29,6 +29,7 @@ disable-model-invocation: true
 | `capabilities`、`清點`、`能力` | 照 `omnikit-capabilities` 做 |
 | `doctor`、`診斷` | 執行 `uv run ~/.omnikit/current/engine/scripts/doctor.py` 檢查 OmniKit 本身有沒有接好，只摘要失敗與警告項和它給的修法 |
 | `papercut`、`卡關`、`報修` | 執行 `uv run ~/.omnikit/current/engine/scripts/papercut.py log --surface <skill:.../script:...> --summary "<摘要>"` 記錄 OmniKit 真實翻車（無參數則跑 `summary` 列待處置與回歸項） |
+| `triage`、`漏斗`、`長對話` | 執行 `uv run ~/.omnikit/current/engine/scripts/thread_triage.py --scan-local` 離線篩出本機超長／已壓縮／異常中斷的高風險對話與建議分批審計清單（附 `--t3-json <檔案>` 則改讀 T3 清單） |
 | `mem`、`記憶`、`定案` | 照 `omnikit-mem` 做 |
 | `watch`、`巡檢` | 照 `omnikit-watch` 做 |
 | `eval`、`評估` | 照 `omnikit-eval` 做（若有安裝） |

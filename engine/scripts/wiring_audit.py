@@ -787,14 +787,18 @@ def scan_fakegreen_diff(
                         "file": cur_file,
                         "detail": f"新增測試跳過標記：{stripped[:100]}",
                     })
-            if cur_file.startswith(".github/workflows/") and cur_file.endswith((".yml", ".yaml")):
-                if CI_SWALLOW_RE.search(added) and "fakegreen-allow" not in added:
-                    findings.append({
-                        "kind": "fake_green",
-                        "rule": "ci-swallow-error",
-                        "file": cur_file,
-                        "detail": f"CI workflow 新增 `|| true` 吞掉失敗：{stripped[:100]}",
-                    })
+            if (
+                cur_file.startswith(".github/workflows/")
+                and cur_file.endswith((".yml", ".yaml"))
+                and CI_SWALLOW_RE.search(added)
+                and "fakegreen-allow" not in added
+            ):
+                findings.append({
+                    "kind": "fake_green",
+                    "rule": "ci-swallow-error",
+                    "file": cur_file,
+                    "detail": f"CI workflow 新增 `|| true` 吞掉失敗：{stripped[:100]}",
+                })
 
     # 非 staged_only 且非傳入固定字串時，一併檢查新建尚未 git add 的 untracked 測試檔
     if not staged_only and not explicit_diff:
@@ -1013,6 +1017,34 @@ def audit_omnikit_repo(
 
     # 2b. 文件與程式碼符號防漂移檢查（顯式 `<path>.py::<symbol>`）
     problems.extend(scan_doc_symbol_drift(repo_root, scan_targets))
+
+    # 2c. 三家 Hook 註冊清單與核心護欄腳本接線檢查（四步鐵律第 ④ 條：寫新防漏接、刪舊防斷頭）
+    scripts_dir = repo_root / "engine" / "scripts"
+    if (scripts_dir / "claude_allow.py").is_file() and (scripts_dir / "codex_hooks.py").is_file():
+        import claude_allow as ca_mod
+        import codex_hooks as ch_mod
+
+        for ev, sc_name, _ in ca_mod.HOOKS:
+            if not (scripts_dir / sc_name).is_file():
+                problems.append({
+                    "kind": "unwired_hook_script",
+                    "file": "engine/scripts/claude_allow.py",
+                    "detail": f"Claude Hook ({ev}) 註冊了不存在的腳本：engine/scripts/{sc_name}",
+                })
+        for sc_name in ch_mod.SCRIPTS:
+            if not (scripts_dir / sc_name).is_file():
+                problems.append({
+                    "kind": "unwired_hook_script",
+                    "file": "engine/scripts/codex_hooks.py",
+                    "detail": f"Codex Hook 註冊了不存在的腳本：engine/scripts/{sc_name}",
+                })
+        for req_script in ("anti_rot.py", "thread_triage.py", "harness_hooks.py", "mem_hook.py"):
+            if not (scripts_dir / req_script).is_file():
+                problems.append({
+                    "kind": "missing_guard_script",
+                    "file": f"engine/scripts/{req_script}",
+                    "detail": f"缺少核心護欄或漏斗腳本：engine/scripts/{req_script}",
+                })
 
     # 3. 反假綠燈 diff 掃描與 AST 考卷斷言保護鎖
     problems.extend(scan_fakegreen_diff(repo_root, staged_only=staged_only, base_ref=base_ref))

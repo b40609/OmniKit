@@ -34,9 +34,11 @@ import statedir
 
 HERE = Path(__file__).resolve().parent
 HARNESS = HERE / "harness_hooks.py"
+ANTIROT = HERE / "anti_rot.py"
 PAYLOAD = {"session_id": "omnikit-hook-bench", "hook_event_name": "PreToolUse", "tool_name": "Bash",
            "tool_input": {"command": "git status"}, "cwd": str(HERE)}
 BUDGET_MS = 150
+ANTIROT_INPROC_BUDGET_MS = 30.0
 
 
 def percentile(values: list[float], q: float) -> float:
@@ -134,6 +136,163 @@ def bench(vs: dict, n: int, payload: bytes | None = None, runner=run_once) -> di
                    "exit_codes": sorted(rcs[name])} for name, argv in vs.items()}
 
 
+def bench_anti_rot_papercuts(n: int = 10) -> dict:
+    """執行 Anti-Rot Harness v1 四大真實翻車案例確定性回歸檢核與毫秒級增量延遲基準（硬門檻 p50 < 30 ms）。"""
+    import tempfile
+
+    import anti_rot
+    import harness_hooks as hh
+    import mem_gate
+
+    cases: dict[str, bool] = {}
+    inc_samples_ms: list[float] = []
+    compact_samples_ms: list[float] = []
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+        home = tp / "home"
+        state = tp / "state"
+        p_alpha = tp / "repos" / "ProjAlpha"
+        p_beta = tp / "repos" / "ProjBeta"
+        (home / ".t3" / "scratch").mkdir(parents=True)
+        for p in (p_alpha, p_beta):
+            (p / ".git").mkdir(parents=True)
+        (state / "cockpit").mkdir(parents=True)
+        (state / "cockpit" / "config.json").write_text(
+            json.dumps({
+                "projects": [
+                    {"id": "ProjAlpha", "path": str(p_alpha), "domain": "personal"},
+                    {"id": "ProjBeta", "path": str(p_beta), "domain": "personal"},
+                ]
+            }),
+            encoding="utf-8",
+        )
+        rep_a = p_alpha / "reports" / "strategy_alpha.md"
+        rep_b = p_alpha / "reports" / "strategy_beta.md"
+        rep_a.parent.mkdir(parents=True)
+        rep_a.write_text("# Alpha 動能突破策略\n", encoding="utf-8")
+        rep_b.write_text("# Beta 均值回歸策略\n", encoding="utf-8")
+
+        orig_temp_roots = mem_gate._temp_roots
+        fake_sys_tmp = tp / "isolated_sys_temp"
+        fake_sys_tmp.mkdir()
+        mem_gate._temp_roots = lambda _e: [mem_gate._norm_raw(fake_sys_tmp), mem_gate._norm_real(fake_sys_tmp)]
+        env_isolated = {"OMNIKIT_STATE_DIR": str(state), "OMNIKIT_TRIPWIRE_LOG": "off"}
+        try:
+            tfile = tp / "bench-antirot.jsonl"
+            seed_lines = [
+                json.dumps({
+                    "type": "user",
+                    "timestamp": "2026-12-08T01:00:00Z",
+                    "message": {"content": "請處理：1. 核對 Alpha 與 Beta 兩份報告不可張冠李戴 2. 同步檢查 ProjBeta 對位，哪個參數需要收緊？"},
+                }, ensure_ascii=False),
+                json.dumps({
+                    "type": "assistant",
+                    "timestamp": "2026-12-08T01:01:00Z",
+                    "message": {"content": [
+                        {"type": "tool_use", "id": "r1", "name": "Read", "input": {"file_path": str(rep_a)}},
+                        {"type": "tool_use", "id": "r2", "name": "Read", "input": {"file_path": str(rep_b)}},
+                        {"type": "tool_use", "id": "w1", "name": "Write", "input": {
+                            "file_path": str(p_alpha / "src" / "alpha_runner.py"),
+                            "content": "def run_alpha():\n    return 1\n",
+                        }},
+                    ]},
+                }, ensure_ascii=False),
+            ]
+            tfile.write_text("\n".join(seed_lines) + "\n", encoding="utf-8")
+
+            # 翻車案例 1 & 2：PreCompact + SessionStart(compact) 保留雙實體綁定與多項編號問句（<= 1,200 B）
+            pre_payload = {"hook_event_name": "PreCompact", "session_id": "bench-s1", "cwd": str(p_alpha), "transcript_path": str(tfile)}
+            anti_rot.handle_precompact(pre_payload, env=env_isolated, state_dir=state, home=home)
+            ss_payload = {"hook_event_name": "SessionStart", "source": "compact", "session_id": "bench-s1",
+                          "cwd": str(p_alpha), "transcript_path": str(tfile)}
+            ss_out = json.loads(anti_rot.handle_session_start_compact(ss_payload, env=env_isolated, state_dir=state, home=home))
+            ctx = ss_out["hookSpecificOutput"]["additionalContext"]
+            cases["case1_entity_swap_guard"] = (
+                "Alpha 動能突破策略" in ctx and "Beta 均值回歸策略" in ctx and "file:line" in ctx
+            )
+            cases["case2_numbered_promise_retention"] = (
+                "[編號題][問句]" in ctx and len(ctx.encode("utf-8")) <= anti_rot.MAX_INJECT_BYTES
+            )
+
+            # 翻車案例 3：跨專案偏廢（只交代 ProjAlpha 漏提 ProjBeta -> Stop 第一次攔回，第二次放行）
+            tfile.write_text(
+                tfile.read_text(encoding="utf-8")
+                + json.dumps({
+                    "type": "assistant",
+                    "timestamp": "2026-12-08T01:02:00Z",
+                    "message": {"id": "m2", "content": [{"type": "text", "text": "已完成 ProjAlpha 修改。"}]},
+                }, ensure_ascii=False)
+                + "\n",
+                encoding="utf-8",
+            )
+            stop_1 = hh.handle(
+                {"hook_event_name": "Stop", "session_id": "bench-s1", "cwd": str(p_alpha), "transcript_path": str(tfile)},
+                env=env_isolated,
+            )
+            stop_2 = hh.handle(
+                {"hook_event_name": "Stop", "session_id": "bench-s1", "cwd": str(p_alpha), "transcript_path": str(tfile),
+                 "stop_hook_active": True},
+                env=env_isolated,
+            )
+            cases["case3_cross_project_scope_guard"] = (
+                bool(stop_1) and stop_1.get("decision") == "block" and "ProjBeta" in stop_1.get("reason", "") and stop_2 is None
+            )
+
+            # 翻車案例 4：Antigravity 靜默壓縮探針（CHECKPOINT / <CONTEXT_SUMMARY>）與紅燈水位表
+            agy_tf = tp / "agy-transcript.jsonl"
+            agy_tf.write_text(
+                json.dumps({"type": "USER_INPUT", "created_at": "2026-12-08T01:00:00Z", "content": "檢查任務"}) + "\n"
+                + json.dumps({"type": "CHECKPOINT", "source": "SYSTEM", "content": "# Resuming from a compaction\n<CONTEXT_SUMMARY>\nsum\n</CONTEXT_SUMMARY>"}) + "\n",
+                encoding="utf-8",
+            )
+            agy_pre_1 = hh.handle({
+                "hookEventName": "PreToolUse",
+                "conversationId": "agy-bench-1",
+                "cwd": str(p_alpha),
+                "transcriptPath": str(agy_tf),
+                "toolCall": {"name": "read_file", "args": {"Path": str(rep_a)}},
+            }, env=env_isolated)
+            agy_pre_2 = hh.handle({
+                "hookEventName": "PreToolUse",
+                "conversationId": "agy-bench-1",
+                "cwd": str(p_alpha),
+                "transcriptPath": str(agy_tf),
+                "toolCall": {"name": "read_file", "args": {"Path": str(rep_a)}},
+            }, env=env_isolated)
+            wl_red = anti_rot.evaluate_waterline({"turns": 520, "transcript_bytes": 900_000, "compaction_count": 2})
+            cases["case4_silent_compaction_and_red_waterline"] = (
+                bool(agy_pre_1)
+                and agy_pre_1.get("decision") == "allow"
+                and "原件必讀" in agy_pre_1.get("reason", "")
+                and agy_pre_2 == {"decision": "allow"}
+                and wl_red == "red"
+            )
+
+            # 量測增量游標快路徑與增量追加單行之純 Python 延遲（硬門檻 < 30 ms）
+            for idx in range(max(1, n)):
+                t0 = time.perf_counter()
+                anti_rot.sync_anchors_from_payload(pre_payload, env=env_isolated, state_dir=state, home=home)
+                inc_samples_ms.append((time.perf_counter() - t0) * 1000.0)
+
+                with tfile.open("a", encoding="utf-8") as af:
+                    af.write(json.dumps({"type": "assistant", "message": {"content": [{"type": "text", "text": f"step {idx}"}]}}) + "\n")
+                t1 = time.perf_counter()
+                doc_cur = anti_rot.sync_anchors_from_payload(pre_payload, env=env_isolated, state_dir=state, home=home)
+                _ = anti_rot.render_six_checks(doc_cur) if doc_cur else ""
+                compact_samples_ms.append((time.perf_counter() - t1) * 1000.0)
+        finally:
+            mem_gate._temp_roots = orig_temp_roots
+
+    return {
+        "cases": cases,
+        "all_cases_passed": all(cases.values()),
+        "incremental_noop": summary(inc_samples_ms),
+        "incremental_append_and_render": summary(compact_samples_ms),
+        "budget_ms": ANTIROT_INPROC_BUDGET_MS,
+    }
+
+
 def selftest() -> int:
     fails = []
 
@@ -162,6 +321,14 @@ def selftest() -> int:
     py = hook_python.verify(sys.executable)
     r = bench({"direct": [py, *hook_python.direct_args(HARNESS.as_posix())]}, 2)["direct"] if py else None
     ok("實跑 direct 兩次：exit 0", r is not None and r["exit_codes"] == [0] and r["n"] == 2)
+    ar_bench = bench_anti_rot_papercuts(6)
+    ok(
+        f"Anti-Rot 4 大翻車案例全擋且增量處理 p50 <= {ANTIROT_INPROC_BUDGET_MS} ms"
+        f"（noop={ar_bench['incremental_noop']['p50']}ms, append={ar_bench['incremental_append_and_render']['p50']}ms）",
+        ar_bench["all_cases_passed"]
+        and ar_bench["incremental_noop"]["p50"] <= ANTIROT_INPROC_BUDGET_MS
+        and ar_bench["incremental_append_and_render"]["p50"] <= ANTIROT_INPROC_BUDGET_MS,
+    )
     print(f"\nhook_bench selftest：{'全部通過' if not fails else f'{len(fails)} 項失敗'}")
     return 1 if fails else 0
 
@@ -174,14 +341,23 @@ def main() -> int:
     ap.add_argument("-n", type=int, default=20)
     ap.add_argument("--mode", default="uv,direct,installed")
     ap.add_argument("--script", type=Path, default=HARNESS)
+    ap.add_argument("--anti-rot", action="store_true", help="一併執行 Anti-Rot 4 大真實翻車案例與 < 30ms 增量基準量測")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
     vs = variants([m.strip() for m in args.mode.split(",") if m.strip()], harness=args.script.resolve())
     results = bench(vs, args.n)
+    if args.anti_rot:
+        results["anti_rot_inproc"] = bench_anti_rot_papercuts(args.n)
     if args.json:
         print(json.dumps(results, ensure_ascii=False, indent=2))
         return 0
     for name, r in results.items():
+        if name == "anti_rot_inproc":
+            inc_p50 = r["incremental_append_and_render"]["p50"]
+            print(f"anti_rot  4 大翻車案例={'PASS' if r['all_cases_passed'] else 'FAIL'}"
+                  f"  noop_p50={r['incremental_noop']['p50']} ms  append_render_p50={inc_p50} ms"
+                  f"  （<= {r['budget_ms']} ms 預算）")
+            continue
         verdict = "" if name == "uv" else ("（<= 150 ms 停損線）" if r["p50"] <= BUDGET_MS else "（超過 150 ms 停損線）")
         print(f"{name:9s} n={r['n']} p50={r['p50']:7.1f} ms  p95={r['p95']:7.1f} ms  min={r['min']:7.1f}  max={r['max']:7.1f}"
               f"  exit={r['exit_codes']} {verdict}")

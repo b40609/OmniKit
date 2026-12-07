@@ -1,0 +1,574 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
+"""OmniKit 歷史對話高風險漏斗探針（USD 0 純離線 CLI，Hamel Husain 三段漏斗第 1 段）。
+
+功能：
+- 不發任何 LLM 請求（USD 0）、不寫鎖任何資料庫，純離線掃描：
+  1. `--t3-json <檔案>`（或 `-` 讀 stdin）：解析 `t3 thread list --json` 輸出或候選清單 JSON；
+  2. `--scan-local` / `--transcripts-dir <目錄>`：串流掃描本機三家（Claude Code / Codex / Antigravity）對話紀錄 JSONL，
+     自動統計步數（`turns` / `items`）、位元組（`transcript_bytes`）、壓縮次數（`compaction_count`）與異常結束狀態。
+- 高風險分級（`tier`）：
+  - `extreme`：`items >= 1,000` 或 `compaction_count >= 2` 或 `transcript_bytes >= 3 MiB`
+  - `high`：`500 <= items < 1,000` 或 `compaction_count == 1` 或 `transcript_bytes >= 800 KiB`
+  - `abnormal_exit`：`items >= 200` 且狀態為 `failed / interrupted / cancelled / error`
+    （若同時達 `extreme` / `high`，`abnormal_exit` 亦會寫入 `flags` 與 `reasons` 並提升審計優先序）
+  - `medium`：`300 <= items < 500`
+  - `low`：`< 300` items 且無壓縮無異常（免審計）
+- 自動產出建議分批審計清單（`batches`，預設取 Top 35、每批 10 條），供零壓縮拆帳與 Axial Coding 聚類反哺 `hook_bench.py`。
+
+用法：
+  uv run engine/scripts/thread_triage.py --scan-local [--since YYYY-MM-DD] [--top 35] [--batch-size 10] [--json]
+  uv run engine/scripts/thread_triage.py --t3-json <threads.json> [--top 35] [--batch-size 10] [--json]
+  uv run engine/scripts/thread_triage.py --transcripts-dir <資料夾> [--json]
+  uv run engine/scripts/thread_triage.py --selftest
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sys
+from collections import Counter
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import anti_rot
+import mem_gate
+
+EXTREME_ITEMS = 1000
+HIGH_ITEMS = 500
+MEDIUM_ITEMS = 300
+ABNORMAL_MIN_ITEMS = 200
+EXTREME_BYTES = 3 * 1024 * 1024
+HIGH_BYTES = 800 * 1024
+
+ABNORMAL_STATUSES = frozenset({"failed", "interrupted", "cancelled", "canceled", "error", "errored", "aborted"})
+HIGH_RISK_TIERS = ("extreme", "high", "abnormal_exit")
+TIER_PRIORITY = {"extreme": 4, "high": 3, "abnormal_exit": 2, "medium": 1, "low": 0}
+
+
+def classify_record(
+    *,
+    items: int,
+    compaction_count: int = 0,
+    transcript_bytes: int = 0,
+    status: str = "completed",
+) -> tuple[str, list[str]]:
+    """依步數、壓縮次數、檔案大小與結束狀態回傳 `(tier, reasons)`。"""
+    reasons: list[str] = []
+    st_low = str(status or "").strip().lower()
+    is_abnormal = st_low in ABNORMAL_STATUSES and items >= ABNORMAL_MIN_ITEMS
+
+    if items >= EXTREME_ITEMS:
+        reasons.append("extreme_length_ge_1000")
+    elif items >= HIGH_ITEMS:
+        reasons.append("high_length_500_to_999")
+    elif items >= MEDIUM_ITEMS:
+        reasons.append("medium_length_300_to_499")
+
+    if compaction_count >= 2:
+        reasons.append(f"multi_compaction_x{compaction_count}")
+    elif compaction_count == 1:
+        reasons.append("compacted_once")
+
+    if transcript_bytes >= EXTREME_BYTES:
+        reasons.append("transcript_ge_3mb")
+    elif transcript_bytes >= HIGH_BYTES:
+        reasons.append("transcript_ge_800kb")
+
+    if is_abnormal:
+        reasons.append(f"abnormal_exit_{st_low}")
+
+    if items >= EXTREME_ITEMS or compaction_count >= 2 or transcript_bytes >= EXTREME_BYTES:
+        tier = "extreme"
+    elif is_abnormal and items < HIGH_ITEMS and compaction_count == 0 and transcript_bytes < HIGH_BYTES:
+        tier = "abnormal_exit"
+    elif items >= HIGH_ITEMS or compaction_count >= 1 or transcript_bytes >= HIGH_BYTES:
+        tier = "high"
+    elif items >= MEDIUM_ITEMS:
+        tier = "medium"
+    else:
+        tier = "low"
+    return tier, reasons
+
+
+def _is_subagent_t3_row(row: dict[str, Any]) -> bool:
+    if row.get("parentThreadId") or row.get("parentId") or row.get("isSubagent"):
+        return True
+    kind = str(row.get("kind") or row.get("role") or "").strip().lower()
+    return kind in ("subagent", "child", "worker")
+
+
+def _extract_t3_rows(doc: Any) -> list[dict[str, Any]]:
+    if isinstance(doc, list):
+        return [x for x in doc if isinstance(x, dict)]
+    if isinstance(doc, dict):
+        for key in ("threads", "candidates", "items", "data"):
+            val = doc.get(key)
+            if isinstance(val, list):
+                return [x for x in val if isinstance(x, dict)]
+    return []
+
+
+def parse_t3_threads(
+    doc: Any,
+    *,
+    since: str = "",
+    include_subagents: bool = False,
+) -> list[dict[str, Any]]:
+    """將 T3 JSON 清單正規化並評定風險分級。"""
+    rows = _extract_t3_rows(doc)
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if not include_subagents and _is_subagent_t3_row(r):
+            continue
+        tid = str(r.get("threadId") or r.get("id") or "").strip()
+        if not tid:
+            continue
+        updated = str(r.get("updatedAt") or r.get("updated_at") or r.get("createdAt") or r.get("created_at") or "").strip()
+        if since and updated and updated[:10] < since:
+            continue
+        items = int(r.get("itemCount") or r.get("turns") or r.get("stepCount") or 0)
+        comp = int(r.get("compactionCount") or r.get("compaction_count") or 0)
+        tbytes = int(r.get("transcriptBytes") or r.get("transcript_bytes") or 0)
+        status = str(r.get("status") or r.get("state") or "completed").strip()
+        proj = str(r.get("project") or r.get("projectName") or r.get("projectId") or "No project").strip() or "No project"
+        title = anti_rot.redact_sensitive(str(r.get("title") or "").strip())[:120]
+        tier, reasons = classify_record(items=items, compaction_count=comp, transcript_bytes=tbytes, status=status)
+        existing_reasons = [str(x) for x in (r.get("reasons") or []) if isinstance(x, str)]
+        merged_reasons = list(dict.fromkeys([*reasons, *existing_reasons]))
+        is_abn = any(x.startswith("abnormal_exit") for x in merged_reasons) or (
+            status.lower() in ABNORMAL_STATUSES and items >= ABNORMAL_MIN_ITEMS
+        )
+        out.append({
+            "id": tid,
+            "source": "t3_json",
+            "provider": str(r.get("driver") or r.get("provider") or "").strip(),
+            "project": proj,
+            "title": title,
+            "items": items,
+            "transcript_bytes": tbytes,
+            "compaction_count": comp,
+            "status": status,
+            "abnormal_exit": is_abn,
+            "updated_at": updated,
+            "tier": tier,
+            "reasons": merged_reasons,
+        })
+    return out
+
+
+def inspect_transcript_file(
+    path: Path,
+    *,
+    reg_projects: list[dict[str, str]] | None = None,
+    include_subagents: bool = False,
+) -> dict[str, Any] | None:
+    """串流離線掃描單一 JSONL 對話紀錄檔，0 LLM 計算步數、壓縮次數、標題、專案與結束狀態。"""
+    if not path.is_file() or path.name == "transcript_full.jsonl":
+        return None
+    if not include_subagents and "subagents" in {p.lower() for p in path.parts}:
+        return None
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    size_b = st.st_size
+    if size_b == 0:
+        return None
+
+    reg = reg_projects or []
+    turns = 0
+    raw_rows = 0
+    compactions = 0
+    hook_state: dict[str, Any] = {"claude_boundary_open": False, "codex_compacted_open": False}
+    provider = "unknown"
+    title = ""
+    cwd_seen = ""
+    status = "completed"
+    is_subagent = False
+    last_ts = ""
+
+    try:
+        with path.open("rb") as f:
+            for raw_ln in f:
+                txt_ln = raw_ln.decode("utf-8", errors="replace").strip()
+                if not txt_ln:
+                    continue
+                try:
+                    obj = json.loads(txt_ln)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                etype = str(obj.get("type") or "")
+                if etype == "api-request-blob":
+                    continue
+                raw_rows += 1
+
+                if provider == "unknown":
+                    if etype in ("session_meta", "response_item", "turn_context", "event_msg"):
+                        provider = "codex"
+                    elif etype in ("USER_INPUT", "PLANNER_RESPONSE", "SYSTEM_MESSAGE", "CHECKPOINT"):
+                        provider = "agy"
+                    elif etype in ("user", "assistant", "system", "attachment"):
+                        provider = "claude"
+
+                if raw_rows <= 15:
+                    if obj.get("isSidechain") is True:
+                        is_subagent = True
+                    if etype == "session_meta" and isinstance(obj.get("payload"), dict):
+                        orig = str(obj["payload"].get("originator") or "").lower()
+                        if "subagent" in orig:
+                            is_subagent = True
+                        cwd_seen = cwd_seen or str(obj["payload"].get("cwd") or "")
+                    if not cwd_seen and isinstance(obj.get("cwd"), str):
+                        cwd_seen = obj["cwd"]
+
+                if not include_subagents and is_subagent:
+                    return None
+
+                ts_cand = str(obj.get("timestamp") or obj.get("created_at") or "")
+                if ts_cand:
+                    last_ts = ts_cand
+
+                added_c = anti_rot._detect_entry_compaction(obj, hook_state)
+                if added_c > 0:
+                    compactions += added_c
+                    if etype == "compacted" and isinstance(obj.get("payload"), dict):
+                        wn = obj["payload"].get("window_number")
+                        if isinstance(wn, int) and wn > compactions:
+                            compactions = wn
+
+                turns += anti_rot.count_entry_steps(obj, hook_state, added_comp=added_c)
+
+                # 擷取首則使用者題目當標題與專案線索
+                if not title:
+                    raw_u = ""
+                    if etype == "USER_INPUT":
+                        raw_u = str(obj.get("content") or "")
+                    elif etype == "user" and not obj.get("isMeta") and not obj.get("isCompactSummary"):
+                        msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+                        mc = msg.get("content")
+                        if isinstance(mc, str):
+                            raw_u = mc
+                        elif isinstance(mc, list):
+                            raw_u = "\n".join(b.get("text", "") for b in mc if isinstance(b, dict) and b.get("type") == "text")
+                    elif etype == "response_item" and isinstance(obj.get("payload"), dict):
+                        p = obj["payload"]
+                        if p.get("role") == "user" and p.get("type") == "message":
+                            raw_u = anti_rot._extract_codex_user_blocks_text(p.get("content"))
+                    elif etype == "event_msg" and isinstance(obj.get("payload"), dict):
+                        p = obj["payload"]
+                        if p.get("type") == "user_message" and isinstance(p.get("message"), str):
+                            raw_u = p["message"]
+                    if raw_u and not anti_rot._has_compaction_marker_text(raw_u):
+                        cleaned_u = anti_rot.clean_user_prompt(raw_u)
+                        if cleaned_u:
+                            title = " ".join(cleaned_u.split())[:80]
+
+                # 偵測最後收場是否為錯誤或中斷
+                if etype == "ERROR_MESSAGE":
+                    status = "failed"
+                elif etype == "PLANNER_RESPONSE":
+                    status = "completed"
+                elif etype == "event_msg" and isinstance(obj.get("payload"), dict):
+                    pt = str(obj["payload"].get("type") or "")
+                    if pt in ("turn_aborted", "task_interrupted", "error"):
+                        status = "interrupted"
+                    elif pt == "task_complete":
+                        status = "completed"
+    except OSError:
+        return None
+
+    if turns == 0:
+        return None
+
+    if not last_ts:
+        last_ts = datetime.fromtimestamp(st.st_mtime, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    proj = anti_rot._infer_project_from_path(cwd_seen, reg) if cwd_seen else ""
+    if not proj:
+        touched_tmp: list[str] = []
+        anti_rot._scan_prompt_for_registered_projects(title, reg, touched_tmp)
+        proj = touched_tmp[0] if touched_tmp else "No project"
+
+    if path.name == "transcript.jsonl" and path.parent.name == "logs":
+        sid = path.parent.parent.parent.name
+    else:
+        sid = path.stem
+
+    tier, reasons = classify_record(items=turns, compaction_count=compactions, transcript_bytes=size_b, status=status)
+    return {
+        "id": sid,
+        "source": "local_transcript",
+        "provider": provider,
+        "project": proj,
+        "title": title or sid,
+        "items": turns,
+        "transcript_bytes": size_b,
+        "compaction_count": compactions,
+        "status": status,
+        "abnormal_exit": status in ABNORMAL_STATUSES and turns >= ABNORMAL_MIN_ITEMS,
+        "updated_at": last_ts,
+        "tier": tier,
+        "reasons": reasons,
+        "path": path.as_posix(),
+    }
+
+
+def default_local_roots(home: Path) -> list[Path]:
+    """探索本機三家預設對話紀錄根目錄（只讀存在的目錄）。"""
+    roots: list[Path] = []
+    for d in sorted(home.glob(".claude*")):
+        if (d / "projects").is_dir():
+            roots.append(d / "projects")
+    for d in sorted(home.glob(".codex*")):
+        if (d / "sessions").is_dir():
+            roots.append(d / "sessions")
+    gem = home / ".gemini"
+    if gem.is_dir():
+        for sub in sorted(gem.glob("antigravity*")):
+            if (sub / "brain").is_dir():
+                roots.append(sub / "brain")
+    t3_agy = home / ".t3" / "userdata" / "providers" / "antigravity"
+    if t3_agy.is_dir():
+        roots.append(t3_agy)
+    return roots
+
+
+def scan_transcript_dirs(
+    dirs: list[Path],
+    *,
+    since: str = "",
+    include_subagents: bool = False,
+    reg_projects: list[dict[str, str]] | None = None,
+) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    seen_paths: set[str] = set()
+    for base in dirs:
+        if not base.is_dir():
+            continue
+        for root_s, subdirs, files in os.walk(base):
+            if not include_subagents:
+                subdirs[:] = [d for d in subdirs if d.lower() != "subagents"]
+            for fn in files:
+                if not fn.endswith(".jsonl") or fn == "transcript_full.jsonl":
+                    continue
+                fp = Path(root_s) / fn
+                norm_p = os.path.normcase(str(fp))
+                if norm_p in seen_paths:
+                    continue
+                seen_paths.add(norm_p)
+                if since:
+                    try:
+                        mtime_day = datetime.fromtimestamp(fp.stat().st_mtime, tz=UTC).strftime("%Y-%m-%d")
+                        if mtime_day < since:
+                            continue
+                    except OSError:
+                        continue
+                rec = inspect_transcript_file(fp, reg_projects=reg_projects, include_subagents=include_subagents)
+                if rec is not None:
+                    if since and rec["updated_at"] and rec["updated_at"][:10] < since:
+                        continue
+                    records.append(rec)
+    return records
+
+
+def build_triage_report(
+    records: list[dict[str, Any]],
+    *,
+    top_n: int = 35,
+    batch_size: int = 10,
+) -> dict[str, Any]:
+    """對對話紀錄進行分級彙總、風險優先排序與建議分批審計切分。"""
+    tier_counts = Counter(r["tier"] for r in records)
+    abnormal_count = sum(1 for r in records if r.get("abnormal_exit"))
+    high_risk = [r for r in records if r["tier"] in HIGH_RISK_TIERS or r.get("abnormal_exit")]
+
+    # 優先序：(1) 風險等級 (2) 是否異常結束 (3) 壓縮次數 (4) 步數 / bytes
+    high_risk.sort(
+        key=lambda r: (
+            TIER_PRIORITY.get(r["tier"], 0),
+            1 if r.get("abnormal_exit") else 0,
+            int(r.get("compaction_count") or 0),
+            int(r.get("items") or 0),
+            int(r.get("transcript_bytes") or 0),
+        ),
+        reverse=True,
+    )
+
+    selected = high_risk[:top_n] if top_n > 0 else list(high_risk)
+    eff_batch = max(1, batch_size)
+    batches: list[dict[str, Any]] = []
+    for idx in range(0, len(selected), eff_batch):
+        chunk = selected[idx: idx + eff_batch]
+        projs = list(dict.fromkeys(c["project"] for c in chunk))
+        batches.append({
+            "batch": (idx // eff_batch) + 1,
+            "count": len(chunk),
+            "projects": projs,
+            "focus": "優先核對壓縮前後實體對照、未答編號承諾、跨專案邊界與異常中斷未完項",
+            "thread_ids": [c["id"] for c in chunk],
+            "items": chunk,
+        })
+
+    by_project = Counter(r["project"] for r in high_risk)
+    return {
+        "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "total_scanned": len(records),
+        "summary": {
+            "extreme": tier_counts["extreme"],
+            "high": tier_counts["high"],
+            "abnormal_exit": abnormal_count,
+            "abnormal_exit_only_tier": tier_counts["abnormal_exit"],
+            "medium": tier_counts["medium"],
+            "low": tier_counts["low"],
+            "high_risk_total": len(high_risk),
+            "selected_for_audit": len(selected),
+            "batch_count": len(batches),
+        },
+        "high_risk_by_project": dict(by_project.most_common()),
+        "candidates": selected,
+        "batches": batches,
+    }
+
+
+def format_human_report(report: dict[str, Any]) -> str:
+    s = report["summary"]
+    lines = [
+        f"OmniKit 歷史對話高風險漏斗盤點（共掃描 {report['total_scanned']} 條頂層對話，USD 0 純離線）",
+        f"- 風險分佈：極高風險（extreme）{s['extreme']} 條｜高風險（high）{s['high']} 條｜異常收場（abnormal_exit）{s['abnormal_exit']} 條｜中風險 {s['medium']} 條｜健康免審 {s['low']} 條",
+        f"- 納入精準漏斗候選：{s['selected_for_audit']} / {s['high_risk_total']} 條（切為 {s['batch_count']} 個審計批次）",
+    ]
+    if report["high_risk_by_project"]:
+        proj_str = "、".join(f"{k} {v}" for k, v in list(report["high_risk_by_project"].items())[:8])
+        lines.append(f"- 高風險專案分佈：{proj_str}")
+    for b in report["batches"]:
+        lines.append(f"\n[Batch {b['batch']}]（{b['count']} 條｜涵蓋專案：{'、'.join(b['projects'][:5])}）")
+        for it in b["items"]:
+            abn = " [異常中斷]" if it.get("abnormal_exit") else ""
+            comp = f" / 壓縮 {it['compaction_count']} 次" if it.get("compaction_count") else ""
+            lines.append(
+                f"  - [{it['tier']}{abn}] {it['project']}｜{it['items']} items{comp}｜{it['title']} ({it['id']})"
+            )
+    return "\n".join(lines)
+
+
+def selftest() -> int:
+    import tempfile
+
+    fails: list[str] = []
+
+    def ok(label: str, cond: bool) -> None:
+        print(("通過：" if cond else "失敗：") + label)
+        if not cond:
+            fails.append(label)
+
+    # 1. T3 JSON 風險分級與子代理過濾測試
+    sample_t3 = {
+        "threads": [
+            {"threadId": "t-ext-1", "project": "ProjAlpha", "title": "極長架構主線", "itemCount": 1420, "status": "completed"},
+            {"threadId": "t-high-1", "project": "ProjBeta", "title": "高風險多輪實作", "itemCount": 680, "status": "completed"},
+            {"threadId": "t-abn-1", "project": "ProjAlpha", "title": "中斷任務 token=secret123", "itemCount": 260, "status": "cancelled"},
+            {"threadId": "t-low-1", "project": "ProjBeta", "title": "短問答", "itemCount": 42, "status": "completed"},
+            {"threadId": "t-sub-1", "parentThreadId": "t-ext-1", "project": "ProjAlpha", "title": "子代理", "itemCount": 1200, "status": "completed"},
+        ]
+    }
+    recs = parse_t3_threads(sample_t3)
+    rep = build_triage_report(recs, top_n=10, batch_size=2)
+    ok("T3 JSON 解析：預設過濾子代理，精準分出 extreme / high / abnormal_exit 與遮罩標題機密",
+       rep["total_scanned"] == 4
+       and rep["summary"]["extreme"] == 1
+       and rep["summary"]["high"] == 1
+       and rep["summary"]["abnormal_exit"] == 1
+       and rep["summary"]["low"] == 1
+       and rep["summary"]["selected_for_audit"] == 3
+       and rep["summary"]["batch_count"] == 2
+       and all("secret123" not in c["title"] for c in rep["candidates"]))
+
+    # 2. 本機 JSONL 對話紀錄離線掃描測試（含多輪壓縮與異常結束）
+    with tempfile.TemporaryDirectory() as tmp:
+        tp = Path(tmp)
+        agy_log = tp / "conv-agy-1" / ".system_generated" / "logs" / "transcript.jsonl"
+        agy_log.parent.mkdir(parents=True)
+        agy_lines = [
+            json.dumps({"type": "USER_INPUT", "created_at": "2026-12-07T01:00:00Z", "content": "跨專案重構檢視"}),
+            json.dumps({"type": "CHECKPOINT", "source": "SYSTEM", "content": "# Resuming from a compaction\nsummary 1"}),
+            json.dumps({"type": "CHECKPOINT", "source": "SYSTEM", "content": "# Resuming from a compaction\nsummary 2"}),
+            json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "done"}),
+        ]
+        agy_log.write_text("\n".join(agy_lines) + "\n", encoding="utf-8")
+
+        scanned = scan_transcript_dirs([tp])
+        rep_local = build_triage_report(scanned)
+        ok("本機 transcript 串流掃描：偵測 2 次 CHECKPOINT 壓縮自動判為 extreme",
+           len(scanned) == 1
+           and scanned[0]["id"] == "conv-agy-1"
+           and scanned[0]["compaction_count"] == 2
+           and scanned[0]["items"] == 4
+           and rep_local["summary"]["extreme"] == 1)
+
+    print(f"\nthread_triage.py selftest：{'全部通過' if not fails else f'{len(fails)} 項失敗'}")
+    return 1 if fails else 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
+    parser = argparse.ArgumentParser(description="OmniKit 歷史對話高風險漏斗探針（USD 0 純離線）")
+    parser.add_argument("action", nargs="?", choices=("scan", "triage"), help="選填子指令（預設直接執行漏斗分級）")
+    parser.add_argument("--t3-json", default="", help="讀取 T3 thread list JSON 檔（傳 `-` 代表從 stdin 讀取）")
+    parser.add_argument("--transcripts-dir", action="append", default=[], help="指定要掃描的對話紀錄目錄（可重複指定）")
+    parser.add_argument("--scan-local", action="store_true", help="掃描本機三家預設對話紀錄目錄")
+    parser.add_argument("--since", default="", help="僅納入 YYYY-MM-DD（含）之後更新的對話")
+    parser.add_argument("--top", type=int, default=35, help="排入分批審計清單的高風險上限（0 代表全部納入，預設 35）")
+    parser.add_argument("--batch-size", type=int, default=10, help="每批建議審計對話數（預設 10）")
+    parser.add_argument("--include-subagents", action="store_true", help="納入子代理／sidechain 對話（預設僅看頂層對話）")
+    parser.add_argument("--json", action="store_true", help="輸出 JSON 格式")
+    parser.add_argument("--out", default="", help="將結果寫入指定檔案路徑")
+    parser.add_argument("--selftest", action="store_true", help="執行內建自我測試")
+    args = parser.parse_args(argv)
+
+    if args.selftest:
+        return selftest()
+
+    records: list[dict[str, Any]] = []
+    sdir = anti_rot._resolve_state_dir()
+    reg_projects = mem_gate.registered_projects(sdir)
+
+    if args.t3_json:
+        raw_txt = sys.stdin.read() if args.t3_json == "-" else Path(args.t3_json).read_text(encoding="utf-8-sig")
+        doc = json.loads(raw_txt)
+        records.extend(parse_t3_threads(doc, since=args.since, include_subagents=args.include_subagents))
+
+    target_dirs = [Path(p) for p in args.transcripts_dir if p]
+    if args.scan_local or (not args.t3_json and not target_dirs):
+        target_dirs.extend(default_local_roots(Path.home()))
+
+    if target_dirs:
+        records.extend(
+            scan_transcript_dirs(
+                target_dirs,
+                since=args.since,
+                include_subagents=args.include_subagents,
+                reg_projects=reg_projects,
+            )
+        )
+
+    report = build_triage_report(records, top_n=args.top, batch_size=args.batch_size)
+    rendered = json.dumps(report, ensure_ascii=False, indent=2) if args.json else format_human_report(report)
+    if args.out:
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_text(rendered + "\n", encoding="utf-8")
+    print(rendered)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

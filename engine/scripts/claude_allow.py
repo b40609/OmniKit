@@ -39,21 +39,25 @@ CLAIM = "claim_check.py"
 T3W = "t3_watch.py"
 WARROOM = "warroom_hook.py"
 MEM = "mem_hook.py"
+ANTIROT = "anti_rot.py"
 HARNESS = "harness_hooks.py"
 DONE = "done_check.py"
 HOOKS = (("Stop", NUDGE, 10), ("SessionStart", WATCH, 15), ("Stop", CLAIM, 10), ("SessionStart", T3W, 30),
          ("SessionStart", WARROOM, 10), ("SessionStart", MEM, 10), ("Stop", MEM, 10),
+         ("PreCompact", ANTIROT, 10), ("SessionStart", ANTIROT, 10),
          ("PreToolUse", HARNESS, 10), ("PostToolUse", HARNESS, 20), ("Stop", HARNESS, 30),
          ("Stop", DONE, 15), ("SubagentStop", DONE, 15))
 MATCHERS = {("PreToolUse", HARNESS): "Bash|PowerShell|Read|Grep|Edit|Write|MultiEdit",
-            ("PostToolUse", HARNESS): "Edit|Write|MultiEdit"}
+            ("PostToolUse", HARNESS): "Edit|Write|MultiEdit",
+            ("SessionStart", ANTIROT): "compact"}
 HOOK_NAMES = {NUDGE: "開新對話提醒", WATCH: "設定目錄檢查", CLAIM: "說做不到查證", T3W: "T3 MCP 斷線防護",
               WARROOM: "戰情台前 3 名", MEM: "跨對話記憶熱頭與增量索引",
+              ANTIROT: "防壓縮失真錨點與復原核對",
               HARNESS: "確定性護欄", DONE: "完工宣稱檢查"}
 SCRIPTS = list(dict.fromkeys(script for _, script, _ in HOOKS))
 # 這些事件的 hook 直接用直譯器跑（exec form，見 hook_python.py）；SessionStart 照舊走 uv run：
 # home_watch 要在直譯器被移除時還能跑起來，在背景重跑 sync 修好其他 hook
-DIRECT_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Stop", "SubagentStop"})
+DIRECT_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Stop", "SubagentStop", "PreCompact"})
 # home_watch 不注入開局 additionalContext 且自啟 detached sync --background；設為 async: true 免除開對話阻塞 ~500 ms
 # （依 Claude Code hooks 文件，async hook 的 systemMessage 延後於下輪交模型而非即時畫面，過程紀錄於 home_watch.log）
 ASYNC_HOOKS = frozenset({("SessionStart", WATCH)})

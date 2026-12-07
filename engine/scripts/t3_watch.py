@@ -73,7 +73,7 @@ def is_running(name: str) -> bool:
     if os.name != "nt":
         return False
     out = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {name}", "/NH", "/FO", "CSV"], capture_output=True,
-                         timeout=5, creationflags=subprocess.CREATE_NO_WINDOW).stdout.decode("utf-8", "replace")
+                         timeout=5, creationflags=subprocess.CREATE_NO_WINDOW, check=False).stdout.decode("utf-8", "replace")
     return f'"{name.lower()}"' in out.lower()
 
 
@@ -98,9 +98,10 @@ def launch(exe: Path):
         subprocess.Popen([str(exe)], creationflags=flags, **opts)
 
 
-def check(home: Path = Path.home(), environ=None, probe=is_open, running=is_running, start=launch,
+def check(home: Path | None = None, environ=None, probe=is_open, running=is_running, start=launch,
           sleep=time.sleep, clock=time.monotonic, now=None):
     """回傳要給 agent 的 additionalContext；連得上就是 None。"""
+    home = Path.home() if home is None else home
     environ = os.environ if environ is None else environ
     begin = clock()
     port = runtime_port(home)
@@ -253,10 +254,13 @@ def _mem_hot_for_codex(stdin_text: str, *, env: dict[str, str] | None = None, st
         return ""
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
+        if str(payload.get("source") or "").strip().lower() == "compact":
+            import anti_rot
+            return anti_rot.render_compact_recovery(payload, env=e, state_dir=state_dir, home=home)
         import mem_hook
         return mem_hook.render_context(payload, env=e, state_dir=state_dir, home=home)
     except Exception:  # noqa: BLE001
-        # 熱頭讀取異常絕不影響 t3_watch
+        # 熱頭或壓縮復原讀取異常絕不影響 t3_watch
         return ""
 
 
