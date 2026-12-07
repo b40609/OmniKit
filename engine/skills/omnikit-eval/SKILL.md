@@ -20,7 +20,7 @@ description: 評估內建或外部 agent 工具（skill、MCP、plugin、CLI）�
    uv run engine/scripts/papercut.py summary
    uv run engine/scripts/papercut.py promote <PC-ID> --out <套件目錄>/evals --skill <技能名>
    ```
-2. **L0 靜態閘（0 Token）**：驗證 `SKL-001`–`008` 與常駐位元組；已設為純手動 0 B 常駐的技能，除改寫核心流程或出現真實 papercut 外免跑全量 LLM 消融。
+2. **L0 靜態閘（0 Token）**：驗證 `SKL-001`–`009` 與常駐位元組；已設為純手動 0 B 常駐的技能，除改寫核心流程或出現真實 papercut 外免跑全量 LLM 消融。
    ```
    uv run scripts/skill_eval.py l0 <技能名稱或路徑>
    ```

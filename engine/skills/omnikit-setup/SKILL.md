@@ -1,6 +1,6 @@
 ---
 name: omnikit-setup
-description: 純手動斜線技能（/omnikit-setup、$omnikit-setup、/ok 設定）：用簡短訪談建立或重新設定使用者自己的 OmniKit profile，並接上 Claude Code、Codex 與 Antigravity；也替名冊沒有的工作加私有領域模組。零開局常駐描述開銷。Manual slash skill for OmniKit profile setup interview.
+description: 設定精靈：幾題訪談建立你的 OmniKit 個人設定，接上三家 agent。
 disable-model-invocation: true
 ---
 

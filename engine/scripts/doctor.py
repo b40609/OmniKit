@@ -7,7 +7,8 @@
 # ///
 """OmniKit doctor（無帳本對帳＋Fable Stage 2 第 6 節全面防呆健康檢查）。
 
-只讀不寫；查不到的標「未知」，不當作通過；任一項失敗 exit 1。
+只讀不寫；查不到的標「未知」，不當作通過；任一項失敗 exit 1。唯一的寫入是使用者明確加 --prune-empty-skill-dirs：
+只用 os.rmdir 由深到淺清掉 engine/skills 底下完全沒有檔案的殘留空殼（git 刪退役 skill 後留下的），不刪任何檔案、不跟進連結。
 檢查範圍：
 1. 無狀態設定對帳（由 repo manifest 直接算期望狀態，不依賴 agents.json）：
    - 規則：Claude（@import＋帶內金絲雀行，並依 dev_link 檢查目標與 current HEAD 是否最新）、
@@ -26,15 +27,14 @@
    - 每個實例的 config/plugins/omnikit/hooks.json 已就位。
 4. T3 隱私（選配，只顯示不改；T3 資料夾不存在就不顯示）：T3 遙測是否已關、每個 Claude 實例的 usageAccess、
    agentFeedback.mode；沒關的列出一行套用指令（engine/scripts/t3_privacy.py apply --yes），由使用者自己決定要不要跑。
-5. SKILL.md 與 MCP 規範檢查：SKILL.md 交給 validate.check_skills（Skill Linter 硬規則 SKL-001 到 SKL-008，軟警告只計數）；
-   servers.yaml 的 env 不得寫死密鑰值；同步器與 doctor 原始碼零遞迴刪除。
+5. SKILL.md 與 MCP 規範檢查：SKILL.md 交給 validate.check_skills（Skill Linter 硬規則 SKL-001 到 SKL-009，軟警告只計數）；
+   servers.yaml 的 env 不得寫死密鑰值；同步器與 doctor 原始碼零遞迴刪除；skills 來源目錄底下沒有 SKILL.md 的殘留空資料夾報 WARN。
 
 用法：uv run engine/scripts/doctor.py [--preflight] [--json] [--no-lists]
       uv run engine/scripts/doctor.py --selftest
+      uv run engine/scripts/doctor.py --prune-empty-skill-dirs   # 確認後才跑：清 engine/skills 殘留空資料夾
 """
 from __future__ import annotations
-
-from collections import Counter
 
 import argparse
 import json
@@ -47,6 +47,7 @@ import sys
 import tempfile
 import time
 import tomllib
+from collections import Counter
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -259,7 +260,54 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
         if ag_dups:
             desc = "；".join(f"{nm}（{', '.join(dirs)}）" for nm, dirs in ag_dups[:5])
             out.append(row("skills", "Antigravity", "同名 skill 衝突", WARN, f"偵測到不同資料夾宣告相同 name：{desc}"))
+    out += check_skill_residue(src_root)
     return out
+
+
+def check_skill_residue(skills_root: Path) -> list[dict]:
+    """skills 來源目錄（Antigravity 直接整個參照它）底下沒有任何檔案的殘留空資料夾：有才出一列 WARN 並附清理指令。
+    判定交給 validate.skill_dir_residue（與 Skill Linter 同一套）；有檔案卻缺 SKILL.md 的半成品由 SKL-009 在「SKILL.md 格式與邊界」報 FAIL。"""
+    import validate
+    residue, _ = validate.skill_dir_residue(skills_root)
+    if not residue:
+        return []
+    names = "、".join(residue[:8]) + (f" 等 {len(residue)} 個" if len(residue) > 8 else "")
+    return [row("skills", "", "殘留空資料夾", WARN,
+                f"{skills_root} 底下沒有 SKILL.md 的空殼：{names}（多半是退役 skill 刪檔後 git 留下的；"
+                "確認後跑 uv run engine/scripts/doctor.py --prune-empty-skill-dirs，只用 os.rmdir、不刪任何檔案）")]
+
+
+def _has_link_ancestor(path: Path) -> bool:
+    return any(sync.is_link(p) for p in (path, *path.parents))
+
+
+def prune_empty_skill_dirs(skills_root: Path) -> tuple[list[str], list[str]]:
+    """清掉 validate.skill_dir_residue 判定的殘留空殼：由深到淺逐層 os.rmdir（非空就失敗，絕不刪檔、不跟進連結）。
+    回傳 (已清掉的名稱, 清不掉的「名稱（原因）」)；含快取檔（例如 __pycache__/*.pyc）的會清不掉，列出來讓人確認後手動處理。"""
+    import validate
+    if skills_root is None or _has_link_ancestor(skills_root) or not skills_root.is_dir():
+        return [], []
+    residue, _ = validate.skill_dir_residue(skills_root)
+    done: list[str] = []
+    failed: list[str] = []
+    for nm in residue:
+        top = skills_root / nm
+        if sync.is_link(top):
+            continue
+        dirs: list[Path] = []
+        stack = [top]
+        while stack:
+            cur = stack.pop()
+            dirs.append(cur)
+            stack.extend(ch for ch in cur.iterdir() if ch.is_dir() and not sync.is_link(ch))
+        try:
+            for d in sorted(dirs, key=lambda p: len(p.parts), reverse=True):
+                os.rmdir(d)
+        except OSError as exc:
+            failed.append(f"{nm}（{exc.strerror or exc}）")
+        else:
+            done.append(nm)
+    return done, failed
 
 
 def check_permissions_and_hooks(env: sync.Env, agents: list[str], claude_dirs: list[Path], codex_dirs: list[Path]) -> list[dict]:
@@ -525,7 +573,8 @@ def check_t3_codex_shadow_isolation(home: Path, agents: list[str], environ: dict
             ))
             continue
 
-        def _conflict_row(shared_label: str, shared_path: Path, hits: list[str]) -> dict:
+        def _conflict_row(shared_label: str, shared_path: Path, hits: list[str],
+                          lbl: str = lbl, shadow_dir: Path = shadow_dir) -> dict:
             ps_hint = f"$env:CODEX_HOME='{shared_label}'; codex login"
             posix_hint = f"CODEX_HOME={shared_label} codex login"
             return row(
@@ -623,8 +672,7 @@ def _ephemeral_marketplace_reason(
     s = raw_path.strip()
     if not s:
         return None
-    if s.startswith("\\\\?\\"):
-        s = s[4:]
+    s = s.removeprefix("\\\\?\\")
     norm = s.replace("\\", "/").lower()
     try:
         path_norm = os.path.normcase(str(homes.canonical(Path(s)))).replace("\\", "/")
@@ -638,7 +686,7 @@ def _ephemeral_marketplace_reason(
         wt_norm = os.path.normcase(str(homes.canonical(t3_base / "worktrees"))).replace("\\", "/").rstrip("/")
         if path_norm == wt_norm or path_norm.startswith(wt_norm + "/"):
             return "暫時 worktree"
-    if "/appdata/local/temp/" in norm or norm.startswith("/tmp/") or norm.startswith("/var/folders/"):
+    if "/appdata/local/temp/" in norm or norm.startswith(("/tmp/", "/var/folders/")):
         return "暫存目錄"
     try:
         tmp_norm = os.path.normcase(str(homes.canonical(Path(tempfile.gettempdir())))).replace("\\", "/").rstrip("/")
@@ -940,7 +988,7 @@ def check_repo_invariants(repo: Path) -> list[dict]:
                    f"{', '.join(bad_rec_del)} 出現禁用遞迴刪除" if bad_rec_del else "sync.py 與 doctor.py 無遞迴刪除"))
 
     # SKILL.md 規範由 validate.check_skills（Skill Code Smell Linter）統一檢查，這裡不另寫一套：
-    # 硬規則（SKL-001 到 SKL-008）有錯才 FAIL，軟警告只附計數
+    # 硬規則（SKL-001 到 SKL-009）有錯才 FAIL，軟警告只附計數
     import validate
     skills_root = (repo / "engine" / "skills").resolve()
     skill_errs, skill_warns = validate.check_skills(
@@ -951,7 +999,7 @@ def check_repo_invariants(repo: Path) -> list[dict]:
     warn_note = f"；軟警告 {len(skill_warns)} 則（uv run engine/scripts/validate.py 看明細）" if skill_warns else ""
     out.append(row("防呆規範", "", "SKILL.md 格式與邊界", FAIL if skill_errs else OK,
                    ("；".join(skill_errs[:4]) + (f"（共 {len(skill_errs)} 項）" if len(skill_errs) > 4 else "") + warn_note)
-                   if skill_errs else "Skill Linter 硬規則 SKL-001 到 SKL-008 皆合規" + warn_note))
+                   if skill_errs else "Skill Linter 硬規則 SKL-001 到 SKL-009 皆合規" + warn_note))
 
     try:
         sync.load_mcp_manifest(repo)
@@ -1184,7 +1232,7 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
         queue = Counter(r.get("kind") for r in doc.get("attention_queue") or [] if isinstance(r, dict))
         cv = str(doc.get("contract_version") or "")
         out.append(row("戰情台", "", "snapshot.json", OK if not drift else WARN,
-                       f"schema v2" + (f" / contract {cv}" if cv else "") + f"、{age_h:.1f} 小時前；"
+                       "schema v2" + (f" / contract {cv}" if cv else "") + f"、{age_h:.1f} 小時前；"
                        f"待處理 {queue['needs_me']}、可收尾 {queue['harvestable']}、異常 {queue['sick']} 筆（見總覽戰情佇列）"
                        + (f"；掉 pin 主線 {drift} 條：{drift_names}（請核對釘選狀態）" if drift else "")))
         if _ver_tuple(cv) < (2, 1):
@@ -1731,8 +1779,8 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
 
 def report(rows: list[dict]) -> list[str]:
     counts = {s: sum(1 for r in rows if r["status"] == s) for s in (OK, WARN, FAIL, UNKNOWN)}
-    lines = [f"# OmniKit doctor：通過 {counts[OK]}、警告 {counts[WARN]}、失敗 {counts[FAIL]}、未知 {counts[UNKNOWN]}"
-             f"（警告與未知都不算通過）", ""]
+    lines = [(f"# OmniKit doctor：通過 {counts[OK]}、警告 {counts[WARN]}、失敗 {counts[FAIL]}、未知 {counts[UNKNOWN]}"
+              "（警告與未知都不算通過）"), ""]
     for r in rows:
         who = f"{r['agent']}／" if r["agent"] else ""
         lines.append(f"{MARK[r['status']]} {r['area']}：{who}{r['item']}" + (f"（{r['detail']}）" if r["detail"] else ""))
@@ -1828,7 +1876,7 @@ def selftest() -> int:
             return next(r for r in rows if r["area"] == "T3 健康" and r["item"] == "規則與 skills.json 副本")
 
         gem_agents = (home / ".gemini" / "AGENTS.md").read_text(encoding="utf-8")
-        (inst_d / "AGENTS.md").write_bytes("舊版規則\n".encode("utf-8"))
+        (inst_d / "AGENTS.md").write_bytes("舊版規則\n".encode())
         (inst_d / ".t3-rule-copies.json").write_text(json.dumps({"AGENTS.md": "舊版規則\n"}), encoding="utf-8")
         r_pending = t3_row(collect(env, lists=False, environ={}))
         check("T3 副本是舊版但 T3 認得（等於記錄）：判 WARN（下次啟動會刷新），不是通過",
@@ -2123,12 +2171,27 @@ def main() -> int:
     parser.add_argument("--no-lists", action="store_true")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--prune-empty-skill-dirs", action="store_true",
+                        help="清掉 engine/skills 底下沒有任何檔案的殘留空資料夾（只用 os.rmdir，不刪任何檔案）")
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if args.selftest:
         return selftest()
     env = sync.real_env()
+    if args.prune_empty_skill_dirs:
+        roots: list[Path] = []
+        for cand in (env.target_root() / "engine" / "skills", sync.resolve_real_repo(env.repo, env.state) / "engine" / "skills"):
+            if cand.is_dir() and not _has_link_ancestor(cand) and not any(sync.same_path(cand, r) for r in roots):
+                roots.append(cand)
+        rc = 0
+        for sroot in roots:
+            done, failed = prune_empty_skill_dirs(sroot)
+            print(f"{sroot}：清掉 {len(done)} 個殘留空資料夾" + (f"（{'、'.join(done)}）" if done else ""))
+            if failed:
+                rc = 1
+                print(f"{sroot}：清不掉 {len(failed)} 個（裡面還有快取或被佔用，確認後手動處理）：{'、'.join(failed)}")
+        return rc
     rows = collect(env, lists=not args.no_lists, pre=args.preflight)
     print(json.dumps(rows, ensure_ascii=False, indent=1) if args.json else "\n".join(report(rows)))
     return 1 if any(r["status"] == FAIL for r in rows) else 0

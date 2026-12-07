@@ -788,9 +788,11 @@ function Show-NextSteps($mode, $panelUrl = $null) {
     Write-Host '開啟本機控制面板：uv run ~/.omnikit/current/scripts/cockpit.py open（或在對話輸入 /ok 面板）' -ForegroundColor Cyan
   }
   Write-Host ''
-  Write-Host '日常快捷指令：'
-  Write-Host '  - 開啟面板或查看狀態：在對話輸入 /ok（或 /ok 面板）'
+  Write-Host '日常只要記 4 個（Codex 把 / 換成 $）：'
+  Write-Host '  - 看全部功能：在對話輸入 /omnikit（簡寫 /ok；/ok 面板 開控制面板）'
+  Write-Host '  - 卡關或大題目：/ambitious <題目>（/ambitious audit 替專案做四維度體檢）'
   Write-Host '  - 防假完工實體驗收：在對話輸入 /ok 驗收（自動檢查假綠燈並真開服務／瀏覽器確認 0 錯誤）'
+  Write-Host '  - 換新對話或接手進度：/ok 交接'
   Write-Host "  - 確認連線版本：問「OmniKit 規則版本與 profile 是什麼？」，應回答 $version 與 $name"
   if ($mode -ne 'dev') {
     Write-Host '  - 版本更新：預設鎖定穩定發行 tag；升級時先 git fetch --tags --force; git checkout <新版本>，再跑 install.ps1 -Tag <新版本>'

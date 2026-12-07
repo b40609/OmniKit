@@ -9,7 +9,7 @@
 | 修改範圍 | 必跑確定性指令 | 通過標準 |
 |---|---|---|
 | 全倉單元測試（Windows 防系統 Temp 權限衝突） | `uv run --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -p no:cacheprovider --basetemp "$env:TEMP\pytest-omnikit"` | `0 failed`，嚴禁新增無條件 skip，不在工作區殘留未追蹤暫存目錄 |
-| 名冊、常駐預算棘輪、補丁旁註與 Skill Linter | `uv run engine/scripts/validate.py` | `exit 0`；硬規則 `SKL-001`–`SKL-008` 與 `data/rules/budget.yaml` 0 錯誤 |
+| 名冊、常駐預算棘輪、補丁旁註與 Skill Linter | `uv run engine/scripts/validate.py` | `exit 0`；硬規則 `SKL-001`–`SKL-009` 與 `data/rules/budget.yaml` 0 錯誤 |
 | 入口接線、文件符號防漂移與 AST 考卷保護鎖 | `uv run engine/scripts/wiring_audit.py --check-tests` 及 `uv run engine/scripts/wiring_audit.py --selftest` | 0 項斷頭接線或假綠燈異常；既有 `tests/` 考卷斷言無未授權刪減或放寬 |
 | 工具卡或模組變更（`data/tools/*.yaml`、`data/modules/`） | `uv run engine/scripts/build.py` 後再跑 `uv run engine/scripts/build.py --check` | 同步更新 `.claude-plugin/marketplace.json` 與 `.agents/plugins/marketplace.json` |
 | 無帳本同步、健檢與工作台變更 | `uv run engine/scripts/sync.py --selftest`、`uv run engine/scripts/doctor.py --selftest`、`uv run engine/scripts/kit.py --selftest` | 全部自測通過；隔離測試必經 `engine/scripts/homes.py::isolated_environ` 確保真家目錄零變動 |
@@ -48,7 +48,7 @@ uv run --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -
 7. **工具評測、決定帳與自進化**：`engine/scripts/dispositions.py`、`engine/scripts/routing_compiler.py`、`engine/skills/omnikit-eval/`。
 8. **對話生命週期與戰情快照**：`engine/scripts/kit.py`（`~/.omnikit/kit.yaml` 排他鎖寫入與 `kit.py next`）、`engine/cockpit/collector.py` 與 `engine/cockpit/threads_gov.py`（單一計算源產出 `snapshot.json` 與主線 sidecar 保護）、`engine/cockpit/previews.py`（單埠 `:3780` 沙盒預覽畫廊與 `scripts/cockpit.py preview` CLI 閉環）。
 9. **前端工程底線與真機驗收**：`engine/skills/omnikit-mobile-web/`、`engine/skills/omnikit-verify/`、`engine/scripts/cleanroom_e2e.py`（Chromium + WebKit 雙視口 0 錯誤門檻）。
-10. **內建按需與純手動斜線技能**：`engine/skills/`（設 `disable-model-invocation: true` 之純手動技能如 `ok`、`ambitious`，須同步配置 `agents/openai.yaml` 的 `allow_implicit_invocation: false` 以維持三家 0 常駐描述開銷）。
+10. **內建按需與純手動斜線技能**：`engine/skills/`（設 `disable-model-invocation: true` 之純手動技能如 `ok`、`omnikit`、`ambitious`，須同步配置 `agents/openai.yaml` 的 `allow_implicit_invocation: false` 以維持三家 0 常駐描述開銷；純手動技能的 description 只給真人在 `/` 選單看，寫一句白話、<= 60 字；`/omnikit` 與 `/ok` 共用 `engine/skills/ok/SKILL.md` 一份選單，`omnikit` 只轉發；不帶 `omnikit-` 前綴的新技能要加進 `sync.py` 的 `STANDALONE_OMNIKIT_SKILLS`）。
 
 ## 3. 考卷保護區與反假綠燈鐵律（不可妥協）
 
