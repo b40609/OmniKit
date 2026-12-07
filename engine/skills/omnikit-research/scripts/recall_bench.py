@@ -18,20 +18,27 @@
   uv run scripts/recall_bench.py --selftest
 
 指標：
-  - kw_zero：github-keyword 回 0 筆的組數比率（B 版另記第一段字面查詢 0 筆、靠降階救回的組數）。
+  - kw_zero：github-keyword 成功回 0 筆的組數比率（查詢出錯的組另記 kw_error，不算 0 筆；B 版另記第一段字面查詢
+    0 筆、靠降階救回的組數）。
   - recall_top：龍頭出現在 agent 實際看得到的精簡清單（channels 每管道印的列、龍頭基線、related 前 15 名）。
   - recall_any：龍頭出現在任何印出來的地方（含 related 印出的整串未排序連結）。
   - recall_raw：龍頭出現在原始列（<帳本名>.raw）或 related 結果裡。
+  - recall_budget：同量比較，每組 channels 只看印出順序的前 BUDGET 個 repo、related 只看前 BUDGET 名（B 版印得多，
+    不能靠量取勝；2026-12-07 R1 審查）。compare 從存下的輸出現算，舊版跑出來的 JSON 也比得了。
   - primary：印出來的不重複一手來源（GitHub repo、論文）與實戰派網域命中數。
-  - rate_limited、seconds：限速次數與 channels／related 實際耗時（不含 --pace）。
+  - rate_limited、seconds：限速事件數（每組每個管道最多 1 次，related 每個錯誤 1 次）與 channels／related 實際耗時
+    （不含 --pace）。
   - output_bytes：各組 channels 印出的位元組數（agent 要讀的量；召回升高不能靠無限加量）。
+  - sweep_sha256：跑的那支 sweep.py 的雜湊（成績單對得回是哪一版）。
 """
 import argparse
+import hashlib
 import json
 import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -41,7 +48,9 @@ REPO_LINE = re.compile(r"^-\s+([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.-]+)\b")
 URL = re.compile(r"https?://[^\s)\]>\"']+")
 GH = re.compile(r"github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)")
 RATE = re.compile(r"rate[\s_-]?limit|\b429\b|too many requests|限速", re.IGNORECASE)
-HINT = re.compile(r"(?:走|related：)\s*(uv run scripts/sweep\.py related .+)$", re.MULTILINE)
+# 只跟「最相關的清單走 related」：沒找到清單時 sweep 另印的「不是清單…再走 related」是選用的，模擬 agent 不跟
+HINT = re.compile(r"清單走 related：\s*(uv run scripts/sweep\.py related .+)$", re.MULTILINE)
+BUDGET = 10  # 同量比較：每組看前幾個 repo（A 版每組平均印 7 到 9 個）
 PAPER_HOSTS = ("doi.org", "arxiv.org", "openalex.org", "ssrn.com", "semanticscholar.org", "aclanthology.org")
 
 
@@ -79,6 +88,53 @@ def visible_names(stdout):
         if line.strip().startswith("- "):
             out |= repos_in_text(line)
     return out
+
+
+def ordered_names(stdout):
+    """channels 印出的 repo，依印出順序、去重（每列先算列首 repo，再算列內網址指到的）。"""
+    out = []
+    for line in (stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith("- "):
+            continue
+        m = REPO_LINE.match(line)
+        if m:
+            out.append(norm_repo(m.group(1)))
+        out += sorted(repos_in_text(line))
+    return list(dict.fromkeys(out))
+
+
+def rate_events(stdout):
+    """channels 輸出裡的限速事件：每個管道標頭（## 開頭那列，含備註）提到限速就算 1 次。舊版用整段文字的
+    regex 次數，一次限速會因為標頭、錯誤原文、「重試 1 次仍被限速」被算成 3、4 次（R1 審查）。"""
+    return sum(1 for line in (stdout or "").splitlines() if line.startswith("## ") and RATE.search(line))
+
+
+def related_rate_events(stdout):
+    """related 的 JSON 輸出裡提到限速的錯誤數（forks、readme、rank 各算 1 次）。"""
+    try:
+        doc, _ = json.JSONDecoder().raw_decode(stdout[stdout.index("{"):])
+    except ValueError:
+        return 0
+    return sum(1 for e in doc.get("errors") or [] if RATE.search(str(e)))
+
+
+def budget_names(qdir, n=BUDGET):
+    """同量比較用的名字：每組 channels 印出順序的前 n 個，加上 related 前 n 名（有排名用排名，沒有用 README 連結順序）。"""
+    names = set()
+    for f in sorted(Path(qdir).glob("g*.txt")):
+        text = f.read_text(encoding="utf-8")
+        if "-related" in f.name:
+            _, top = related_lists(text)
+            names |= set(top[:n])
+        else:
+            names |= set(ordered_names(text.split("\n[stderr]\n")[0])[:n])
+    return names
+
+
+def kw_zero_groups(per_group_kw):
+    """github-keyword 成功但 0 筆的組。出錯的組（last=error，例如限速）另算 kw_error，不混進 0 筆（R1 審查）。"""
+    return [x for x in per_group_kw if x.get("hits") == 0 and x.get("last") != "error"]
 
 
 def printed_urls(stdout):
@@ -172,7 +228,7 @@ def run_question(q, sweep, out, pace, log=print):
         vis_any |= names
         urls += printed_urls(p.stdout)
         g = {"keyword": kw, "exit": p.returncode, "seconds": round(sec, 1), "printed": len(names),
-             "rate_limited": len(RATE.findall(p.stdout + p.stderr))}
+             "rate_limited": rate_events(p.stdout)}
         m = HINT.search(p.stdout)
         if m and not related_done:
             related_done = True
@@ -185,6 +241,7 @@ def run_question(q, sweep, out, pace, log=print):
             vis_top |= set(top)
             vis_any |= set(allr)
             g["related"] = {"repo": related_target(cmd), "links": len(allr), "seconds": round(rsec, 1)}
+            g["rate_limited"] += related_rate_events(pr.stdout)
         groups.append(g)
         log(f"  [{q['id']}] 第 {i} 組完成（{sec:.1f}s，印 {len(names)} 個 repo）：{kw}")
     rows = raw_rows(ledger)
@@ -207,17 +264,16 @@ def run_question(q, sweep, out, pace, log=print):
     hosts = {host_of(u) for u in urls}
     prac = sorted(d for d in q.get("practitioner_domains") or [] if any(h == d or h.endswith("." + d) for h in hosts))
     paper_urls = {u for u in urls if any(host_of(u) == h or host_of(u).endswith("." + h) for h in PAPER_HOSTS)}
-    zero = [x for x in per_group_kw if x["hits"] == 0]
+    zero = kw_zero_groups(per_group_kw)
     err = [x for x in per_group_kw if x["last"] == "error"]
     return {
         "id": q["id"], "title": q["title"], "groups": groups, "kw": per_group_kw,
         "kw_zero": len(zero), "kw_error": len(err), "kw_groups": len(per_group_kw), "literal_zero": literal_zero,
         "anchors": len(anchors),
         "recall_top": found(anchors, vis_top), "recall_any": found(anchors, vis_any),
-        "recall_raw": found(anchors, raw_names),
+        "recall_raw": found(anchors, raw_names), "recall_budget": found(anchors, budget_names(qdir)),
         "printed_repos": len(vis_top), "printed_papers": len(paper_urls), "practitioner_domains": prac,
-        "rate_limited": sum(g["rate_limited"] for g in groups)
-        + sum(1 for r in rows if r.get("error") and RATE.search(r["error"])),
+        "rate_limited": sum(g["rate_limited"] for g in groups),
         "channel_errors": sum(1 for r in rows if r.get("error")),
         "seconds": round(seconds, 1), "output_bytes": output_bytes(qdir),
     }
@@ -227,8 +283,9 @@ def cmd_run(args):
     bench = json.loads(Path(args.bench).read_text(encoding="utf-8"))
     out = Path(args.out) / args.label
     out.mkdir(parents=True, exist_ok=True)
-    res = {"label": args.label, "sweep": str(Path(args.sweep).resolve()), "started": time.strftime("%Y-%m-%d %H:%M:%S"),
-           "pace": args.pace, "questions": []}
+    res = {"label": args.label, "sweep": str(Path(args.sweep).resolve()),
+           "sweep_sha256": hashlib.sha256(Path(args.sweep).read_bytes()).hexdigest(),
+           "started": time.strftime("%Y-%m-%d %H:%M:%S"), "pace": args.pace, "questions": []}
     for q in bench["questions"]:
         if args.only and q["id"] not in args.only:
             continue
@@ -266,8 +323,35 @@ def bytes_of(res, q, base=None):
     return output_bytes(qdir) if qdir.exists() else None
 
 
-def compare(a, b, base_a=None, base_b=None):
+def qdir_of(res, q, base):
+    d = Path(base) / res["label"] / q["id"] if base is not None else None
+    return d if d is not None and d.exists() else None
+
+
+def budget_of(res, q, base, anchors):
+    """同量 recall：有存下的輸出就現算（舊版 JSON 沒這欄也比得了），沒有就用 JSON 記的。"""
+    d = qdir_of(res, q, base)
+    if d is not None and anchors:
+        return found(anchors, budget_names(d))
+    return q.get("recall_budget")
+
+
+def rate_of(res, q, base):
+    """限速事件：有存下的輸出就用 rate_events 現算（舊版 JSON 的算法會重複計），沒有就用 JSON 記的。"""
+    d = qdir_of(res, q, base)
+    if d is None:
+        return q["rate_limited"]
+    n = 0
+    for f in sorted(d.glob("g*.txt")):
+        text = f.read_text(encoding="utf-8")
+        n += related_rate_events(text) if "-related" in f.name else rate_events(text)
+    return n
+
+
+def compare(a, b, base_a=None, base_b=None, anchors_of=None):
+    """兩版並排。anchors_of：題號 → anchor_keys，給了才算同量 recall。"""
     qa = {q["id"]: q for q in a["questions"]}
+    anchors_of = anchors_of or {}
     L = [f"| 指標 | 題目 | {a['label']} | {b['label']} |", "|---|---|---|---|"]
     for qb in b["questions"]:
         q = qa.get(qb["id"])
@@ -279,10 +363,14 @@ def compare(a, b, base_a=None, base_b=None):
             ("龍頭 recall（精簡清單）", pct(len(q["recall_top"]), q["anchors"]), pct(len(qb["recall_top"]), qb["anchors"])),
             ("龍頭 recall（任何印出）", pct(len(q["recall_any"]), q["anchors"]), pct(len(qb["recall_any"]), qb["anchors"])),
             ("龍頭 recall（原始列）", pct(len(q["recall_raw"]), q["anchors"]), pct(len(qb["recall_raw"]), qb["anchors"])),
+            (f"龍頭 recall（同量：每組前 {BUDGET} 個＋related 前 {BUDGET} 名）",
+             *(pct(len(r), x["anchors"]) if r is not None else "—" for r, x in (
+                 (budget_of(a, q, base_a, anchors_of.get(qb["id"])), q),
+                 (budget_of(b, qb, base_b, anchors_of.get(qb["id"])), qb)))),
             ("印出不重複 repo", str(q["printed_repos"]), str(qb["printed_repos"])),
             ("印出論文", str(q["printed_papers"]), str(qb["printed_papers"])),
             ("實戰派／官方網域命中", str(len(q["practitioner_domains"])), str(len(qb["practitioner_domains"]))),
-            ("限速次數", str(q["rate_limited"]), str(qb["rate_limited"])),
+            ("限速事件（每組每管道最多 1 次）", str(rate_of(a, q, base_a)), str(rate_of(b, qb, base_b))),
             ("管道錯誤列", str(q["channel_errors"]), str(qb["channel_errors"])),
             ("channels＋related 耗時（秒）", str(q["seconds"]), str(qb["seconds"])),
             ("channels 印出位元組（agent 要讀的量）", str(bytes_of(a, q, base_a) or "—"), str(bytes_of(b, qb, base_b) or "—")),
@@ -295,8 +383,10 @@ def compare(a, b, base_a=None, base_b=None):
 def cmd_compare(args):
     a = json.loads(Path(args.a).read_text(encoding="utf-8"))
     b = json.loads(Path(args.b).read_text(encoding="utf-8"))
-    text = compare(a, b, Path(args.a).parent, Path(args.b).parent)
     bench = json.loads(Path(args.bench).read_text(encoding="utf-8"))
+    text = compare(a, b, Path(args.a).parent, Path(args.b).parent, {q["id"]: anchor_keys(q) for q in bench["questions"]})
+    for res in (a, b):
+        text += f"\n- {res['label']} 的 sweep.py：{(res.get('sweep_sha256') or '')[:12] or '（舊版 JSON 沒記雜湊）'}"
     for q in bench["questions"]:
         anchors = [r for r, _ in anchor_keys(q)]
         for res in (a, b):
@@ -352,11 +442,30 @@ def selftest():
     check("related：A 版依印出順序、B 版用 readme_ranked", allr == ["f/1", "a/b", "c/d"] and top == ["a/b", "c/d", "f/1"]
           and related_lists('{"forks": [], "readme_links": ["a/b"], "readme_ranked": [{"name": "z/z"}]}')[1] == ["z/z"])
     check("hint 抓得到 related 指令", HINT.search("  → 最相關的清單走 related：uv run scripts/sweep.py related 'a/b' "
-                                              "--ledger 'x' --group 'k'") is not None)
+                                              "--ledger 'x' --group 'k'") is not None
+          and HINT.search("  → 這組沒找到 awesome 清單；分數最高的這個 repo 不是清單，要看它的 fork 與 README 競品再走 "
+                          "related：uv run scripts/sweep.py related 'a/b'") is None)
     check("related 目標：從拆開的指令找 related 後面那個", related_target(shlex.split(
         "uv run scripts/sweep.py related 'a/b' --ledger x")) == "a/b" and related_target(["uv", "related"]) is None)
     check("輸出量：JSON 沒記就回 None（不讓成績單爆掉）", bytes_of({"label": "A"}, {"id": "q"}) is None
           and bytes_of({"label": "A"}, {"id": "q", "output_bytes": 7}) == 7)
+    check("kw_zero：出錯的組不算成功 0 筆", [x["group"] for x in kw_zero_groups([
+        {"group": "ok0", "hits": 0, "last": "ok"}, {"group": "err", "hits": 0, "last": "error"},
+        {"group": "hit", "hits": 3, "last": "ok"}])] == ["ok0"])
+    lim = ("## github-keyword：查不到（RuntimeError: API rate limit exceeded（重試 1 次仍被限速））　這組算 degraded（限速）\n"
+           "## hn：3 筆，帳本沒見過 3 筆，印前 3 筆　限速，退避後重試 1 次成功\n## npm：0 筆\n- rate-limit/lib ★5\n")
+    check("限速事件：一個管道標頭只算 1 次（不因錯誤原文、degraded 標記重複計）；列內文字不算",
+          rate_events(lim) == 2 and related_rate_events('{"errors": ["rank: RATE_LIMITED: x", "forks: boom"]}') == 1)
+    order = "## 龍頭基線\n- b/lead ★9\n- a/x ★1 https://github.com/c/d\n## github-topic\n- b/lead ★9\n- e/f ★2\n"
+    check("同量比較：依印出順序去重取名字（列首 repo 先、再列內網址）", ordered_names(order) == ["b/lead", "a/x", "c/d", "e/f"])
+    with tempfile.TemporaryDirectory() as td:
+        Path(td, "g1.txt").write_text("".join(f"- o/r{i} ★1\n" for i in range(BUDGET + 5)) + "\n[stderr]\n- s/t\n",
+                                      encoding="utf-8")
+        Path(td, "g1-related.txt").write_text(json.dumps({"forks": [], "readme_links": [f"l/{i}" for i in range(30)]}),
+                                              encoding="utf-8")
+        got = budget_names(td)
+    check(f"同量比較：每組只看前 {BUDGET} 個、related 前 {BUDGET} 名、stderr 不算",
+          got == {f"o/r{i}" for i in range(BUDGET)} | {f"l/{i}" for i in range(BUDGET)})
     check("bench 題組可讀、三題、每題有龍頭與關鍵字",
           all(q["anchors"] and q["keywords"] for q in json.loads(BENCH.read_text(encoding="utf-8"))["questions"]))
     print(f"\n{'全部通過' if not fails else f'{len(fails)} 項失敗'}")

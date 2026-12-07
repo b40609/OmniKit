@@ -28,7 +28,7 @@ description: 分級調研：查業界或開源做法、找同類工具、比較�
 
 | 管道 | 怎麼查 | 多常 |
 |---|---|---|
-| GitHub topic、GitHub 關鍵字 | `sweep.py channels` 自動。關鍵字字面不到 5 筆就降階成核心詞與相鄰兩詞，再用結果裡反覆出現的 topic 組 OR 查詢、依星數排序，濾掉跟核心詞與這些 topic 都不沾邊的，印成**龍頭基線**（走 GraphQL，不占 REST 搜尋限額）。前幾組反覆出現的 topic 自動補進下一組（中文組也查得到），其他用 `--topic` 補 | 每組（核心） |
+| GitHub topic、GitHub 關鍵字 | `sweep.py channels` 自動。關鍵字字面不到 5 筆就降階成核心詞與相鄰兩詞，再用結果裡反覆出現的 topic 組 OR 查詢，濾掉跟核心詞與這些 topic 都不沾邊的，依相關度、星數排序，印在輸出最前面成**龍頭基線**（走 GraphQL，不占 REST 搜尋限額）。前幾組反覆出現的 topic 自動補進下一組（中文組也查得到），其他用 `--topic` 補 | 每組（核心） |
 | Exa 語意搜尋 | `channels` 自動（直接打 hosted MCP，匿名可用、有限速；設了 `EXA_API_KEY` 會帶上）。撈得到產品官網、VS Code 擴充這類 GitHub 與一般搜尋漏的；2026-11-30 轉正（349 組記名率 21.5%，與 GitHub 關鍵字並列最高）。一次 20 筆 | 每組（核心） |
 | 網頁搜尋 | 你自己的搜尋工具，中文、英文都要；結果薄才用比較貴的模式 | 每組至少一種，整次中英文都要有 |
 | fork 與 README 提到的競品 | `sweep.py related <owner/repo>`，對星數最高、最接近需求的 1 到 3 個主要專案；README 連結另印依相關度×星數前 15 名（`--rank`） | 整次至少一次 |
@@ -58,7 +58,7 @@ description: 分級調研：查業界或開源做法、找同類工具、比較�
    uv run scripts/sweep.py note <帳本.json> --pattern "<底層做法，一句話>" --source <一手來源網址或 repo 檔案:行> --sub <子問題編號> --names <代表名字>
    ```
    查不到的管道也要記：`--channel producthunt --error "<原因>"`。搜尋結果摘要不算一手來源。
-   **龍頭錨定（Anchor Check，硬規則）**：`channels` 在 GitHub 關鍵字底下印的「龍頭基線」是這個領域星數最高的 repo。答案卡的推薦與比較要涵蓋龍頭基線前 10 名：相關的用 `add` 記進看到它的那組並納入比較，不相關的在答案卡寫一句排除理由；`status` 缺口會列出還沒記的，`report` 附錄有龍頭表。不准只拿長尾小專案交卷。
+   **龍頭錨定（Anchor Check，硬規則）**：`channels` 印在最前面的「龍頭基線」是這個領域相關又高星的 repo。答案卡的推薦與比較要涵蓋龍頭基線前 10 名：相關的用 `add` 記進看到它的那組並納入比較，不相關的在答案卡寫一句排除理由；`status` 缺口會列出還沒記的，`report` 附錄有龍頭表。不准只拿長尾小專案交卷。
 4. **擴展**：下一組從結果裡的新詞挑：工具自稱的說法、結果裡的 GitHub topic、README 與 HN 標題的用語、模式裡反覆出現的術語。挑過的詞記在附錄裡。
 5. **停止**：每組查完跑 `uv run scripts/sweep.py status <帳本.json> --min-stars 1000`，下面其一成立就停：
    - **答案停法**：每個子問題都有 2 個以上不同的一手來源，而且連續 2 組沒有新模式。
@@ -102,7 +102,7 @@ description: 分級調研：查業界或開源做法、找同類工具、比較�
 
 | 狀況 | 怎麼辦 |
 |---|---|
-| GitHub 回 `API rate limit exceeded` 或 429 | 腳本自動退避重試 1 次；仍失敗那組標 `degraded`、不推進連續數。隔 1 分鐘再查下一組，兩條調研不要同時跑 GitHub 管道。GraphQL（降階、龍頭、星數排序）被限速也一樣；其他 GraphQL 錯誤只記在那個管道的備註，保住字面查詢的結果 |
+| GitHub 回 `API rate limit exceeded` 或 429 | 腳本自動退避重試 1 次；仍失敗那組標 `degraded`、不推進連續數。隔 1 分鐘再查下一組，兩條調研不要同時跑 GitHub 管道。GraphQL（降階、龍頭、星數排序，含 awesome 展開與 `related --rank`）被限速也一樣，排名失敗不把沒印出的連結記成看過；其他 GraphQL 錯誤只記在那個管道的備註，保住字面查詢的結果 |
 | Exa 匿名被限速 | 一樣記 `degraded`；連續 2 組都被限速，跟使用者說可以註冊免費金鑰放環境變數 `EXA_API_KEY`（不讀、不印） |
 | skills.sh 被擋 | 記查不到，不繞過 |
 | `gh` 沒登入或找不到 | `gh auth status` 確認；沒登入請使用者跑 `gh auth login`（帳號登入非他不可），其餘管道照查 |

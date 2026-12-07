@@ -17,7 +17,7 @@
       OpenAlex；HN 整次前 3 組；awesome 查到清單為止），平行跑。預設每管道只印帳本沒見過的前 5 列（相關度×熱門度；
       非 GitHub 管道再用 RRF 融合管道自己的名次），原始列全部寫到帳本旁的 <帳本名>.raw/<組>.jsonl；--all 回到舊行為
       （9 個管道全查、全部印）。GitHub 關鍵字走寬→窄漏斗：字面查詢少於 5 筆就降階成核心詞與相鄰兩詞，再用結果裡
-      反覆出現的真實 topic 組 OR 查詢、依星數排序，印成「龍頭基線」並記進帳本（降階與龍頭走 GraphQL，一次請求，
+      反覆出現的真實 topic 組 OR 查詢，依相關度與星數排序，印在最前面成「龍頭基線」並記進帳本（降階與龍頭走 GraphQL，一次請求，
       不占 REST 搜尋每分鐘 30 次的限額）。awesome 會自動展開最相關 2 份清單的條目、依相關度與星數排序。
       前幾組結果反覆出現的 topic 會自動補進下一組的 GitHub topic（中文關鍵字也查得到 topic）。
       限速（HTTP 403 rate limit、429、Exa rateLimit）自動退避重試 1 次；仍失敗、其他錯誤或沒發出請求（skipped）
@@ -121,6 +121,8 @@ TOPIC_MAX_WORDS = 3  # 自動轉出的 topic 超過幾個字就不查（2026-12-
 POOL_TOPICS, POOL_MIN = 2, 3  # topic 反哺：下一組補幾個、要在幾個不同 repo 上出現過
 AWESOME_EXPAND, AWESOME_TOP = 2, 10  # awesome 自動展開幾份清單、條目印幾列
 RANK_CAP, GQL_BATCH = 300, 50  # README 連結最多查幾個星數、GraphQL 一次幾個 repo
+QUERY_MAX = 256  # GitHub 搜尋字串上限（字元）
+REL_CAP = 2  # 龍頭基線排序：相關度到這個分數就算一樣相關，之後依星數
 RRF_K = 60  # Reciprocal Rank Fusion 的 k（Cormack、Clarke、Buettcher 2009）
 EXA_MAX = 25  # Exa 一次最多幾筆（2026-12-07 匿名實測 25 筆照回）
 # 太泛、不拿來當回饋的 topic：語言、平台、整個 AI 領域這類（每個 repo 都掛，拿來 OR 會把別的領域龍頭拉進來）
@@ -978,19 +980,28 @@ TOPIC_NOTE = re.compile(r"^topic:(.+)=\d+$")
 
 def merge_topic_pool(ledger, res):
     """這組結果裡各 topic 掛在幾個不同 repo 上，累加進 ledger["topic_pool"]；GitHub topic 實際查過的記進
-    ledger["topics_queried"]。回傳這組新增了幾個 topic。"""
+    ledger["topics_queried"]。回傳這組新增了幾個 topic。同一個 repo 跨組只算一次（記在 ledger["topic_pool_repos"]；
+    2026-12-07 R1 審查：同一個 repo 連續三組出現，它的 topic 就被算成「掛在 3 個 repo 上」、達到反哺門檻）。
+    沒帶 topic 的列不記（REST 字面列沒有 topic，之後別組用 GraphQL 拿到 topic 時還要算得到）。"""
     pool, n = ledger.setdefault("topic_pool", {}), 0
-    per = {}
+    counted = ledger.setdefault("topic_pool_repos", [])
+    have, per = set(counted), {}
     for ch in ("github-keyword", "awesome"):
         for r in (res.get(ch) or {}).get("rows", []):
             if r.get("entry_of"):   # 展開的清單條目領域太雜，不拿來反哺
                 continue
-            for t in dict.fromkeys(r.get("topics") or []):
-                if isinstance(t, str) and t and t not in BROAD_TOPICS:
-                    per.setdefault(t, set()).add(r.get("name"))
-    for t, names in per.items():
+            name = key_of(r.get("name"))
+            topics = [t for t in dict.fromkeys(r.get("topics") or [])
+                      if isinstance(t, str) and t and t not in BROAD_TOPICS]
+            if not name or name in have or not topics:
+                continue
+            have.add(name)
+            counted.append(name)
+            for t in topics:
+                per[t] = per.get(t, 0) + 1
+    for t, c in per.items():
         n += t not in pool
-        pool[t] = (pool.get(t) if isinstance(pool.get(t), int) else 0) + len(names)
+        pool[t] = (pool.get(t) if isinstance(pool.get(t), int) else 0) + c
     done = ledger.setdefault("topics_queried", [])
     for note_ in (res.get("github-topic") or {}).get("notes", []):
         m = TOPIC_NOTE.match(str(note_))
@@ -1011,7 +1022,8 @@ def pool_topics(ledger, n=POOL_TOPICS):
 
 
 def remember_anchors(ledger, res, group):
-    """龍頭基線記進 ledger["anchors"]（repo → 星數、第一次出現的組），status 會提醒前 ANCHOR_TOP 名還沒判斷的。"""
+    """龍頭基線記進 ledger["anchors"]（repo → 星數、第一次出現的組、各組最高的相關度 rel），status 會提醒前
+    ANCHOR_TOP 名（anchor_order）還沒判斷的。"""
     an, n = ledger.setdefault("anchors", {}), 0
     for r in (res.get("github-keyword") or {}).get("rows", []):
         k = key_of(r.get("name"))
@@ -1021,11 +1033,22 @@ def remember_anchors(ledger, res, group):
                 an[k] = {"stars": r.get("stars"), "group": group}
             elif isinstance(r.get("stars"), int):
                 an[k]["stars"] = r["stars"]
+            rel = r.get("anchor_rel")
+            if isinstance(rel, int) and not isinstance(rel, bool) and rel > (an[k].get("rel") or 0):
+                an[k]["rel"] = rel
     return n
 
 
+def anchor_order(kv):
+    """帳本龍頭的排序（跟 channels 印的一樣）：相關度（上限 REL_CAP）高的先、同分依星數。舊帳本沒記 rel 的當成
+    REL_CAP，也就是照舊依星數。"""
+    v = kv[1] or {}
+    rel = v.get("rel") if isinstance(v.get("rel"), int) else REL_CAP
+    return -min(rel, REL_CAP), -(v.get("stars") or 0), kv[0]
+
+
 def anchor_gaps(ledger, top=ANCHOR_TOP):
-    """龍頭基線前 top 名（依星數）裡，還沒記進帳本任何一組名字的 repo。"""
+    """龍頭基線前 top 名（anchor_order：相關度、星數）裡，還沒記進帳本任何一組名字的 repo。"""
     an = ledger.get("anchors") or {}
     if not an:
         return []
@@ -1037,7 +1060,7 @@ def anchor_gaps(ledger, top=ANCHOR_TOP):
                 if k:
                     keys.add(k)
                     shorts.add(short(k))
-    lead = sorted(an.items(), key=lambda kv: (-((kv[1] or {}).get("stars") or 0), kv[0]))[:top]
+    lead = sorted(an.items(), key=anchor_order)[:top]
     return [k for k, _ in lead if not seen_before(k, keys, shorts)]
 
 
@@ -1057,22 +1080,33 @@ def gh_json(args):
     return json.loads(out.stdout or "null")
 
 
+def gql_doc(doc, fallback="gh graphql 失敗"):
+    """GraphQL 回應 → data。errors 裡有任何一筆是限速（type RATE_LIMITED 或訊息像限速），就算有 data 也丟
+    RuntimeError：部分別名被限速時 data 裡那幾個是 null，照收會把「被限速」當成「0 筆」（2026-12-07 R1 審查）。
+    其他部分失敗（例如某個 repo 已刪）照收 data；整個失敗（沒登入、語法錯）丟 RuntimeError 帶原文。"""
+    errs = doc.get("errors") if isinstance(doc, dict) else None
+    errs = [e for e in errs if isinstance(e, dict)] if isinstance(errs, list) else []
+    limited = [e for e in errs if str(e.get("type") or "").upper() == "RATE_LIMITED"
+               or is_rate_limited(str(e.get("message") or ""))]
+    if limited:
+        raise RuntimeError(("RATE_LIMITED: " + str(limited[0].get("message") or "API rate limit exceeded"))[:200])
+    if isinstance(doc, dict) and isinstance(doc.get("data"), dict):
+        return doc["data"]
+    raise RuntimeError(str((errs[0].get("message") if errs else None) or fallback)[:200])
+
+
 def gh_graphql(query):
-    """gh api graphql：回 data。部分別名失敗（例如某個 repo 已刪）gh 會非 0 結束但 stdout 仍有 data，照收；
-    整個失敗（限速、沒登入）丟 RuntimeError，訊息帶原文讓 is_rate_limited 認得。GraphQL 的搜尋不占 REST 搜尋
-    每分鐘 30 次的限額（2026-12-07 實測：一次 3 個 search 別名只扣 1 點，REST search 剩餘不變）。"""
+    """gh api graphql：回 data（判斷見 gql_doc）。部分別名失敗（例如某個 repo 已刪）gh 會非 0 結束但 stdout 仍有
+    data，照收；限速（就算只有部分別名）、沒登入丟 RuntimeError，訊息帶原文讓 is_rate_limited 認得。GraphQL 的搜尋
+    不占 REST 搜尋每分鐘 30 次的限額（2026-12-07 實測：一次 3 個 search 別名只扣 1 點，REST search 剩餘不變）。"""
     out = subprocess.run(["gh", "api", "graphql", "-f", f"query={query}"], capture_output=True, text=True,
                          encoding="utf-8", errors="replace", timeout=90, check=False)
     try:
         doc = json.loads(out.stdout or "null")
     except ValueError:
         doc = None
-    if isinstance(doc, dict) and isinstance(doc.get("data"), dict):
-        return doc["data"]
-    errs = doc.get("errors") if isinstance(doc, dict) else None
-    msg = (errs[0].get("message") if errs and isinstance(errs[0], dict) else None) \
-        or ((out.stderr or out.stdout or "gh graphql 失敗").strip().splitlines() or ["gh graphql 失敗"])[-1]
-    raise RuntimeError(str(msg)[:200])
+    tail = ((out.stderr or out.stdout or "gh graphql 失敗").strip().splitlines() or ["gh graphql 失敗"])[-1]
+    return gql_doc(doc, tail)
 
 
 GQL_REPO = ("... on Repository { nameWithOwner stargazerCount description isArchived licenseInfo { key } "
@@ -1088,10 +1122,27 @@ def gql_row(n):
             "desc": (n.get("description") or "")[:100], "topics": [t for t in topics if t]}
 
 
+def clip_query(q, n=QUERY_MAX):
+    """GitHub 搜尋字串最多 n 個字元：超過就從後面整字砍掉（qualifier 如 sort:stars 留著）；一個字就超過的硬切。"""
+    q = " ".join(str(q or "").split())
+    if len(q) <= n:
+        return q
+    words = q.split(" ")
+    quals = [w for w in words if re.fullmatch(r"[a-z]+:\S+", w)]
+    head, room = [], n - sum(len(w) + 1 for w in quals)
+    for w in (w for w in words if w not in quals):
+        if len(" ".join([*head, w])) > room:
+            break
+        head.append(w)
+    return " ".join([*(head or [words[0][:max(room, 1)]]), *quals])[:n]
+
+
 def gql_search(queries, gql, first=20):
-    """一次 GraphQL 請求跑好幾個 repo 搜尋（別名 s0、s1…）。回 [(查詢, 列, 總筆數)]；某個別名缺資料就是 0 筆。"""
+    """一次 GraphQL 請求跑好幾個 repo 搜尋（別名 s0、s1…）。回 [(查詢, 列, 總筆數)]；某個別名缺資料就是 0 筆。
+    查詢字串先過 clip_query（GitHub 上限 256 字元）。"""
     if not queries:
         return []
+    queries = [clip_query(q) for q in queries]
     parts = [f"s{i}: search(query: {json.dumps(q)}, type: REPOSITORY, first: {int(first)}) "
              f"{{ repositoryCount nodes {{ {GQL_REPO} }} }}" for i, q in enumerate(queries)]
     data = gql("query { " + " ".join(parts) + " }")
@@ -1329,6 +1380,19 @@ def ch_github_topic(keyword, limit, gh, extra_topics=()):
     return rows, notes
 
 
+def with_retry(fn, sleep=None, wait=None):
+    """跑 fn()；被限速就退避 wait 秒（預設 RETRY_WAIT）重試 1 次，仍失敗照原樣丟出。不是限速的錯誤不重試。
+    awesome 展開與 related 的 README、星數排序用（跟 run_channels 各管道同一套，SKILL.md 錯誤恢復表）。"""
+    for attempt in (1, 2):
+        try:
+            return fn()
+        except Exception as e:  # 只攔限速重試，其他照丟
+            if attempt == 2 or not is_rate_limited(f"{type(e).__name__}: {e}"):
+                raise
+            (sleep or time.sleep)(RETRY_WAIT if wait is None else wait)
+    return None
+
+
 def _gql_step(fn, notes, what):
     """漏斗或龍頭的 GraphQL 步驟：限速往上丟（讓 run_channels 退避重試、仍失敗就 degraded）；其他錯誤記進 notes，
     保住字面查詢已拿到的列。"""
@@ -1347,7 +1411,8 @@ def ch_github_keyword(keyword, limit, gh, gql=None):
     1. 字面查詢（REST，跟以前一樣）。一個參數帶空白，gh 會當成整句精確比對（實測「codebase diagram generator」
        0 筆）；拆成字是每個字都要中。
     2. 不到 KW_MIN 筆就降階（funnel_plan），連同字面查詢一起在一次 GraphQL 請求裡重跑，拿各 repo 的 topic。
-    3. 龍頭基線：種子結果反覆出現的 topic（feedback_topics）用 OR 串、依星數排序，列標 anchor。
+    3. 龍頭基線：種子結果反覆出現的 topic（feedback_topics）用 OR 串、依星數取前 ANCHOR_FETCH 列，列標 anchor 與
+       anchor_rel（anchor_relevance；pick 依它與星數排序）。
     gql 是 None（測試注入假 gh 時）只做第 1 步。"""
     words = keyword.split()
     rows = [dict(r, via="literal") for r in
@@ -1434,20 +1499,24 @@ def ch_awesome(keyword, limit, gh, gql=None):
     return rows, notes
 
 
-def expand_awesome(out, keyword, domain, gh, gql, candidates=AWESOME_EXPAND + 1, extra_terms=()):
+def expand_awesome(out, keyword, domain, gh, gql, candidates=AWESOME_EXPAND + 1, extra_terms=(), sleep=None,
+                   wait=None):
     """awesome 清單展開（所有管道跑完之後）：分數最高的幾份清單先抓 README 連結，跟這組 GitHub 結果（domain：
     關鍵字、龍頭、topic 管道的 repo）重疊越多越屬於這個領域（2026-12-07 實測：只看字面，「event driven …
     trading」會挑到領域驅動設計的 awesome-ddd）；取重疊最多的 AWESOME_EXPAND 份（domain 不是空的時候，重疊 0 的
     不展開：中文關鍵字常撈到 awesome-javascript-cn 這種通用清單），條目用 GraphQL 批次查星數，依領域詞（關鍵字的字
     加 extra_terms，例如回饋 topic 的字）× 星數排好，帶 entry_of 接在 out["rows"] 後面；清單列記 overlap。
-    人工整理過的清單＋星數排序：龍頭常埋在上百條連結裡（根因 3）。任何錯誤只記進 out["notes"]。"""
+    人工整理過的清單＋星數排序：龍頭常埋在上百條連結裡（根因 3）。README 或星數排序被限速：退避重試 1 次（with_retry），
+    仍限速就往上丟（run_channels 把這組 awesome 記成限速、degraded）；其他錯誤只記進 out["notes"]。"""
     terms = list(dict.fromkeys([*terms_of(keyword), *extra_terms]))
     lists = sorted((r for r in out["rows"] if is_awesome(r)), key=lambda r: -score(r, terms))[:candidates]
     links = {}
     for lst in lists:
         try:
-            links[lst["name"]] = readme_links(lst["name"], gh)
-        except Exception as e:  # noqa: BLE001 一份清單抓不到不影響其他清單
+            links[lst["name"]] = with_retry(lambda n=lst["name"]: readme_links(n, gh), sleep, wait)
+        except Exception as e:  # 一份清單抓不到不影響其他清單（限速除外）
+            if is_rate_limited(f"{type(e).__name__}: {e}"):
+                raise
             out["notes"].append(safe_text(f"抓 {lst['name']} 的 README 失敗（{type(e).__name__}: {str(e)[:120]}）"))
     for lst in lists:
         lst["overlap"] = len(set(links.get(lst["name"]) or []) & domain)
@@ -1459,8 +1528,10 @@ def expand_awesome(out, keyword, domain, gh, gql, candidates=AWESOME_EXPAND + 1,
     entries = {}
     for lst in chosen[:AWESOME_EXPAND]:
         try:
-            ranked = rank_repos(links[lst["name"]], gql)
-        except Exception as e:  # noqa: BLE001 排序失敗不影響清單本身
+            ranked = with_retry(lambda n=lst["name"]: rank_repos(links[n], gql), sleep, wait)
+        except Exception as e:  # 排序失敗不影響清單本身（限速除外）
+            if is_rate_limited(f"{type(e).__name__}: {e}"):
+                raise
             out["notes"].append(safe_text(f"展開 {lst['name']} 失敗（{type(e).__name__}: {str(e)[:120]}）"))
             continue
         for r in ranked:
@@ -1473,10 +1544,17 @@ def expand_awesome(out, keyword, domain, gh, gql, candidates=AWESOME_EXPAND + 1,
     return out
 
 
+def awesome_lists(rows):
+    """awesome 管道裡真的是清單的列（名字含 awesome、不是展開出來的條目）。REST 的「awesome 加關鍵字」也會撈到
+    說明裡寫 awesome 的一般 repo，那種不算找到清單（2026-12-07 R1 審查）。"""
+    return [r for r in rows if is_awesome(r) and not r.get("entry_of")]
+
+
 def best_awesome(rows, keyword):
-    """related 提示要指的清單：跟本組 GitHub 結果重疊最多、再看分數（不管 pick 有沒有因為印過而略過它）。"""
+    """related 提示要指的清單：只看真的清單（awesome_lists），跟本組 GitHub 結果重疊最多、再看分數（不管 pick 有沒有
+    因為印過而略過它）。"""
     terms = terms_of(keyword)
-    lists = [r for r in rows if not r.get("entry_of")]
+    lists = awesome_lists(rows)
     lists.sort(key=lambda r: (-(r.get("overlap") or 0), -score(r, terms)))
     return lists[0]["name"] if lists else None
 
@@ -1700,11 +1778,17 @@ def run_channels(keyword, limit, topics=(), gh=gh_json, fetch=http_json, exa=exa
         fb = feedback_topics([r for r in kw_rows if r.get("anchor") or r.get("via") == "funnel"], core_terms(keyword))
         words = [w for t in fb for w in t.split("-") if len(w) >= 3 and w not in GENERIC_WORDS]
         try:
-            expand_awesome(aw, keyword, domain, gh, gql, extra_terms=words)
+            expand_awesome(aw, keyword, domain, gh, gql, extra_terms=words, sleep=sleep, wait=wait)
             aw["rows"] = clean_rows(aw["rows"])
-        except Exception as e:  # noqa: BLE001 展開出錯只記一筆，清單本身照常入帳
-            aw["notes"].append(safe_text(f"awesome 展開失敗（{type(e).__name__}: {str(e)[:150]}）"))
-            aw["rows"] = [r for r in aw["rows"] if not r.get("entry_of")]
+        except Exception as e:  # noqa: BLE001 展開出錯只記一筆，清單本身照常入帳（限速除外）
+            err = safe_text(f"{type(e).__name__}: {str(e)[:150]}")
+            if is_rate_limited(err):
+                # README 或星數排序退避重試後仍限速：照 SKILL.md 錯誤恢復表，這組 awesome 算限速、degraded，
+                # 帳本不記這次的清單（下一組照排 awesome）。2026-12-07 R1 審查：舊版只記備註、清單照常算成功
+                aw.update(rows=[], error=err + "（awesome 展開，重試 1 次仍被限速）", rate_limited=True)
+            else:
+                aw["notes"].append(f"awesome 展開失敗（{err}）")
+                aw["rows"] = [r for r in aw["rows"] if not r.get("entry_of")]
     return {n: got[n] for n in names}
 
 
@@ -1774,7 +1858,7 @@ def rrf_rank(rows, terms):
 def pick(res, keyword, ledger, top=TOP_N):
     """每個管道只挑帳本沒見過、這次也還沒印過的列，先依名字去重（同名留分數最高的一列），再取前 top 列（awesome 清單
     只取 1 份）。GitHub 管道依 score（相關度×熱門度）；其他管道依 rrf_rank。另外兩塊：github-keyword 的龍頭基線
-    （anchor 列，依星數前 ANCHOR_TOP 個，最先挑）放在 "anchor"；awesome 展開的條目（照 expand_awesome 依領域詞×星數
+    （anchor 列，依相關度（上限 REL_CAP）、星數前 ANCHOR_TOP 個，最先挑）放在 "anchor"；awesome 展開的條目（照 expand_awesome 依領域詞×星數
     排好的順序取前 AWESOME_TOP 個）放在 "awesome-entries"。回傳 {管道: (要印的列, 去重後的新列數)}；已印的名字加進 ledger["shown"]，下一組不再重印。"""
     keys, shorts = set(), set()
     for k in ledger.get("shown", []) + [key_of(n) for g in ledger.get("groups", [])
@@ -1800,8 +1884,11 @@ def pick(res, keyword, ledger, top=TOP_N):
             shown.append(k)
         return chosen, len(fresh)
 
-    def by_stars(ix):   # 龍頭基線：相關度 0 的（只有中文關鍵字會留下）排最後，其餘依星數
-        return ix[1].get("anchor_rel") == 0, -(ix[1].get("stars") or 0), ix[0]
+    def by_stars(ix):
+        # 龍頭基線：相關度（上限 REL_CAP）高的先、同分依星數。2026-12-07 B3 離線重播（3 題 21 組）：各組前 10 名裡的
+        # 龍頭 57 → 73；舊排法只把 0 分的排最後，帶一個泛 topic 的萬星大 repo 照樣占滿前 10
+        rel = ix[1].get("anchor_rel")
+        return -min(rel if isinstance(rel, int) else REL_CAP, REL_CAP), -(ix[1].get("stars") or 0), ix[0]
 
     def by_score(ix):
         return -score(ix[1], terms), ix[0]
@@ -1816,8 +1903,8 @@ def pick(res, keyword, ledger, top=TOP_N):
         entries = [x for x in rows if x.get("entry_of")] if ch == "awesome" else []
         if entries:
             rows = [x for x in rows if not x.get("entry_of")]
-        if ch == "awesome":
-            out[ch] = take(rows, 1, lambda ix: (-(ix[1].get("overlap") or 0), *by_score(ix)))
+        if ch == "awesome":   # 真的清單先（名字含 awesome），再看重疊與分數
+            out[ch] = take(rows, 1, lambda ix: (not is_awesome(ix[1]), -(ix[1].get("overlap") or 0), *by_score(ix)))
         elif ch in GH_CHANNELS:
             out[ch] = take(rows, top, by_score)
         else:
@@ -1896,11 +1983,12 @@ def related_hint(repo, ledger=None, group=None):
     return " ".join(cmd)
 
 
-def related(repo, forks, gh=gh_json, rank=0, gql=None, terms=()):
+def related(repo, forks, gh=gh_json, rank=0, gql=None, terms=(), sleep=None, wait=None):
     """主要專案星數最高的 fork，加上 README 連到的其他 GitHub repo。兩段各自接住任何例外（回應形狀不對、
     寫不成 UTF-8 的字元也一樣）記成錯誤，另一段照常。rank > 0 而且給了 gql：README 連結用 GraphQL 批次查星數，
     readme_ranked 放依星數（terms 有英文核心詞時依相關度×星數）排序的前 rank 名，readme_stars 放全部查到的（awesome
-    清單幾百條連結裡的龍頭才浮得上來，2026-12-07 根因 3）。"""
+    清單幾百條連結裡的龍頭才浮得上來，2026-12-07 根因 3）。README 與星數排序被限速會退避重試 1 次（with_retry），
+    仍失敗記進 errors（訊息帶限速原文，帳本會標 rate_limited）。"""
     out = {"forks": [], "readme_links": [], "errors": []}
     try:
         items = gh(["api", f"repos/{repo}/forks?sort=stargazers&per_page={forks}"])
@@ -1913,12 +2001,12 @@ def related(repo, forks, gh=gh_json, rank=0, gql=None, terms=()):
     except Exception as e:  # noqa: BLE001 隔離：forks 壞掉不影響 readme
         out["errors"].append(safe_text(f"forks: {type(e).__name__}: {e}"[:300]))
     try:
-        out["readme_links"] = readme_links(repo, gh)
+        out["readme_links"] = with_retry(lambda: readme_links(repo, gh), sleep, wait)
     except Exception as e:  # noqa: BLE001 隔離：readme 壞掉不影響 forks
         out["errors"].append(safe_text(f"readme: {type(e).__name__}: {e}"[:300]))
     if rank and gql is not None and out["readme_links"]:
         try:
-            ranked = rank_repos(out["readme_links"], gql)
+            ranked = with_retry(lambda: rank_repos(out["readme_links"], gql), sleep, wait)
             if any(re.search(r"[a-z]", t) for t in terms):
                 ranked.sort(key=lambda r: -score(r, list(terms)))
             json.dumps(ranked, ensure_ascii=False).encode("utf-8")
@@ -2090,9 +2178,9 @@ def report(ledger, min_stars=None, ledger_path=None):
     an = ledger.get("anchors") or {}
     if an:
         judged = set(st["anchors_unjudged"])
-        L += ["", "### 龍頭基線（回饋 topic 的 OR 查詢，依星數；答案卡要納入比較或寫排除理由）", "",
+        L += ["", "### 龍頭基線（回饋 topic 的 OR 查詢，依相關度、星數；答案卡要納入比較或寫排除理由）", "",
               "| repo | ★（帳本） | 第一次出現的組 | 記進帳本 |", "|---|---|---|---|"]
-        lead = sorted(an.items(), key=lambda kv: (-((kv[1] or {}).get("stars") or 0), kv[0]))[:15]
+        lead = sorted(an.items(), key=anchor_order)[:15]
         L += [f"| {k} | {(v or {}).get('stars')} | {(v or {}).get('group')} | {'否' if k in judged else '是'} |"
               for k, v in lead]
     L += ["", "### 缺口", ""]
@@ -2135,8 +2223,10 @@ def channels_run(args, slot):
         with locked_ledger(args.ledger) as ledger:
             picked = choose(ledger)
             for ch, out in res.items():
-                # 只記查過、回了幾筆；相關的工具名由 agent 判斷後用 add 記，停止條件只算那些
-                record(ledger, args.keyword, ch, [], out["error"], hits=len(out["rows"]), skipped=out.get("skipped"))
+                # 只記查過、回了幾筆；相關的工具名由 agent 判斷後用 add 記，停止條件只算那些。awesome 只算真的清單：
+                # 撈到的一般 repo 不算找到清單，下一組照排 awesome（2026-12-07 R1 審查）
+                hits = len(awesome_lists(out["rows"])) if ch == "awesome" else len(out["rows"])
+                record(ledger, args.keyword, ch, [], out["error"], hits=hits, skipped=out.get("skipped"))
             keep_stars(ledger, res)
             merge_topic_pool(ledger, res)
             remember_anchors(ledger, res, args.keyword)
@@ -2161,6 +2251,14 @@ def channels_run(args, slot):
         print(f"回饋 topic（前幾組結果裡反覆出現的真實 topic，補進這組 GitHub topic）：{'、'.join(fed)}")
     total = sum(len(r["rows"]) for r in res.values())
     printed = 0
+    if picked.get("anchor") and picked["anchor"][0]:
+        # 龍頭基線印在最前面：答案卡要涵蓋它的前 10 名（SKILL.md 龍頭錨定），agent 先讀到的應該是這段
+        arows, afresh = picked["anchor"]
+        print(f"## 龍頭基線（github-keyword 偽相關回饋，這個領域相關又高星的 repo，依相關度、星數；答案卡要納入比較或"
+              f"寫排除理由）：帳本沒見過 {afresh} 個，印前 {len(arows)} 個")
+        for x in arows:
+            print("- " + fmt_row(x))
+        printed += len(arows)
     for ch, out in res.items():
         rows, fresh = picked[ch]
         if out["error"]:
@@ -2175,17 +2273,22 @@ def channels_run(args, slot):
         for x in rows:
             print("- " + fmt_row(x))
         printed += len(rows)
-        extra = {"github-keyword": ("anchor", "龍頭基線（這個領域星數最高的 repo，依星數；答案卡要納入比較或寫排除理由）"),
-                 "awesome": ("awesome-entries", "awesome 條目（已自動展開，依相關度×星數）")}.get(ch)
+        extra = {"awesome": ("awesome-entries", "awesome 條目（已自動展開，依相關度×星數）")}.get(ch)
         if extra and picked.get(extra[0]) and picked[extra[0]][0]:
             erows, efresh = picked[extra[0]]
             print(f"  {extra[1]}：帳本沒見過 {efresh} 個，印前 {len(erows)} 個")
             for x in erows:
                 print("- " + fmt_row(x))
             printed += len(erows)
-        best = best_awesome(out["rows"], args.keyword) if ch == "awesome" and not args.all else None
-        if best:
-            print("  → 最相關的清單走 related：" + related_hint(best, args.ledger, args.keyword))
+        if ch == "awesome" and not args.all:
+            best = best_awesome(out["rows"], args.keyword)
+            alt = None if best else max((r for r in out["rows"] if not r.get("entry_of") and r.get("name")),
+                                        key=lambda r: score(r, terms_of(args.keyword)), default=None)
+            if best:
+                print("  → 最相關的清單走 related：" + related_hint(best, args.ledger, args.keyword))
+            elif alt:   # 撈到的不是清單：照樣給 related 指令（看 fork 與 README 競品），但寫明不是清單
+                print("  → 這組沒找到 awesome 清單；分數最高的這個 repo 不是清單，要看它的 fork 與 README 競品再走 related："
+                      + related_hint(alt["name"], args.ledger, args.keyword))
     print()
     not_planned = [c for c in SCRIPT_CHANNELS if c not in res]
     print(f"原始 {total} 筆，印 {printed} 筆"
@@ -2324,9 +2427,10 @@ def main(argv=None):
             for x in res["readme_ranked"]:
                 print("- " + fmt_row(x))
         if args.ledger and args.group:
-            # 連網在鎖外做完，才在鎖內重讀帳本、記這組。有排名就只記看得到的（fork＋前 N 名）：2026-12-07 B2 實測
-            # 記進整份 README 的 290 條連結，之後各組 channels 把 backtrader、nautilus_trader 等 7 個龍頭當看過、不再印
-            seen = [x["name"] for x in res["readme_ranked"]] if "readme_ranked" in res else res["readme_links"]
+            # 連網在鎖外做完，才在鎖內重讀帳本、記這組。有要排名就只記看得到的（fork＋前 N 名）：2026-12-07 B2 實測
+            # 記進整份 README 的 290 條連結，之後各組 channels 把 backtrader、nautilus_trader 等 7 個龍頭當看過、不再印。
+            # 排名失敗（例如限速）也一樣不記整串連結（R1 審查），只記 fork；--rank 0 才記全部連結
+            seen = [x["name"] for x in res.get("readme_ranked") or []] if rank else res["readme_links"]
             with locked_ledger(args.ledger) as ledger:
                 record(ledger, args.group, "related", [f["name"] for f in res["forks"]] + seen,
                        "; ".join(res["errors"]) or None)
@@ -3015,6 +3119,102 @@ def selftest_recall(check):
     check("龍頭基線記進帳本；status 缺口列出前 10 名還沒記進帳本的",
           set(an["anchors"]) == {"microsoft/qlib", "freqtrade/freqtrade"} and st["anchors_unjudged"] == ["microsoft/qlib"]
           and any("龍頭基線" in g for g in st["gaps"]) and "### 龍頭基線" in report(an, 1000))
+    # ---- 2026-12-07 R1 跨家審查的 5 項阻斷缺陷 ----
+    part = {"data": {"s0": {"repositoryCount": 1, "nodes": []}, "s1": None},
+            "errors": [{"type": "RATE_LIMITED", "message": "API rate limit already exceeded for user ID 1."}]}
+    try:
+        gql_doc(part)
+        part_raised = False
+    except RuntimeError as e:
+        part_raised = is_rate_limited(str(e))
+    gone = {"data": {"r0": None, "r1": {"nameWithOwner": "a/b"}}, "errors": [{"type": "NOT_FOUND", "message": "x"}]}
+    try:
+        gql_doc({"errors": [{"message": "Bad credentials"}]})
+        whole_raised = False
+    except RuntimeError as e:
+        whole_raised = "Bad credentials" in str(e)
+    check("GraphQL：部分別名被限速（有 data 也一樣）丟限速錯誤；部分查不到照收 data；整個失敗帶原文丟出",
+          part_raised and gql_doc(gone) == gone["data"] and whole_raised)
+    naps, tries = [], []
+
+    def flaky(n_fail, msg="API rate limit exceeded"):
+        def fn():
+            tries.append(1)
+            if len(tries) <= n_fail:
+                raise RuntimeError(msg)
+            return "ok"
+        return fn
+
+    once = with_retry(flaky(1), naps.append, 7)
+    tries.clear()
+    try:
+        with_retry(flaky(2), naps.append, 7)
+        twice = False
+    except RuntimeError:
+        twice = len(tries) == 2
+    tries.clear()
+    try:
+        with_retry(flaky(1, "boom"), naps.append, 7)
+        other = False
+    except RuntimeError:
+        other = len(tries) == 1
+    check("with_retry：限速退避重試 1 次；仍限速丟出（只試 2 次）；不是限速不重試",
+          once == "ok" and twice and other and naps == [7, 7])
+
+    def gql_rank_limited(query):
+        if "repository(owner:" in query:
+            raise RuntimeError("RATE_LIMITED: API rate limit exceeded")
+        return fake_gql(query)
+
+    def gh_overlap(args):   # README 連到本組龍頭 qlib，清單才會被選去展開
+        if args[0] == "api" and args[1].endswith("/readme"):
+            return {"content": base64.b64encode(b"https://github.com/microsoft/qlib https://github.com/big/leader").decode()}
+        return fake_gh(args)
+
+    naps.clear()
+    rl = run_channels(long_kw, 20, gh=gh_overlap, gql=gql_rank_limited, only=["github-keyword", "awesome"],
+                      sleep=naps.append, retry_wait=3)
+    check("awesome 展開：星數排序退避重試 1 次仍限速 → 這組 awesome 記成限速錯誤（degraded），不當成功入帳",
+          rl["awesome"]["rate_limited"] and "重試 1 次仍被限速" in (rl["awesome"]["error"] or "")
+          and rl["awesome"]["rows"] == [] and naps == [3] and not rl["github-keyword"]["error"])
+    rel_rl = related("x/list", 0, gh=fake_gh, rank=2, gql=gql_rank_limited, sleep=naps.append, wait=3)
+    check("related --rank：星數排序重試 1 次仍限速 → errors 帶限速原文、沒有 readme_ranked",
+          "readme_ranked" not in rel_rl and any(e.startswith("rank:") and is_rate_limited(e) for e in rel_rl["errors"])
+          and naps == [3, 3])
+    mixed = {"rows": [{"name": "example/trader", "stars": 50000, "desc": "awesome trading bot"},
+                      {"name": "y/awesome-trading", "stars": 900, "desc": "trading"}], "notes": []}
+    check("awesome：撈到的一般 repo 不算清單（best_awesome、pick 都只挑名字含 awesome 的）；沒有清單就是 None",
+          awesome_lists(mixed["rows"]) == [mixed["rows"][1]]
+          and best_awesome(mixed["rows"], "trading") == "y/awesome-trading"
+          and pick({"awesome": mixed}, "trading", {"groups": []})["awesome"][0][0]["name"] == "y/awesome-trading"
+          and best_awesome(mixed["rows"][:1], "trading") is None)
+    dup = {"groups": []}
+    for _ in range(3):
+        merge_topic_pool(dup, {"github-keyword": {"rows": [{"name": "o/same", "topics": ["paper-trading"]},
+                                                           {"name": "o/bare"}]}})
+    merge_topic_pool(dup, {"github-keyword": {"rows": [{"name": "o/bare", "topics": ["paper-trading"]}]}})
+    check("topic 池：同一個 repo 跨組只算一次；沒帶 topic 的列之後拿到 topic 還算得到",
+          dup["topic_pool"] == {"paper-trading": 2} and dup["topic_pool_repos"] == ["o/same", "o/bare"])
+    longq = clip_query(" ".join(["a" * 150, "b" * 150]) + " sort:stars")
+    check("GitHub 查詢字串上限 256：從後面整字砍、留 qualifier；一個字就超過的硬切",
+          longq == "a" * 150 + " sort:stars" and len(clip_query("z" * 300)) == 256
+          and clip_query("diagram as code sort:stars") == "diagram as code sort:stars")
+    ranked_anchor = pick({"github-keyword": {"rows": [
+        {"name": "big/generic", "stars": 300000, "anchor": True, "via": "anchor", "anchor_rel": 1},
+        {"name": "llm/eval", "stars": 20000, "anchor": True, "via": "anchor", "anchor_rel": 4},
+        {"name": "mid/eval", "stars": 30000, "anchor": True, "via": "anchor", "anchor_rel": 2}]}}, "x y", {"groups": []})
+    check("龍頭基線排序：相關度（上限 2）高的先、同分依星數；只帶 1 個泛 topic 的萬星大 repo 排後面",
+          [x["name"] for x in ranked_anchor["anchor"][0]] == ["mid/eval", "llm/eval", "big/generic"])
+    rel_led = {"groups": []}
+    remember_anchors(rel_led, {"github-keyword": {"rows": [
+        {"name": "big/generic", "stars": 300000, "anchor": True, "anchor_rel": 1},
+        {"name": "llm/eval", "stars": 20000, "anchor": True, "anchor_rel": 1}]}}, "g1")
+    remember_anchors(rel_led, {"github-keyword": {"rows": [{"name": "llm/eval", "stars": 20001, "anchor": True,
+                                                            "anchor_rel": 3}]}}, "g2")
+    check("帳本龍頭：記各組最高相關度；status 缺口照相關度、星數排；舊帳本沒 rel 照星數",
+          rel_led["anchors"]["llm/eval"] == {"stars": 20001, "group": "g1", "rel": 3}
+          and anchor_gaps(rel_led) == ["llm/eval", "big/generic"]
+          and anchor_gaps({"groups": [], "anchors": {"a/small": {"stars": 5}, "b/big": {"stars": 9}}}) == ["b/big", "a/small"])
     oa = ch_openalex("quantitative trading backtesting", 5, lambda url: {"results": [
         {"display_name": "Deep learning for markets", "doi": "https://doi.org/10.1/x", "cited_by_count": 4086,
          "publication_year": 2017}, "junk"]})

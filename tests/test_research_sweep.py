@@ -1308,3 +1308,53 @@ def test_related_cli_ranks_readme_links_and_records_only_visible(sw, tmp_path, m
     assert sw.main(["related", "x/list", "--forks", "0"]) == 0
     lines = capsys.readouterr().out.split("前 15 名", 1)[1].splitlines()
     assert sum(x.startswith("- ") for x in lines) == 15, "不帶 --rank 預設印 15 名"
+
+
+def test_related_cli_rank_rate_limited_records_only_forks(sw, tmp_path, monkeypatch, capsys):
+    """R1 審查：--rank 的星數排序被限速時，舊版把整份 README 連結記成看過、也沒標限速。
+    現在退避重試 1 次仍失敗就只記 fork，related 這次記成限速錯誤。"""
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": []})
+    links = "\n".join(f"https://github.com/o/r{i}" for i in range(30))
+    naps = []
+
+    def gh(args):
+        if "/forks" in args[1]:
+            return [{"full_name": "Fork/One", "stargazers_count": 12}]
+        return {"content": base64.b64encode(links.encode()).decode()}
+
+    def gql(query):
+        raise RuntimeError("RATE_LIMITED: API rate limit exceeded for user")
+
+    monkeypatch.setattr(sw, "gh_json", gh)
+    monkeypatch.setattr(sw, "gh_graphql", gql)
+    monkeypatch.setattr(sw.time, "sleep", naps.append)
+    assert sw.main(["related", "x/list", "--ledger", str(path), "--group", "trading engine", "--forks", "1"]) == 0
+    c = read_ledger(path)["groups"][0]["channels"]["related"]
+    assert c["names"] == ["fork/one"], "排名失敗就不記 30 條沒印出來的連結"
+    assert c["last"] == "error" and c.get("rate_limited") is True
+    assert naps == [sw.RETRY_WAIT], "限速要退避重試 1 次"
+    assert "前 15 名" not in capsys.readouterr().out
+
+
+def test_channels_prints_anchor_block_first(sw, tmp_path, monkeypatch, capsys):
+    """龍頭基線印在 channels 輸出最前面（答案卡要涵蓋它的前 10 名）；awesome 只算真的清單的筆數。"""
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": [], "budget": 5})
+
+    def fake(kw, limit, topics=(), only=None, **k):
+        out = fake_result(only)
+        out["github-topic"]["rows"] = [{"name": "topic/first", "stars": 10}] if "github-topic" in out else []
+        out["github-keyword"]["rows"] = [{"name": "lead/r0", "stars": 50000, "via": "anchor", "anchor": True,
+                                          "anchor_rel": 2}]
+        if "awesome" in out:
+            out["awesome"]["rows"] = [{"name": "example/trader", "stars": 900, "desc": "awesome trading"}]
+        return out
+
+    monkeypatch.setattr(sw, "run_channels", fake)
+    assert sw.main(["channels", "quantitative trading", "--ledger", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert out.index("## 龍頭基線") < out.index("## github-topic") and out.index("- lead/r0") < out.index("- topic/first")
+    aw = read_ledger(path)["groups"][0]["channels"]["awesome"]
+    assert aw["hits"] == 0, "名字不含 awesome 的一般 repo 不算找到清單"
+    assert "awesome" in sw.planned_channels(read_ledger(path)), "沒找到清單，下一組照排 awesome"
