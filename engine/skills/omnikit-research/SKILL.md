@@ -6,6 +6,7 @@ description: 分級調研：查業界或開源做法、找同類工具、比較�
 # 分級調研
 
 為什麼要查：2026-11-14 一次 repo 圖示化的調研只用網頁搜尋、找到 5 個就停，漏掉 GitHub topic `architecture-diagram` 星數第一的 Archify。所以不准「找到幾個就停」，停不停看帳本。
+為什麼要先寬後窄、錨定龍頭：2026-12-07 一題量化引擎 L1 跑滿 9 組，長查詢讓 GitHub 關鍵字 6 組 0 筆，萬星龍頭被字面全中的小 repo 擠出前 5 名。Anthropic 多代理研究文也說 agent 慣用過長過窄的查詢，要先短而寬再收窄（[原文](https://www.anthropic.com/engineering/multi-agent-research-system)）。
 為什麼要分級：2026-11-30 診斷 35 本帳本，40% 用「名字飽和」停不下來，同一題三家並排各寫 70 到 90 KB 報告。使用者要的是抽離底層模式回答問題，不是名單窮舉；預算依題目大小給，不是每題都跑滿。
 
 下面的指令路徑都相對於這個 skill 的資料夾；`uv` 不在 PATH 時，用 `%LOCALAPPDATA%\Programs\uv\uv.exe`。GitHub 的管道走本機 `gh`，要先 `gh auth login`。
@@ -27,16 +28,17 @@ description: 分級調研：查業界或開源做法、找同類工具、比較�
 
 | 管道 | 怎麼查 | 多常 |
 |---|---|---|
-| GitHub topic、GitHub 關鍵字 | `sweep.py channels` 自動（topic 由關鍵字轉，結果裡看到的 topic 用 `--topic` 補） | 每組（核心） |
-| Exa 語意搜尋 | `channels` 自動（直接打 hosted MCP，匿名可用、有限速；設了 `EXA_API_KEY` 會帶上）。撈得到產品官網、VS Code 擴充這類 GitHub 與一般搜尋漏的；2026-11-30 轉正（349 組記名率 21.5%，與 GitHub 關鍵字並列最高） | 每組（核心） |
+| GitHub topic、GitHub 關鍵字 | `sweep.py channels` 自動。關鍵字字面不到 5 筆就降階成核心詞與相鄰兩詞，再用結果裡反覆出現的 topic 組 OR 查詢、依星數排序，濾掉跟核心詞與這些 topic 都不沾邊的，印成**龍頭基線**（走 GraphQL，不占 REST 搜尋限額）。前幾組反覆出現的 topic 自動補進下一組（中文組也查得到），其他用 `--topic` 補 | 每組（核心） |
+| Exa 語意搜尋 | `channels` 自動（直接打 hosted MCP，匿名可用、有限速；設了 `EXA_API_KEY` 會帶上）。撈得到產品官網、VS Code 擴充這類 GitHub 與一般搜尋漏的；2026-11-30 轉正（349 組記名率 21.5%，與 GitHub 關鍵字並列最高）。一次 20 筆 | 每組（核心） |
 | 網頁搜尋 | 你自己的搜尋工具，中文、英文都要；結果薄才用比較貴的模式 | 每組至少一種，整次中英文都要有 |
-| fork 與 README 提到的競品 | `sweep.py related <owner/repo>`，對星數最高、最接近需求的 1 到 3 個主要專案 | 整次至少一次 |
+| fork 與 README 提到的競品 | `sweep.py related <owner/repo>`，對星數最高、最接近需求的 1 到 3 個主要專案；README 連結另印依相關度×星數前 15 名（`--rank`） | 整次至少一次 |
 | Hacker News | `channels` 自動查前 3 組；文章標題標成線索，點進去有工具名再 `add` | 整次 2 到 3 組 |
-| awesome 清單 | `channels` 整次查 1 次，只印最相關的 1 份，照它印的 `related` 指令抽條目 | 整次 1 次 |
+| awesome 清單 | `channels` 查到清單為止（成功但 0 筆的下一組再查；找不到就降階成 awesome＋核心詞）。自動展開跟本組 GitHub 結果重疊最多的 2 份清單，條目依相關度×星數印前 10 個；照它印的 `related` 指令記一次 | 查到為止 |
 | skills.sh、MCP Registry、npm | 題目是 skill、MCP、CLI 或套件時，`init --kind skill`／`mcp`／`cli`／`package` 就每組自動查；其他題目要查用 `--with <管道>` | 按題目 |
+| OpenAlex 論文 | 方法論、演算法、業界做法題 `init --kind method` 每組自動查（免金鑰，涵蓋 arXiv、SSRN、期刊；印引用數）；其他題目 `--with openalex`。論文是一手來源線索，讀了用 `note` 記模式。Semantic Scholar 匿名 429、Reddit JSON 403（2026-12-07 實測）不收 | 按題目 |
 | Product Hunt | 網頁搜尋 `site:producthunt.com <關鍵字>`（API 要 token，不用） | 產品、SaaS 題（`--kind product`）整次至少一次 |
 
-`channels` 平行查，每個管道只印**帳本沒見過**的前 5 列，印過的不再印；原始列寫在帳本旁 `<帳本名>.raw/<組>.jsonl`。全看或全查加 `--all`。沒發請求的管道（如中文轉不出 topic）記 `skipped`、不算查過。
+`channels` 平行查，每個管道只印**帳本沒見過**的前 5 列（相關度×熱門度；非 GitHub 管道再用 RRF 融合管道自己的名次），印過的不再印；原始列寫在帳本旁 `<帳本名>.raw/<組>.jsonl`。全看或全查加 `--all`。沒發請求的管道（如中文轉不出 topic）記 `skipped`、不算查過。
 
 ## 流程（L1；L2 每個研究者各走一次）
 
@@ -45,7 +47,7 @@ description: 分級調研：查業界或開源做法、找同類工具、比較�
    uv run scripts/sweep.py init <帳本.json> --question "<使用者要回答的問題>" --criteria "<什麼算數>" --sub "<子問題 1>" --sub "<子問題 2>" --level L1 --size medium
    ```
    題目是 skill、MCP、CLI、套件或產品就加 `--kind`；`--budget` 可以覆寫組數。
-2. **起手至少 3 組關鍵字**：使用者的原話、英文的同義說法，以及**不含 agent、skill、AI、MCP** 的一般說法（例如 repo visualization、codebase diagram）。工具常用自己的說法自稱（Archify 自稱 interactive diagram），一般說法才撈得到。
+2. **起手至少 3 組關鍵字，先寬後窄**：第 1 組用 **2 到 3 個詞的領域寬詞**（例如 quantitative trading、llm evaluation、architecture diagram），看清楚這個領域有哪些龍頭再往細分鑽；不要一開始就丟 4 個詞以上的長串（腳本會自動降階，但寬詞起手召回最好）。另外兩組：使用者的原話、英文的同義說法，以及**不含 agent、skill、AI、MCP** 的一般說法（例如 repo visualization、codebase diagram）。工具常用自己的說法自稱（Archify 自稱 interactive diagram），一般說法才撈得到。
 3. **每一組**：
    ```
    uv run scripts/sweep.py channels "<關鍵字>" --ledger <帳本.json>
@@ -56,6 +58,7 @@ description: 分級調研：查業界或開源做法、找同類工具、比較�
    uv run scripts/sweep.py note <帳本.json> --pattern "<底層做法，一句話>" --source <一手來源網址或 repo 檔案:行> --sub <子問題編號> --names <代表名字>
    ```
    查不到的管道也要記：`--channel producthunt --error "<原因>"`。搜尋結果摘要不算一手來源。
+   **龍頭錨定（Anchor Check，硬規則）**：`channels` 在 GitHub 關鍵字底下印的「龍頭基線」是這個領域星數最高的 repo。答案卡的推薦與比較要涵蓋龍頭基線前 10 名：相關的用 `add` 記進看到它的那組並納入比較，不相關的在答案卡寫一句排除理由；`status` 缺口會列出還沒記的，`report` 附錄有龍頭表。不准只拿長尾小專案交卷。
 4. **擴展**：下一組從結果裡的新詞挑：工具自稱的說法、結果裡的 GitHub topic、README 與 HN 標題的用語、模式裡反覆出現的術語。挑過的詞記在附錄裡。
 5. **停止**：每組查完跑 `uv run scripts/sweep.py status <帳本.json> --min-stars 1000`，下面其一成立就停：
    - **答案停法**：每個子問題都有 2 個以上不同的一手來源，而且連續 2 組沒有新模式。
@@ -99,11 +102,15 @@ description: 分級調研：查業界或開源做法、找同類工具、比較�
 
 | 狀況 | 怎麼辦 |
 |---|---|
-| GitHub 回 `API rate limit exceeded` 或 429 | 腳本自動退避重試 1 次；仍失敗那組標 `degraded`、不推進連續數。隔 1 分鐘再查下一組，兩條調研不要同時跑 GitHub 管道 |
+| GitHub 回 `API rate limit exceeded` 或 429 | 腳本自動退避重試 1 次；仍失敗那組標 `degraded`、不推進連續數。隔 1 分鐘再查下一組，兩條調研不要同時跑 GitHub 管道。GraphQL（降階、龍頭、星數排序）被限速也一樣；其他 GraphQL 錯誤只記在那個管道的備註，保住字面查詢的結果 |
 | Exa 匿名被限速 | 一樣記 `degraded`；連續 2 組都被限速，跟使用者說可以註冊免費金鑰放環境變數 `EXA_API_KEY`（不讀、不印） |
 | skills.sh 被擋 | 記查不到，不繞過 |
 | `gh` 沒登入或找不到 | `gh auth status` 確認；沒登入請使用者跑 `gh auth login`（帳號登入非他不可），其餘管道照查 |
 | 網頁搜尋或某管道連不上 | `add --error "<原因>"` 記查不到（不算查過）；整次都連不上就在答案卡的缺口寫明 |
+
+## 改這支腳本之後
+
+改 `sweep.py` 的管道、排序或輸出，前後各跑一次召回基準再合併，做法見 [references/recall-bench.md](references/recall-bench.md)。
 
 ## 安全
 

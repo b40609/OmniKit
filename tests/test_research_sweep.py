@@ -10,6 +10,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -1185,3 +1186,125 @@ def test_r6_force_removed_subquestion_allows_later_append_and_failed_init_never_
     assert not fresh.exists()
 
 
+
+
+# ======================================================================
+# 12-07 召回升級：實機翻車（L1 跑滿 9 組，github-keyword 第 4 到 9 組 0 筆、萬星龍頭被擠出前 5 名）
+# ======================================================================
+
+def test_recall_selftest_section_passes(sw):
+    """sweep.py 內建的召回自我測試（漏斗、偽相關回饋、龍頭查詢、awesome 展開、RRF、topic 反哺…）全部通過。"""
+    fails = []
+    sw.selftest_recall(lambda name, ok: ok or fails.append(name))
+    assert fails == []
+
+
+def test_long_query_falls_back_through_graphql_and_surfaces_leaders(sw):
+    """6 個詞的長查詢字面 0 筆：降階子查詢與龍頭查詢都走 GraphQL（不多花 REST 搜尋），龍頭標 anchor。"""
+    rest, gql_calls = [], []
+
+    def gh(args):
+        rest.append(args)
+        return []
+
+    def gql(query):
+        gql_calls.append(query)
+        node = {"nameWithOwner": "freqtrade/freqtrade", "stargazerCount": 57634, "description": "crypto trading bot",
+                "repositoryTopics": {"nodes": [{"topic": {"name": "algorithmic-trading"}}]}}
+        seed = {"nameWithOwner": "a/b", "stargazerCount": 10, "description": "",
+                "repositoryTopics": {"nodes": [{"topic": {"name": "algorithmic-trading"}}]}}
+        seed2 = dict(seed, nameWithOwner="c/d")
+        return {f"s{i}": {"repositoryCount": 2, "nodes": [node] if "stars:>=" in query else [seed, seed2]}
+                for i in range(6) if f"s{i}:" in query}
+
+    rows, notes = sw.ch_github_keyword("open source systematic quantitative trading engine", 20, gh, gql)
+    assert len(rest) == 1 and len(gql_calls) == 2
+    assert [r["name"] for r in rows if r.get("anchor")] == ["freqtrade/freqtrade"]
+    assert any(n.startswith("降階：") for n in notes) and any("algorithmic-trading" in n for n in notes)
+
+
+def test_fake_gh_never_reaches_real_graphql(sw, monkeypatch):
+    """測試注入假 gh 時，run_channels 不會偷用真的 gh_graphql（不連網）。"""
+    monkeypatch.setattr(sw, "gh_graphql", lambda q: pytest.fail("不該連真的 GraphQL"))
+    res = sw.run_channels("open source systematic quantitative trading engine", 5, gh=lambda a: [],
+                          only=["github-keyword", "awesome"])
+    assert res["github-keyword"]["error"] is None and res["awesome"]["error"] is None
+
+
+def test_awesome_success_with_zero_rows_is_retried_next_group(sw):
+    """根因 3：awesome 第 1 組（常是中文關鍵字）成功但 0 筆，舊版之後整次都不再查。"""
+    led = {"groups": []}
+    sw.record(led, "中文組", "awesome", [], hits=0)
+    assert "awesome" in sw.planned_channels(led)
+    sw.record(led, "英文組", "awesome", [], hits=4)
+    assert "awesome" not in sw.planned_channels(led)
+
+
+def test_leader_outranks_tiny_literal_match(sw):
+    """根因 4：只寫 Quant 的 5 萬星 microsoft/qlib 要排在字面全中、5 顆星的小 repo 前面。"""
+    rows = [{"name": "tiny/exact", "stars": 5, "desc": "open source systematic quantitative trading engine"},
+            *({"name": f"small/r{i}", "stars": 3, "desc": "systematic quantitative trading engine"} for i in range(5)),
+            {"name": "microsoft/qlib", "stars": 50905, "desc": "Quant investment platform",
+             "topics": ["quantitative-finance"]}]
+    got = sw.pick({"github-keyword": {"rows": rows}}, "open source systematic quantitative trading engine",
+                  {"groups": []}, top=5)
+    assert got["github-keyword"][0][0]["name"] == "microsoft/qlib"
+
+
+def test_channels_records_anchors_topic_pool_and_prints_leaderboard(sw, tmp_path, monkeypatch, capsys):
+    """channels 把龍頭基線記進帳本、topic 進反哺池、印出龍頭區塊；status 缺口列還沒記的龍頭；下一組補回饋 topic。"""
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": [], "budget": 5})
+    seen_topics = []
+
+    def fake(kw, limit, topics=(), only=None, **k):
+        seen_topics.append(list(topics))
+        out = fake_result(only)
+        out["github-keyword"]["rows"] = [
+            {"name": f"lead/r{i}", "stars": 50000 - i, "via": "anchor", "anchor": True,
+             "topics": ["algorithmic-trading"]} for i in range(3)]
+        return out
+
+    monkeypatch.setattr(sw, "run_channels", fake)
+    assert sw.main(["channels", "quantitative trading", "--ledger", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "龍頭基線" in out and "- lead/r0 ★50000" in out
+    led = read_ledger(path)
+    assert set(led["anchors"]) == {"lead/r0", "lead/r1", "lead/r2"} and led["topic_pool"]["algorithmic-trading"] == 3
+    assert sw.status(led)["anchors_unjudged"] == ["lead/r0", "lead/r1", "lead/r2"]
+    assert sw.main(["channels", "量化交易", "--ledger", str(path)]) == 0
+    assert seen_topics[-1] == ["algorithmic-trading"], "中文組也要補進前幾組反覆出現的 topic"
+
+
+def test_related_cli_ranks_readme_links_and_records_only_visible(sw, tmp_path, monkeypatch, capsys):
+    """SKILL.md 寫的 related --rank（預設 15）要真的接上 CLI；帳本只記 agent 看得到的（fork＋前 N 名）。
+    B2 實測：記進整份 README 的 290 條連結後，之後各組 channels 把 backtrader 等 7 個龍頭當成看過、不再印。"""
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": []})
+    links = "\n".join(f"https://github.com/o/r{i}" for i in range(30)) + "\nhttps://github.com/big/leader"
+
+    def gh(args):
+        if "/forks" in args[1]:
+            return []
+        return {"content": base64.b64encode(links.encode()).decode()}
+
+    def gql(query):
+        out = {}
+        for alias, owner, name in re.findall(r'(r\d+): repository\(owner: "([^"]+)", name: "([^"]+)"\)', query):
+            out[alias] = {"nameWithOwner": f"{owner}/{name}", "isArchived": False,
+                          "stargazerCount": 90000 if name == "leader" else int(name[1:]) + 1,
+                          "description": "algorithmic trading engine" if name == "leader" else ""}
+        return out
+
+    monkeypatch.setattr(sw, "gh_json", gh)
+    monkeypatch.setattr(sw, "gh_graphql", gql)
+    assert sw.main(["related", "x/list", "--ledger", str(path), "--group", "trading engine", "--forks", "0",
+                    "--rank", "3"]) == 0
+    out = capsys.readouterr().out
+    assert "前 3 名" in out and "- big/leader ★90000" in out and "readme_stars" not in out
+    names = read_ledger(path)["groups"][0]["channels"]["related"]["names"]
+    assert names == ["big/leader", "o/r29", "o/r28"], "只記印出來的前 3 名，其餘 28 條連結之後還能被 channels 印"
+    assert read_ledger(path)["stars"]["o/r0"]["via"] == "graphql"
+    assert sw.main(["related", "x/list", "--forks", "0"]) == 0
+    lines = capsys.readouterr().out.split("前 15 名", 1)[1].splitlines()
+    assert sum(x.startswith("- ") for x in lines) == 15, "不帶 --rank 預設印 15 名"
