@@ -254,7 +254,7 @@ def test_api_threads_defer_e2e_and_security_guards(tmp_path: Path) -> None:
         home_dir=home,
         default_repo_root=None,
         t3_runner=lambda _p: raw_threads,
-        allowed_hosts={"pc.tailnet.ts.net"},
+        allowed_hosts={"pc.example.ts.net"},
     )
     srv = server.bind_server("127.0.0.1", 0, app=app, strict_port=True)
     port = srv.server_address[1]
