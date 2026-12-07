@@ -1358,3 +1358,40 @@ def test_channels_prints_anchor_block_first(sw, tmp_path, monkeypatch, capsys):
     aw = read_ledger(path)["groups"][0]["channels"]["awesome"]
     assert aw["hits"] == 0, "名字不含 awesome 的一般 repo 不算找到清單"
     assert "awesome" in sw.planned_channels(read_ledger(path)), "沒找到清單，下一組照排 awesome"
+
+
+def test_channels_keeps_rows_when_graphql_rate_limited(sw, tmp_path, monkeypatch, capsys):
+    """R2 審查：REST 字面查詢已成功、GraphQL 一直限速時，舊版整個 github-keyword 回空、awesome 連清單一起清掉。
+    現在已拿到的列照印，這組這兩個管道照樣記限速 degraded（下一組照排，不算成功 0 筆）。"""
+    path = tmp_path / "led.json"
+    write_ledger(path, {"groups": [], "budget": 5})
+    naps = []
+
+    def gh(args):
+        if args[0] == "api":
+            return {"content": base64.b64encode(b"https://github.com/o/good").decode()}
+        if "awesome" in args:
+            return [{"fullName": "o/awesome-domain", "stargazersCount": 50}]
+        return [{"fullName": "o/good", "stargazersCount": 30}]
+
+    def gql(query):
+        raise RuntimeError("RATE_LIMITED: API rate limit exceeded for user")
+
+    real = sw.run_channels
+
+    def wrapped(kw, limit, topics=(), only=None, **k):
+        keep = [c for c in (only or []) if c in ("github-keyword", "awesome")]   # 其他管道會連網，不跑
+        return real(kw, limit, topics, gh=gh, gql=gql, only=keep, sleep=naps.append, retry_wait=0)
+
+    monkeypatch.setattr(sw, "run_channels", wrapped)
+    assert sw.main(["channels", "alpha beta", "--ledger", str(path)]) == 0
+    out = capsys.readouterr().out
+    assert "## github-keyword：只拿到部分結果" in out and "- o/good" in out
+    assert "## awesome：只拿到部分結果" in out and "- o/awesome-domain" in out
+    led = read_ledger(path)
+    kw = led["groups"][0]["channels"]["github-keyword"]
+    assert kw["last"] == "error" and kw.get("rate_limited") is True and kw["hits"] == 1
+    row = sw.status(led)["groups"][-1]
+    assert {"github-keyword", "awesome"} <= set(row["degraded"]) and {"github-keyword", "awesome"} <= set(row["rate_limited"])
+    assert "awesome" in sw.planned_channels(led), "awesome 展開被限速：下一組照排"
+    assert naps == [0, 0], "github-keyword 與 awesome 展開各退避重試 1 次"

@@ -102,7 +102,7 @@ description: 分級調研：查業界或開源做法、找同類工具、比較�
 
 | 狀況 | 怎麼辦 |
 |---|---|
-| GitHub 回 `API rate limit exceeded` 或 429 | 腳本自動退避重試 1 次；仍失敗那組標 `degraded`、不推進連續數。隔 1 分鐘再查下一組，兩條調研不要同時跑 GitHub 管道。GraphQL（降階、龍頭、星數排序，含 awesome 展開與 `related --rank`）被限速也一樣，排名失敗不把沒印出的連結記成看過；其他 GraphQL 錯誤只記在那個管道的備註，保住字面查詢的結果 |
+| GitHub 回 `API rate limit exceeded` 或 429 | 腳本自動退避重試 1 次；仍失敗那組標 `degraded`、不推進連續數。隔 1 分鐘再查下一組，兩條調研不要同時跑 GitHub 管道。GraphQL（降階、龍頭、星數排序，含 awesome 展開與 `related --rank`）被限速也一樣，限速前拿到的列與清單照印，排名失敗不把沒印出的連結記成看過；其他 GraphQL 錯誤只記在那個管道的備註，保住字面查詢的結果 |
 | Exa 匿名被限速 | 一樣記 `degraded`；連續 2 組都被限速，跟使用者說可以註冊免費金鑰放環境變數 `EXA_API_KEY`（不讀、不印） |
 | skills.sh 被擋 | 記查不到，不繞過 |
 | `gh` 沒登入或找不到 | `gh auth status` 確認；沒登入請使用者跑 `gh auth login`（帳號登入非他不可），其餘管道照查 |

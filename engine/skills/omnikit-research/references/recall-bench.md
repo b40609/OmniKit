@@ -2,7 +2,7 @@
 
 為什麼：2026-12-07 實機翻車（L1 跑滿 9 組，GitHub 關鍵字 6 組 0 筆、萬星龍頭被擠出前 5 名）之後，改管道、排序或輸出都要用同一份題組前後各量一次，用數字證明沒退化。
 
-`scripts/recall_bench.json` 三題固定關鍵字與龍頭清單（龍頭在跑舊版之前定案、星數用 gh api 實測）：量化交易引擎（翻車真題）、架構圖／diagram-as-code 工具、LLM 評測框架。指標：GitHub 關鍵字 0 筆組數（出錯的組另計）、龍頭 recall（精簡清單、任何印出、原始列，以及**同量**：每組只看印出順序前 10 個＋related 前 10 名）、印出的 repo 與論文數、實戰派／官方網域命中、限速事件（每組每管道最多 1 次）與耗時；run 的 JSON 記 sweep.py 的 sha256。
+`scripts/recall_bench.json` 三題固定關鍵字與龍頭清單（龍頭在跑舊版之前定案、星數用 gh api 實測）：量化交易引擎（翻車真題）、架構圖／diagram-as-code 工具、LLM 評測框架。指標：GitHub 關鍵字 0 筆組數（出錯的組另計）、龍頭 recall（精簡清單、任何印出、原始列，以及**同量**：每組只看印出順序前 10 個＋related 前 10 名）、印出的 repo 與論文數、實戰派／官方網域命中、限速事件（每組每管道最多 1 次，退避後重試成功也算）與耗時；run 的 JSON 記 sweep.py 的 sha256。
 
 ```
 uv run scripts/recall_bench.py run --sweep <舊版 sweep.py> --label A --out <暫存資料夾>

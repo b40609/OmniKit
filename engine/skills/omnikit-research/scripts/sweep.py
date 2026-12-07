@@ -980,24 +980,26 @@ TOPIC_NOTE = re.compile(r"^topic:(.+)=\d+$")
 
 def merge_topic_pool(ledger, res):
     """這組結果裡各 topic 掛在幾個不同 repo 上，累加進 ledger["topic_pool"]；GitHub topic 實際查過的記進
-    ledger["topics_queried"]。回傳這組新增了幾個 topic。同一個 repo 跨組只算一次（記在 ledger["topic_pool_repos"]；
-    2026-12-07 R1 審查：同一個 repo 連續三組出現，它的 topic 就被算成「掛在 3 個 repo 上」、達到反哺門檻）。
-    沒帶 topic 的列不記（REST 字面列沒有 topic，之後別組用 GraphQL 拿到 topic 時還要算得到）。"""
+    ledger["topics_queried"]。回傳這組新增了幾個 topic。同一個「repo＋topic」配對跨組只算一次（記在
+    ledger["topic_pool_pairs"]，每筆是「owner/repo topic」）：
+    - 2026-12-07 R1 審查：同一個 repo 連續三組出現，它的 topic 就被算成「掛在 3 個 repo 上」、達到反哺門檻。
+    - R2 審查：只記 repo 會漏掉同一個 repo 後來才帶出的 topic（沒帶 topic 的 REST 列、GraphQL 只回前幾個 topic）。"""
     pool, n = ledger.setdefault("topic_pool", {}), 0
-    counted = ledger.setdefault("topic_pool_repos", [])
+    counted = ledger.setdefault("topic_pool_pairs", [])
     have, per = set(counted), {}
     for ch in ("github-keyword", "awesome"):
         for r in (res.get(ch) or {}).get("rows", []):
             if r.get("entry_of"):   # 展開的清單條目領域太雜，不拿來反哺
                 continue
             name = key_of(r.get("name"))
-            topics = [t for t in dict.fromkeys(r.get("topics") or [])
-                      if isinstance(t, str) and t and t not in BROAD_TOPICS]
-            if not name or name in have or not topics:
+            if not name:
                 continue
-            have.add(name)
-            counted.append(name)
-            for t in topics:
+            for t in dict.fromkeys(r.get("topics") or []):
+                pair = f"{name} {t}"
+                if not isinstance(t, str) or not t or t in BROAD_TOPICS or pair in have:
+                    continue
+                have.add(pair)
+                counted.append(pair)
                 per[t] = per.get(t, 0) + 1
     for t, c in per.items():
         n += t not in pool
@@ -1033,8 +1035,9 @@ def remember_anchors(ledger, res, group):
                 an[k] = {"stars": r.get("stars"), "group": group}
             elif isinstance(r.get("stars"), int):
                 an[k]["stars"] = r["stars"]
-            rel = r.get("anchor_rel")
-            if isinstance(rel, int) and not isinstance(rel, bool) and rel > (an[k].get("rel") or 0):
+            rel, old = r.get("anchor_rel"), an[k].get("rel")
+            # rel=0 也要記（R2 審查：省略 0 分，anchor_order 會把沒有 rel 的當成舊帳本、排到最前面）
+            if isinstance(rel, int) and not isinstance(rel, bool) and (not isinstance(old, int) or rel > old):
                 an[k]["rel"] = rel
     return n
 
@@ -1380,17 +1383,38 @@ def ch_github_topic(keyword, limit, gh, extra_topics=()):
     return rows, notes
 
 
-def with_retry(fn, sleep=None, wait=None):
+def with_retry(fn, sleep=None, wait=None, log=None, what=""):
     """跑 fn()；被限速就退避 wait 秒（預設 RETRY_WAIT）重試 1 次，仍失敗照原樣丟出。不是限速的錯誤不重試。
-    awesome 展開與 related 的 README、星數排序用（跟 run_channels 各管道同一套，SKILL.md 錯誤恢復表）。"""
+    awesome 展開與 related 的 README、星數排序用（跟 run_channels 各管道同一套，SKILL.md 錯誤恢復表）。
+    log 有給就記一筆「<what>限速，退避後重試 1 次」：重試成功也留下限速紀錄，召回基準才算得到
+    （2026-12-07 R2 審查：只回重試結果，awesome 標頭與 related 的 JSON 都看不出被限速過）。"""
     for attempt in (1, 2):
         try:
             return fn()
         except Exception as e:  # 只攔限速重試，其他照丟
             if attempt == 2 or not is_rate_limited(f"{type(e).__name__}: {e}"):
                 raise
+            if log is not None:
+                log.append(f"{what}限速，退避後重試 1 次")
             (sleep or time.sleep)(RETRY_WAIT if wait is None else wait)
     return None
+
+
+class RateLimitedPartial(RuntimeError):
+    """管道已經拿到一些列（例如 REST 字面查詢成功），後面的 GraphQL 步驟被限速：帶著已拿到的列與備註往上丟。
+    run_channels 照樣退避重試 1 次；仍限速就保留這些列、這組這個管道記成限速 degraded（下一組照排）。
+    2026-12-07 R2 審查：舊版整個管道回空，連 main 版本來拿得到的字面結果都丟掉。"""
+
+    def __init__(self, msg, rows, notes):
+        super().__init__(msg)
+        self.rows, self.notes = rows, notes
+
+
+def keep_partial(e, rows, notes):
+    """在 except 裡呼叫：e 是限速而且已經拿到列，就改丟 RateLimitedPartial 帶著列；其他照原樣丟出。"""
+    if rows and is_rate_limited(f"{type(e).__name__}: {e}"):
+        raise RateLimitedPartial(safe_text(f"{type(e).__name__}: {str(e)[:150]}"), list(rows), list(notes)) from e
+    raise e
 
 
 def _gql_step(fn, notes, what):
@@ -1420,6 +1444,15 @@ def ch_github_keyword(keyword, limit, gh, gql=None):
     notes = []
     if gql is None:
         return rows, notes
+    try:
+        _keyword_funnel(keyword, limit, gql, words, rows, notes)
+    except Exception as e:  # noqa: BLE001 GraphQL 被限速：已拿到的列帶著往上丟（keep_partial），其他照原樣丟
+        keep_partial(e, rows, notes)
+    return rows, notes
+
+
+def _keyword_funnel(keyword, limit, gql, words, rows, notes):
+    """ch_github_keyword 的第 2、3 步（降階、龍頭基線）：直接改 rows 與 notes，限速照原樣往上丟。"""
     by_name = {r["name"]: r for r in rows}
     plan = funnel_plan(keyword, len(rows))
     queries = ([" ".join(words)] if rows or not plan else []) + plan
@@ -1436,7 +1469,7 @@ def ch_github_keyword(keyword, limit, gh, gql=None):
                 by_name[r["name"]] = dict(r, via="funnel")
                 rows.append(by_name[r["name"]])
     if plan and not got:
-        return rows, notes
+        return
     topics = feedback_topics(seeds, core_terms(keyword))
     aq = anchor_query(topics, keyword)
     if aq:
@@ -1462,7 +1495,6 @@ def ch_github_keyword(keyword, limit, gh, gql=None):
             how = f"回饋 topic：{'、'.join(topics)}" if topics else "沒有回饋 topic，用核心詞片語"
             notes.append(f"龍頭基線（{how}）={len(ars) - dropped}／共 {total} 筆"
                          + (f"；濾掉跟核心詞與回饋 topic 都不沾邊的 {dropped} 個" if dropped else ""))
-    return rows, notes
 
 
 def awesome_plan(keyword):
@@ -1488,7 +1520,10 @@ def ch_awesome(keyword, limit, gh, gql=None):
         return rows, notes
     if not any(map(is_awesome, rows)):
         qs = awesome_plan(keyword)
-        got = _gql_step(lambda: gql_search([f"{q} sort:stars" for q in qs], gql, first=5), notes, "awesome 降階") or []
+        try:
+            got = _gql_step(lambda: gql_search([f"{q} sort:stars" for q in qs], gql, first=5), notes, "awesome 降階") or []
+        except Exception as e:  # noqa: BLE001 降階被限速：REST 已拿到的列帶著往上丟（keep_partial）
+            keep_partial(e, rows, notes)
         have = {r["name"] for r in rows}
         for q, (_, rs, _) in zip(qs, got, strict=False):
             notes.append(f"降階：{q}={len(rs)}")
@@ -1513,7 +1548,8 @@ def expand_awesome(out, keyword, domain, gh, gql, candidates=AWESOME_EXPAND + 1,
     links = {}
     for lst in lists:
         try:
-            links[lst["name"]] = with_retry(lambda n=lst["name"]: readme_links(n, gh), sleep, wait)
+            links[lst["name"]] = with_retry(lambda n=lst["name"]: readme_links(n, gh), sleep, wait,
+                                            out["notes"], f"抓 {lst['name']} 的 README ")
         except Exception as e:  # 一份清單抓不到不影響其他清單（限速除外）
             if is_rate_limited(f"{type(e).__name__}: {e}"):
                 raise
@@ -1528,7 +1564,8 @@ def expand_awesome(out, keyword, domain, gh, gql, candidates=AWESOME_EXPAND + 1,
     entries = {}
     for lst in chosen[:AWESOME_EXPAND]:
         try:
-            ranked = with_retry(lambda n=lst["name"]: rank_repos(links[n], gql), sleep, wait)
+            ranked = with_retry(lambda n=lst["name"]: rank_repos(links[n], gql), sleep, wait,
+                                out["notes"], f"{lst['name']} 條目星數排序")
         except Exception as e:  # 排序失敗不影響清單本身（限速除外）
             if is_rate_limited(f"{type(e).__name__}: {e}"):
                 raise
@@ -1751,6 +1788,7 @@ def run_channels(keyword, limit, topics=(), gh=gh_json, fetch=http_json, exa=exa
     wait = RETRY_WAIT if retry_wait is None else retry_wait
 
     def one(name):
+        partial = None   # 被限速前已拿到的列（RateLimitedPartial）：重試仍失敗時保留，不整個管道回空
         for attempt in (1, 2):
             try:
                 rows, notes = jobs[name]()
@@ -1762,10 +1800,16 @@ def run_channels(keyword, limit, topics=(), gh=gh_json, fetch=http_json, exa=exa
                 return name, {"rows": [], "notes": [], "error": None, "skipped": safe_text(e), "rate_limited": False}
             except Exception as e:  # noqa: BLE001 一個管道壞掉（含非預期的 JSON 形狀）只記成這個管道的錯誤
                 err = safe_text(f"{type(e).__name__}: {str(e)[:200]}")
+                if isinstance(e, RateLimitedPartial) and (partial is None or len(e.rows) >= len(partial.rows)):
+                    partial = e
                 if attempt == 1 and is_rate_limited(err):
                     sleep(wait)
                     continue
-                return name, {"rows": [], "notes": [], "error": err + ("（重試 1 次仍被限速）" if attempt == 2 else ""),
+                kept = clean_rows(partial.rows) if partial else []
+                notes = [safe_text(n) for n in partial.notes] if partial else []
+                if kept:
+                    notes.append(f"限速前已拿到 {len(kept)} 筆，照樣印出；這組這個管道仍算限速 degraded")
+                return name, {"rows": kept, "notes": notes, "error": err + ("（重試 1 次仍被限速）" if attempt == 2 else ""),
                               "skipped": None, "rate_limited": is_rate_limited(err)}
         return name, {"rows": [], "notes": [], "error": "沒有結果", "skipped": None, "rate_limited": False}
 
@@ -1782,13 +1826,15 @@ def run_channels(keyword, limit, topics=(), gh=gh_json, fetch=http_json, exa=exa
             aw["rows"] = clean_rows(aw["rows"])
         except Exception as e:  # noqa: BLE001 展開出錯只記一筆，清單本身照常入帳（限速除外）
             err = safe_text(f"{type(e).__name__}: {str(e)[:150]}")
+            aw["rows"] = [r for r in aw["rows"] if not r.get("entry_of")]
             if is_rate_limited(err):
-                # README 或星數排序退避重試後仍限速：照 SKILL.md 錯誤恢復表，這組 awesome 算限速、degraded，
-                # 帳本不記這次的清單（下一組照排 awesome）。2026-12-07 R1 審查：舊版只記備註、清單照常算成功
-                aw.update(rows=[], error=err + "（awesome 展開，重試 1 次仍被限速）", rate_limited=True)
+                # README 或星數排序退避重試後仍限速：照 SKILL.md 錯誤恢復表，這組 awesome 算限速、degraded
+                # （帳本 last=error，下一組照排 awesome）。已找到的清單本身照印（R2 審查：舊版連清單一起清空）；
+                # 2026-12-07 R1 審查：更舊的版本只記備註、整組照常算成功
+                aw["notes"].append(f"已找到 {len(awesome_lists(aw['rows']))} 份清單，條目沒展開")
+                aw.update(error=err + "（awesome 展開，重試 1 次仍被限速）", rate_limited=True)
             else:
                 aw["notes"].append(f"awesome 展開失敗（{err}）")
-                aw["rows"] = [r for r in aw["rows"] if not r.get("entry_of")]
     return {n: got[n] for n in names}
 
 
@@ -1988,8 +2034,9 @@ def related(repo, forks, gh=gh_json, rank=0, gql=None, terms=(), sleep=None, wai
     寫不成 UTF-8 的字元也一樣）記成錯誤，另一段照常。rank > 0 而且給了 gql：README 連結用 GraphQL 批次查星數，
     readme_ranked 放依星數（terms 有英文核心詞時依相關度×星數）排序的前 rank 名，readme_stars 放全部查到的（awesome
     清單幾百條連結裡的龍頭才浮得上來，2026-12-07 根因 3）。README 與星數排序被限速會退避重試 1 次（with_retry），
-    仍失敗記進 errors（訊息帶限速原文，帳本會標 rate_limited）。"""
+    仍失敗記進 errors（訊息帶限速原文，帳本會標 rate_limited）；退避後重試成功的記進 retried（R2 審查：召回基準要算得到）。"""
     out = {"forks": [], "readme_links": [], "errors": []}
+    retried = []
     try:
         items = gh(["api", f"repos/{repo}/forks?sort=stargazers&per_page={forks}"])
         if not isinstance(items, list):
@@ -2001,12 +2048,12 @@ def related(repo, forks, gh=gh_json, rank=0, gql=None, terms=(), sleep=None, wai
     except Exception as e:  # noqa: BLE001 隔離：forks 壞掉不影響 readme
         out["errors"].append(safe_text(f"forks: {type(e).__name__}: {e}"[:300]))
     try:
-        out["readme_links"] = with_retry(lambda: readme_links(repo, gh), sleep, wait)
+        out["readme_links"] = with_retry(lambda: readme_links(repo, gh), sleep, wait, retried, "readme: ")
     except Exception as e:  # noqa: BLE001 隔離：readme 壞掉不影響 forks
         out["errors"].append(safe_text(f"readme: {type(e).__name__}: {e}"[:300]))
     if rank and gql is not None and out["readme_links"]:
         try:
-            ranked = with_retry(lambda: rank_repos(out["readme_links"], gql), sleep, wait)
+            ranked = with_retry(lambda: rank_repos(out["readme_links"], gql), sleep, wait, retried, "rank: ")
             if any(re.search(r"[a-z]", t) for t in terms):
                 ranked.sort(key=lambda r: -score(r, list(terms)))
             json.dumps(ranked, ensure_ascii=False).encode("utf-8")
@@ -2015,6 +2062,8 @@ def related(repo, forks, gh=gh_json, rank=0, gql=None, terms=(), sleep=None, wai
                                     for r in ranked[:rank]]
         except Exception as e:  # noqa: BLE001 隔離：排序失敗不影響連結本身
             out["errors"].append(safe_text(f"rank: {type(e).__name__}: {e}"[:300]))
+    if retried:
+        out["retried"] = retried
     return out
 
 
@@ -2261,7 +2310,10 @@ def channels_run(args, slot):
         printed += len(arows)
     for ch, out in res.items():
         rows, fresh = picked[ch]
-        if out["error"]:
+        if out["error"] and out["rows"]:   # 限速前已拿到的列照印（RateLimitedPartial、awesome 展開被限速）
+            head = (f"## {ch}：只拿到部分結果（{out['error']}）　這組算 degraded" + ("（限速）" if out.get("rate_limited") else "")
+                    + f"；{len(out['rows'])} 筆，帳本沒見過 {fresh} 筆，印前 {len(rows)} 筆")
+        elif out["error"]:
             head = f"## {ch}：查不到（{out['error']}）　這組算 degraded" + ("（限速）" if out.get("rate_limited") else "")
         elif out.get("skipped"):
             head = f"## {ch}：沒發請求（{out['skipped']}），不算查過"
@@ -3174,9 +3226,11 @@ def selftest_recall(check):
     naps.clear()
     rl = run_channels(long_kw, 20, gh=gh_overlap, gql=gql_rank_limited, only=["github-keyword", "awesome"],
                       sleep=naps.append, retry_wait=3)
-    check("awesome 展開：星數排序退避重試 1 次仍限速 → 這組 awesome 記成限速錯誤（degraded），不當成功入帳",
+    check("awesome 展開：星數排序退避重試 1 次仍限速 → 這組 awesome 記成限速錯誤（degraded），不當成功入帳；"
+          "已找到的清單照留、沒有條目（R2）",
           rl["awesome"]["rate_limited"] and "重試 1 次仍被限速" in (rl["awesome"]["error"] or "")
-          and rl["awesome"]["rows"] == [] and naps == [3] and not rl["github-keyword"]["error"])
+          and awesome_lists(rl["awesome"]["rows"]) and not any(r.get("entry_of") for r in rl["awesome"]["rows"])
+          and naps == [3] and not rl["github-keyword"]["error"])
     rel_rl = related("x/list", 0, gh=fake_gh, rank=2, gql=gql_rank_limited, sleep=naps.append, wait=3)
     check("related --rank：星數排序重試 1 次仍限速 → errors 帶限速原文、沒有 readme_ranked",
           "readme_ranked" not in rel_rl and any(e.startswith("rank:") and is_rate_limited(e) for e in rel_rl["errors"])
@@ -3194,7 +3248,68 @@ def selftest_recall(check):
                                                            {"name": "o/bare"}]}})
     merge_topic_pool(dup, {"github-keyword": {"rows": [{"name": "o/bare", "topics": ["paper-trading"]}]}})
     check("topic 池：同一個 repo 跨組只算一次；沒帶 topic 的列之後拿到 topic 還算得到",
-          dup["topic_pool"] == {"paper-trading": 2} and dup["topic_pool_repos"] == ["o/same", "o/bare"])
+          dup["topic_pool"] == {"paper-trading": 2}
+          and dup["topic_pool_pairs"] == ["o/same paper-trading", "o/bare paper-trading"])
+    pairs = {"groups": []}
+    merge_topic_pool(pairs, {"github-keyword": {"rows": [{"name": "example/one", "topics": ["first-topic"]}]}})
+    merge_topic_pool(pairs, {"github-keyword": {"rows": [{"name": f"example/{n}", "topics": ["second-topic"]}
+                                                         for n in ("one", "two", "three")]}})
+    check("topic 池（R2）：去重單位是 repo＋topic；同一個 repo 後來帶出的新 topic 照算，3 個 repo 就反哺",
+          pairs["topic_pool"] == {"first-topic": 1, "second-topic": 3} and pool_topics(pairs) == ["second-topic"])
+
+    def gh_partial(args):
+        if args[0] == "api" and "/forks" in args[1]:
+            return []
+        if args[0] == "api" and args[1].endswith("/readme"):
+            return {"content": base64.b64encode(b"https://github.com/o/good").decode()}
+        if "awesome" in args:
+            return [{"fullName": "o/awesome-domain", "stargazersCount": 50}]
+        return [{"fullName": "o/good", "stargazersCount": 30}]
+
+    def gql_always_limited(query):
+        raise RuntimeError("RATE_LIMITED: API rate limit exceeded")
+
+    naps.clear()
+    kw_rl = run_channels("alpha beta", 5, gh=gh_partial, gql=gql_always_limited, only=["github-keyword"],
+                         sleep=naps.append, retry_wait=4)["github-keyword"]
+    aw_rl = run_channels("alpha beta", 5, gh=gh_partial, gql=gql_always_limited, only=["awesome"],
+                         sleep=naps.append, retry_wait=4)["awesome"]
+    check("GraphQL 一直限速（R2）：REST 已拿到的列照留、管道照樣記限速 degraded；awesome 清單本身照留",
+          [r["name"] for r in kw_rl["rows"]] == ["o/good"] and kw_rl["rate_limited"] and kw_rl["error"]
+          and [r["name"] for r in aw_rl["rows"]] == ["o/awesome-domain"] and aw_rl["rate_limited"] and aw_rl["error"]
+          and naps == [4, 4])
+    reads = []
+
+    def gh_429_once(args):
+        if args[0] == "api" and args[1].endswith("/readme"):
+            reads.append(1)
+            if len(reads) == 1:
+                raise RuntimeError("HTTP 429: Too Many Requests")
+        return gh_partial(args)
+
+    def gql_rank_ok(query):
+        return {"r0": {"nameWithOwner": "o/good", "stargazerCount": 30, "isArchived": False, "description": "",
+                       "repositoryTopics": {"nodes": []}}}
+
+    naps.clear()
+    aw_ok = run_channels("alpha beta", 5, gh=gh_429_once, gql=gql_rank_ok, only=["awesome"], sleep=naps.append,
+                         retry_wait=4)["awesome"]
+    reads.clear()
+    rel_ok = related("x/list", 0, gh=gh_429_once, rank=3, gql=gql_rank_ok, sleep=naps.append, wait=4)
+    check("退避後重試成功也留限速紀錄（R2）：awesome 備註、related 的 retried 各 1 筆，結果照常成功",
+          not aw_ok["error"] and sum("限速" in n for n in aw_ok["notes"]) == 1
+          and any(r.get("entry_of") for r in aw_ok["rows"])
+          and rel_ok.get("retried") == ["readme: 限速，退避後重試 1 次"] and rel_ok["readme_ranked"] and not rel_ok["errors"]
+          and naps == [4, 4])
+    zero_led = {"groups": []}
+    zero_rows = [{"name": "o/unrelated", "stars": 100000, "anchor": True, "anchor_rel": 0, "via": "anchor"},
+                 {"name": "o/relevant", "stars": 100, "anchor": True, "anchor_rel": 1, "via": "anchor"}]
+    remember_anchors(zero_led, {"github-keyword": {"rows": zero_rows}}, "g1")
+    check("帳本龍頭（R2）：相關度 0 也記；status 缺口跟 channels 同序，0 分的萬星 repo 排後面",
+          zero_led["anchors"]["o/unrelated"].get("rel") == 0
+          and anchor_gaps(zero_led) == ["o/relevant", "o/unrelated"]
+          and [x["name"] for x in pick({"github-keyword": {"rows": zero_rows}}, "x y", {"groups": []})["anchor"][0]]
+          == ["o/relevant", "o/unrelated"])
     longq = clip_query(" ".join(["a" * 150, "b" * 150]) + " sort:stars")
     check("GitHub 查詢字串上限 256：從後面整字砍、留 qualifier；一個字就超過的硬切",
           longq == "a" * 150 + " sort:stars" and len(clip_query("z" * 300)) == 256

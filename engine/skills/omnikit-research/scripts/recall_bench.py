@@ -111,12 +111,13 @@ def rate_events(stdout):
 
 
 def related_rate_events(stdout):
-    """related 的 JSON 輸出裡提到限速的錯誤數（forks、readme、rank 各算 1 次）。"""
+    """related 的 JSON 輸出裡的限速事件：提到限速的錯誤（forks、readme、rank 各算 1 次），加上退避後重試成功的
+    retried（R2 審查：重試成功不留紀錄會低估 B 版承受的限速）。"""
     try:
         doc, _ = json.JSONDecoder().raw_decode(stdout[stdout.index("{"):])
     except ValueError:
         return 0
-    return sum(1 for e in doc.get("errors") or [] if RATE.search(str(e)))
+    return sum(1 for e in [*(doc.get("errors") or []), *(doc.get("retried") or [])] if RATE.search(str(e)))
 
 
 def budget_names(qdir, n=BUDGET):
@@ -159,7 +160,9 @@ def raw_rows(ledger):
 
 
 def related_lists(stdout):
-    """related 的 JSON 輸出：回（依印出順序的所有連結, agent 看得到的前 15 名）。B 版有 readme_ranked 就用排序後的。"""
+    """related 的 JSON 輸出：回（依印出順序的所有連結, agent 看得到的前 15 名）。B 版有 readme_ranked 就用排序後的；
+    沒有（A 版從來不排、B 版排名失敗）就用 readme_links 的順序：兩種情況 JSON 都印出完整 readme_links，agent
+    看到的一樣，A、B 用同一套算法（R2 審查問過；B 版排名失敗時帳本只記 fork，是為了之後各組還印得出這些連結）。"""
     try:
         start = stdout.index("{")
         doc, _ = json.JSONDecoder().raw_decode(stdout[start:])
@@ -456,6 +459,9 @@ def selftest():
            "## hn：3 筆，帳本沒見過 3 筆，印前 3 筆　限速，退避後重試 1 次成功\n## npm：0 筆\n- rate-limit/lib ★5\n")
     check("限速事件：一個管道標頭只算 1 次（不因錯誤原文、degraded 標記重複計）；列內文字不算",
           rate_events(lim) == 2 and related_rate_events('{"errors": ["rank: RATE_LIMITED: x", "forks: boom"]}') == 1)
+    check("限速事件（R2）：related 退避後重試成功的 retried 也算；awesome 備註裡的重試紀錄跟著標頭算 1 次",
+          related_rate_events('{"errors": [], "retried": ["readme: 限速，退避後重試 1 次"]}') == 1
+          and rate_events("## awesome：2 筆　抓 o/awesome-x 的 README 限速，退避後重試 1 次；已展開 o/awesome-x\n") == 1)
     order = "## 龍頭基線\n- b/lead ★9\n- a/x ★1 https://github.com/c/d\n## github-topic\n- b/lead ★9\n- e/f ★2\n"
     check("同量比較：依印出順序去重取名字（列首 repo 先、再列內網址）", ordered_names(order) == ["b/lead", "a/x", "c/d", "e/f"])
     with tempfile.TemporaryDirectory() as td:
