@@ -15,7 +15,7 @@ disable-model-invocation: true
 |---|---|
 | （沒有參數） | 列出下面的「主選單」，請使用者回一個編號 |
 | `panel`、`open`、`面板`、`控制台` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 打開本機控制面板並回報網址 |
-| `preview`、`預覽`、`樣品` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py preview list --pending` 列出待挑選預覽包；若附資料夾路徑則依 `../omnikit-mobile-web/SKILL.md` 執行 `preview init` 並開啟面板 |
+| `preview`、`預覽`、`樣品` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py preview list --pending` 列出待挑選預覽包；若附資料夾路徑則照 `omnikit-mobile-web` 預覽畫廊段落執行 `preview init`，再跑 `uv run ~/.omnikit/current/scripts/cockpit.py open` 開啟面板 |
 | `verify`、`驗收`、`真機` | 照 `omnikit-verify` 做防假完工真機實測，後面的字一併交給它 |
 | `ambitious`、`破局`、`深挖`、`sweep` | 照 `ambitious` 做深度破局或本質降熵瘦身，後面的字一併交給它 |
 | `handoff`、`交接`、`接手` | 照 `omnikit-handoff` 做，後面的字一併交給它 |

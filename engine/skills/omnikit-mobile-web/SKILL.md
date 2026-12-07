@@ -61,4 +61,4 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
 |---|---|
 | `playwright-cli` 或 WebKit 瀏覽器未安裝 | 改用專案內 Playwright Python／Node 腳本驗證，若仍缺 WebKit 引擎於完工回執誠實標註未驗項 |
 | 本機 Node < 22 導致 `modern-web-guidance` 無法執行 | 直接改查 MDN 與本檔行動端底線，不強升全域 Node 版本 |
-| `preview list` 看不到剛建立的預覽包 | 確認目標專案已登記於 `~/.omnikit/kit.yaml`，並先跑 `uv run ~/.omnikit/current/scripts/cockpit.py open` 確保本機面板在線 |
+| `preview list` 看不到剛建立的預覽包 | 用 `uv run ~/.omnikit/current/scripts/cockpit.py register --name <名稱> --path <專案目錄>` 登記本機路徑（寫入 `~/.omnikit/cockpit/config.json`）；放在 `outputs/<pack>/` 的目錄須先跑 `preview init` 產生 `omnikit.preview.json` 才會收錄 |
