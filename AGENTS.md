@@ -14,7 +14,7 @@
 | 工具卡或模組變更（`data/tools/*.yaml`、`data/modules/`） | `uv run engine/scripts/build.py` 後再跑 `uv run engine/scripts/build.py --check` | 同步更新 `.claude-plugin/marketplace.json` 與 `.agents/plugins/marketplace.json` |
 | 無帳本同步、健檢與工作台變更 | `uv run engine/scripts/sync.py --selftest`、`uv run engine/scripts/doctor.py --selftest`、`uv run engine/scripts/kit.py --selftest` | 全部自測通過；隔離測試必經 `engine/scripts/homes.py::isolated_environ` 確保真家目錄零變動 |
 | 分派、審查斷路器與帳號池變更 | `uv run engine/scripts/dispatch.py --selftest`、`uv run engine/scripts/accounts.py --selftest`、`uv run engine/scripts/account_pool.py --selftest` | 全部自測通過；`brief` 輸出硬卡 `<= 1,500 bytes` |
-| 技能前置查證或護欄變更 | `uv run engine/skills/ambitious/scripts/prep.py --selftest`、`uv run engine/scripts/done_check.py --selftest` | 全部自測通過；唯讀連線絕不寫鎖外部資料庫 |
+| 技能前置查證或護欄變更 | `uv run engine/skills/ambitious/scripts/prep.py --selftest`、`uv run engine/scripts/done_check.py --selftest`、`uv run engine/scripts/anti_rot.py --selftest`、`uv run engine/scripts/thread_triage.py --selftest` | 全部自測通過；唯讀連線絕不寫鎖外部資料庫 |
 | Python 靜態檢查 | `uv run --with ruff ruff check <修改的 .py 檔>` | `0 error`（禁止為湊綠燈放寬 lint 設定） |
 
 快速驗收指令組（提交 PR 前一鍵串跑）：
@@ -36,7 +36,8 @@ uv run --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -
    - `engine/scripts/doctor.py`：端到端健檢、`check_startup_token_audit` 三家真實開局總 Token 審計與 T3 狀態巡檢。
    - `engine/scripts/homes.py`：多帳號設定目錄探索與沙盒隔離。
 3. **確定性護欄 Hooks 與考卷鎖**：
-   - `engine/scripts/harness_hooks.py`（PreToolUse 攔截 `--no-verify` 與機密讀取）、`engine/scripts/claim_check.py`（擋未查證之「做不到」）、`engine/scripts/done_check.py`（Stop 完工回執閘門）。
+   - `engine/scripts/harness_hooks.py`（PreToolUse 攔截 `--no-verify` 與機密讀取、Antigravity 壓縮探針與 Stop 守衛）、`engine/scripts/anti_rot.py`（防上下文壓縮失真錨點帳本、六大復原核對、跨專案勾稽與紅綠燈水位表）、`engine/scripts/thread_triage.py`（USD 0 離線高風險對話漏斗探針）。
+   - `engine/scripts/claim_check.py`（擋未查證之「做不到」）、`engine/scripts/done_check.py`（Stop 完工回執閘門）。
    - `engine/scripts/fs_guard.py`（唯讀任務前後 SHA-256 雜湊守衛）、`engine/scripts/wiring_audit.py::scan_test_tampering_ast`（AST 考卷斷言保護）。
 4. **多帳號分派、降檔閘與 3 輪審查斷路器**：
    - `data/rules/dispatch-policy.md`、`engine/scripts/dispatch.py`（日常選路一律走 `<= 1,500 B` 之 `brief`，同一 `work_id` 跨家審查硬上限 3 輪）。

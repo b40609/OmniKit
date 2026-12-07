@@ -21,8 +21,10 @@ from typing import Any
 
 MEM_SENTINEL_BEGIN = "⟦omnikit-mem"
 MEM_SENTINEL_END = "⟦/omnikit-mem⟧"
+ANTIROT_SENTINEL_BEGIN = "⟦omnikit-antirot"
+ANTIROT_SENTINEL_END = "⟦/omnikit-antirot⟧"
 
-_SENTINEL_BLOCK_RE = re.compile(r"⟦omnikit-mem[^\n]*⟧[\s\S]*?⟦/omnikit-mem⟧")
+_SENTINEL_BLOCK_RE = re.compile(r"⟦omnikit-(?:mem|antirot)[^\n]*⟧[\s\S]*?⟦/omnikit-(?:mem|antirot)⟧")
 _T3_INSTR_RE = re.compile(r"<t3_code_instructions>[\s\S]*?</t3_code_instructions>\s*", re.IGNORECASE)
 _RUNTIME_INFO_RE = re.compile(r"<runtime_info>[\s\S]*?</runtime_info>\s*", re.IGNORECASE)
 _USER_REQ_WRAP_RE = re.compile(r"</?USER_REQUEST>\s*|</?user_request>\s*")
@@ -205,14 +207,17 @@ def last_assistant_reply(data: dict[str, Any]) -> str:
 
 
 def strip_injected_sentinels(text: str) -> str:
-    """剝除 omnikit-mem 熱頭標記區塊，防止召回回饋環。"""
-    if not text or MEM_SENTINEL_BEGIN not in text:
+    """剝除 omnikit-mem 熱頭與 omnikit-antirot 復原核對標記區塊，防止召回回饋環。"""
+    if not text or (MEM_SENTINEL_BEGIN not in text and ANTIROT_SENTINEL_BEGIN not in text):
         return text or ""
     cleaned = _SENTINEL_BLOCK_RE.sub("", text)
-    if MEM_SENTINEL_BEGIN in cleaned:
+    if MEM_SENTINEL_BEGIN in cleaned or ANTIROT_SENTINEL_BEGIN in cleaned:
         cleaned = "\n".join(
             ln for ln in cleaned.splitlines()
-            if MEM_SENTINEL_BEGIN not in ln and MEM_SENTINEL_END not in ln
+            if MEM_SENTINEL_BEGIN not in ln
+            and MEM_SENTINEL_END not in ln
+            and ANTIROT_SENTINEL_BEGIN not in ln
+            and ANTIROT_SENTINEL_END not in ln
         )
     return cleaned.strip()
 
@@ -243,9 +248,13 @@ def is_injected(entry: dict[str, Any]) -> bool:
             return True
     if entry.get("isMeta") or entry.get("isCompactSummary"):
         return True
-    # 最後防線：整段內容為熱頭 sentinel
+    # 最後防線：整段內容為熱頭或壓縮復原 sentinel
     raw = entry.get("content")
-    return bool(isinstance(raw, str) and MEM_SENTINEL_BEGIN in raw and not strip_injected_sentinels(raw))
+    return bool(
+        isinstance(raw, str)
+        and (MEM_SENTINEL_BEGIN in raw or ANTIROT_SENTINEL_BEGIN in raw)
+        and not strip_injected_sentinels(raw)
+    )
 
 
 def iter_content(

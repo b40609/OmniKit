@@ -2,11 +2,11 @@
 # 原則：超標即阻斷 CI，除非於同一 commit 顯式調高本檔（讓常駐膨脹成為可見 diff）；每次減肥後將上限下調扣緊。
 
 schema_version: 1
-updated_at: '2026-12-03'
+updated_at: '2026-12-08'
 
 limits:
-  # Antigravity ~/.gemini/AGENTS.md 共用受管區塊上限（2026-11-28 補 D10 完工回執與唯讀 fs_guard 定義後實測 5,955 bytes）
-  antigravity_shared_max_bytes: 6050
+  # Antigravity ~/.gemini/AGENTS.md 共用受管區塊上限（2026-12-08 加入壓縮後原件必讀與紅燈交接條款後實測 6,353 bytes）
+  antigravity_shared_max_bytes: 6400
   # Antigravity ~/.gemini/GEMINI.md 個人受管區塊上限（2026-11-28 加入 ryan 架構與工具決策四步鐵律後實測 8,234 bytes；平台硬上限 24,000 bytes）
   antigravity_personal_max_bytes: 8300
   # Codex ~/.codex/AGENTS.md 合併受管區塊上限（2026-11-28 加入 ryan 架構與工具決策四步鐵律後實測 14,091 bytes；平台硬上限 32,768 bytes）

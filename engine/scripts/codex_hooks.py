@@ -34,6 +34,7 @@ from pathlib import Path
 
 import hook_python
 from claude_allow import (
+    ANTIROT,
     CLAIM,
     DONE,
     HOOK_NAMES,
@@ -48,15 +49,15 @@ from claude_allow import (
 )
 from fsretry import flaky, retry  # 防毒短暫鎖住檔案時等一下再試（FR-34）
 
-SCRIPTS = (NUDGE, CLAIM, T3W, DONE)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
-EVENTS = {NUDGE: "Stop", CLAIM: "Stop", T3W: "SessionStart", DONE: "Stop"}
-TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15}
+SCRIPTS = (NUDGE, CLAIM, T3W, DONE, ANTIROT)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
+EVENTS = {NUDGE: "Stop", CLAIM: "Stop", T3W: "SessionStart", DONE: "Stop", ANTIROT: "PreCompact"}
+TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15, ANTIROT: 10}
 MARKS = {script: f"# OmniKit：{HOOK_NAMES[script]}（install.ps1 加入、uninstall.ps1 移除）" for script in SCRIPTS}
 MARK = MARKS[NUDGE]
 
 
 def command_line(script: str):
-    return re.compile(r"^command\s*=.*" + re.escape(script) + r".*$", re.M)
+    return re.compile(r"^command\s*=.*" + re.escape(script) + r".*$", re.MULTILINE)
 
 
 COMMAND_LINE = command_line(NUDGE)
@@ -261,6 +262,12 @@ def selftest() -> int:
     assert MARKS[DONE] in four and add(four, done, DONE) is None and len(stop_groups(tomllib.loads(four))) == 3
     assert [h["timeout"] for g in stop_groups(tomllib.loads(four)) for h in g["hooks"] if DONE in h["command"]] == [15]
     assert remove(four, DONE) == three and remove(remove(remove(remove(four, DONE)), CLAIM), T3W) == base
+    # PreCompact 的防壓縮失真錨點落盤：獨立 [[hooks.PreCompact]]、timeout 10，分開加與移除
+    antirot = cmd.replace(NUDGE, ANTIROT)
+    five = add(four, antirot, ANTIROT)
+    assert "[[hooks.PreCompact]]" in five and MARKS[ANTIROT] in five and add(five, antirot, ANTIROT) is None
+    assert [h["timeout"] for g in event_groups(tomllib.loads(five), "PreCompact") for h in g["hooks"]] == [10]
+    assert remove(five, ANTIROT) == four
     # 防毒短暫鎖住 config.toml（FR-34）：等一下再試，寫進去的內容與換行照原本的
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.toml"
