@@ -1,6 +1,6 @@
 ---
 name: omnikit-mem
-description: 跨對話與跨模型結構化記憶管理純手動斜線技能（/omnikit-mem）。寫入帶 why 與 revisit_when 的雙時序定案、翻案取代、雙語 bigram FTS5 召回、索引層遺忘與 NOW.md 受管區重繪。日常對話透過 SessionStart 凍結熱頭自動銜接，僅於手動呼叫時啟用，零常駐描述預算消耗。
+description: 跨對話記憶：查、寫、撤回專案定案（開新對話會自動帶入，平常不用手動）。
 argument-hint: "[recall <詞> | decide | retract <id> | rebuild | lint | doctor]"
 disable-model-invocation: true
 ---

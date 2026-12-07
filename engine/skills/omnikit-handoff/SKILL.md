@@ -1,6 +1,6 @@
 ---
 name: omnikit-handoff
-description: 純手動斜線技能（/omnikit-handoff、$omnikit-handoff、/ok 交接）：把做到一半的工作交給新對話、照交接檔接手，並維護專案狀態板 NOW.md 與 CI 確定性打勾。零開局常駐描述開銷。Manual slash skill for conversation handoff and NOW.md status board management.
+description: 交接：把做到一半的工作交給新對話或照交接檔接手，並更新狀態板 NOW.md。
 disable-model-invocation: true
 ---
 

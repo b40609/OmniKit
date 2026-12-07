@@ -15,7 +15,7 @@
    所有連結與路徑指向該乾淨副本（--dev 改指開發 repo，--no-dev 切回乾淨副本）。
 4. 規則：交由 profiles.py（Claude @import 附帶內金絲雀行並依 dev_link 選來源；Codex 受管區塊 <= 32 KiB；
    Antigravity 拆 ~/.gemini/AGENTS.md 共用與 GEMINI.md 個人，單檔 <= 24,000 bytes，絕不碰 T3 實例副本）。
-5. Skills（擁有權依 omnikit-*、ok 與 6 個退役 ok-* 別名清單）：
+5. Skills（擁有權依 omnikit-*、STANDALONE_OMNIKIT_SKILLS（ok、omnikit、ambitious）與 6 個退役 ok-* 別名清單）：
    - Claude Code（~/.claude 與明確列舉的 claude_homes）：Directory Junction，並無帳本鏡像 ~/.claude 使用者自裝 skill
    - Codex（~/.codex/skills 與明確列舉的 codex_homes/skills，S2 實測確認）：Directory Junction
    - Antigravity：於 ~/.gemini/config/skills.json 參照 POSIX 路徑 "/C:/..."（S3 實測確認，T3 自動同步至全實例）
@@ -88,7 +88,8 @@ RETIRED_OK_ALIASES = frozenset({
 })
 
 
-STANDALONE_OMNIKIT_SKILLS = frozenset({"ok", "ambitious"})
+# 不帶 omnikit- 前綴、但屬於 OmniKit 的 skill：ok 與 omnikit 是同一個總選單的兩個入口（omnikit 轉發到 ok），ambitious 是破局入口
+STANDALONE_OMNIKIT_SKILLS = frozenset({"ok", "omnikit", "ambitious"})
 
 
 def is_omnikit_skill(name: str) -> bool:

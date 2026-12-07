@@ -56,11 +56,22 @@ powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
 
 ## 裝好之後
 
-安裝完成會自動開啟本機控制面板（隨時可在對話打 `/ok 面板` 或執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 叫出來，預設按需啟動不常駐吃資源），並在對話裡提供 `/ok` 總入口：
+**只要記這 4 個**（Codex 把 `/` 換成 `$`）：
+
+| 你想做的 | 在對話輸入 |
+|---|---|
+| 不知道用哪個、看全部功能 | `/omnikit`（簡寫 `/ok`，兩個一樣） |
+| 卡關或大題目，想做到業界頂尖 | `/ambitious <題目>`（`/ambitious audit` 替專案體檢、`/ambitious sweep <目錄>` 瘦身） |
+| 做完了，先真機驗收再說完工 | `/ok 驗收` |
+| 對話太長要換新對話，或接手別人的進度 | `/ok 交接` |
+
+其他都在背景自動跑，不用打指令：安全底線、擋讀 `.env` 與 `--no-verify` 的護欄、完工宣稱檢查、開新對話提醒、跨對話記憶，以及你說「驗收」「調研」「派子任務」等話時自動觸發的 6 個 skill。
+
+安裝完成會自動開啟本機控制面板（隨時可在對話打 `/ok 面板` 或執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 叫出來，預設按需啟動不常駐吃資源），並在對話裡提供 `/omnikit`（簡寫 `/ok`）總入口：
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/session-dark.svg">
-  <img alt="示意：輸入 /ok 呼叫面板、防假完工驗收、交接、調研、分派、設定、清點；要 agent 讀 .env 或跳過驗證時，OmniKit 護欄直接擋下。" src=".github/assets/session-light.svg">
+  <img alt="示意：輸入 /omnikit（簡寫 /ok）列出驗收、交接、破局、體檢、面板等常用功能；要 agent 讀 .env 或跳過驗證時，OmniKit 護欄直接擋下。" src=".github/assets/session-light.svg">
 </picture>
 
 ## 功能
@@ -121,7 +132,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
 | 文件 | 內容 |
 |---|---|
 | [安裝說明](docs/install.md) | 直接安裝、fork 自己維護、只裝預設 plugin、安裝會改動哪些地方、標準安裝與開發模式（`-Dev`）、移除 |
-| [使用指南](docs/usage.md) | 確認接上了、安裝前後差在哪、建立 profile、`/ok` 與簡短指令、評估新工具、診斷 |
+| [使用指南](docs/usage.md) | 真人只要記的 4 個入口、確認接上了、安裝前後差在哪、建立 profile、`/omnikit`（`/ok`）總入口、評估新工具、診斷 |
 | [子任務分派](docs/dispatch.md) | 每一級用什麼模型、設定自己的帳號、選配模型 Fable 5.2、委派紀錄 |
 | [運作方式](docs/architecture.md) | 設計原則、資料怎麼流、無帳本對帳、互動架構地圖、目錄結構 |
 | [維護名冊](docs/maintainer.md) | 槽位看板、新增一種業務、改名冊、更新門面圖、跟上原作者的更新 |

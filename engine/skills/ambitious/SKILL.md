@@ -1,19 +1,35 @@
 ---
 name: ambitious
-description: 深度破局與本質瘦身斜線技能（加深不加廣）。僅在使用者明確輸入 /ambitious 或 $ambitious（或 /ambitious sweep）時啟動：強制先查本機原件、狀態庫已內化文件與 OmniKeep 活卡＋內化帳本，拔高 Day-1 視角抓隱藏假設，並列直球、砍半減法與 Move 37 三走法（各附 Campbell 反證死因與 5 分鐘驗證），鎖死鐵律不變量與外部客觀裁判後由使用者選號轉規格或開工。日常機械小改不觸發。
-argument-hint: "[問題或任務 | sweep <目錄或模組>]"
+description: 卡關或大題目用：拉高視角、挖深證據，列三條路等你選；sweep 瘦身、audit 四維體檢。
+argument-hint: "[問題或任務 | sweep <目錄或模組> | audit [範圍]]"
 disable-model-invocation: true
 ---
 
-# 深度破局與本質降熵（/ambitious v2）
+# 深度破局、瘦身與體檢（/ambitious v3）
 
-使用者輸入 `/ambitious`（Claude Code、Antigravity）或 `$ambitious`（Codex），參數為：`$ARGUMENTS`。
+使用者輸入 `/ambitious`（Claude Code、Antigravity）或 `$ambitious`（Codex），參數為：`$ARGUMENTS`。也可從 `/ok`（或 `/omnikit`）的「破局」「體檢」「瘦身」進來。
 
-核心鐵律：**加深不加廣（Deeper, not bigger）**。嚴禁替問題偷塞無關的新功能、花俏支線或過度抽象；「深度」代表使用更原始的一手證據、更高槓桿的結構設計、砍掉多餘元件，以及獨立於主觀感覺之外的外部客觀驗證。
+## 核心原則：挖深做精，不堆肥（Deeper, not bigger）
+
+出處：Felix Rieseberg〈How to be more ambitious: A tutorial for humans with models〉（2026-10-13，<https://felixrieseberg.com/how-to-be-more-ambitious-a-tutorial-for-humans-with-models/>），提示開頭是「I want a deeper version of this task, not a bigger one.」，並要求「Do *not* ask the model to judge itself」。
+
+- **不堆肥**：不擴大範圍、不替問題偷塞無關的新功能、花俏支線或過度抽象。原文沒有定義 bigger，這裡解讀為「範圍膨脹」。
+- **不是不要廣度**：跨領域借鏡（Range）是原文四種野心之一，本技能照用；要擋的是功能與範圍的膨脹，不是知識來源的廣度。
+- **挖深做精**：用更原始的一手證據、更高槓桿的結構、砍掉多餘元件，並由模型以外的確定性檢查判定對錯。
+
+原文的四種野心（定義照原文意譯）與本技能的對應：
+
+| Felix 四維度 | 原文定義 | 本技能在哪裡做 |
+|---|---|---|
+| Speed 速度 | 同樣的工作花更少時間 | 走法 1 直球、模式 B 瘦身（砍掉拖慢人的重複層） |
+| Altitude 高度 | 往上一層抽象，看結果而非單一任務 | Step 1 真正目標與 Day-1 視角 |
+| Depth 深度 | 用該領域頂尖專家的方式看待任務 | Step 0 一手原件、Step 3 外部客觀裁判 |
+| Range 廣度 | 借用多個領域，而不只表面上需要的那個 | 走法 3 的跨領域機制移植（`references/axes-and-spec.md` 第 5 軸） |
 
 ## 模式路由
 
-- 若參數第一個詞為 `sweep`（例如 `/ambitious sweep engine/scripts`）：直接跳至下方 **「模式 B：本質遍歷降熵大掃除（Sweep）」**。
+- 參數第一個詞是 `sweep`（例如 `/ambitious sweep engine/scripts`）：跳到 **「模式 B：本質遍歷降熵大掃除（Sweep）」**。
+- 參數第一個詞是 `audit`（例如 `/ambitious audit`、`/ambitious audit engine/cockpit`）：跳到 **「模式 C：四維度嚴格體檢（Audit）」**；沒給範圍就體檢目前專案整個 repo。
 - 其他情況（若無參數則取本對話使用者最近一項需求；若無需求則用 1 句話請使用者提供題目並停下）：執行 **「模式 A：五步深度破局」**。
 
 ---
@@ -25,7 +41,7 @@ disable-model-invocation: true
 - **若是**：直說真正問題與為何直球解最優，補上 **1 條防止同類問題復發的確定性自動檢查**（Lint／AST／回歸測試），直接推薦直球解並停下確認，**嚴禁硬湊虛假的 Move 37**。
 - **若否**（涉及架構設計、跨模組收斂、效能／額度瓶頸、反覆復發的系統痛點）：依序執行下列 5 步。
 
-### Step 0：本機原件、狀態庫內化文件與 OmniKeep 雙源查證（禁止憑空發想）
+### Step 0：本機原件、狀態庫內化文件與 OmniKeep 雙源查證（Depth：禁止憑空發想）
 動腦發想前，**必須先執行確定性前置查證腳本**（路徑相對於本技能目錄）：
 
 ```bash
@@ -38,7 +54,7 @@ uv run scripts/prep.py context "<題目核心關鍵詞>" --project .
 1. **已直讀之本機一手原件與已內化規格／報告**（附檔案連結與行號）；
 2. **命中之 OmniKeep 情報、`[dismissed]` 已淘汰反證與 `NOW.md`「定了不做」紅線**（未滿足改判條件或無新反轉證據前，嚴禁重提已否決或已淘汰方案）。
 
-### Step 1：拔高高度 ＋ Day-1 視角 ＋ 揪出隱藏假設
+### Step 1：拔高高度 ＋ Day-1 視角 ＋ 揪出隱藏假設（Altitude）
 用不超過 10 行精準點出：
 1. **問題背後的真正目標（Goal beyond the goal）**：這項工作完成後，真正要把人類從哪個重複決策或人工巡檢迴圈移出來？該領域頂尖專家在動手前會主動多做哪 2 件使用者沒明說的事？
 2. **隱藏的自我設限假設（2–3 條）**：目前問法暗藏了哪些沒說出口的預設限制（時機、狀態歸屬、載體、信任邊界）？並點名 **3 個禁入 Move 37 的高先驗罐頭答案**。
@@ -49,7 +65,7 @@ uv run scripts/prep.py context "<題目核心關鍵詞>" --project .
 
 - **走法 1｜專家直球強化（The Direct Move）**：在現行架構下，把邊界、錯誤處理與確定性驗證補到頂尖水準的最乾淨做法。
 - **走法 2｜上游消除／砍 50% 激進減法（Radical Subtraction）**：改哪個上游條件能讓這個問題直接不必存在？或如何刪除 50%+ 的元件、中間層、重複邏輯或常駐消耗，卻維持 100% 既有有效行為？
-- **走法 3｜Move 37（低先驗、高槓桿跨界逆轉）**：沿 `references/axes-and-spec.md` 五大正交結構軸各想 1 個候選、用三道淘汰法則砍掉平庸項後存活的唯一奇兵（對老手而言出人意料，但一講完機制立刻站得住腳）。
+- **走法 3｜Move 37（低先驗、高槓桿跨界逆轉，Range）**：沿 `references/axes-and-spec.md` 五大正交結構軸各想 1 個候選、用三道淘汰法則砍掉平庸項後存活的唯一奇兵（對老手而言出人意料，但一講完機制立刻站得住腳）。
 
 **每條走法必須固定包含這 4 行（禁止空泛形容詞）**：
 - **核心機制**：點名真實要改／要刪的檔案、資料結構或契約。
@@ -57,7 +73,7 @@ uv run scripts/prep.py context "<題目核心關鍵詞>" --project .
 - **Campbell 最強反證死因**：若上線後失敗，最真實的頭號死因是什麼？
 - **5 分鐘最便宜驗證（Spike）**：開工前用哪一個具體指令或微型實驗即可當場證偽？
 
-### Step 3：鎖死「鐵律不變量 ＋ 外部客觀裁判 ＋ 誠實物理地板」
+### Step 3：鎖死「鐵律不變量 ＋ 外部客觀裁判 ＋ 誠實物理地板」（Depth：不讓模型自評）
 1. **鐵律不變量（Hard Invariant ＆ 考卷保護）**：明列哪條業務保證與哪些既有 `tests/` 考卷斷言絕不可刪減或放寬。
 2. **外部客觀裁判（External Check）**：除使用者與模型的主觀感覺之外，哪一條確定性指令、基準數字或差分比對結果算過關（明寫 Pass 與 Fail 數值標準）？
 3. **誠實物理地板（Honest Floor）**：若推進途中撞上作業系統、第三方平台或演算法硬極限，必須附上什麼實測痕跡（Traces over talk）證明真實天花板並停損回報，嚴禁捏造數據或偷改考卷湊數。
@@ -69,7 +85,7 @@ uv run scripts/prep.py context "<題目核心關鍵詞>" --project .
 
 ---
 
-## 模式 B：本質遍歷降熵大掃除（`/ambitious sweep`）
+## 模式 B：本質遍歷降熵大掃除（`/ambitious sweep`，Speed）
 
 當專案被多輪迭代堆出重複抽象、雙頭狀態或死碼時使用：
 
@@ -79,11 +95,28 @@ uv run scripts/prep.py context "<題目核心關鍵詞>" --project .
 4. **先遷後拆、糾正轉自動檢查**：每一步必須先將所有呼叫方完整遷移至唯一標準實現，再物理刪除舊實現（嚴禁只建新介面卻留舊橋並存）；凡能用 AST／Lint／契約測試擋下的規範，一律寫成自動檢查，不往規則檔加字。
 5. **量化驗收**：完成後輸出 `git diff --stat` 前後行數淨減對比、全套測試全綠輸出與 `uv run engine/scripts/wiring_audit.py --check-tests` 考卷零竄改證明。
 
+---
+
+## 模式 C：四維度嚴格體檢（`/ambitious audit [範圍]`，純唯讀）
+
+替整個專案（或指定的目錄、模組）照 Felix 四維度做一次嚴格體檢，產出可驗證的問題清單，**不改任何業務碼**。逐維度的檢查題目與報告範本在 `references/audit.md`，開始前先讀它。
+
+硬規則（任何一條做不到就停下回報，不可降級交差）：
+1. **純唯讀**：唯一允許寫入的是體檢報告檔（預設 `~/.omnikit/status/<專案>/reports/<YYYY-MM-DD>-audit-<範圍>.md`；沒有狀態庫就只在對話回覆）。要跑會執行專案程式的指令（測試、lint、建置），一律包在 `fs_guard run` 裡、允許清單只放報告檔；出現允許清單外的變動就停下回報，不可宣稱唯讀。
+2. **一手證據**：每條發現都要附 `file:line`（或「指令＋實際輸出摘錄」）；拿不出證據的只能列在「待查」，不算發現。
+3. **P0／P1／P2 分級**：P0＝現在就會讓人拿到錯的結果、資料遺失、機密外洩或假綠燈；P1＝反覆發生的人工負擔或高機率復發的系統弱點；P2＝改善機會，不修也不會出錯。
+4. **外部可執行證偽判準**：每條發現附一條任何人都能跑的指令或可觀察結果，並寫明 Pass 與 Fail 標準；不可只寫「看起來」「感覺」。
+5. **禁止自評**：不寫「整體品質良好」「8/10 分」這類模型自評；每個結論都要能從指令輸出或 `file:line` 推出。
+6. **不堆肥**：建議只能讓現有的東西更深、更準或更少；凡是新增功能或擴大範圍的建議，另標「範圍擴張」，預設不推薦。
+
+收尾：列出 P0／P1／P2 表、四維度各一句有證據的結論、建議先做的 1–3 件，然後**停下等使用者選號**（選了才轉模式 A 破局或模式 B 瘦身，或寫成 `references/axes-and-spec.md` 的鎖定規格）。
+
 ## 驗證確認
 
-每次透過本技能產出規格或執行 Sweep 後，收尾前必須確認：
+每次透過本技能產出規格、執行 Sweep 或體檢後，收尾前必須確認：
 - 已附 Step 0 實際執行 `prep.py context` 的查證輸出與一手原件 `file:line` 證據；
-- 若有修改程式碼，已執行專案測試套件與 `uv run engine/scripts/wiring_audit.py --check-tests` 確認 0 失敗、0 考卷退化。
+- 若有修改程式碼，已執行專案測試套件與 `uv run engine/scripts/wiring_audit.py --check-tests` 確認 0 失敗、0 考卷退化；
+- 體檢模式已附 `fs_guard run` 的輸出，證明報告檔以外 0 變動。
 
 ## 錯誤恢復
 
@@ -92,4 +125,5 @@ uv run scripts/prep.py context "<題目核心關鍵詞>" --project .
 | `uv` 不在目前 shell 的 PATH | Windows 改用 `"%LOCALAPPDATA%\Programs\uv\uv.exe" run scripts/prep.py ...`，或直接用 `python` 執行（`prep.py` 僅用標準庫） |
 | `omnikeep.db` 已清零或未安裝 OmniKeep | `prep.py` 自動查同目錄 `internalized_ledger.jsonl` 與 `~/.omnikit/status/<專案>/` 已內化文件；兩者皆無時回報 `false` 並直接以本機原件繼續 |
 | `omnikeep.db` 被其他程序短暫鎖住 | `prep.py` 使用 `?mode=ro` 唯讀連線；若遇鎖定錯誤則記錄原因並以 `internalized_ledger.jsonl` 與本機原件繼續 |
-| 目標目錄不在 Git 倉庫內 | Sweep 模式先提醒使用者無 Git 差異保護，改先備份目標資料夾並取得確認後再執行修改 |
+| 目標目錄不在 Git 倉庫內 | Sweep 模式先提醒使用者無 Git 差異保護，改先備份目標資料夾並取得確認後再執行修改；體檢模式照常唯讀，但 `fs_guard run` 的監看根目錄改成目標資料夾本身 |
+| 體檢時找不到 `fs_guard.py`（不在 OmniKit repo 內） | 改用 `uv run ~/.omnikit/current/engine/scripts/fs_guard.py run ...`；仍找不到就不跑任何會執行專案程式的指令，只做靜態閱讀，並在報告寫明「未跑動態檢查」 |
