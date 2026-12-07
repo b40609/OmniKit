@@ -392,29 +392,23 @@ def expected_skills(root: Path, data: Path, state: Path) -> tuple[list[str], set
     return wanted, skipped
 
 
-def _is_managed_skill_link(item: Path, src_root: Path) -> bool:
-    """驗證目錄連結的目標確實歸屬 OmniKit（目前 src_root、或任一 OmniKit 倉庫／.omnikit/current 下的 engine/skills），
-    避免誤刪或覆蓋使用者自行安裝的同名第三方 skill 連結。"""
+def _is_managed_skill_link(item: Path, src_root: Path, managed_roots: tuple[Path, ...] = ()) -> bool:
+    """嚴格驗證目錄連結的目標位於已知受管技能來源目錄（src_root 或呼叫端明確傳入之 managed_roots）內；
+    絕不憑路徑尾碼或檔案存在猜測歸屬，避免誤刪或覆蓋使用者自裝的同名第三方 skill 連結。"""
     tgt = link_target(item)
     if tgt is None:
         return False
-    if is_inside_dir(tgt, src_root):
-        return True
-    try:
-        resolved = tgt.resolve()
-    except OSError:
-        resolved = tgt
-    parts_low = [p.lower() for p in resolved.parts]
-    if len(parts_low) >= 4 and parts_low[-2] == "skills" and parts_low[-3] == "engine":
-        repo_root = resolved.parents[2]
-        if (repo_root / "data" / "rules" / "baseline.md").is_file():
-            return True
-        if len(parts_low) >= 5 and parts_low[-4] == "current" and parts_low[-5] == ".omnikit":
-            return True
-    return False
+    return any(is_inside_dir(tgt, root) for root in (src_root, *managed_roots))
 
 
-def sync_dir_junctions(skills_dir: Path, src_root: Path, wanted: list[str], check_only: bool = False) -> list[str]:
+def sync_dir_junctions(
+    skills_dir: Path,
+    src_root: Path,
+    wanted: list[str],
+    check_only: bool = False,
+    *,
+    managed_roots: tuple[Path, ...] = (),
+) -> list[str]:
     """在 Claude 或 Codex 的 skills 目錄對帳 omnikit-*、ok、omnikit、ambitious 與已退役 ok-* 別名的 Directory Junctions。"""
     diffs = []
     wanted_set = set(wanted)
@@ -425,7 +419,7 @@ def sync_dir_junctions(skills_dir: Path, src_root: Path, wanted: list[str], chec
                 continue
             if nm not in wanted_set:
                 if is_link(item):
-                    if nm not in RETIRED_OK_ALIASES and not _is_managed_skill_link(item, src_root):
+                    if nm not in RETIRED_OK_ALIASES and not _is_managed_skill_link(item, src_root, managed_roots):
                         continue
                     diffs.append(f"移除多餘 skill：{item}")
                     if not check_only:
@@ -439,7 +433,7 @@ def sync_dir_junctions(skills_dir: Path, src_root: Path, wanted: list[str], chec
         dest = skills_dir / nm
         if is_link(dest) and same_path(link_target(dest), src):
             continue
-        if is_link(dest) and not _is_managed_skill_link(dest, src_root):
+        if is_link(dest) and not _is_managed_skill_link(dest, src_root, managed_roots):
             diffs.append(f"略過非 OmniKit 的同名連結：{dest}")
             continue
         diffs.append(f"連結 skill：{dest} -> {src}")
@@ -1691,17 +1685,18 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     if do_skills:
         wanted_skills, skipped = expected_skills(target_root, real_repo / "data", env.state)
         src_skills = target_root / "engine" / "skills"
+        managed_skill_roots = (env.state / "current" / "engine" / "skills", real_repo / "engine" / "skills")
         if "claude-code" in agents:
             for d in claude_dirs:
-                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only))
+                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
             diffs.extend(sync_user_claude_skills(env.home, claude_dirs, real_repo, env.state, check_only=check_only))
         if "codex" in agents:
             for d in codex_dirs:
-                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only))
+                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
             # 清理舊版留在 ~/.agents/skills 的 OmniKit 複製品或連結
             old_agents_skills = env.home / ".agents" / "skills"
             if old_agents_skills.is_dir():
-                diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only))
+                diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only, managed_roots=managed_skill_roots))
         if "antigravity" in agents:
             diffs.extend(sync_antigravity_skills(env, src_skills, skipped, check_only=check_only))
 

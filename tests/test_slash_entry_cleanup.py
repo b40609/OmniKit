@@ -195,9 +195,20 @@ def test_prune_empty_skill_dirs_refuses_linked_skills_root(tmp_path: Path):
     assert done == [] and failed == []
     assert empty.is_dir()
 
+    # PR #63 R2 P1-1 回歸：上層 engine 目錄本身是 junction 時同樣絕不穿入外部目錄清理
+    ext_empty = tmp_path / "external" / "skills" / "empty"
+    ext_empty.mkdir(parents=True)
+    linked_engine = tmp_path / "repo" / "engine"
+    linked_engine.parent.mkdir(parents=True, exist_ok=True)
+    sync.make_dir_link(tmp_path / "external", linked_engine)
+    assert validate.skill_dir_residue(linked_engine / "skills") == ([], [])
+    done2, failed2 = doctor.prune_empty_skill_dirs(linked_engine / "skills")
+    assert done2 == [] and failed2 == []
+    assert ext_empty.is_dir()
+
 
 def test_sync_dir_junctions_preserves_unmanaged_third_party_omnikit_link(tmp_path: Path):
-    """PR #63 R1 P1-2 回歸：使用者自裝的同名第三方 omnikit 連結，絕不被舊版清理或同步覆蓋移除。"""
+    """PR #63 R1/R2 P1-2 回歸：使用者自裝的同名第三方 omnikit 連結（含尾碼偽裝成 .omnikit/current/engine/skills），絕不被舊版清理或同步覆蓋移除。"""
     third_party = tmp_path / "third-party"
     third_party.mkdir()
     (third_party / "SKILL.md").write_text("# Third-party\n", encoding="utf-8")
@@ -217,6 +228,24 @@ def test_sync_dir_junctions_preserves_unmanaged_third_party_omnikit_link(tmp_pat
     diffs_install = sync.sync_dir_junctions(legacy, src, ["omnikit"])
     assert any("略過非 OmniKit" in d for d in diffs_install)
     assert sync.is_link(entry) and sync.same_path(sync.link_target(entry), third_party)
+
+    # R2 尾碼偽裝第三方目標：即使路徑結尾為 .omnikit/current/engine/skills/omnikit 且含 data/rules/baseline.md，只要不在明確受管根目錄內一律保留
+    spoof = tmp_path / "vendor" / ".omnikit" / "current" / "engine" / "skills" / "omnikit"
+    spoof.mkdir(parents=True)
+    (spoof / "SKILL.md").write_text("# Vendor\n", encoding="utf-8")
+    (tmp_path / "vendor" / ".omnikit" / "current" / "data" / "rules").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "vendor" / ".omnikit" / "current" / "data" / "rules" / "baseline.md").write_text("# fake\n", encoding="utf-8")
+    legacy2 = tmp_path / "legacy2"
+    active2 = tmp_path / "active2"
+    legacy2.mkdir()
+    active2.mkdir()
+    sync.make_dir_link(spoof, legacy2 / "omnikit")
+    sync.make_dir_link(spoof, active2 / "omnikit")
+    assert sync.sync_dir_junctions(legacy2, src, []) == []
+    assert sync.is_link(legacy2 / "omnikit") and sync.same_path(sync.link_target(legacy2 / "omnikit"), spoof)
+    diffs_spoof = sync.sync_dir_junctions(active2, src, ["omnikit"])
+    assert any("略過非 OmniKit" in d for d in diffs_spoof)
+    assert sync.same_path(sync.link_target(active2 / "omnikit"), spoof)
 
 
 def test_cockpit_shortcuts_point_to_omnikit_menu_and_ambitious():

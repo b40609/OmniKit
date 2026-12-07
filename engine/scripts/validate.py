@@ -732,6 +732,11 @@ def _skill_dir_has_content(top: Path) -> bool:
     return False
 
 
+def _has_reparse_ancestor(path: Path) -> bool:
+    """檢查 path 本身或其任何上層祖先是否為 symlink／Windows junction，防止穿過上層連結誤判或誤刪外部目錄。"""
+    return any(_is_reparse_point(p) for p in (path, *path.parents))
+
+
 def skill_dir_residue(skills_root: Path | None) -> tuple[list[str], list[str]]:
     """engine/skills 底下沒有 SKILL.md 的子資料夾，分兩種回傳 (殘留空殼, 缺 SKILL.md 的半成品)：
     - 殘留空殼：整棵子樹沒有任何檔案（快取資料夾不算）。git 不追蹤空資料夾，退役 skill 的檔案被刪掉後，
@@ -739,7 +744,7 @@ def skill_dir_residue(skills_root: Path | None) -> tuple[list[str], list[str]]:
       不影響功能（sync 只連有 SKILL.md 的），但會讓人以為還有這些 skill，交給 doctor --prune-empty-skill-dirs 清。
     - 半成品：有其他檔案卻沒有 SKILL.md。sync 與三家 agent 都會靜默略過，等於這個 skill 沒裝，算硬錯誤 SKL-009。
     隱藏資料夾（. 開頭）與快取資料夾本身不算 skill，不列。"""
-    if skills_root is None or _is_reparse_point(skills_root) or not skills_root.is_dir():
+    if skills_root is None or _has_reparse_ancestor(skills_root) or not skills_root.is_dir():
         return [], []
     residue: list[str] = []
     broken: list[str] = []
