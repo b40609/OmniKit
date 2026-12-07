@@ -2552,10 +2552,30 @@ def collect_project(
     ready_settle_count = int(t3_info.get("ready_to_settle_count") or 0)
     dirty_count = int(git_info.get("dirty_count") or 0)
 
+    from . import previews
+
+    try:
+        raw_previews = (
+            previews.discover_project_previews(local_path, pid)
+            if local_available and local_path
+            else {"packs": [], "pending_count": 0, "total_count": 0}
+        )
+        previews_pub = previews.public_preview_summary(raw_previews)
+    except Exception as exc:  # noqa: BLE001  單一專案預覽掃描失敗絕不可拖垮整個總覽
+        sys.stderr.write(f"[cockpit] 預覽包掃描失敗（{pid}）：{sanitize(exc)}\n")
+        previews_pub = {"packs": [], "pending_count": 0, "total_count": 0}
+
     # 球權分流判定（R1-2：不滿意待改只影響 health＝refining，不再把專案推進「卡在你身上」）
     block_reasons: list[str] = []
     if decisions:
         block_reasons.append(f"{len(decisions)} 件等你決定")
+    if previews_pub["pending_count"] > 0:
+        first_title = next(
+            (pk["title"] for pk in previews_pub["packs"] if pk.get("status") == "pending"),
+            "",
+        )
+        suffix = f"：{sanitize(first_title, 48)}" if first_title else ""
+        block_reasons.append(f"{previews_pub['pending_count']} 組樣品待挑選{suffix}")
     if next_owner == "user":
         block_reasons.append("下一步卡在你身上")
     if waiting_count > 0:
@@ -2650,6 +2670,7 @@ def collect_project(
                       "title": main_thread.get("title") if main_thread else ""} if main_tid else None),
         "runtime": runtime_project,
         "runtime_counts": runtime_counts,
+        "previews": previews_pub,
     }
 
 
@@ -3297,6 +3318,7 @@ def collect_overview(
     overloaded_total = 0
     settle_total = 0
     open_critiques_total = 0
+    pending_previews_total = 0
     for p in projects:
         counts[p["lane"]] += 1
         if p["stale"]:
@@ -3304,6 +3326,7 @@ def collect_overview(
         overloaded_total += int(p["t3"].get("overloaded_count") or 0)
         settle_total += int(p["t3"].get("ready_to_settle_count") or 0)
         open_critiques_total += p["open_critiques_count"]
+        pending_previews_total += int((p.get("previews") or {}).get("pending_count") or 0)
     runtime_total = {k: sum(p["runtime_counts"][k] for p in projects) for k in ("services", "ok", "warn", "bad", "idle")}
 
     b2_section = collect_b2_section(
@@ -3348,6 +3371,7 @@ def collect_overview(
             "runtime_services": runtime_total["services"],
             "runtime_bad": runtime_total["bad"],
             "runtime_warn": runtime_total["warn"],
+            "pending_previews": pending_previews_total,
         },
         "runtime": {k: v for k, v in runtime.items() if k != "projects"} if isinstance(runtime, dict) else None,
         "projects": projects,
