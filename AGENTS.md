@@ -46,7 +46,7 @@ uv run --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -
    - `engine/skills/ambitious/scripts/prep.py`（同時檢索 `omnikeep.db` 活卡、`internalized_ledger.jsonl` 已消化／已淘汰帳本與 `<status>/<專案>/{decisions,specs,reports}`）。
 6. **分級調研與競品巡檢**：`engine/skills/omnikit-research/scripts/sweep.py`、`engine/scripts/competitor_watch.py`。
 7. **工具評測、決定帳與自進化**：`engine/scripts/dispositions.py`、`engine/scripts/routing_compiler.py`、`engine/skills/omnikit-eval/`。
-8. **對話生命週期與戰情快照**：`engine/scripts/kit.py`（`~/.omnikit/kit.yaml` 排他鎖寫入與 `kit.py next`）、`engine/cockpit/collector.py` 與 `engine/cockpit/threads_gov.py`（單一計算源產出 `snapshot.json` 與主線 sidecar 保護）。
+8. **對話生命週期與戰情快照**：`engine/scripts/kit.py`（`~/.omnikit/kit.yaml` 排他鎖寫入與 `kit.py next`）、`engine/cockpit/collector.py` 與 `engine/cockpit/threads_gov.py`（單一計算源產出 `snapshot.json` 與主線 sidecar 保護）、`engine/cockpit/previews.py`（單埠 `:3780` 沙盒預覽畫廊與 `scripts/cockpit.py preview` CLI 閉環）。
 9. **前端工程底線與真機驗收**：`engine/skills/omnikit-mobile-web/`、`engine/skills/omnikit-verify/`、`engine/scripts/cleanroom_e2e.py`（Chromium + WebKit 雙視口 0 錯誤門檻）。
 10. **內建按需與純手動斜線技能**：`engine/skills/`（設 `disable-model-invocation: true` 之純手動技能如 `ok`、`ambitious`，須同步配置 `agents/openai.yaml` 的 `allow_implicit_invocation: false` 以維持三家 0 常駐描述開銷）。
 
