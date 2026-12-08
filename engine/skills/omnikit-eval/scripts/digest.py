@@ -51,12 +51,11 @@ def ledger_sections(tools, today):
     return lines
 
 
-def funnel_section(root, today):
+def funnel_section(funnel, today):
     """維護者週報的評估漏斗：第 0 層淘汰與要勾選的候選、第 1 層建議排實測的、值得實測的外部證據。
-    還沒跑過 batch0.py 就略過整段。"""
+    funnel 是 data/funnel 資料夾（設了 OMNIKIT_LAB 就是 lab 的）；還沒跑過 batch0.py 就略過整段。"""
     import json
 
-    funnel = root / "data" / "funnel"
     path = funnel / "layer0.json"
     if not path.exists():
         return []
@@ -83,9 +82,19 @@ def funnel_section(root, today):
     todo = funnel / "layer2-todo.md"
     if todo.exists():
         items = [line[6:].strip() for line in todo.read_text(encoding="utf-8").splitlines() if line.startswith("- [ ] ")]
-        lines.append(f"- 第 2 層待測清單（data/funnel/layer2-todo.md）：{len(items)} 項")
+        lines.append(f"- 第 2 層待測清單（{'omnikit-lab 的 ' if _omnikit.LAB else ''}data/funnel/layer2-todo.md）：{len(items)} 項")
         lines += [f"  - {item}" for item in items]
     return lines
+
+
+def lab_section(tools):
+    """待評草稿在 omnikit-lab（2026-12-08 定案 Q4）：設了 OMNIKIT_LAB 才把 lab 的卡併進上面各段，這裡只交代來源。"""
+    from_lab = sum(1 for t in tools if t.get("lab"))
+    if _omnikit.LAB:
+        return ["", "## 待評草稿（omnikit-lab）", "", f"- 讀 {_omnikit.LAB}：{from_lab} 張併進上面各段（公開名冊不收 pending 卡）"]
+    hint = ("- 沒設 OMNIKIT_LAB：只看公開名冊。待評草稿、評估漏斗與歷史評測產物在私有庫 omnikit-lab，"
+            "設 OMNIKIT_LAB=<lab 根目錄> 再跑一次就會一起列出")
+    return ["", "## 待評草稿（omnikit-lab）", "", hint]
 
 
 def main():
@@ -141,7 +150,8 @@ def main():
         if pending:
             lines.append(f"- [ ] {slot['name']}（{slot['id']}）：{pending} 個待評估")
 
-    lines += funnel_section(_omnikit.ROOT, today)
+    lines += funnel_section(_omnikit.FUNNEL, today)
+    lines += lab_section(tools)
 
     _omnikit.utf8_stdout()
     print("\n".join(lines))

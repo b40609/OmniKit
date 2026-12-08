@@ -369,6 +369,23 @@ def check_review_markers(data: Path) -> list[str]:
     return errors
 
 
+def check_public_roster(data: Path) -> list[str]:
+    """公開名冊只收實測定案的工具卡（2026-12-08 定案 Q4）：status 是 pending 的待評草稿要放私有庫 omnikit-lab 的
+    data/tools/，自測完定案（default、trial、on_demand、assess、rejected、retired）才搬進來。治理檢查，執行期 check() 不擋。"""
+    if not (data / "tools").is_dir():
+        return []
+    errors = []
+    for p in sorted((data / "tools").glob("*.yaml")):
+        try:
+            doc = load_yaml(p)
+        except yaml.YAMLError:
+            continue
+        if isinstance(doc, dict) and doc.get("status") == "pending":
+            errors.append(f"{show(p)}: 公開名冊不收 pending 的待評草稿（Q4），請搬到 omnikit-lab 的 data/tools/，"
+                          "定案後再搬回（評估腳本設 OMNIKIT_LAB 就會讀 lab 的卡）")
+    return errors
+
+
 def check_baseline_eval_docs(data: Path) -> list[str]:
     """檢查工具卡的 baseline_eval.eval_doc 指向的評估文件真實存在（治理檢查，與執行期 check() 解耦以免臨時目錄缺 data/evals/ 誤殺）。"""
     if not (data / "tools").is_dir():
@@ -1115,6 +1132,7 @@ def check_governance(data: Path, skills_root: Path | None = None) -> list[str]:
     return (
         check_patches(data)
         + check_review_markers(data)
+        + check_public_roster(data)
         + check_baseline_eval_docs(data)
         + check_routing_priors(data)
         + check_budget(data, skills_root)[0]

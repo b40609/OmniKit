@@ -30,12 +30,11 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
-import yaml
-from jsonschema import Draft202012Validator
-
 import _omnikit
 import layer0
 import validate
+import yaml
+from jsonschema import Draft202012Validator
 
 SCHEMA_VERSION = "1.0"
 CLI_VERSION = "1.0.0"
@@ -330,7 +329,9 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
         )
 
     data_path = Path(data_dir) if data_dir else (_omnikit.ROOT / "data")
-    funnel_path = Path(funnel_dir) if funnel_dir else (data_path / "funnel")
+    # 沒指定資料目錄（正式回寫）時，漏斗與待評草稿走 omnikit-lab（設了 OMNIKIT_LAB 才有；Q4：公開名冊不收 pending 卡）
+    funnel_path = Path(funnel_dir) if funnel_dir else (data_path / "funnel" if data_dir else _omnikit.FUNNEL)
+    draft_tools = data_path / "tools" if data_dir else _omnikit.DRAFT_TOOLS
     today = today or date.today()
 
     errors, roster = validate.check(data_path, state=state_dir)
@@ -353,7 +354,13 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
     eval_id = str(payload.get("eval_id") or "").strip()
 
     card_path = data_path / "tools" / f"{tool_id}.yaml"
-    existing_card = validate.load_yaml(card_path) if card_path.is_file() else None
+    draft_path = draft_tools / f"{tool_id}.yaml"
+    if decision == "approve_l2" and not card_path.is_file():
+        # 待實測的新卡或 lab 裡已有的草稿：寫在 lab（沒設 lab 時就是公開名冊，validate.py 會擋，要搬去 lab）
+        card_path = draft_path
+    # 拍板 on_demand／reject 的卡如果還是 lab 草稿：沿用草稿的內容，定案卡寫進公開名冊（lab 那張由維護者刪）
+    source_path = card_path if card_path.is_file() else draft_path
+    existing_card = validate.load_yaml(source_path) if source_path.is_file() else None
     tool_name = (
         str(payload.get("tool_name") or "").strip()
         or (existing_card.get("name") if existing_card else "")
@@ -665,7 +672,7 @@ def main(argv=None):
 
     try:
         result = record_decision(payload, data_dir=args.data)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — CLI 一律回 JSON 給手機端，不讓例外中斷
         _log(f"未預期錯誤：{e}")
         result = _error_response(f"執行拍板回寫時發生錯誤：{e}")
 

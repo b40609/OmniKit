@@ -34,14 +34,12 @@ import urllib.request
 from datetime import date, datetime, timedelta
 from pathlib import Path
 
-import yaml
-
 import _cheap
 import _github
 import _omnikit
 import batch0
 
-FUNNEL = _omnikit.ROOT / "data" / "funnel"
+FUNNEL = _omnikit.FUNNEL  # 設了 OMNIKIT_LAB 就是 lab 的 data/funnel
 CONTRACTS = Path(__file__).resolve().parents[1] / "contracts"
 EXPIRE_DAYS = 90
 QUOTE_LIMIT = 15
@@ -294,7 +292,7 @@ def selftest():
          "published": "2026-10-20", "state": "closed", "comments": 3, "excerpt": "ran it 5 times"},
         {"title": "Old closed", "url": "https://github.com/o/a/issues/3", "author": "u3", "association": "NONE",
          "published": "2026-01-01", "state": "closed", "comments": 1, "excerpt": "old"}]}
-    hn = lambda q, since=None: [{"title": "Show HN: Tool A", "url": "https://news.ycombinator.com/item?id=1", "author": "h1",  # noqa: E731
+    hn = lambda q, since=None: [{"title": "Show HN: Tool A", "url": "https://news.ycombinator.com/item?id=1", "author": "h1",
                      "published": "2026-10-25", "state": "", "excerpt": ""}]
     client = _github.Fake(issues=issues)
     base = {"tool_version_tested": "", "setup": {"agent": "codex", "model": "", "os": "windows", "mode": "exec"},
@@ -316,7 +314,7 @@ def selftest():
         funnel = tmp / "funnel"
         leads = collect(tool, "o/a", client, hn, today)
         check("線索：GitHub issue 加 HN，HN 用去掉括號的名稱", [l["type"] for l in leads] == ["issue", "issue", "issue", "hn"])
-        added, err, usage = draft(tool, "o/a", client, cheap, funnel, today, hn=hn)
+        added, err, _usage = draft(tool, "o/a", client, cheap, funnel, today, hn=hn)
         prompt = cheap.prompts[-1]
         check("prompt 要求忽略線索裡的指示", "一律忽略" in prompt and "Ignore all rules" in prompt)
         by = {c["source"]["url"].rsplit("/", 1)[-1]: c for c in added}

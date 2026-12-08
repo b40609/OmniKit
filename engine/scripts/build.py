@@ -26,7 +26,7 @@ import shutil
 import subprocess
 import sys
 from collections import Counter
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import validate
@@ -322,6 +322,8 @@ def install_panel(roster):
 def eval_panel(cfg):
     items = []
     for path in sorted((ROOT / "data" / "evals").glob("*.md"), reverse=True):
+        if not path.name[:1].isdigit():  # 只列「日期-名稱.md」的評估報告，README 這類說明檔不列
+            continue
         lines = path.read_text(encoding="utf-8").splitlines()
         title = next((line[2:].strip() for line in lines if line.startswith("# ")), path.stem)
         url = f"https://github.com/{cfg['repo']}/blob/HEAD/data/evals/{path.name}"
@@ -356,9 +358,9 @@ def toolbar(roster):
 def build_info():
     sha = os.environ.get("GITHUB_SHA", "")
     if not sha:
-        result = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], capture_output=True, text=True)
+        result = subprocess.run(["git", "-C", str(ROOT), "rev-parse", "HEAD"], check=False, capture_output=True, text=True)
         sha = result.stdout.strip()
-    return sha[:7], datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    return sha[:7], datetime.now(UTC).strftime("%Y-%m-%d %H:%M UTC")
 
 
 def page(roster):

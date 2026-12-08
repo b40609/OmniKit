@@ -34,16 +34,15 @@ import sys
 import tempfile
 import urllib.parse
 import urllib.request
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-
-import yaml
 
 import _github
 import _omnikit
 import layer0
+import yaml
 
-FUNNEL = _omnikit.ROOT / "data" / "funnel"
+FUNNEL = _omnikit.FUNNEL  # 設了 OMNIKIT_LAB 就是 lab 的 data/funnel
 CONTRACTS = Path(__file__).resolve().parents[1] / "contracts"
 
 COOLING_DAYS = 14
@@ -139,9 +138,9 @@ def card_repo(tool):
         if isinstance(source, dict):
             urls += [source.get("url"), source.get("repo") and f"https://github.com/{source['repo']}"]
     for url in urls:
-        m = re.search(r"github\.com/([^/\s]+)/([^/\s#?]+)", url or "", re.I)
+        m = re.search(r"github\.com/([^/\s]+)/([^/\s#?]+)", url or "", re.IGNORECASE)
         if m:
-            name = m.group(2)[:-4] if m.group(2).endswith(".git") else m.group(2)
+            name = m.group(2).removesuffix(".git")
             return f"{m.group(1)}/{name}"
     return None
 
@@ -205,7 +204,7 @@ def classify(tool, options, hint):
     if not options:
         return "none_found", None, None
     targets = {norm(tool["id"]), norm(search_terms(tool)[0])} - {""}
-    name_of = lambda o: norm(o["repo"].split("/")[1])  # noqa: E731
+    name_of = lambda o: norm(o["repo"].split("/")[1])
     exact = [o for o in options if name_of(o) in targets]
     if hint:
         hinted = [o for o in exact if norm(o["repo"].split("/")[0]) == norm(hint)]
@@ -316,7 +315,7 @@ def fetch_meta(client, repos, today):
         for repo in repos:
             out[repo.lower()] = fetch_meta_rest(client, repo)
         return out
-    since = (datetime.combine(today, datetime.min.time(), timezone.utc) - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    since = (datetime.combine(today, datetime.min.time(), UTC) - timedelta(days=90)).strftime("%Y-%m-%dT%H:%M:%SZ")
     for i in range(0, len(repos), CHUNK):
         chunk = repos[i:i + CHUNK]
         parts = [f"r{j}: repository(owner: {json.dumps(r.split('/')[0])}, name: {json.dumps(r.split('/')[1])}) {{{REPO_FIELDS}}}"
@@ -383,17 +382,17 @@ def issue_health(nodes):
     waits = []
     for issue in issues:
         opener = (issue.get("author") or {}).get("login")
-        opened = datetime.fromisoformat(issue["createdAt"].replace("Z", "+00:00"))
+        opened = datetime.fromisoformat(issue["createdAt"])
         replies = [c for c in (issue.get("comments") or {}).get("nodes", [])
                    if not is_bot(c.get("author")) and c["author"].get("login") != opener]
         if replies:
             human += 1
-            first = min(datetime.fromisoformat(c["createdAt"].replace("Z", "+00:00")) for c in replies)
+            first = min(datetime.fromisoformat(c["createdAt"]) for c in replies)
             waits.append((first - opened).total_seconds() / 3600)
         if any(c.get("authorAssociation") in MAINTAINERS for c in replies):
             maint += 1
         if issue.get("closedAt"):
-            closed = datetime.fromisoformat(issue["closedAt"].replace("Z", "+00:00"))
+            closed = datetime.fromisoformat(issue["closedAt"])
             closed7 += (closed - opened) <= timedelta(days=7)
     n = len(issues)
     return {"sampled": n, "human_reply": round(human / n, 2), "maintainer_reply": round(maint / n, 2),
@@ -740,8 +739,8 @@ def selftest():
 
         doc = run(client, roster, today, funnel, npm=fake_npm)
         by = {t["id"]: t for t in doc["tools"]}
-        rules = lambda tid: {f["rule"] for f in by[tid]["fails"]}  # noqa: E731
-        flags = lambda tid: {f["flag"] for f in by[tid]["flags"]}  # noqa: E731
+        rules = lambda tid: {f["rule"] for f in by[tid]["fails"]}
+        flags = lambda tid: {f["flag"] for f in by[tid]["flags"]}
 
         check("封存：淘汰", by["archived"]["verdict"] == "fail" and rules("archived") == {"archived"})
         check("冷卻期：建立 4 天只標旗標", by["fresh"]["verdict"] == "flagged" and flags("fresh") == {"cooling"})
@@ -853,7 +852,7 @@ def main():
         print(f"接受 {len(done)} 個建議：{'、'.join(done) or '沒有'}；確認後跑 --apply 寫回卡片")
         return 0
     if args.apply:
-        done = apply_candidates(FUNNEL, _omnikit.ROOT / "data" / "tools")
+        done = apply_candidates(FUNNEL, _omnikit.DRAFT_TOOLS)
         print(f"寫回 {len(done)} 張卡片的 url：{'、'.join(done) or '沒有'}；接著跑 uv run engine/scripts/validate.py")
         return 0
     client = _github.Client()
