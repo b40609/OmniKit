@@ -441,9 +441,77 @@ def recheck_proposal_artifacts(prop: dict[str, Any], *, thread_entry: dict[str, 
     return out
 
 
+def check_settle_guard(
+    thread: dict[str, Any],
+    scheduled_tasks: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
+    *,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """TAX-05（PC-HIST-022 / PC-HIST-023）settle 前確定性守衛：
+    - 嚴禁封存仍綁定啟用中未來排程（enabled=true 且 nextRunAt 非空／在未來）之對話；
+    - 嚴禁封存最後一個 run 為 failed / interrupted 或對話狀態為 failed / interrupted 之對話；
+    - 嚴禁封存最後回覆標有【等你決定】／【進行中】／【卡住】或尚有未關閉 PR 之對話。"""
+    ref = _collector().utc_now(now)
+    tid = str(thread.get("thread_id") or thread.get("threadId") or thread.get("id") or "").strip()
+    reasons: list[str] = []
+    bound_schedules: list[dict[str, Any]] = []
+
+    # 1. 檢查未來排程死綁（PC-HIST-022）
+    for task in scheduled_tasks or ():
+        if not isinstance(task, dict):
+            continue
+        if task.get("enabled") is not True:
+            continue
+        btid = str(task.get("boundThreadId") or task.get("bound_thread_id") or task.get("thread_id") or "").strip()
+        if not tid or btid != tid:
+            continue
+        next_raw = task.get("nextRunAt") or task.get("next_run_at")
+        if not next_raw:
+            continue
+        next_dt = _parse(next_raw)
+        # 只要 nextRunAt 無法解析卻非空，或大於現在，即視為未來排程（fail-closed）
+        if next_dt is None or next_dt >= ref:
+            sid = str(task.get("scheduledTaskId") or task.get("id") or "")
+            title = str(task.get("title") or sid or "未命名排程")[:60]
+            bound_schedules.append({"id": sid, "title": title, "next_run_at": str(next_raw)})
+    if bound_schedules:
+        names = "、".join(f"{s['title']}({s['next_run_at']})" for s in bound_schedules[:3])
+        reasons.append(f"仍綁定 {len(bound_schedules)} 支啟用中未來排程（{names}），請先改為 boundThreadId: null 再封存")
+
+    # 2. 檢查最後一個 run 或對話狀態是否為 failed / interrupted（PC-HIST-023）
+    status = str(thread.get("status") or "").strip().lower()
+    recent_runs = thread.get("recentRuns") or thread.get("recent_runs") or []
+    last_run_status = str(thread.get("last_run_status") or "").strip().lower()
+    if not last_run_status and isinstance(recent_runs, list) and recent_runs and isinstance(recent_runs[0], dict):
+        last_run_status = str(recent_runs[0].get("status") or "").strip().lower()
+    if status in FAILED_STATES or last_run_status in FAILED_STATES:
+        eff = last_run_status if last_run_status in FAILED_STATES else status
+        reasons.append(f"最後 run 狀態為 {eff}，嚴禁直接封存，請先將未完項落盤 NOW.md 或重開接手")
+
+    # 3. 檢查未完結狀態標籤
+    tag = str(thread.get("status_tag") or "").strip()
+    if tag in (*NEEDS_ME_TAGS, IN_PROGRESS_TAG):
+        reasons.append(f"最後回覆標有未完結標籤 {tag}，不可封存")
+
+    # 4. 檢查是否仍有未關閉 PR
+    open_prs = thread.get("open_pr_count")
+    if open_prs is None:
+        open_prs = thread.get("openPullRequestCount")
+    if isinstance(open_prs, int) and not isinstance(open_prs, bool) and open_prs > 0:
+        reasons.append(f"仍有 {open_prs} 個未關閉 PR，不可封存")
+
+    return {
+        "allow": not reasons,
+        "thread_id": tid,
+        "reasons": reasons,
+        "bound_schedules": bound_schedules,
+    }
+
+
 def evaluate_gc_dry_run(projects: list[dict[str, Any]], mainline_ids: set[str], *, now: datetime | None = None,
                         log_path: Path | None = None, sidecar_error: str | None = None,
-                        deferred_ids: set[str] | None = None) -> dict[str, Any]:
+                        deferred_ids: set[str] | None = None,
+                        scheduled_tasks: list[dict[str, Any]] | tuple[dict[str, Any], ...] = ()) -> dict[str, Any]:
     """GC 預演（只提案，不 settle）。
 
     硬不變量：
@@ -480,6 +548,8 @@ def evaluate_gc_dry_run(projects: list[dict[str, Any]], mainline_ids: set[str], 
             if not _known_zero_open_prs(th.get("open_pr_count")):
                 continue
             if _future_marker(th, ref):
+                continue
+            if not check_settle_guard(th, scheduled_tasks, now=ref)["allow"]:
                 continue
             if th.get("status_tag") != DONE_TAG:
                 continue

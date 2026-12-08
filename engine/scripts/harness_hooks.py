@@ -1606,6 +1606,21 @@ SECRET_NAME = re.compile(
     r"(?i)^(?:[\w.-]*\.env(?:\.[\w-]+)*|[\w.-]+\.pem|[\w.-]+\.key|[\w.-]*\.secret(?:\.[\w-]+)*|[\w.-]*secrets?\.(?:json|ya?ml|toml)"
     r"|cookies?[\w.-]*\.txt|id_(?:rsa|ed25519|ecdsa|dsa)|[\w.-]+\.p12|[\w.-]+\.pfx|\.netrc|\.pgpass|credentials(?:\.json)?"
     r"|\.credentials\.json|auth\.json|(?:oauth[-_]?)?tokens?\.json|\.npmrc|\.pypirc|service[-_]account[\w.-]*\.json)$")
+# TAX-06 / F-04 / PC-HIST-025：非程式碼檔之明文敏感檔名（桌面密碼檔、帳密清單、API 金鑰檔等）
+SENSITIVE_TEXT_NAME = re.compile(
+    r"(?i)(?:^|[._\s-])(?:passwords?|passwd|secrets?|credentials?|api[_-]?keys?|private[_-]?keys?|access[_-]?keys?)(?:[._\s-]|$)"
+    r"|(?:密碼|帳密|帳號清單|金鑰|密鑰|私鑰|憑證|機密)"
+)
+# Stop 輸出明文金鑰偵測（只回報類別，絕不回印金鑰明文）
+_STOP_SECRET_OUTPUT_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("AWS Access Key (AKIA...)", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("OpenAI/Anthropic API Key (sk-...)", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})")),
+    ("GitHub Token (ghp_/github_pat_...)", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
+    ("Google API Key (AIza...)", re.compile(r"AIza[A-Za-z0-9_-]{30,}")),
+    ("Google OAuth Token (ya29....)", re.compile(r"ya29\.[A-Za-z0-9._-]{20,}")),
+    ("Private Key Block", re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")),
+)
+_STOP_SECRET_PLACEHOLDER_RE = re.compile(r"(?i)(?:redacted|placeholder|example|dummy|sample|your[_-]|xxx+|00000000|<[^>]+>)")
 # 依位置判斷的機密：T3 的帳號快取（OmniKit 自己的 account_pool 要讀它取 usageLimits，見 OWN_READERS）
 SECRET_DIR = re.compile(r"(?i)(?:^|[/\\])\.t3[/\\]caches[/\\][^/\\]+\.json$")
 # 這些 OmniKit 程式自己會讀 ~/.t3/caches，僅以本倉 account_pool.py 的正規實體路徑為唯一信任依據（不接受倉外同名或同尾路徑）
@@ -1735,9 +1750,27 @@ def is_secret_path(path: str) -> bool:
     if any(c in name for c in "*?["):
         literal = re.sub(r"\[[^\]]*\]|[*?]", "", name)
         return len(literal) >= 2 and any(fnmatch.fnmatchcase(p.lower(), name.lower()) for p in GLOB_PROBES)
-    if not SECRET_NAME.match(name):
+    if SAMPLE.search(name):
         return False
-    return not SAMPLE.search(name)
+    if SECRET_NAME.match(name):
+        return True
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return bool(SENSITIVE_TEXT_NAME.search(stem))
+
+
+def detect_secret_in_output(text: str) -> list[str]:
+    """掃描助手回覆是否含未遮罩高置信度明文金鑰；只回傳命中類別名稱，絕不回印金鑰原文。"""
+    s = str(text or "")
+    if not s:
+        return []
+    hits: list[str] = []
+    for label, pat in _STOP_SECRET_OUTPUT_RES:
+        for m in pat.finditer(s):
+            if _STOP_SECRET_PLACEHOLDER_RE.search(m.group(0)):
+                continue
+            hits.append(label)
+            break
+    return hits
 
 
 def _secret_in_token(t: str) -> bool:
@@ -2029,14 +2062,22 @@ def handle(data: dict, runner=None, env=None):
                 record_tripwire("lint-relax", sid, agy, env)
                 return deny(f"這次修改在 {name} 一次新增 {n} 個 ignore／disable／skip 類項目，看起來是在關掉門禁規則。"
                             "請改程式碼讓檢查通過；使用者明確要放寬時，請他設 OMNIKIT_LINT_RELAX=allow。", agy)
-        if agy and data.get("transcript_path"):
+        has_handoff_meta = bool(
+            raw_data.get("providerInstanceId")
+            or raw_data.get("provider_instance_id")
+            or str(raw_data.get("previousRunStatus") or raw_data.get("prev_run_status") or "").lower() in ("failed", "interrupted")
+        )
+        if data.get("transcript_path") or has_handoff_meta:
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
                 import anti_rot
-                recovery = anti_rot.probe_agy_pretool(raw_data, env=env)
+                recovery = anti_rot.probe_pretool_recovery(raw_data, env=env)
                 if recovery:
-                    record_tripwire("agy-compaction-pretool", sid, True, env)
-                    return {"decision": "allow", "reason": recovery}
+                    rule_tag = "agy-compaction-pretool" if agy else "handoff-pretool-recovery"
+                    record_tripwire(rule_tag, sid, agy, env)
+                    if agy:
+                        return {"decision": "allow", "reason": recovery}
+                    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": recovery}}
             except Exception as exc:  # noqa: BLE001
                 record_hook_error("harness_hooks:pretool_antirot", exc, env)
         return {"decision": "allow"} if agy else None
@@ -2073,6 +2114,24 @@ def handle(data: dict, runner=None, env=None):
             text = "\n".join(problems)[:MAX_FEEDBACK]
             reason_msg = f"OmniKit 護欄：這段對話改過的 Python 檔還有 ruff 錯誤，修好再收尾（只擋這一次）：\n{text}"
             return {"decision": "continue" if agy else "block", "reason": reason_msg}
+        # TAX-06 / PC-HIST-025：Stop 輸出金鑰遮罩檢查（偵測未遮罩之高置信度明文金鑰即攔回要求改寫，絕不回印金鑰原文）
+        reply_for_sec = raw_data.get("last_assistant_message") if isinstance(raw_data.get("last_assistant_message"), str) else None
+        if not reply_for_sec and data.get("transcript_path"):
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import transcript_parser
+                reply_for_sec = transcript_parser.last_assistant_reply(raw_data)
+            except Exception as exc:  # noqa: BLE001
+                record_hook_error("harness_hooks:stop_secret_read", exc, env)
+        if reply_for_sec:
+            leaked_kinds = detect_secret_in_output(reply_for_sec)
+            if leaked_kinds:
+                record_tripwire("secret-output", sid, agy, env)
+                msg_sec = (
+                    f"OmniKit 安全護欄：偵測到收尾回覆疑似包含未遮罩明文金鑰（{'、'.join(leaked_kinds)}）。"
+                    "依安全底線嚴禁於對話輸出明文金鑰，請立刻改以 [REDACTED] 或環境變數名稱取代後再收尾（僅擋這一次）。"
+                )
+                return {"decision": "continue" if agy else "block", "reason": msg_sec}
         if sid and data.get("cwd") and (data.get("transcript_path") or ed_map):
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))

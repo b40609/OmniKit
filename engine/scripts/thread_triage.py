@@ -114,13 +114,64 @@ def _extract_t3_rows(doc: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _parse_iso_utc(raw: Any) -> datetime | None:
+    s = str(raw or "").strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s)
+        return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+    except ValueError:
+        return None
+
+
+def detect_settled_on_failure(row: dict[str, Any]) -> bool:
+    """TAX-05 / PC-HIST-023：偵測失敗或中斷當下（或最後 run 為 failed/interrupted）即被封存的斷尾對話。"""
+    is_settled = bool(row.get("settled") or row.get("settledAt") or row.get("settled_at"))
+    if not is_settled:
+        return False
+    status = str(row.get("status") or row.get("state") or "").strip().lower()
+    last_run_status = str(row.get("last_run_status") or row.get("lastRunStatus") or "").strip().lower()
+    last_run_completed = row.get("last_run_completed_at") or row.get("lastRunCompletedAt")
+    runs = row.get("recentRuns") or row.get("recent_runs")
+    if isinstance(runs, list) and runs and isinstance(runs[0], dict):
+        if not last_run_status:
+            last_run_status = str(runs[0].get("status") or "").strip().lower()
+        if not last_run_completed:
+            last_run_completed = runs[0].get("completedAt") or runs[0].get("completed_at")
+    if last_run_status in ABNORMAL_STATUSES or status in ABNORMAL_STATUSES:
+        settled_dt = _parse_iso_utc(row.get("settledAt") or row.get("settled_at"))
+        comp_dt = _parse_iso_utc(last_run_completed)
+        if settled_dt is not None and comp_dt is not None:
+            # 失敗同毫秒或 60 秒內封存皆為極高危斷尾；即便延後封存，只要最後 run 是 failed 仍屬異常封存
+            return True
+        return True
+    return False
+
+
+def detect_done_unsettled_24h(row: dict[str, Any], *, now: datetime | None = None) -> bool:
+    """TAX-05 / F-30：偵測最後回覆已標【完成待收尾】但超過 24 小時仍未 settle 之對話。"""
+    if row.get("settled") or row.get("settledAt") or row.get("archived"):
+        return False
+    tag = str(row.get("status_tag") or row.get("statusTag") or "").strip()
+    last_reply = str(row.get("lastReply") or row.get("last_reply") or "").strip()
+    if tag != "【完成待收尾】" and "【完成待收尾】" not in last_reply[:40]:
+        return False
+    upd = _parse_iso_utc(row.get("updatedAt") or row.get("updated_at"))
+    if upd is None:
+        return False
+    ref = now.astimezone(UTC) if now is not None else datetime.now(UTC)
+    return (ref - upd).total_seconds() >= 24 * 3600
+
+
 def parse_t3_threads(
     doc: Any,
     *,
     since: str = "",
     include_subagents: bool = False,
+    now: datetime | None = None,
 ) -> list[dict[str, Any]]:
-    """將 T3 JSON 清單正規化並評定風險分級。"""
+    """將 T3 JSON 清單正規化並評定風險分級（含 TAX-05 失敗即封存 `settled_on_failure` 與逾 24h 未 settle 偵測）。"""
     rows = _extract_t3_rows(doc)
     out: list[dict[str, Any]] = []
     for r in rows:
@@ -140,9 +191,20 @@ def parse_t3_threads(
         title = anti_rot.redact_sensitive(str(r.get("title") or "").strip())[:120]
         tier, reasons = classify_record(items=items, compaction_count=comp, transcript_bytes=tbytes, status=status)
         existing_reasons = [str(x) for x in (r.get("reasons") or []) if isinstance(x, str)]
-        merged_reasons = list(dict.fromkeys([*reasons, *existing_reasons]))
-        is_abn = any(x.startswith("abnormal_exit") for x in merged_reasons) or (
-            status.lower() in ABNORMAL_STATUSES and items >= ABNORMAL_MIN_ITEMS
+        extra_reasons: list[str] = []
+        sof = detect_settled_on_failure(r)
+        du24 = detect_done_unsettled_24h(r, now=now)
+        if sof:
+            extra_reasons.append("settled_on_failure")
+            if tier in ("low", "medium"):
+                tier = "abnormal_exit"
+        if du24:
+            extra_reasons.append("done_unsettled_24h")
+        merged_reasons = list(dict.fromkeys([*reasons, *extra_reasons, *existing_reasons]))
+        is_abn = (
+            sof
+            or any(x.startswith("abnormal_exit") for x in merged_reasons)
+            or (status.lower() in ABNORMAL_STATUSES and items >= ABNORMAL_MIN_ITEMS)
         )
         out.append({
             "id": tid,
@@ -155,6 +217,8 @@ def parse_t3_threads(
             "compaction_count": comp,
             "status": status,
             "abnormal_exit": is_abn,
+            "settled_on_failure": sof,
+            "done_unsettled_24h": du24,
             "updated_at": updated,
             "tier": tier,
             "reasons": merged_reasons,
@@ -388,7 +452,9 @@ def build_triage_report(
     """對對話紀錄進行分級彙總、風險優先排序與建議分批審計切分。"""
     tier_counts = Counter(r["tier"] for r in records)
     abnormal_count = sum(1 for r in records if r.get("abnormal_exit"))
-    high_risk = [r for r in records if r["tier"] in HIGH_RISK_TIERS or r.get("abnormal_exit")]
+    settled_on_failure_count = sum(1 for r in records if r.get("settled_on_failure"))
+    done_unsettled_24h_count = sum(1 for r in records if r.get("done_unsettled_24h"))
+    high_risk = [r for r in records if r["tier"] in HIGH_RISK_TIERS or r.get("abnormal_exit") or r.get("settled_on_failure")]
 
     # 優先序：(1) 風險等級 (2) 是否異常結束 (3) 壓縮次數 (4) 步數 / bytes
     high_risk.sort(
@@ -425,6 +491,8 @@ def build_triage_report(
             "extreme": tier_counts["extreme"],
             "high": tier_counts["high"],
             "abnormal_exit": abnormal_count,
+            "settled_on_failure": settled_on_failure_count,
+            "done_unsettled_24h": done_unsettled_24h_count,
             "abnormal_exit_only_tier": tier_counts["abnormal_exit"],
             "medium": tier_counts["medium"],
             "low": tier_counts["low"],
@@ -513,6 +581,51 @@ def selftest() -> int:
            and scanned[0]["items"] == 4
            and rep_local["summary"]["extreme"] == 1)
 
+    # 3. TAX-05：失敗同毫秒封存（settled_on_failure）與 settle-guard 未來排程防呆
+    sof_t3 = {
+        "threads": [
+            {
+                "threadId": "t-sof-1",
+                "project": "OmniKit",
+                "title": "失敗瞬間被封存",
+                "itemCount": 42,
+                "status": "failed",
+                "settled": True,
+                "settledAt": "2026-12-08T02:33:55.963Z",
+                "recentRuns": [{"status": "failed", "completedAt": "2026-12-08T02:33:55.963Z"}],
+            },
+            {
+                "threadId": "t-ok-settled",
+                "project": "OmniKit",
+                "title": "正常完工封存",
+                "itemCount": 42,
+                "status": "completed",
+                "settled": True,
+                "settledAt": "2026-12-08T02:33:55.963Z",
+                "recentRuns": [{"status": "completed", "completedAt": "2026-12-08T02:33:55.963Z"}],
+            },
+        ]
+    }
+    sof_recs = parse_t3_threads(sof_t3)
+    sof_rep = build_triage_report(sof_recs)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from cockpit import threads_gov
+    sg_block = threads_gov.check_settle_guard(
+        {"threadId": "t-sched-1", "status": "completed"},
+        [{"scheduledTaskId": "s1", "title": "12-11 驗收", "enabled": True, "boundThreadId": "t-sched-1", "nextRunAt": "2026-12-11T02:00:00Z"}],
+        now=datetime(2026, 12, 8, 1, 0, tzinfo=UTC),
+    )
+    sg_ok = threads_gov.check_settle_guard(
+        {"threadId": "t-sched-1", "status": "completed"},
+        [{"scheduledTaskId": "s1", "title": "12-11 驗收", "enabled": True, "boundThreadId": None, "nextRunAt": "2026-12-11T02:00:00Z"}],
+        now=datetime(2026, 12, 8, 1, 0, tzinfo=UTC),
+    )
+    ok("TAX-05 失敗即封存偵測與 settle 前守衛（攔截未來排程死綁與失敗對話）",
+       sof_rep["summary"]["settled_on_failure"] == 1
+       and any(c["id"] == "t-sof-1" and "settled_on_failure" in c["reasons"] for c in sof_rep["candidates"])
+       and all(c["id"] != "t-ok-settled" for c in sof_rep["candidates"])
+       and sg_block["allow"] is False and sg_ok["allow"] is True)
+
     print(f"\nthread_triage.py selftest：{'全部通過' if not fails else f'{len(fails)} 項失敗'}")
     return 1 if fails else 0
 
@@ -521,8 +634,10 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="OmniKit 歷史對話高風險漏斗探針（USD 0 純離線）")
-    parser.add_argument("action", nargs="?", choices=("scan", "triage"), help="選填子指令（預設直接執行漏斗分級）")
+    parser.add_argument("action", nargs="?", choices=("scan", "triage", "settle-guard"), help="選填子指令（預設直接執行漏斗分級）")
     parser.add_argument("--t3-json", default="", help="讀取 T3 thread list JSON 檔（傳 `-` 代表從 stdin 讀取）")
+    parser.add_argument("--thread-json", default="", help="settle-guard 用：單條對話 JSON 檔")
+    parser.add_argument("--schedules-json", default="", help="settle-guard 用：排程清單 JSON 檔（選填）")
     parser.add_argument("--transcripts-dir", action="append", default=[], help="指定要掃描的對話紀錄目錄（可重複指定）")
     parser.add_argument("--scan-local", action="store_true", help="掃描本機三家預設對話紀錄目錄")
     parser.add_argument("--since", default="", help="僅納入 YYYY-MM-DD（含）之後更新的對話")
@@ -536,6 +651,27 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.selftest:
         return selftest()
+
+    if args.action == "settle-guard":
+        if not args.thread_json:
+            print("settle-guard 需要 --thread-json <檔案>", file=sys.stderr)
+            return 2
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from cockpit import threads_gov
+        th_doc = json.loads(Path(args.thread_json).read_text(encoding="utf-8-sig"))
+        th_obj = th_doc.get("thread") if isinstance(th_doc, dict) and isinstance(th_doc.get("thread"), dict) else th_doc
+        scheds: list[dict[str, Any]] = []
+        if args.schedules_json:
+            s_doc = json.loads(Path(args.schedules_json).read_text(encoding="utf-8-sig"))
+            if isinstance(s_doc, list):
+                scheds = [x for x in s_doc if isinstance(x, dict)]
+            elif isinstance(s_doc, dict) and isinstance(s_doc.get("tasks"), list):
+                scheds = [x for x in s_doc["tasks"] if isinstance(x, dict)]
+        guard_res = threads_gov.check_settle_guard(th_obj if isinstance(th_obj, dict) else {}, scheds)
+        print(json.dumps(guard_res, ensure_ascii=False, indent=2) if args.json else (
+            "允許 settle" if guard_res["allow"] else "拒絕 settle：\n- " + "\n- ".join(guard_res["reasons"])
+        ))
+        return 0 if guard_res["allow"] else 1
 
     records: list[dict[str, Any]] = []
     sdir = anti_rot._resolve_state_dir()

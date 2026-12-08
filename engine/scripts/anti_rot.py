@@ -69,12 +69,26 @@ _SECRET_NAME_RE = re.compile(
 )
 _SENSITIVE_PATH_FRAGMENT_RE = re.compile(
     r"(?i)(?:^|[/\\])(?:\.t3[/\\]caches|\.ssh|\.aws|\.gnupg)(?:[/\\]|$)"
-    r"|(?:^|[/\\._-])(?:secret|secrets|credential|credentials|private[_-]?key|apikey|api[_-]?key|passwd|password)(?:[._/-]|$)"
+    r"|(?:^|[/\\._-])(?:secret|secrets|credential|credentials|private[_-]?key|apikey|api[_-]?key|api[_-]?keys|access[_-]?key|passwd|password|passwords)(?:[._/-]|$)"
 )
+_SENSITIVE_ZH_NAME_RE = re.compile(r"(?:密碼|帳密|帳號清單|金鑰|密鑰|私鑰|憑證|機密)")
 # 檔名本身含 token（但排除程式碼如 tokenizer / design_tokens 的非機密原始碼？為嚴守紅線，凡含 token/secret 設定或資料檔一律跳過）
 _SENSITIVE_TOKEN_FILE_RE = re.compile(
     r"(?i)(?:^|[/\\._-])(?:oauth|access|refresh|bearer|auth|api|session|gh|bot)?[_-]?tokens?(?:[._-]|$)"
 )
+_CODE_NON_SECRET_EXT_RE = re.compile(
+    r"(?i)\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|svelte|go|rs|java|cs|rb|php|md|mdx|html|css|scss|sh|ps1)$"
+)
+# 高置信度輸出金鑰外洩偵測（供 Stop hook 攔截未遮罩回覆，不回印內容）
+_LEAKED_SECRET_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("AWS Access Key (AKIA...)", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("OpenAI/Anthropic API Key (sk-...)", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})")),
+    ("GitHub Token (ghp_/github_pat_...)", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
+    ("Google API Key (AIza...)", re.compile(r"AIza[A-Za-z0-9_-]{30,}")),
+    ("Google OAuth Token (ya29....)", re.compile(r"ya29\.[A-Za-z0-9._-]{20,}")),
+    ("Private Key Block", re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")),
+)
+_PLACEHOLDER_SECRET_RE = re.compile(r"(?i)(?:redacted|placeholder|example|dummy|sample|your[_-]|xxx+|00000000|<[^>]+>)")
 _SENSITIVE_WORD_IN_ENTITY_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|apikey|secret|secrets|token|tokens|password|passwd|private[_-]?key|client[_-]?secret|bearer|credential)\b"
 )
@@ -105,6 +119,8 @@ _GLOB_SECRET_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "serve
 # ---------- 系統注入包裝剝除與問題特徵正規式 ----------
 
 _T3_INSTR_RE = re.compile(r"<t3_code_instructions>[\s\S]*?</t3_code_instructions>\s*", re.IGNORECASE)
+_T3_INSTR_UNCLOSED_RE = re.compile(r"<t3_code_instructions>[\s\S]*$", re.IGNORECASE)
+_INNER_USER_REQ_RE = re.compile(r"<user_request>([\s\S]*?)</user_request>")
 _RUNTIME_INFO_RE = re.compile(r"<runtime_info>[\s\S]*?</runtime_info>\s*", re.IGNORECASE)
 _SYS_MSG_TAG_RE = re.compile(r"<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>\s*", re.IGNORECASE)
 _ADD_META_RE = re.compile(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>\s*", re.IGNORECASE)
@@ -183,7 +199,25 @@ def is_sensitive_path(path: str | Path | None) -> bool:
         return True
     if _SENSITIVE_PATH_FRAGMENT_RE.search(norm):
         return True
+    if not _CODE_NON_SECRET_EXT_RE.search(name) and _SENSITIVE_ZH_NAME_RE.search(name):
+        return True
     return bool(_SENSITIVE_TOKEN_FILE_RE.search(name))
+
+
+def detect_leaked_secrets(text: str) -> list[str]:
+    """掃描模型輸出文字是否包含未遮罩之高置信度金鑰樣式；僅回傳命中的類別名稱，絕不回印明文金鑰。"""
+    s = str(text or "")
+    if not s:
+        return []
+    hits: list[str] = []
+    for label, pat in _LEAKED_SECRET_RES:
+        for m in pat.finditer(s):
+            token_val = m.group(0)
+            if _PLACEHOLDER_SECRET_RE.search(token_val):
+                continue
+            hits.append(label)
+            break
+    return hits
 
 
 def redact_sensitive(text: str) -> str:
@@ -197,11 +231,15 @@ def redact_sensitive(text: str) -> str:
 
 
 def clean_user_prompt(raw: str) -> str:
-    """剝除三家宿主與 Hook 注入標籤（含 Codex `# AGENTS.md instructions` 與 `<environment_context>`），還原純淨使用者提示詞並執行機密遮罩。"""
+    """剝除三家宿主與 Hook 注入標籤（含 7 KB `<t3_code_instructions>` 完整／截斷模板與 Codex `# AGENTS.md instructions`），還原純淨使用者提示詞並執行機密遮罩。"""
     if not raw:
         return ""
     s = _MEM_SENTINEL_RE.sub("", raw)
     s = _ANTIROT_SENTINEL_RE.sub("", s)
+    # F-09 / PC-HIST-001：若外層含 7 KB <t3_code_instructions> 且內層有明確 <user_request>...</user_request>，直接精準抽取真正使用者原話
+    inner_reqs = _INNER_USER_REQ_RE.findall(s)
+    if inner_reqs:
+        s = "\n".join(part.strip() for part in inner_reqs if part.strip())
     s = _AGENTS_MD_BLOCK_RE.sub("", s)
     s = _INSTRUCTIONS_TAG_RE.sub("", s)
     s = _ENV_CTX_TAG_RE.sub("", s)
@@ -214,6 +252,7 @@ def clean_user_prompt(raw: str) -> str:
         return ""
     s = _SYS_MSG_TAG_RE.sub("", s)
     s = _T3_INSTR_RE.sub("", s)
+    s = _T3_INSTR_UNCLOSED_RE.sub("", s)
     s = _RUNTIME_INFO_RE.sub("", s)
     s = _ADD_META_RE.sub("", s)
     s = _SETTINGS_CHG_RE.sub("", s)
@@ -318,6 +357,7 @@ def empty_anchors(session_id: str) -> dict[str, Any]:
         "read_offset": 0,
         "head_sig": "",
         "user_prompts": [],
+        "verbatim_prompts": [],
         "entity_bindings": [],
         "touched_projects": [],
         "cross_project": False,
@@ -326,6 +366,7 @@ def empty_anchors(session_id: str) -> dict[str, Any]:
             "user_turns": 0,
             "transcript_bytes": 0,
             "compaction_count": 0,
+            "handoff_count": 0,
             "last_compaction_offset": 0,
             "waterline": "green",
         },
@@ -335,8 +376,16 @@ def empty_anchors(session_id: str) -> dict[str, Any]:
             "observed_compactions": 0,
             "pending_precompact": False,
             "compact_confirmed": False,
+            "checkpoint_truncated": False,
+            "handoff_count": 0,
+            "last_handoff_reason": "",
+            "last_provider_instance": "",
+            "last_model": "",
+            "last_run_failed": False,
             "pretool_acked_compaction": 0,
             "stop_acked_compaction": 0,
+            "pretool_acked_handoff": 0,
+            "stop_acked_handoff": 0,
             "notified_waterline": "green",
             "last_cross_project_warn_user_turn": -1,
             "turn_writes": [],
@@ -382,7 +431,7 @@ def load_anchors(
     if not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA_VERSION:
         return empty_anchors(session_id)
     base = empty_anchors(session_id)
-    for k in ("updated_at", "transcript_path", "read_offset", "head_sig", "user_prompts", "entity_bindings", "touched_projects", "cross_project"):
+    for k in ("updated_at", "transcript_path", "read_offset", "head_sig", "user_prompts", "verbatim_prompts", "entity_bindings", "touched_projects", "cross_project"):
         if k in doc and isinstance(doc[k], type(base[k])):
             base[k] = doc[k]
     if isinstance(doc.get("metrics"), dict):
@@ -696,6 +745,9 @@ def _detect_entry_compaction(entry: dict[str, Any], hook_state: dict[str, Any]) 
 
     # 3. Antigravity 原生 CHECKPOINT（# Resuming from a compaction）
     if etype == "CHECKPOINT" and source in ("SYSTEM", ""):
+        raw_c = str(entry.get("content") or "")
+        if "truncated" in raw_c.lower():
+            hook_state["checkpoint_truncated"] = True
         return 1
 
     # 4. Antigravity / T3 系統層或 handoff 壓縮摘要（嚴格排除 PLANNER_RESPONSE、assistant、GENERIC 工具結果、attachment）
@@ -915,6 +967,13 @@ def _record_user_prompt(
     if len(prompts) > MAX_USER_PROMPTS:
         # 永遠保留第 1 輪原始任務錨點，裁切中間舊輪次
         doc["user_prompts"] = [prompts[0], *prompts[-(MAX_USER_PROMPTS - 1):]]
+    verbatim = " ".join(cleaned.split())[:360]
+    if verbatim:
+        vlist: list[str] = doc.setdefault("verbatim_prompts", [])
+        if not vlist or vlist[-1] != verbatim:
+            vlist.append(verbatim)
+            if len(vlist) > 40:
+                doc["verbatim_prompts"] = [vlist[0], *vlist[-39:]]
     _scan_prompt_for_registered_projects(cleaned, reg_projects, doc["touched_projects"])
 
 
@@ -947,6 +1006,35 @@ def _record_file_touch(
             doc["hook_state"]["last_write_turn"] = int(doc["metrics"].get("turns") or 0)
 
 
+def _record_handoff_event(doc: dict[str, Any], reason: str) -> None:
+    """Anti-Rot v1.1（TAX-01 / PC-HIST-002）：記錄換帳號／換模型／failed 續接事件，視同壓縮觸發 Six Checks。"""
+    hs = doc["hook_state"]
+    hc = int(hs.get("handoff_count") or 0) + 1
+    hs["handoff_count"] = hc
+    hs["last_handoff_reason"] = reason
+    doc["metrics"]["handoff_count"] = hc
+
+
+def _check_provider_or_model_handoff(doc: dict[str, Any], provider_inst: str, model_id: str) -> bool:
+    hs = doc["hook_state"]
+    changed = False
+    p_clean = str(provider_inst or "").strip()
+    m_clean = str(model_id or "").strip()
+    prev_p = str(hs.get("last_provider_instance") or "").strip()
+    prev_m = str(hs.get("last_model") or "").strip()
+    if p_clean:
+        if prev_p and prev_p != p_clean:
+            _record_handoff_event(doc, f"provider_switch:{prev_p}->{p_clean}")
+            changed = True
+        hs["last_provider_instance"] = p_clean
+    if m_clean:
+        if prev_m and prev_m != m_clean and not changed:
+            _record_handoff_event(doc, f"model_switch:{prev_m}->{m_clean}")
+            changed = True
+        hs["last_model"] = m_clean
+    return changed
+
+
 def _process_entry(
     doc: dict[str, Any],
     entry: dict[str, Any],
@@ -958,6 +1046,46 @@ def _process_entry(
     etype = str(entry.get("type") or "")
     if etype == "api-request-blob":
         return
+
+    # 0. TAX-01 v1.1：偵測換帳號／換模型／failed 後續接事件（視同壓縮觸發 Six Checks）
+    ep = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+    prov_cand = str(
+        entry.get("providerInstanceId")
+        or entry.get("provider_instance_id")
+        or ep.get("providerInstanceId")
+        or ep.get("provider_instance_id")
+        or ""
+    ).strip()
+    model_cand = str(
+        entry.get("executedModel")
+        or ep.get("executedModel")
+        or (ep.get("model") if etype in ("session_meta", "turn_context", "run_meta") else "")
+        or (entry.get("model") if etype in ("run_meta", "RUN_META", "SYSTEM_MESSAGE") else "")
+        or ""
+    ).strip()
+    run_status = str(entry.get("run_status") or entry.get("runStatus") or ep.get("status") or "").strip().lower()
+    is_fail_entry = (
+        etype == "ERROR_MESSAGE"
+        or (etype == "event_msg" and str(ep.get("type") or "") in ("turn_aborted", "task_interrupted", "error"))
+        or (etype in ("run_meta", "RUN_META") and run_status in ("failed", "interrupted"))
+    )
+    if is_fail_entry:
+        doc["hook_state"]["last_run_failed"] = True
+        if prov_cand:
+            doc["hook_state"]["last_provider_instance"] = prov_cand
+        if model_cand:
+            doc["hook_state"]["last_model"] = model_cand
+    else:
+        sw = _check_provider_or_model_handoff(doc, prov_cand, model_cand)
+        is_resume_turn = etype in ("USER_INPUT", "user", "PLANNER_RESPONSE", "run_meta", "RUN_META") or (
+            etype == "event_msg" and str(ep.get("type") or "") == "user_message"
+        ) or (
+            etype == "response_item" and ep.get("type") == "message" and ep.get("role") == "user"
+        )
+        if doc["hook_state"].get("last_run_failed") and is_resume_turn:
+            doc["hook_state"]["last_run_failed"] = False
+            if not sw:
+                _record_handoff_event(doc, "failed_resume")
 
     # 1. 壓縮偵測（讀到真實壓縮事件時自動核銷 pending_precompact，防止與 PreCompact 雙重計數）
     added_comp = _detect_entry_compaction(entry, doc["hook_state"])
@@ -1087,6 +1215,9 @@ def extract_payload_meta(payload: dict[str, Any]) -> dict[str, Any]:
         "source": str(payload.get("source") or "").strip().lower(),
         "stop_hook_active": stop_active,
         "last_user_input": str(payload.get("lastUserInput") or "").strip(),
+        "provider_instance_id": str(payload.get("providerInstanceId") or payload.get("provider_instance_id") or "").strip(),
+        "model": str(payload.get("executedModel") or payload.get("model") or "").strip(),
+        "previous_run_status": str(payload.get("previousRunStatus") or payload.get("prev_run_status") or "").strip().lower(),
     }
 
 
@@ -1118,8 +1249,9 @@ def sync_anchors_from_payload(
     cur_size = tpath.stat().st_size if tfile_exists and tpath is not None else 0
     apath = anchors_path(sid, env=e, state_dir=sdir, home=home)
 
-    # 無鎖快路徑：anchors 檔已存在、transcript 大小未變且非 PreCompact 時，僅 1 次 stat 即返回（< 1ms）
-    if not mark_precompact and tfile_exists and apath.is_file():
+    # 無鎖快路徑：anchors 檔已存在、transcript 大小未變、無 PreCompact 且無 payload 換手訊號時，僅 1 次 stat 即返回（< 1ms）
+    has_handoff_meta = bool(meta["provider_instance_id"] or meta["model"] or meta["previous_run_status"] in ("failed", "interrupted"))
+    if not mark_precompact and not has_handoff_meta and tfile_exists and apath.is_file():
         doc_fast = load_anchors(sid, env=e, state_dir=sdir, home=home)
         if cur_size == int(doc_fast.get("read_offset") or 0) and doc_fast.get("transcript_path") == tpath_str:
             return doc_fast
@@ -1131,6 +1263,7 @@ def sync_anchors_from_payload(
 
         if (
             not mark_precompact
+            and not has_handoff_meta
             and tfile_exists
             and apath.is_file()
             and cur_size == int(doc.get("read_offset") or 0)
@@ -1215,6 +1348,25 @@ def sync_anchors_from_payload(
             _record_user_prompt(doc, meta["last_user_input"], "", reg_projects, cwd_proj=cwd_proj)
             dirty = True
 
+        # TAX-01 v1.1：檢查 hook payload 層級之換帳號／換模型／前輪 failed 續接訊號
+        if has_handoff_meta:
+            prev_hc = int(doc["hook_state"].get("handoff_count") or 0)
+            prev_p = doc["hook_state"].get("last_provider_instance") or ""
+            prev_m = doc["hook_state"].get("last_model") or ""
+            sw = _check_provider_or_model_handoff(doc, meta["provider_instance_id"], meta["model"])
+            if meta["previous_run_status"] in ("failed", "interrupted") and not sw and int(doc["hook_state"].get("handoff_count") or 0) == prev_hc:
+                # 以 payload 的 prev_run_status 觸發一次 failed_resume（去重同一輪重複呼叫）
+                sig_key = f"{meta['previous_run_status']}:{meta['provider_instance_id']}:{meta['model']}:{doc['metrics'].get('turns', 0)}"
+                if doc["hook_state"].get("last_payload_fail_sig") != sig_key:
+                    doc["hook_state"]["last_payload_fail_sig"] = sig_key
+                    _record_handoff_event(doc, f"failed_resume:{meta['previous_run_status']}")
+            if (
+                int(doc["hook_state"].get("handoff_count") or 0) != prev_hc
+                or doc["hook_state"].get("last_provider_instance") != prev_p
+                or doc["hook_state"].get("last_model") != prev_m
+            ):
+                dirty = True
+
         if mark_precompact:
             # 冪等掛上待核銷旗標（絕不將上一次失敗／Esc 取消的 pending_precompact 累加進 observed_compactions）
             if not doc["hook_state"].get("pending_precompact"):
@@ -1252,21 +1404,30 @@ def render_six_checks(
     *,
     agent: str = "claude",
     max_bytes: int = MAX_INJECT_BYTES,
+    trigger: str = "compact",
 ) -> str:
-    """組裝壓縮後「六大確定性復原核對（Six Checks）」精煉文字，硬卡 UTF-8 長度 `<= max_bytes`（預設 1,200 B）。"""
+    """組裝壓縮或換手後「六大確定性復原核對（Six Checks）」精煉文字，硬卡 UTF-8 長度 `<= max_bytes`（預設 1,200 B）。"""
     metrics = doc.get("metrics") or {}
-    comp = max(1, int(metrics.get("compaction_count") or 0))
+    hs = doc.get("hook_state") or {}
+    comp = int(metrics.get("compaction_count") or 0)
+    handoffs = int(metrics.get("handoff_count") or hs.get("handoff_count") or 0)
+    if trigger == "compact":
+        comp = max(1, comp)
     turns = int(metrics.get("turns") or 0)
     kb = int(metrics.get("transcript_bytes") or 0) // 1024
     wl = evaluate_waterline(metrics)
     wl_tag = {"red": "紅燈", "yellow": "黃燈", "green": "綠燈"}[wl]
     handoff_cmd = "$omnikit-handoff" if agent.lower() == "codex" else "/omnikit-handoff"
 
-    header = f"{ANTIROT_SENTINEL_BEGIN} c={comp} {wl_tag}({turns}步/{kb}KB)⟧"
+    tag_extra = f" handoff={handoffs}" if (trigger == "handoff" or handoffs > 0) else ""
+    header = f"{ANTIROT_SENTINEL_BEGIN} c={comp}{tag_extra} {wl_tag}({turns}步/{kb}KB)⟧"
     footer = ANTIROT_SENTINEL_END
 
     # 固定必帶核心鐵律（Checks 3, 5, 6）
-    rule_ccr = "1.[原件必讀] 已壓縮：引用先前策略定義／調研結論／報告數據前必先讀原檔附 file:line，嚴禁憑摘要腦補。"
+    if trigger == "handoff":
+        rule_ccr = "1.[換手／續接原件必讀] 偵測到換帳號／換模型或前輪 failed 續接（handoff）：引用前段策略或修改『定了不做』前必先讀原檔附 file:line。"
+    else:
+        rule_ccr = "1.[原件必讀] 已壓縮：引用先前策略定義／調研結論／報告數據前必先讀原檔附 file:line，嚴禁憑摘要腦補。"
     projs = list(doc.get("touched_projects") or [])
     if len(projs) >= 2:
         rule_scope = f"2.[跨專案勾稽] 本對話跨 {'、'.join(projs[:5])}：收尾必逐一核對姐妹專案對位與邊界，禁偏廢單邊。"
@@ -1280,26 +1441,32 @@ def render_six_checks(
     else:
         rule_wl = f"3.[水位與承諾] 逐項勾稽下方使用者原話（含編號／問句），完成階段目標可跑 {handoff_cmd} 交接。"
 
-    # 動態硬錨點：使用者原始承諾（首輪 + 最近含編號/問句輪次）與實體 ↔ 檔案硬綁定
-    prompts = list(doc.get("user_prompts") or [])
-    selected_prompts: list[dict[str, Any]] = []
-    if prompts:
-        selected_prompts.append(prompts[0])
-        for pr in reversed(prompts[1:]):
-            if len(selected_prompts) >= 3:
-                break
-            if (pr.get("has_numbered_items") or pr.get("has_questions") or pr is prompts[-1]) and pr not in selected_prompts:
-                selected_prompts.append(pr)
-        selected_prompts.sort(key=lambda x: int(x.get("turn") or 0))
-
+    # 動態硬錨點：F-09 CHECKPOINT 截斷時優先完整回灌去模板原話 verbatim_prompts
     prompt_lines: list[str] = []
-    for pr in selected_prompts:
-        flags = "".join([
-            "[編號題]" if pr.get("has_numbered_items") else "",
-            "[問句]" if pr.get("has_questions") else "",
-        ])
-        snippet = str(pr.get("preview") or "")[:95]
-        prompt_lines.append(f"  - P{pr.get('turn')}{flags}: {snippet}")
+    if hs.get("checkpoint_truncated") and doc.get("verbatim_prompts"):
+        v_items = list(doc.get("verbatim_prompts") or [])[-4:]
+        for idx_v, vp in enumerate(v_items, 1):
+            prompt_lines.append(f"  - V{idx_v}: {str(vp)[:100]}")
+        prompt_sec_title = "4.[模板截斷原話還原]"
+    else:
+        prompts = list(doc.get("user_prompts") or [])
+        selected_prompts: list[dict[str, Any]] = []
+        if prompts:
+            selected_prompts.append(prompts[0])
+            for pr in reversed(prompts[1:]):
+                if len(selected_prompts) >= 3:
+                    break
+                if (pr.get("has_numbered_items") or pr.get("has_questions") or pr is prompts[-1]) and pr not in selected_prompts:
+                    selected_prompts.append(pr)
+            selected_prompts.sort(key=lambda x: int(x.get("turn") or 0))
+        for pr in selected_prompts:
+            flags = "".join([
+                "[編號題]" if pr.get("has_numbered_items") else "",
+                "[問句]" if pr.get("has_questions") else "",
+            ])
+            snippet = str(pr.get("preview") or "")[:95]
+            prompt_lines.append(f"  - P{pr.get('turn')}{flags}: {snippet}")
+        prompt_sec_title = "4.[使用者原話錨點]"
 
     bindings = list(doc.get("entity_bindings") or [])
     # 寫過的檔案優先於讀過的檔案，最近碰過的排前面
@@ -1319,7 +1486,7 @@ def render_six_checks(
     core_lines = [header, rule_ccr, rule_scope, rule_wl]
     optional_sections: list[tuple[str, list[str]]] = []
     if prompt_lines:
-        optional_sections.append(("4.[使用者原話錨點]", prompt_lines))
+        optional_sections.append((prompt_sec_title, prompt_lines))
     if binding_lines:
         optional_sections.append(("5.[實體↔檔案綁定]", binding_lines))
 
@@ -1416,18 +1583,22 @@ def handle_session_start_compact(
     return ""
 
 
-def probe_agy_pretool(
+def probe_pretool_recovery(
     raw_payload: dict[str, Any],
     *,
     env: dict[str, str] | None = None,
     state_dir: Path | None = None,
     home: Path | None = None,
 ) -> str | None:
-    """Antigravity `PreToolUse` 毫秒級壓縮探針：
-    若偵測到 `compaction_count` 新增（`<CONTEXT_SUMMARY>`、`Provider context handoff` 或 `CHECKPOINT`），
-    回傳一次性 `<= 1,200 bytes` 復原核對單（供 `{"decision": "allow", "reason": ...}` 合法回傳）；否則回 `None`。"""
+    """三家通用 `PreToolUse` 毫秒級壓縮／換手探針（Anti-Rot v1.1）：
+    - Antigravity 偵測到 `compaction_count` 新增（含 `CHECKPOINT truncated`）→ 一次性回傳 `<= 1,200 B` 復原單；
+    - 三家任一偵測到換帳號／換模型／`failed` 續接（`handoff_count` 新增）→ 視同壓縮一次性回傳含 `handoff` 標記之復原單；
+    - 同一次壓縮或換手嚴格只回灌一次；盲審目錄永遠回 `None`。"""
     meta = extract_payload_meta(raw_payload)
-    if not meta["is_agy"] or not meta["transcript_path"] or not meta["session_id"]:
+    if not meta["session_id"]:
+        return None
+    has_handoff_meta = bool(meta["provider_instance_id"] or meta["model"] or meta["previous_run_status"] in ("failed", "interrupted"))
+    if not meta["transcript_path"] and not has_handoff_meta:
         return None
     allowed, _ = passes_blind_gate_for_compact(raw_payload, env=env, state_dir=state_dir, home=home)
     if not allowed:
@@ -1437,17 +1608,70 @@ def probe_agy_pretool(
     if doc is None:
         return None
     comp = int(doc["metrics"].get("compaction_count") or 0)
-    acked = int(doc["hook_state"].get("pretool_acked_compaction") or 0)
-    if comp > acked:
+    acked_c = int(doc["hook_state"].get("pretool_acked_compaction") or 0)
+    hc = int(doc["hook_state"].get("handoff_count") or 0)
+    acked_h = int(doc["hook_state"].get("pretool_acked_handoff") or 0)
+    need_comp = meta["is_agy"] and comp > acked_c
+    need_handoff = hc > acked_h
+    if need_comp or need_handoff:
         with _anchors_lock(meta["session_id"], env=env, state_dir=sdir, home=home):
             doc = load_anchors(meta["session_id"], env=env, state_dir=sdir, home=home)
             comp = int(doc["metrics"].get("compaction_count") or 0)
-            acked = int(doc["hook_state"].get("pretool_acked_compaction") or 0)
-            if comp > acked:
-                doc["hook_state"]["pretool_acked_compaction"] = comp
+            acked_c = int(doc["hook_state"].get("pretool_acked_compaction") or 0)
+            hc = int(doc["hook_state"].get("handoff_count") or 0)
+            acked_h = int(doc["hook_state"].get("pretool_acked_handoff") or 0)
+            need_comp = meta["is_agy"] and comp > acked_c
+            need_handoff = hc > acked_h
+            if need_comp or need_handoff:
+                if need_comp:
+                    doc["hook_state"]["pretool_acked_compaction"] = comp
+                if need_handoff:
+                    doc["hook_state"]["pretool_acked_handoff"] = hc
                 save_anchors(doc, env=env, state_dir=sdir, home=home)
-                return render_six_checks(doc, agent="agy")
+                trig = "compact" if need_comp else "handoff"
+                return render_six_checks(doc, agent=meta["provider"], trigger=trig)
     return None
+
+
+def probe_agy_pretool(
+    raw_payload: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> str | None:
+    """相容既有 API：Antigravity `PreToolUse` 壓縮與換手探針。"""
+    meta = extract_payload_meta(raw_payload)
+    if not meta["is_agy"]:
+        return None
+    return probe_pretool_recovery(raw_payload, env=env, state_dir=state_dir, home=home)
+
+
+def run_tax04_claim_audit(
+    reply_text: str,
+    *,
+    cwd: str | None = None,
+    payload: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Anti-Rot v1.1（TAX-04 串接）：唯讀聯防呼叫 `done_check.check` 與 `claim_check.check`，
+    不修改 `done_check.py` 12-11 對照基準之預設 `log` 模式或主判定分母。"""
+    scripts_dir = str(Path(__file__).resolve().parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import claim_check
+    import done_check
+
+    text = str(reply_text or "")
+    c_res = claim_check.check(text)
+    d_res = done_check.check(text, cwd=str(cwd) if cwd else None, **(payload or {}))
+    return {
+        "done_triggered": bool(d_res.triggered),
+        "done_problems": list(d_res.problems),
+        "done_hints": list(d_res.hints),
+        "claim_blocked": bool(c_res.block),
+        "claim_phrases": [name for name, _ in c_res.claims],
+        "has_gap": bool(d_res.problems) or bool(c_res.block),
+    }
 
 
 def _active_cross_project_scope(doc: dict[str, Any]) -> list[str]:
@@ -1513,15 +1737,25 @@ def evaluate_stop_guards(
             if not has_transcript:
                 _record_file_touch(doc, fp, "write", reg_projects)
 
-        # 1. Antigravity 壓縮瞬間一次性復原核對注入（若此輪新增壓縮且尚未在 Stop 確認過）
+        # 1. Antigravity 壓縮或三家換帳號／failed 續接之一次性復原核對補位
         comp = int(doc["metrics"].get("compaction_count") or 0)
         stop_acked = int(doc["hook_state"].get("stop_acked_compaction") or 0)
         if meta["is_agy"] and comp > stop_acked:
             doc["hook_state"]["stop_acked_compaction"] = comp
             doc["hook_state"]["pretool_acked_compaction"] = max(int(doc["hook_state"].get("pretool_acked_compaction") or 0), comp)
             save_anchors(doc, env=env, state_dir=sdir, home=home)
-            recovery = render_six_checks(doc, agent="agy")
+            recovery = render_six_checks(doc, agent="agy", trigger="compact")
             return f"OmniKit 防壓縮失真護欄（偵測到第 {comp} 次上下文壓縮，請核對後再收尾，僅提醒這一次）：\n{recovery}", "agy-compaction-recovery"
+
+        hc = int(doc["hook_state"].get("handoff_count") or 0)
+        pre_h = int(doc["hook_state"].get("pretool_acked_handoff") or 0)
+        stop_h = int(doc["hook_state"].get("stop_acked_handoff") or 0)
+        if hc > max(pre_h, stop_h):
+            doc["hook_state"]["stop_acked_handoff"] = hc
+            doc["hook_state"]["pretool_acked_handoff"] = max(pre_h, hc)
+            save_anchors(doc, env=env, state_dir=sdir, home=home)
+            recovery = render_six_checks(doc, agent=meta["provider"], trigger="handoff")
+            return f"OmniKit 換手／異常續接復原護欄（偵測到換帳號／模型或前輪失敗續接，請核對原件後再收尾，僅提醒這一次）：\n{recovery}", "handoff-recovery"
 
         # 2. 防線 3：跨專案勾稽守衛（「本輪實質交付」嚴格只看當輪 turn_writes，絕不拿歷史累積 edited_py_files 誤攔純問答或單專案輪次）
         scope_projs = _active_cross_project_scope(doc)

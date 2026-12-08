@@ -1126,6 +1126,164 @@ def scan_transcripts(
     }
 
 
+def verify_papercut_bank(bank_path: Path) -> dict[str, Any]:
+    """TAX-04：驗證結構化 Papercut 回歸題庫 JSON（surface 白名單、case_id 唯一、確定性測試規格齊全、零高置信度密鑰）。"""
+    errors: list[str] = []
+    if not bank_path.is_file():
+        return {"ok": False, "case_count": 0, "errors": [f"找不到題庫檔：{bank_path}"]}
+    try:
+        raw_txt = bank_path.read_text(encoding="utf-8-sig")
+        doc = json.loads(raw_txt)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "case_count": 0, "errors": [f"題庫 JSON 解析失敗：{exc}"]}
+    if not isinstance(doc, dict) or not isinstance(doc.get("cases"), list) or not doc["cases"]:
+        return {"ok": False, "case_count": 0, "errors": ["題庫頂層必須包含非空 cases 陣列"]}
+
+    seen_ids: set[str] = set()
+    by_sev: dict[str, int] = {}
+    by_tax: dict[str, int] = {}
+    for idx, c in enumerate(doc["cases"]):
+        if not isinstance(c, dict):
+            errors.append(f"cases[{idx}] 不是物件")
+            continue
+        cid = str(c.get("case_id") or "").strip()
+        if not cid:
+            errors.append(f"cases[{idx}] 缺少 case_id")
+        elif cid in seen_ids:
+            errors.append(f"case_id 重複：{cid}")
+        else:
+            seen_ids.add(cid)
+        sf = str(c.get("surface") or "").strip()
+        ok_sf, err_sf = validate_surface(sf)
+        if not ok_sf:
+            errors.append(f"{cid or idx}: {err_sf}")
+        sev = str(c.get("severity") or "").strip().upper()
+        if sev not in ("P0", "P1", "P2"):
+            errors.append(f"{cid or idx}: severity 須為 P0/P1/P2，收到 {sev!r}")
+        else:
+            by_sev[sev] = by_sev.get(sev, 0) + 1
+        tax = str(c.get("taxonomy_id") or "").strip()
+        if not tax:
+            errors.append(f"{cid or idx}: 缺少 taxonomy_id")
+        else:
+            by_tax[tax] = by_tax.get(tax, 0) + 1
+        for req in ("title", "failure_scenario", "expected_guardrail_behavior"):
+            if not isinstance(c.get(req), str) or not c[req].strip():
+                errors.append(f"{cid or idx}: 缺少必填字串欄位 {req}")
+        spec = c.get("deterministic_test_spec")
+        if not isinstance(spec, dict) or not all(isinstance(spec.get(k), str) and spec[k].strip() for k in ("test_type", "input_fixture", "assertion")):
+            errors.append(f"{cid or idx}: deterministic_test_spec 缺少 test_type / input_fixture / assertion")
+        # 檢查題庫中是否誤殘留真實高置信度密鑰
+        blob = json.dumps(c, ensure_ascii=False)
+        for pat, _ in _REDACT_PATTERNS[:6]:
+            m = pat.search(blob)
+            if m and not re.search(r"(?i)redacted|dummy|example|fixture", m.group(0)):
+                errors.append(f"{cid or idx}: 偵測到疑似未脫敏高置信度密鑰樣式")
+                break
+    return {
+        "ok": not errors,
+        "bank_path": str(bank_path),
+        "case_count": len(doc["cases"]),
+        "by_severity": by_sev,
+        "by_taxonomy": by_tax,
+        "errors": errors,
+    }
+
+
+def import_papercut_bank(
+    state: Path,
+    bank_path: Path,
+    *,
+    severities: set[str] | None = None,
+    dry_run: bool = False,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """TAX-04：將已審定之 Papercut 回歸題庫 JSON 批次匯入 `~/.omnikit/harness/papercuts-state.json`（保留 case_id、去重、跳過配額攔截以便對接 omnikit-eval）。"""
+    ver = verify_papercut_bank(bank_path)
+    if not ver["ok"]:
+        return {"ok": False, "error": "題庫驗證未通過", "verify": ver}
+    doc_bank = json.loads(bank_path.read_text(encoding="utf-8-sig"))
+    wanted_sev = {s.strip().upper() for s in severities} if severities else {"P0", "P1", "P2"}
+    now_dt = utc_now(now)
+    ts = iso_utc(now_dt)
+
+    selected = [
+        c for c in doc_bank["cases"]
+        if str(c.get("severity") or "").strip().upper() in wanted_sev
+    ]
+    if dry_run:
+        return {
+            "ok": True,
+            "dry_run": True,
+            "matched": len(selected),
+            "imported": 0,
+            "updated": 0,
+            "case_ids": [c["case_id"] for c in selected],
+        }
+
+    imported = 0
+    updated = 0
+    item_ids: list[str] = []
+    with _state_lock(state) as locked:
+        if not locked:
+            return {"ok": False, "rejected_reason": "lock_timeout", "error": "狀態鎖忙碌逾時"}
+        st_doc = load_state(state)
+        items = st_doc["items"]
+        for c in selected:
+            sf = sanitize_text(c["surface"], limit=120)
+            sig = str(c.get("papercut_signal_hint") or "manual")
+            if sig not in VALID_SIGNALS:
+                sig = "manual"
+            cid = str(c["case_id"]).strip()
+            summary = sanitize_text(f"[{cid}/{c['severity']}] {c['title']}", limit=280)
+            spec = c.get("deterministic_test_spec") or {}
+            repro = sanitize_text(f"{spec.get('test_type', '')}: {spec.get('input_fixture', '')} => {spec.get('assertion', '')}", limit=400)
+            fp = make_fingerprint(sf, sig, summary, repro)
+            pc_id = f"PC-{fp}"
+            item_ids.append(pc_id)
+            ex = items.get(pc_id)
+            if ex is None:
+                items[pc_id] = {
+                    "id": pc_id,
+                    "fingerprint": fp,
+                    "surface": sf,
+                    "signal": sig,
+                    "status": "ready_for_triage",
+                    "count": 1,
+                    "sessions": [f"bank:{bank_path.stem}"],
+                    "first_session": f"bank:{bank_path.stem}",
+                    "first_seen": ts,
+                    "last_seen": ts,
+                    "summary": summary,
+                    "repro_hint": repro,
+                    "untrusted_context": False,
+                    "promoted_case": None,
+                    "resolved_commit": None,
+                    "resolved_at": None,
+                    "reopened_count": 0,
+                    "reopened_at": None,
+                    "source_case_id": cid,
+                    "taxonomy_id": str(c.get("taxonomy_id") or ""),
+                    "severity": str(c.get("severity") or ""),
+                }
+                imported += 1
+            else:
+                ex["last_seen"] = ts
+                ex["source_case_id"] = cid
+                ex["taxonomy_id"] = str(c.get("taxonomy_id") or "")
+                ex["severity"] = str(c.get("severity") or "")
+                updated += 1
+        save_state(state, st_doc, now=now_dt)
+    return {
+        "ok": True,
+        "dry_run": False,
+        "matched": len(selected),
+        "imported": imported,
+        "updated": updated,
+        "item_ids": item_ids,
+    }
+
+
 # ---------- CLI 與 --selftest ----------
 
 def selftest() -> int:
@@ -1235,6 +1393,38 @@ def selftest() -> int:
             blind_got == [] and got_sigs == {"PC-CLI-ERR", "PC-RETRY-THRASH"} and got_surfaces == {"script:dispatch.py"},
         )
 
+        # 8. TAX-04 題庫驗證與批次匯入（verify_papercut_bank + import_papercut_bank + promote 閉環）
+        bank_f = Path(tmp) / "sample-bank.json"
+        bank_f.write_text(
+            json.dumps({
+                "schema_version": "1.0",
+                "cases": [{
+                    "case_id": "PC-HIST-001",
+                    "title": "模板截斷原話還原",
+                    "taxonomy_id": "TAX-01",
+                    "severity": "P0",
+                    "surface": "hook:harness_hooks",
+                    "papercut_signal_hint": "manual",
+                    "failure_scenario": "7 KB 模板擠爆摘要",
+                    "expected_guardrail_behavior": "先剝模板再存原話",
+                    "deterministic_test_spec": {
+                        "test_type": "hook_unit",
+                        "input_fixture": "含模板之合成 transcript",
+                        "assertion": "verbatim_prompts 不含模板",
+                    },
+                }],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        vb = verify_papercut_bank(bank_f)
+        ib = import_papercut_bank(st2, bank_f, now=t0)
+        ib_dup = import_papercut_bank(st2, bank_f, now=t0)
+        check(
+            "題庫驗證與批次匯入：驗證通過、首次匯入為 ready_for_triage、重複匯入冪等去重",
+            vb["ok"] and vb["case_count"] == 1
+            and ib["ok"] and ib["imported"] == 1 and ib_dup["imported"] == 0 and ib_dup["updated"] == 1,
+        )
+
     print(f"\n{'papercut.py selftest：全部通過' if not failures else f'papercut.py selftest：{len(failures)} 項失敗'}")
     return 1 if failures else 0
 
@@ -1283,6 +1473,16 @@ def main(argv: list[str] | None = None) -> int:
     p_scan.add_argument("--since", default=None, help="YYYY-MM-DD")
     p_scan.add_argument("--dry-run", action="store_true")
     p_scan.add_argument("--json", action="store_true")
+
+    p_vb = sub.add_parser("verify-bank", help="驗證結構化 Papercut 回歸題庫 JSON")
+    p_vb.add_argument("bank", help="題庫 JSON 路徑")
+    p_vb.add_argument("--json", action="store_true")
+
+    p_ib = sub.add_parser("import-bank", help="批次匯入 Papercut 回歸題庫至本機 papercuts 狀態並對接 omnikit-eval")
+    p_ib.add_argument("bank", help="題庫 JSON 路徑")
+    p_ib.add_argument("--severity", default="", help="僅匯入指定嚴重度（逗號分隔，如 P0,P1）")
+    p_ib.add_argument("--dry-run", action="store_true")
+    p_ib.add_argument("--json", action="store_true")
 
     args = ap.parse_args(args_in)
     st = resolve_state_dir(args.state_dir)
@@ -1362,6 +1562,28 @@ def main(argv: list[str] | None = None) -> int:
             for s in res["signals"][:10]:
                 print(f"  - [{s['signal']}] {s['surface']}：{s['summary']}")
         return 0
+
+    if args.cmd == "verify-bank":
+        res = verify_papercut_bank(Path(args.bank))
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif res["ok"]:
+            print(f"題庫驗證通過：{res['case_count']} 題（{res['by_severity']}）")
+        else:
+            print(f"題庫驗證失敗（{len(res['errors'])} 項）：\n- " + "\n- ".join(res["errors"][:10]), file=sys.stderr)
+        return 0 if res["ok"] else 2
+
+    if args.cmd == "import-bank":
+        sevs = {s.strip().upper() for s in args.severity.split(",") if s.strip()} if args.severity else None
+        res = import_papercut_bank(st, Path(args.bank), severities=sevs, dry_run=args.dry_run)
+        if args.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        elif res["ok"]:
+            mode = "預覽" if res["dry_run"] else f"新增 {res['imported']}、更新 {res['updated']}"
+            print(f"題庫匯入完成（符合 {res['matched']} 題，{mode}）")
+        else:
+            print(f"題庫匯入失敗：{res.get('error')}", file=sys.stderr)
+        return 0 if res["ok"] else 2
 
     ap.print_help()
     return 2
