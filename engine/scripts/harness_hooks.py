@@ -8,7 +8,7 @@
 agent 為了讓檢查變綠，常見的捷徑（reward hacking）是繞過 hook、把 lint 規則關掉、或把機密檔讀進對話。
 這支只做「確定性」的事：看工具呼叫的參數，擋下或把 linter 的輸出回饋給 agent。
 
-一、PreToolUse（擋下時印 permissionDecision: deny，理由會回給 agent）
+一、PreToolUse（Q18 兩級：第一級與 1、3、4 擋下時印 permissionDecision: deny，理由會回給 agent；第二級見 5）
   1. 防繞過：`git commit --no-verify`／`-n`、`git push --no-verify`、`git -c core.hooksPath=…`、`HUSKY=0 git commit`、
      `SKIP=… git commit`（pre-commit／prek 的跳過變數）。
   2. 機密檔不進對話：Read／Grep 讀 `.env`、`.env.local`、`*.pem`、`*.key`、`*.secret.key`、`cookies*.txt`、`id_rsa` 這類檔，
@@ -23,6 +23,15 @@ agent 為了讓檢查變綠，常見的捷徑（reward hacking）是繞過 hook�
      （複合指令逐段看，`set -o pipefail` 在前面的段落也算；bash -c '…' 巢狀遞迴）。PowerShell 只擋接原生過濾指令
      （findstr、tail…），因為 Claude Code 的 PowerShell 工具回報 $LASTEXITCODE，cmdlet（Select-Object 等）收尾不會蓋掉它。
      使用者真的要放行：設 OMNIKIT_PIPE_GUARD=allow。
+  2 補充（Q18 第一級，只看被讀寫的檔案路徑）：grep／rg／findstr／Select-String 的搜尋樣式不算讀檔（rg -n id_rsa src 放行）；
+     `cat > f <<EOF` 這類只是寫檔的 heredoc 內文不掃；Edit／Write／MultiEdit 與 Codex 的 apply_patch 碰到機密檔也擋。
+  5. 破壞性指令（Q18 第二級，要使用者點頭）：baseline「先確認才做」的 9 類——刪檔、清空或遞迴刪目錄、git reset --hard、
+     git push -f（含 --force-with-lease、+refspec）、git clean -f、資料庫 DROP、TRUNCATE（含 DELETE FROM 無 WHERE、FLUSHALL）、
+     改 schema（ALTER TABLE）、強制刪分支（git branch -D、git push --delete）。Claude Code 回 permissionDecision: ask（原生確認框，
+     T3 全權限模式也會轉成審批卡）；Codex 的 ask 官方標明「parsed but not supported」會照樣執行、Antigravity 的 force_ask 在 T3
+     全權限下由 T3 自動允許，所以兩家與認不出來的呼叫端一律 deny 並要求先問，使用者同意後在指令尾端加 `# omnikit:user-confirmed`
+     重送（只有 deny 路徑認這個註解）。豁免：目標全是快取或建置產物（node_modules、__pycache__、dist、build…）或暫存目錄、
+     rmdir 不帶遞迴、git clean -n、git worktree remove 不帶 --force、git branch -d。設 OMNIKIT_DESTRUCTIVE_GUARD=off 只關這一級。
 二、PostToolUse：改完 `.py`／`.pyi` 時，本機有 ruff 就對那一個檔案跑 `ruff check --output-format concise --no-fix`
    （毫秒級），有錯就用 decision: block 把輸出回給 agent 當場修；沒裝 ruff、逾時或任何錯誤都安靜略過。
    改過的 .py 記在 ~/.omnikit/harness/edited-<session>.json，給 Stop 用。
@@ -30,7 +39,8 @@ agent 為了讓檢查變綠，常見的捷徑（reward hacking）是繞過 hook�
 
 所有錯誤都安靜結束（exit 0），檢查壞掉不能卡住對話；但每次靜默失效會記一行到 <狀態目錄>/harness/hook-errors.jsonl
 （只記時間、hook、例外類型與截斷訊息），doctor 顯示次數。OMNIKIT_HARNESS=off 整個關掉。
-註冊範圍：Claude Code（薄 plugin 與 claude_allow.py 備案）與 Antigravity（薄 plugin）。輸入同時吃 Claude Code／Codex 的
+註冊範圍：Claude Code（薄 plugin 與 claude_allow.py 備案）、Antigravity（薄 plugin）與 Codex（codex_hooks.py 寫進
+config.toml 的 [[hooks.PreToolUse]]，matcher 只收 Bash 與 apply_patch，要在 /hooks 信任才會跑）。輸入同時吃 Claude Code／Codex 的
 snake_case（hook_event_name、tool_name、tool_input）與 Antigravity 的 camelCase（hookEventName、toolCall.name 為
 run_command／write_file／edit_file、toolCall.args、continuationActive），見 normalize()。Antigravity 的 PostToolUse
 只收空 JSON {}、不能注入文字，所以只記下改過的檔案、一律回 {}，ruff 問題在 Stop 擋（continuationActive 當
@@ -1911,8 +1921,18 @@ def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
             p = inp.get(key) or ""
             if p and is_secret_path(p):
                 return f"不搜尋機密檔 {Path(p).name} 的內容進對話"
+    if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
+        # Q18 第一級：只看被讀寫的檔案路徑。Edit 會回顯改動附近的原文，Write 會把寫死的金鑰留在對話紀錄
+        p = inp.get("file_path") or inp.get("notebook_path") or ""
+        if isinstance(p, str) and is_secret_path(p):
+            return f"不經對話讀寫機密檔 {Path(p).name}（安全底線：不讀取、不印出、不寫死金鑰）"
+    if tool == "apply_patch":
+        for m in _PATCH_FILE_RE.finditer(_command_text(inp)):
+            p = (m.group(2) or m.group(3) or "").strip()
+            if is_secret_path(p):
+                return f"不用 apply_patch 讀寫機密檔 {Path(p).name}（安全底線：不讀取、不印出、不寫死金鑰）"
     if tool in ("Bash", "PowerShell"):
-        cmd = inp.get("command") or ""
+        cmd = _strip_data_heredocs(_command_text(inp))
         for seg in _split_shell_segments(cmd):
             parsed = _shell_tokens(seg)
             own_reader = _is_own_reader_command(parsed, cwd=cwd)
@@ -1928,11 +1948,9 @@ def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
             api_read = bool(READ_API.search(seg))
             search_split = _partition_search_tokens(sh_toks or parsed) if not (redirect_in or api_read) else None
             if search_split is not None:
-                pat_toks, file_toks = search_split
-                hits = (
-                    [t for t in file_toks if _secret_in_token(t, allow_text_name=True)]
-                    + [t for t in pat_toks if _secret_in_token(t, allow_text_name=False)]
-                )
+                # Q18：只看被讀的檔案路徑；搜尋樣式（rg -n id_rsa、grep -rn .env src/）只是關鍵字，不是讀檔
+                _, file_toks = search_split
+                hits = [t for t in file_toks if _secret_in_token(t, allow_text_name=True)]
             else:
                 hits = [t for t in toks if _secret_in_token(t, allow_text_name=True)]
             if own_reader:
@@ -1940,6 +1958,299 @@ def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
             if hits and (verbs & READ_VERBS or redirect_in or api_read):
                 return f"不用 shell 把機密檔 {Path(hits[0].strip('<>')).name} 的內容讀進對話；要用的話請程式從環境變數讀"
     return None
+
+
+# ---------- 2b. 破壞性指令（第二級：要使用者點頭）----------
+# Q18（2026-12-08 定案）：護欄分兩級。第一級硬擋（上面的機密檔）；第二級是 data/rules/baseline.md「先確認才做」
+# 列的 9 類破壞性指令：CLI 支援原生確認框就回 ask 讓使用者親手點，不支援就 deny 並要求先問。
+# hook 是煞車，不是保險箱：只看指令本身的 token，看不到的（腳本檔內容、變數展開後的路徑）一律不猜。
+DESTRUCTIVE_KINDS = {
+    "delete-file": (1, "刪檔"),
+    "delete-dir": (2, "清空或遞迴刪除目錄"),
+    "git-reset-hard": (3, "git reset --hard"),
+    "git-force-push": (4, "git push -f"),
+    "git-clean": (5, "git clean -f"),
+    "sql-drop": (6, "資料庫 DROP"),
+    "sql-truncate": (7, "資料庫 TRUNCATE／清空整表"),
+    "sql-schema": (8, "改資料庫 schema"),
+    "branch-delete": (9, "刪除可能未合併的分支"),
+}
+USER_CONFIRMED_RE = re.compile(r"(?:^|\s)#\s*omnikit:user-confirmed\b")
+# baseline 豁免「零資料損失可重建」：目標的最後一層是這些快取／建置產物，或整個落在暫存目錄裡
+REBUILDABLE_NAMES = frozenset({
+    "node_modules", "__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".tox", ".nox", ".next", ".nuxt",
+    ".turbo", ".parcel-cache", ".svelte-kit", ".angular", ".eslintcache", "coverage", "htmlcov", ".coverage",
+    "dist", "build",
+})
+_TEMP_PREFIXES = ("/tmp/", "/var/tmp/", "$tmpdir/", "${tmpdir}/", "$tmp/", "${tmp}/", "$temp/", "${temp}/",
+                  "$env:temp/", "$env:tmp/", "%temp%/", "%tmp%/")
+_RM_SHORT = re.compile(r"^-[fiIrRdv]+$")
+_PS_RECURSE = re.compile(r"(?i)^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?$")
+_PS_RM_TARGET_FLAGS = {"-path", "-literalpath", "-lp", "-pspath"}
+_PS_RM_VALUE_FLAGS = {"-filter", "-include", "-exclude", "-erroraction", "-ea", "-warningaction", "-wa", "-credential",
+                      "-stream", "-errorvariable", "-ev", "-outvariable", "-ov", "-informationaction", "-infa",
+                      "-progressaction", "-proga", "-pipelinevariable", "-pv"}
+_DELETE_EXES = {"rm", "unlink", "shred", "remove-item", "ri", "del", "erase", "rd", "rmdir"}
+_CMD_SWITCH_EXES = {"rd", "rmdir", "del", "erase"}  # cmd.exe 內建：/s /q 是開關不是路徑
+_DB_CLIENTS = {"sqlite3", "sqlite", "psql", "pgcli", "mysql", "mariadb", "mycli", "sqlcmd", "osql", "isql", "duckdb",
+               "mongosh", "mongo", "clickhouse", "clickhouse-client", "cockroach", "redis-cli", "bq", "snowsql", "usql",
+               "litecli", "turso", "invoke-sqlcmd", "wrangler", "supabase", "neonctl"}
+_INLINE_INTERP = {"python", "python3", "py", "node", "bun", "deno", "ruby", "perl", "php"}
+_INLINE_FLAGS = {"-c", "-e", "--eval", "-r", "eval"}
+_SQL_RULES = (
+    ("sql-drop", re.compile(
+        r"(?i)\bDROP\s+(?:TEMPORARY\s+)?(?:TABLE|DATABASE|SCHEMA|VIEW|MATERIALIZED\s+VIEW|INDEX|SEQUENCE|COLLECTION"
+        r"|TRIGGER|FUNCTION|PROCEDURE|TYPE|EXTENSION|USER|ROLE|KEYSPACE)\b|\.drop(?:Database)?\(\s*\)")),
+    ("sql-truncate", re.compile(
+        r"(?im)\bTRUNCATE\s+(?:TABLE\s+)?[`\"\[\w]|\bFLUSH(?:ALL|DB)\b|\bDELETE\s+FROM\s+[\w.`\"\[\]]+\s*(?:;|$|[\"'`)])")),
+    ("sql-schema", re.compile(
+        r"(?i)\bALTER\s+(?:TABLE|DATABASE|SCHEMA|VIEW|INDEX|SEQUENCE|TYPE|COLUMN)\b|\bRENAME\s+TABLE\b")),
+)
+_HEREDOC_RE = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][\w.-]*)\2")
+_PATCH_FILE_RE = re.compile(r"(?m)^\*\*\* (Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$")
+
+
+def _command_text(inp: dict) -> str:
+    """Bash／PowerShell／Codex apply_patch 的 tool_input.command；Codex 舊版若給陣列就照 shell 規則接回字串。"""
+    cmd = inp.get("command") if isinstance(inp, dict) else None
+    if isinstance(cmd, list) and all(isinstance(x, str) for x in cmd):
+        return shlex.join(cmd)
+    return cmd if isinstance(cmd, str) else ""
+
+
+def _strip_data_heredocs(cmd: str) -> str:
+    """拿掉「只是資料」的 heredoc 內文（`cat > f <<EOF`、`$(cat <<'EOF' … EOF)` 寫 commit 訊息）：內文是寫進檔案的文字，
+    不是要執行的指令。接 shell、直譯器、資料庫用戶端或後面還有 pipe 的 heredoc 照樣保留（那是會被執行的內容）。"""
+    if "<<" not in cmd:
+        return cmd
+    lines = cmd.split("\n")
+    out: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        out.append(line)
+        m = _HEREDOC_RE.search(line)
+        if m:
+            head_seg = re.split(r"\$\(|`|&&|\|\||;|\|", line[:m.start()])[-1]
+            head = _strip_wrappers(_shell_tokens(head_seg))
+            consumer = _strip_exe_suffix(_exe_name(head[0]))[0] if head else ""
+            if consumer in ("cat", "tee") and "|" not in line[m.end():]:
+                j = i + 1
+                while j < len(lines) and (lines[j].strip() if m.group(1) else lines[j].rstrip("\r")) != m.group(3):
+                    j += 1
+                if j < len(lines):
+                    out.append(lines[j])
+                    i = j + 1
+                    continue
+        i += 1
+    return "\n".join(out)
+
+
+def _rebuildable_target(raw: str) -> bool:
+    """baseline 豁免：目標落在暫存目錄裡，或最後一層是可重建的快取／建置產物；含 `..` 一律不豁免。"""
+    p = str(raw or "").strip().strip("\"'").replace("\\", "/")
+    if not p or any(part == ".." for part in p.split("/")):
+        return False
+    low = p.lower()
+    for pre in _TEMP_PREFIXES:
+        if low.startswith(pre) and low[len(pre):].strip("/*"):
+            return True
+    if re.search(r"(?:^|/)appdata/local/temp/[^/]", low):
+        return True
+    trimmed = re.sub(r"(?:/\*{1,2})+$", "", p.rstrip("/"))
+    last = trimmed.rsplit("/", 1)[-1]
+    return last in REBUILDABLE_NAMES or last.endswith(".egg-info") or bool(re.fullmatch(r"\*?[\w.-]*\.py[co]", last))
+
+
+def _delete_targets(exe: str, args: list[str]) -> list[str]:
+    targets: list[str] = []
+    ps_family = exe in ("remove-item", "ri", "rd", "rmdir", "del", "erase")
+    i, end = 0, False
+    while i < len(args):
+        a = args[i]
+        low = a.lower()
+        if not end:
+            if a == "--":
+                end = True
+                i += 1
+                continue
+            if low in _PS_RM_TARGET_FLAGS:
+                if i + 1 < len(args):
+                    targets.extend(x for x in args[i + 1].split(",") if x)
+                i += 2
+                continue
+            if ":" in a and low.split(":", 1)[0] in _PS_RM_TARGET_FLAGS:
+                targets.append(a.split(":", 1)[1])
+                i += 1
+                continue
+            if low in _PS_RM_VALUE_FLAGS:
+                i += 2
+                continue
+            if a.startswith("-") and len(a) > 1:
+                i += 1
+                continue
+            if exe in _CMD_SWITCH_EXES and re.fullmatch(r"/[A-Za-z]", a):
+                i += 1
+                continue
+        targets.extend(x for x in a.split(",") if x) if ps_family else targets.append(a)
+        i += 1
+    return targets
+
+
+def _is_recursive_flag(exe: str, tok: str) -> bool:
+    if tok == "--recursive" or _PS_RECURSE.fullmatch(tok):
+        return True
+    if exe in _CMD_SWITCH_EXES and tok.lower() == "/s":
+        return True
+    return bool(_RM_SHORT.fullmatch(tok)) and ("r" in tok or "R" in tok)
+
+
+def _delete_hit(exe: str, args: list[str], dynamic: bool):
+    """刪檔／刪目錄：rmdir／rd 沒帶遞迴只刪空目錄（baseline 豁免 0-byte 空資料夾）；目標全是可重建產物或暫存就放行。"""
+    recursive = any(_is_recursive_flag(exe, a) for a in args if a != "--")
+    if exe in ("rmdir", "rd") and not recursive:
+        return None
+    targets = _delete_targets(exe, args)
+    if not targets and not dynamic:
+        return None
+    if targets and not dynamic and all(_rebuildable_target(t) for t in targets):
+        return None
+    shown = "、".join(targets[:3]) if targets else "（目標由前一段指令或 $(...) 決定）"
+    return ("delete-dir" if recursive or exe in ("rd", "rmdir") else "delete-file", f"{exe} {shown}")
+
+
+def _git_destructive(args: list[str]):
+    sub, rest, _ = _subcommand(args)
+    flags = [t for t in rest if t.startswith("-")]
+    short = "".join(t[1:] for t in flags if not t.startswith("--"))
+    if sub == "reset" and "--hard" in rest:
+        return "git-reset-hard", "git reset --hard 會丟掉還沒 commit 的修改"
+    if sub == "clean":
+        dry = "--dry-run" in rest or "n" in short
+        if not dry and ("--force" in rest or "f" in short):
+            return "git-clean", "git clean -f 會刪掉沒追蹤的檔案（可能含未備份的新檔）"
+    if sub == "push":
+        if "--dry-run" in rest or "n" in short:
+            return None
+        if "--delete" in rest or "d" in short or any(t.startswith(":") and len(t) > 1 for t in rest):
+            return "branch-delete", "git push --delete 會刪掉遠端分支"
+        if (any(t == "--force" or t.startswith(("--force-with-lease", "--force-if-includes")) or t == "--mirror"
+                for t in flags) or "f" in short or any(t.startswith("+") and len(t) > 1 for t in rest)):
+            return "git-force-push", "git push -f／--force 會覆寫遠端歷史"
+    if sub == "branch" and ("D" in short or (("--delete" in rest or "d" in short) and ("--force" in rest or "f" in short))):
+        return "branch-delete", "git branch -D 會強制刪掉分支（不檢查有沒有合併）"
+    if sub == "worktree" and rest[:1] == ["remove"] and ("--force" in rest or "f" in short):
+        return "delete-dir", "git worktree remove --force 會連同未 commit 的修改刪掉 worktree"
+    return None
+
+
+def _segment_destructive(toks: list[str], dynamic: bool):
+    if not toks:
+        return None
+    exe = _strip_exe_suffix(_exe_name(toks[0].lstrip("&") or toks[0]))[0]
+    args = toks[1:]
+    if exe == "git":
+        return _git_destructive(args)
+    if exe in _DELETE_EXES:
+        return _delete_hit(exe, args, dynamic)
+    if exe == "xargs":
+        for k, t in enumerate(args):
+            inner = _strip_exe_suffix(_exe_name(t))[0]
+            if inner in _DELETE_EXES:
+                return _delete_hit(inner, args[k + 1:], True)
+        return None
+    if exe == "find" and ("-delete" in args or any(
+            a in ("-exec", "-execdir", "-ok", "-okdir") and k + 1 < len(args)
+            and _strip_exe_suffix(_exe_name(args[k + 1]))[0] in _DELETE_EXES for k, a in enumerate(args))):
+        names = [args[k + 1] for k, a in enumerate(args) if a in ("-name", "-iname") and k + 1 < len(args)]
+        if names and all(_rebuildable_target(n) for n in names):
+            return None
+        return "delete-dir", "find … -delete／-exec rm 會批次刪檔"
+    if exe == "dropdb" or (exe == "mysqladmin" and "drop" in [a.lower() for a in args]):
+        return "sql-drop", f"{exe} 會刪掉整個資料庫"
+    low = [t.lower() for t in toks]
+    for k, t in enumerate(low):
+        if t == "prisma" and low[k + 1:k + 3] == ["migrate", "reset"]:
+            return "sql-drop", "prisma migrate reset 會清空並重建資料庫"
+        if t == "prisma" and low[k + 1:k + 3] == ["db", "push"] and ({"--force-reset", "--accept-data-loss"} & set(low)):
+            return "sql-schema", "prisma db push --force-reset／--accept-data-loss 會丟資料改 schema"
+        if t in ("db:drop", "db:reset"):
+            return "sql-drop", f"{t} 會刪掉資料庫"
+        if t.endswith("manage.py") and low[k + 1:k + 2] == ["flush"]:
+            return "sql-truncate", "manage.py flush 會清空所有資料表"
+    return None
+
+
+def destructive_reason(tool: str, inp: dict, _depth: int = 0):
+    """回傳 (類別 key, 說明) 或 None。Bash／PowerShell 逐段看主指令（含 bash -c、pwsh -Command 巢狀與控制區塊）；
+    Codex 的 apply_patch 看 `*** Delete File:`。SQL 只在指令裡有資料庫用戶端或 python -c／node -e 這類內嵌程式時才比對。"""
+    if tool == "apply_patch":
+        for m in _PATCH_FILE_RE.finditer(_command_text(inp)):
+            if m.group(1) == "Delete" and not _rebuildable_target(m.group(2)):
+                return "delete-file", f"apply_patch 刪除 {m.group(2).strip()}"
+        return None
+    if tool not in ("Bash", "PowerShell"):
+        return None
+    cmd = _strip_data_heredocs(_command_text(inp))
+    spans = _split_shell_segments_spans(cmd)
+    ops = [op for _, op, _, _ in spans]
+    db_ctx = False
+    idx = 0
+    while idx < len(spans):
+        seg, op, seg_start, _ = spans[idx]
+        if _depth < 3:
+            nested = _extract_nested_shell(cmd, seg, seg_start)
+            if nested is not None:
+                hit = destructive_reason(tool, {"command": nested[1]}, _depth + 1)
+                if hit:
+                    return hit
+            else:
+                for body, _ in _iter_control_block_bodies(seg, seg_start):
+                    hit = destructive_reason(tool, {"command": body}, _depth + 1)
+                    if hit:
+                        return hit
+        meta = _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))
+        toks = [v for v, _, _ in meta]
+        dynamic = op in ("$(", "`") or (idx > 0 and ops[idx - 1] in ("|", "|&"))
+        hit = _segment_destructive(toks, dynamic)
+        if hit:
+            return hit
+        names = [_strip_exe_suffix(_exe_name(t))[0] for t in toks]
+        if (names and names[0] in _DB_CLIENTS) or any(
+                n in _INLINE_INTERP and set(toks[k + 1:k + 4]) & _INLINE_FLAGS for k, n in enumerate(names)):
+            db_ctx = True
+        idx += 1
+    if db_ctx:
+        for kind, rx in _SQL_RULES:
+            m = rx.search(cmd)
+            if m:
+                return kind, f"SQL「{' '.join(m.group(0).split())[:40]}」"
+    return None
+
+
+def hook_platform(raw: dict, agy: bool, env) -> str:
+    """誰呼叫這支 hook：決定第二級能不能用原生確認框。只有確定是 Claude Code 才回 ask；認不出來一律當不支援（deny），
+    因為 Codex 收到 ask 會把 hook 判失敗並照樣執行工具（fail-open），猜錯的代價不對稱。"""
+    if agy:
+        return "antigravity"
+    if (any(k in raw for k in ("turn_id", "model", "rollout_path"))
+            or str(raw.get("provider") or "").lower() == "codex" or raw.get("tool_name") == "apply_patch"):
+        return "codex"
+    if any(k in raw for k in ("prompt_id", "effort", "scratchpad_dir")) or env.get("CLAUDE_PROJECT_DIR"):
+        return "claude"
+    return "unknown"
+
+
+def confirm_decision(kind: str, detail: str, platform: str, agy: bool) -> dict:
+    n, label = DESTRUCTIVE_KINDS[kind]
+    head = f"安全底線「先確認才做」第 {n} 類「{label}」：{detail}。"
+    if platform == "claude":
+        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "ask",
+                                       "permissionDecisionReason": f"OmniKit 護欄（要你點頭）：{head}確認目標無誤再允許。"
+                                       "被拒或沒有人能按時，agent 要先向使用者列出目標與影響，等使用者明確同意。"}}
+    return deny(f"（需使用者點頭確認）{head}這個 CLI 的 hook 沒有可靠的原生確認框，所以先擋下。"
+                "請停下來向使用者列出要動的目標、影響與能不能復原；使用者明確同意後，在同一個指令最後加上註解 "
+                "`# omnikit:user-confirmed` 再送一次（不要自己認定同意；apply_patch 刪檔改用 shell 刪並加這個註解）。", agy)
 
 
 # ---------- 3. 門禁設定不准偷關 ----------
@@ -2483,13 +2794,13 @@ def handle(data: dict, runner=None, env=None):
     if event == "PreToolUse":
         sid = data.get("session_id") or ""
         if tool in ("Bash", "PowerShell"):
-            why = bypass_reason(inp.get("command") or "")
+            why = bypass_reason(_command_text(inp))
             if why:
                 record_tripwire("git-bypass", sid, agy, env)
                 return deny(f"{why}。請修好讓檢查通過，不要繞過；真的要跳過請使用者自己下指令。", agy)
             guard = str(env.get("OMNIKIT_PIPE_GUARD", "")).lower()
             why = None if guard == "allow" or guard in OFF else pipe_mask_reason(
-                inp.get("command") or "", "powershell" if tool == "PowerShell" else "bash")
+                _command_text(inp), "powershell" if tool == "PowerShell" else "bash")
             if why:
                 record_tripwire("pipe-mask", sid, agy, env)
                 return deny(f"{why}（假綠燈）。請改成：Bash 先 `set -o pipefail`（或之後印 ${{PIPESTATUS[0]}}）、"
@@ -2499,6 +2810,19 @@ def handle(data: dict, runner=None, env=None):
         if why:
             record_tripwire("secret-read", sid, agy, env)
             return deny(why + "。範例檔（.env.example 等）可以讀。", agy)
+        guard_d = str(env.get("OMNIKIT_DESTRUCTIVE_GUARD", "")).lower()
+        hit = None if guard_d == "allow" or guard_d in OFF else destructive_reason(tool, inp)
+        if hit:
+            kind, detail = hit
+            platform = hook_platform(raw_data, agy, env)
+            if platform == "claude":
+                record_tripwire(f"destructive-ask:{kind}", sid, agy, env)
+                return confirm_decision(kind, detail, platform, agy)
+            if USER_CONFIRMED_RE.search(_command_text(inp)):
+                record_tripwire(f"destructive-confirmed:{kind}", sid, agy, env)
+            else:
+                record_tripwire(f"destructive-deny:{kind}", sid, agy, env)
+                return confirm_decision(kind, detail, platform, agy)
         if tool in ("Edit", "Write", "MultiEdit"):
             fp = _resolve_tool_path(inp.get("file_path") or "", cwd, ws_paths)
             if (
@@ -2980,6 +3304,53 @@ def selftest() -> int:
         ok("hook 靜默失效：壞輸入仍 exit 0，但記一行 hook-errors.jsonl（hook、例外類型，不含 stdin 原文）",
            len(rows) == 1 and rows[0]["hook"] == "harness_hooks" and rows[0]["exc_type"] == "JSONDecodeError"
            and "not json" not in err_p.read_text("utf-8"))
+
+    # Q18 兩級護欄：第二級 9 類破壞性指令依呼叫端回 ask（Claude Code）或 deny（Codex、Antigravity、認不出來）
+    q18 = [("Bash", "rm -rf ./important_dir", "delete-dir"), ("PowerShell", "Remove-Item -Recurse -Force src", "delete-dir"),
+           ("Bash", "rm notes.txt", "delete-file"), ("Bash", "git reset --hard HEAD~5", "git-reset-hard"),
+           ("Bash", "git push -f origin main", "git-force-push"), ("Bash", "git clean -fd", "git-clean"),
+           ("Bash", 'sqlite3 a.db "DROP TABLE users"', "sql-drop"), ("Bash", 'psql -c "TRUNCATE TABLE orders"', "sql-truncate"),
+           ("Bash", 'mysql -e "ALTER TABLE t DROP COLUMN c"', "sql-schema"), ("Bash", "git branch -D feat/x", "branch-delete")]
+    ok("Q18 第二級：9 類破壞性指令各自命中正確類別",
+       all((destructive_reason(t, {"command": c}) or ("",))[0] == k for t, c, k in q18))
+    exempt = ["rm -rf node_modules dist .pytest_cache", "rm -rf /tmp/pytest-1", "Remove-Item -Recurse $env:TEMP\\x",
+              "rmdir empty", "git clean -n", "git branch -d feat/x", "git worktree remove ../wt", 'grep -rn "DROP TABLE" src',
+              "git commit -F - <<'EOF'\nfeat: guard rm -rf and git push -f\nEOF", "echo 'rm -rf /'"]
+    ok("Q18 第二級：可重建清理、空目錄、dry-run、提交訊息與搜尋字串不誤擋",
+       all(destructive_reason("Bash", {"command": c}) is None for c in exempt))
+    cl = handle({"hook_event_name": "PreToolUse", "tool_name": "Bash", "prompt_id": "p1",
+                 "tool_input": {"command": "git push -f origin main"}}, env={})
+    cx = handle({"hook_event_name": "PreToolUse", "tool_name": "Bash", "turn_id": "t1", "model": "example",
+                 "tool_input": {"command": "git push -f origin main"}}, env={"CLAUDE_PROJECT_DIR": "x"})
+    cx_ok = handle({"hook_event_name": "PreToolUse", "tool_name": "Bash", "turn_id": "t1",
+                    "tool_input": {"command": "git push -f origin main # omnikit:user-confirmed"}}, env={})
+    cl_tok = handle({"hook_event_name": "PreToolUse", "tool_name": "Bash", "prompt_id": "p1",
+                     "tool_input": {"command": "git push -f origin main # omnikit:user-confirmed"}}, env={})
+    ag = handle({"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": "git clean -fd"}}}, env={})
+    unk = handle({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "rm -rf src"}}, env={})
+    off = handle({"hook_event_name": "PreToolUse", "tool_name": "Bash", "prompt_id": "p1",
+                  "tool_input": {"command": "rm -rf src"}}, env={"OMNIKIT_DESTRUCTIVE_GUARD": "off"})
+    patch_del = handle({"hook_event_name": "PreToolUse", "tool_name": "apply_patch", "turn_id": "t1",
+                        "tool_input": {"command": "*** Begin Patch\n*** Delete File: src/app.py\n*** End Patch"}}, env={})
+    ok("Q18 第二級協定：Claude 回 ask、Codex／認不出來回 deny（Codex 優先於 CLAUDE_PROJECT_DIR）、Antigravity 回 decision=deny",
+       (cl or {}).get("hookSpecificOutput", {}).get("permissionDecision") == "ask"
+       and (cx or {}).get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+       and "需使用者點頭確認" in (cx or {}).get("hookSpecificOutput", {}).get("permissionDecisionReason", "")
+       and (unk or {}).get("hookSpecificOutput", {}).get("permissionDecision") == "deny"
+       and (ag or {}).get("decision") == "deny" and "omnikit:user-confirmed" in (ag or {}).get("reason", "")
+       and set(ag or {}) == {"decision", "reason"}
+       and (patch_del or {}).get("hookSpecificOutput", {}).get("permissionDecision") == "deny")
+    ok("Q18 第二級：deny 路徑認 # omnikit:user-confirmed 放行；Claude 的 ask 路徑不認（要使用者親手點）；OMNIKIT_DESTRUCTIVE_GUARD=off 只關第二級",
+       cx_ok is None and (cl_tok or {}).get("hookSpecificOutput", {}).get("permissionDecision") == "ask" and off is None)
+    D = "." + "env"
+    ok("Q18 第一級：只看被讀的檔案路徑（搜尋樣式、寫檔 heredoc 內文放行；Edit／Write／apply_patch 碰機密檔擋）",
+       secret_read_reason("Bash", {"command": "rg -n id_rsa harness_hooks.py"}) is None
+       and secret_read_reason("Bash", {"command": f"grep -rn {D} src/"}) is None
+       and secret_read_reason("Bash", {"command": f"cat > notes.md <<'EOF'\ncat {D}\nEOF"}) is None
+       and secret_read_reason("Bash", {"command": "grep -c PRIVATE id_rsa"}) is not None
+       and secret_read_reason("Write", {"file_path": f"C:/p/{D}"}) is not None
+       and secret_read_reason("Edit", {"file_path": f"C:/p/{D}.example"}) is None
+       and secret_read_reason("apply_patch", {"command": f"*** Begin Patch\n*** Update File: {D}\n*** End Patch"}) is not None)
 
     print(f"\n{'harness_hooks.py selftest：全部通過' if not failures else f'harness_hooks.py selftest：{len(failures)} 項失敗'}")
     return 1 if failures else 0

@@ -18,6 +18,7 @@
      權限清單（現行有、墓碑無，並列出自訂權限）；Codex MCP（含 default_tools_approval_mode）與 Stop hooks；
      Antigravity 薄 plugin（~/.gemini 與全部 T3 實例）。
 2. Hook 端到端自測與實際執行檔檢查：對 harness_hooks.py 實跑餵入三種輸入方言的假危險指令確認皆回傳 deny，
+   並依 Q18 兩級護欄實打破壞性指令：Claude Code 方言回 ask（原生確認框），Codex 與 Antigravity 方言回 deny（要求先問），
    並檢查已安裝 hook 實際指向的 uv / Python 執行檔真實存在且非 WindowsApps Store 別名。
 3. T3 專屬健康檢查（~/.t3 存在時必跑）：
    - 列舉到 0 個 Antigravity 實例直接報錯（不沉默）；
@@ -63,7 +64,8 @@ import t3_privacy
 
 OK, WARN, FAIL, UNKNOWN = "ok", "warn", "fail", "unknown"
 MARK = {OK: "✓", WARN: "！", FAIL: "✗", UNKNOWN: "？"}
-CODEX_SCRIPTS = (claude_allow.NUDGE, claude_allow.CLAIM, claude_allow.T3W, claude_allow.DONE, claude_allow.ANTIROT)
+CODEX_SCRIPTS = (claude_allow.NUDGE, claude_allow.CLAIM, claude_allow.T3W, claude_allow.DONE, claude_allow.ANTIROT,
+                 claude_allow.HARNESS)
 QUOTED_EXE_RE = re.compile(r'^(?:call\s+)?"([^"]+)"')
 
 
@@ -961,6 +963,17 @@ def check_hook_e2e_and_python(env: sync.Env, repo: Path) -> list[dict]:
          lambda d: (d.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"),
         ("Antigravity 方言", {"hookEventName": "PreToolUse", "toolCall": {"name": "run_command", "args": {"CommandLine": "git push --no-verify"}}},
          lambda d: d.get("decision") == "deny"),
+        # Q18 第二級：破壞性指令。Claude Code 支援原生確認框回 ask；Codex 的 ask 會被判失敗並照樣執行、Antigravity 在
+        # T3 全權限下確認框由 T3 自動允許，所以兩家都回 deny 並要求先問
+        ("Claude Code 方言（第二級）", {"hook_event_name": "PreToolUse", "tool_name": "Bash", "prompt_id": "doctor",
+                                    "tool_input": {"command": "rm -rf ./important_dir"}},
+         lambda d: (d.get("hookSpecificOutput") or {}).get("permissionDecision") == "ask"),
+        ("Codex 方言（第二級）", {"hook_event_name": "PreToolUse", "tool_name": "Bash", "turn_id": "doctor", "model": "example",
+                              "tool_input": {"command": "git push -f origin main"}},
+         lambda d: (d.get("hookSpecificOutput") or {}).get("permissionDecision") == "deny"),
+        ("Antigravity 方言（第二級）", {"hookEventName": "PreToolUse",
+                                    "toolCall": {"name": "run_command", "args": {"CommandLine": "git reset --hard HEAD~5"}}},
+         lambda d: d.get("decision") == "deny" and "需使用者點頭確認" in str(d.get("reason"))),
     ]
     t0 = time.monotonic()
     e2e_env = {**os.environ, "OMNIKIT_TRIPWIRE_LOG": "off"}
@@ -970,10 +983,10 @@ def check_hook_e2e_and_python(env: sync.Env, repo: Path) -> list[dict]:
                                capture_output=True, timeout=10, check=False, env=e2e_env)
             parsed = json.loads(r.stdout.decode("utf-8") or "{}")
             passed = r.returncode == 0 and verifier(parsed)
-            out.append(row("護欄自測", dname, "PreToolUse deny 端到端", OK if passed else FAIL,
+            out.append(row("護欄自測", dname, "PreToolUse 端到端", OK if passed else FAIL,
                            "成功攔截假危險指令" if passed else f"未攔截：rc={r.returncode} out={r.stdout[:120]!r}"))
         except Exception as e:  # noqa: BLE001
-            out.append(row("護欄自測", dname, "PreToolUse deny 端到端", FAIL, str(e)[:160]))
+            out.append(row("護欄自測", dname, "PreToolUse 端到端", FAIL, str(e)[:160]))
     elapsed_ms = int((time.monotonic() - t0) * 1000 / len(dialects))
     out.append(row("護欄自測", "", "單次啟動延遲", OK if elapsed_ms < 3000 else FAIL, f"平均約 {elapsed_ms} ms"))
     return out
