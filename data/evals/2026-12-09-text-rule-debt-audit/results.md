@@ -48,3 +48,4 @@
   - 校準閘只多改一處：失敗的 run 帶空字串 `error` 時不再算成環境錯誤。`claude plugin eval` 輸出的是 `null`，所以這次的數字不受影響。
 
   `preregistration-v2.md` 與 `preregistration-v2.sha256` 一樣沒動。
+- `99a195e`（第 3 輪審查 R3-B1）：`--allow-tools` 規則的括號只准一層。claude 碰到第一個 `)` 就結束範圍，巢狀括號會讓兩邊切在不同位置，夾帶的 shell 規則可以混過去；現在括號裡再有 `(` 就直接拒收。這次只改授權規則的檢查，不影響校準與消融的計分。`preregistration-v2.md` 與 `preregistration-v2.sha256` 一樣沒動。
