@@ -75,10 +75,12 @@ VIRTUAL_GPU_RE = re.compile(r"(?i)basic (?:display|render)|virtual|remote|mirror
 GENERIC_USERS = frozenset({"user", "admin", "administrator", "owner", "pc", "default", "root", "runner", "home"})
 UNVERIFIED = [
     "三家對話紀錄的檔案格式不是官方公開文件，依 2026-12-08 這台實機檔案寫成；格式改了會少算，不會報錯。",
-    "Claude Code 純 CLI 的可用模型清單：讀 <設定目錄>/cache/model-catalog/ 最新的 *-cc.json（本機觀察到的內部快取，無官方文件）。",
-    "Codex 純 CLI 的可用模型清單：讀 <CODEX_HOME>/models_cache.json（內部快取，無官方文件）。",
-    "Antigravity 純 CLI 的預設模型與可用模型清單：本機沒找到非憑證的來源，標待驗證、不納入指紋。",
-    "Antigravity 是否讀 ~/.gemini/AGENTS.md：依 sync.py 的設計（共用 AGENTS.md＋個人 GEMINI.md）計入常駐規則，未對官方文件核對。",
+    ("Claude Code 純 CLI 的可用模型清單：讀 <設定目錄>/cache/model-catalog/ 最新的 *-cc.json（本機觀察到的內部快取；"
+     "官方設定文件只有 availableModels 白名單，預設不設＝全部可用，沒有公開的本機清單）。"),
+    ("Codex 純 CLI 的可用模型清單：讀 <CODEX_HOME>/models_cache.json。檔名與 300 秒 TTL 已對官方原始碼 "
+     "openai/codex 的 codex-rs/models-manager 核對，是 Codex 上次開啟時抓的清單；欄位格式沒有公開文件。"),
+    ("Antigravity 純 CLI 的預設模型與可用模型清單：本機沒找到非憑證的來源；agy models 會先連網抓清單，"
+     "開場比對不連網所以不用，標待驗證、不納入指紋。"),
     ("T3 排程任務綁哪個實例：只存在 statev2.sqlite（含 auth_sessions、webhook_secret），依規不開；"
      "T3 MCP list_scheduled_tasks 的回應目前不含模型欄位。"),
 ]
@@ -581,6 +583,15 @@ def expand_claude_md(path: Path, home: Path, depth=0, seen=None):
     return rows, missing
 
 
+def _always_on(text: str) -> bool:
+    """Antigravity 模組化規則：frontmatter 的 trigger 是 always_on（或 alwaysOn）才算常駐。"""
+    m = re.match(r"\A---\s*\n(.*?)\n---", text.lstrip("\ufeff"), re.DOTALL)
+    if not m:
+        return False
+    trig = re.search(r"(?m)^trigger\s*:\s*[\"']?([A-Za-z_]+)", m.group(1))
+    return bool(trig) and trig.group(1).replace("_", "").lower() == "alwayson"
+
+
 def collect_rules(home: Path, dirs: dict):
     agents = {}
     homes_rows = []
@@ -600,10 +611,18 @@ def collect_rules(home: Path, dirs: dict):
         agents["codex"] = {"config_dirs": codex_rows, "total_bytes": max(r["total_bytes"] for r in codex_rows)}
     gem = home / ".gemini"
     files = []
-    for name in ("AGENTS.md", "GEMINI.md"):
+    # 官方文件 antigravity.google/docs/rules：CLI 全域規則是這四個獨立檔（免 frontmatter、一律生效）
+    # 加上 config/rules/*.md（要 frontmatter；只有 trigger 是 always_on 的才常駐），全部累加
+    for name in ("AGENTS.md", "GEMINI.md", "config/AGENTS.md", "config/GEMINI.md"):
         t = read_text(gem / name)
         if t is not None:
             files.append({"name": name, "bytes": len(t.encode("utf-8"))})
+    rules_dir = gem / "config" / "rules"
+    if rules_dir.is_dir():
+        for f in sorted(rules_dir.glob("*.md")):
+            t = read_text(f)
+            if t is not None and _always_on(t):
+                files.append({"name": "config/rules/" + f.name, "bytes": len(t.encode("utf-8"))})
     if files:
         agents["antigravity"] = {"config_dirs": [{"config_dir": 1, "files": files, "total_bytes": sum(f["bytes"] for f in files)}],
                                  "total_bytes": sum(f["bytes"] for f in files)}

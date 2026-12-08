@@ -371,6 +371,27 @@ def test_resident_rules_expand_imports_and_skip_sensitive(tmp_path):
     assert f"開場常駐 {cl['total_bytes']:,} B" in md and "超過 5,000 B 目標" in md
 
 
+
+def test_antigravity_resident_rules_follow_official_locations(tmp_path):
+    # antigravity.google/docs/rules：~/.gemini 的 AGENTS.md、GEMINI.md、config/AGENTS.md、config/GEMINI.md 一律生效，
+    # config/rules/*.md 只有 trigger: always_on 才常駐，全部累加
+    home = tmp_path / "h"
+    gem = home / ".gemini"
+    write(gem / "AGENTS.md", "a" * 100)
+    write(gem / "GEMINI.md", "g" * 10)
+    write(gem / "config" / "AGENTS.md", "c" * 1000)
+    write(gem / "config" / "rules" / "on.md", "---\r\ntrigger: always_on\r\n---\r\n" + "o" * 7000)
+    write(gem / "config" / "rules" / "lazy.md", "---\ntrigger: model_decision\n---\n" + "z" * 9000)
+    write(gem / "config" / "rules" / "bare.md", "x" * 9000)
+    doc, _, md = run_scan(home, tmp_path)
+    ag = doc["rules"]["agents"]["antigravity"]
+    names = [f["name"] for f in ag["config_dirs"][0]["files"]]
+    assert names == ["AGENTS.md", "GEMINI.md", "config/AGENTS.md", "config/rules/on.md"]
+    on = gem / "config" / "rules" / "on.md"
+    assert ag["total_bytes"] == 100 + 10 + 1000 + on.stat().st_size
+    assert doc["rules"]["max_agent"] == "antigravity" and "超過 5,000 B 目標" in md
+
+
 # ---------- 建議規則的門檻 ----------
 
 def _rec(b, key):
