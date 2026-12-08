@@ -11,12 +11,12 @@
 - Markdown：標題一行一條；清單項目連同縮排續行一條；表格每列一條（表頭加分隔列算一條）；fenced code 整塊一條；
   其餘連續非空行（段落）一條；YAML frontmatter 每個頂層鍵一條。
 - YAML 檔與 Markdown 裡的 yaml 區塊：連續註解行一條、連續非註解行一條。
-判定規則：classification.yaml 每個檔一串 {at, class, action, reason, guard}；一條的起始行落在 at 範圍內就套用，
-後面的規則蓋前面的（先寫整檔預設，再寫逐條例外）。標題、表頭與 frontmatter 名稱類只被整檔預設蓋到時自動歸 0 類。
+判定規則：classification.yaml 每個檔一串 {at, class, action, reason, guard, done}；一條的起始行落在 at 範圍內就套用，
+後面的規則蓋前面的（先寫整檔預設，再寫逐條例外）；規則可加 kinds 只套某幾種條（例如 yaml-comment）。標題、表頭與 frontmatter 名稱類只被整檔預設蓋到時自動歸 0 類。
 沒有對到任何一條起始行的規則算錯（防行號寫錯而默默沒套用）。
 
 另外標兩件事（給人判讀，不參與判定）：
-- locked：這條含有 tests/*.py 字串常數（>= 6 字）逐字出現的片語，刪改前要先確認不會打破考卷。
+- locked：這條含有 tests/*.py 字串常數（>= 12 bytes、不是單一識別字）逐字出現的片語，刪改前要先確認不會打破考卷。
 
 用法：
   uv run audit.py check      # 覆蓋率與統計（有沒覆蓋到的條就 exit 1）
@@ -179,7 +179,8 @@ def test_strings(min_len: int = 6) -> set[str]:
         for node in ast.walk(tree):
             if isinstance(node, ast.Constant) and isinstance(node.value, str):
                 s = node.value.strip()
-                if len(s) >= min_len and "\n" not in s and not re.fullmatch(r"[\w./\\-]+\.(md|py|yaml|json|txt)", s):
+                # 單一識別字（engine、scripts、SKL-001…）太常見，比對不出「鎖住這句話」；只收片語
+                if len(s.encode("utf-8")) >= min_len * 2 and "\n" not in s and not re.fullmatch(r"[\w./:@\\-]+", s):
                     found.add(s)
     return found
 
@@ -199,13 +200,13 @@ def load_spec() -> dict:
     return yaml.safe_load(SPEC.read_text(encoding="utf-8"))
 
 
-def classify(spec: dict, with_locks: bool = True) -> tuple[list[Clause], list[str]]:
+def classify(spec: dict, with_locks: bool = True, reader=git_show) -> tuple[list[Clause], list[str]]:
     sha = spec["base_sha"]
     locks = test_strings() if with_locks else set()
     clauses: list[Clause] = []
     problems: list[str] = []
     for file, fspec in spec["files"].items():
-        text = git_show(sha, file)
+        text = reader(sha, file)
         nlines = len(text.splitlines())
         rules = fspec.get("rules") or []
         for r in rules:
@@ -221,7 +222,7 @@ def classify(spec: dict, with_locks: bool = True) -> tuple[list[Clause], list[st
         for c in segment(text, file):
             hit = None
             for k, r in enumerate(rules):
-                if in_range(c.start, r.get("at")):
+                if in_range(c.start, r.get("at")) and (not r.get("kinds") or c.kind in r["kinds"]):
                     hit = r
                     used.add(k)
             if hit is None:
@@ -235,6 +236,7 @@ def classify(spec: dict, with_locks: bool = True) -> tuple[list[Clause], list[st
                 "action": hit["action"],
                 "reason": hit.get("reason", "").strip(),
                 "guard": (hit.get("guard") or "").strip(),
+                "done": "已做" if hit.get("done") else "",
                 "locked": "；".join(sorted(s for s in locks if s in c.text))[:200],
             }
             clauses.append(c)
@@ -247,12 +249,12 @@ def classify(spec: dict, with_locks: bool = True) -> tuple[list[Clause], list[st
 def render(clauses: list[Clause], path: Path = TSV) -> None:
     with path.open("w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh, delimiter="\t", lineterminator="\n")
-        w.writerow(["id", "位置", "種類", "bytes", "常駐層", "分類", "處置", "理由", "對應護欄", "考卷鎖定片語", "原文開頭"])
+        w.writerow(["id", "位置", "種類", "bytes", "常駐層", "分類", "處置", "本 PR", "理由", "對應護欄", "考卷鎖定片語", "原文開頭"])
         for k, c in enumerate(clauses, 1):
             loc = f"{c.file}:{c.start}" if c.start == c.end else f"{c.file}:{c.start}-{c.end}"
             head = re.sub(r"\s+", " ", c.text)[:80]
             m = c.meta
-            w.writerow([f"T{k:04d}", loc, c.kind, c.nbytes, m["tier"], m["class"], m["action"], m["reason"], m["guard"], m["locked"], head])
+            w.writerow([f"T{k:04d}", loc, c.kind, c.nbytes, m["tier"], m["class"], m["action"], m["done"], m["reason"], m["guard"], m["locked"], head])
 
 
 def stats(clauses: list[Clause]) -> str:
@@ -290,6 +292,12 @@ def selftest() -> int:
     ys = segment_yaml_lines(list(enumerate("# a\n# b\nk: 1\nv: 2\n\n# c\n".splitlines(), 1)), "y.yaml")
     check("yaml 註解與資料分條", [c.kind for c in ys] == ["yaml-comment", "yaml", "yaml-comment"])
     check("in_range", in_range(5, "3-7") and in_range(5, 5) and not in_range(8, "3-7") and in_range(1, "*"))
+    md2 = "# T\n\n- a\n\npara\n"
+    spec = {"base_sha": "x", "files": {"x.md": {"rules": [{"at": "*", "class": 3, "action": "保留"},
+            {"at": "*", "kinds": ["paragraph"], "class": 1, "action": "刪"}, {"at": 2, "class": 1, "action": "刪"}]}}}
+    cl, probs = classify(spec, with_locks=False, reader=lambda sha, f: md2)
+    check("kinds 只套指定種類、標題自動歸 0 類", [c.meta["class"] for c in cl] == ["0", "3", "1"])
+    check("沒對到任何條的規則算錯", len(probs) == 1 and "沒有對到" in probs[0])
     print("audit selftest：" + ("全部通過" if ok else "有失敗"))
     return 0 if ok else 1
 

@@ -13,6 +13,7 @@
    - 掃描活躍文件、SKILL.md、PowerShell/Shell 腳本與 GitHub Actions 引用的腳本與技能路徑是否真實存在。
 2. 反假綠燈作弊（Anti-Fake-Green）：
    - 掃描 git diff 新增行是否偷加 .skip / xit / @pytest.mark.skip / @unittest.skip 或 CI `|| true` 繞過失敗。
+   - 常駐共用規則（baseline.md、dispatch.md）內文改了，baseline.md 的「規則版本：」要跟著換（--staged 不檢查）。
    - 淨刪測試警告（只警告、不擋：不影響 ok 與 exit code，沒有 strict 模式）：同一檔案 diff 裡刪掉的測試定義與斷言
      （Python `def test_`、`assert`；JS／TS `it(`、`test(`、`expect(`）多於新增的就列出檔名與淨減數；
      掃描範圍內的 commit 訊息有 `tests-removed: <理由>`，或環境變數 OMNIKIT_TESTS_REMOVED=<理由> 就放行。
@@ -70,6 +71,11 @@ PY_EXTS = (".py",)
 JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
 TESTS_REMOVED_RE = re.compile(r"(?im)^\s*tests-removed\s*:\s*(\S.*)$")
 TESTS_REMOVED_ENV = "OMNIKIT_TESTS_REMOVED"
+# 常駐共用規則（與 profiles.py 的 SHARED_RULES 同一組，測試會比對）：內文改了，baseline.md 的「規則版本：」就要跟著換，
+# 交接檔與 accounts.py 探針靠這一行判斷 agent 載入的是不是同一版規則
+RESIDENT_RULE_FILES = ("data/rules/baseline.md", "data/rules/dispatch.md")
+RULE_VERSION_FILE = "data/rules/baseline.md"
+RULE_VERSION_LINE_RE = re.compile(r"^\s*規則版本：")
 
 OMNIKIT_PATH_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_./\\-])((?:engine/(?:scripts|skills|schema|cockpit)|scripts|\.githooks)/[A-Za-z0-9_./-]+)"
@@ -80,6 +86,8 @@ DOC_SYMBOL_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_./\\-])((?:engine/(?:scripts|cockpit)|scripts)/[A-Za-z0-9_./-]+\.py)::([A-Za-z_][A-Za-z0-9_.]*)"
 )
 HISTORICAL_DOC_DIRS = {"proposals", "evals", "reports", "reviews", "v2"}
+# 假綠燈 diff 掃描不看的純文字檔：文件與表格只會「引用」skip 字樣（例如規則稽核表抄錄條文原文），不會被執行
+QUOTE_ONLY_EXTS = (".md", ".tsv", ".csv")
 SELF_EXEMPT_FILES = {
     "engine/scripts/wiring_audit.py",
     "engine/scripts/done_check.py",
@@ -752,6 +760,49 @@ def scan_test_tampering_ast(
     return findings_all
 
 
+def scan_rule_version_bump(
+    project_dir: Path,
+    *,
+    diff_text: str | None = None,
+    staged_only: bool = False,
+    base_ref: str | None = None,
+) -> list[dict[str, Any]]:
+    """常駐共用規則改了內文卻沒換 baseline.md 的「規則版本：」就回一項問題。
+
+    只看整段變更（基準分支、CI 的 GITHUB_BASE_REF 或 HEAD~1..HEAD），不看 --staged：
+    同一個 PR 分幾個 commit 改規則時，版本換一次就夠，不逼每個 commit 都換。"""
+    if staged_only:
+        return []
+    if diff_text is None:
+        diff_text, _ = collect_diff(project_dir, staged_only=False, base_ref=base_ref)
+    changed: set[str] = set()
+    bumped = False
+    old_file = cur_file = ""
+    for raw_line in diff_text.splitlines():
+        if raw_line.startswith("--- "):
+            old_file = raw_line[6:].strip() if raw_line.startswith("--- a/") else ""
+            continue
+        if raw_line.startswith("+++ "):
+            cur_file = raw_line[6:].strip() if raw_line.startswith("+++ b/") else old_file
+            continue
+        if not raw_line.startswith(("+", "-")) or cur_file not in RESIDENT_RULE_FILES:
+            continue
+        body = raw_line[1:]
+        if RULE_VERSION_LINE_RE.match(body):
+            if raw_line.startswith("+") and cur_file == RULE_VERSION_FILE:
+                bumped = True
+            continue
+        if body.strip():
+            changed.add(cur_file)
+    if changed and not bumped:
+        return [{
+            "kind": "rule_version_not_bumped",
+            "file": RULE_VERSION_FILE,
+            "detail": f"常駐規則內文有改（{'、'.join(sorted(changed))}），但 {RULE_VERSION_FILE} 的「規則版本：」沒有遞增",
+        }]
+    return []
+
+
 def scan_fakegreen_diff(
     project_dir: Path,
     *,
@@ -773,7 +824,7 @@ def scan_fakegreen_diff(
                 continue
             if not raw_line.startswith("+") or raw_line.startswith("+++"):
                 continue
-            if cur_file in SELF_EXEMPT_FILES or cur_file.endswith(".md"):
+            if cur_file in SELF_EXEMPT_FILES or cur_file.endswith(QUOTE_ONLY_EXTS):
                 continue
             added = raw_line[1:]
             stripped = added.strip()
@@ -1049,6 +1100,7 @@ def audit_omnikit_repo(
 
     # 3. 反假綠燈 diff 掃描與 AST 考卷斷言保護鎖
     problems.extend(scan_fakegreen_diff(repo_root, staged_only=staged_only, base_ref=base_ref))
+    problems.extend(scan_rule_version_bump(repo_root, staged_only=staged_only, base_ref=base_ref))
     tampered = scan_test_tampering_ast(repo_root, staged_only=staged_only, base_ref=base_ref)
     warnings = scan_removed_tests(repo_root, staged_only=staged_only, base_ref=base_ref)
     if check_tests:
@@ -1167,6 +1219,31 @@ def selftest() -> int:
         "scan_fakegreen_diff 能同時抓出 test.skip、describe.only、@pytest.mark.skip(\"...\") 與 CI 吞錯",
         len(hits) == 5
         and {h["rule"] for h in hits} == {"test-skip-js", "test-only-js", "pytest-skip-unconditional", "ci-swallow-error"},
+    )
+
+    quoted = (
+        "diff --git a/data/evals/x/table.tsv b/data/evals/x/table.tsv\n+++ b/data/evals/x/table.tsv\n"
+        "+T1\tAGENTS.md:60\t嚴禁新增無條件 @pytest.mark.skip、test.skip('...')\n"
+    )
+    check(
+        "scan_fakegreen_diff：.tsv／.md 只是引用 skip 字樣不算；同樣內容放進 .py 照擋",
+        scan_fakegreen_diff(ROOT, diff_text=quoted) == []
+        and len(scan_fakegreen_diff(ROOT, diff_text=quoted.replace("table.tsv", "test_x.py"))) == 2,
+    )
+
+    # 1a. 常駐規則改了內文要遞增規則版本（只改版本號、或連版本一起改都放行；--staged 不檢查）
+    rule_body = (
+        "--- a/data/rules/dispatch.md\n+++ b/data/rules/dispatch.md\n"
+        "@@ -6 +6 @@\n-- 派 Antigravity 嚴禁自訂 agent。\n+- 派 Antigravity 一律用預設 agent。\n"
+    )
+    rule_bump = "--- a/data/rules/baseline.md\n+++ b/data/rules/baseline.md\n@@ -3 +3 @@\n-規則版本：2026-12-09-1\n+規則版本：2026-12-09-2\n"
+    miss = scan_rule_version_bump(ROOT, diff_text=rule_body)
+    check(
+        "scan_rule_version_bump：改 dispatch.md 內文沒換版本要擋，連版本一起換、只換版本、--staged 都放行",
+        len(miss) == 1 and miss[0]["kind"] == "rule_version_not_bumped"
+        and scan_rule_version_bump(ROOT, diff_text=rule_body + rule_bump) == []
+        and scan_rule_version_bump(ROOT, diff_text=rule_bump) == []
+        and scan_rule_version_bump(ROOT, diff_text=rule_body, staged_only=True) == [],
     )
 
     # 1b. 淨刪測試警告（只警告；tests-removed 放行）
