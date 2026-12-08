@@ -293,6 +293,9 @@ def test_three_step_retrieval_is_progressive(tmp_path: Path) -> None:
     rc, ctx_note = _cli(["context", nid, "-q", "keepalive"], cwd=proj_root, state=state, home=home)
     assert len(text.encode("utf-8")) < len(ctx_note.encode("utf-8")) <= 2400 < len(full.encode("utf-8"))
 
+    # 只沾到一個常見詞、其餘全不相干：一樣回「查無」，不把沾到邊的那一筆硬塞回來
+    rc, weak = _cli(["search", "nginx 的授權費用要找誰報帳核銷，發票抬頭與統一編號怎麼開"], cwd=proj_root, state=state, home=home)
+    assert rc == 0 and weak.startswith("查無符合的記憶") and nid not in weak
     # 幾乎沒交集：回「查無」，不硬湊 3 筆
     rc, none = _cli(["search", "火星殖民計畫的預算審查"], cwd=proj_root, state=state, home=home)
     assert rc == 0 and none.startswith("查無符合的記憶") and _ids(none) == []
@@ -329,6 +332,7 @@ def test_start_injection_has_decisions_summary_and_runnable_command_within_budge
     assert sum(ln.startswith("上一場（") for ln in big.splitlines()) == 1
     assert sum(ln.startswith("記憶指令：") for ln in big.splitlines()) == 1
     assert 1 <= sum(ln.startswith("- D-") for ln in big.splitlines()) < 10
+    assert sum(ln.startswith("- D-") for ln in big.splitlines()) < mem.MAX_HOT_ITEMS, "放不下時從決策尾端整條裁掉"
     one_line = next(ln for ln in big.splitlines() if ln.startswith("上一場（"))
     assert len(one_line.encode("utf-8")) <= mem_notes.SUMMARY_LINE_BYTES and one_line.endswith("…")
 
@@ -530,6 +534,15 @@ def test_missing_wrapup_summary_is_backfilled_once_with_byte_cap(tmp_path: Path)
     excerpt = res["text"].split("\n\n看完上面的節錄")[0]
     assert len(excerpt.encode("utf-8")) <= 600
     assert "--session sess-a -p DemoProj" in res["next"]
+    # 很長的一場（幾十則長回覆）也不會超過上限：只留開頭的要求與最後幾則
+    big = _transcript(tmp_path / "t" / "sess-big.jsonl", [
+        (("user", f"第 {i} 個要求：" + "把這個模組的邊界條件都補上測試，" * 12) if i % 2 == 0 else
+         ("assistant", f"第 {i} 則回覆：" + "已經逐項檢查並補上對應的測試案例，" * 20)) for i in range(60)])
+    mem.index_session_incremental(state, "DemoProj", big, provider="claude", session_id="sess-big", domain="personal")
+    for cap in (600, 1500, mem_notes.BACKFILL_MAX_BYTES):
+        got = mem_notes.backfill_excerpt(state, "DemoProj", "sess-big", max_bytes=cap, env={})
+        assert got["messages"] == 60 and "【開頭的要求】第 0 個要求" in got["text"] and "第 59 則回覆" in got["text"]
+        assert cap * 0.6 <= len(got["text"].encode("utf-8")) <= cap, (cap, len(got["text"].encode("utf-8")))
     rc, out = _cli(["summary", "修好 token 續期（攔截器略過 refresh 路徑）；iOS 背景喚醒還沒驗。", "--session", "sess-a"],
                    cwd=proj_root, state=state, home=home)
     assert rc == 0
@@ -667,6 +680,8 @@ def test_search_defaults_to_current_project_and_never_crosses_domains(tmp_path: 
     assert "踩坑@ProjB" in next(ln for ln in cross.splitlines() if b in ln), "別的專案的結果要標出專案"
     assert "@" not in next(ln for ln in cross.splitlines() if ln.split("｜")[0].endswith(a)).split("｜")[2]
     assert _ids(_cli(["search", "SHARED-TOPIC-77 做法", "--cross-project"], cwd=root_w, state=state, home=home)[1]) == [w]
+    # 文件層也擋：拿個人領域去搜公司專案的索引，一筆都不回
+    assert mem_search.search(state, "ProjW", "SHARED-TOPIC-77 做法", domain="personal", env={})["results"] == []
 
 
 # ---------- 8. 健檢：真的來回一次 ----------

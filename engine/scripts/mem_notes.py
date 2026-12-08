@@ -70,7 +70,7 @@ def query_line(project_id: str, env: dict[str, str] | None = None) -> str:
 def command_line(project_id: str, env: dict[str, str] | None = None) -> str:
     """開場注入的那一行指令：查詢為主，順帶寫入時機（找到根因、收尾）。"""
     return (f'記憶指令：{base_command(env)} search "<關鍵詞>" -p {project_id}'
-            f'（找到根因改 pitfall "<根因>"；收尾改 summary "<一句>"）')
+            f'（找到根因改 pitfall "<根因>"；收尾改 summary "<一句>"；使用者拍板改 decide，見 --help）')
 
 
 def _one_line(text: str, limit_bytes: int) -> str:
@@ -388,16 +388,18 @@ def backfill_excerpt(state_dir: Path, project_id: str, key: str, *, max_bytes: i
         return {"ok": False, "error": f"找不到 {key} 的對話原文"}
     parts: list[str] = []
     budget = max_bytes
+    head_tag, reply_tag = "【開頭的要求】", "【助理】"
+    tag_bytes = len(reply_tag.encode("utf-8")) + 1  # 標籤與換行也算在上限內
     first_user = next((b for _, role, b in rows if role == "user"), "")
     if first_user:
-        head = "【開頭的要求】" + _one_line(first_user, min(700, budget // 4))
+        head = head_tag + _one_line(first_user, max(0, min(700, budget // 4) - len(head_tag.encode("utf-8"))))
         parts.append(head)
         budget -= len(head.encode("utf-8")) + 1
     tail_parts: list[str] = []
     for _, role, body in reversed(rows):
         if role != "assistant" or budget < 200:
             continue
-        piece = "【助理】" + _one_line(body, min(1400, budget))
+        piece = reply_tag + _one_line(body, min(1400, budget - tag_bytes))
         tail_parts.append(piece)
         budget -= len(piece.encode("utf-8")) + 1
     parts.extend(reversed(tail_parts))

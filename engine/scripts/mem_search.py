@@ -31,6 +31,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mem
 import mem_gate
+import mem_notes
 import status as status_mod
 
 DEFAULT_LIMIT = 3
@@ -213,7 +214,10 @@ def score_db(db: Path, terms: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     for r in rows:
         doc = dict(r)
-        text = "\n".join(x for x in (doc.get("title") or "", doc.get("why") or "", doc.get("body") or "") if x)
+        title, body = doc.get("title") or "", doc.get("body") or ""
+        if title and body.lstrip("#-* ").startswith(title):
+            title = ""  # 踩坑與摘要的標題取自內文第一行：不重複算分、不佔節錄
+        text = "\n".join(x for x in (title, doc.get("why") or "", body) if x)
         low = text.lower()
         norm = K1 * (1.0 - B_LEN + B_LEN * (len(low) / max(avg_len, 1.0)))
         bm, matched_idf, hits = 0.0, 0.0, {}
@@ -306,7 +310,7 @@ def search(
         return {"ok": True, "isolated": True, "abstained": True, "results": [], "text": ""}
     pid = status_mod.validate_project_id(project_id)
     terms = query_terms(query)
-    target_domain = domain or mem_gate.infer_domain(pid, str(mem.status_proj_dir(state_dir, pid)), env=env)
+    target_domain = mem_notes.proj_domain_of(state_dir, pid, domain, env)
     pids = [pid]
     if cross_project:
         pids += [p["project_id"] for p in mem_gate.registered_projects(state_dir, env=env)
