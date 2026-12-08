@@ -250,6 +250,20 @@ def selftest() -> int:
     return 1 if fails else 0
 
 
+def _mem_compact_hint(payload: dict, e, state_dir: Path | None, home: Path | None, *, room: int) -> str:
+    """Codex 壓縮後的一行提醒：Codex 的壓縮事件拿不到摘要，所以請 agent 趁還記得把根因與未完事項記下來。
+    盲審、評測與未登記的資料夾不提醒；放不進剩餘額度（room）就不加。"""
+    import mem_gate
+    import mem_notes
+    allowed, _, proj = mem_gate.should_inject({**payload, "source": ""}, env=e, state_dir=state_dir, home=home)
+    if not allowed or not proj:
+        return ""
+    base, pid = mem_notes.base_command(e), proj["project_id"]
+    hint = (f"\n⟦omnikit-mem hv1 {pid}⟧\n剛壓縮過：根因與未完事項趁現在記下來"
+            f"（{base} pitfall \"<根因>\" -p {pid}；{base} summary \"<一句>\" -p {pid}）\n⟦/omnikit-mem⟧")
+    return hint if len(hint.encode("utf-8")) <= room else ""
+
+
 def _mem_hot_for_codex(stdin_text: str, *, env: dict[str, str] | None = None, state_dir: Path | None = None,
                        home: Path | None = None) -> str:
     """零信任摩擦附掛（僅對 Codex SessionStart；Claude Code 已有獨立 mem_hook.py 避免重複注入）。"""
@@ -272,7 +286,8 @@ def _mem_hot_for_codex(stdin_text: str, *, env: dict[str, str] | None = None, st
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         if str(payload.get("source") or "").strip().lower() == "compact":
             import anti_rot
-            return anti_rot.render_compact_recovery(payload, env=e, state_dir=state_dir, home=home)
+            recovery = anti_rot.render_compact_recovery(payload, env=e, state_dir=state_dir, home=home)
+            return recovery + _mem_compact_hint(payload, e, state_dir, home, room=1200 - len(recovery.encode("utf-8")))
         import mem_hook
         return mem_hook.render_context(payload, env=e, state_dir=state_dir, home=home)
     except Exception:  # noqa: BLE001

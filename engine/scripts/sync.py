@@ -1258,6 +1258,21 @@ def write_agy_thin_plugin(plugin_dir: Path, target_root: Path, servers: dict[str
     return diffs
 
 
+def sync_mem_command_and_indexes(env: Env, target_root: Path, check_only: bool = False) -> list[str]:
+    """omnikit-mem 的 PATH 指令與索引：啟動檔寫到 <狀態目錄>/bin（~/.local/bin 已在 PATH 上時也放一份，不改 PATH），
+    並替每個已登記的專案補建缺的或過期的索引。索引會在搜尋時自動補，所以對帳（check_only）只看啟動檔。"""
+    import omnikit_mem
+
+    diffs = omnikit_mem.install_shims(env.state, target_root, env.home, environ=env.environ, check_only=check_only)
+    if check_only:
+        return diffs
+    try:
+        rebuilt = omnikit_mem.reindex_all(env.state, env=dict(env.environ))
+    except Exception as exc:  # noqa: BLE001  索引可重建；失敗只提醒，不擋同步
+        return [*diffs, f"警告：omnikit-mem 索引重建失敗（{exc}）；之後搜尋時會再試"]
+    return [*diffs, *([f"已重建 omnikit-mem 索引：{'、'.join(rebuilt)}"] if rebuilt else [])]
+
+
 def remove_agy_thin_plugin(plugin_dir: Path) -> bool:
     if is_link(plugin_dir):
         remove_dir_link(plugin_dir)
@@ -1734,6 +1749,9 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     elif do_user_plugins and "claude-code" in agents:
         diffs.extend(sync_user_claude_plugins(env, claude_dirs, check_only=check_only))
 
+    if do_mcp:
+        diffs.extend(sync_mem_command_and_indexes(env, target_root, check_only=check_only))
+
     if "antigravity" in agents and homes.t3_base_dir(env.home, env.environ).is_dir():
         diffs.extend(refresh_t3_rule_copies(env.home, check_only=check_only, environ=env.environ))
 
@@ -1889,6 +1907,11 @@ def disconnect(env: Env) -> list[str]:
     lines.extend(profiles.disconnect_antigravity(env.home / ".gemini" / "GEMINI.md"))
     if homes.t3_base_dir(env.home, env.environ).is_dir():
         lines.extend(_cleanup_legacy_t3_acp(env.home, environ=env.environ))
+
+    import omnikit_mem
+    removed_shims = omnikit_mem.remove_shims(env.state)
+    if removed_shims:
+        lines.append(f"已移除 omnikit-mem 啟動檔：{'、'.join(removed_shims)}")
 
     for fname in ("config.json", "agents.json"):
         p = env.state / fname

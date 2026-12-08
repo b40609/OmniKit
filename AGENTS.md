@@ -44,6 +44,7 @@ uv run --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -
    - `engine/scripts/accounts.py`、`engine/scripts/account_pool.py`（只讀 T3 快取 `usageLimits`，硬過濾已到期／已從 T3 移除之孤兒實例，絕不讀取或搬移 OAuth Token）。
 5. **狀態板與跨專案記憶橋接**：
    - `engine/scripts/status.py`（本機優先 `NOW.md` 與交接管理）。
+   - `engine/scripts/omnikit_mem.py`（PATH 指令 `omnikit-mem`：三步檢索 `mem_search.py`、踩坑與收尾摘要 `mem_notes.py`；真相是 `<status>/<專案>/{pitfalls,summaries}` 文字檔，`index.sqlite` 可重建、`episodic.sqlite` 只增不刪）。
    - `engine/skills/ambitious/scripts/prep.py`（同時檢索 `omnikeep.db` 活卡、`internalized_ledger.jsonl` 已消化／已淘汰帳本與 `<status>/<專案>/{decisions,specs,reports}`）。
 6. **分級調研與競品巡檢**：`engine/skills/omnikit-research/scripts/sweep.py`、`engine/scripts/competitor_watch.py`。
 7. **工具評測、決定帳與自進化**：`engine/scripts/dispositions.py`、`engine/scripts/routing_compiler.py`、`engine/skills/omnikit-eval/`。
