@@ -106,7 +106,8 @@ def make_home(tmp: Path, *, frontend_sessions=3, default_instance="ag_old", t3=T
            claude_rows(web, f"幫我把這個頁面的按鈕改好看一點，{CANARY} {EMAIL} {KEY}",
                        edits=[win_path("Desktop", "webapp", "src", f"{CANARY}.tsx")], skill=KEY, compact=(i == 0)))
     jl(cl / "projects" / "C--leak" / "py.jsonl",
-       claude_rows(win_path("Desktop", EMAIL), f"請修這個 bug {CANARY}", edits=[win_path("x", "y.py")]))
+       claude_rows(win_path("Desktop", EMAIL), f"請修這個 bug {CANARY}", edits=[win_path("x", "y.py")],
+                   skill=win_path("skills", "mine")))  # skill 名是含使用者名稱的完整路徑
     # 程式化啟動（Agent SDK）與子代理：不算場數
     jl(cl / "projects" / "C--webapp" / "sdk.jsonl", claude_rows(web, "observer", entry="sdk-ts"))
     jl(cl / "projects" / "C--webapp" / "fe0" / "subagents" / "agent-1.jsonl", claude_rows(web, "sub"))
@@ -180,6 +181,18 @@ def test_no_leak_of_secrets_emails_canaries_or_usernames(tmp_path):
     # 含信箱的專案資料夾名與含金鑰的 skill 名（字典的鍵）都被遮蔽，而不是整筆消失
     assert "<已遮蔽>" in json.dumps(w60["projects"], ensure_ascii=False)
     assert any("<已遮蔽>" in k for k in w60["skills"])
+    assert any("\\Users\\<已遮蔽>\\skills" in k for k in w60["skills"]), list(w60["skills"])
+
+
+def test_current_login_name_is_redacted_even_outside_paths(tmp_path):
+    # 家目錄資料夾名＝登入名；專案資料夾剛好用登入名（D:\<登入名>），不在 Users 底下，只能靠字面值遮蔽
+    owner = "zqxowner"
+    home = tmp_path / owner
+    jl(home / ".claude" / "projects" / "D--o" / "a.jsonl", claude_rows("D:\\" + owner, "hi"))
+    doc, raw, md = run_scan(home, tmp_path)
+    assert doc["history"]["windows"]["60d"]["sessions"] == 1
+    assert owner not in raw.lower() and owner not in md.lower()
+    assert "<已遮蔽>" in doc["history"]["windows"]["60d"]["projects"]
 
 
 # ---------- 憑證檔守門與零寫入（子行程 audit hook） ----------
@@ -473,6 +486,22 @@ def test_quick_check_is_quiet_without_baseline_and_fast(tmp_path):
     for _ in range(5):
         autoscan.quick_check(home, dict(ENV), tmp_path / "out" / "scan.json")
     assert (time.perf_counter() - t0) / 5 < 1.0
+
+
+def test_scan_prints_one_line_local_only_notice_before_scanning(tmp_path, capsys, monkeypatch):
+    home = make_home(tmp_path)
+    seen = []
+    real_scan = autoscan.scan
+
+    def spy(*a, **k):
+        seen.append(capsys.readouterr().err)  # 掃描開始那一刻 stderr 已經印了什麼
+        return real_scan(*a, **k)
+
+    monkeypatch.setattr(autoscan, "scan", spy)
+    run_scan(home, tmp_path)
+    notice = seen[0].strip()
+    assert notice.count("\n") == 0
+    assert all(w in notice for w in ("只在本機", "不上傳", "不開金鑰", "--no-history"))
 
 
 def test_check_cli_prints_nothing_when_same(tmp_path, capsys):
