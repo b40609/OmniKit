@@ -13,7 +13,8 @@
       （最近的 .git 不是這個專案自己的 linked worktree）時不算，回 G5:nested_repo_unregistered；
 - G5：否則必須位於 ~/.t3/worktrees/<Project>/<name>/ 且 .git 為檔案（純讀檔對回主 repo）→ 放行該專案；
 - G6：僅對 worktree <name> 片段切詞（[-_./]），含 blind|eval|sandbox|review|verdict|scratch → off
-      （原始路徑與真實路徑都驗，先於 G4；絕不檢查專案根目錄以下路徑，如 engine/skills/omnikit-eval 照常放行）；
+      （原始路徑與真實路徑都驗，先於 G4；相對路徑先轉絕對；每一層祖先的 linked worktree 都驗，盲審 worktree 裡的
+      submodule 或巢狀 repo 也算在盲審區；絕不檢查專案根目錄以下路徑，如 engine/skills/omnikit-eval 照常放行）；
 - G7：回傳該專案所屬 domain（預設 personal，或依專案登記／NOW.md 領域設定），跨 domain 嚴格隔離。
 """
 from __future__ import annotations
@@ -185,50 +186,83 @@ def registered_projects(state_dir: Path, *, env: dict[str, str] | None = None) -
     return list(by_id.values())
 
 
-def _resolve_worktree_info(cwd_path: Path) -> tuple[str | None, str | None, str | None]:
-    """純讀檔解析 linked git worktree，回傳 (主 repo 規範路徑, 分支名, worktree 目錄名)；絕不開 git 子行程。"""
-    cur = cwd_path
+def _gitfile_info(cur: Path) -> tuple[str | None, str | None, str | None]:
+    """cur/.git 是「檔案」時解析它，回傳 (主 repo 規範路徑, 分支名, 目錄名)；純讀檔，絕不開 git 子行程。
+
+    linked worktree 三個都有（detached 時分支是 None）；submodule 這類沒有 commondir 的，主 repo 是 None；讀不懂回三個 None。
+    """
+    dot_git = cur / ".git"
+    try:
+        txt = dot_git.read_text(encoding="utf-8-sig", errors="replace").strip()
+    except OSError:
+        return None, None, None
+    if not txt.lower().startswith("gitdir:"):
+        return None, None, None
+    raw_gd = txt.split(":", 1)[1].strip()
+    gd = Path(raw_gd)
+    if not gd.is_absolute():
+        gd = (cur / gd).resolve()
+    branch: str | None = None
+    head_f = gd / "HEAD"
+    if head_f.is_file():
+        try:
+            head_txt = head_f.read_text(encoding="utf-8-sig", errors="replace").strip()
+            if head_txt.lower().startswith("ref:"):
+                ref = head_txt.split(":", 1)[1].strip()
+                branch = ref.removeprefix("refs/heads/")
+        except OSError:
+            branch = None
+    commondir_f = gd / "commondir"
+    if not commondir_f.is_file():
+        return None, branch, cur.name
+    try:
+        raw_cd = commondir_f.read_text(encoding="utf-8-sig", errors="replace").strip()
+    except OSError:
+        return None, branch, cur.name
+    cd = Path(raw_cd)
+    if not cd.is_absolute():
+        cd = (gd / cd).resolve()
+    main_norm = _norm_real(cd.parent) if cd.name.lower() == ".git" else _norm_real(cd)
+    return main_norm, branch, cur.name
+
+
+def _resolve_worktree_info(cwd_path: str | Path) -> tuple[str | None, str | None, str | None]:
+    """純讀檔解析「最近一層 .git」是不是 linked git worktree，回傳 (主 repo 規範路徑, 分支名, worktree 目錄名)。
+
+    一律先轉成絕對路徑再往上找：相對路徑（"."、"sub"）的 `.name` 是空字串、`.parent` 也走不上去，
+    不轉的話名稱檢查與往上找都會落空。
+    """
+    cur = Path(os.path.abspath(str(cwd_path)))
     for _ in range(25):
         dot_git = cur / ".git"
         if dot_git.is_file():
-            try:
-                txt = dot_git.read_text(encoding="utf-8-sig", errors="replace").strip()
-            except OSError:
-                return None, None, None
-            if not txt.lower().startswith("gitdir:"):
-                return None, None, None
-            raw_gd = txt.split(":", 1)[1].strip()
-            gd = Path(raw_gd)
-            if not gd.is_absolute():
-                gd = (cur / gd).resolve()
-            branch: str | None = None
-            head_f = gd / "HEAD"
-            if head_f.is_file():
-                try:
-                    head_txt = head_f.read_text(encoding="utf-8-sig", errors="replace").strip()
-                    if head_txt.lower().startswith("ref:"):
-                        ref = head_txt.split(":", 1)[1].strip()
-                        branch = ref.removeprefix("refs/heads/")
-                except OSError:
-                    branch = None
-            commondir_f = gd / "commondir"
-            if not commondir_f.is_file():
-                return None, branch, cur.name
-            try:
-                raw_cd = commondir_f.read_text(encoding="utf-8-sig", errors="replace").strip()
-            except OSError:
-                return None, branch, cur.name
-            cd = Path(raw_cd)
-            if not cd.is_absolute():
-                cd = (gd / cd).resolve()
-            main_norm = _norm_real(cd.parent) if cd.name.lower() == ".git" else _norm_real(cd)
-            return main_norm, branch, cur.name
+            return _gitfile_info(cur)
         if dot_git.is_dir():
             return None, None, None
         if cur.parent == cur:
             return None, None, None
         cur = cur.parent
     return None, None, None
+
+
+def _blind_worktree_above(start: str | Path) -> str:
+    """從 start 一路往上掃完每一層祖先：只要有一層是目錄名或分支名帶盲審字樣的 linked worktree，就回 G6 原因；都沒有回空字串。
+
+    碰到內層的 submodule 或巢狀 .git 不停下來：在盲審 worktree 裡再包一層 repo，人還是在盲審區裡。
+    """
+    cur = Path(os.path.abspath(str(start)))
+    for _ in range(64):
+        if (cur / ".git").is_file():
+            repo_norm, branch, dir_name = _gitfile_info(cur)
+            if repo_norm is not None:
+                if _has_blind_token(branch):
+                    return f"G6:blind_worktree_branch:{branch}"
+                if _has_blind_token(dir_name):
+                    return f"G6:blind_worktree_token:{dir_name}"
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return ""
 
 
 def _resolve_worktree_main_repo(cwd_path: Path) -> str | None:
@@ -354,15 +388,13 @@ def should_inject(
             return False, f"G6:blind_worktree_token:{rel_parts[1]}", None
 
     # linked worktree（含 T3 t3-<hash> 與專案內 .claude/worktrees/*）純讀檔驗 HEAD 分支名與 worktree 目錄名；
-    # 經 junction 或 symlink 進來時，真實路徑上的目錄名也要驗（別名取得再中性也一樣）
-    main_repo, wt_branch, wt_dir_name = _resolve_worktree_info(Path(raw_cwd))
-    real_names = _resolve_worktree_info(Path(c_real)) if c_real != c_raw else (None, None, None)
-    for repo_norm, branch, dir_name in ((main_repo, wt_branch, wt_dir_name), real_names):
-        if repo_norm is not None:
-            if _has_blind_token(branch):
-                return False, f"G6:blind_worktree_branch:{branch}", None
-            if _has_blind_token(dir_name):
-                return False, f"G6:blind_worktree_token:{dir_name}", None
+    # 經 junction 或 symlink 進來時，真實路徑上的目錄名也要驗（別名取得再中性也一樣）。
+    # 一律用絕對路徑（cwd 給 "." 或 "sub" 也一樣），而且每一層祖先都驗：盲審 worktree 裡的 submodule 或巢狀 repo 仍在盲審區。
+    for start in dict.fromkeys((c_raw, c_real)):
+        blind_why = _blind_worktree_above(start)
+        if blind_why:
+            return False, blind_why, None
+    main_repo = _resolve_worktree_info(c_raw)[0]
 
     reg = projects if projects is not None else registered_projects(sdir, env=e)
 

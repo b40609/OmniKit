@@ -147,7 +147,8 @@ def handle_stop(
     )
     with contextlib.suppress(Exception):
         mem_notes.note_session_stop(sdir, proj["project_id"], str(res.get("provider") or ("agy" if is_agy else "")),
-                                    sid or Path(tpath).stem, int(res.get("added") or 0), compacted=compacted, env=e)
+                                    sid or Path(tpath).stem, int(res.get("added") or 0), compacted=compacted,
+                                    domain=proj["domain"], env=e)
         mem_notes.ensure_index(sdir, proj["project_id"], domain=proj["domain"], env=e)
     if is_agy:
         with contextlib.suppress(Exception):

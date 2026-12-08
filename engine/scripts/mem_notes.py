@@ -12,6 +12,8 @@
 - 忘掉（forget）：踩坑與摘要直接刪真相檔，並在 forget.jsonl 留一筆墓碑（那個 ID 之後不再發給別的筆記）；
   決策與文件維持 mem.forget_doc 的索引層遺忘（不刪檔）；對話原文的那一則會從 episodic.sqlite 實體刪掉（供應商的 transcript 檔不動）。
 - 領域（Q12）：每條記憶寫下時的領域記在真相檔裡；專案事後改領域，舊領域寫的內容在搜尋、前後文、全文、列表與開場注入都不會交給新領域。
+  改動更嚴：忘掉、標成已取代、略過補摘要、收尾時認領筆記，都只動領域完全相同的那一筆（same_domain），別的領域寫的當作找不到。
+  報告、規格、交接這類文件，frontmatter 有寫 `domain:` 的留在那個領域，沒寫的跟著專案走（doc_domain）。
 - 標成已取代（supersede）：踩坑與摘要改 frontmatter；對話原文與文件記在文字檔 `superseded.jsonl`。
   決策的取代只走 `decide --supersedes`（要使用者拍板）。
 - 上一場沒寫摘要：Stop hook 記下「最後一場」，下一場開場只提醒補那一場，節錄有 bytes 上限。
@@ -21,6 +23,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import sys
@@ -111,6 +114,32 @@ def in_domain(meta: dict[str, Any], domain: str) -> bool:
     """
     own = str(meta.get("domain") or "").strip()
     return not own or mem._domain_matches(own, domain)
+
+
+def same_domain(own: str | None, domain: str) -> bool:
+    """改動用的領域比對（忘掉、標成已取代、略過補摘要、帶 -p 的寫入）：要完全相同。
+
+    讀取可以由子領域讀上層（in_domain）；改動不行，否則 work/acme 能刪改全公司共用的 work，
+    專案改領域後新領域也能刪改舊領域寫下的東西。沒標領域的舊資料跟著專案走。
+    """
+    mine = str(own or "").strip().lower()
+    return not mine or mine == str(domain or "").strip().lower()
+
+
+_FRONTMATTER_RE = re.compile(r"---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", re.DOTALL)
+
+
+def doc_domain(raw: str, proj_domain: str) -> str:
+    """報告、規格、交接這類文件的領域：開頭的 frontmatter 有寫 `domain:` 就照它（寫下時的領域），沒寫才跟著專案走。
+
+    專案事後改領域時，明寫了領域的文件不會被重新標成新領域而交給新領域讀。
+    """
+    m = _FRONTMATTER_RE.match((raw or "").lstrip("\ufeff").replace("\r\n", "\n"))
+    for ln in (m.group(1).splitlines() if m else ()):
+        key, sep, val = ln.partition(":")
+        if sep and key.strip().lower() == "domain" and (own := val.strip().strip("\"'").lower()):
+            return own
+    return proj_domain
 
 
 def _row_for(pid: str, note: dict[str, Any], proj_domain: str, state_dir: Path, env: dict[str, str] | None) -> dict[str, Any]:
@@ -216,71 +245,106 @@ def _update_meta(note: dict[str, Any], changes: dict[str, Any]) -> None:
     mem._atomic_write_text(note["path"], mem.format_decision_file(note["meta"], note["body"]))
 
 
-def _doc_exists(state_dir: Path, pid: str, doc_id: str) -> bool:
+def _doc_domain(state_dir: Path, pid: str, doc_id: str) -> str | None:
+    """索引或對話原文裡那一筆寫下時的領域；兩邊都沒有這個 ID 回 None。"""
     for name in ("index.sqlite", "episodic.sqlite"):
         db = mem.mem_dir(state_dir, pid) / name
         if db.is_file():
             with contextlib.suppress(sqlite3.Error), contextlib.closing(mem._ro_connect(db)) as conn:
-                if conn.execute("SELECT 1 FROM docs WHERE doc_id = ?", (doc_id,)).fetchone():
-                    return True
-    return False
+                row = conn.execute("SELECT domain FROM docs WHERE doc_id = ?", (doc_id,)).fetchone()
+                if row is not None:
+                    return str(row[0] or "")
+    return None
+
+
+def _not_found(doc_id: str) -> dict[str, Any]:
+    """找不到，或那一筆是別的領域寫下的：兩種情況回同一句話，不讓人從回覆分辨出別的領域有沒有這個 ID。"""
+    return {"ok": False, "error": f"找不到 {doc_id}（先用 search 確認 ID）"}
 
 
 def supersede(state_dir: Path, project_id: str, old_id: str, *, by: str = "", reason: str = "", undo: bool = False,
-              env: dict[str, str] | None = None) -> dict[str, Any]:
-    """標成已取代（Q14）：之後搜尋時排在所有現役結果後面，並標出取代它的那一條。"""
+              domain: str = "", env: dict[str, str] | None = None) -> dict[str, Any]:
+    """標成已取代（Q14）：之後搜尋時排在所有現役結果後面，並標出取代它的那一條。
+
+    只能動「這個領域寫下的」那一筆（same_domain；domain 不給就用專案現在的領域）：別的領域寫下的當作找不到，真相檔與標記檔都不動。
+    """
     if isolated(env):
         return {"ok": False, "isolated": True, "error": "盲審或評測對話：記憶已隔離，不寫入"}
     pid = status_mod.validate_project_id(project_id)
     if mem._DECISION_ID_RE.match(old_id):
         return {"ok": False, "error": "決策的取代要使用者拍板：請用 decide --supersedes <舊ID>"}
     today = date.today().isoformat()
+    dom = proj_domain_of(state_dir, pid, domain, env)
     with mem.mem_lock(state_dir, pid):
         note = find_note(state_dir, pid, old_id)
         if note is not None:
+            if not same_domain(note["meta"].get("domain"), dom):
+                return _not_found(old_id)
             _update_meta(note, {"status": "active", "invalid_at": None, "superseded_by": None} if undo
                          else {"status": "superseded", "invalid_at": today, "superseded_by": by.strip() or None})
         else:
-            if not _doc_exists(state_dir, pid, old_id):
-                return {"ok": False, "error": f"找不到 {old_id}（先用 search 確認 ID）"}
+            own = _doc_domain(state_dir, pid, old_id)
+            if own is None or not same_domain(own, dom):
+                return _not_found(old_id)
             mdir = mem.mem_dir(state_dir, pid)
             mdir.mkdir(parents=True, exist_ok=True)
             row = {"ts": today, "doc_id": old_id, "by": by.strip(), "reason": reason, **({"undo": True} if undo else {})}
             with (mdir / "superseded.jsonl").open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     if note is not None:
-        _reindex(state_dir, pid, proj_domain_of(state_dir, pid, "", env), env)
+        _reindex(state_dir, pid, dom, env)
     return {"ok": True, "doc_id": old_id, "status": "active" if undo else "superseded", "superseded_by": by.strip()}
 
 
-def forget(state_dir: Path, project_id: str, doc_id: str, *, reason: str = "",
+def _forgotten_here(state_dir: Path, pid: str, doc_id: str, domain: str) -> bool:
+    """這個 ID 是不是「這個領域」先前忘掉的。墓碑沒記領域的（舊資料）跟著專案走。"""
+    p = mem.mem_dir(state_dir, pid) / "forget.jsonl"
+    with contextlib.suppress(OSError):
+        for ln in p.read_text(encoding="utf-8", errors="replace").splitlines():
+            with contextlib.suppress(ValueError):
+                obj = json.loads(ln)
+                if isinstance(obj, dict) and str(obj.get("doc_id")) == doc_id and same_domain(obj.get("domain"), domain):
+                    return True
+    return False
+
+
+def forget(state_dir: Path, project_id: str, doc_id: str, *, reason: str = "", domain: str = "",
            env: dict[str, str] | None = None) -> dict[str, Any]:
     """忘掉（Q14）：踩坑與摘要刪真相檔並留墓碑；其他來源走索引層遺忘（墓碑，重建也不復生）。
 
     對話原文的 forget 會把那一則從 episodic.sqlite 實體刪掉（供應商自己的 transcript 檔不動）。
     同一個 ID 重試：已經忘掉的回報「先前已忘掉」，不動任何東西。
+    只能忘「這個領域寫下的」那一筆（same_domain；domain 不給就用專案現在的領域）：別的領域寫下的當作找不到，
+    真相檔、對話原文與墓碑都不動。
     """
     if isolated(env):
         return {"ok": False, "isolated": True, "error": "盲審或評測對話：記憶已隔離，不寫入"}
     pid = status_mod.validate_project_id(project_id)
+    dom = proj_domain_of(state_dir, pid, domain, env)
     note = find_note(state_dir, pid, doc_id)
     if note is None:
-        if not _doc_exists(state_dir, pid, doc_id):
-            if doc_id in mem.load_forgotten(state_dir, pid):
+        own = _doc_domain(state_dir, pid, doc_id)
+        if own is None:
+            if _forgotten_here(state_dir, pid, doc_id, dom):
                 return {"ok": True, "doc_id": doc_id, "deleted_file": False, "already": True}
-            return {"ok": False, "error": f"找不到 {doc_id}（先用 search 確認 ID）"}
-        res = mem.forget_doc(state_dir, pid, doc_id, reason=reason)
+            return _not_found(doc_id)
+        if not same_domain(own, dom):
+            return _not_found(doc_id)
+        res = mem.forget_doc(state_dir, pid, doc_id, reason=reason, domain=own or dom)
         return {**res, "deleted_file": False}
+    own = str(note["meta"].get("domain") or "").strip().lower()
+    if not same_domain(own, dom):
+        return _not_found(doc_id)
     with mem.mem_lock(state_dir, pid):
         mdir = mem.mem_dir(state_dir, pid)
         mdir.mkdir(parents=True, exist_ok=True)
         with (mdir / "forget.jsonl").open("a", encoding="utf-8") as fh:  # 先留墓碑再刪檔：這個 ID 之後不會再發給別的筆記
-            fh.write(json.dumps({"ts": date.today().isoformat(), "doc_id": doc_id, "reason": reason, "kind": "note"},
-                                ensure_ascii=False) + "\n")
+            fh.write(json.dumps({"ts": date.today().isoformat(), "doc_id": doc_id, "reason": reason, "kind": "note",
+                                 "domain": own or dom}, ensure_ascii=False) + "\n")
         note["path"].unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             note["path"].parent.rmdir()  # 只在年份資料夾已空時才會成功
-    _reindex(state_dir, pid, proj_domain_of(state_dir, pid, "", env), env)
+    _reindex(state_dir, pid, dom, env)
     return {"ok": True, "doc_id": doc_id, "deleted_file": True}
 
 
@@ -300,12 +364,16 @@ def read_last_session(state_dir: Path, project_id: str) -> dict[str, Any]:
 
 
 def note_session_stop(state_dir: Path, project_id: str, provider: str, session_id: str, added: int, *,
-                      compacted: bool = False, env: dict[str, str] | None = None) -> dict[str, Any]:
-    """Stop／壓縮時呼叫：記下最後一場，並把這一場寫的、還沒標對話的記憶歸給它。對話代號就是 session id。"""
+                      compacted: bool = False, domain: str = "", env: dict[str, str] | None = None) -> dict[str, Any]:
+    """Stop／壓縮時呼叫：記下最後一場，並把這一場寫的、還沒標對話的記憶歸給它。對話代號就是 session id。
+
+    只認領這個領域寫下的記憶（same_domain）：專案改過領域後，舊領域留下的筆記不會被新領域的對話改寫。
+    """
     pid = status_mod.validate_project_id(project_id)
     key = session_id.strip()
     if not key:
         return {}
+    dom = proj_domain_of(state_dir, pid, domain, env)
     with mem.mem_lock(state_dir, pid):
         prev = read_last_session(state_dir, pid)
         same = prev.get("key") == key
@@ -317,11 +385,11 @@ def note_session_stop(state_dir: Path, project_id: str, provider: str, session_i
         mem._atomic_write_text(_marker_path(state_dir, pid), json.dumps(marker, ensure_ascii=False) + "\n")
         claimed = 0
         for note in list_notes(state_dir, pid):
-            if not note["meta"].get("session"):
+            if not note["meta"].get("session") and same_domain(note["meta"].get("domain"), dom):
                 _update_meta(note, {"session": key})
                 claimed += 1
     if claimed:
-        _reindex(state_dir, pid, proj_domain_of(state_dir, pid, "", env), env)
+        _reindex(state_dir, pid, dom, env)
     return {**marker, "claimed": claimed}
 
 
@@ -340,7 +408,12 @@ def pending_backfill(state_dir: Path, project_id: str, *, current_key: str = "")
     return last
 
 
-def dismiss_backfill(state_dir: Path, project_id: str, key: str) -> bool:
+def dismiss_backfill(state_dir: Path, project_id: str, key: str, *, domain: str = "",
+                     env: dict[str, str] | None = None) -> bool:
+    """這一場不補摘要了。那一場要是別的領域收錄的（這個領域一則原文都沒有），就不動記號、回 False。"""
+    dom = proj_domain_of(state_dir, project_id, domain, env)
+    if not session_rows(state_dir, project_id, key, dom, exact=True):
+        return False
     with mem.mem_lock(state_dir, project_id):
         last = read_last_session(state_dir, project_id)
         if not last or last.get("key") != key:
@@ -359,8 +432,9 @@ def latest_summary(state_dir: Path, project_id: str, domain: str = "") -> dict[s
     return rows[-1] if rows else None
 
 
-def session_rows(state_dir: Path, project_id: str, key: str, domain: str = "") -> list[tuple[str, str, str]]:
-    """某一場對話收錄的原文（doc_id, 角色, 內文）；給了 domain 就只回這個領域看得到的。"""
+def session_rows(state_dir: Path, project_id: str, key: str, domain: str = "", *, exact: bool = False) -> list[tuple[str, str, str]]:
+    """某一場對話收錄的原文（doc_id, 角色, 內文）；給了 domain 就只回這個領域看得到的（exact：只回正好這個領域收錄的，改動用）。"""
+    fits = same_domain if exact else mem._domain_matches
     tail = "/" + key.strip()
     db = mem.mem_dir(state_dir, project_id) / "episodic.sqlite"
     rows: list[tuple[str, str, str]] = []
@@ -368,7 +442,7 @@ def session_rows(state_dir: Path, project_id: str, key: str, domain: str = "") -
         with contextlib.suppress(sqlite3.Error), contextlib.closing(mem._ro_connect(db)) as conn:
             rows = [(str(r[0]), str(r[1]), str(r[2])) for r in conn.execute(
                 "SELECT doc_id, decided_by, body, domain FROM docs WHERE kind = 'episodic' AND substr(rel_path, -length(?)) = ? "
-                "ORDER BY rowid", (tail, tail)) if not domain or mem._domain_matches(str(r[3]), domain)]
+                "ORDER BY rowid", (tail, tail)) if not domain or fits(str(r[3]), domain)]
     return rows
 
 

@@ -389,23 +389,20 @@ def load_forgotten(state_dir: Path, project_id: str) -> set[str]:
     return ids
 
 
-def forget_doc(state_dir: Path, project_id: str, doc_id: str, reason: str = "") -> dict[str, Any]:
+def forget_doc(state_dir: Path, project_id: str, doc_id: str, reason: str = "", domain: str = "") -> dict[str, Any]:
     """索引層遺忘（不刪 Git 決策檔，記錄墓碑並立即剔除 SQLite 索引）。"""
     mdir = mem_dir(state_dir, project_id)
     mdir.mkdir(parents=True, exist_ok=True)
-    row = {"ts": date.today().isoformat(), "doc_id": doc_id, "reason": reason}
+    row = {"ts": date.today().isoformat(), "doc_id": doc_id, "reason": reason, **({"domain": domain} if domain else {})}  # 那一筆寫下時的領域
     with mem_lock(state_dir, project_id):
         with (mdir / "forget.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
         for db_name in ("index.sqlite", "episodic.sqlite"):
             db = mdir / db_name
-            if db.is_file():
-                with contextlib.suppress(sqlite3.Error):
-                    conn = sqlite3.connect(str(db))
-                    with conn:
-                        for tbl in ("docs", "fts_zh", "fts_en"):
-                            conn.execute(f"DELETE FROM {tbl} WHERE doc_id = ?", (doc_id,))
-                    conn.close()
+            if db.is_file():  # closing：中途出錯也把連線關掉（Windows 上沒關的連線會讓之後的換檔失敗）
+                with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(str(db))) as conn, conn:
+                    for tbl in ("docs", "fts_zh", "fts_en"):
+                        conn.execute(f"DELETE FROM {tbl} WHERE doc_id = ?", (doc_id,))
     return {"ok": True, "doc_id": doc_id}
 
 
@@ -503,8 +500,8 @@ def rebuild_index(
                     dt_s = m_dt.group(0) if m_dt else date.fromtimestamp(fp.stat().st_mtime).isoformat()
                     _insert_doc(conn, _doc_row(
                         doc_id, sub_name[:-1], rel, redact(title[:160], state_dir=state_dir, env=env),
-                        redact(raw, state_dir=state_dir, env=env), proj_domain, dt_s, tree_context_for(pid, rel),
-                        decided_by="doc",
+                        redact(raw, state_dir=state_dir, env=env), mem_notes.doc_domain(raw, proj_domain), dt_s,
+                        tree_context_for(pid, rel), decided_by="doc",  # 文件自己寫了 domain 就照它，不跟著專案改領域
                     ))
                     count += 1
             count += mem_notes.index_notes(conn, state_dir, pid, proj_domain, forgotten, env=env)
@@ -534,8 +531,8 @@ def index_session_incremental(
     mdir = mem_dir(state_dir, pid)
     mdir.mkdir(parents=True, exist_ok=True)
     forgotten, st, sid = load_forgotten(state_dir, pid), tpath.stat(), session_id or tpath.stem
-    with mem_lock(state_dir, pid):
-        conn = sqlite3.connect(str(mdir / "episodic.sqlite"))
+    # closing：讀 transcript 中途丟例外也把連線關掉，不靠 GC
+    with mem_lock(state_dir, pid), contextlib.closing(sqlite3.connect(str(mdir / "episodic.sqlite"))) as conn:
         _init_fts_schema(conn, EPISODIC_SCHEMA)
         conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES ('rebuildable', 'false')")
         conn.execute(
@@ -545,7 +542,6 @@ def index_session_incremental(
         wm_key = f"{provider or 'auto'}:{sid}"
         row = conn.execute("SELECT size, mtime_ns, byte_offset FROM watermarks WHERE key = ?", (wm_key,)).fetchone()
         if row and int(row[0]) == st.st_size and int(row[1]) == st.st_mtime_ns:
-            conn.close()
             return {"ok": True, "skipped": True, "added": 0}
         # 來源檔比上次讀到的位置還短（被截短或改寫）：已收錄的舊原文一則都不刪（只有明確 forget 才刪），新內容從頭讀、另起一代編號
         rewound, gen_row = bool(row) and st.st_size < int(row[2]), conn.execute("SELECT v FROM meta WHERE k = ?", (f"rewind:{wm_key}",)).fetchone()
@@ -585,7 +581,6 @@ def index_session_incremental(
             (wm_key, prov, sid, st.st_size, st.st_mtime_ns, new_offset),
         )
         conn.commit()
-        conn.close()
     return {"ok": True, "added": added, "provider": prov, "offset": new_offset}
 
 
