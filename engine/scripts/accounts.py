@@ -65,8 +65,8 @@ def t3_home():
     return (Path(base) / "userdata") if base else Path.home() / ".t3" / "userdata"
 
 
-def t3_default_instance_id(home=None):
-    """讀取 T3 settings.json 的 defaultModelSelection 目標實例 ID；讀不到或未設定回 None。"""
+def t3_default_selection(home=None):
+    """讀取 T3 settings.json 的 defaultModelSelection（回傳含 explicit_id/provider/model 的字典，未設定回 None）。"""
     path = Path(home or t3_home()) / "settings.json"
     try:
         doc = json.loads(path.read_text(encoding="utf-8-sig"))
@@ -77,11 +77,25 @@ def t3_default_instance_id(home=None):
     sel = doc.get("defaultModelSelection")
     if not isinstance(sel, dict):
         return None
-    for key in ("instanceId", "providerInstanceId", "provider"):
+    explicit = ""
+    for key in ("instanceId", "providerInstanceId"):
         val = sel.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
-    return None
+            explicit = val.strip()
+            break
+    provider = sel.get("provider").strip() if isinstance(sel.get("provider"), str) else ""
+    model = sel.get("model").strip() if isinstance(sel.get("model"), str) else ""
+    if not (explicit or provider or model):
+        return None
+    return {"explicit_id": explicit, "provider": provider, "model": model}
+
+
+def t3_default_instance_id(home=None):
+    """讀取 T3 settings.json 的 defaultModelSelection 目標實例 ID；讀不到或未設定回 None。"""
+    sel = t3_default_selection(home=home)
+    if not sel:
+        return None
+    return sel["explicit_id"] or sel["provider"] or None
 
 
 def t3_instances(home=None):
@@ -1018,7 +1032,8 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
     """回傳 (名冊, 判斷函式, 模型過濾函式)。判斷函式 (實例, 模型) → (能不能自動派, 原因)。"""
     import account_pool
     t3_map = t3_instances() if t3 is None else t3
-    t3_def_id = t3_default_instance_id() if t3 is None else None
+    t3_def_sel = t3_default_selection() if t3 is None else None
+    t3_def_id = (t3_def_sel["explicit_id"] or t3_def_sel["provider"]) if t3_def_sel else None
     rows = registry(t3_map, mine, load_terms(data))
     reg = by_id(rows)
     rates = rates_index() if rates is None else rates
@@ -1041,8 +1056,28 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
                         return False, f"T3 裡所有 {drv_label} 實例已停用"
                     if drv in drv_t3 and drv_t3[drv].get("enabled", True) is False:
                         return False, f"T3 裡預設 {drv_label} 實例已停用"
-                    if t3_def_id and t3_def_id in drv_t3 and drv_t3[t3_def_id].get("enabled", True) is False:
-                        return False, f"T3 裡預設 {drv_label} 實例已停用"
+                    if t3_def_sel:
+                        exp_id = t3_def_sel["explicit_id"]
+                        prov_id = t3_def_sel["provider"]
+                        sel_drv = (
+                            (t3_map.get(exp_id) or {}).get("driver")
+                            or (t3_map.get(prov_id) or {}).get("driver")
+                            or (prov_id if prov_id in ("claudeAgent", "codex", "antigravity") else None)
+                            or _driver_for_native_model(pol, t3_def_sel["model"])
+                        )
+                        if sel_drv == drv:
+                            if exp_id:
+                                if exp_id not in t3_map:
+                                    return False, f"T3 裡預設 {drv_label} 實例 {exp_id} 不存在"
+                                if t3_map[exp_id].get("enabled", True) is False:
+                                    return False, f"T3 裡預設 {drv_label} 實例已停用"
+                                if t3_map[exp_id].get("driver") != drv:
+                                    return False, f"T3 裡預設 {drv_label} 實例類型不符"
+                            elif prov_id and prov_id != drv:
+                                if prov_id not in t3_map:
+                                    return False, f"T3 裡預設 {drv_label} 實例 {prov_id} 不存在"
+                                if t3_map[prov_id].get("enabled", True) is False:
+                                    return False, f"T3 裡預設 {drv_label} 實例已停用"
                     if (
                         drv_t3
                         and drv not in drv_t3

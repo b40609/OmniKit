@@ -448,15 +448,18 @@ def test_p0_7_mem_health_reads_real_codex_config_toml(tmp_path: Path):
     wire_disabled = next(r for r in rows_disabled if r["item"] == "三家 Hook 接線")
     assert wire_disabled["status"] != doctor.OK, f"Codex [features] hooks=false 竟報 OK：{wire_disabled}"
 
-    # 情境 C：config.toml 啟用 hooks=true、登記 t3_watch.py 與 session_nudge.py，且兩個 handler 皆具精確 trusted_hash
+    # 情境 C：config.toml 啟用 hooks=true、登記 t3_watch.py 與 session_nudge.py，且兩個 handler 皆以完整路徑 key 具精確 trusted_hash
+    cfg_p = codex_dir / "config.toml"
     h_ss = doctor._codex_hook_hash("session_start", {}, {"type": "command", "command": "python t3_watch.py"})
     h_st = doctor._codex_hook_hash("stop", {}, {"type": "command", "command": "python session_nudge.py"})
-    (codex_dir / "config.toml").write_text(
+    k_ss = json.dumps(f"{cfg_p}:session_start:0:0")
+    k_st = json.dumps(f"{cfg_p}:stop:0:0")
+    cfg_p.write_text(
         '[features]\nhooks = true\n\n[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\n'
         'command = "python t3_watch.py"\n\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\n'
         'command = "python session_nudge.py"\n\n'
-        f'[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "{h_ss}"\n\n'
-        f'[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "{h_st}"\n',
+        f'[hooks.state.{k_ss}]\ntrusted_hash = "{h_ss}"\n\n'
+        f'[hooks.state.{k_st}]\ntrusted_hash = "{h_st}"\n',
         encoding="utf-8",
     )
     rows_ok = doctor.check_mem_health(env, ["codex"], [], [codex_dir])
@@ -889,8 +892,19 @@ def test_r1_4_codex_trust_requires_exact_handler_id_enabled_and_hash(tmp_path: P
     # 僅 SessionStart 信任（缺 Stop）
     h_ss = doctor._codex_hook_hash("session_start", {}, {"type": "command", "command": "python t3_watch.py"})
     h_st = doctor._codex_hook_hash("stop", {}, {"type": "command", "command": "python session_nudge.py"})
+    k_ss = json.dumps(f"{cfg}:session_start:0:0")
+    k_st = json.dumps(f"{cfg}:stop:0:0")
     cfg.write_text(
-        source + f'\n[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "{h_ss}"\n',
+        source + f'\n[hooks.state.{k_ss}]\ntrusted_hash = "{h_ss}"\n',
+        encoding="utf-8-sig",
+    )
+    assert doctor._codex_toml_hooks_wired(xdir)[0] is False
+
+    # 短 ID（config.toml:...）非 Codex 執行端 key -> 必回 False
+    cfg.write_text(
+        source
+        + f'\n[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "{h_ss}"\n'
+        + f'[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "{h_st}"\n',
         encoding="utf-8-sig",
     )
     assert doctor._codex_toml_hooks_wired(xdir)[0] is False
@@ -898,8 +912,8 @@ def test_r1_4_codex_trust_requires_exact_handler_id_enabled_and_hash(tmp_path: P
     # 雙事件存在但其中一條 enabled = false
     cfg.write_text(
         source
-        + f'\n[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "{h_ss}"\nenabled = false\n'
-        + f'[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "{h_st}"\n',
+        + f'\n[hooks.state.{k_ss}]\ntrusted_hash = "{h_ss}"\nenabled = false\n'
+        + f'[hooks.state.{k_st}]\ntrusted_hash = "{h_st}"\n',
         encoding="utf-8-sig",
     )
     assert doctor._codex_toml_hooks_wired(xdir)[0] is False
@@ -907,17 +921,17 @@ def test_r1_4_codex_trust_requires_exact_handler_id_enabled_and_hash(tmp_path: P
     # 雙事件皆有但 hash 已漂移（假指紋）
     cfg.write_text(
         source
-        + '\n[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "sha256:stale"\n'
-        + f'[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "{h_st}"\n',
+        + f'\n[hooks.state.{k_ss}]\ntrusted_hash = "sha256:stale"\n'
+        + f'[hooks.state.{k_st}]\ntrusted_hash = "{h_st}"\n',
         encoding="utf-8-sig",
     )
     assert doctor._codex_toml_hooks_wired(xdir)[0] is False
 
-    # 雙事件皆啟用且指紋完全吻合 -> True
+    # 雙事件皆以完整路徑 key 啟用且指紋完全吻合 -> True
     cfg.write_text(
         source
-        + f'\n[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "{h_ss}"\n'
-        + f'[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "{h_st}"\n',
+        + f'\n[hooks.state.{k_ss}]\ntrusted_hash = "{h_ss}"\n'
+        + f'[hooks.state.{k_st}]\ntrusted_hash = "{h_st}"\n',
         encoding="utf-8-sig",
     )
     assert doctor._codex_toml_hooks_wired(xdir)[0] is True
@@ -995,3 +1009,234 @@ def test_r1_7_t3_model_selection_fails_when_provider_instances_empty():
     rows = doctor.check_t3_model_selections(doc)
     assert rows and rows[0]["status"] == doctor.FAIL
     assert "cl_missing" in rows[0]["detail"]
+
+
+# ---------------------------------------------------------------------------
+# R2 審查 6 項 P1 邊界專屬回歸測試（Sol high R2 審查報告 2026-12-08）
+# ---------------------------------------------------------------------------
+
+
+def test_r2_1_codex_hash_normalization_default_timeout_stop_matcher_windows_cmd(tmp_path: Path):
+    """R2 #1：Codex 正規化指紋含預設 timeout 600、Stop 剝除 matcher、Windows 命令覆寫，且拒收短 ID。"""
+    # Stop 剝除 matcher：帶 matcher="xyz" 與無 matcher 必得相同指紋，且等同於顯式 timeout=600
+    h_stop_with_matcher = doctor._codex_hook_hash("stop", {"matcher": "xyz"}, {"type": "command", "command": "python session_nudge.py"})
+    h_stop_explicit = doctor._codex_hook_hash("stop", {}, {"type": "command", "command": "python session_nudge.py", "timeout": 600, "async": False})
+    assert h_stop_with_matcher == h_stop_explicit
+
+    # SessionStart 保留 matcher：不同 matcher 指紋必不同
+    h_ss_plain = doctor._codex_hook_hash("session_start", {}, {"type": "command", "command": "python t3_watch.py"})
+    h_ss_startup = doctor._codex_hook_hash("session_start", {"matcher": "startup"}, {"type": "command", "command": "python t3_watch.py"})
+    assert h_ss_plain != h_ss_startup
+
+    # Windows command_windows 覆寫：在 Windows 上與直接寫該 command 得相同指紋，且 _find_handlers 認有效命令
+    if os.name == "nt":
+        h_win_ov = doctor._codex_hook_hash(
+            "session_start", {}, {"type": "command", "command": "python unix.py", "command_windows": "python t3_watch.py"}
+        )
+        assert h_win_ov == h_ss_plain
+        xdir = tmp_path / ".codex-win"
+        xdir.mkdir()
+        cfg = xdir / "config.toml"
+        cfg.write_text(
+            '[features]\nhooks = true\n\n'
+            '[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\n'
+            'command = "python unix.py"\ncommand_windows = "python t3_watch.py"\n\n'
+            '[[hooks.Stop]]\nmatcher = "xyz"\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "python session_nudge.py"\n\n'
+            f'[hooks.state.{json.dumps(f"{cfg}:session_start:0:0")}]\ntrusted_hash = "{h_ss_plain}"\n\n'
+            f'[hooks.state.{json.dumps(f"{cfg}:stop:0:0")}]\ntrusted_hash = "{h_stop_explicit}"\n',
+            encoding="utf-8",
+        )
+        assert doctor._codex_toml_hooks_wired(xdir)[0] is True
+
+
+def test_r2_2_overlapping_slow_stop_cannot_reblock_after_retry_and_path_conflict_safe(tmp_path: Path):
+    """R2 #2：交疊並發中較早進入的慢 Stop 在重試放行後不可再次阻擋；state/harness 路徑衝突不拋未捕捉例外。"""
+    project = tmp_path / "project"
+    project.mkdir()
+    sample = project / "one_off.py"
+    sample.write_text("import os\n", encoding="utf-8")
+    env = {"OMNIKIT_STATE_DIR": str(tmp_path / "state"), "OMNIKIT_TRIPWIRE_LOG": "0"}
+    hh.remember_edit("overlap", str(sample), env)
+    event = {"hookEventName": "Stop", "sessionId": "overlap", "cwd": str(project)}
+
+    entered, release = threading.Event(), threading.Event()
+
+    def _slow_ruff(cmd: list[str]) -> tuple[int, str]:
+        entered.set()
+        assert release.wait(10)
+        return _bad_ruff_runner(cmd)
+
+    with concurrent.futures.ThreadPoolExecutor(1) as pool:
+        slow = pool.submit(hh.handle, event, _slow_ruff, env)
+        try:
+            assert entered.wait(10)
+            first = hh.handle(event, _bad_ruff_runner, env)
+            retry = hh.handle(event, _bad_ruff_runner, env)
+        finally:
+            release.set()
+        late = slow.result(timeout=10)
+
+    decisions = [(r or {}).get("decision") for r in (first, retry, late)]
+    assert decisions == ["continue", None, None], f"交疊並發不應重複阻擋：{decisions}"
+
+    # state/harness 路徑衝突（檔案取代目錄）不得讓 handle 拋 OSError
+    state_bad = tmp_path / "state-bad"
+    state_bad.mkdir()
+    (state_bad / "harness").write_text("path conflict", encoding="utf-8")
+    bad_env = {"OMNIKIT_STATE_DIR": str(state_bad), "OMNIKIT_TRIPWIRE_LOG": "0"}
+    res_bad = hh.handle(
+        {
+            "hook_event_name": "Stop",
+            "session_id": "explicit",
+            "stop_hook_active": False,
+            "last_assistant_message": "normal",
+            "cwd": str(project),
+        },
+        env=bad_env,
+    )
+    assert res_bad is None
+
+
+def test_r2_3_cli_without_workspace_in_non_git_dir_skips_ruff(tmp_path: Path):
+    """R2 #3：無工作區欄位的實際 CLI 在非 git 暫存目錄下執行時，絕不對 repo 外腳本跑 Ruff。"""
+    project = tmp_path / "non_git_temp"
+    project.mkdir()
+    sample = project / "one_off.py"
+    sample.write_text("import os\n", encoding="utf-8")
+    state = tmp_path / "state"
+    cli_env = {**os.environ, "OMNIKIT_STATE_DIR": str(state), "OMNIKIT_TRIPWIRE_LOG": "0", "PYTHONUTF8": "1"}
+
+    def _cli(payload: dict) -> dict:
+        r = subprocess.run(
+            [sys.executable, str(SCRIPTS / "harness_hooks.py")],
+            input=json.dumps(payload), capture_output=True, text=True, encoding="utf-8",
+            cwd=str(project), env=cli_env, check=True,
+        )
+        return json.loads(r.stdout) if r.stdout.strip() else {}
+
+    assert _cli({
+        "hookEventName": "PostToolUse",
+        "sessionId": "no-roots-cli",
+        "toolCall": {"name": "write_file", "args": {"Path": sample.name}},
+    }) == {}
+    stop_out = _cli({"hookEventName": "Stop", "sessionId": "no-roots-cli"})
+    assert stop_out == {}, f"無工作區欄位的 CLI 在非 git 目錄竟阻斷：{stop_out}"
+
+
+def test_r2_4_claude_mem_health_rejects_stale_cache_and_disable_all_hooks(tmp_path: Path):
+    """R2 #4：installed_plugins.json 指向缺檔的作用中版本不得退回舊快取報健康；disableAllHooks=true 必報非 OK。"""
+    home = tmp_path / "home"
+    cdir = home / ".claude"
+    install = cdir / "plugins" / "cache" / "omnikit-local" / "omnikit"
+    active = install / "2.0"
+    active.mkdir(parents=True)
+    stale = install / "1.0" / "hooks"
+    stale.mkdir(parents=True)
+    hook_group = [{"hooks": [{"type": "command", "command": "python mem_hook.py"}]}]
+    wired = {"hooks": {"SessionStart": hook_group, "Stop": hook_group}}
+    (stale / "hooks.json").write_text(json.dumps(wired), encoding="utf-8")
+    (cdir / "plugins" / "installed_plugins.json").write_text(
+        json.dumps({"version": 2, "plugins": {sync.PLUGIN_ID: [{"scope": "user", "installPath": str(active), "version": "2.0"}]}}),
+        encoding="utf-8",
+    )
+    settings = cdir / "settings.json"
+    settings.write_text(json.dumps({"enabledPlugins": {sync.PLUGIN_ID: True}}), encoding="utf-8")
+    d_env = sync.Env(home=home, repo=ROOT, state=home / "state")
+
+    # 作用中 2.0 缺 hooks.json，不可用 1.0 舊快取混充 OK
+    r_stale = doctor.check_mem_health(d_env, ["claude-code"], [cdir], [])[0]
+    assert r_stale["status"] != doctor.OK, f"舊快取混充 OK：{r_stale}"
+
+    # 作用中 2.0 僅有單事件 -> 非 OK
+    (active / "hooks").mkdir()
+    (active / "hooks" / "hooks.json").write_text(json.dumps({"hooks": {"SessionStart": hook_group}}), encoding="utf-8")
+    r_one = doctor.check_mem_health(d_env, ["claude-code"], [cdir], [])[0]
+    assert r_one["status"] != doctor.OK
+
+    # settings.json 雙事件齊全但設 disableAllHooks=true -> 非 OK
+    settings.write_text(json.dumps({**wired, "disableAllHooks": True}), encoding="utf-8")
+    r_dis = doctor.check_mem_health(d_env, ["claude-code"], [cdir], [])[0]
+    assert r_dis["status"] != doctor.OK and "disableAllHooks" in r_dis["detail"]
+
+
+def test_r2_5_t3_missing_default_claude_instance_never_routes_ghost_native(tmp_path: Path):
+    """R2 #5：T3 defaultModelSelection 明確指定不存在的 Claude 實例（cl_missing）時，doctor 報 FAIL 且 dispatch 絕不回 native。"""
+    home = tmp_path / "home"
+    t3 = home / ".t3" / "userdata"
+    t3.mkdir(parents=True)
+    state = home / ".omnikit"
+    (state / "dispatch").mkdir(parents=True)
+    profile = state / "profiles" / "test-r2-5"
+    profile.mkdir(parents=True)
+    (profile / "AGENTS.md").write_text("# Test profile\n", encoding="utf-8")
+    (profile / "dispatch.md").write_text(
+        "```yaml\n"
+        "visibility: visible\n"
+        "instances:\n"
+        "  cl_primary: {driver: claudeAgent, classes: [claude-opus, claude-sonnet], owner: self, tos_ack: '2026-12-01'}\n"
+        "  codex_main: {driver: codex, classes: [codex-sol, codex-astra], owner: self, tos_ack: '2026-12-01'}\n"
+        "  cl_secondary: {driver: claudeAgent, classes: [claude-opus, claude-sonnet], owner: self, tos_ack: '2026-12-01'}\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    (state / "profile.json").write_text(json.dumps({"profile": "test-r2-5"}), encoding="utf-8")
+    doc = {
+        "providerInstances": {
+            "cl_secondary": {"driver": "claudeAgent", "enabled": True},
+            "codex_main": {"driver": "codex", "enabled": True},
+        },
+        "defaultModelSelection": {
+            "provider": "claudeAgent",
+            "instanceId": "cl_missing",
+            "model": "claude-opus-5-5",
+            "options": {"effort": "high"},
+        },
+    }
+    (t3 / "settings.json").write_text(json.dumps(doc), encoding="utf-8")
+    assert doctor.check_t3_model_selections(doc)[0]["status"] == doctor.FAIL
+
+    env_map = {
+        **os.environ,
+        "T3CODE_HOME": str(t3.parent),
+        "OMNIKIT_STATE_DIR": str(state),
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "PYTHONUTF8": "1",
+    }
+    res = subprocess.run(
+        [sys.executable, str(SCRIPTS / "dispatch.py"), "brief", "--task", "verify", "--author-class", "gemini-pro", "--json"],
+        capture_output=True, text=True, encoding="utf-8", check=True, env=env_map, cwd=str(ROOT),
+    )
+    route = (json.loads(res.stdout).get("primary") or {}).get("instance")
+    assert route == "codex_main" and route != "native"
+
+
+def test_r2_6_t3_skill_dir_deduplicates_duplicate_alias_entries(tmp_path: Path):
+    """R2 #6：同一個 T3 Antigravity 實例目錄內出現指向同一實體 SKILL.md 的別名連結時，開局審計只計 1 次。"""
+    home = tmp_path / "home"
+    t3 = home / "t3"
+    skills = t3 / "userdata" / "providers" / "antigravity" / "ag_example" / "config" / "skills"
+    skill = skills / "sample"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: sample\ndescription: A sample skill\n---\n", encoding="utf-8")
+    alias = skills / "sample-alias"
+    if os.name == "nt":
+        subprocess.run(
+            [os.environ["COMSPEC"], "/d", "/c", "mklink", "/J", str(alias), str(skill)],
+            capture_output=True, check=True,
+        )
+    else:
+        os.symlink(skill, alias)
+    assert (alias / "SKILL.md").samefile(skill / "SKILL.md")
+
+    gem = home / ".gemini" / "config"
+    gem.mkdir(parents=True)
+    (gem / "skills.json").write_text("{}", encoding="utf-8")
+    env_map = {"T3CODE_HOME": str(t3), "OMNIKIT_STATE_DIR": str(home / "state")}
+    d_env = sync.Env(home=home, repo=ROOT, state=home / "state", environ=env_map)
+
+    detail = next(
+        r["detail"] for r in doctor.check_startup_token_audit(d_env, ["antigravity"], [], [], env_map)
+        if r["agent"] == "Antigravity" and r["item"] == "真實開局常駐總量"
+    )
+    assert "開場 Skills 1 個" in detail, f"同目錄實體別名遭重複計數：{detail}"

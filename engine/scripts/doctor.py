@@ -1251,20 +1251,74 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
     return out
 
 
+_CODEX_MATCHER_EVENTS = frozenset({
+    "pre_tool_use",
+    "permission_request",
+    "post_tool_use",
+    "session_start",
+    "session_end",
+    "subagent_start",
+    "subagent_stop",
+    "pre_compact",
+    "post_compact",
+})
+_CODEX_CTX_LIMIT_EVENTS = frozenset({
+    "pre_tool_use",
+    "post_tool_use",
+    "session_start",
+    "user_prompt_submit",
+    "subagent_start",
+})
+_CODEX_DEFAULT_TIMEOUT_SEC = 600
+_CODEX_DEFAULT_CTX_LIMIT = 2500
+
+
+def _codex_effective_command(handler: dict) -> str:
+    """依 openai/codex discovery.rs 選出本平台實際執行的命令（Windows 優先 commandWindows／command_windows）。"""
+    cmd = handler.get("command") if isinstance(handler.get("command"), str) else ""
+    if os.name == "nt":
+        win_cmd = handler.get("commandWindows") if "commandWindows" in handler else handler.get("command_windows")
+        if isinstance(win_cmd, str):
+            return win_cmd
+    return cmd
+
+
+def _codex_normalize_timeout(ev_label: str, raw_timeout: object) -> int:
+    val = int(raw_timeout) if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) else None
+    if ev_label in ("session_end", "interrupt"):
+        return max(1, min(3, 1 if val is None else val))
+    return max(1, _CODEX_DEFAULT_TIMEOUT_SEC if val is None else val)
+
+
 def _codex_hook_hash(ev_label: str, group: dict, handler: dict) -> str:
-    """依 openai/codex discovery.rs::hook_hash 與 fingerprint.rs::version_for_toml 計算正規化指紋（sha256:...）。"""
+    """依 openai/codex rust-v0.174.0 discovery.rs::hook_hash 與 fingerprint.rs::version_for_toml 計算正規化指紋（sha256:...）。"""
+    htype = str(handler.get("type") or "command")
     h_norm: dict[str, object] = {}
-    for k, v in handler.items():
-        if v is None:
-            continue
-        nk = "commandWindows" if k == "command_windows" else k
-        h_norm[nk] = v
-    if h_norm.get("type", "command") == "command":
-        h_norm.setdefault("type", "command")
-        h_norm.setdefault("async", False)
+    if htype == "command":
+        h_norm["type"] = "command"
+        h_norm["command"] = _codex_effective_command(handler)
+        h_norm["timeout"] = _codex_normalize_timeout(ev_label, handler.get("timeout"))
+        h_norm["async"] = bool(handler.get("async", False))
+        if isinstance(handler.get("statusMessage"), str):
+            h_norm["statusMessage"] = handler["statusMessage"]
+        if handler.get("onFailure") is not None:
+            h_norm["onFailure"] = handler["onFailure"]
+        acl = handler.get("additionalContextLimit")
+        if (
+            ev_label in _CODEX_CTX_LIMIT_EVENTS
+            and isinstance(acl, int)
+            and not isinstance(acl, bool)
+            and acl != _CODEX_DEFAULT_CTX_LIMIT
+        ):
+            h_norm["additionalContextLimit"] = acl
+    else:
+        for k, v in handler.items():
+            if v is not None:
+                h_norm[k] = v
+        h_norm["timeout"] = _codex_normalize_timeout(ev_label, handler.get("timeout"))
     obj: dict[str, object] = {"event_name": ev_label, "hooks": [h_norm]}
     matcher = group.get("matcher")
-    if isinstance(matcher, str) and matcher != "":
+    if ev_label in _CODEX_MATCHER_EVENTS and isinstance(matcher, str):
         obj["matcher"] = matcher
     raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     return "sha256:" + hashlib.sha256(raw).hexdigest()
@@ -1273,12 +1327,12 @@ def _codex_hook_hash(ev_label: str, group: dict, handler: dict) -> str:
 def _codex_state_for_handler(
     hook_state: dict, toml_p: Path, ev_label: str, gi: int, hi: int
 ) -> dict | None:
-    """從 [hooks.state] 精準找出對應此 config.toml、事件、群組索引與 handler 索引的狀態表。"""
+    """從 [hooks.state] 精準找出對應此 config.toml 絕對路徑、事件、群組與 handler 索引的狀態表（不接受短 ID config.toml:...）。"""
     def _norm_src(s: str) -> str:
         t = s.strip().replace("\\", "/")
         return t.lower() if os.name == "nt" else t
 
-    accepted = {_norm_src("config.toml"), _norm_src(str(toml_p))}
+    accepted = {_norm_src(str(toml_p))}
     try:
         accepted.add(_norm_src(str(toml_p.resolve())))
     except OSError:
@@ -1321,7 +1375,10 @@ def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True) -> tup
                 continue
             entries = g.get("hooks") if isinstance(g.get("hooks"), list) else [g]
             for hi, h in enumerate(entries):
-                if isinstance(h, dict) and script_name in str(h.get("command") or ""):
+                if not isinstance(h, dict):
+                    continue
+                eff_cmd = _codex_effective_command(h)
+                if eff_cmd.strip() and script_name in eff_cmd:
                     matches.append((gi, hi, g, h))
         return matches
 
@@ -1383,7 +1440,8 @@ def _hooks_doc_has_mem_both(doc: object) -> tuple[bool, list[str]]:
 
 
 def _claude_active_plugin_hooks_path(env: sync.Env, cdir: Path, *, allow_cli: bool = False) -> Path | None:
-    """定位 Claude 設定目錄中 omnikit@omnikit-local 作用中的實際 hooks.json 檔案。"""
+    """定位 Claude 設定目錄中 omnikit@omnikit-local 作用中的實際 hooks.json 檔案。
+    若 installed_plugins.json 已明確登記作用中版本，絕不回退到 cache 內舊版目錄替代。"""
     if allow_cli:
         claude_exe = env.which("claude") or "claude"
         entry = sync.find_claude_plugin_entry(env, claude_exe, sync.claude_cli_env(env.home, cdir))
@@ -1410,12 +1468,14 @@ def _claude_active_plugin_hooks_path(env: sync.Env, cdir: Path, *, allow_cli: bo
                     entries = [val]
             elif isinstance(plugs, list):
                 entries = [x for x in plugs if isinstance(x, dict) and x.get("id") == sync.PLUGIN_ID]
-            for ent in entries:
-                ip = str(ent.get("installPath") or ent.get("readFromFolder") or "").strip()
-                if ip:
-                    hp = Path(ip) / "hooks" / "hooks.json"
-                    if hp.is_file():
-                        return hp
+            if entries:
+                for ent in entries:
+                    ip = str(ent.get("installPath") or ent.get("readFromFolder") or "").strip()
+                    if ip:
+                        hp = Path(ip) / "hooks" / "hooks.json"
+                        if hp.is_file():
+                            return hp
+                return None  # 作用中版本已由 installed_plugins.json 指定但缺 hooks.json，不可拿舊 cache 混充
     cache_root = cdir / "plugins" / "cache" / "omnikit-local" / "omnikit"
     if cache_root.is_dir():
         hook_files = sorted(cache_root.glob("*/hooks/hooks.json"), key=lambda p: p.stat().st_mtime, reverse=True)
@@ -1448,6 +1508,9 @@ def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], 
                         sdoc = claude_allow.load(sp)
                     except (OSError, ValueError):
                         missing_wire.append(f"Claude({cdir.name}) settings.json 無法讀取")
+                        continue
+                    if isinstance(sdoc, dict) and sdoc.get("disableAllHooks") is True:
+                        missing_wire.append(f"Claude({cdir.name}) settings.json 已設 disableAllHooks=true（全部 hooks 已停用）")
                         continue
                 fb_ok, fb_missing = _hooks_doc_has_mem_both(sdoc) if sdoc is not None else (False, ["SessionStart", "Stop"])
                 ep = sdoc.get("enabledPlugins") if isinstance(sdoc, dict) else {}
@@ -1848,6 +1911,20 @@ def _est_tokens_str(text: str) -> int:
     return max(1, ascii_n // 4 + int(non_ascii_n * 0.65))
 
 
+def _skill_real_key(sm: Path) -> str:
+    """以實際檔案身分（st_dev/st_ino，退回 realpath）識別 SKILL.md，正確去重 Windows junction／symlink 別名。"""
+    try:
+        st = sm.stat()
+        if st.st_ino:
+            return f"ino:{st.st_dev}:{st.st_ino}"
+    except OSError:
+        pass
+    try:
+        return os.path.normcase(os.path.realpath(str(sm)))
+    except OSError:
+        return os.path.normcase(str(sm))
+
+
 def _scan_skill_dir_frontmatter(
     sdir: Path, *, dialect: str, exclude_real: set[str] | None = None
 ) -> tuple[int, int, int, int]:
@@ -1855,18 +1932,16 @@ def _scan_skill_dir_frontmatter(
     import yaml as _yaml
     if not sdir.is_dir():
         return 0, 0, 0, 0
+    local_seen: set[str] = set()
     total_b, total_tok, ok_cnt, ext_cnt = 0, 0, 0, 0
     for child in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
         sm = child / "SKILL.md"
         if not (child.is_dir() or sync.is_link(child)) or not sm.is_file():
             continue
-        if exclude_real is not None:
-            try:
-                real_key = os.path.normcase(str(child.resolve()))
-            except OSError:
-                real_key = os.path.normcase(str(child))
-            if real_key in exclude_real:
-                continue
+        real_key = _skill_real_key(sm)
+        if (exclude_real is not None and real_key in exclude_real) or real_key in local_seen:
+            continue
+        local_seen.add(real_key)
         try:
             raw = sm.read_bytes().decode("utf-8-sig", errors="replace")
         except OSError:
@@ -1983,10 +2058,7 @@ def _scan_gemini_skills_all(gem_dir: Path, *, seen_real: set[str] | None = None)
             sm = child / "SKILL.md"
             if not (child.is_dir() or sync.is_link(child)) or not sm.is_file():
                 continue
-            try:
-                key = os.path.normcase(str(child.resolve()))
-            except OSError:
-                key = os.path.normcase(str(child))
+            key = _skill_real_key(sm)
             if key in seen:
                 continue
             seen.add(key)

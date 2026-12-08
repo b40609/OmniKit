@@ -2175,22 +2175,27 @@ def _stop_guard_lock(f: Path):
         tlock = _STOP_SESSION_LOCKS.setdefault(key, threading.Lock())
     lock_file = f.with_suffix(".lock")
     with tlock:
-        f.parent.mkdir(parents=True, exist_ok=True)
+        can_fs_lock = True
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            can_fs_lock = False
         acquired_fd: int | None = None
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline:
-            try:
-                acquired_fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                break
-            except FileExistsError:
+        if can_fs_lock:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
                 try:
-                    if time.time() - lock_file.stat().st_mtime > 5.0:
-                        lock_file.unlink(missing_ok=True)
+                    acquired_fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    break
+                except FileExistsError:
+                    try:
+                        if time.time() - lock_file.stat().st_mtime > 5.0:
+                            lock_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    time.sleep(0.01)
                 except OSError:
-                    pass
-                time.sleep(0.01)
-            except OSError:
-                break
+                    break
         try:
             yield
         finally:
@@ -2266,10 +2271,18 @@ def _gate_entry_active(entry: dict | None, now_ts: float, cur_turns: int | None)
     return not (isinstance(prev_turns, int) and isinstance(cur_turns, int) and cur_turns > prev_turns)
 
 
+def _gate_gen(entry: dict | None) -> int:
+    if isinstance(entry, dict) and isinstance(entry.get("gen"), int):
+        return int(entry["gen"])
+    return 0
+
+
 def _clear_stop_guard(sid: str, env=None) -> None:
     if not sid:
         return
     f = _stop_guard_file(sid, env)
+    if not f.is_file():
+        return
     with _stop_guard_lock(f):
         _write_stop_gates_unlocked(f, {})
 
@@ -2282,33 +2295,38 @@ def _clear_stop_gate(sid: str, gate: str, env=None) -> None:
         return
     with _stop_guard_lock(f):
         gates = _read_stop_gates_unlocked(f)
-        if gate in gates:
-            gates.pop(gate, None)
+        entry = gates.get(gate)
+        if isinstance(entry, dict) and entry.get("blocked"):
+            gates[gate] = {"blocked": False, "gen": _gate_gen(entry) + 1, "ts": time.time()}
             _write_stop_gates_unlocked(f, gates)
 
 
-def _consume_stop_gate(sid: str, gate: str, transcript_path: str = "", env=None) -> bool:
-    """若同 session 的指定護欄（gate）上一次 Stop 已被攔截且未跨回合／未逾時，清除該 gate 標記並回 True 放行；不影響其他未觸發護欄。"""
+def _begin_stop_gate(sid: str, gate: str, transcript_path: str = "", env=None) -> tuple[bool, int]:
+    """進入指定護欄（gate）前原子讀取狀態並回傳 (是否跳過本次攔截, 進場世代號)。
+    若上一次已阻擋且未跨回合／未逾時，就地將 blocked 轉 False 並遞增 gen（保留世代以擋住交疊落後的慢呼叫）。"""
     if not sid:
-        return False
+        return False, 0
     f = _stop_guard_file(sid, env)
-    if not f.is_file():
-        return False
     cur_turns = _transcript_user_turns(transcript_path)
     now_ts = time.time()
     with _stop_guard_lock(f):
         gates = _read_stop_gates_unlocked(f)
         entry = gates.get(gate)
-        if entry is None:
-            return False
-        active = _gate_entry_active(entry, now_ts, cur_turns)
-        gates.pop(gate, None)
-        _write_stop_gates_unlocked(f, gates)
-        return active
+        gen = _gate_gen(entry)
+        if _gate_entry_active(entry, now_ts, cur_turns):
+            rec: dict[str, object] = {"blocked": False, "gen": gen + 1, "ts": now_ts}
+            if isinstance(cur_turns, int):
+                rec["user_turns"] = cur_turns
+            gates[gate] = rec
+            _write_stop_gates_unlocked(f, gates)
+            return True, gen + 1
+        return False, gen
 
 
-def _claim_stop_gate(sid: str, gate: str, transcript_path: str = "", env=None) -> bool:
-    """原子仲裁本輪是否由本次呼叫阻擋該 gate：尚未阻擋則寫入並回 True；並發撞車已由另一次呼叫搶先阻擋則回 False 放行。"""
+def _claim_stop_gate(
+    sid: str, gate: str, transcript_path: str = "", env=None, *, expected_gen: int | None = None
+) -> bool:
+    """原子仲裁本輪是否由本次呼叫阻擋該 gate：必須目前未阻擋且世代號未變動（防交疊並發慢呼叫於重試放行後重複阻擋）。"""
     if not sid:
         return True
     f = _stop_guard_file(sid, env)
@@ -2316,9 +2334,13 @@ def _claim_stop_gate(sid: str, gate: str, transcript_path: str = "", env=None) -
     now_ts = time.time()
     with _stop_guard_lock(f):
         gates = _read_stop_gates_unlocked(f)
-        if _gate_entry_active(gates.get(gate), now_ts, cur_turns):
+        entry = gates.get(gate)
+        cur_gen = _gate_gen(entry)
+        if _gate_entry_active(entry, now_ts, cur_turns):
             return False
-        rec: dict[str, object] = {"blocked": True, "ts": now_ts}
+        if expected_gen is not None and cur_gen != expected_gen:
+            return False
+        rec: dict[str, object] = {"blocked": True, "gen": cur_gen + 1, "ts": now_ts}
         if isinstance(cur_turns, int):
             rec["user_turns"] = cur_turns
         gates[gate] = rec
@@ -2542,7 +2564,9 @@ def handle(data: dict, runner=None, env=None):
         use_once_guard = not explicit_flag
 
         ed_map = edited_files(sid, env)
-        skip_ruff = use_once_guard and _consume_stop_gate(sid, "ruff", tr_path, env)
+        skip_ruff, ruff_gen = (
+            _begin_stop_gate(sid, "ruff", tr_path, env) if use_once_guard else (False, 0)
+        )
         if not skip_ruff:
             problems = []
             for p, base in ed_map.items():
@@ -2555,7 +2579,7 @@ def handle(data: dict, runner=None, env=None):
                     if out:
                         problems.append(out)
             if problems:
-                if (not use_once_guard) or _claim_stop_gate(sid, "ruff", tr_path, env):
+                if (not use_once_guard) or _claim_stop_gate(sid, "ruff", tr_path, env, expected_gen=ruff_gen):
                     text = "\n".join(problems)[:MAX_FEEDBACK]
                     reason_msg = f"OmniKit 護欄：這段對話改過的 Python 檔還有 ruff 錯誤，修好再收尾（只擋這一次）：\n{text}"
                     return {"decision": "continue" if agy else "block", "reason": reason_msg}
@@ -2574,8 +2598,12 @@ def handle(data: dict, runner=None, env=None):
         if reply_for_sec:
             leaked_kinds = detect_secret_in_output(reply_for_sec)
             if leaked_kinds:
-                already_sec = use_once_guard and _consume_stop_gate(sid, "secret-output", tr_path, env)
-                if (not already_sec) and ((not use_once_guard) or _claim_stop_gate(sid, "secret-output", tr_path, env)):
+                already_sec, sec_gen = (
+                    _begin_stop_gate(sid, "secret-output", tr_path, env) if use_once_guard else (False, 0)
+                )
+                if (not already_sec) and (
+                    (not use_once_guard) or _claim_stop_gate(sid, "secret-output", tr_path, env, expected_gen=sec_gen)
+                ):
                     record_tripwire("secret-output", sid, agy, env)
                     msg_sec = (
                         f"OmniKit 安全護欄：偵測到收尾回覆疑似包含未遮罩明文金鑰（{'、'.join(leaked_kinds)}）。"
@@ -2593,8 +2621,12 @@ def handle(data: dict, runner=None, env=None):
                     raw_data, edited_py_files=list(ed_map.keys()), env=env
                 )
                 if guard_msg:
-                    already_ar = use_once_guard and _consume_stop_gate(sid, "anti-rot", tr_path, env)
-                    if (not already_ar) and ((not use_once_guard) or _claim_stop_gate(sid, "anti-rot", tr_path, env)):
+                    already_ar, ar_gen = (
+                        _begin_stop_gate(sid, "anti-rot", tr_path, env) if use_once_guard else (False, 0)
+                    )
+                    if (not already_ar) and (
+                        (not use_once_guard) or _claim_stop_gate(sid, "anti-rot", tr_path, env, expected_gen=ar_gen)
+                    ):
                         record_tripwire(rule_id or "anti-rot-stop", sid, agy, env)
                         return {"decision": "continue" if agy else "block", "reason": guard_msg}
                 else:
@@ -2640,7 +2672,9 @@ def main() -> int:
             return 0
         data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig") or "{}")
         if isinstance(data, dict) and not data.get("cwd") and not data.get("workspacePaths"):
-            data = {**data, "cwd": os.getcwd()}
+            proc_cwd = os.getcwd()
+            if _git_root_for(Path(proc_cwd)) is not None:
+                data = {**data, "cwd": proc_cwd}
         out = handle(data)
         if out is not None:
             sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))
