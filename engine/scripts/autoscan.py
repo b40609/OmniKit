@@ -700,10 +700,9 @@ def quick_check(home: Path, environ: dict, against: Path):
     if new_unknown:
         shown = "、".join(new_unknown[:3]) + (f" 等 {len(new_unknown)} 個" if len(new_unknown) > 3 else "")
         cats.append(f"出現路由表不認得的模型名字（{shown}）")
-    elif cur["models"] != old.get("models"):
-        cats.append("可用模型清單")
     if not cats:
-        return None, "相同"
+        # Q27：可用模型清單只在出現路由表不認得的名字時才提示；只是認得的模型增減，不打擾使用者
+        return None, ("相同" if cur["models"] == old.get("models") else "只有路由表認得的模型增減，照 Q27 不提示")
     when = str(old.get("at") or "")[:10]
     line = (f"OmniKit 自動盤點：{'、'.join(cats)}跟上次掃描{f'（{when}）' if when else ''}不同，"
             f"請跑 uv run engine/scripts/autoscan.py scan 更新建議配置。")

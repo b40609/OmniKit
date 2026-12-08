@@ -496,7 +496,8 @@ def test_quick_check_flags_new_model_unknown_to_routing(tmp_path):
     assert line and "路由表不認得的模型名字（gemini-10-flux）" in line
     c["models"] = [m for m in c["models"] if m["slug"] != "gemini-10-flux" and m["slug"] != "gemini-9-nova"]
     cache.write_text(json.dumps(c), encoding="utf-8")
-    assert "可用模型清單" in _check(home, out)
+    # 只是路由表認得的模型增減（拿掉 gemini-10-flux 與 gemini-9-nova）：照 Q27 不提示，但看得出是模型清單變了
+    assert autoscan.quick_check(home, dict(ENV), out) == (None, "只有路由表認得的模型增減，照 Q27 不提示")
 
 
 def test_quick_check_is_quiet_without_baseline_and_fast(tmp_path):
