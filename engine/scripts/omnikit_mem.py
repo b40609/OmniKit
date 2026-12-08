@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import io
 import json
 import os
 import re
@@ -224,6 +225,7 @@ def remove_shims(state_dir: Path) -> list[str]:
                 p.unlink()
                 removed.append(str(p))
         record.unlink()
+        record.parent.rmdir()  # 只在 bin 已空時才會成功
     return removed
 
 
@@ -239,25 +241,43 @@ def reindex_all(state_dir: Path, *, env: dict[str, str] | None = None) -> list[s
 
 # ---------- 健檢：真的來回一次（Q17） ----------
 
-def _subprocess_runner(argv: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str]:
-    """PATH 上有 omnikit-mem 就真的用它跑（連啟動檔一起驗）；沒有才退回直接跑這支腳本。"""
-    shim = shutil.which(mem_notes.COMMAND, path=str(env.get("PATH") or ""))
-    cmd = [shim, *argv] if shim else [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), *argv]
-    cp = subprocess.run(cmd, cwd=str(cwd), env=env, capture_output=True, timeout=60, check=False)
-    return cp.returncode, cp.stdout.decode("utf-8", errors="replace") + cp.stderr.decode("utf-8", errors="replace")
+def _shim_runner(shim: str):
+    """真的用 PATH 上的 omnikit-mem 跑（連啟動檔一起驗）。"""
+    def run(argv: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str]:
+        cp = subprocess.run([shim, *argv], cwd=str(cwd), env=env, capture_output=True, timeout=90, check=False)
+        return cp.returncode, cp.stdout.decode("utf-8", errors="replace") + cp.stderr.decode("utf-8", errors="replace")
+    return run
+
+
+def _inprocess_runner(home: Path | None):
+    """PATH 上沒有 omnikit-mem 時在同一個行程裡跑同一套指令（換的是 cwd 參數，不開子行程）。"""
+    def run(argv: list[str], cwd: Path, env: dict[str, str]) -> tuple[int, str]:
+        buf = io.StringIO()
+        try:
+            rc = main(argv, cwd=cwd, env=env, home=home, out=buf)
+        except SystemExit as exc:
+            rc = int(exc.code or 0) if isinstance(exc.code, int) else 1
+        return rc, buf.getvalue()
+    return run
 
 
 def roundtrip(state_dir: Path, *, runner=None, env: dict[str, str] | None = None, cwd_a: Path | None = None,
-              cwd_b: Path | None = None) -> dict[str, Any]:
+              cwd_b: Path | None = None, home: Path | None = None) -> dict[str, Any]:
     """寫一條測試記憶、換資料夾搜出來、刪掉，回傳一行結果。跑完不留測試資料。"""
-    run = runner or _subprocess_runner
     e = dict(os.environ if env is None else env)
+    shim = shutil.which(mem_notes.COMMAND, path=str(e.get("PATH") or ""))
+    run = runner or (_shim_runner(shim) if shim else _inprocess_runner(home))
+    via = "自訂" if runner else (f"PATH 上的 {mem_notes.COMMAND}" if shim else f"PATH 上沒有 {mem_notes.COMMAND}，行程內測；指令退回 {mem_notes.base_command(e)}")
     if mem_notes.isolated(e):
         return {"ok": True, "skipped": True, "line": "記憶來回測試：略過（盲審或評測對話，記憶已隔離）"}
     e["OMNIKIT_STATE_DIR"] = str(state_dir)
     a = cwd_a or mem.ROOT
     b = cwd_b or state_dir
     b.mkdir(parents=True, exist_ok=True)
+    for where in (a, b):  # 兩個資料夾有一個落在隔離區（暫存、scratch）就測不了，照實說略過，不當成通過
+        st, _, why = resolve_project(where, explicit=SELFCHECK_PROJECT, state_dir=state_dir, env=e, home=home)
+        if st == "isolated":
+            return {"ok": True, "skipped": True, "line": f"記憶來回測試：略過（{where} 在隔離區 {why}，這裡不讀也不寫）"}
     token = "selfcheck" + uuid.uuid4().hex[:10]
     base = ["--state-dir", str(state_dir)]
     t0 = time.monotonic()
@@ -285,7 +305,7 @@ def roundtrip(state_dir: Path, *, runner=None, env: dict[str, str] | None = None
     finally:
         _cleanup_selfcheck(state_dir)
     ms = int((time.monotonic() - t0) * 1000)
-    return {"ok": True, "ms": ms, "line": f"記憶來回測試：通過（{'→'.join(steps)}；{ms} ms；指令 {mem_notes.base_command(e)}）"}
+    return {"ok": True, "ms": ms, "line": f"記憶來回測試：通過（{'→'.join(steps)}；{ms} ms；{via}）", "on_path": bool(shim)}
 
 
 def _cleanup_selfcheck(state_dir: Path) -> None:

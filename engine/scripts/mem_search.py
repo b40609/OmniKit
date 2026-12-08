@@ -292,7 +292,8 @@ def format_line(rank: int, r: dict[str, Any]) -> str:
         tags += "［已取代" + (f"→{r['superseded_by']}" if r.get("superseded_by") else "") + "］"
     if r.get("unverified"):
         tags += f"〔{UNVERIFIED}〕"
-    return f"{rank}. {r['id']}｜{r['date']}｜{KIND_LABELS.get(r['kind'], r['kind'])}{tags}｜{r['snippet']}"
+    where = f"@{r['foreign']}" if r.get("foreign") else ""  # 跨專案的結果標出專案，context／get 要帶 -p 那個專案
+    return f"{rank}. {r['id']}｜{r['date']}｜{KIND_LABELS.get(r['kind'], r['kind'])}{where}{tags}｜{r['snippet']}"
 
 
 def search(
@@ -343,7 +344,7 @@ def search(
             "status": "superseded" if d["_superseded"] else d["status"], "superseded": d["_superseded"],
             "superseded_by": d["_sup_by"], "unverified": d["kind"] in AGENT_KINDS and d.get("decided_by") != "user",
             "score": round(d["_final_score"], 4), "coverage": round(d["_cov"], 3), "local": round(d["_local"], 3),
-            "snippet": "",
+            "snippet": "", "foreign": d["_pid"] if d["_pid"].casefold() != pid.casefold() else "",
         }
         overhead = len(format_line(len(out) + 1, row).encode("utf-8")) + 1
         budget = max(40, max_bytes // len(picked) - overhead)

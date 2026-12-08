@@ -1,48 +1,63 @@
 ---
 name: omnikit-mem
-description: 跨對話記憶：查、寫、撤回專案定案（開新對話會自動帶入，平常不用手動）。
-argument-hint: "[recall <詞> | decide | retract <id> | rebuild | lint | doctor]"
+description: 跨對話記憶：查、記踩坑與收尾摘要、標已取代、忘掉（開新對話會自動帶入）。
+argument-hint: "[search <詞> | context <id> | get <id> | pitfall <文> | summary <文> | supersede <id> | forget <id> | doctor]"
 disable-model-invocation: true
 ---
 
-# OmniKit 跨對話 × 跨模型記憶操作手冊（`/omnikit-mem`）
+# OmniKit 跨對話記憶操作手冊（`/omnikit-mem`）
 
-本技能為純手動斜線入口（`disable-model-invocation: true`），用於管理單一真相源 `~/.omnikit/status/<專案>/decisions/YYYY/D-YYYYMMDD-NN-<slug>.md` 與本機衍生索引 `~/.omnikit/mem/<project_id>/index.sqlite`。
+純手動斜線入口。日常不用開這份：開新對話時 hook 會注入「有效決策、一句上一場摘要、一行可用的指令」（1,000 bytes 以內），照那一行指令查就好。
 
-## 常用確定性指令
+指令是 `omnikit-mem`，任何資料夾都能跑（安裝時放到 PATH 上）。PATH 沒設好時改用 `uv run "<OmniKit>/engine/scripts/omnikit_mem.py"`，開場注入印的就是這台當下能用的那一種。專案由目前資料夾判斷，也可以加 `-p <專案代號>`。
 
-1. **檢索現役定案與歷史脈絡（雙語 bigram + unicode61，帶樹狀目錄脈絡頭）**：
-   ```powershell
-   uv run engine/scripts/mem.py recall "<關鍵詞>" --project <專案代號> --json
-   ```
-   - 歷史快照查詢（雙時序有效時間）：加 `--as-of YYYY-MM-DD`。
-   - 跨同 domain 專案檢索：加 `--cross-project`（不同 domain 如 `work/<org>` 與 `personal` 永遠硬隔離）。
+## 查：三步，由省到多
 
-2. **寫入新定案或翻案取代（必附 `--why` 與 `--revisit-when`）**：
-   ```powershell
-   uv run engine/scripts/mem.py decide --project <專案代號> --title "<一句話摘要>" --why "<決策理由>" --revisit-when "<改判條件>" [--supersedes <舊ID>] --json
-   ```
-   - 嚴禁寫入指令口吻（例如「以後一律…」應改寫規則檔 `AGENTS.md`）。
-   - 含未錨定相對時間詞（明天／下週／最近）會自動降為 `status: proposed` 待審。
+```powershell
+omnikit-mem search "<關鍵詞>"        # 第一步：每筆一行（來源 ID｜日期｜類型｜節錄），預設 3 筆、整份 960 bytes 以內
+omnikit-mem context <ID> -q "<詞>"   # 第二步：那一筆的前後文（對話回同一場前後幾則）
+omnikit-mem get <ID>                 # 第三步：全文
+```
 
-3. **撤回、索引層遺忘與重建**：
-   ```powershell
-   uv run engine/scripts/mem.py retract <D-ID> --project <專案代號> --reason "<理由>"
-   uv run engine/scripts/mem.py forget <DOC-ID> --project <專案代號> --reason "<理由>"
-   uv run engine/scripts/mem.py rebuild --project <專案代號>
-   uv run engine/scripts/mem.py lint --project <專案代號>
-   ```
+- 關鍵詞用當時會出現的字眼（檔名、指令、錯誤訊息、專有名詞）；換句話說的問法命中率低，查無就換詞再查一次。
+- 回「查無符合的記憶」代表字面上幾乎沒交集，不要硬湊答案。
+- 標 `〔未驗證，用前先查〕` 的是 agent 自己寫的，引用前先對原始檔或實際狀態查證；標 `［已取代→X］` 的看 X。
+- 預設只搜當前專案；`--cross-project` 也只跨同一個領域（工作與個人永不互通）。
+
+## 寫：agent 只能寫兩種
+
+```powershell
+omnikit-mem pitfall "<根因或發現：現象、原因、怎麼解>"     # 找到根因、踩到坑之後
+omnikit-mem summary "<一到三句：做了什麼、結論、沒做完的>"  # 收尾或交接時
+```
+
+- 兩種都是文字檔（`~/.omnikit/status/<專案>/pitfalls|summaries/YYYY/*.md`），資料庫只是可重建的索引。
+- 只記發生過的事；「以後一律…」這類規則寫進 `AGENTS.md`，這裡不收。
+- 開場提醒「上一場沒寫收尾摘要」時：跑它印的 `backfill` 指令，照節錄補一句；不想補就 `backfill --skip`。
+- **決策只有使用者拍板才算**：`omnikit-mem decide --title … --why … --revisit-when … --user-said "<使用者原話>"`。沒有原話只會存成待確認（proposed），不進開場注入、搜尋也不回，也不能讓舊決策失效。
+
+## 整理
+
+```powershell
+omnikit-mem supersede <舊ID> --by <新ID>   # 標成已取代：之後排在現役後面（--undo 還原）
+omnikit-mem forget <ID>                    # 忘掉：踩坑與摘要刪文字檔，對話紀錄從索引剔除且重建不復生
+omnikit-mem list [--kind pitfall|summary|decision]
+omnikit-mem hot                            # 看下一場開場會注入什麼
+omnikit-mem reindex [--all]                # 重建索引（--all：每個已登記的專案）
+omnikit-mem doctor                         # 來回測試：寫一條、換資料夾搜出來、忘掉，印一行結果
+```
+
+決策的撤回與格式檢查沿用舊入口（要在 OmniKit 資料夾跑）：`uv run engine/scripts/mem.py retract|lint|doctor --project <專案代號>`。
 
 ## 驗證確認
 
-執行寫入、取代或重建後，必須跑下列確定性檢查確認一致性：
-- `uv run engine/scripts/mem.py lint --project <專案代號> --json` 回傳 `"ok": true` 且 `"errors": []`；
-- `uv run engine/scripts/mem.py doctor --project <專案代號> --json` 確認 `index_present: true`、`index_stale: false`、`hot_bytes <= 1000`。
+寫入或整理後：`omnikit-mem search "<剛寫的關鍵詞>"` 找得到（或忘掉後找不到）；`omnikit-mem doctor` 印「記憶來回測試：通過」。
 
 ## 錯誤恢復
 
-| 狀況 | 處置退路 |
+| 狀況 | 處置 |
 |---|---|
-| `index.sqlite` 損毀或與檔案不同步 | 直接執行 `uv run engine/scripts/mem.py rebuild --project <專案代號>` 原子重建（不影響 Git 真相源） |
-| `NOW.md` 受管區標記缺失導致 `render` 拒絕寫入 | 於 `NOW.md` `## 目前結論` 下補上唯一一對 `<!-- omnikit-mem:decisions:begin -->` 與 `<!-- omnikit-mem:decisions:end -->` 後重跑 `mem.py render` |
-| 處於盲審或暫存目錄導致輸出 0 筆 | 屬刻意防滲透保護（`mem_gate.py` G1–G7）；切回已登記專案目錄且確認未設 `OMNIKIT_MEM=off` / `OMNIKIT_BLIND` |
+| 回「無法判斷專案」 | 資料夾不在任何專案裡：加 `-p <專案代號>`，或在專案根目錄跑 `omnikit-mem init` |
+| 回「記憶已隔離」 | 盲審、評測或暫存資料夾刻意不讀不寫（`mem_gate.py` G1、G3、G6）；不要繞過 |
+| 索引壞掉或查不到剛改的文字檔 | `omnikit-mem reindex`（只重建 `index.sqlite`，對話原文 `episodic.sqlite` 不動） |
+| 找不到 `omnikit-mem` 指令 | 重跑 `uv run engine/scripts/sync.py sync`；或直接用 `uv run "<OmniKit>/engine/scripts/omnikit_mem.py"` |
