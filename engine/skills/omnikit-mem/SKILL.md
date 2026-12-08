@@ -49,6 +49,17 @@ omnikit-mem doctor                         # 來回測試：寫一條、換資�
 
 決策的撤回與格式檢查沿用舊入口（要在 OmniKit 資料夾跑）：`uv run engine/scripts/mem.py retract|lint|doctor --project <專案代號>`。
 
+## 選配層（實驗中，預設關閉）
+
+不進 `README.md`，須過 Q21 三關才改標穩定；任一選配後端不可用或出錯時自動退回預設層（FTS5 與當下 agent 自寫保底）。
+
+```powershell
+omnikit-mem optional status                  # 查看本專案選配驅動與語意搜尋狀態
+omnikit-mem optional distill                 # 閒置時整批提煉未寫摘要的對話（工作領域硬禁止開啟備用帳號）
+omnikit-mem optional outbound-log            # 本機送出紀錄（只記時間、專案、驅動、筆數與 bytes，不存原文）
+omnikit-mem optional disable                 # 一鍵關閉本專案全部選配功能，退回預設層
+```
+
 ## 驗證確認
 
 寫入或整理後：`omnikit-mem search "<剛寫的關鍵詞>"` 找得到（或忘掉後找不到）；`omnikit-mem doctor` 印「記憶來回測試：通過」。
