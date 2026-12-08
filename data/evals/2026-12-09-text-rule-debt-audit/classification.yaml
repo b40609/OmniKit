@@ -64,7 +64,7 @@ files:
       - {at: 18, class: 3, action: 保留, done: true, reason: ruff 不在 CI（只有 Claude 側 PostToolUse 回饋），要留；併進快速指令組}
       - {at: 20, class: 3, action: 保留, reason: 快速指令組}
       - {at: 22, class: 3, action: 保留, done: true, reason: 快速指令組，補上 ruff}
-      - {at: "31-53", class: 3, action: 精簡, done: true, reason: "E2 消融（v2 預登記）：留下的 1 題 with 3/3、without 2/3，mean_delta +0.33 → 保留只精簡；另 3 題裸模型就 3/3（過易淘汰）。精簡掉描述性形容，保留檔案與符號指標"}
+      - {at: "31-53", class: 3, action: 精簡, done: true, reason: "E2 消融（v2 預登記）：留下的 1 題 with 3/3、without 2/3，mean_delta +0.33 → 保留只精簡；另 3 題裸模型就 3/3（過易淘汰）。精簡掉描述性形容，保留檔案與符號指標，維持一檔一行的巢狀格式（tests/test_wave1_b1_convergence.py:174 鎖 AGENTS.md 要 60–100 行）", guard: "tests/test_wave1_b1_convergence.py:174（行數 60–100）"}
       - {at: 33, class: 2, action: 改護欄後刪, done: true, reason: "2n：「改常駐規則要遞增 baseline 規則版本」原本沒有任何檢查；新增 scan_rule_version_bump 後刪掉這句。位元組上限由 profiles.py 與 budget.yaml 強制（1a）", guard: "engine/scripts/wiring_audit.py::scan_rule_version_bump、tests/test_text_rule_guards.py"}
       - {at: 53, class: 2, action: 改護欄後刪, done: true, reason: "純手動技能開關與 openai.yaml（validate.py:913）、描述 <= 60 字（tests/test_slash_entry_cleanup.py:65）、雙入口共用選單（同檔 :41）都是 2e；「不帶 omnikit- 前綴要登記 STANDALONE_OMNIKIT_SKILLS」原本沒測試（2n），新增測試", guard: "tests/test_text_rule_guards.py::test_every_builtin_skill_is_recognized_by_sync"}
       - {at: 57, class: 0, action: 保留, done: true, reason: 清單小標，併進下一條}

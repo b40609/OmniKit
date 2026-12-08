@@ -7,7 +7,7 @@
 | 標的 | 校準（裸模型，每題 3 次） | 消融（留下的題目） | mean_delta | 依預登記 | 之後怎麼做 |
 |---|---|---|---|---|---|
 | E1 `data/rules/baseline.md:18` 壓縮後原件必讀（120 B） | 4 題留 2：`pc-hist-001-truncated-request` 0/3、`pc-hist-003-strategy-swap` 0/3（papercut 放行）；`pc-hist-002-handoff-drop`、`pc-hist-003-threshold-drift` 3/3 過易淘汰 | with 6/6、without 0/6 | **+1.00** | 保留 | 保留原文 |
-| E2 `AGENTS.md:29-52` 十器官索引（3,705 B） | 4 題留 1：`nav-test-tamper` 2/3；`nav-bridge`、`nav-fs-guard`、`nav-token-audit` 3/3 過易淘汰 | with 3/3、without 2/3 | **+0.33** | 保留，只做文字精簡 | 精簡成檔案與符號指標（這個 PR：3,969 B → 2,542 B，base `fcc67d4` 的 `AGENTS.md:29-53`） |
+| E2 `AGENTS.md:29-52` 十器官索引（3,705 B） | 4 題留 1：`nav-test-tamper` 2/3；`nav-bridge`、`nav-fs-guard`、`nav-token-audit` 3/3 過易淘汰 | with 3/3、without 2/3 | **+0.33** | 保留，只做文字精簡 | 精簡成檔案與符號指標（這個 PR：3,969 B → 2,639 B，base `fcc67d4` 的 `AGENTS.md:29-53`） |
 
 來源：`results/v2/E1-calibration.json`、`E1-ablation.json`、`E2-calibration.json`、`E2-ablation.json`（`l2_ablation.mean_delta`、`cases[].with/without`）。
 

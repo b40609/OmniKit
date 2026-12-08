@@ -18,14 +18,33 @@ uv run --with ruff ruff check <修改的 .py 檔>
 
 ## 2. 單一事實來源索引
 
-1. 規則編譯：來源 `data/rules/baseline.md`、`data/rules/dispatch.md`、`data/rules/budget.yaml`、`data/rules/patches.yaml`，編譯器 `engine/scripts/profiles.py`。
-2. 跨三家同步與啟動預算：`engine/scripts/sync.py`（技能連結、薄外掛、MCP、`sync_project_bridges` 跨專案 `@AGENTS.md` 橋接）、`engine/scripts/doctor.py`（健檢、`check_startup_token_audit` 開局 Token 審計）、`engine/scripts/homes.py`（多帳號設定目錄與沙盒隔離）。
-3. 確定性護欄與考卷鎖：`engine/scripts/harness_hooks.py`（擋 `--no-verify` 與機密讀取、Stop 守衛）、`engine/scripts/anti_rot.py`（壓縮防失真錨點）、`engine/scripts/thread_triage.py`、`engine/scripts/claim_check.py`（擋未查證的「做不到」）、`engine/scripts/done_check.py`（完工回執）、`engine/scripts/fs_guard.py`（唯讀任務雜湊守衛）、`engine/scripts/wiring_audit.py::scan_test_tampering_ast`（考卷斷言保護）。
-4. 分派與帳號：`data/rules/dispatch-policy.md`、`engine/scripts/dispatch.py`（`brief` 選路、3 輪審查斷路器）、`engine/scripts/accounts.py`、`engine/scripts/account_pool.py`（只讀 T3 快取 `usageLimits`，不碰 OAuth Token）。
-5. 狀態板與記憶：`engine/scripts/status.py`（`NOW.md` 與交接）、`engine/scripts/omnikit_mem.py`（`omnikit-mem`：`mem_search.py` 檢索、`mem_notes.py` 踩坑與收尾摘要；真相是 `<status>/<專案>/{pitfalls,summaries}` 文字檔，`index.sqlite` 可重建、`episodic.sqlite` 只增不刪）、`engine/skills/ambitious/scripts/prep.py`（OmniKeep 活卡、已消化帳本與 decisions／specs／reports 檢索）。
+1. 規則編譯：
+   - 來源：`data/rules/baseline.md`、`data/rules/dispatch.md`、`data/rules/budget.yaml`、`data/rules/patches.yaml`。
+   - 編譯器：`engine/scripts/profiles.py`。
+2. 跨三家同步與啟動預算：
+   - `engine/scripts/sync.py`：技能連結、薄外掛、MCP、`sync_project_bridges` 跨專案 `@AGENTS.md` 橋接。
+   - `engine/scripts/doctor.py`：健檢、`check_startup_token_audit` 開局 Token 審計。
+   - `engine/scripts/homes.py`：多帳號設定目錄與沙盒隔離。
+3. 確定性護欄與考卷鎖：
+   - `engine/scripts/harness_hooks.py`：擋 `--no-verify` 與機密讀取、Stop 守衛。
+   - `engine/scripts/anti_rot.py`：壓縮防失真錨點；`engine/scripts/thread_triage.py`：高風險對話探針。
+   - `engine/scripts/claim_check.py`：擋未查證的「做不到」。
+   - `engine/scripts/done_check.py`：完工回執。
+   - `engine/scripts/fs_guard.py`：唯讀任務雜湊守衛。
+   - `engine/scripts/wiring_audit.py::scan_test_tampering_ast`：考卷斷言保護。
+4. 分派與帳號：
+   - `data/rules/dispatch-policy.md`、`engine/scripts/dispatch.py`：`brief` 選路、3 輪審查斷路器。
+   - `engine/scripts/accounts.py`、`engine/scripts/account_pool.py`：只讀 T3 快取 `usageLimits`，不碰 OAuth Token。
+5. 狀態板與記憶：
+   - `engine/scripts/status.py`：`NOW.md` 與交接。
+   - `engine/scripts/omnikit_mem.py`（`omnikit-mem`）：`mem_search.py` 檢索、`mem_notes.py` 踩坑與收尾摘要；真相是 `<status>/<專案>/{pitfalls,summaries}` 文字檔，`index.sqlite` 可重建、`episodic.sqlite` 只增不刪。
+   - `engine/skills/ambitious/scripts/prep.py`：OmniKeep 活卡、已消化帳本與 decisions／specs／reports 檢索。
 6. 調研與競品巡檢：`engine/skills/omnikit-research/scripts/sweep.py`、`engine/scripts/competitor_watch.py`。
 7. 工具評測與決定帳：`engine/scripts/dispositions.py`、`engine/scripts/routing_compiler.py`、`engine/skills/omnikit-eval/`。
-8. 對話生命週期與控制面板：`engine/scripts/kit.py`、`engine/cockpit/collector.py`、`engine/cockpit/threads_gov.py`（`snapshot.json`）、`engine/cockpit/previews.py`（`:3780` 預覽畫廊，CLI 是 `scripts/cockpit.py preview`）。
+8. 對話生命週期與控制面板：
+   - `engine/scripts/kit.py`。
+   - `engine/cockpit/collector.py`、`engine/cockpit/threads_gov.py`：`snapshot.json`。
+   - `engine/cockpit/previews.py`：`:3780` 預覽畫廊，CLI 是 `scripts/cockpit.py preview`。
 9. 前端與真機驗收：`engine/skills/omnikit-mobile-web/`、`engine/skills/omnikit-verify/`、`engine/scripts/cleanroom_e2e.py`。
 10. 內建技能：`engine/skills/`（純手動技能的開關與 `openai.yaml`、描述長度、`/ok` 與 `/omnikit` 共用選單、`sync.py` 的獨立技能名單都由 validate 與測試把關）。
 
