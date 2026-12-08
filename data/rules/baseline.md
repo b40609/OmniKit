@@ -1,11 +1,11 @@
 # OmniKit 規則：安全底線
 
-規則版本：2026-12-08-1
+規則版本：2026-12-08-2
 
 所有人都套用這一份。個人規則（`data/profiles/<名稱>/AGENTS.md`）可以更嚴，不能放寬這裡的任何一條。
 
 ## 先確認才做
-- 刪除類操作：刪檔、清空目錄、`git reset --hard`、`git push -f`、`git clean -fd`，以及資料庫 DROP、TRUNCATE 或改 schema。
+- 刪除類操作：刪檔、清空目錄、`git reset --hard`、`git push -f`、`git clean -fd`，以及資料庫 DROP、TRUNCATE 或改 schema；豁免零資料損失且可重建／已合併清理（已合併進主幹且工作區乾淨的臨時 worktree、0-byte 空資料夾、過期冷卻快取如 `account_pool.py clear`、已拍板退役的舊服務／排程），未備份檔案、未合併分支與非空目錄仍須先確認。
 - 對外發送：寄信、發訊息、發文、留言。
 - 付款、購買，以及修改系統或安全設定。
 

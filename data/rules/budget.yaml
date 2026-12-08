@@ -5,12 +5,12 @@ schema_version: 1
 updated_at: '2026-12-08'
 
 limits:
-  # Antigravity ~/.gemini/AGENTS.md 共用受管區塊上限（2026-12-08 加入壓縮後原件必讀與紅燈交接條款後實測 6,353 bytes）
-  antigravity_shared_max_bytes: 6400
-  # Antigravity ~/.gemini/GEMINI.md 個人受管區塊上限（2026-11-28 加入 ryan 架構與工具決策四步鐵律後實測 8,234 bytes；平台硬上限 24,000 bytes）
+  # Antigravity ~/.gemini/AGENTS.md 共用受管區塊上限（2026-12-08 規則版 2026-12-08-2 補刪除類可重建清理豁免、R3 末輪全綠出口與子線自 settle 閉環後實測 6,943 bytes）
+  antigravity_shared_max_bytes: 7000
+  # Antigravity ~/.gemini/GEMINI.md 個人受管區塊上限（2026-12-08 完整個人 profile 實測 8,281 bytes；平台硬上限 24,000 bytes）
   antigravity_personal_max_bytes: 8300
-  # Codex ~/.codex/AGENTS.md 合併受管區塊上限（2026-11-28 加入 ryan 架構與工具決策四步鐵律後實測 14,091 bytes；平台硬上限 32,768 bytes）
-  codex_combined_max_bytes: 14150
+  # Codex ~/.codex/AGENTS.md 合併受管區塊上限（2026-12-08 規則版 2026-12-08-2 合併完整個人 profile 實測 15,126 bytes；平台硬上限 32,768 bytes）
+  codex_combined_max_bytes: 15200
   # 所有未設 disable-model-invocation: true 的 engine/skills/*/SKILL.md 之 description 總 UTF-8 bytes
   # 2026-12-03 將 3 個低頻技能轉純手動並補齊其餘自動技能負面觸發界線後，6 個自動技能實測 2,719 B，收緊棘輪至 2,800 B
   auto_skill_desc_max_bytes: 2800

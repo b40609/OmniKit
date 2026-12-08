@@ -356,6 +356,9 @@ def check(pol, mine=None):
             pr = rcb.get("prompt_rule")
             if not isinstance(pr, str) or not pr.strip():
                 errors.append("review_circuit_breaker.prompt_rule 不可為空")
+            fam = rcb.get("final_round_auto_merge")
+            if fam is not None and (not isinstance(fam, str) or not fam.strip()):
+                errors.append("review_circuit_breaker.final_round_auto_merge 若提供則不可為空")
     if "log" in pol:
         log_cfg = pol.get("log")
         fields = (log_cfg or {}).get("fields") if isinstance(log_cfg, dict) else None
@@ -3254,7 +3257,9 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
             )
         raise SystemExit(
             f"【審查斷路器觸發】工作包「{display_wid}」已累計 {done_n} 輪審查（硬上限 {max_rounds} 輪）："
-            f"禁止自動派發第 {done_n + 1} 輪審查！請立即停下並以【等你決定】彙整現況與殘留爭議交由使用者拍板"
+            f"禁止自動派發第 {done_n + 1} 輪審查！若 R{max_rounds} 末輪修正已通過原審查者所有失敗重現腳本＋全倉測試＋CI 全綠"
+            "且無架構／安全變更，請依個人規則直接合併並於完工回執註記（無需加審）；"
+            "若仍有雙方分歧、修不過或涉架構／安全變更，請立即停下並以【等你決定】彙整現況與殘留爭議交由使用者拍板"
             "（僅在使用者明確特批加審時，才可傳入 --force-review \"<使用者授權理由>\" 放行）。"
         )
     return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1,
@@ -5048,6 +5053,11 @@ def selftest():
     ok("審查斷路器防繞過的提示不引導換名：要求同一 PR 沿用原本的 work_id，交使用者拍板",
        bypass_msg.startswith("【審查斷路器防繞過】") and "新工作包ID" not in bypass_msg
        and "沿用原本的 work_id" in bypass_msg and "【等你決定】" in bypass_msg)
+    full_msg = exit_text(lambda: enforce_review_circuit_breaker(pol, rev_hist, rev_pend, task="major-change",
+                                                                author_class="claude-opus", work_id="pr-99", project="Demo"))
+    ok("審查斷路器出口分流：明列 R3 末輪修正全綠直接合併出口，與分歧／架構安全停機【等你決定】出口",
+       full_msg.startswith("【審查斷路器觸發】") and "直接合併" in full_msg and "架構／安全變更" in full_msg
+       and "【等你決定】" in full_msg and bool((pol.get("review_circuit_breaker") or {}).get("final_round_auto_merge")))
 
     print(f"\n{'全部通過' if not failures else f'{len(failures)} 項失敗'}")
     return 1 if failures else 0
