@@ -45,7 +45,10 @@ import os
 import re
 import shlex
 import sys
+import threading
+import time
 from collections import Counter
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
@@ -2041,6 +2044,312 @@ def new_issues(out, baseline):
     return "\n".join(kept) if kept else None
 
 
+STOP_GUARD_TTL_SEC = 600  # 同 session Stop 阻斷後 10 分鐘內再次收尾必放行，防平台未傳 continuationActive 造成無限迴圈
+_SCRATCH_SEGMENT_PAIRS = (
+    (".t3", "scratch"),
+    ("antigravity-acp", "brain"),
+    (".omnikit", "tmp"),
+)
+
+
+def _norm_abs_path(raw: str) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    try:
+        return os.path.normcase(os.path.realpath(os.path.abspath(raw.strip())))
+    except OSError:
+        return os.path.normcase(os.path.abspath(raw.strip()))
+
+
+def _is_scratch_path(raw: str) -> bool:
+    """判斷是否位於代理一次性草稿／暫存區（.t3/scratch、antigravity-acp/brain、.omnikit/tmp）。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    for cand in (raw.strip(), _norm_abs_path(raw) or ""):
+        if not cand:
+            continue
+        parts = tuple(p.lower() for p in Path(cand).parts)
+        for a, b in _SCRATCH_SEGMENT_PAIRS:
+            for i in range(len(parts) - 1):
+                if parts[i] == a and parts[i + 1] == b:
+                    return True
+    return False
+
+
+def _git_root_for(base: Path) -> Path | None:
+    cur = base
+    for _ in range(12):
+        if (cur / ".git").exists():
+            return cur
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def _resolve_tool_path(raw: str, cwd: str = "", workspace_paths: list[str] | None = None) -> str:
+    """將工具路徑相對於 payload 的 cwd／workspacePaths 解析；已為絕對路徑時保留原樣。"""
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    s = raw.strip()
+    p = Path(s)
+    if p.is_absolute():
+        return s
+    bases: list[str] = []
+    if isinstance(cwd, str) and cwd.strip():
+        bases.append(cwd.strip())
+    for wp in workspace_paths or ():
+        if isinstance(wp, str) and wp.strip():
+            bases.append(wp.strip())
+    if bases:
+        try:
+            return str((Path(bases[0]) / p).resolve())
+        except OSError:
+            return os.path.abspath(os.path.join(bases[0], s))
+    return s
+
+
+def _should_track_py(
+    path: str,
+    cwd: str = "",
+    workspace_paths: list[str] | None = None,
+    *,
+    require_git_when_no_roots: bool = False,
+) -> bool:
+    """僅針對專案工作區內的 .py/.pyi 追蹤並跑 ruff；repo 外部與一次性 scratch 草稿腳本一律略過。"""
+    resolved = _resolve_tool_path(path, cwd, workspace_paths)
+    if not resolved or not re.search(r"\.pyi?$", resolved, re.IGNORECASE):
+        return False
+    if _is_scratch_path(resolved):
+        return False
+    roots: list[str] = []
+    if isinstance(cwd, str) and cwd.strip():
+        roots.append(cwd.strip())
+    for wp in workspace_paths or ():
+        if isinstance(wp, str) and wp.strip():
+            roots.append(wp.strip())
+    norm_file = _norm_abs_path(resolved)
+    if not norm_file:
+        return False
+    if not roots:
+        if require_git_when_no_roots:
+            return _git_root_for(Path(norm_file).parent) is not None
+        # 向後相容既有單元測試（注入假 runner 且未傳 cwd／workspacePaths／.git）
+        return True
+    allowed_roots: list[str] = []
+    for r in roots:
+        nr = _norm_abs_path(r)
+        if nr:
+            allowed_roots.append(nr)
+            gr = _git_root_for(Path(nr))
+            if gr is not None:
+                ngr = _norm_abs_path(str(gr))
+                if ngr:
+                    allowed_roots.append(ngr)
+    for root in allowed_roots:
+        try:
+            if os.path.commonpath([norm_file, root]) == root:
+                return True
+        except ValueError:
+            continue  # Windows 跨磁碟機（如 C: vs D:）視為在工作區外
+    return False
+
+
+_STOP_LOCK_GUARD = threading.Lock()
+_STOP_SESSION_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _stop_guard_file(sid: str, env=None) -> Path:
+    import hashlib
+    h = hashlib.sha256((sid or "nosession").encode("utf-8")).hexdigest()[:16]
+    raw = (env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")) if env is not None else None
+    base = Path(raw) if raw else state_dir()
+    return base / "harness" / f"stop-guard-{h}.json"
+
+
+@contextmanager
+def _stop_guard_lock(f: Path):
+    """保護同 session Stop once-guard 的讀改寫臨界區（同時防同行程多執行緒與跨行程並發）。"""
+    key = os.path.normcase(os.path.abspath(str(f)))
+    with _STOP_LOCK_GUARD:
+        tlock = _STOP_SESSION_LOCKS.setdefault(key, threading.Lock())
+    lock_file = f.with_suffix(".lock")
+    with tlock:
+        can_fs_lock = True
+        try:
+            f.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            can_fs_lock = False
+        acquired_fd: int | None = None
+        if can_fs_lock:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    acquired_fd = os.open(str(lock_file), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                    break
+                except FileExistsError:
+                    try:
+                        if time.time() - lock_file.stat().st_mtime > 5.0:
+                            lock_file.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    time.sleep(0.01)
+                except OSError:
+                    break
+        try:
+            yield
+        finally:
+            if acquired_fd is not None:
+                try:
+                    os.close(acquired_fd)
+                except OSError:
+                    pass
+                try:
+                    lock_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def _transcript_user_turns(transcript_path: str) -> int | None:
+    if not isinstance(transcript_path, str) or not transcript_path.strip():
+        return None
+    p = Path(transcript_path.strip())
+    if not p.is_file():
+        return None
+    try:
+        count = 0
+        with p.open("r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                s = line.strip()
+                if not s:
+                    continue
+                if '"role": "user"' in s or '"role":"user"' in s or '"type": "user"' in s or '"type":"user"' in s:
+                    count += 1
+        return count
+    except OSError:
+        return None
+
+
+def _read_stop_gates_unlocked(f: Path) -> dict[str, dict]:
+    if not f.is_file():
+        return {}
+    try:
+        doc = json.loads(f.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(doc, dict):
+        return {}
+    gates = doc.get("gates")
+    if isinstance(gates, dict):
+        return {str(k): v for k, v in gates.items() if isinstance(v, dict)}
+    return {}
+
+
+def _write_stop_gates_unlocked(f: Path, gates: dict[str, dict]) -> None:
+    if not gates:
+        try:
+            f.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return
+    try:
+        f.parent.mkdir(parents=True, exist_ok=True)
+        tmp = f.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp.write_text(json.dumps({"gates": gates}, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, f)
+    except OSError:
+        pass
+
+
+def _gate_entry_active(entry: dict | None, now_ts: float, cur_turns: int | None) -> bool:
+    if not isinstance(entry, dict) or not entry.get("blocked"):
+        return False
+    prev_ts = entry.get("ts")
+    if isinstance(prev_ts, (int, float)) and (now_ts - float(prev_ts)) > STOP_GUARD_TTL_SEC:
+        return False
+    prev_turns = entry.get("user_turns")
+    return not (isinstance(prev_turns, int) and isinstance(cur_turns, int) and cur_turns > prev_turns)
+
+
+def _gate_gen(entry: dict | None) -> int:
+    if isinstance(entry, dict) and isinstance(entry.get("gen"), int):
+        return int(entry["gen"])
+    return 0
+
+
+def _clear_stop_guard(sid: str, env=None) -> None:
+    if not sid:
+        return
+    f = _stop_guard_file(sid, env)
+    if not f.is_file():
+        return
+    with _stop_guard_lock(f):
+        _write_stop_gates_unlocked(f, {})
+
+
+def _clear_stop_gate(sid: str, gate: str, env=None, *, expected_gen: int | None = None) -> None:
+    if not sid:
+        return
+    f = _stop_guard_file(sid, env)
+    if not f.is_file():
+        return
+    with _stop_guard_lock(f):
+        gates = _read_stop_gates_unlocked(f)
+        entry = gates.get(gate)
+        if expected_gen is not None and _gate_gen(entry) != expected_gen:
+            return
+        if isinstance(entry, dict) and entry.get("blocked"):
+            gates[gate] = {"blocked": False, "gen": _gate_gen(entry) + 1, "ts": time.time()}
+            _write_stop_gates_unlocked(f, gates)
+
+
+def _begin_stop_gate(sid: str, gate: str, transcript_path: str = "", env=None) -> tuple[bool, int]:
+    """進入指定護欄（gate）前原子讀取狀態並回傳 (是否跳過本次攔截, 進場世代號)。
+    若上一次已阻擋且未跨回合／未逾時，就地將 blocked 轉 False 並遞增 gen（保留世代以擋住交疊落後的慢呼叫）。"""
+    if not sid:
+        return False, 0
+    f = _stop_guard_file(sid, env)
+    cur_turns = _transcript_user_turns(transcript_path)
+    now_ts = time.time()
+    with _stop_guard_lock(f):
+        gates = _read_stop_gates_unlocked(f)
+        entry = gates.get(gate)
+        gen = _gate_gen(entry)
+        if _gate_entry_active(entry, now_ts, cur_turns):
+            rec: dict[str, object] = {"blocked": False, "gen": gen + 1, "ts": now_ts}
+            if isinstance(cur_turns, int):
+                rec["user_turns"] = cur_turns
+            gates[gate] = rec
+            _write_stop_gates_unlocked(f, gates)
+            return True, gen + 1
+        return False, gen
+
+
+def _claim_stop_gate(
+    sid: str, gate: str, transcript_path: str = "", env=None, *, expected_gen: int | None = None
+) -> bool:
+    """原子仲裁本輪是否由本次呼叫阻擋該 gate：必須目前未阻擋且世代號未變動（防交疊並發慢呼叫於重試放行後重複阻擋）。"""
+    if not sid:
+        return True
+    f = _stop_guard_file(sid, env)
+    cur_turns = _transcript_user_turns(transcript_path)
+    now_ts = time.time()
+    with _stop_guard_lock(f):
+        gates = _read_stop_gates_unlocked(f)
+        entry = gates.get(gate)
+        cur_gen = _gate_gen(entry)
+        if _gate_entry_active(entry, now_ts, cur_turns):
+            return False
+        if expected_gen is not None and cur_gen != expected_gen:
+            return False
+        rec: dict[str, object] = {"blocked": True, "gen": cur_gen + 1, "ts": now_ts}
+        if isinstance(cur_turns, int):
+            rec["user_turns"] = cur_turns
+        gates[gate] = rec
+        _write_stop_gates_unlocked(f, gates)
+        return True
+
+
 def _session_file(sid: str, env=None) -> Path:
     import hashlib
     h = hashlib.sha256((sid or "nosession").encode("utf-8")).hexdigest()[:16]
@@ -2138,11 +2447,18 @@ def normalize(data: dict):
             if mapped_tool == "Edit" and "old_string" not in inp and "new_string" not in inp:
                 mapped_tool = "MultiEdit"
     ws = data.get("workspacePaths") if isinstance(data.get("workspacePaths"), list) else []
+    ws_clean = [str(x) for x in ws if isinstance(x, str) and x.strip()]
     out = {"hook_event_name": data.get("hookEventName") or "", "tool_name": mapped_tool,
            "tool_input": inp, "session_id": data.get("sessionId") or data.get("conversationId") or "",
-           "cwd": data.get("cwd") or (ws[0] if ws else ""),
+           "cwd": data.get("cwd") or (ws_clean[0] if ws_clean else ""),
+           "workspace_paths": ws_clean,
            "transcript_path": data.get("transcriptPath") or "",
-           "stop_hook_active": bool(data.get("continuationActive"))}
+           "stop_hook_active": bool(
+               data.get("continuationActive") or data.get("stopHookActive") or data.get("stop_hook_active")
+           ),
+           "stop_hook_active_explicit": any(
+               k in data for k in ("continuationActive", "stopHookActive", "stop_hook_active")
+           )}
     return out, True
 
 
@@ -2152,10 +2468,12 @@ def handle(data: dict, runner=None, env=None):
     env = os.environ if env is None else env
     raw_data = data if isinstance(data, dict) else {}
     data, agy = normalize(data)
+    cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else ""
+    ws_paths = data.get("workspace_paths") if isinstance(data.get("workspace_paths"), list) else []
     if agy and data.get("hook_event_name") == "PostToolUse":
         tool, inp = data["tool_name"], data["tool_input"]
-        path = inp.get("file_path") or ""
-        if tool in ("Edit", "Write", "MultiEdit") and re.search(r"\.pyi?$", path, re.IGNORECASE) and Path(path).is_file():
+        path = _resolve_tool_path(inp.get("file_path") or "", cwd, ws_paths)
+        if tool in ("Edit", "Write", "MultiEdit") and _should_track_py(path, cwd, ws_paths) and Path(path).is_file():
             remember_edit(data.get("session_id") or "", path, env)
         return {}
     event = data.get("hook_event_name") or ""
@@ -2182,8 +2500,11 @@ def handle(data: dict, runner=None, env=None):
             record_tripwire("secret-read", sid, agy, env)
             return deny(why + "。範例檔（.env.example 等）可以讀。", agy)
         if tool in ("Edit", "Write", "MultiEdit"):
-            fp = inp.get("file_path") or ""
-            if re.search(r"\.pyi?$", fp, re.IGNORECASE) and (runner is not None or ruff_exe()):
+            fp = _resolve_tool_path(inp.get("file_path") or "", cwd, ws_paths)
+            if (
+                _should_track_py(fp, cwd, ws_paths, require_git_when_no_roots=(runner is None))
+                and (runner is not None or ruff_exe())
+            ):
                 remember_baseline(sid, fp, runner, env)
             n, name = lint_relax(tool, inp)
             if n >= RELAX_BLOCK_AT and str(env.get("OMNIKIT_LINT_RELAX", "")).lower() != "allow":
@@ -2214,12 +2535,12 @@ def handle(data: dict, runner=None, env=None):
     if event == "PostToolUse":
         if tool not in ("Edit", "Write", "MultiEdit"):
             return None
-        path = inp.get("file_path") or ""
+        path = _resolve_tool_path(inp.get("file_path") or "", cwd, ws_paths)
         n, name = lint_relax(tool, inp) if tool != "Write" else (0, None)
         if n:
             return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
                     f"OmniKit 護欄提醒：剛在 {name} 新增 {n} 個 ignore／disable 類項目。確定是使用者要的嗎？不是的話改回來、改修程式碼。"}}
-        if not re.search(r"\.pyi?$", path, re.IGNORECASE) or not Path(path).is_file():
+        if not _should_track_py(path, cwd, ws_paths, require_git_when_no_roots=(runner is None)) or not Path(path).is_file():
             return None
         sid = data.get("session_id") or ""
         remember_edit(sid, path, env)
@@ -2229,21 +2550,45 @@ def handle(data: dict, runner=None, env=None):
         return None
 
     if event == "Stop":
-        if data.get("stop_hook_active"):
-            return {} if agy else None  # 已經擋過一次、agent 重新收尾了：放行，不無限迴圈
         sid = data.get("session_id") or ""
+        tr_path = data.get("transcript_path") or ""
+        explicit_flag = (
+            bool(data.get("stop_hook_active_explicit"))
+            if agy
+            else ("stop_hook_active" in raw_data)
+        )
+        if data.get("stop_hook_active"):
+            _clear_stop_guard(sid, env)
+            return {} if agy else None  # 已經擋過一次、agent 重新收尾了：放行，不無限迴圈
+        if explicit_flag:
+            # 平台明確回傳 stop_hook_active=False（新一輪收尾）：清掉舊 guard，完整執行全部護欄
+            _clear_stop_guard(sid, env)
+        use_once_guard = not explicit_flag
+
         ed_map = edited_files(sid, env)
-        problems = []
-        for p, base in ed_map.items():
-            if Path(p).is_file():
-                out = new_issues(run_ruff(p, runner), base)
-                if out:
-                    problems.append(out)
-        if problems:
-            text = "\n".join(problems)[:MAX_FEEDBACK]
-            reason_msg = f"OmniKit 護欄：這段對話改過的 Python 檔還有 ruff 錯誤，修好再收尾（只擋這一次）：\n{text}"
-            return {"decision": "continue" if agy else "block", "reason": reason_msg}
-        # TAX-06 / PC-HIST-025：Stop 輸出金鑰遮罩檢查（偵測未遮罩之高置信度明文金鑰即攔回要求改寫，絕不回印金鑰原文）
+        skip_ruff, ruff_gen = (
+            _begin_stop_gate(sid, "ruff", tr_path, env) if use_once_guard else (False, 0)
+        )
+        if not skip_ruff:
+            problems = []
+            for p, base in ed_map.items():
+                rp = _resolve_tool_path(p, cwd, ws_paths)
+                if (
+                    _should_track_py(rp, cwd, ws_paths, require_git_when_no_roots=(runner is None))
+                    and Path(rp).is_file()
+                ):
+                    out = new_issues(run_ruff(rp, runner), base)
+                    if out:
+                        problems.append(out)
+            if problems:
+                if (not use_once_guard) or _claim_stop_gate(sid, "ruff", tr_path, env, expected_gen=ruff_gen):
+                    text = "\n".join(problems)[:MAX_FEEDBACK]
+                    reason_msg = f"OmniKit 護欄：這段對話改過的 Python 檔還有 ruff 錯誤，修好再收尾（只擋這一次）：\n{text}"
+                    return {"decision": "continue" if agy else "block", "reason": reason_msg}
+            else:
+                _clear_stop_gate(sid, "ruff", env, expected_gen=ruff_gen if use_once_guard else None)
+
+        # TAX-06 / PC-HIST-025：Stop 輸出金鑰遮罩檢查（絕不因前一道 ruff 曾觸發而被跳過）
         reply_for_sec = raw_data.get("last_assistant_message") if isinstance(raw_data.get("last_assistant_message"), str) else None
         if not reply_for_sec and data.get("transcript_path"):
             try:
@@ -2255,12 +2600,21 @@ def handle(data: dict, runner=None, env=None):
         if reply_for_sec:
             leaked_kinds = detect_secret_in_output(reply_for_sec)
             if leaked_kinds:
-                record_tripwire("secret-output", sid, agy, env)
-                msg_sec = (
-                    f"OmniKit 安全護欄：偵測到收尾回覆疑似包含未遮罩明文金鑰（{'、'.join(leaked_kinds)}）。"
-                    "依安全底線嚴禁於對話輸出明文金鑰，請立刻改以 [REDACTED] 或環境變數名稱取代後再收尾（僅擋這一次）。"
+                already_sec, sec_gen = (
+                    _begin_stop_gate(sid, "secret-output", tr_path, env) if use_once_guard else (False, 0)
                 )
-                return {"decision": "continue" if agy else "block", "reason": msg_sec}
+                if (not already_sec) and (
+                    (not use_once_guard) or _claim_stop_gate(sid, "secret-output", tr_path, env, expected_gen=sec_gen)
+                ):
+                    record_tripwire("secret-output", sid, agy, env)
+                    msg_sec = (
+                        f"OmniKit 安全護欄：偵測到收尾回覆疑似包含未遮罩明文金鑰（{'、'.join(leaked_kinds)}）。"
+                        "依安全底線嚴禁於對話輸出明文金鑰，請立刻改以 [REDACTED] 或環境變數名稱取代後再收尾（僅擋這一次）。"
+                    )
+                    return {"decision": "continue" if agy else "block", "reason": msg_sec}
+            else:
+                _clear_stop_gate(sid, "secret-output", env)
+
         if sid and data.get("cwd") and (data.get("transcript_path") or ed_map):
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -2269,8 +2623,16 @@ def handle(data: dict, runner=None, env=None):
                     raw_data, edited_py_files=list(ed_map.keys()), env=env
                 )
                 if guard_msg:
-                    record_tripwire(rule_id or "anti-rot-stop", sid, agy, env)
-                    return {"decision": "continue" if agy else "block", "reason": guard_msg}
+                    already_ar, ar_gen = (
+                        _begin_stop_gate(sid, "anti-rot", tr_path, env) if use_once_guard else (False, 0)
+                    )
+                    if (not already_ar) and (
+                        (not use_once_guard) or _claim_stop_gate(sid, "anti-rot", tr_path, env, expected_gen=ar_gen)
+                    ):
+                        record_tripwire(rule_id or "anti-rot-stop", sid, agy, env)
+                        return {"decision": "continue" if agy else "block", "reason": guard_msg}
+                else:
+                    _clear_stop_gate(sid, "anti-rot", env)
             except Exception as exc:  # noqa: BLE001
                 record_hook_error("harness_hooks:stop_antirot", exc, env)
         return {} if agy else None
@@ -2311,6 +2673,10 @@ def main() -> int:
         if os.environ.get("OMNIKIT_HARNESS", "").lower() in OFF:
             return 0
         data = json.loads(sys.stdin.buffer.read().decode("utf-8-sig") or "{}")
+        if isinstance(data, dict) and not data.get("cwd") and not data.get("workspacePaths"):
+            proc_cwd = os.getcwd()
+            if _git_root_for(Path(proc_cwd)) is not None:
+                data = {**data, "cwd": proc_cwd}
         out = handle(data)
         if out is not None:
             sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))

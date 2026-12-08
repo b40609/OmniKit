@@ -37,7 +37,7 @@ import os
 import re
 import sys
 import tempfile
-from datetime import UTC, date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -63,6 +63,39 @@ LEVEL_SUFFIX = re.compile(r"-(low|medium|high|xhigh)$")
 def t3_home():
     base = os.environ.get("T3CODE_HOME")
     return (Path(base) / "userdata") if base else Path.home() / ".t3" / "userdata"
+
+
+def t3_default_selection(home=None):
+    """讀取 T3 settings.json 的 defaultModelSelection（回傳含 explicit_id/provider/model 的字典，未設定回 None）。"""
+    path = Path(home or t3_home()) / "settings.json"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    sel = doc.get("defaultModelSelection")
+    if not isinstance(sel, dict):
+        return None
+    explicit = ""
+    for key in ("instanceId", "providerInstanceId"):
+        val = sel.get(key)
+        if isinstance(val, str) and val.strip():
+            explicit = val.strip()
+            break
+    provider = sel.get("provider").strip() if isinstance(sel.get("provider"), str) else ""
+    model = sel.get("model").strip() if isinstance(sel.get("model"), str) else ""
+    if not (explicit or provider or model):
+        return None
+    return {"explicit_id": explicit, "provider": provider, "model": model}
+
+
+def t3_default_instance_id(home=None):
+    """讀取 T3 settings.json 的 defaultModelSelection 目標實例 ID；讀不到或未設定回 None。"""
+    sel = t3_default_selection(home=home)
+    if not sel:
+        return None
+    return sel["explicit_id"] or sel["provider"] or None
 
 
 def t3_instances(home=None):
@@ -505,7 +538,7 @@ def registry(t3, mine, terms, now=None):
         end_dt = access_end(spec)
         if spec.get("access_ends") is not None and end_dt is None:
             r["problems"].append(f"access_ends 要是 ISO 8601 時刻（例如 2026-11-28T00:00:00+08:00）：{spec.get('access_ends')}")
-        elif end_dt is not None and end_dt <= (now or datetime.now(timezone.utc)):
+        elif end_dt is not None and end_dt <= (now or datetime.now(UTC)):
             r["problems"].append(f"訂閱已到期（access_ends {end_dt.isoformat()}）：請從個人 dispatch.md 移除或更新")
         if t3 is not None and live is None:
             r["problems"].append("T3 裡沒有這個實例（登記了但沒接上，或改名了）")
@@ -538,7 +571,7 @@ def can_auto(row, what="auto_dispatch", now=None):
     end = access_end(row)
     if raw_end is not None and str(raw_end).strip() != "" and end is None:
         return False, f"access_ends 格式不合法（{raw_end!r}），無法確認到期時間，拒用"
-    if end is not None and end <= (now or datetime.now(timezone.utc)):
+    if end is not None and end <= (now or datetime.now(UTC)):
         return False, f"訂閱已到期（access_ends {end.isoformat()}）"
     if row["enabled"] is False:
         return False, "T3 裡停用"
@@ -981,10 +1014,27 @@ def unverified_probe_hint(state, data, home=None, mine=None, *, now=None, enviro
 
 # ---------- 給 dispatch.py show 用 ----------
 
+def _driver_for_native_model(pol, model):
+    m = norm(model)
+    if m.startswith("claude-"):
+        return "claudeAgent"
+    if m.startswith(("gpt-", "o1", "o3", "o4")):
+        return "codex"
+    if m.startswith("gemini-"):
+        return "antigravity"
+    for spec in ((pol or {}).get("model_classes") or {}).values():
+        if isinstance(spec, dict) and norm(spec.get("model") or "") == m and spec.get("driver"):
+            return spec["driver"]
+    return None
+
+
 def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
     """回傳 (名冊, 判斷函式, 模型過濾函式)。判斷函式 (實例, 模型) → (能不能自動派, 原因)。"""
     import account_pool
-    rows = registry(t3_instances() if t3 is None else t3, mine, load_terms(data))
+    t3_map = t3_instances() if t3 is None else t3
+    t3_def_sel = t3_default_selection() if t3 is None else None
+    t3_def_id = (t3_def_sel["explicit_id"] or t3_def_sel["provider"]) if t3_def_sel else None
+    rows = registry(t3_map, mine, load_terms(data))
     reg = by_id(rows)
     rates = rates_index() if rates is None else rates
     avail = instance_models(state)
@@ -994,6 +1044,49 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
 
     def judge(iid, model):
         if iid == "native":
+            if isinstance(t3_map, dict):
+                drv = _driver_for_native_model(pol, model)
+                if drv:
+                    drv_label = {"claudeAgent": "Claude", "codex": "Codex", "antigravity": "Antigravity"}.get(drv, drv)
+                    drv_t3 = {
+                        k: v for k, v in t3_map.items()
+                        if isinstance(v, dict) and v.get("driver") == drv
+                    }
+                    if drv_t3 and not any(v.get("enabled", True) for v in drv_t3.values()):
+                        return False, f"T3 裡所有 {drv_label} 實例已停用"
+                    if drv in drv_t3 and drv_t3[drv].get("enabled", True) is False:
+                        return False, f"T3 裡預設 {drv_label} 實例已停用"
+                    if t3_def_sel:
+                        exp_id = t3_def_sel["explicit_id"]
+                        prov_id = t3_def_sel["provider"]
+                        sel_drv = (
+                            (t3_map.get(exp_id) or {}).get("driver")
+                            or (t3_map.get(prov_id) or {}).get("driver")
+                            or (prov_id if prov_id in ("claudeAgent", "codex", "antigravity") else None)
+                            or _driver_for_native_model(pol, t3_def_sel["model"])
+                        )
+                        if sel_drv == drv:
+                            if exp_id:
+                                if exp_id not in t3_map:
+                                    return False, f"T3 裡預設 {drv_label} 實例 {exp_id} 不存在"
+                                if t3_map[exp_id].get("enabled", True) is False:
+                                    return False, f"T3 裡預設 {drv_label} 實例已停用"
+                                if t3_map[exp_id].get("driver") != drv:
+                                    return False, f"T3 裡預設 {drv_label} 實例類型不符"
+                            elif prov_id and prov_id != drv:
+                                if prov_id not in t3_map:
+                                    return False, f"T3 裡預設 {drv_label} 實例 {prov_id} 不存在"
+                                if t3_map[prov_id].get("enabled", True) is False:
+                                    return False, f"T3 裡預設 {drv_label} 實例已停用"
+                            elif not drv_t3:
+                                return False, f"T3 裡沒有任何 {drv_label} 實例"
+                    if (
+                        drv_t3
+                        and drv not in drv_t3
+                        and any(v.get("enabled", True) is False for v in drv_t3.values())
+                        and not (t3_def_id and t3_def_id in drv_t3 and drv_t3[t3_def_id].get("enabled", True))
+                    ):
+                        return False, f"T3 裡找不到啟用中的預設 {drv_label} 實例"
             return True, "目前這段對話的帳號"
         r = reg.get(iid)
         if r is None:
@@ -1107,7 +1200,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.selftest:
         return selftest()
-    data, state, name, folder = dispatch.context()
+    data, state, _name, folder = dispatch.context()
     mine = dispatch.personal(folder)
     terms = load_terms(data)
     if args.cmd == "check":
@@ -1218,7 +1311,7 @@ def selftest():
         "claudeAgent_sub_expired": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "2026-11-23",
                                     "access_ends": "2026-11-28T00:00:00+08:00"},
     }}
-    ro = by_id(registry(t3, mine_orphan, terms, now=datetime(2026, 12, 2, tzinfo=timezone.utc)))
+    ro = by_id(registry(t3, mine_orphan, terms, now=datetime(2026, 12, 2, tzinfo=UTC)))
     assert ro["claudeAgent"]["auto"][0]  # 預設主實例可走本機 CLI
     assert not ro["claudeAgent_sub_gone"]["auto"][0] and "T3 裡沒有這個實例" in ro["claudeAgent_sub_gone"]["auto"][1]
     assert not ro["claudeAgent_sub_expired"]["auto"][0] and "訂閱已到期" in ro["claudeAgent_sub_expired"]["auto"][1]
