@@ -40,6 +40,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -53,7 +54,9 @@ import file_lock
 import mem
 import mem_gate
 import mem_notes
+import mem_optional
 import mem_search
+import mem_semantic
 import statedir
 import status as status_mod
 
@@ -486,7 +489,10 @@ def _cleanup_selfcheck(state_dir: Path, pid: str) -> None:
                 base.rmdir()
     if mdir.is_dir():
         for f in mdir.iterdir():
-            if f.is_file() and (f.name.startswith(("index.sqlite", "hot.")) or f.name in ("forget.jsonl", "last-session.json")):
+            if f.is_file() and (
+                f.name.startswith(("index.sqlite", "hot.", "semantic.sqlite"))
+                or f.name in ("forget.jsonl", "last-session.json", "optional.json", "outbound.jsonl")
+            ):
                 f.unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             mdir.rmdir()
@@ -550,6 +556,25 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true")
     add("init", "把目前資料夾登記成專案")
     add("doctor", "健檢：寫一條測試記憶、換資料夾搜出來、刪掉")
+    p = add("optional", f"選配層（{mem_optional.STATUS}，預設關閉）：摘要提煉驅動、語意搜尋與送出紀錄")
+    p.add_argument("action", nargs="?", default="status",
+                   choices=("status", "set", "disable", "distill", "reindex-semantic", "outbound-log"))
+    p.add_argument("--driver", default=None, choices=mem_optional.DRIVERS)
+    p.add_argument("--spare-cli", default=None, choices=("on", "off"))
+    p.add_argument("--spare-command", default=None, help="備用帳號無頭 CLI 完整指令字串（如 \"claude -p\"）")
+    p.add_argument("--spare-cmd", action="append", default=[], help="備用帳號無頭 CLI 單一參數（含 - 旗標請寫 --spare-cmd=--flag）")
+    p.add_argument("--spare-home", default=None, help="備用帳號獨立設定目錄")
+    p.add_argument("--local-model", default=None, choices=("on", "off"))
+    p.add_argument("--local-endpoint", default=None)
+    p.add_argument("--local-name", default=None)
+    p.add_argument("--semantic", default=None, choices=("on", "off"))
+    p.add_argument("--semantic-provider", default=None, choices=("none", "ollama", "custom"))
+    p.add_argument("--semantic-endpoint", default=None)
+    p.add_argument("--semantic-model", default=None)
+    p.add_argument("--semantic-weight", type=float, default=None)
+    p.add_argument("--session", default="", help="distill 指定單一場次；省略則整批提煉尚未補摘要的場次")
+    p.add_argument("--max-sessions", type=int, default=5)
+    p.add_argument("--limit", type=int, default=20)
     return ap
 
 
@@ -577,6 +602,83 @@ def _list_rows(state_dir: Path, pid: str, kind: str, limit: int, domain: str = "
                          "status": m.get("status"), "by": m.get("decided_by"), "session": "", "title": m.get("title") or ""})
     rows.sort(key=lambda r: (r["date"], str(r["id"])), reverse=True)
     return rows[: max(1, limit)]
+
+
+def _run_optional_cmd(
+    args: argparse.Namespace, *, state: Path, pid: str, domain: str, here: Path, env: dict[str, str], home: Path | None,
+) -> dict[str, Any]:
+    """處理 omnikit-mem optional 子指令（狀態一律標明「實驗中」）。"""
+    act = args.action
+    if act == "status":
+        cfg = mem_optional.load_config(state, pid)
+        work_blocked = mem_optional.is_work_domain(domain)
+        sc_on = bool(cfg["extract"]["spare_cli"]["enabled"]) and not work_blocked
+        lm_on = bool(cfg["extract"]["local_model"]["enabled"])
+        sem_on = bool(cfg["semantic"]["enabled"])
+        drv = str(cfg["extract"]["driver"])
+        note = "（工作領域硬禁止開啟備用帳號提煉）" if work_blocked else ""
+        text = (
+            f"記憶選配層（{mem_optional.STATUS}）｜專案 {pid}（領域 {domain}）\n"
+            f"- 摘要提煉驅動：{drv}｜備用帳號 CLI：{'開' if sc_on else '關'}{note}｜本機模型：{'開' if lm_on else '關'}\n"
+            f"- 語意搜尋層：{'開' if sem_on else '關'}（後端：{cfg['semantic']['provider']}）"
+        )
+        return {
+            "ok": True, "status": mem_optional.STATUS, "project_id": pid, "domain": domain,
+            "work_domain_spare_forbidden": work_blocked, "config": cfg, "text": text,
+        }
+    if act == "outbound-log":
+        rows = mem_optional.read_outbound_log(state, pid, limit=args.limit, cwd=here, env=env, home=home)
+        lines = [f"{r['ts']}｜{r['project_id']}｜{r['driver']}｜{r['records']} 筆｜{r['bytes']} B｜{'成功' if r['ok'] else '失敗'}"
+                 for r in rows]
+        return {"ok": True, "status": mem_optional.STATUS, "project_id": pid, "results": rows,
+                "text": "\n".join(lines) or "（沒有送出紀錄）"}
+    if act == "disable":
+        out_cfg = mem_optional.configure_project(
+            state, pid, domain=domain, extract_driver="default",
+            spare_cli_enabled=False, local_model_enabled=False, semantic_enabled=False,
+            cwd=here, env=env, home=home,
+        )
+        if out_cfg.get("ok"):
+            out_cfg["text"] = f"已關閉專案 {pid} 的全部記憶選配功能（退回預設層）。"
+        return out_cfg
+    if act == "set":
+        parsed_cmd: list[str] | None = None
+        if args.spare_command is not None:
+            try:
+                parsed_cmd = [c.strip("\"'") for c in shlex.split(args.spare_command, posix=(os.name != "nt")) if c.strip("\"'")]
+            except ValueError as exc:
+                return {"ok": False, "error": f"無法解析 --spare-command：{exc}"}
+        elif args.spare_cmd:
+            parsed_cmd = list(args.spare_cmd)
+        out_cfg = mem_optional.configure_project(
+            state, pid, domain=domain,
+            extract_driver=args.driver,
+            spare_cli_enabled=(args.spare_cli == "on") if args.spare_cli is not None else None,
+            spare_cli_command=parsed_cmd,
+            spare_cli_home=args.spare_home,
+            local_model_enabled=(args.local_model == "on") if args.local_model is not None else None,
+            local_model_endpoint=args.local_endpoint,
+            local_model_name=args.local_name,
+            semantic_enabled=(args.semantic == "on") if args.semantic is not None else None,
+            semantic_provider=args.semantic_provider,
+            semantic_endpoint=args.semantic_endpoint,
+            semantic_model=args.semantic_model,
+            semantic_weight=args.semantic_weight,
+            cwd=here, env=env, home=home,
+        )
+        if out_cfg.get("ok"):
+            out_cfg["text"] = f"已更新專案 {pid} 的記憶選配層設定（{mem_optional.STATUS}）。"
+        return out_cfg
+    if act == "distill":
+        if args.session.strip():
+            return mem_optional.distill_session(state, pid, args.session.strip(), domain=domain, cwd=here, env=env, home=home)
+        return mem_optional.distill_pending(state, pid, domain=domain, max_sessions=args.max_sessions, cwd=here, env=env, home=home)
+    if act == "reindex-semantic":
+        res = mem_semantic.build_semantic_index(state, pid, domain=domain, cwd=here, env=env, home=home)
+        if res.get("ok"):
+            res["text"] = f"已重建 {pid} 的選配語意向量快取（{mem_optional.STATUS}，{res.get('indexed', 0)} 筆）。"
+        return res
+    return {"ok": False, "error": f"未知的 optional 動作：{act}"}
 
 
 def main(argv: list[str] | None = None, *, cwd: str | Path | None = None, env: dict[str, str] | None = None,
@@ -620,7 +722,11 @@ def main(argv: list[str] | None = None, *, cwd: str | Path | None = None, env: d
         emit({"ok": True, "rebuilt": rebuilt}, f"已重建索引：{'、'.join(rebuilt) if rebuilt else '（都已是最新）'}")
         return 0
 
-    writing = args.cmd not in READ_CMDS
+    writing = (
+        args.action not in ("status", "outbound-log")
+        if args.cmd == "optional"
+        else (args.cmd not in READ_CMDS)
+    )
     status_v, proj, reason = resolve_project(here, explicit=args.project, state_dir=state, env=dict(e), home=home,
                                              auto_register=writing, writing=writing)
     if status_v == "isolated" or mem_notes.isolated(e):
@@ -706,6 +812,8 @@ def main(argv: list[str] | None = None, *, cwd: str | Path | None = None, env: d
     elif args.cmd == "init":
         res = {"ok": True, "project": proj, "text": f"專案 {pid}（{proj.get('root') or '未記路徑'}）已登記，領域 {domain}"}
         mem_notes.ensure_index(state, pid, domain=domain, env=dict(e))
+    elif args.cmd == "optional":
+        res = _run_optional_cmd(args, state=state, pid=pid, domain=domain, here=here, env=dict(e), home=home)
     else:
         ap.print_help(stream)
         return 2
