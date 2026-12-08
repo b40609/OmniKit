@@ -25,3 +25,7 @@ v1 有一個可以報告的副產品（預登記第 4 節的回報項，不參�
 
 - v2 的題目與判定規則雖然沒改，但作者已經看過 v1 的回覆，知道 with 臂傾向去讀原檔。v2 不是對作者全盲；能保證的只有「規則在看到資料前就寫死、沒有因為資料而調整」。
 - 其餘限制同 v1 第 5 節。
+
+## 補記（03:21，仍在任何 v2 結果產生之前）
+
+第一次啟動 v2 校準時，`claude plugin eval` 直接拒跑：`--allow-tools` 是可變長度參數，把排在後面的評測目標路徑也吃成工具名（`Error: --allow-tools takes tool names …`），兩個標的都沒有產生任何結果。修法是 `build_claude_eval_cmd` 把目標放在 `--allow-tools` 前面（附 selftest）。`skill_eval.py` 因此改過，`preregistration-v2.sha256` 重算；題目、產生器與判定規則沒動。

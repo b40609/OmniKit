@@ -433,12 +433,12 @@ def build_claude_eval_cmd(
         cmd += ["--eval-dir", eval_dir]
     if json_out is not None:
         cmd += ["--json", str(json_out)]
-    if allow_tools:
-        # Windows 無官方 sandbox backend，禁止自動授 Bash/PowerShell 造成環境全掛
-        safe_tools = [t for t in allow_tools if not (os.name == "nt" and t in ("Bash", "PowerShell"))]
-        if safe_tools:
-            cmd += ["--allow-tools", *safe_tools]
+    # Windows 無官方 sandbox backend，禁止自動授 Bash/PowerShell 造成環境全掛
+    safe_tools = [t for t in (allow_tools or []) if not (os.name == "nt" and t in ("Bash", "PowerShell"))]
     cmd.append(str(target_dir))
+    if safe_tools:
+        # --allow-tools 是可變長度參數，會把後面的評測目標也吃成工具名（2026-12-09 實測），所以放在目標之後
+        cmd += ["--allow-tools", *safe_tools]
     return cmd
 
 
@@ -897,8 +897,9 @@ def selftest() -> int:
         allow_tools=["Read(//c/fx/**)", "Grep(//c/fx/**)"],
     )
     check(
-        "--allow-tools 原樣轉給 claude plugin eval（路徑授權不被 Windows shell 過濾吃掉）",
-        cmd_allow[cmd_allow.index("--allow-tools") + 1:cmd_allow.index("--allow-tools") + 3] == ["Read(//c/fx/**)", "Grep(//c/fx/**)"],
+        "--allow-tools 原樣轉給 claude plugin eval，且放在評測目標之後（可變長度參數不會吃掉目標）",
+        cmd_allow[cmd_allow.index("--allow-tools") + 1:] == ["Read(//c/fx/**)", "Grep(//c/fx/**)"]
+        and cmd_allow.index("suite") < cmd_allow.index("--allow-tools"),
     )
 
     # 3. 單批額度停損閘（<= 10% 週額度硬上限）
