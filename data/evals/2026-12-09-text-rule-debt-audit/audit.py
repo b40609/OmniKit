@@ -12,7 +12,8 @@
   其餘連續非空行（段落）一條；YAML frontmatter 每個頂層鍵一條。
 - YAML 檔與 Markdown 裡的 yaml 區塊：連續註解行一條、連續非註解行一條。
 判定規則：classification.yaml 每個檔一串 {at, class, action, reason, guard}；一條的起始行落在 at 範圍內就套用，
-後面的規則蓋前面的（先寫整檔預設，再寫逐條例外）。
+後面的規則蓋前面的（先寫整檔預設，再寫逐條例外）。標題、表頭與 frontmatter 名稱類只被整檔預設蓋到時自動歸 0 類。
+沒有對到任何一條起始行的規則算錯（防行號寫錯而默默沒套用）。
 
 另外標兩件事（給人判讀，不參與判定）：
 - locked：這條含有 tests/*.py 字串常數（>= 6 字）逐字出現的片語，刪改前要先確認不會打破考卷。
@@ -46,6 +47,8 @@ CLASSES = {
     "3": "不可化約的判斷 → 精簡後保留",
 }
 ACTIONS = {"刪", "改護欄後刪", "已有護欄可刪", "精簡", "保留", "提案", "消融", "鎖定"}
+# 只被整檔預設（at: "*"）蓋到時自動歸 0 類；有逐條規則點名就照規則
+STRUCTURAL = {"heading", "table-header", "frontmatter:name", "frontmatter:argument-hint", "frontmatter:disable-model-invocation"}
 
 
 @dataclass
@@ -214,14 +217,18 @@ def classify(spec: dict, with_locks: bool = True) -> tuple[list[Clause], list[st
             hi = at if isinstance(at, int) else (int(str(at).partition("-")[2] or str(at).partition("-")[0]) if at != "*" else 0)
             if hi > nlines:
                 problems.append(f"{file}: 規則 {at} 超出檔案行數 {nlines}")
+        used: set[int] = set()
         for c in segment(text, file):
             hit = None
-            for r in rules:
+            for k, r in enumerate(rules):
                 if in_range(c.start, r.get("at")):
                     hit = r
+                    used.add(k)
             if hit is None:
                 problems.append(f"{file}:{c.start}-{c.end} 沒有被任何規則覆蓋（{c.kind}）")
                 continue
+            if hit.get("at") == "*" and c.kind in STRUCTURAL:
+                hit = {"class": "0", "action": "保留", "reason": "結構（標題、表頭、frontmatter 名稱與開關），不是條文"}
             c.meta = {
                 "tier": fspec.get("tier", ""),
                 "class": str(hit["class"]),
@@ -231,6 +238,9 @@ def classify(spec: dict, with_locks: bool = True) -> tuple[list[Clause], list[st
                 "locked": "；".join(sorted(s for s in locks if s in c.text))[:200],
             }
             clauses.append(c)
+        for k, r in enumerate(rules):
+            if k not in used:
+                problems.append(f"{file}: 規則 {r.get('at')} 沒有對到任何一條的起始行（行號寫錯？）")
     return clauses, problems
 
 
