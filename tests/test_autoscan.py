@@ -1053,3 +1053,145 @@ def test_r2_scan_output_does_not_depend_on_directory_listing_order(tmp_path, r2_
     doc, md, _, _ = _r2_scan(tmp_path, R2_BASE_LOGIN)
     assert _r2_comparable(doc, md) == _r2_comparable(*r2_baseline)
     assert ".tsx 1 場" in md and ".css 1 場" in md
+
+
+# ---------- R3 跨家審查回歸（2026-12-08，兩項加三項順手） ----------
+R3_PUB = frozenset({"claude-opus-5-5", "claude-sonnet-5-5", "gemini-4-neon", "gpt-6.2-sol"})
+
+
+@pytest.mark.parametrize("value,kept", [
+    ("claude-opus-5-5", True), ("claude-opus-5-5[1m]", True), ("claude-opus-5-5[200k]", True),
+    ("Gemini-4-Neon-xhigh", True), ("gpt-6.2-sol", True),
+    ("claude-opus-5-5[sk-ant-api03-zq]", False), ("claude-opus-5-5[zq@corp.example]", False),
+    ("gpt-6.2-sol[C:\\Users\\zq\\secret]", False), ("gemini-4-neon[ZQ-PRIVATE]", False),
+    ("claude-opus-5-5[1m][zq]", False), ("claude-opus-5-5 zq", False), (" claude-opus-5-5", False),
+    ("custom-model[1m]", False),
+])
+def test_r3_public_model_whitelist_takes_only_the_bare_name_plus_context_suffix(value, kept):
+    # R3 第 1 項：norm_model 會丟掉結尾任何 [...]，以前括號裡的金鑰、信箱、路徑跟著路由表模型名一起免去敏
+    assert autoscan._is_public_model(value, R3_PUB) is kept
+
+
+def test_r3_model_fields_redact_whatever_is_inside_brackets():
+    # R3 第 1 項：4 個模型欄位（T3 選擇、問題、CLI 預設模型、各場用的模型）括號裡的字照常去敏，純模型名照樣保留
+    def redact(s):
+        return s.replace("zq-secret", "<已遮蔽>").replace("opus", "<已遮蔽>")
+
+    bad = "claude-opus-5-5[zq-secret]"
+    doc = {"t3": {"selections": [{"model": bad}]}, "issues": [{"model": bad}],
+           "agents": {"claude-code": {"config_dirs": [{"default_model": bad}]}},
+           "history": {"windows": {"30d": {"models_used_sessions": {bad: 2, "claude-opus-5-5[1m]": 1}}}}}
+    got = autoscan.sanitize(doc, redact, public_models=R3_PUB)
+    raw = json.dumps(got, ensure_ascii=False)
+    assert "zq-secret" not in raw and raw.count("claude-<已遮蔽>-5-5[<已遮蔽>]") == 4
+    assert got["history"]["windows"]["30d"]["models_used_sessions"] == {"claude-<已遮蔽>-5-5[<已遮蔽>]": 2,
+                                                                         "claude-opus-5-5[1m]": 1}
+
+
+def test_r3_bracketed_secrets_in_model_names_never_reach_scan_or_report(tmp_path):
+    # R3 第 1 項（審查重現原案）：路由表模型名後面接 [金鑰／信箱／路徑／私有清單字]，統計與報告第 1 行原樣外洩
+    key = "sk-" + "ant-api03-" + "R3CANARYKEY1234567890"
+    home = tmp_path / "zqxhiddenuser"
+    write(home / ".omnikit" / "private-denylist.txt", "ZQX-PRIVATE-DENY-9911\n")
+    write(home / ".t3" / "userdata" / "settings.json", json.dumps({
+        "providerInstances": {"ag_off": {"driver": "antigravity", "enabled": False}},
+        "defaultModelSelection": {"instanceId": "ag_off", "model": f"claude-opus-5-5[{key}]"}}))
+    write(home / ".claude" / "settings.json", json.dumps({"model": "claude-opus-5-5[alice.zqleak@corp.example]"}))
+    write(home / ".codex" / "config.toml", 'model = "gpt-6.2-sol[C:\\\\Users\\\\zqxhiddenuser\\\\hidden]"\n')
+    jl(home / ".claude" / "projects" / "p" / "s1.jsonl", [
+        {"type": "user", "cwd": "D:\\proj", "message": {"content": "hello"}},
+        {"type": "assistant", "requestedModel": "gemini-4-neon[ZQX-PRIVATE-DENY-9911]", "message": {"content": []}}])
+    tasks = write(tmp_path / "tasks.json", json.dumps([{"enabled": True, "modelSelection": {
+        "instanceId": "ag_off", "model": "claude-sonnet-5-5[bob.taskleak@corp.example]"}}]))
+    doc, raw, md = run_scan(home, tmp_path, "--t3-tasks", str(tasks))
+    for canary in (key, "alice.zqleak", "bob.taskleak", "zqxhiddenuser", "ZQX-PRIVATE-DENY-9911"):
+        assert canary not in raw and canary not in md
+    assert doc["history"]["windows"]["30d"]["models_used_sessions"] == {"gemini-4-neon[<已遮蔽>]": 1}
+    assert len(doc["issues"]) == 2 and "Antigravity 實例 inst-" in md
+
+
+def _r3_seed_home(home: Path):
+    """R3 重現的資料：同一場改 6 種副檔名、用 6 個模型（全部同分），另兩場各改一個 .tsx。"""
+    rows = [{"type": "user", "cwd": "D:\\proj", "message": {"content": "請改前端"}}]
+    for i, ext in enumerate((".tsx", ".css", ".html", ".jsx", ".vue", ".scss")):
+        rows.append({"type": "assistant", "requestedModel": f"model-tier-{i}", "message": {"content": [
+            {"type": "tool_use", "name": "Edit", "input": {"file_path": f"D:\\proj\\f{i}{ext}"}}]}})
+    jl(home / ".claude" / "projects" / "p" / "s1.jsonl", rows)
+    for i, name in enumerate(("a.tsx", "b.tsx"), 2):
+        jl(home / ".claude" / "projects" / "p" / f"s{i}.jsonl", [
+            {"type": "user", "cwd": "D:\\proj", "message": {"content": "改樣式"}},
+            {"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": f"D:\\proj\\{name}"}}]}}])
+
+
+def test_r3_scan_output_is_identical_across_hash_seeds(tmp_path):
+    # R3 第 2 項（審查重現原案）：每場的副檔名、模型以前先轉成 set 再加總；set 的順序跟著每個行程的雜湊種子變，
+    # 同一份資料每次掃描的鍵順序與報告的前端前 4 名都可能不同。雜湊種子只能在行程啟動時設，所以用子行程跑
+    home = tmp_path / "zqxseed"
+    _r3_seed_home(home)
+    base = {k: os.environ[k] for k in ("SYSTEMROOT", "COMSPEC") if k in os.environ}
+    seen = set()
+    for seed in ("1", "2", "3", "42"):
+        out, rep = tmp_path / f"scan_{seed}.json", tmp_path / f"rep_{seed}.md"
+        env = {**base, "PATH": _fake_bin(tmp_path), "PYTHONHASHSEED": seed, "PYTHONUTF8": "1",
+               "PYTHONDONTWRITEBYTECODE": "1", "OMNIKIT_AUTOSCAN_HOME": str(home), "USERPROFILE": str(home),
+               "HOME": str(home), "USERNAME": home.name, "USER": home.name}
+        r = subprocess.run([sys.executable, "-B", str(SCRIPTS / "autoscan.py"), "scan", "--no-exec",
+                            "--out", str(out), "--report", str(rep)],
+                           env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=120, check=False)
+        assert r.returncode == 0, r.stderr[-2000:]
+        w = json.loads(out.read_text(encoding="utf-8"))["history"]["windows"]["30d"]
+        fe = tuple(ln for ln in rep.read_text(encoding="utf-8").splitlines() if "手機網頁 skill" in ln)
+        seen.add((tuple(w["edited_file_types"]["sessions"]), tuple(w["models_used_sessions"]), fe))
+    assert len(seen) == 1
+    (exts, models, fe), = seen
+    assert exts == (".tsx", ".css", ".html", ".jsx", ".scss", ".vue")  # 同分照字母
+    assert models == tuple(f"model-tier-{i}" for i in range(6))
+    assert "（.tsx 3 場，.css 1 場，.html 1 場，.jsx 1 場）" in fe[0]
+
+
+def test_r3_claude_catalog_pick_does_not_depend_on_listing_order(tmp_path, monkeypatch):
+    # R3 第 2 項同類：兩個模型目錄快取修改時間相同時，選哪個檔以前跟著列檔順序
+    cat = tmp_path / "cfg" / "cache" / "model-catalog"
+    for name, mid in (("a-cc.json", "claude-opus-5-5"), ("b-cc.json", "claude-sonnet-5-5")):
+        p = write(cat / name, json.dumps({"catalog": {"config": {"models": [{"id": mid}]}, "state": {"model": mid}}}))
+        os.utime(p, (1_700_000_000, 1_700_000_000))
+    first = autoscan.claude_catalog(tmp_path / "cfg")
+    orig = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda self, pattern, *a, **k: iter(sorted(orig(self, pattern, *a, **k),
+                                                                                    reverse=True)))
+    assert autoscan.claude_catalog(tmp_path / "cfg") == first == (["claude-opus-5-5"], "claude-opus-5-5")
+
+
+def test_r3_report_command_on_overflowing_number_fails_cleanly(tmp_path, capsys):
+    # R3 順手：手改的統計檔有 1e309（json 讀成 inf），報告的 int() 以前丟 OverflowError
+    home = tmp_path / "home"
+    jl(home / ".claude" / "projects" / "p" / "s.jsonl", [{"type": "user", "cwd": "D:\\zq", "message": {"content": "hi"}}])
+    doc, _, _ = run_scan(home, tmp_path)
+    doc["history"]["windows"]["30d"]["sessions"] = "__BIG__"
+    bad = write(tmp_path / "big.json", json.dumps(doc, ensure_ascii=False).replace('"__BIG__"', "1e309"))
+    assert autoscan.main(["report", "--scan", str(bad)], home=tmp_path, environ=dict(ENV)) == 2
+    assert "格式不對" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value,kept", [
+    ("zh-TW", True), ("en-US", True), ("zh-Hant-TW", True), ("es-419", True),
+    ("sk-ant-api03", False), ("api-key12345-prod", False), ("bob", False), ("zh_TW", False), ("zh-TW-zq", False),
+])
+def test_r3_system_locale_keeps_only_language_region_codes(value, kept):
+    # R3 順手：LOCALE_RE 以前也放行 sk-ant-api03 這類字（端到端只來自 OS API，直接呼叫 sanitize 才碰得到）
+    got = autoscan.sanitize({"system": {"locale": value}}, lambda s: "<已遮蔽>")["system"]["locale"]
+    assert got == (value if kept else "<已遮蔽>")
+
+
+def test_r3_antigravity_permission_preset_enum_survives_login_names():
+    # R3 順手：登入名剛好是列舉值的子字串（例如 turbo）時，以前會把 Antigravity 的權限預設值遮壞
+    def redact(s):
+        return s.replace("TURBO", "<已遮蔽>").replace("zq", "<已遮蔽>")
+
+    def preset(v):
+        doc = {"agents": {"antigravity": {"permission_preset": v}}}
+        return autoscan.sanitize(doc, redact)["agents"]["antigravity"]["permission_preset"]
+
+    assert preset("AGENT_PERMISSION_PRESET_TURBO") == "AGENT_PERMISSION_PRESET_TURBO"
+    assert preset("zq-custom") == "<已遮蔽>-custom"

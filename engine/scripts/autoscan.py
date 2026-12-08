@@ -298,7 +298,8 @@ def claude_catalog(d: Path):
     """Claude Code 的模型目錄快取（最新的 *-cc.json）：(可用模型, 目前選的模型)。格式待驗證。"""
     cat = d / "cache" / "model-catalog"
     try:
-        files = [p for p in cat.glob("*-cc.json") if p.is_file() and not hist.is_sensitive(p)]
+        # 排序：修改時間相同時 max 取第一個，不讓選到哪個檔跟著檔案系統的列檔順序變
+        files = [p for p in sorted(cat.glob("*-cc.json")) if p.is_file() and not hist.is_sensitive(p)]
     except OSError:
         files = []
     if not files:
@@ -706,7 +707,14 @@ CODEX_APPROVAL_NAMES = autoscan_report.CODEX_APPROVALS | {"granular", "custom", 
 CODEX_SANDBOX_NAMES = autoscan_report.CODEX_SANDBOXES | {"?"}
 OS_NAMES = frozenset({"Windows", "Linux", "Darwin"})
 ARCH_NAMES = frozenset({"AMD64", "x86_64", "ARM64", "arm64", "aarch64", "x86", "i386", "i686"})
-LOCALE_RE = re.compile(r"[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8}){0,3}")
+# _locale 只會產生 BCP-47 的「語言-地區」（Windows 的 GetUserDefaultLocaleName，或 LANG 正規化成 xx-XX），
+# 可再夾一段文字系統（zh-Hant-TW）；其他格式照常去敏
+LOCALE_RE = re.compile(r"[a-z]{2,3}(?:-[A-Z][a-z]{3})?-(?:[A-Z]{2}|\d{3})")
+# 路由表模型名可以帶的後綴只有上下文長度（[1m] 這類）
+PUBLIC_MODEL_RE = re.compile(r"[A-Za-z0-9._\-]+(?:\[\d+[kKmM]\])?")
+# Antigravity 設定 userSettings.permissionPreset 的列舉值（本機 agy.exe 裡的字串，2026-12-08 查）
+AGY_PERMISSION_PRESETS = frozenset(f"AGENT_PERMISSION_PRESET_{x}" for x in (
+    "UNSPECIFIED", "NONE", "AUTO", "DEFAULT", "REQUEST_REVIEW", "TURBO", "VETTED"))
 RULE_FILE_NAMES = frozenset({"CLAUDE.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "config/AGENTS.md",
                              "config/GEMINI.md"})
 COMMON_EXTS = frozenset({".md", ".py", ".json", ".jsonc", ".jsonl", ".txt", ".ts", ".mts", ".cts", ".js", ".mjs", ".cjs",
@@ -744,8 +752,10 @@ def _is_code(v, pub=None) -> bool:
 
 
 def _is_public_model(v, pub) -> bool:
-    """路由表（repo 裡公開的分派政策）上的模型名，去掉思考檔位後完全相同才算。"""
-    return norm_model(v) in pub
+    """路由表（repo 裡公開的分派政策）上的模型名。整個字串只能是模型名用的字元，加選用的上下文長度後綴
+    （例如 Claude 的 [1m]），去掉思考檔位與後綴後完全相同才算。norm_model 會丟掉結尾任何 [...]，括號裡可能是
+    金鑰、信箱或路徑，所以不能單獨拿 norm_model 當放行條件。"""
+    return isinstance(v, str) and bool(PUBLIC_MODEL_RE.fullmatch(v)) and norm_model(v) in pub
 
 
 def _is_locale(v, pub) -> bool:
@@ -763,6 +773,7 @@ KEEP_VALUES = {
     ("rules", "agents", "*", "config_dirs", "files", "name"): _in(RULE_NAMES),
     ("agents", "codex", "config_dirs", "approval_policy"): _in(CODEX_APPROVAL_NAMES),
     ("agents", "codex", "config_dirs", "sandbox_mode"): _in(CODEX_SANDBOX_NAMES),
+    ("agents", "antigravity", "permission_preset"): _in(AGY_PERMISSION_PRESETS),
     **{p: _is_public_model for p in (("models", "available"), ("models", "routing_known"), ("models", "unknown_to_routing"),
                                      ("t3", "selections", "model"), ("issues", "model"),
                                      ("agents", "*", "config_dirs", "default_model"))},
@@ -1014,7 +1025,7 @@ def main(argv=None, *, home: Path | None = None, environ: dict | None = None):
             return 2
         try:
             md = autoscan_report.render(doc)
-        except (TypeError, ValueError, AttributeError, KeyError, IndexError, RecursionError):
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError, RecursionError, ArithmeticError):
             # 統計檔是外部輸入（可能被手改或截斷）：欄位型別不對時照實回報，不丟 traceback
             print("掃描結果的欄位格式不對，請重新跑 scan", file=sys.stderr)
             return 2

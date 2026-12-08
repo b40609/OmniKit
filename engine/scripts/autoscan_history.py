@@ -580,14 +580,16 @@ def summarize(sessions, *, days: int, now: float | None = None) -> dict:
         lang_sessions[dominant_lang(s.lang)] += 1
         lang_weight.update(s.lang)
         exts.update(s.exts)
-        ext_sessions.update(set(s.exts))
+        # 每場每種只算 1 次；用排序過的鍵（不是 set）：set 的迭代順序跟著每個行程的雜湊種子變，
+        # 同分項目的先後（most_common 的截斷、報告的前幾名）會跟著變
+        ext_sessions.update(sorted(s.exts))
         if FRONTEND_EXTS & set(s.exts):
             frontend += 1
         tools.update(s.tools)
         skills.update(s.skills)
         slash.update(s.slash)
         modes[f"{s.provider}:{session_mode(s)}"] += 1
-        models.update(set(s.models))
+        models.update(sorted(s.models))
         via_t3 += 1 if s.via_t3 else 0
         if s.compactions:
             comp_total += s.compactions
