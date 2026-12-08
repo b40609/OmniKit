@@ -3,8 +3,9 @@
 # dependencies = []
 # ///
 """在 Codex 的 ~/.codex/config.toml 註冊 OmniKit 的 hook：Stop 的開新對話提醒（session_nudge.py）、
-說做不到查證（claim_check.py）與完工宣稱檢查（done_check.py），SessionStart 的 T3 MCP 斷線防護（t3_watch.py），
-PreCompact 的防壓縮失真錨點（anti_rot.py），以及 PreToolUse 的確定性護欄（harness_hooks.py，matcher 只收 Bash 與
+說做不到查證（claim_check.py）、完工宣稱檢查（done_check.py）與跨對話記憶增量索引（mem_hook.py），
+SessionStart 的 T3 MCP 斷線防護（t3_watch.py，順帶注入記憶開場），PreCompact 的防壓縮失真錨點（anti_rot.py）
+與記憶壓縮前保底（mem_compact_hook.py），以及 PreToolUse 的確定性護欄（harness_hooks.py，matcher 只收 Bash 與
 apply_patch：Q18 兩級護欄，Codex 的 PreToolUse 只認 deny，ask 會被判失敗並照樣執行，所以第二級在 Codex 一律 deny）。
 每支各寫成一段 [[hooks.<事件>]]，可以分開加、分開拿掉。
 
@@ -41,6 +42,8 @@ from claude_allow import (
     DONE,
     HARNESS,
     HOOK_NAMES,
+    MEM,
+    MEMC,
     NUDGE,
     RECORD,
     ROOT,
@@ -52,9 +55,10 @@ from claude_allow import (
 )
 from fsretry import flaky, retry  # 防毒短暫鎖住檔案時等一下再試（FR-34）
 
-SCRIPTS = (NUDGE, CLAIM, T3W, DONE, ANTIROT, HARNESS)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
-EVENTS = {NUDGE: "Stop", CLAIM: "Stop", T3W: "SessionStart", DONE: "Stop", ANTIROT: "PreCompact", HARNESS: "PreToolUse"}
-TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15, ANTIROT: 10, HARNESS: 10}
+SCRIPTS = (NUDGE, CLAIM, T3W, DONE, ANTIROT, MEM, MEMC, HARNESS)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
+EVENTS = {NUDGE: "Stop", CLAIM: "Stop", T3W: "SessionStart", DONE: "Stop", ANTIROT: "PreCompact", MEM: "Stop", MEMC: "PreCompact",
+          HARNESS: "PreToolUse"}
+TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15, ANTIROT: 10, MEM: 10, MEMC: 10, HARNESS: 10}
 # Codex 的 matcher 是對 tool_name 的 regex：Bash 涵蓋 shell 與 unified exec（exec_command），apply_patch 是改檔／刪檔
 MATCHERS = {HARNESS: "^(?:Bash|apply_patch)$"}
 MARKS = {script: f"# OmniKit：{HOOK_NAMES[script]}（install.ps1 加入、uninstall.ps1 移除）" for script in SCRIPTS}
@@ -285,14 +289,26 @@ def selftest() -> int:
     assert "[[hooks.PreCompact]]" in five and MARKS[ANTIROT] in five and add(five, antirot, ANTIROT) is None
     assert [h["timeout"] for g in event_groups(tomllib.loads(five), "PreCompact") for h in g["hooks"]] == [10]
     assert remove(five, ANTIROT) == four
+    # 跨對話記憶：Stop 的增量索引（mem_hook.py）與 PreCompact 的壓縮前保底（mem_compact_hook.py）各一段；
+    # 兩支檔名互不為子字串，加與移除都不會動到對方，也不會動到同事件的其他 hook
+    mem_cmd, memc_cmd = cmd.replace(NUDGE, MEM), cmd.replace(NUDGE, MEMC)
+    six = add(five, mem_cmd, MEM)
+    assert MARKS[MEM] in six and add(six, mem_cmd, MEM) is None and len(stop_groups(tomllib.loads(six))) == 4
+    seven = add(six, memc_cmd, MEMC)
+    assert MARKS[MEMC] in seven and add(seven, memc_cmd, MEMC) is None and add(seven, mem_cmd, MEM) is None
+    assert [h["command"] for g in event_groups(tomllib.loads(seven), "PreCompact") for h in g["hooks"]] == [antirot, memc_cmd]
+    assert remove(seven, MEMC) == six and remove(six, MEM) == five
+    assert [h["command"] for g in event_groups(tomllib.loads(remove(seven, MEM)), "PreCompact") for h in g["hooks"]] == [antirot, memc_cmd]
+    assert MEM not in MEMC and MEMC not in MEM and set(SCRIPTS) == set(EVENTS) == set(TIMEOUTS)
     # PreToolUse 的確定性護欄（Q18）：獨立 [[hooks.PreToolUse]]、matcher 只收 Bash 與 apply_patch、timeout 10，分開加與移除
     harness = cmd.replace(NUDGE, HARNESS)
-    six = add(five, harness, HARNESS)
-    pre = event_groups(tomllib.loads(six), "PreToolUse")
-    assert "[[hooks.PreToolUse]]" in six and MARKS[HARNESS] in six and add(six, harness, HARNESS) is None
+    guarded = add(five, harness, HARNESS)
+    pre = event_groups(tomllib.loads(guarded), "PreToolUse")
+    assert "[[hooks.PreToolUse]]" in guarded and MARKS[HARNESS] in guarded and add(guarded, harness, HARNESS) is None
     assert [g.get("matcher") for g in pre] == ["^(?:Bash|apply_patch)$"]
     assert [h["timeout"] for g in pre for h in g["hooks"]] == [10]
-    assert remove(six, HARNESS) == five and remove(add(base, harness, HARNESS), HARNESS) == base
+    assert remove(guarded, HARNESS) == five and remove(add(base, harness, HARNESS), HARNESS) == base
+    assert remove(add(seven, harness, HARNESS), HARNESS) == seven and remove(add(seven, harness, HARNESS), MEMC) == add(six, harness, HARNESS)
     # 信任紀錄插在 matcher 與 [[hooks.PreToolUse.hooks]] 中間：matcher 是 group 自己的鍵，跟著拿掉，信任紀錄留著（R1 D6）
     matcher_line = f"matcher = {toml_str(MATCHERS[HARNESS])}\n"
     wedged = add(base, harness, HARNESS).replace(matcher_line, matcher_line + "\n" + trust)

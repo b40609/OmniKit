@@ -65,7 +65,7 @@ import t3_privacy
 OK, WARN, FAIL, UNKNOWN = "ok", "warn", "fail", "unknown"
 MARK = {OK: "✓", WARN: "！", FAIL: "✗", UNKNOWN: "？"}
 CODEX_SCRIPTS = (claude_allow.NUDGE, claude_allow.CLAIM, claude_allow.T3W, claude_allow.DONE, claude_allow.ANTIROT,
-                 claude_allow.HARNESS)
+                 claude_allow.MEM, claude_allow.MEMC, claude_allow.HARNESS)
 QUOTED_EXE_RE = re.compile(r'^(?:call\s+)?"([^"]+)"')
 
 
@@ -1262,6 +1262,20 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
                            f"server 跑的是舊碼（writer.code_rev={writer_rev} != HEAD {cur_rev}）："
                            "請重啟 cockpit server 並重跑 collector.py --write-snapshot"))
     return out
+
+
+def check_mem_roundtrip(env: sync.Env, environ=None, runner=None) -> list[dict]:
+    """記憶真的來回一次（Q17）：寫一條測試記憶、換資料夾搜出來、忘掉、確認搜不到；跑完不留測試資料。"""
+    import omnikit_mem
+
+    e = dict(os.environ if environ is None else environ)
+    try:
+        res = omnikit_mem.roundtrip(env.state, runner=runner, env=e, home=env.home)
+    except Exception as exc:  # noqa: BLE001
+        return [row("記憶核心", "", "寫入→換資料夾搜尋→忘掉 來回測試", FAIL, f"執行失敗：{exc}")]
+    detail = str(res.get("line") or "").removeprefix("記憶來回測試：")
+    status_v = WARN if res.get("skipped") else (OK if res.get("ok") else FAIL)
+    return [row("記憶核心", "", "寫入→換資料夾搜尋→忘掉 來回測試", status_v, detail)]
 
 
 _CODEX_MATCHER_EVENTS = frozenset({
@@ -2502,6 +2516,7 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_papercuts(env.state)
     rows += check_warroom(env.state, env=env, claude_dirs=claude_dirs)
     rows += check_mem_health(env, agents, claude_dirs, codex_dirs)
+    rows += check_mem_roundtrip(env, environ)
     rows += check_anti_rot_health(env, agents)
     rows += state_rows
     if pre:

@@ -9,6 +9,7 @@
 
 用法（路徑相對於這個 skill 的資料夾）：
   uv run scripts/setup.py scan
+  uv run scripts/setup.py autoscan scan [--no-history] | report | check     自動盤點（實驗中）：轉發 engine/scripts/autoscan.py
   uv run scripts/setup.py migrate [--yes]     舊版存在 repo 裡的 profile 搬到 repo 外（--yes：使用者已經同意）
   uv run scripts/setup.py snooze              先不要：7 天內開新對話不主動帶設定（到期自動恢復）
   uv run scripts/setup.py skip                不要再提醒：選定 default，之後開新對話不再主動帶設定
@@ -23,7 +24,8 @@ import os
 import sys
 from pathlib import Path
 
-USAGE = ("用法：uv run scripts/setup.py scan | migrate [--yes] | snooze | skip | "
+USAGE = ("用法：uv run scripts/setup.py scan | autoscan scan [--no-history] | autoscan report | "
+         "migrate [--yes] | snooze | skip | "
          "profile --answers <答案.json> [--write] [--apply] [--force] | "
          "module --draft <草稿.json> [--write] [--force] | module --list | "
          "pool recommend [--json] | pool render --answers <答案.json> [--write] [--force]")
@@ -68,6 +70,10 @@ def main():
     if command == "scan":
         import scan
         return scan.main(rest)
+    if command == "autoscan":
+        # 自動盤點（實驗中，Q25–Q27）：只在本機統計，不上傳、不呼叫模型、不讀金鑰檔；不套用任何設定
+        import autoscan
+        return autoscan.main(rest)
     if command == "profile":
         import profile_new
         return profile_new.main(rest)
