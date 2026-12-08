@@ -1333,6 +1333,133 @@ def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], 
     return out
 
 
+_GITHUB_SLUG_RE = re.compile(
+    r"(?:https?://github\.com/|ssh://git@github\.com/|git@github\.com:)([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+?)(?:\.git)?/?$"
+)
+
+
+def _github_slug_from_url(url: str) -> str | None:
+    m = _GITHUB_SLUG_RE.match(str(url or "").strip())
+    return m.group(1) if m else None
+
+
+def _hooks_path_matches(repo: Path, cur_hp: str) -> bool:
+    """比對 core.hooksPath（支援 .githooks、./.githooks、.githooks/ 與等價絕對路徑）是否指向 repo/.githooks。"""
+    raw = str(cur_hp or "").strip()
+    if not raw:
+        return False
+    expected = (repo / ".githooks").resolve()
+    cand = Path(raw)
+    resolved = cand.resolve() if cand.is_absolute() else (repo / cand).resolve()
+    return os.path.normcase(str(resolved)) == os.path.normcase(str(expected))
+
+
+def check_repo_git_security(
+    repo: Path,
+    *,
+    run=subprocess.run,
+    check_remote: bool = True,
+    is_dev: bool | None = None,
+) -> list[dict]:
+    """F-03 / PC-HIST-026：檢查開發模式下本機 `.githooks` 之 `core.hooksPath` 啟用狀態與遠端 GitHub `main` 分支保護。"""
+    out: list[dict] = []
+    if not (repo / ".git").exists():
+        return out
+
+    dev_mode = True if is_dev is None else bool(is_dev)
+    githooks_dir = repo / ".githooks"
+    if githooks_dir.is_dir():
+        hooks_cnt = sum(1 for p in githooks_dir.iterdir() if p.is_file())
+        try:
+            r = run(
+                ["git", "-C", str(repo), "config", "--get", "core.hooksPath"],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+            )
+            cur_hp = (r.stdout or "").strip()
+        except (OSError, subprocess.SubprocessError) as exc:
+            out.append(row("安全護欄", "", "本機 git core.hooksPath", UNKNOWN, f"查詢失敗：{exc}"))
+            cur_hp = None
+        if cur_hp is not None:
+            if _hooks_path_matches(repo, cur_hp):
+                out.append(row("安全護欄", "", "本機 git core.hooksPath", OK, f"{cur_hp}（已啟用 {hooks_cnt} 支本機安全鉤子）"))
+            elif not dev_mode:
+                out.append(row(
+                    "安全護欄", "", "本機 git core.hooksPath", OK,
+                    "標準安裝不設 git hook，已跳過（僅開發模式需啟用 .githooks）",
+                ))
+            else:
+                cur_lbl = cur_hp or "（空值，未啟用）"
+                out.append(row(
+                    "安全護欄", "", "本機 git core.hooksPath", FAIL,
+                    f"目前為 {cur_lbl}，.githooks/ 內 {hooks_cnt} 支金鑰／隱私／考卷鎖鉤子未生效；"
+                    "確認後執行 git config core.hooksPath .githooks 或 uv run engine/scripts/doctor.py --fix-git-hooks",
+                ))
+
+    if not check_remote:
+        return out
+
+    slug: str | None = None
+    try:
+        r_url = run(
+            ["git", "-C", str(repo), "remote", "get-url", "origin"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+        )
+        if r_url.returncode == 0:
+            slug = _github_slug_from_url(r_url.stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        slug = None
+    if not slug:
+        return out
+
+    try:
+        r_bp = run(
+            ["gh", "api", f"repos/{slug}/branches/main/protection"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        out.append(row("安全護欄", "GitHub", "遠端 main 分支保護", OK, f"{slug}（離線或無 gh CLI，已跳過）"))
+        return out
+
+    combined = f"{r_bp.stdout or ''}\n{r_bp.stderr or ''}"
+    if r_bp.returncode == 0:
+        try:
+            bp = json.loads(r_bp.stdout or "{}")
+            ctxs = ((bp.get("required_status_checks") or {}).get("contexts") or []) if isinstance(bp, dict) else []
+            enf = bool((bp.get("enforce_admins") or {}).get("enabled")) if isinstance(bp, dict) else False
+            out.append(row(
+                "安全護欄", "GitHub", "遠端 main 分支保護", OK,
+                f"{slug} main 已受保護（required checks={len(ctxs)} 項、enforce_admins={enf}）",
+            ))
+        except ValueError:
+            out.append(row("安全護欄", "GitHub", "遠端 main 分支保護", OK, f"{slug} main 已受保護"))
+    elif "branch not protected" in combined.lower():
+        out.append(row(
+            "安全護欄", "GitHub", "遠端 main 分支保護", WARN,
+            f"{slug} main 未啟用分支保護（GitHub API 回 404 / Branch not protected）；請確認後以 gh api 開啟保護與 required checks",
+        ))
+    else:
+        out.append(row("安全護欄", "GitHub", "遠端 main 分支保護", OK, f"{slug}（離線／未登入或權限限制，已跳過）"))
+    return out
+
+
+def fix_git_hooks_path(repo: Path, *, run=subprocess.run, state: Path | None = None) -> tuple[bool, str]:
+    """顯式修復開發模式本機 repo 的 core.hooksPath 為 `.githooks`（僅於使用者下 --fix-git-hooks 時執行）。"""
+    if state is not None and not edition.is_dev(state=state, repo=repo):
+        return False, (
+            "目前為標準安裝（standard），為避免覆寫或誤切為開發模式，拒絕自動設定 core.hooksPath；"
+            "若確為開發機，請先執行 uv run engine/scripts/edition.py --set dev 後再重跑 --fix-git-hooks"
+        )
+    if not (repo / ".git").exists() or not (repo / ".githooks").is_dir():
+        return False, f"{repo} 缺少 .git 或 .githooks 目錄"
+    r = run(
+        ["git", "-C", str(repo), "config", "core.hooksPath", ".githooks"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5, check=False,
+    )
+    if r.returncode != 0:
+        return False, (r.stderr or r.stdout or f"exit {r.returncode}").strip()
+    return True, f"{repo} 已設定 core.hooksPath = .githooks"
+
+
 def check_anti_rot_health(env: sync.Env, agents: list[str]) -> list[dict]:
     """Anti-Rot Harness v1 健康檢查：三家防壓縮失真 Hook 接線與盲審壓縮復原 0-byte 隔離金絲雀。"""
     import anti_rot as anti_rot_mod
@@ -1374,6 +1501,30 @@ def check_anti_rot_health(env: sync.Env, agents: list[str]) -> list[dict]:
     iso_ok = (c_scratch == "" and c_env_blind == "")
     out.append(row("防壓縮失真", "", "壓縮復原盲審 0-byte 金絲雀", OK if iso_ok else FAIL,
                    "scratch / OMNIKIT_BLIND=1 於 compact 皆為 0 bytes" if iso_ok else "偵測到盲審目錄壓縮復原外洩"))
+
+    import inspect
+
+    stop_src = ""
+    try:
+        stop_src = inspect.getsource(anti_rot_mod.evaluate_stop_guards)
+    except OSError:
+        stop_src = ""
+    tax04_fn = getattr(anti_rot_mod, "run_tax04_claim_audit", None)
+    tax04_wired = callable(tax04_fn) and ("run_tax04_claim_audit" in stop_src)
+    tax04_probe_ok = False
+    if tax04_wired:
+        try:
+            probe_res = tax04_fn("【完成待收尾】已通過。")
+            tax04_probe_ok = isinstance(probe_res, dict) and bool(probe_res.get("done_triggered"))
+        except Exception:  # noqa: BLE001
+            tax04_probe_ok = False
+    out.append(row(
+        "防壓縮失真", "", "TAX-04 宣稱／完工聯防（done_check＋claim_check）",
+        OK if (tax04_wired and tax04_probe_ok) else WARN,
+        "anti_rot.evaluate_stop_guards 已接線 run_tax04_claim_audit 並通過唯讀金絲雀"
+        if (tax04_wired and tax04_probe_ok)
+        else "TAX-04 尚未完整接進 Stop 入口或金絲雀未通過",
+    ))
     return out
 
 
@@ -1808,7 +1959,14 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_t3_settlement_guard(env.home, environ=environ)
     rows += check_t3_privacy(env.home)
     rows += check_hook_e2e_and_python(env, sync.ROOT)
-    rows += check_repo_invariants(sync.resolve_real_repo(env.repo, env.state))
+    real_repo = sync.resolve_real_repo(env.repo, env.state)
+    rows += check_repo_invariants(real_repo)
+    rows += check_repo_git_security(
+        real_repo,
+        run=run,
+        check_remote=(env.home == homes.HOME),
+        is_dev=edition.is_dev(state=env.state, repo=real_repo),
+    )
     rows += check_startup_token_audit(env, agents, claude_dirs, codex_dirs, environ)
     rows += check_tripwire_stats(env.state)
     rows += check_hook_errors(env.state)
@@ -2203,6 +2361,55 @@ def selftest() -> int:
               and "harness_hooks=1" in he_rows[0]["detail"] and "claim_check=1" in he_rows[0]["detail"]
               and "JSONDecodeError" in he_rows[0]["detail"])
 
+        # F-03 / PC-HIST-026：core.hooksPath 未設 FAIL → 設 .githooks 後 OK；分支保護 404 WARN / 200 OK / 離線跳過 OK
+        git_r = base / "git-sec-repo"
+        (git_r / ".git").mkdir(parents=True)
+        (git_r / ".githooks").mkdir(parents=True)
+        (git_r / ".githooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+        hp_val = [""]
+        bp_mode = ["404"]
+
+        def fake_git_run(cmd, **_kw):
+            class _R:
+                def __init__(self, rc, out="", err=""):
+                    self.returncode, self.stdout, self.stderr = rc, out, err
+            if cmd[:1] == ["git"] and "core.hooksPath" in cmd:
+                if "--get" in cmd:
+                    return _R(0 if hp_val[0] else 1, hp_val[0] + ("\n" if hp_val[0] else ""))
+                hp_val[0] = cmd[-1]
+                return _R(0)
+            if cmd[:1] == ["git"] and "get-url" in cmd:
+                return _R(0, "https://github.com/example/OmniKit.git\n")
+            if cmd[:1] == ["gh"]:
+                if bp_mode[0] == "404":
+                    return _R(1, '{"message":"Branch not protected","status":"404"}', "gh: Branch not protected (HTTP 404)")
+                if bp_mode[0] == "200":
+                    return _R(0, json.dumps({"enforce_admins": {"enabled": True}, "required_status_checks": {"contexts": ["名冊", "金鑰外洩"]}}))
+                raise OSError("gh not found")
+            return _R(0)
+
+        sec_bad = check_repo_git_security(git_r, run=fake_git_run, check_remote=True, is_dev=True)
+        sec_std = check_repo_git_security(git_r, run=fake_git_run, check_remote=False, is_dev=False)
+        std_state = base / "std-edition-state"
+        std_state.mkdir(parents=True, exist_ok=True)
+        std_fix_ok, _ = fix_git_hooks_path(git_r, run=fake_git_run, state=std_state)
+        hp_val[0] = "./.githooks"
+        sec_dot = check_repo_git_security(git_r, run=fake_git_run, check_remote=False, is_dev=True)
+        hp_val[0] = str((git_r / ".githooks").resolve())
+        sec_abs = check_repo_git_security(git_r, run=fake_git_run, check_remote=False, is_dev=True)
+        hp_val[0] = ""
+        fix_ok, _ = fix_git_hooks_path(git_r, run=fake_git_run)
+        bp_mode[0] = "200"
+        sec_ok = check_repo_git_security(git_r, run=fake_git_run, check_remote=True, is_dev=True)
+        bp_mode[0] = "offline"
+        sec_off = check_repo_git_security(git_r, run=fake_git_run, check_remote=True, is_dev=True)
+        check("F-03 本機 core.hooksPath 與遠端分支保護：標準安裝跳過不紅、等價路徑 OK、開發未設 FAIL、修復與保護 OK、離線跳過 OK",
+              sec_std[0]["status"] == OK and not std_fix_ok
+              and sec_dot[0]["status"] == OK and sec_abs[0]["status"] == OK
+              and sec_bad[0]["status"] == FAIL and sec_bad[1]["status"] == WARN
+              and fix_ok and sec_ok[0]["status"] == OK and sec_ok[1]["status"] == OK
+              and sec_off[1]["status"] == OK and "跳過" in sec_off[1]["detail"])
+
     failed = [n for n, ok in checks if not ok]
     for name, ok in checks:
         print(f"{'✓' if ok else '✗'} {name}")
@@ -2218,12 +2425,18 @@ def main() -> int:
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--prune-empty-skill-dirs", action="store_true",
                         help="清掉 engine/skills 底下沒有任何檔案的殘留空資料夾（只用 os.rmdir，不刪任何檔案）")
+    parser.add_argument("--fix-git-hooks", action="store_true",
+                        help="將本機 OmniKit repo 的 git config core.hooksPath 設為 .githooks")
     args = parser.parse_args()
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
     if args.selftest:
         return selftest()
     env = sync.real_env()
+    if args.fix_git_hooks:
+        ok_f, msg_f = fix_git_hooks_path(sync.resolve_real_repo(env.repo, env.state), state=env.state)
+        print(msg_f)
+        return 0 if ok_f else 1
     if args.prune_empty_skill_dirs:
         roots: list[Path] = []
         for cand in (env.target_root() / "engine" / "skills", sync.resolve_real_repo(env.repo, env.state) / "engine" / "skills"):
