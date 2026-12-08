@@ -1327,14 +1327,10 @@ def _codex_hook_hash(ev_label: str, group: dict, handler: dict) -> str:
 def _codex_state_for_handler(
     hook_state: dict, toml_p: Path, ev_label: str, gi: int, hi: int
 ) -> dict | None:
-    """從 [hooks.state] 精準找出對應此 config.toml 絕對路徑、事件、群組與 handler 索引的狀態表（不接受短 ID config.toml:...）。"""
-    def _norm_src(s: str) -> str:
-        t = s.strip().replace("\\", "/")
-        return t.lower() if os.name == "nt" else t
-
-    accepted = {_norm_src(str(toml_p))}
+    """從 [hooks.state] 精準比對 Codex 0.174.0 完整字串 key（區分大小寫與路徑分隔符，拒收別名與短 ID）。"""
+    accepted = {str(toml_p)}
     try:
-        accepted.add(_norm_src(str(toml_p.resolve())))
+        accepted.add(str(toml_p.resolve()))
     except OSError:
         pass
     suffix = f":{ev_label}:{gi}:{hi}"
@@ -1345,7 +1341,7 @@ def _codex_state_for_handler(
         if not ks.endswith(suffix):
             continue
         src = ks[: -len(suffix)]
-        if _norm_src(src) in accepted:
+        if src in accepted:
             return val
     return None
 

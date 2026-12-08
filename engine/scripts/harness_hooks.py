@@ -2287,7 +2287,7 @@ def _clear_stop_guard(sid: str, env=None) -> None:
         _write_stop_gates_unlocked(f, {})
 
 
-def _clear_stop_gate(sid: str, gate: str, env=None) -> None:
+def _clear_stop_gate(sid: str, gate: str, env=None, *, expected_gen: int | None = None) -> None:
     if not sid:
         return
     f = _stop_guard_file(sid, env)
@@ -2296,6 +2296,8 @@ def _clear_stop_gate(sid: str, gate: str, env=None) -> None:
     with _stop_guard_lock(f):
         gates = _read_stop_gates_unlocked(f)
         entry = gates.get(gate)
+        if expected_gen is not None and _gate_gen(entry) != expected_gen:
+            return
         if isinstance(entry, dict) and entry.get("blocked"):
             gates[gate] = {"blocked": False, "gen": _gate_gen(entry) + 1, "ts": time.time()}
             _write_stop_gates_unlocked(f, gates)
@@ -2584,7 +2586,7 @@ def handle(data: dict, runner=None, env=None):
                     reason_msg = f"OmniKit 護欄：這段對話改過的 Python 檔還有 ruff 錯誤，修好再收尾（只擋這一次）：\n{text}"
                     return {"decision": "continue" if agy else "block", "reason": reason_msg}
             else:
-                _clear_stop_gate(sid, "ruff", env)
+                _clear_stop_gate(sid, "ruff", env, expected_gen=ruff_gen if use_once_guard else None)
 
         # TAX-06 / PC-HIST-025：Stop 輸出金鑰遮罩檢查（絕不因前一道 ruff 曾觸發而被跳過）
         reply_for_sec = raw_data.get("last_assistant_message") if isinstance(raw_data.get("last_assistant_message"), str) else None

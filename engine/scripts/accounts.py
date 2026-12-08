@@ -1078,6 +1078,8 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
                                     return False, f"T3 裡預設 {drv_label} 實例 {prov_id} 不存在"
                                 if t3_map[prov_id].get("enabled", True) is False:
                                     return False, f"T3 裡預設 {drv_label} 實例已停用"
+                            elif not drv_t3:
+                                return False, f"T3 裡沒有任何 {drv_label} 實例"
                     if (
                         drv_t3
                         and drv not in drv_t3

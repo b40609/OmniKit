@@ -1240,3 +1240,121 @@ def test_r2_6_t3_skill_dir_deduplicates_duplicate_alias_entries(tmp_path: Path):
         if r["agent"] == "Antigravity" and r["item"] == "真實開局常駐總量"
     )
     assert "開場 Skills 1 個" in detail, f"同目錄實體別名遭重複計數：{detail}"
+
+
+# ---------------------------------------------------------------------------
+# R3 末輪審查 3 項 P1 邊界專屬回歸測試（Sol high R3 審查報告 2026-12-08）
+# ---------------------------------------------------------------------------
+
+
+def test_r3_1_codex_state_key_is_case_sensitive(tmp_path: Path):
+    """R3 #1：Codex 0.174.0 狀態表鍵區分大小寫，CONFIG.TOML 拼法與錯誤分隔符必須拒收。"""
+    xdir = tmp_path / ".codex-case"
+    xdir.mkdir()
+    cfg = xdir / "config.toml"
+    source = (
+        '[features]\nhooks = true\n\n'
+        '[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = "python t3_watch.py"\n\n'
+        '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "python session_nudge.py"\n'
+    )
+    h_ss = doctor._codex_hook_hash("session_start", {}, {"type": "command", "command": "python t3_watch.py"})
+    h_st = doctor._codex_hook_hash("stop", {}, {"type": "command", "command": "python session_nudge.py"})
+    bad_ss = json.dumps(f"{cfg}:session_start:0:0".replace("config.toml:", "CONFIG.TOML:"))
+    bad_st = json.dumps(f"{cfg}:stop:0:0".replace("config.toml:", "CONFIG.TOML:"))
+    cfg.write_text(
+        source
+        + f'\n[hooks.state.{bad_ss}]\ntrusted_hash = "{h_ss}"\n'
+        + f'[hooks.state.{bad_st}]\ntrusted_hash = "{h_st}"\n',
+        encoding="utf-8",
+    )
+    assert doctor._codex_toml_hooks_wired(xdir)[0] is False
+
+    good_ss = json.dumps(f"{cfg}:session_start:0:0")
+    good_st = json.dumps(f"{cfg}:stop:0:0")
+    cfg.write_text(
+        source
+        + f'\n[hooks.state.{good_ss}]\ntrusted_hash = "{h_ss}"\n'
+        + f'[hooks.state.{good_st}]\ntrusted_hash = "{h_st}"\n',
+        encoding="utf-8",
+    )
+    assert doctor._codex_toml_hooks_wired(xdir)[0] is True
+
+
+def test_r3_2_earlier_clean_stop_cannot_clear_newer_ruff_block(tmp_path: Path):
+    """R3 #2：較早進場取得乾淨 Ruff 結果的 Stop 不可清掉較新的攔截紀錄，後續重試必放行。"""
+    project = tmp_path / "project"
+    project.mkdir()
+    sample = project / "sample.py"
+    sample.write_text("value = 1\n", encoding="utf-8")
+    env = {"OMNIKIT_STATE_DIR": str(tmp_path / "state"), "OMNIKIT_TRIPWIRE_LOG": "0"}
+    hh.remember_edit("r3-stop-race", str(sample), env)
+    event = {"hookEventName": "Stop", "sessionId": "r3-stop-race", "cwd": str(project)}
+    entered, release = threading.Event(), threading.Event()
+
+    def _slow_clean(_cmd: list[str]) -> tuple[int, str]:
+        entered.set()
+        assert release.wait(10)
+        return 0, ""
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        earlier = pool.submit(hh.handle, event, _slow_clean, env)
+        try:
+            assert entered.wait(10)
+            sample.write_text("import os\n", encoding="utf-8")
+            first = hh.handle(event, _bad_ruff_runner, env)
+        finally:
+            release.set()
+        clean = earlier.result(timeout=10)
+
+    retry = hh.handle(event, _bad_ruff_runner, env)
+    decisions = [(row or {}).get("decision") for row in (clean, first, retry)]
+    assert decisions == [None, "continue", None], f"舊乾淨結果不應清掉新攔截：{decisions}"
+
+
+def test_r3_3_driver_only_claude_default_with_no_claude_instances_never_routes_native(tmp_path: Path):
+    """R3 #3：T3 登錄表已無任何 Claude 實例、但 defaultModelSelection 仍留 provider=claudeAgent 時，doctor 報 FAIL 且 dispatch 絕不回 native。"""
+    home = tmp_path / "home"
+    t3 = home / ".t3" / "userdata"
+    t3.mkdir(parents=True)
+    state = home / ".omnikit"
+    (state / "dispatch").mkdir(parents=True)
+    profile = state / "profiles" / "test-r3-3"
+    profile.mkdir(parents=True)
+    (profile / "AGENTS.md").write_text("# Test profile\n", encoding="utf-8")
+    (profile / "dispatch.md").write_text(
+        "```yaml\n"
+        "visibility: visible\n"
+        "instances:\n"
+        "  cl_primary: {driver: claudeAgent, classes: [claude-opus, claude-sonnet], owner: self, tos_ack: '2026-12-01'}\n"
+        "  codex_main: {driver: codex, classes: [codex-sol, codex-astra], owner: self, tos_ack: '2026-12-01'}\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    (state / "profile.json").write_text(json.dumps({"profile": "test-r3-3"}), encoding="utf-8")
+    doc = {
+        "providerInstances": {
+            "codex_main": {"driver": "codex", "enabled": True},
+        },
+        "defaultModelSelection": {
+            "provider": "claudeAgent",
+            "model": "claude-opus-5-5",
+            "options": {"effort": "high"},
+        },
+    }
+    (t3 / "settings.json").write_text(json.dumps(doc), encoding="utf-8")
+    assert doctor.check_t3_model_selections(doc)[0]["status"] == doctor.FAIL
+
+    env_map = {
+        **os.environ,
+        "T3CODE_HOME": str(t3.parent),
+        "OMNIKIT_STATE_DIR": str(state),
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "PYTHONUTF8": "1",
+    }
+    res = subprocess.run(
+        [sys.executable, str(SCRIPTS / "dispatch.py"), "brief", "--task", "verify", "--author-class", "gemini-pro", "--json"],
+        capture_output=True, text=True, encoding="utf-8", check=True, env=env_map, cwd=str(ROOT),
+    )
+    route = (json.loads(res.stdout).get("primary") or {}).get("instance")
+    assert route == "codex_main" and route != "native"
