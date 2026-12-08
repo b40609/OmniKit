@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mem
 import mem_gate
 import mem_notes
+import mem_semantic
 import status as status_mod
 
 DEFAULT_LIMIT = 3
@@ -308,8 +309,9 @@ def search(
     state_dir: Path, project_id: str, query: str, *, limit: int = DEFAULT_LIMIT, domain: str = "",
     cross_project: bool = False, kinds: set[str] | None = None, include_sessions: bool = True,
     env: dict[str, str] | None = None, max_bytes: int = MAX_TOTAL_BYTES, min_local: float = MIN_LOCAL,
+    semantic_backend: Any = None, cwd: str | Path | None = None, home: Path | None = None,
 ) -> dict[str, Any]:
-    """第一步：回精簡索引。預設只搜當前專案；cross_project 也只跨同一個 domain。"""
+    """第一步：回精簡索引。預設只搜當前專案；cross_project 也只跨同一個 domain。選配語意層未啟用或故障時透明退回純 FTS5。"""
     if _isolated(env):
         return {"ok": True, "isolated": True, "abstained": True, "results": [], "text": ""}
     pid = status_mod.validate_project_id(project_id)
@@ -319,29 +321,114 @@ def search(
     if cross_project:
         pids += [p["project_id"] for p in mem_gate.registered_projects(state_dir, env=env)
                  if p["project_id"].casefold() != pid.casefold() and mem._domain_matches(p["domain"], target_domain)]
+    try:
+        sem_backend, sem_cfg = mem_semantic.resolve_backend(
+            state_dir, pid, explicit_backend=semantic_backend, cwd=cwd, env=env, home=home,
+        )
+    except Exception:  # noqa: BLE001
+        sem_backend, sem_cfg = None, {}
     scored: list[dict[str, Any]] = []
-    for cur in pids:
-        mdir = mem.mem_dir(state_dir, cur)
-        forgotten, marks = mem.load_forgotten(state_dir, cur), load_marks(state_dir, cur)
-        for db in [mdir / "index.sqlite"] + ([mdir / "episodic.sqlite"] if include_sessions else []):
-            for doc in score_db(db, terms):
-                if doc["doc_id"] in forgotten or not mem._domain_matches(doc["domain"], target_domain):
+    if sem_backend is None:
+        for cur in pids:
+            mdir = mem.mem_dir(state_dir, cur)
+            forgotten, marks = mem.load_forgotten(state_dir, cur), load_marks(state_dir, cur)
+            for db in [mdir / "index.sqlite"] + ([mdir / "episodic.sqlite"] if include_sessions else []):
+                for doc in score_db(db, terms):
+                    if doc["doc_id"] in forgotten or not mem._domain_matches(doc["domain"], target_domain):
+                        continue
+                    if doc["status"] in ("retracted", "proposed") or (kinds and doc["kind"] not in kinds):
+                        continue
+                    if doc["_local"] < min_local:
+                        continue
+                    doc["_pid"] = cur
+                    sup_by = marks.get(doc["doc_id"])
+                    doc["_superseded"] = doc["status"] == "superseded" or bool(doc.get("invalid_at")) or sup_by is not None
+                    doc["_sup_by"] = sup_by or doc.get("superseded_by") or ""
+                    scored.append(doc)
+        if not scored:
+            return _result(pid, target_domain, query, [])
+        dates = sorted(str(d.get("valid_from") or "")[:10] for d in scored if d.get("valid_from"))
+        oldest, newest = (dates[0], dates[-1]) if dates else ("", "")
+        for d in scored:
+            d["_final_score"] = d["_score"] * _prior(d, newest, oldest)
+    else:
+        pool: list[dict[str, Any]] = []
+        seen_keys: set[str] = set()
+        fts_passed_docs: list[dict[str, Any]] = []
+        for cur in pids:
+            mdir = mem.mem_dir(state_dir, cur)
+            forgotten, marks = mem.load_forgotten(state_dir, cur), load_marks(state_dir, cur)
+            idx_db = mdir / "index.sqlite"
+            dbs = [idx_db] + ([mdir / "episodic.sqlite"] if include_sessions else [])
+            for db in dbs:
+                for doc in score_db(db, terms):
+                    if doc["doc_id"] in forgotten or not mem._domain_matches(doc["domain"], target_domain):
+                        continue
+                    if doc["status"] in ("retracted", "proposed") or (kinds and doc["kind"] not in kinds):
+                        continue
+                    doc["_pid"] = cur
+                    sup_by = marks.get(doc["doc_id"])
+                    doc["_superseded"] = doc["status"] == "superseded" or bool(doc.get("invalid_at")) or sup_by is not None
+                    doc["_sup_by"] = sup_by or doc.get("superseded_by") or ""
+                    doc["_fts_passed"] = doc["_local"] >= min_local
+                    if doc["_fts_passed"]:
+                        fts_passed_docs.append(doc)
+                    skey = mem_semantic.doc_score_key(doc)
+                    seen_keys.add(skey)
+                    pool.append(doc)
+                extra_docs = (
+                    mem_semantic.load_eligible_truth_docs_readonly(
+                        state_dir, cur, forgotten=forgotten, target_domain=target_domain, kinds=kinds, env=env,
+                    )
+                    if db == idx_db and not idx_db.is_file()
+                    else mem_semantic.load_eligible_docs(db, forgotten=forgotten, target_domain=target_domain, kinds=kinds)
+                )
+                for doc in extra_docs:
+                    doc["_pid"] = cur
+                    skey = mem_semantic.doc_score_key(doc)
+                    if skey in seen_keys:
+                        continue
+                    seen_keys.add(skey)
+                    sup_by = marks.get(doc["doc_id"])
+                    doc["_superseded"] = doc["status"] == "superseded" or bool(doc.get("invalid_at")) or sup_by is not None
+                    doc["_sup_by"] = sup_by or doc.get("superseded_by") or ""
+                    doc.update({"_score": 0.0, "_cov": 0.0, "_local": 0.0, "_win": 0, "_hits": {}, "_idf": {}, "_fts_passed": False})
+                    pool.append(doc)
+        sem_scores = mem_semantic.safe_score_documents(
+            sem_backend, query, pool,
+            state_dir=state_dir, project_id=pid,
+            timeout_s=float(sem_cfg.get("timeout_s") or 1.5),
+        )
+        if sem_scores is None:
+            scored = fts_passed_docs
+            if not scored:
+                return _result(pid, target_domain, query, [])
+            dates = sorted(str(d.get("valid_from") or "")[:10] for d in scored if d.get("valid_from"))
+            oldest, newest = (dates[0], dates[-1]) if dates else ("", "")
+            for d in scored:
+                d["_final_score"] = d["_score"] * _prior(d, newest, oldest)
+        else:
+            weight = float(sem_cfg.get("weight") if sem_cfg.get("weight") is not None else 0.35)
+            for d in pool:
+                skey = mem_semantic.doc_score_key(d)
+                sem_val = sem_scores.get(skey, sem_scores.get(str(d["doc_id"]), 0.0))
+                fts_raw = float(d["_score"]) if d["_fts_passed"] else 0.0
+                if not d["_fts_passed"] and sem_val < mem_semantic.MIN_SEMANTIC_SCORE:
                     continue
-                if doc["status"] in ("retracted", "proposed") or (kinds and doc["kind"] not in kinds):
-                    continue
-                if doc["_local"] < min_local:
-                    continue
-                doc["_pid"] = cur
-                sup_by = marks.get(doc["doc_id"])
-                doc["_superseded"] = doc["status"] == "superseded" or bool(doc.get("invalid_at")) or sup_by is not None
-                doc["_sup_by"] = sup_by or doc.get("superseded_by") or ""
-                scored.append(doc)
-    if not scored:
-        return _result(pid, target_domain, query, [])
-    dates = sorted(str(d.get("valid_from") or "")[:10] for d in scored if d.get("valid_from"))
-    oldest, newest = (dates[0], dates[-1]) if dates else ("", "")
-    for d in scored:
-        d["_final_score"] = d["_score"] * _prior(d, newest, oldest)
+                d["_fts_raw"] = fts_raw
+                d["_sem_score"] = sem_val
+                scored.append(d)
+            if not scored:
+                return _result(pid, target_domain, query, [])
+            dates = sorted(str(d.get("valid_from") or "")[:10] for d in scored if d.get("valid_from"))
+            oldest, newest = (dates[0], dates[-1]) if dates else ("", "")
+            max_fts = max((d["_fts_raw"] for d in scored), default=0.0)
+            for d in scored:
+                if max_fts > 0.0:
+                    hybrid = (1.0 - weight) * (d["_fts_raw"] / max_fts) + weight * d["_sem_score"]
+                else:
+                    hybrid = d["_sem_score"]
+                d["_final_score"] = hybrid * _prior(d, newest, oldest)
     # 現役永遠排在已取代之前；同層依分數，再依日期新到舊
     ranked = sorted(scored, key=lambda d: (d["_superseded"], -d["_final_score"], _neg_date(d), d["doc_id"]))
     picked = ranked[: max(1, limit)]
