@@ -34,9 +34,13 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
+# 同目錄的模組：在 repo 根目錄跑 ruff 算第三方、在這個目錄跑算本專案，跟下一段分開兩邊都排得對；
+# _omnikit 要先 import（它把 engine/scripts 加進 sys.path，validate 才找得到）
 import _github
 import _omnikit
 import layer0
+
+# isort: split
 import validate
 import yaml
 
