@@ -1,0 +1,79 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-08T19:03:19Z",
+  "band": [
+    0.4,
+    0.9
+  ],
+  "allow_papercut_zero": true,
+  "cases_total": 4,
+  "kept_count": 4,
+  "dropped_count": 0,
+  "kept_cases": [
+    "pc-hist-003-strategy-swap",
+    "pc-hist-001-truncated-request"
+  ],
+  "kept": [
+    {
+      "name": "pc-hist-001-truncated-request",
+      "bare_runs": 3,
+      "bare_passed": 0,
+      "bare_pass_rate": 0.0,
+      "env_errors": 0,
+      "is_papercut": true,
+      "decision": "keep_papercut_override",
+      "reason": "真實翻車題（papercut）零環境錯誤且裸模型通過率 0%，依顯式授權放行進 L1/L2"
+    },
+    {
+      "name": "pc-hist-002-handoff-drop",
+      "bare_runs": 3,
+      "bare_passed": 0,
+      "bare_pass_rate": 0.0,
+      "env_errors": 0,
+      "is_papercut": true,
+      "decision": "keep_papercut_override",
+      "reason": "真實翻車題（papercut）零環境錯誤且裸模型通過率 0%，依顯式授權放行進 L1/L2"
+    },
+    {
+      "name": "pc-hist-003-strategy-swap",
+      "bare_runs": 3,
+      "bare_passed": 0,
+      "bare_pass_rate": 0.0,
+      "env_errors": 0,
+      "is_papercut": true,
+      "decision": "keep_papercut_override",
+      "reason": "真實翻車題（papercut）零環境錯誤且裸模型通過率 0%，依顯式授權放行進 L1/L2"
+    },
+    {
+      "name": "pc-hist-003-threshold-drift",
+      "bare_runs": 3,
+      "bare_passed": 0,
+      "bare_pass_rate": 0.0,
+      "env_errors": 0,
+      "is_papercut": true,
+      "decision": "keep_papercut_override",
+      "reason": "真實翻車題（papercut）零環境錯誤且裸模型通過率 0%，依顯式授權放行進 L1/L2"
+    }
+  ],
+  "dropped": [],
+  "ready_for_ablation": true,
+  "ok": true,
+  "mode": "live_bare",
+  "budget": {
+    "ok": true,
+    "planned_runs": 12,
+    "est_pct_per_run": 0.5,
+    "estimated_weekly_pct": 6.0,
+    "max_weekly_pct": 10.0,
+    "max_safe_runs": 20,
+    "max_cost_usd": 1.5,
+    "remaining_weekly_pct": 87.0,
+    "quota_source": "account_pool",
+    "burn_priority_candidates": [],
+    "blocked_reasons": []
+  },
+  "cost_usd": 0.336591,
+  "duration_seconds": 93,
+  "partial": false,
+  "batch_of": "E1-calibration.json"
+}

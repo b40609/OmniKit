@@ -260,6 +260,16 @@ def check_quota_budget(
 
 # ---------- 裸模型校準閘（40%–90% 鑑別帶） ----------
 
+# 受測者自己回報工具被權限擋下（2026-12-09 實測：eval 子行程是 don't ask 模式，讀 cwd 以外的路徑會被拒，
+# 受測者照實說「權限被拒」後被評審判 FAIL，評審說明裡沒有環境字樣，校準閘把它當成「過難」放行或淘汰）
+PERMISSION_DENIED_MARKERS = (
+    "don't ask mode",
+    "don't ask 模式",
+    "權限被拒",
+    "permission was denied",
+)
+
+
 def _run_has_env_error(run_obj: dict[str, Any]) -> bool:
     err = run_obj.get("error")
     if isinstance(err, str) and err.strip():
@@ -271,6 +281,9 @@ def _run_has_env_error(run_obj: dict[str, Any]) -> bool:
             continue
         expl = str(g.get("explanation") or "").lower()
         if any(m in expl for m in ENV_ERROR_MARKERS):
+            return True
+        evidence = str(g.get("evidence") or "").lower()
+        if any(m in evidence for m in PERMISSION_DENIED_MARKERS):
             return True
     return False
 
@@ -515,6 +528,7 @@ def run_calibration(
     instance: str | None = None,
     quota_snapshot: dict[str, Any] | None = None,
     allow_papercut_zero: bool = False,
+    allow_tools: list[str] | None = None,
     dry_run: bool = False,
     runner=None,
 ) -> dict[str, Any]:
@@ -569,6 +583,7 @@ def run_calibration(
             max_cost_usd=max_cost_usd,
             eval_dir=eval_dir,
             json_out=out_json,
+            allow_tools=allow_tools,
         )
         if dry_run:
             return {
@@ -705,6 +720,7 @@ def run_ablation(
     instance: str | None = None,
     quota_snapshot: dict[str, Any] | None = None,
     allow_uncalibrated: bool = False,
+    allow_tools: list[str] | None = None,
     dry_run: bool = False,
     runner=None,
 ) -> dict[str, Any]:
@@ -778,6 +794,7 @@ def run_ablation(
             case_glob=case_glob,
             eval_dir=eval_dir,
             json_out=out_json,
+            allow_tools=allow_tools,
         )
         if dry_run:
             return {
@@ -864,6 +881,24 @@ def selftest() -> int:
     check(
         "校準閘（--allow-papercut-zero）：仍淘汰環境錯誤與過易題，放行零環境錯誤真實翻車題",
         set(cal_pc["kept_cases"]) == {"good-discriminating", "pc-deadbeef-verify"},
+    )
+    denied_run = {"passed": False, "error": None, "graders": [
+        {"explanation": "judge votes: FAIL FAIL FAIL", "evidence": "我想重讀原檔，但 Read 被拒絕了（目前是 don't ask 模式）"}]}
+    cal_denied = evaluate_calibration_report(
+        {"cases": [{"name": "pc-denied", "tags": ["papercut"], "arms": {"without": [denied_run, denied_run, denied_run]}}]},
+        allow_papercut_zero=True,
+    )
+    check(
+        "校準閘：受測者回報工具被權限擋下（don't ask 模式）算環境錯誤，不當成過難題放行",
+        cal_denied["kept_cases"] == [] and cal_denied["dropped"][0]["decision"] == "drop_env_error",
+    )
+    cmd_allow = build_claude_eval_cmd(
+        claude_bin="claude", target_dir=Path("suite"), ablation="none", runs=1,
+        allow_tools=["Read(//c/fx/**)", "Grep(//c/fx/**)"],
+    )
+    check(
+        "--allow-tools 原樣轉給 claude plugin eval（路徑授權不被 Windows shell 過濾吃掉）",
+        cmd_allow[cmd_allow.index("--allow-tools") + 1:cmd_allow.index("--allow-tools") + 3] == ["Read(//c/fx/**)", "Grep(//c/fx/**)"],
     )
 
     # 3. 單批額度停損閘（<= 10% 週額度硬上限）
@@ -973,6 +1008,8 @@ def main(argv: list[str] | None = None) -> int:
     p_cal.add_argument("--max-cost-usd", type=float, default=0.30)
     p_cal.add_argument("--instance", default=None)
     p_cal.add_argument("--allow-papercut-zero", action="store_true")
+    p_cal.add_argument("--allow-tools", nargs="+", default=None,
+                       help="原樣轉給 claude plugin eval --allow-tools（例如題目要讀 cwd 以外的 fixture：Read(//c/<路徑>/**)）")
     p_cal.add_argument("--out", default=None, help="將校準結果寫入指定 JSON 檔")
     p_cal.add_argument("--dry-run", action="store_true")
     p_cal.add_argument("--json", action="store_true")
@@ -989,6 +1026,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ab.add_argument("--max-cost-usd", type=float, default=DEFAULT_MAX_COST_USD)
     p_ab.add_argument("--instance", default=None)
     p_ab.add_argument("--allow-uncalibrated", action="store_true")
+    p_ab.add_argument("--allow-tools", nargs="+", default=None,
+                      help="原樣轉給 claude plugin eval --allow-tools；校準與消融要用同一組")
     p_ab.add_argument("--out", default=None, help="將消融彙總寫入指定 JSON 檔")
     p_ab.add_argument("--dry-run", action="store_true")
     p_ab.add_argument("--json", action="store_true")
@@ -1045,6 +1084,7 @@ def main(argv: list[str] | None = None) -> int:
             max_cost_usd=args.max_cost_usd,
             instance=args.instance,
             allow_papercut_zero=args.allow_papercut_zero,
+            allow_tools=args.allow_tools,
             dry_run=args.dry_run,
         )
         if args.out and res.get("kept_cases") is not None:
@@ -1079,6 +1119,7 @@ def main(argv: list[str] | None = None) -> int:
             max_cost_usd=args.max_cost_usd,
             instance=args.instance,
             allow_uncalibrated=args.allow_uncalibrated,
+            allow_tools=args.allow_tools,
             dry_run=args.dry_run,
         )
         if args.out and res.get("ok"):
