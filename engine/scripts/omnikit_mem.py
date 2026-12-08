@@ -22,8 +22,10 @@
   omnikit-mem forget <ID>                      忘掉
   omnikit-mem list / hot / reindex / init / doctor
 
-專案由目前資料夾判斷（已登記的專案根目錄，或 git 專案根目錄會自動登記）；也可以用 -p 指定。
-盲審、評測與暫存資料夾裡不讀也不寫（mem_gate 的 G1、G3、G6）。
+專案由目前資料夾判斷（已登記的專案根目錄，或 git 專案根目錄會自動登記；外層專案裡另有自己 .git 的內層專案算它自己的）；
+也可以用 -p 指定，但 -p 跨不過領域邊界（跟 --cross-project 同一條規則：工作與個人永不互通）。
+盲審、評測與暫存資料夾裡不讀也不寫（mem_gate 的 G1、G3、G6；經 junction 或 symlink 進去也一樣）。
+專案名冊（<狀態目錄>/mem/projects.json）讀不懂時不會被覆寫：指令回報「專案名冊損壞」並傳回非零。
 """
 from __future__ import annotations
 
@@ -43,6 +45,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import file_lock
 import mem
 import mem_gate
 import mem_notes
@@ -62,11 +65,48 @@ def _registry_path(state_dir: Path) -> Path:
     return state_dir / "mem" / REGISTRY
 
 
+class RegistryCorrupt(ValueError):
+    """專案名冊存在但讀不懂。不可當成空名冊，更不可覆寫：裡面的登記多半還救得回來。"""
+
+
+def _read_registry(state_dir: Path) -> dict[str, Any]:
+    """讀整份名冊（保留看不懂的其他欄位）。沒有檔案回空名冊；殘缺、不是物件、或有壞掉的列一律丟 RegistryCorrupt。"""
+    path = _registry_path(state_dir)
+    hint = "原檔沒有動；請修好它，或把它改名移開後再試"
+    raw = None
+    for attempt in range(4):  # Windows 上別的行程正好在換檔時會短暫讀不到，稍等再讀
+        try:
+            raw = path.read_text(encoding="utf-8-sig")
+            break
+        except FileNotFoundError:
+            return {"projects": []}
+        except (OSError, UnicodeDecodeError) as exc:
+            if attempt == 3 or isinstance(exc, UnicodeDecodeError):
+                raise RegistryCorrupt(f"專案名冊損壞：{path} 讀不出來（{type(exc).__name__}）。{hint}") from exc
+            time.sleep(0.03)
+    try:
+        doc = json.loads(raw or "")
+    except ValueError as exc:
+        raise RegistryCorrupt(f"專案名冊損壞：{path} 不是完整的 JSON。{hint}") from exc
+    rows = doc.get("projects", []) if isinstance(doc, dict) else None
+    if rows is None and isinstance(doc, dict):
+        rows = []
+    if not isinstance(rows, list) or not all(isinstance(p, dict) and p.get("id") and p.get("path") for p in rows):
+        raise RegistryCorrupt(f"專案名冊損壞：{path} 的內容不是「projects 清單，每列有 id 與 path」。{hint}")
+    return {**doc, "projects": rows}
+
+
 def _load_registry(state_dir: Path) -> list[dict[str, str]]:
-    with contextlib.suppress(OSError, ValueError):
-        doc = json.loads(_registry_path(state_dir).read_text(encoding="utf-8-sig"))
-        return [p for p in (doc.get("projects") or []) if isinstance(p, dict) and p.get("id") and p.get("path")]
-    return []
+    return list(_read_registry(state_dir)["projects"])
+
+
+def registry_error(state_dir: Path) -> str:
+    """名冊壞掉時回一句說明；正常或還沒有名冊回空字串。只讀，不改檔。"""
+    try:
+        _read_registry(state_dir)
+    except RegistryCorrupt as exc:
+        return str(exc)
+    return ""
 
 
 def detect_root(cwd: Path, home: Path) -> Path | None:
@@ -90,10 +130,14 @@ def detect_root(cwd: Path, home: Path) -> Path | None:
 
 
 def register_project(state_dir: Path, root: Path, *, env: dict[str, str] | None = None) -> dict[str, str] | None:
-    """把專案根目錄記進 `<狀態目錄>/mem/projects.json`（文字檔）；同名不同路徑時在代號後面加 4 碼。"""
+    """把專案根目錄記進 `<狀態目錄>/mem/projects.json`（文字檔）；同名不同路徑時在代號後面加 4 碼。
+
+    名冊讀不懂時丟 RegistryCorrupt，不寫任何東西（原檔逐位元組保留）。
+    """
     base = _ID_CLEAN_RE.sub("-", root.name).strip("-.") or "project"
     root_norm = mem_gate._norm_real(root)
     with status_mod.status_lock(state_dir):
+        doc = _read_registry(state_dir)
         known = mem_gate.registered_projects(state_dir, env=env)
         for p in known:
             with contextlib.suppress(OSError):
@@ -106,16 +150,27 @@ def register_project(state_dir: Path, root: Path, *, env: dict[str, str] | None 
             status_mod.validate_project_id(pid)
         except ValueError:
             return None
-        rows = [*_load_registry(state_dir), {"id": pid, "path": str(root)}]
-        mem._atomic_write_text(_registry_path(state_dir), json.dumps({"projects": rows}, ensure_ascii=False, indent=2) + "\n")
+        doc["projects"] = [*doc["projects"], {"id": pid, "path": str(root)}]
+        # 換檔那一下若別的行程正好在讀名冊，Windows 會拒絕；這個寫法會稍等再換，不會讓登記失敗
+        file_lock.atomic_write_text(_registry_path(state_dir), json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
     return {"project_id": pid, "root": str(root), "domain": mem_gate.infer_domain(pid, str(root), env=env)}
+
+
+def caller_domain(cwd: str | Path, *, state_dir: Path, env: dict[str, str], home: Path) -> str:
+    """目前所在資料夾屬於哪個領域（不在任何已登記專案裡就回空字串）。"""
+    allowed, _, proj = mem_gate.should_inject({"cwd": str(cwd)}, env=env, state_dir=state_dir, home=home)
+    return str(proj["domain"]) if allowed and proj else ""
 
 
 def resolve_project(
     cwd: str | Path, *, explicit: str = "", state_dir: Path, env: dict[str, str] | None = None, home: Path | None = None,
     auto_register: bool = False,
 ) -> tuple[str, dict[str, str] | None, str]:
-    """回傳 (狀態, 專案, 原因)。狀態：ok｜isolated（盲審、評測、暫存資料夾）｜unknown（不在任何專案裡）。"""
+    """回傳 (狀態, 專案, 原因)。
+
+    狀態：ok｜isolated（盲審、評測、暫存資料夾）｜unknown（不在任何專案裡）｜cross_domain（-p 指到別的領域）｜
+    registry_corrupt（專案名冊讀不懂，原檔不動）。
+    """
     e = os.environ if env is None else env
     h = home if home is not None else Path.home()
     if explicit:
@@ -130,16 +185,23 @@ def resolve_project(
             return "isolated", None, reason
         known = {p["project_id"].casefold(): p for p in mem_gate.registered_projects(state_dir, env=e)}
         hit = known.get(pid.casefold())
-        if hit is not None:
-            return "ok", hit, "explicit"
-        pdir = mem.status_proj_dir(state_dir, pid)
-        return "ok", {"project_id": pid, "root": "", "domain": mem_gate.infer_domain(pid, str(pdir), env=e)}, "explicit"
+        if hit is None:
+            bad = registry_error(state_dir)
+            if bad:  # 名冊讀不懂就不知道這個代號的領域，不能猜
+                return "registry_corrupt", None, bad
+            pdir = mem.status_proj_dir(state_dir, pid)
+            hit = {"project_id": pid, "root": "", "domain": mem_gate.infer_domain(pid, str(pdir), env=e)}
+        # 領域邊界（Q12）：-p 指到別的專案時，跟 --cross-project 同一條規則，以「目前所在專案」的領域為準
+        here = caller_domain(cwd, state_dir=state_dir, env=e, home=h)
+        if here and not mem._domain_matches(hit["domain"], here):
+            return "cross_domain", None, f"目前所在的專案屬於 {here} 領域，{pid} 屬於 {hit['domain']} 領域"
+        return "ok", hit, "explicit"
     allowed, reason, proj = mem_gate.should_inject({"cwd": str(cwd)}, env=e, state_dir=state_dir, home=h)
     if allowed and proj:
         return "ok", proj, reason
     if reason.split(":")[0] != "G5":
         return "isolated", None, reason
-    if reason not in ("G5:outside_whitelisted_worktrees", "G5:main_repo_unregistered"):
+    if reason not in ("G5:outside_whitelisted_worktrees", "G5:main_repo_unregistered", "G5:nested_repo_unregistered"):
         return "unknown", None, reason
     root = detect_root(Path(cwd), h)
     if root is None:
@@ -150,8 +212,13 @@ def resolve_project(
     if not ok_root:
         return "isolated", None, root_reason
     if not auto_register:
-        return "unknown", None, f"這個專案還沒登記（{root}）；寫入任何一條記憶或跑 init 就會登記"
-    proj = register_project(state_dir, root, env=e)
+        # 「還沒登記」可能其實是名冊壞了讀不到：照實說是哪一種
+        return ("registry_corrupt", None, bad) if (bad := registry_error(state_dir)) else (
+            "unknown", None, f"這個專案還沒登記（{root}）；寫入任何一條記憶或跑 init 就會登記")
+    try:
+        proj = register_project(state_dir, root, env=e)
+    except RegistryCorrupt as exc:
+        return "registry_corrupt", None, str(exc)
     if proj is None:
         return "unknown", None, f"資料夾名稱不能當專案代號：{root.name}（請用 -p 指定）"
     return "ok", proj, "auto_registered"
@@ -264,28 +331,47 @@ def _inprocess_runner(home: Path | None):
 
 def roundtrip(state_dir: Path, *, runner=None, env: dict[str, str] | None = None, cwd_a: Path | None = None,
               cwd_b: Path | None = None, home: Path | None = None) -> dict[str, Any]:
-    """寫一條測試記憶、換資料夾搜出來、刪掉，回傳一行結果。跑完不留測試資料。"""
+    """寫一條測試記憶、換資料夾搜出來、刪掉，回傳一行結果。跑完不留測試資料。
+
+    測試資料寫在這一次專用、跑之前確認過不存在的專案代號底下（`omnikit-selfcheck-<8 碼>`），收尾只清那個代號的資料夾：
+    使用者自己叫 `omnikit-selfcheck` 的專案、或任何既有專案的記憶，健檢都不碰。
+    """
     e = dict(os.environ if env is None else env)
     shim = shutil.which(mem_notes.COMMAND, path=str(e.get("PATH") or ""))
     run = runner or (_shim_runner(shim) if shim else _inprocess_runner(home))
     via = "自訂" if runner else (f"PATH 上的 {mem_notes.COMMAND}" if shim else f"PATH 上沒有 {mem_notes.COMMAND}，行程內測；指令退回 {mem_notes.base_command(e)}")
     if mem_notes.isolated(e):
         return {"ok": True, "skipped": True, "line": "記憶來回測試：略過（盲審或評測對話，記憶已隔離）"}
+    bad = registry_error(state_dir)
+    if bad:
+        return {"ok": False, "line": f"記憶來回測試：失敗（{bad}）"}
     e["OMNIKIT_STATE_DIR"] = str(state_dir)
+    h = home if home is not None else Path.home()
     a = cwd_a or mem.ROOT
+    pid = _selfcheck_id(state_dir, e)
+    if not pid:
+        return {"ok": False, "line": "記憶來回測試：失敗（找不到沒被用過的測試專案代號）"}
+    # 測試專案跟第一個資料夾同一個領域（工作領域的專案裡跑健檢，-p 才不會被領域邊界擋下）
+    here = caller_domain(a, state_dir=state_dir, env=e, home=h)
+    if here:
+        e["OMNIKIT_DOMAIN_RULES"] = f"{pid.lower()}={here}," + str(e.get("OMNIKIT_DOMAIN_RULES") or "")
 
-    def iso(where: Path) -> str:
-        st, _, why = resolve_project(where, explicit=SELFCHECK_PROJECT, state_dir=state_dir, env=e, home=home)
-        return why if st == "isolated" else ""
+    def blocked(where: Path) -> tuple[str, str]:
+        st, _, why = resolve_project(where, explicit=pid, state_dir=state_dir, env=e, home=home)
+        return ("", "") if st == "ok" else (st, why)
+
+    def skip_line(where: Path, st: str, why: str) -> str:
+        what = f"在隔離區 {why}" if st == "isolated" else why
+        return f"記憶來回測試：略過（{where} {what}，這裡不讀也不寫）"
 
     # 第二個資料夾：呼叫端有指定就只用那個。沒指定時先用狀態目錄；狀態目錄落在隔離區（放在暫存區的試用、測試、CI）
     # 就依序改用第一個資料夾的上一層、它底下的 engine（都只拿來當搜尋時的所在位置，不會寫東西進去）。
     others = [cwd_b] if cwd_b else [state_dir, *(p for p in (a.parent, a / "engine") if p.is_dir())]
-    why_a = iso(a)
-    b = None if why_a else next((o for o in others if o != a and not iso(o)), None)
+    st_a, why_a = blocked(a)
+    b = None if st_a else next((o for o in others if o != a and not blocked(o)[0]), None)
     if b is None:  # 兩個資料夾有一個落在隔離區（暫存、scratch）就測不了，照實說略過，不當成通過
-        where, why = (a, why_a) if why_a else (others[0], iso(others[0]))
-        return {"ok": True, "skipped": True, "line": f"記憶來回測試：略過（{where} 在隔離區 {why}，這裡不讀也不寫）"}
+        return {"ok": True, "skipped": True,
+                "line": skip_line(a, st_a, why_a) if st_a else skip_line(others[0], *blocked(others[0]))}
     b.mkdir(parents=True, exist_ok=True)
     token = "selfcheck" + uuid.uuid4().hex[:10]
     base = ["--state-dir", str(state_dir)]
@@ -293,34 +379,47 @@ def roundtrip(state_dir: Path, *, runner=None, env: dict[str, str] | None = None
     steps: list[str] = []
     note_id = ""
     try:
-        rc, out = run([*base, "pitfall", f"selfcheck roundtrip {token} (safe to delete)", "-p", SELFCHECK_PROJECT, "--json"], a, e)
+        rc, out = run([*base, "pitfall", f"selfcheck roundtrip {token} (safe to delete)", "-p", pid, "--json"], a, e)
         with contextlib.suppress(ValueError):
             note_id = str(json.loads(out.strip().splitlines()[-1]).get("id") or "") if out.strip() else ""
         if rc != 0 or not note_id:
             return {"ok": False, "line": f"記憶來回測試：失敗（寫入這一步，exit {rc}）：{out.strip()[:160]}"}
         steps.append("寫入")
-        rc, out = run([*base, "search", token, "-p", SELFCHECK_PROJECT], b, e)
+        rc, out = run([*base, "search", token, "-p", pid], b, e)
         if rc != 0 or note_id not in out:
             return {"ok": False, "line": f"記憶來回測試：失敗（換資料夾後搜不到，exit {rc}）：{out.strip()[:160]}"}
         steps.append("換資料夾搜到")
-        rc, out = run([*base, "forget", note_id, "-p", SELFCHECK_PROJECT], a, e)
+        rc, out = run([*base, "forget", note_id, "-p", pid], a, e)
         if rc != 0:
             return {"ok": False, "line": f"記憶來回測試：失敗（忘掉這一步，exit {rc}）：{out.strip()[:160]}"}
         steps.append("忘掉")
-        rc, out = run([*base, "search", token, "-p", SELFCHECK_PROJECT], b, e)
+        rc, out = run([*base, "search", token, "-p", pid], b, e)
         if rc != 0 or note_id in out:
             return {"ok": False, "line": f"記憶來回測試：失敗（忘掉後還搜得到，exit {rc}）：{out.strip()[:160]}"}
         steps.append("搜不到")
     finally:
-        _cleanup_selfcheck(state_dir)
+        _cleanup_selfcheck(state_dir, pid)
     ms = int((time.monotonic() - t0) * 1000)
     return {"ok": True, "ms": ms, "line": f"記憶來回測試：通過（{'→'.join(steps)}；{ms} ms；{via}）", "on_path": bool(shim)}
 
 
-def _cleanup_selfcheck(state_dir: Path) -> None:
-    """只清健檢專案自己產生的檔案（逐檔刪除，不做遞迴刪除）。"""
-    pdir = state_dir / "status" / SELFCHECK_PROJECT
-    mdir = state_dir / "mem" / SELFCHECK_PROJECT
+def _selfcheck_id(state_dir: Path, env: dict[str, str]) -> str:
+    """挑一個這次專用的測試專案代號：狀態目錄裡沒有它的資料夾，也沒有哪個專案登記成這個名字。"""
+    taken = {p["project_id"].casefold() for p in mem_gate.registered_projects(state_dir, env=env)}
+    for _ in range(8):
+        pid = f"{SELFCHECK_PROJECT}-{uuid.uuid4().hex[:8]}"
+        if (pid.casefold() not in taken and not os.path.lexists(state_dir / "status" / pid)
+                and not os.path.lexists(state_dir / "mem" / pid.casefold())):
+            return pid
+    return ""
+
+
+def _cleanup_selfcheck(state_dir: Path, pid: str) -> None:
+    """只清這一次健檢專用的那個代號底下的檔案（逐檔刪除，不做遞迴刪除）；代號不是 `omnikit-selfcheck-<8 碼>` 就什麼都不做。"""
+    if not re.fullmatch(re.escape(SELFCHECK_PROJECT) + r"-[0-9a-f]{8}", pid):
+        return
+    pdir = state_dir / "status" / pid
+    mdir = state_dir / "mem" / pid.casefold()
     for folder in mem_notes.NOTE_FOLDERS:
         base = pdir / folder
         if base.is_dir():
@@ -400,17 +499,26 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _list_rows(state_dir: Path, pid: str, kind: str, limit: int) -> list[dict[str, Any]]:
+def _list_rows(state_dir: Path, pid: str, kind: str, limit: int, domain: str = "") -> list[dict[str, Any]]:
+    """列出踩坑、摘要、決策；給了 domain 就只列來源領域對得上的（專案改過領域後，舊領域寫的不列）。"""
     rows: list[dict[str, Any]] = []
+
+    def visible(meta: dict[str, Any]) -> bool:
+        return not domain or mem_notes.in_domain(meta, domain)
+
     if kind in ("", "pitfall", "summary"):
         for n in mem_notes.list_notes(state_dir, pid, (kind,) if kind else None):
             m = n["meta"]
+            if not visible(m):
+                continue
             rows.append({"id": m["id"], "kind": m.get("kind"), "date": str(m.get("valid_from") or "")[:10],
                          "status": m.get("status"), "by": m.get("decided_by"), "session": m.get("session") or "",
                          "title": m.get("title") or ""})
     if kind in ("", "decision"):
         for d in mem.list_decisions(state_dir, pid):
             m = d["meta"]
+            if not visible(m):
+                continue
             rows.append({"id": m["id"], "kind": "decision", "date": str(m.get("valid_from") or "")[:10],
                          "status": m.get("status"), "by": m.get("decided_by"), "session": "", "title": m.get("title") or ""})
     rows.sort(key=lambda r: (r["date"], str(r["id"])), reverse=True)
@@ -455,6 +563,13 @@ def main(argv: list[str] | None = None, *, cwd: str | Path | None = None, env: d
         emit({"ok": not writing, "isolated": True, "reason": reason, "results": []},
              f"盲審、評測或暫存資料夾：記憶已隔離（{reason}），不讀也不寫。")
         return 3 if writing else 0
+    if status_v == "registry_corrupt":
+        emit({"ok": False, "registry_corrupt": True, "error": reason}, f"失敗：{reason}")
+        return 1
+    if status_v == "cross_domain":
+        emit({"ok": False, "cross_domain": True, "error": reason, "results": []},
+             f"跨領域：{reason}。工作與個人的記憶不互通，這裡不讀也不寫。")
+        return 2
     if status_v != "ok" or proj is None:
         emit({"ok": False, "error": reason}, f"無法判斷專案：{reason}。可用 -p <專案代號> 指定。")
         return 2
@@ -467,9 +582,10 @@ def main(argv: list[str] | None = None, *, cwd: str | Path | None = None, env: d
         res = mem_search.search(state, pid, args.query, limit=args.limit, domain=domain, cross_project=args.cross_project,
                                 kinds=set(args.kind) or None, include_sessions=not args.no_sessions, env=dict(e))
     elif args.cmd == "context":
-        res = mem_search.context(state, pid, args.doc_id, query=args.query, before=args.before, after=args.after, env=dict(e))
+        res = mem_search.context(state, pid, args.doc_id, query=args.query, before=args.before, after=args.after,
+                                 domain=domain, env=dict(e))
     elif args.cmd == "get":
-        res = mem_search.get(state, pid, args.doc_id, max_bytes=args.max_bytes, env=dict(e))
+        res = mem_search.get(state, pid, args.doc_id, max_bytes=args.max_bytes, domain=domain, env=dict(e))
     elif args.cmd in ("pitfall", "summary"):
         res = mem_notes.write_note(state, pid, args.cmd, args.text, title=args.title, tags=args.tag, session=args.session,
                                    written_by="user" if args.by_user else "agent", domain=domain, env=dict(e))
@@ -491,7 +607,8 @@ def main(argv: list[str] | None = None, *, cwd: str | Path | None = None, env: d
     elif args.cmd == "forget":
         res = mem_notes.forget(state, pid, args.doc_id, reason=args.reason, env=dict(e))
         if res.get("ok"):
-            res["text"] = f"已忘掉 {args.doc_id}" + ("（真相檔已刪）" if res.get("deleted_file") else "（已從索引剔除，重建也不會回來）")
+            res["text"] = (f"{args.doc_id} 先前已經忘掉了，這次沒有動任何東西" if res.get("already") else
+                           f"已忘掉 {args.doc_id}" + ("（真相檔已刪）" if res.get("deleted_file") else "（已從索引剔除，重建也不會回來）"))
     elif args.cmd == "backfill":
         key = args.session or str((mem_notes.pending_backfill(state, pid) or {}).get("key") or "")
         if not key:
@@ -499,11 +616,11 @@ def main(argv: list[str] | None = None, *, cwd: str | Path | None = None, env: d
         elif args.skip:
             res = {"ok": mem_notes.dismiss_backfill(state, pid, key), "text": f"已略過 {key}，不再提醒。"}
         else:
-            res = mem_notes.backfill_excerpt(state, pid, key, max_bytes=args.max_bytes, env=dict(e))
+            res = mem_notes.backfill_excerpt(state, pid, key, max_bytes=args.max_bytes, domain=domain, env=dict(e))
             if res.get("ok"):
                 res["text"] = f"{res['text']}\n\n看完上面的節錄，寫一到三句摘要後執行：\n{res['next']}\n（不想補就跑 backfill --skip）"
     elif args.cmd == "list":
-        rows = _list_rows(state, pid, args.kind, args.limit)
+        rows = _list_rows(state, pid, args.kind, args.limit, domain)
         res = {"ok": True, "results": rows, "text": "\n".join(
             f"{r['id']}｜{r['date']}｜{mem_search.KIND_LABELS.get(str(r['kind']), r['kind'])}｜{r['status']}｜{r['by']}｜{r['title']}"
             for r in rows) or "（沒有紀錄）"}

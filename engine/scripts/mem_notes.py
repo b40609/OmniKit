@@ -9,7 +9,9 @@
 - 真相檔是文字檔，跟決策放同一層：`<狀態目錄>/status/<專案>/pitfalls|summaries/YYYY/<ID>.md`。
   `index.sqlite` 只是可重建的索引（mem.rebuild_index 會呼叫這裡的 index_notes）。
 - agent 寫的一律 `decided_by: agent`、`verified: false`，被搜出時帶日期與「未驗證，用前先查」。
-- 忘掉（forget）：踩坑與摘要直接刪真相檔；決策、對話原文、文件維持 mem.forget_doc 的索引層遺忘（不刪檔）。
+- 忘掉（forget）：踩坑與摘要直接刪真相檔，並在 forget.jsonl 留一筆墓碑（那個 ID 之後不再發給別的筆記）；
+  決策與文件維持 mem.forget_doc 的索引層遺忘（不刪檔）；對話原文的那一則會從 episodic.sqlite 實體刪掉（供應商的 transcript 檔不動）。
+- 領域（Q12）：每條記憶寫下時的領域記在真相檔裡；專案事後改領域，舊領域寫的內容在搜尋、前後文、全文、列表與開場注入都不會交給新領域。
 - 標成已取代（supersede）：踩坑與摘要改 frontmatter；對話原文與文件記在文字檔 `superseded.jsonl`。
   決策的取代只走 `decide --supersedes`（要使用者拍板）。
 - 上一場沒寫摘要：Stop hook 記下「最後一場」，下一場開場只提醒補那一場，節錄有 bytes 上限。
@@ -102,6 +104,15 @@ def find_note(state_dir: Path, project_id: str, note_id: str) -> dict[str, Any] 
     return next((n for n in list_notes(state_dir, project_id) if str(n["meta"].get("id")) == note_id), None)
 
 
+def in_domain(meta: dict[str, Any], domain: str) -> bool:
+    """這條記憶寫下時的領域，現在的領域看不看得到（Q12：工作與個人永不互通）。
+
+    記憶的領域寫在真相檔裡、寫入當下就定了；專案事後在名冊改領域，舊領域寫的內容不跟著搬過去。沒標領域的舊檔跟著專案走。
+    """
+    own = str(meta.get("domain") or "").strip()
+    return not own or mem._domain_matches(own, domain)
+
+
 def _row_for(pid: str, note: dict[str, Any], proj_domain: str, state_dir: Path, env: dict[str, str] | None) -> dict[str, Any]:
     m = note["meta"]
     return mem._doc_row(
@@ -180,8 +191,10 @@ def write_note(
     who = "user" if written_by.strip().lower() == "user" else "agent"
     with mem.mem_lock(state_dir, pid):
         ymd = today.replace("-", "")
-        used = max((int(str(n["meta"]["id"]).split("-")[2]) for n in list_notes(state_dir, pid, (kind,))
-                    if str(n["meta"]["id"]).startswith(f"{prefix}-{ymd}-") and str(n["meta"]["id"]).split("-")[2].isdigit()),
+        # 序號不重複發：忘掉的筆記留有墓碑，它用過的序號也算已用。否則同一天同標題的新筆記會拿到一模一樣的 ID，
+        # 有人拿舊 ID 重試 forget 就會刪到新的那一條。
+        taken = [str(n["meta"]["id"]) for n in list_notes(state_dir, pid, (kind,))] + sorted(mem.load_forgotten(state_dir, pid))
+        used = max((int(i.split("-")[2]) for i in taken if i.startswith(f"{prefix}-{ymd}-") and i.split("-")[2].isdigit()),
                    default=0)
         slug = mem._SLUG_RE.sub("-", ttl.lower()).strip("-")[:32].strip("-") or kind
         nid = f"{prefix}-{ymd}-{used + 1:02d}-{slug}"
@@ -242,17 +255,28 @@ def supersede(state_dir: Path, project_id: str, old_id: str, *, by: str = "", re
 
 def forget(state_dir: Path, project_id: str, doc_id: str, *, reason: str = "",
            env: dict[str, str] | None = None) -> dict[str, Any]:
-    """忘掉（Q14）：踩坑與摘要刪真相檔；其他來源走索引層遺忘（墓碑，重建也不復生）。"""
+    """忘掉（Q14）：踩坑與摘要刪真相檔並留墓碑；其他來源走索引層遺忘（墓碑，重建也不復生）。
+
+    對話原文的 forget 會把那一則從 episodic.sqlite 實體刪掉（供應商自己的 transcript 檔不動）。
+    同一個 ID 重試：已經忘掉的回報「先前已忘掉」，不動任何東西。
+    """
     if isolated(env):
         return {"ok": False, "isolated": True, "error": "盲審或評測對話：記憶已隔離，不寫入"}
     pid = status_mod.validate_project_id(project_id)
     note = find_note(state_dir, pid, doc_id)
     if note is None:
-        if not _doc_exists(state_dir, pid, doc_id) and doc_id not in mem.load_forgotten(state_dir, pid):
+        if not _doc_exists(state_dir, pid, doc_id):
+            if doc_id in mem.load_forgotten(state_dir, pid):
+                return {"ok": True, "doc_id": doc_id, "deleted_file": False, "already": True}
             return {"ok": False, "error": f"找不到 {doc_id}（先用 search 確認 ID）"}
         res = mem.forget_doc(state_dir, pid, doc_id, reason=reason)
         return {**res, "deleted_file": False}
     with mem.mem_lock(state_dir, pid):
+        mdir = mem.mem_dir(state_dir, pid)
+        mdir.mkdir(parents=True, exist_ok=True)
+        with (mdir / "forget.jsonl").open("a", encoding="utf-8") as fh:  # 先留墓碑再刪檔：這個 ID 之後不會再發給別的筆記
+            fh.write(json.dumps({"ts": date.today().isoformat(), "doc_id": doc_id, "reason": reason, "kind": "note"},
+                                ensure_ascii=False) + "\n")
         note["path"].unlink(missing_ok=True)
         with contextlib.suppress(OSError):
             note["path"].parent.rmdir()  # 只在年份資料夾已空時才會成功
@@ -326,21 +350,38 @@ def dismiss_backfill(state_dir: Path, project_id: str, key: str) -> bool:
     return True
 
 
-def latest_summary(state_dir: Path, project_id: str) -> dict[str, Any] | None:
+def latest_summary(state_dir: Path, project_id: str, domain: str = "") -> dict[str, Any] | None:
+    """最新一條現役摘要；給了 domain 就只看這個領域看得到的（見 in_domain）。"""
     rows = [n for n in list_notes(state_dir, project_id, ("summary",))
-            if str(n["meta"].get("status") or "active").lower() == "active"]
+            if str(n["meta"].get("status") or "active").lower() == "active" and (not domain or in_domain(n["meta"], domain))]
     rows.sort(key=lambda n: (str(n["meta"].get("source") or "") != "compact", str(n["meta"].get("valid_from") or ""),
                              str(n["meta"].get("id") or "")))
     return rows[-1] if rows else None
 
 
-def start_tail(state_dir: Path, project_id: str, *, current_key: str = "", env: dict[str, str] | None = None) -> list[str]:
+def session_rows(state_dir: Path, project_id: str, key: str, domain: str = "") -> list[tuple[str, str, str]]:
+    """某一場對話收錄的原文（doc_id, 角色, 內文）；給了 domain 就只回這個領域看得到的。"""
+    tail = "/" + key.strip()
+    db = mem.mem_dir(state_dir, project_id) / "episodic.sqlite"
+    rows: list[tuple[str, str, str]] = []
+    if db.is_file() and len(tail) > 1:
+        with contextlib.suppress(sqlite3.Error), contextlib.closing(mem._ro_connect(db)) as conn:
+            rows = [(str(r[0]), str(r[1]), str(r[2])) for r in conn.execute(
+                "SELECT doc_id, decided_by, body, domain FROM docs WHERE kind = 'episodic' AND substr(rel_path, -length(?)) = ? "
+                "ORDER BY rowid", (tail, tail)) if not domain or mem._domain_matches(str(r[3]), domain)]
+    return rows
+
+
+def start_tail(state_dir: Path, project_id: str, *, current_key: str = "", domain: str = "",
+               env: dict[str, str] | None = None) -> list[str]:
     """開場注入的動態尾段：一句上一場摘要（或提醒補那一場）。沒有就回空清單。"""
     pending = pending_backfill(state_dir, project_id, current_key=current_key)
+    if pending and domain and not session_rows(state_dir, project_id, str(pending["key"]), domain):
+        pending = None  # 那一場是別的領域收錄的（專案改過領域）：這裡補不了，也不提醒
     if pending:
         cmd = f"{base_command(env)} backfill --session {pending['key']} -p {project_id}"
         return [f"上一場（{pending.get('date')}）沒寫收尾摘要：跑 {cmd}，照印出的節錄補一句"]
-    last = latest_summary(state_dir, project_id)
+    last = latest_summary(state_dir, project_id, domain)
     if last is None:
         return []
     m = last["meta"]
@@ -352,7 +393,7 @@ def start_tail(state_dir: Path, project_id: str, *, current_key: str = "", env: 
 def render_start(state_dir: Path, project_id: str, domain: str, *, current_key: str = "",
                  repo_root: Path | None = mem.ROOT, env: dict[str, str] | None = None) -> str:
     """開場注入全文（<= 1,000 bytes）：決策、一句上一場摘要、一行可用的指令。什麼都沒有就回空字串。"""
-    tail = start_tail(state_dir, project_id, current_key=current_key, env=env)
+    tail = start_tail(state_dir, project_id, current_key=current_key, domain=domain, env=env)
     # 沒有摘要、踩坑或原文可查時：有決策才注入，否則 0 bytes
     if (not tail and not _has_memory(state_dir, project_id)
             and not mem.render_hot_header(state_dir, project_id, domain, repo_root=repo_root, env=env)):
@@ -373,17 +414,10 @@ def _has_memory(state_dir: Path, project_id: str) -> bool:
 
 
 def backfill_excerpt(state_dir: Path, project_id: str, key: str, *, max_bytes: int = BACKFILL_MAX_BYTES,
-                     env: dict[str, str] | None = None) -> dict[str, Any]:
+                     domain: str = "", env: dict[str, str] | None = None) -> dict[str, Any]:
     """印出某一場的原文節錄（第一則使用者訊息＋倒數幾則助理回覆），有 bytes 上限；寫摘要由當下的 agent 做。"""
     pid = status_mod.validate_project_id(project_id)
-    tail = "/" + key.strip()
-    db = mem.mem_dir(state_dir, pid) / "episodic.sqlite"
-    rows: list[tuple[str, str, str]] = []
-    if db.is_file() and len(tail) > 1:
-        with contextlib.suppress(sqlite3.Error), contextlib.closing(mem._ro_connect(db)) as conn:
-            rows = [(str(r[0]), str(r[1]), str(r[2])) for r in conn.execute(
-                "SELECT doc_id, decided_by, body FROM docs WHERE kind = 'episodic' AND substr(rel_path, -length(?)) = ? "
-                "ORDER BY rowid", (tail, tail))]
+    rows = session_rows(state_dir, pid, key, domain)
     if not rows:
         return {"ok": False, "error": f"找不到 {key} 的對話原文"}
     parts: list[str] = []

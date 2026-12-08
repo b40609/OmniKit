@@ -547,12 +547,12 @@ def index_session_incremental(
         if row and int(row[0]) == st.st_size and int(row[1]) == st.st_mtime_ns:
             conn.close()
             return {"ok": True, "skipped": True, "added": 0}
-        offset = int(row[2]) if (row and st.st_size >= int(row[2])) else 0
-        if row and offset == 0:
-            old_ids = [r[0] for r in conn.execute("SELECT doc_id FROM docs WHERE rel_path LIKE ?", (f"episodic/%/{sid}",)).fetchall()]
-            for oid in old_ids:
-                for tbl in ("docs", "fts_zh", "fts_en"):
-                    conn.execute(f"DELETE FROM {tbl} WHERE doc_id = ?", (oid,))
+        # 來源檔比上次讀到的位置還短（被截短或改寫）：已收錄的舊原文一則都不刪（只有明確 forget 才刪），新內容從頭讀、另起一代編號
+        rewound, gen_row = bool(row) and st.st_size < int(row[2]), conn.execute("SELECT v FROM meta WHERE k = ?", (f"rewind:{wm_key}",)).fetchone()
+        gen = int(gen_row[0] if gen_row else 0) + int(rewound)
+        if rewound:
+            conn.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", (f"rewind:{wm_key}", str(gen)))
+        offset = int(row[2]) if (row and not rewound) else 0
         with tpath.open("rb") as fh:
             fh.seek(offset)
             chunk = fh.read()
@@ -566,7 +566,7 @@ def index_session_incremental(
         prov = provider or transcript_parser.detect_provider(entries)
         added = 0
         for idx, item in enumerate(transcript_parser.iter_content(entries, exclude_injected=True)):
-            doc_id = f"ep:{prov}:{sid}:{offset}:{idx}"
+            doc_id = f"ep:{prov}:{sid}:{f'r{gen}.' if gen else ''}{offset}:{idx}"
             if doc_id in forgotten:
                 continue
             safe_files = [fp for fp in item["files"] if not is_excluded_path(fp)]

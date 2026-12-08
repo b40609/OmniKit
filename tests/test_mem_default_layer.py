@@ -7,7 +7,10 @@ import io
 import json
 import os
 import re
+import sqlite3
+import subprocess
 import sys
+import threading
 import tomllib
 from pathlib import Path
 
@@ -836,3 +839,532 @@ def test_roundtrip_still_runs_when_state_dir_sits_in_an_isolated_temp_root(tmp_p
     # 健檢列：狀態目錄在暫存區也是真的測過的 OK，不是略過的 WARN
     rows = doctor.check_mem_roundtrip(sync.Env(repo=ROOT, home=home, state=temp_state, environ={}), {})
     assert rows[0]["status"] == doctor.OK and "寫入→換資料夾搜到→忘掉→搜不到" in rows[0]["detail"]
+
+
+# ---------- 9. 跨家審查第 2 輪的 8 項阻擋缺陷（每項一條回歸測試） ----------
+
+def _linked_worktree(main_root: Path, wt_dir: Path, *, branch: str = "") -> Path:
+    """只用檔案造一個 linked worktree（不開 git 子行程）；branch 不給就是 detached HEAD。"""
+    meta = main_root / ".git" / "worktrees" / wt_dir.name
+    meta.mkdir(parents=True, exist_ok=True)
+    (meta / "commondir").write_text("../..\n", encoding="utf-8")
+    (meta / "HEAD").write_text(f"ref: refs/heads/{branch}\n" if branch else "0" * 40 + "\n", encoding="utf-8")
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    (wt_dir / ".git").write_text(f"gitdir: {meta.as_posix()}\n", encoding="utf-8")
+    return wt_dir
+
+
+def _alias(alias: Path, target: Path) -> Path:
+    """替資料夾做一個別名：Windows 用 junction（不需要額外權限），其他系統用 symlink。"""
+    alias.parent.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(alias), str(target)], check=True, capture_output=True)
+    else:
+        os.symlink(target, alias, target_is_directory=True)
+    return alias
+
+
+def _drop_alias(alias: Path) -> None:
+    (os.rmdir if os.name == "nt" else os.unlink)(alias)  # 只拿掉別名本身，不動它指到的資料夾
+
+
+def _snap(folder: Path) -> dict[str, bytes]:
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+def _stop(cwd: Path, sid: str, tfile: Path, state: Path, home: Path) -> str:
+    payload = {"hook_event_name": "Stop", "cwd": str(cwd), "session_id": sid, "transcript_path": str(tfile)}
+    return mem_hook.handle_stop(json.dumps(payload), env={}, state_dir=state, home=home)
+
+
+def test_doctor_roundtrip_never_touches_a_real_project_that_shares_the_selfcheck_name(tmp_path: Path) -> None:
+    """第 1 項：使用者自己有個專案就叫 omnikit-selfcheck；健檢只能清自己寫的那一筆，不能動這個專案的任何檔案。"""
+    name = omnikit_mem.SELFCHECK_PROJECT
+    home, state, proj_root, _ = _env(tmp_path, name)
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+
+    def note(kind: str, text: str) -> str:
+        return json.loads(_cli([kind, text, "--json"], cwd=proj_root, state=state, home=home)[1])["id"]
+
+    pit = note("pitfall", "REAL-OWNER-TRUTH-417 這是使用者自己那個同名專案的踩坑。")
+    summ = note("summary", "REAL-OWNER-TRUTH-417 使用者自己的收尾摘要。")
+    assert _cli(["forget", note("pitfall", "這一條使用者自己忘掉了。")], cwd=proj_root, state=state, home=home)[0] == 0
+    assert _stop(proj_root, "owner-1", _long_session(tmp_path, "owner-1"), state, home) == ""
+    truth_dir, mem_dir = state / "status" / name, state / "mem" / name
+    truth_before, mem_before = _snap(truth_dir), _snap(mem_dir)
+    assert {"forget.jsonl", "last-session.json", "index.sqlite", "episodic.sqlite"} <= set(mem_before)
+    assert sum(k.endswith(".md") for k in truth_before) == 3  # 一條決策、一條踩坑、一條摘要
+
+    used: list[str] = []
+    rules: list[str] = []
+    inner = omnikit_mem._inprocess_runner(home)
+
+    def spy(argv, cwd, env):
+        used.append(argv[argv.index("-p") + 1])
+        rules.append(str(env.get("OMNIKIT_DOMAIN_RULES") or ""))
+        return inner(argv, cwd, env)
+
+    def broken_search(argv, cwd, env):
+        return (0, "查無符合的記憶") if argv[2] == "search" else spy(argv, cwd, env)
+
+    def never_forgets(argv, cwd, env):
+        return (0, "已忘掉") if argv[2] == "forget" else spy(argv, cwd, env)
+
+    def leftovers() -> list[str]:
+        return [p.name for base in (state / "status", state / "mem") for p in base.iterdir() if p.name.startswith(name + "-")]
+
+    outcomes = []
+    for runner in (spy, broken_search, never_forgets):
+        res = omnikit_mem.roundtrip(state, runner=runner, env={}, home=home, cwd_a=proj_root, cwd_b=other)
+        outcomes.append((res["ok"], bool(res.get("skipped"))))
+        assert _snap(truth_dir) == truth_before, "健檢動到了同名專案的真相檔"
+        assert _snap(mem_dir) == mem_before, "健檢動到了同名專案的索引、忘記清單或對話原文"
+        assert leftovers() == [], "健檢自己的測試資料沒清乾淨"
+    assert outcomes == [(True, False), (False, False), (False, False)]
+    # 測試資料寫在「這一次專用」的代號底下，每次都不一樣，而且不是使用者那個專案
+    assert all(re.fullmatch(re.escape(name) + r"-[0-9a-f]{8}", p) for p in used) and len(set(used)) == 3
+
+    # 使用者的記憶都還讀得到
+    for doc_id in (pit, summ):
+        rc, text = _cli(["get", doc_id], cwd=proj_root, state=state, home=home)
+        assert rc == 0 and "REAL-OWNER-TRUTH-417" in text
+    assert "token 續期" in _cli(["search", "token 續期 攔截器"], cwd=proj_root, state=state, home=home)[1]
+
+    # 收尾函式只認這次專用的代號：傳進既有專案的代號什麼都不做
+    for pid in (name, "DemoProj", name + "-zzzzzzzz", name + "-0123456"):
+        omnikit_mem._cleanup_selfcheck(state, pid)
+    assert _snap(truth_dir) == truth_before
+
+    # 在工作領域的專案裡跑健檢：測試專案跟著那個領域走，不會被領域邊界擋成略過
+    _, _, root_w, _ = _env(tmp_path, "WorkProj", "work/acme", decide=False)
+    used.clear()
+    rules.clear()
+    res_w = omnikit_mem.roundtrip(state, runner=spy, env={}, home=home, cwd_a=root_w, cwd_b=other)
+    assert res_w["ok"] is True and not res_w.get("skipped"), res_w["line"]
+    assert rules and all(r.startswith(f"{used[0].lower()}=work/acme,") for r in rules)
+    assert leftovers() == []
+    # 第二個資料夾是別的領域的專案：照實說略過，不偷換、不當成通過
+    crossed = omnikit_mem.roundtrip(state, runner=spy, env={}, home=home, cwd_a=proj_root, cwd_b=root_w)
+    assert crossed.get("skipped") is True and str(root_w) in crossed["line"] and "領域" in crossed["line"]
+    assert leftovers() == []
+
+
+def test_blind_worktree_reached_through_a_neutral_alias_is_still_isolated(tmp_path: Path) -> None:
+    """第 2 項：盲審 worktree 從工作區外、名字中性的 junction／symlink 進去，再帶 -p，搜尋與寫入都要照真實路徑拒絕。"""
+    home, state, proj_root, did = _env(tmp_path)
+    canary = "ALIAS-CANARY-733"
+    _cli(["pitfall", f"{canary} 這條記憶不該被盲審對話看到。"], cwd=proj_root, state=state, home=home)
+    wt_base = home / ".t3" / "worktrees" / "DemoProj"
+    good = _linked_worktree(proj_root, wt_base / "normal-task")
+    blind = _linked_worktree(proj_root, wt_base / "review-detached")
+    blind_elsewhere = _linked_worktree(proj_root, tmp_path / "wt-elsewhere" / "blind-stage1")  # 不在 ~/.t3/worktrees 底下
+    blind_copy = wt_base / "eval-copy"  # 不是 linked worktree，是放在 worktrees/<專案>/ 底下的一份獨立副本
+    (blind_copy / ".git").mkdir(parents=True)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    targets = {"neutral": blind, "plain": blind_elsewhere, "copy": blind_copy}
+    aliases = [_alias(outside / name, target) for name, target in targets.items()]
+    ok_alias = _alias(outside / "fine", good)
+    notes_before, files_before = len(mem_notes.list_notes(state, "DemoProj")), _mem_files(state)
+    try:
+        for alias in aliases:
+            assert alias.resolve() == targets[alias.name].resolve()
+            allowed, why, _ = mem_gate.should_inject({"cwd": str(alias)}, env={}, state_dir=state, home=home)
+            assert allowed is False and why.startswith("G6:blind_worktree_token:"), (alias, why)
+            for argv in (["search", canary, "-p", "DemoProj"], ["search", canary], ["get", did, "-p", "DemoProj"],
+                         ["context", did, "-p", "DemoProj"], ["hot", "-p", "DemoProj"], ["list", "-p", "DemoProj"]):
+                rc, out = _cli(argv, cwd=alias, state=state, home=home)
+                assert rc == 0 and "已隔離" in out and canary not in out and did not in out, (alias, argv, out)
+            for argv in (["pitfall", "從別名偷寫一條", "-p", "DemoProj"], ["summary", "從別名偷寫摘要", "-p", "DemoProj"],
+                         ["forget", did, "-p", "DemoProj"], ["reindex", "-p", "DemoProj"], ["init", "-p", "DemoProj"]):
+                rc, out = _cli(argv, cwd=alias, state=state, home=home)
+                assert rc == 3 and "已隔離" in out, (alias, argv, out)
+            assert _stop(alias, "alias-1", _long_session(tmp_path, "alias-1"), state, home) == ""
+            assert _start({"cwd": str(alias), "session_id": "alias-2"}, state, home) == ""
+        assert len(mem_notes.list_notes(state, "DemoProj")) == notes_before
+        assert _mem_files(state) == files_before, "從別名進盲審 worktree 不得在記憶目錄留下任何檔案"
+        assert "從別名偷寫" not in _cli(["search", "從別名偷寫"], cwd=proj_root, state=state, home=home)[1]
+
+        # 對照：一般的路都還通（一般 worktree、指到一般 worktree 的別名、專案外的資料夾、Windows 上大小寫不同的同一條路徑）
+        readable = [(good, ["search", canary]), (good, ["search", canary, "-p", "DemoProj"]),
+                    (ok_alias, ["search", canary]), (ok_alias, ["search", canary, "-p", "DemoProj"]),
+                    (outside, ["search", canary, "-p", "DemoProj"])]
+        if os.name == "nt":
+            shouted = Path(str(proj_root).upper())
+            readable += [(shouted, ["search", canary]), (shouted, ["search", canary, "-p", "DemoProj"])]
+        for cwd, argv in readable:
+            rc, out = _cli(argv, cwd=cwd, state=state, home=home)
+            assert rc == 0 and canary in out, (cwd, argv, out)
+    finally:
+        for alias in (*aliases, ok_alias):
+            _drop_alias(alias)
+
+
+def test_explicit_project_and_reclassified_memories_respect_the_domain_boundary(tmp_path: Path) -> None:
+    """第 3 項：-p 跨不過領域；專案事後改領域，舊領域寫下的內容不會交給新領域（搜尋、前後文、全文、列表、開場注入、補摘要）。"""
+    home, state, root_w, _ = _env(tmp_path, "ProjW", "work/acme", decide=False)
+    _, _, root_p, _ = _env(tmp_path, "ProjP", "personal", decide=False)
+    _, _, root_p2, _ = _env(tmp_path, "ProjP2", "personal", decide=False)
+    _, _, root_corp, _ = _env(tmp_path, "ProjCorp", "work", decide=False)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    cfg = state / "cockpit" / "config.json"
+
+    def cli(argv: list[str], cwd: Path) -> tuple[int, str]:
+        return _cli(argv, cwd=cwd, state=state, home=home)
+
+    def set_domain(project_id: str, domain: str) -> None:
+        rows = json.loads(cfg.read_text(encoding="utf-8"))["projects"]
+        cfg.write_text(json.dumps({"projects": [{**r, "domain": domain} if r["id"] == project_id else r for r in rows]},
+                                  ensure_ascii=False), encoding="utf-8")
+
+    wid = json.loads(cli(["summary", "WORK-CANARY-204 公司專案的收尾摘要，屬於內部資訊。", "--session", "w-0", "--json"], root_w)[1])["id"]
+    pid_note = json.loads(cli(["pitfall", "PERSONAL-CANARY-318 個人專案的踩坑。", "--json"], root_p)[1])["id"]
+    corp_note = json.loads(cli(["pitfall", "CORP-CANARY-560 公司共用層的踩坑。", "--json"], root_corp)[1])["id"]
+
+    # -p 指到別的領域：讀寫都拒絕，內容與 ID 都不外流；兩個方向都一樣
+    for cwd, target, canary, doc_id in ((root_w, "ProjP", "PERSONAL-CANARY-318", pid_note), (root_p, "ProjW", "WORK-CANARY-204", wid)):
+        for argv in (["search", canary], ["get", doc_id], ["context", doc_id], ["list"], ["hot"]):
+            rc, out = cli([*argv, "-p", target], cwd)
+            assert rc == 2 and "跨領域" in out and canary not in out and doc_id not in out, (cwd.name, argv, out)
+        before = len(mem_notes.list_notes(state, target))
+        for argv in (["pitfall", "跨領域偷寫一條"], ["summary", "跨領域偷寫摘要"], ["forget", doc_id]):
+            rc, out = cli([*argv, "-p", target], cwd)
+            assert rc == 2 and "跨領域" in out, (cwd.name, argv, out)
+        assert len(mem_notes.list_notes(state, target)) == before and mem_notes.find_note(state, target, doc_id) is not None
+    # 跟 --cross-project 同一條規則：子領域讀得到上層領域的專案，反過來不行
+    assert "CORP-CANARY-560" in cli(["search", "CORP-CANARY-560", "-p", "ProjCorp"], root_w)[1]
+    rc, out = cli(["search", "WORK-CANARY-204", "-p", "ProjW"], root_corp)
+    assert rc == 2 and "WORK-CANARY-204" not in out
+    # 對照：同領域的專案、不在任何專案裡的資料夾、專案指到自己，都照常
+    assert "PERSONAL-CANARY-318" in cli(["search", "PERSONAL-CANARY-318", "-p", "ProjP"], root_p2)[1]
+    assert "PERSONAL-CANARY-318" in cli(["search", "PERSONAL-CANARY-318", "-p", "ProjP"], outside)[1]
+    assert "WORK-CANARY-204" in cli(["search", "WORK-CANARY-204", "-p", "ProjW"], outside)[1]
+    assert "WORK-CANARY-204" in cli(["search", "WORK-CANARY-204", "-p", "ProjW"], root_w)[1]
+    assert corp_note in cli(["list", "-p", "ProjCorp"], root_w)[1]
+
+    # 還在工作領域時：每一條讀取路徑都看得到
+    assert "WORK-CANARY-204" in cli(["search", "WORK-CANARY-204"], root_w)[1]
+    assert "WORK-CANARY-204" in cli(["context", wid], root_w)[1] and "WORK-CANARY-204" in cli(["get", wid], root_w)[1]
+    assert wid in cli(["list"], root_w)[1]
+    assert "WORK-CANARY-204" in _start({"cwd": str(root_w), "session_id": "w-1"}, state, home)
+
+    # 專案在名冊被改成個人領域：工作領域寫下的那一條，哪一條路都讀不到（連 ID 都不回印）
+    set_domain("ProjW", "personal")
+    for argv in (["search", "WORK-CANARY-204"], ["context", wid], ["get", wid], ["list"], ["hot"]):
+        rc, out = cli(argv, root_w)
+        assert "WORK-CANARY-204" not in out and wid not in out, (argv, out)
+    assert cli(["context", wid], root_w)[0] == 1 and cli(["get", wid], root_w)[0] == 1
+    assert "WORK-CANARY-204" not in _start({"cwd": str(root_w), "session_id": "w-2"}, state, home)
+    assert "WORK-CANARY-204" not in cli(["search", "WORK-CANARY-204", "-p", "ProjW"], root_p)[1]  # 同為個人領域的別的專案也讀不到
+    assert mem_search.get(state, "ProjW", wid, env={})["ok"] is False
+    assert mem_search.context(state, "ProjW", wid, env={})["ok"] is False
+    assert mem_notes.latest_summary(state, "ProjW", "personal") is None
+    # 真相檔沒有被改，原本的領域還是讀得到（記憶跟著寫下時的領域走）
+    assert mem_search.get(state, "ProjW", wid, domain="work/acme", env={})["ok"] is True
+    assert mem_notes.latest_summary(state, "ProjW", "work/acme")["meta"]["id"] == wid
+    # 改領域之後新寫的，就是新領域的
+    new_id = json.loads(cli(["summary", "AFTER-MOVE-771 改成個人專案之後寫的摘要。", "--session", "w-9", "--json"], root_w)[1])["id"]
+    assert "AFTER-MOVE-771" in _start({"cwd": str(root_w), "session_id": "w-3"}, state, home)
+    assert new_id in cli(["list"], root_w)[1] and wid not in cli(["list"], root_w)[1]
+
+    # 對話原文與補摘要提醒同一條規則：工作領域收錄的那一場，改領域後不提醒、不印節錄、前後文也讀不到
+    set_domain("ProjW", "work/acme")
+    assert _stop(root_w, "w-long", _long_session(tmp_path, "w-long"), state, home) == ""
+    ep = next(i for i in _ids(cli(["search", "refresh 攔截器 遞迴", "--kind", "episodic"], root_w)[1]))
+    assert "backfill --session w-long" in _start({"cwd": str(root_w), "session_id": "w-4"}, state, home)
+    assert cli(["backfill", "--session", "w-long"], root_w)[0] == 0 and "攔截器" in cli(["context", ep], root_w)[1]
+    set_domain("ProjW", "personal")
+    opened = _start({"cwd": str(root_w), "session_id": "w-5"}, state, home)
+    assert "backfill" not in opened and "AFTER-MOVE-771" in opened
+    rc, out = cli(["backfill", "--session", "w-long"], root_w)
+    assert rc == 1 and "攔截器" not in out
+    rc, out = cli(["context", ep], root_w)
+    assert rc == 1 and "攔截器" not in out
+    assert "攔截器" not in cli(["search", "refresh 攔截器 遞迴"], root_w)[1]
+    # 同一場在改領域之後又接著寫：新收錄的那幾則是新領域的，看它的前後文與補摘要節錄時，舊領域的那幾則不會跟著出來
+    tfile = tmp_path / "t" / "w-long.jsonl"
+    with tfile.open("a", encoding="utf-8") as fh:
+        for role, text in (("user", "MOVED-TURN-433 改成個人專案後的新問題"), ("assistant", "MOVED-TURN-433 這是改領域之後的回覆。")):
+            fh.write(json.dumps({"type": role, "timestamp": "2026-12-03T08:00:00Z",
+                                 "message": {"role": role, "content": [{"type": "text", "text": text}]}}, ensure_ascii=False) + "\n")
+    assert _stop(root_w, "w-long", tfile, state, home) == ""
+    moved = _ids(cli(["search", "MOVED-TURN-433 回覆", "--kind", "episodic"], root_w)[1])[0]
+    rc, out = cli(["context", moved, "--before", "9", "--after", "9"], root_w)
+    assert rc == 0 and "MOVED-TURN-433" in out and "攔截器" not in out and "token" not in out
+    rc, out = cli(["backfill", "--session", "w-long"], root_w)
+    assert rc == 0 and "MOVED-TURN-433" in out and "攔截器" not in out and "token" not in out
+
+
+def test_nested_independent_repo_gets_its_own_project_not_the_outer_one(tmp_path: Path) -> None:
+    """第 4 項：外層專案已登記，內層有自己 .git 的專案裡的對話歸內層（自動登記內層），外層搜不到、開場也不注入外層的記憶。"""
+    home, state, proj_root, did = _env(tmp_path)
+    nested = proj_root / "vendor" / "VendorRepo"
+    (nested / ".git").mkdir(parents=True)
+    (nested / "src").mkdir()
+    plain = proj_root / "docs"
+    plain.mkdir()
+    own_wt = _linked_worktree(proj_root, proj_root / ".claude" / "worktrees" / "feat-x", branch="feat-x")
+    submodule = proj_root / "third_party" / "sub"
+    submodule.mkdir(parents=True)
+    (submodule / ".git").write_text("gitdir: ../../.git/modules/sub\n", encoding="utf-8")
+
+    def gate(cwd: Path) -> tuple[bool, str, str]:
+        ok, why, proj = mem_gate.should_inject({"cwd": str(cwd)}, env={}, state_dir=state, home=home)
+        return ok, why, (proj or {}).get("project_id", "")
+
+    for cwd in (nested, nested / "src", submodule):
+        assert gate(cwd) == (False, "G5:nested_repo_unregistered", ""), cwd
+    for cwd in (proj_root, plain, own_wt):  # 外層自己的資料夾與外層自己的 worktree 不受影響
+        assert gate(cwd) == (True, "G4:registered_project", "DemoProj"), cwd
+
+    # 內層還沒登記：開場不注入外層的決策，讀取也不會去讀外層
+    assert did in _start({"cwd": str(plain), "session_id": "o-0"}, state, home)
+    assert _start({"cwd": str(nested / "src"), "session_id": "v-0"}, state, home) == ""
+    rc, out = _cli(["search", "bigram 分詞"], cwd=nested / "src", state=state, home=home)
+    assert rc == 2 and "還沒登記" in out and did not in out
+
+    # 內層收尾：原文歸內層，自動登記的是內層的根目錄（不是 src，也不是外層）
+    tfile = _transcript(tmp_path / "t" / "vendor-1.jsonl", [
+        ("user", "VENDOR-CANARY-842 這個相依套件要怎麼升級"),
+        ("assistant", "VENDOR-CANARY-842 先鎖版本，再跑相容性測試。"),
+    ])
+    assert _stop(nested / "src", "vendor-1", tfile, state, home) == ""
+    assert json.loads((state / "mem" / "projects.json").read_text(encoding="utf-8"))["projects"] == [
+        {"id": "VendorRepo", "path": str(nested)}]
+    assert (state / "mem" / "vendorrepo" / "episodic.sqlite").is_file()
+    assert not (state / "mem" / "demoproj" / "episodic.sqlite").exists(), "內層的對話原文被寫進了外層專案"
+    assert "VENDOR-CANARY-842" not in _cli(["search", "VENDOR-CANARY-842 升級"], cwd=proj_root, state=state, home=home)[1]
+    assert "VENDOR-CANARY-842" in _cli(["search", "VENDOR-CANARY-842 升級"], cwd=nested / "src", state=state, home=home)[1]
+    assert gate(nested / "src") == (True, "G4:registered_project", "VendorRepo")
+
+    # 寫入指令同一條規則；外層資料夾裡的對話與記憶照樣歸外層
+    inner_note = json.loads(_cli(["pitfall", "INNER-NOTE-655 內層專案的踩坑。", "--json"], cwd=nested, state=state, home=home)[1])
+    assert Path(inner_note["path"]).is_relative_to(state / "status" / "VendorRepo")
+    assert _stop(plain, "outer-1", _long_session(tmp_path, "outer-1"), state, home) == ""
+    assert (state / "mem" / "demoproj" / "episodic.sqlite").is_file()
+    assert "攔截器" in _cli(["search", "refresh 攔截器"], cwd=plain, state=state, home=home)[1]
+    assert "攔截器" not in _cli(["search", "refresh 攔截器"], cwd=nested, state=state, home=home)[1]
+
+
+def test_corrupt_project_registry_is_reported_and_never_overwritten(tmp_path: Path) -> None:
+    """第 5 項：專案名冊殘缺或形狀不對時，逐位元組保留原檔、回報名冊損壞、傳回非零；修好之後照常，8 個同時登記一筆不少。"""
+    home, state, proj_root, _ = _env(tmp_path, decide=False)
+    other = tmp_path / "elsewhere"
+    other.mkdir()
+    reg = state / "mem" / "projects.json"
+
+    def repo(name: str) -> Path:
+        (tmp_path / "repos" / name / ".git").mkdir(parents=True)
+        return tmp_path / "repos" / name
+
+    first = repo("First")
+    assert _cli(["init"], cwd=first, state=state, home=home)[0] == 0
+    good = reg.read_bytes()
+    damaged = {
+        "少了結尾的括號": good.rstrip()[:-1],
+        "整份是陣列": b"[]",
+        "projects 不是清單": b'{"projects": "x"}',
+        "有一列缺 path": b'{"projects": [{"id": "First"}]}',
+        "有一列不是物件": b'{"projects": ["First"]}',
+        "不是 UTF-8": b"\xff\xfe\x00{",
+        "空檔": b"",
+    }
+    for n, (label, raw) in enumerate(damaged.items()):
+        reg.write_bytes(raw)
+        fresh = repo(f"Fresh{n}")
+        for cwd, argv in ((fresh, ["init"]), (fresh, ["pitfall", "名冊壞掉時想寫一條"]), (fresh, ["search", "任何詞"]),
+                          (first, ["search", "任何詞"]), (other, ["search", "任何詞", "-p", "Unlisted"])):
+            rc, out = _cli(argv, cwd=cwd, state=state, home=home)
+            assert rc == 1 and "專案名冊損壞" in out and str(reg) in out, (label, argv, out)
+        with pytest.raises(omnikit_mem.RegistryCorrupt):
+            omnikit_mem.register_project(state, fresh, env={})
+        assert _stop(fresh, f"s-{n}", _long_session(tmp_path, f"s-{n}"), state, home) == ""
+        assert not (state / "mem" / f"fresh{n}").exists() and not (state / "status" / f"Fresh{n}").exists(), label
+        health = omnikit_mem.roundtrip(state, env={}, home=home, cwd_a=proj_root, cwd_b=other)
+        assert health["ok"] is False and "專案名冊損壞" in health["line"], label
+        assert reg.read_bytes() == raw, f"{label}：壞掉的名冊被改寫了"
+        assert sorted(p.name for p in reg.parent.iterdir() if p.is_file()) == ["projects.json"], label
+        # 登記在別處（戰情台設定）的專案不靠這份名冊，照常可用
+        assert _cli(["search", "任何詞"], cwd=proj_root, state=state, home=home)[0] == 0
+
+    # 修好之後照常登記；手寫的其他欄位與每一列的額外欄位都原樣留著
+    reg.write_text(json.dumps({"note": "手寫的備註", "projects": [{"id": "First", "path": str(first), "domain": "work/acme"}]}),
+                   encoding="utf-8")
+    assert _cli(["init"], cwd=repo("Later"), state=state, home=home)[0] == 0
+    doc = json.loads(reg.read_text(encoding="utf-8"))
+    assert doc["note"] == "手寫的備註" and doc["projects"] == [
+        {"id": "First", "path": str(first), "domain": "work/acme"}, {"id": "Later", "path": str(tmp_path / "repos" / "Later")}]
+
+    # 名冊正常時，8 個同時登記全部成功、一筆不少
+    roots = [repo(f"Concurrent{i}") for i in range(8)]
+    codes: list[int | None] = [None] * 8
+
+    def register(i: int) -> None:
+        codes[i] = _cli(["init"], cwd=roots[i], state=state, home=home)[0]
+
+    threads = [threading.Thread(target=register, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=60)
+    assert codes == [0] * 8
+    ids = [p["id"] for p in json.loads(reg.read_text(encoding="utf-8"))["projects"]]
+    assert sorted(ids) == sorted(["First", "Later", *(f"Concurrent{i}" for i in range(8))])
+
+
+def test_forgotten_note_id_is_never_reissued_and_retrying_forget_is_harmless(tmp_path: Path) -> None:
+    """第 6 項：忘掉之後同一天同標題的新筆記拿到不同的 ID；拿舊 ID 重試 forget 不會刪到新的那一條。"""
+    home, state, proj_root, _ = _env(tmp_path, decide=False)
+
+    def cli(argv: list[str]) -> tuple[int, str]:
+        return _cli(argv, cwd=proj_root, state=state, home=home)
+
+    def write(kind: str, text: str) -> dict:
+        return json.loads(cli([kind, text, "--title", "same-title", "--json"])[1])
+
+    old = write("pitfall", "OLD-BODY-128 舊的那一條。")
+    assert cli(["forget", old["id"]])[0] == 0 and not Path(old["path"]).exists()
+    new = write("pitfall", "NEW-BODY-129 後來新增的同名筆記。")
+    assert new["id"] != old["id"]
+    assert (old["id"].split("-")[2], new["id"].split("-")[2]) == ("01", "02"), "忘掉的筆記用過的序號不能再發"
+
+    rc, out = cli(["forget", old["id"]])
+    assert rc == 0 and "先前已經忘掉" in out and "沒有動任何東西" in out
+    assert Path(new["path"]).is_file(), "重試舊 ID 的 forget 刪到了新的筆記"
+    rc, text = cli(["get", new["id"]])
+    assert rc == 0 and "NEW-BODY-129" in text
+    tomb = [json.loads(ln)["doc_id"] for ln in (state / "mem" / "demoproj" / "forget.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert tomb == [old["id"]], "重試不重複記墓碑"
+
+    # 重建索引、重跑 init 之後：新的還在，舊的不回來
+    assert cli(["reindex"])[0] == 0 and cli(["init"])[0] == 0
+    assert "NEW-BODY-129" in cli(["get", new["id"]])[1] and cli(["get", old["id"]])[0] == 1
+    assert _ids(cli(["search", "NEW-BODY-129 OLD-BODY-128"])[1]) == [new["id"]]
+
+    # 再忘掉、再寫：序號一路往後；摘要是同一套
+    assert cli(["forget", new["id"]])[0] == 0
+    third = write("pitfall", "THIRD-BODY-130 第三次寫同一個標題。")
+    assert third["id"].split("-")[2] == "03" and len({old["id"], new["id"], third["id"]}) == 3
+    s1 = write("summary", "SUMMARY-ONE-131 第一條摘要。")
+    assert cli(["forget", s1["id"]])[0] == 0
+    s2 = write("summary", "SUMMARY-TWO-132 第二條摘要。")
+    assert s2["id"] != s1["id"] and cli(["forget", s1["id"]])[0] == 0 and Path(s2["path"]).is_file()
+    # 從來沒存在過的 ID 還是回報找不到
+    assert cli(["forget", "P-20990101-01-nope"])[0] == 1
+
+
+def test_truncated_transcript_keeps_already_indexed_raw_text_until_explicit_forget(tmp_path: Path) -> None:
+    """第 7 項：同一場的來源檔變短（被截短或改寫）時，沒下 forget 就不能刪已收錄的原文；新內容照樣收錄。"""
+    home, state, proj_root, _ = _env(tmp_path, decide=False)
+    tfile = _transcript(tmp_path / "t" / "one.jsonl", [
+        ("user", "ARCHIVED-FIRST-615 部署前要先備份資料庫嗎"),
+        ("assistant", "ARCHIVED-FIRST-615 要，先做快照再部署。"),
+    ])
+    db = state / "mem" / "demoproj" / "episodic.sqlite"
+
+    def rows() -> list[tuple[str, str]]:
+        conn = sqlite3.connect(db)
+        try:
+            return [(str(i), str(b)) for i, b in conn.execute("SELECT doc_id, body FROM docs ORDER BY rowid")]
+        finally:
+            conn.close()
+
+    def fts_count(doc_id: str) -> int:
+        conn = sqlite3.connect(db)
+        try:
+            return sum(int(conn.execute(f"SELECT count(*) FROM {t} WHERE doc_id = ?", (doc_id,)).fetchone()[0])
+                       for t in ("fts_zh", "fts_en"))
+        finally:
+            conn.close()
+
+    assert _stop(proj_root, "one", tfile, state, home) == ""
+    first = rows()
+    assert len(first) == 2 and all("ARCHIVED-FIRST-615" in body for _, body in first)
+
+    # 來源檔被改寫成更短的內容
+    _transcript(tfile, [("assistant", "SHORT-NEW-906 改寫後。")])
+    assert _stop(proj_root, "one", tfile, state, home) == ""
+    after = rows()
+    assert after[:2] == first, "沒下 forget，已收錄的舊原文一則都不能少、也不能被蓋掉"
+    assert len(after) == 3 and "SHORT-NEW-906" in after[2][1] and after[2][0] not in {i for i, _ in first}
+    found = _cli(["search", "ARCHIVED-FIRST-615 SHORT-NEW-906", "--limit", "5"], cwd=proj_root, state=state, home=home)[1]
+    assert "ARCHIVED-FIRST-615" in found and "SHORT-NEW-906" in found
+
+    # 接著往下寫：只收新增的那一段
+    with tfile.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "assistant", "timestamp": "2026-12-02T09:00:00Z",
+                             "message": {"role": "assistant", "content": [{"type": "text", "text": "APPENDED-447 接著寫的一則。"}]}}) + "\n")
+    assert _stop(proj_root, "one", tfile, state, home) == ""
+    grown = rows()
+    assert grown[:3] == after and len(grown) == 4 and "APPENDED-447" in grown[3][1]
+
+    # 再被截短一次：前面每一代都還在，新的不撞號
+    _transcript(tfile, [("assistant", "SECOND-CUT-58。")])
+    assert _stop(proj_root, "one", tfile, state, home) == ""
+    final = rows()
+    assert final[:4] == grown and len(final) == 5 and len({i for i, _ in final}) == 5 and "SECOND-CUT-58" in final[4][1]
+
+    # 明確 forget 才刪：那一則從資料庫實體移除（含全文索引），其他則與供應商的 transcript 檔都不動
+    raw_before = tfile.read_bytes()
+    gone = first[0][0]
+    assert fts_count(gone) == 2
+    assert _cli(["forget", gone], cwd=proj_root, state=state, home=home)[0] == 0
+    left = rows()
+    assert left == final[1:] and fts_count(gone) == 0
+    assert tfile.read_bytes() == raw_before
+    assert _stop(proj_root, "one", tfile, state, home) == "" and rows() == left, "忘掉的那一則不會因為再收一次而回來"
+
+
+def test_first_step_stdout_stays_within_960_bytes_counting_fixed_fields_and_line_endings(tmp_path: Path) -> None:
+    """第 8 項：第一步實際印出的內容（每行固定欄位、分隔、Windows 的 CRLF、最後的換行都算）不超過 960 bytes。"""
+    home, state, proj_root, _ = _env(tmp_path, decide=False)
+    _, _, root_b, _ = _env(tmp_path, "ProjB", "personal", decide=False)
+    ids = []
+    for i in range(12):
+        text = "BUDGET-CANARY-58 " + "測試中文候選結果" * 12 + f" seq{i}"
+        ids.append(json.loads(_cli(["pitfall", text, "--title", f"note-{i}", "--json"], cwd=proj_root, state=state, home=home)[1])["id"])
+    for i in range(4):
+        _cli(["pitfall", "BUDGET-CANARY-58 " + "別的專案的候選結果" * 12 + f" other{i}", "--title", f"other-{i}"],
+             cwd=root_b, state=state, home=home)
+    assert _cli(["supersede", ids[0], "--by", ids[1]], cwd=proj_root, state=state, home=home)[0] == 0
+
+    def printed(extra: list[str]) -> tuple[list[str], int, dict]:
+        buf = io.StringIO()
+        assert omnikit_mem.main(["--state-dir", str(state), "search", "BUDGET-CANARY-58", *extra], cwd=proj_root, env={},
+                                home=home, out=buf) == 0
+        raw = buf.getvalue()
+        assert raw.endswith("\n") and raw.encode("utf-8").decode("utf-8") == raw
+        as_json = json.loads(_cli(["search", "BUDGET-CANARY-58", *extra, "--json"], cwd=proj_root, state=state, home=home)[1])
+        return raw[:-1].split("\n"), len(raw.replace("\n", "\r\n").encode("utf-8")), as_json
+
+    cases = [([], 3, 12), (["--limit", "1"], 1, 12), (["--limit", "5"], 5, 12), (["--limit", "12"], 12, 12),
+             (["--limit", "50"], 50, 12), (["--limit", "12", "--cross-project"], 12, 16), (["--limit", "50", "--cross-project"], 50, 16)]
+    for extra, limit, total in cases:
+        lines, size, as_json = printed(extra)
+        assert size <= mem_search.MAX_TOTAL_BYTES == 960, (extra, size)
+        listed = [ln for ln in lines if LINE_RE.match(ln)]
+        assert listed and len(listed) == len(as_json["results"]), (extra, lines)
+        assert all(r["snippet"] for r in as_json["results"]), "列出來的每一筆都要有節錄"
+        omitted = min(limit, total) - len(listed)
+        assert as_json["omitted"] == omitted, (extra, as_json["omitted"])
+        if omitted:
+            assert len(lines) == len(listed) + 1 and lines[-1].startswith(f"（另有 {omitted} 筆"), (extra, lines[-1])
+        else:
+            assert len(lines) == len(listed), (extra, lines)
+    # 預設 3 筆放得下，不會被砍；要 12 筆時固定欄位就放不下 12 行，少列並講明，不超額
+    assert len(printed([])[0]) == 3 and printed([])[2]["omitted"] == 0
+    twelve = printed(["--limit", "12"])
+    assert 2 <= len(twelve[2]["results"]) < 12 and twelve[2]["omitted"] == 12 - len(twelve[2]["results"])
+    # 已取代的那一筆排在最後面；被少列時先拿掉的就是它
+    assert ids[0] not in [r["id"] for r in twelve[2]["results"]]
+
+    # 純英數的長內容會把每筆節錄填到剛好滿（沒有中文字的 3-byte 邊界可以躲）：行尾少算 1 byte 就會超過
+    _, _, root_c, _ = _env(tmp_path, "ProjC", "personal", decide=False)
+    for i in range(3):
+        _cli(["pitfall", "ASCIIFILL77 " + "abcdefghi " * 110 + f"tail{i}", "--title", f"fill-{i}"], cwd=root_c, state=state, home=home)
+    buf = io.StringIO()
+    assert omnikit_mem.main(["--state-dir", str(state), "search", "ASCIIFILL77"], cwd=root_c, env={}, home=home, out=buf) == 0
+    filled = len(buf.getvalue().replace("\n", "\r\n").encode("utf-8"))
+    assert 957 <= filled <= 960, filled

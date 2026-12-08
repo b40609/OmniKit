@@ -9,10 +9,11 @@
 - G2：payload 含 agent_id / agent_type / compact / 子代理旗標，或缺 cwd → off；
 - G3：同時檢查「原始 cwd」與「realpath(cwd)」，任一落於 ~/.t3/scratch、~/.omnikit/harness 或系統暫存根目錄 → off
       （防 scratch 底下 git worktree 或指向專案的 junction 繞過）；
-- G4：realpath(cwd) 落於已登記專案根目錄底下（最長前綴）→ 放行該專案；
+- G4：realpath(cwd) 落於已登記專案根目錄底下（最長前綴）→ 放行該專案；但 cwd 與該根目錄之間隔著另一個 git 專案
+      （最近的 .git 不是這個專案自己的 linked worktree）時不算，回 G5:nested_repo_unregistered；
 - G5：否則必須位於 ~/.t3/worktrees/<Project>/<name>/ 且 .git 為檔案（純讀檔對回主 repo）→ 放行該專案；
-- G6：僅對 G5 的 worktree <name> 片段切詞（[-_./]），含 blind|eval|sandbox|review|verdict|scratch → off
-      （絕不檢查專案根目錄以下路徑，如 engine/skills/omnikit-eval 照常放行）；
+- G6：僅對 worktree <name> 片段切詞（[-_./]），含 blind|eval|sandbox|review|verdict|scratch → off
+      （原始路徑與真實路徑都驗，先於 G4；絕不檢查專案根目錄以下路徑，如 engine/skills/omnikit-eval 照常放行）；
 - G7：回傳該專案所屬 domain（預設 personal，或依專案登記／NOW.md 領域設定），跨 domain 嚴格隔離。
 """
 from __future__ import annotations
@@ -274,6 +275,22 @@ def _match_registered(norm_target: str, projects: list[dict[str, str]]) -> dict[
     return best
 
 
+def _nested_repo_below(c_real: str, root_norm: str) -> bool:
+    """cwd 與已登記根目錄之間是否隔著另一個 git 專案：往上找最近的 .git，找到且不是「這個專案自己的 linked worktree」就算。
+
+    外層專案已登記時，內層獨立 repo（自己的 .git 目錄、submodule、別的 repo 的 worktree）裡的對話不能掛到外層。純讀檔，不開 git 子行程。
+    """
+    base = root_norm.rstrip("\\/")
+    cur = Path(c_real)
+    for _ in range(40):
+        if str(cur) == base or not _inside(str(cur), base) or cur.parent == cur:
+            return False
+        if os.path.lexists(cur / ".git"):
+            return _resolve_worktree_info(cur)[0] != base
+        cur = cur.parent
+    return False
+
+
 def should_inject(
     payload: dict[str, Any] | None,
     *,
@@ -327,27 +344,33 @@ def should_inject(
     if c_real in (_norm_raw(h), _norm_real(h)):
         return False, "G3:home_root", None
 
-    # G6 前置守門（先於 G4）：原始邏輯路徑落於 worktrees/<Project>/<wt_name> 時先檢查盲審名稱，防指向主 repo 的 junction 繞過
+    # G6 前置守門（先於 G4）：原始路徑與真實路徑只要有一個落於 worktrees/<Project>/<wt_name> 就先檢查盲審名稱。
+    # 兩個方向都要擋：指向主 repo 的 junction（原始路徑是盲審 worktree），與工作區外中性名稱、指向盲審 worktree 的 junction（真實路徑才是）。
     wt_bases = [norm for tb in t3_bases for norm in (_norm_raw(tb / "worktrees"), _norm_real(tb / "worktrees"))]
     raw_wt_rel = _worktree_rel_under(c_raw, wt_bases)
-    if raw_wt_rel:
-        raw_parts = [seg for seg in raw_wt_rel.split(os.sep) if seg]
-        if len(raw_parts) >= 2 and _has_blind_token(raw_parts[1]):
-            return False, f"G6:blind_worktree_token:{raw_parts[1]}", None
+    for rel in (raw_wt_rel, _worktree_rel_under(c_real, wt_bases)):
+        rel_parts = [seg for seg in (rel or "").split(os.sep) if seg]
+        if len(rel_parts) >= 2 and _has_blind_token(rel_parts[1]):
+            return False, f"G6:blind_worktree_token:{rel_parts[1]}", None
 
-    # linked worktree（含 T3 t3-<hash> 與專案內 .claude/worktrees/*）純讀檔驗 HEAD 分支名與 worktree 目錄名
+    # linked worktree（含 T3 t3-<hash> 與專案內 .claude/worktrees/*）純讀檔驗 HEAD 分支名與 worktree 目錄名；
+    # 經 junction 或 symlink 進來時，真實路徑上的目錄名也要驗（別名取得再中性也一樣）
     main_repo, wt_branch, wt_dir_name = _resolve_worktree_info(Path(raw_cwd))
-    if main_repo is not None:
-        if _has_blind_token(wt_branch):
-            return False, f"G6:blind_worktree_branch:{wt_branch}", None
-        if _has_blind_token(wt_dir_name):
-            return False, f"G6:blind_worktree_token:{wt_dir_name}", None
+    real_names = _resolve_worktree_info(Path(c_real)) if c_real != c_raw else (None, None, None)
+    for repo_norm, branch, dir_name in ((main_repo, wt_branch, wt_dir_name), real_names):
+        if repo_norm is not None:
+            if _has_blind_token(branch):
+                return False, f"G6:blind_worktree_branch:{branch}", None
+            if _has_blind_token(dir_name):
+                return False, f"G6:blind_worktree_token:{dir_name}", None
 
     reg = projects if projects is not None else registered_projects(sdir, env=e)
 
-    # G4：已登記專案根目錄內（最長前綴）
+    # G4：已登記專案根目錄內（最長前綴）。中間隔著另一個 git 專案時不算這個專案的：交回 G5，由呼叫端照最近的 git 根目錄處理
     hit = _match_registered(c_real, reg)
     if hit is not None:
+        if _nested_repo_below(c_real, _norm_real(hit["root"])):
+            return False, "G5:nested_repo_unregistered", None
         return True, "G4:registered_project", hit
 
     # G5：僅允許 <t3_base>/worktrees/<Project>/<name>/ 底下之 linked worktree 對回已登記主 repo

@@ -35,7 +35,9 @@ import mem_notes
 import status as status_mod
 
 DEFAULT_LIMIT = 3
-MAX_TOTAL_BYTES = 960          # 第一步整份輸出的硬上限（UTF-8 bytes），每筆節錄平均分配
+MAX_TOTAL_BYTES = 960          # 第一步整份輸出的硬上限（實際印到 stdout 的 UTF-8 bytes，含每行固定欄位與行尾）
+NEWLINE_BYTES = 2              # 每行行尾算 2 bytes：Windows 的 stdout 會把換行寫成 CRLF，最後一行後面也有一個
+MIN_SNIPPET_BYTES = 40         # 每筆節錄至少要有這麼多 bytes 才值得列；放不下就少列幾筆
 CANDIDATES_PER_TABLE = 200     # 每張 FTS 表取多少候選進重排
 MAX_QUERY_TERMS = 96           # 防呆上限（遠高於一般問句；舊版是 12）
 MIN_LOCAL = 0.10               # 集中度低於這個值的結果不回；一筆都不剩就回「查無」
@@ -44,6 +46,8 @@ K1, B_LEN = 1.2, 0.3           # 詞頻飽和與長度正規化（對話訊息�
 COV_POW, LOCAL_BASE = 1.0, 0.5 # 分數 = BM25 × 涵蓋率^COV_POW ×（LOCAL_BASE＋集中度）
 PRIOR_DECISION, PRIOR_NOTE, PRIOR_FINAL, PRIOR_RECENCY = 1.3, 1.2, 1.15, 0.10
 UNVERIFIED = "未驗證，用前先查"
+# 不把 ID 印回去：踩坑與摘要的 ID 帶著標題字樣，而讀的人可能站在看不到那一筆的領域
+NOT_FOUND = "找不到這個 ID 的記憶（先用 search 確認 ID；別的領域寫下的記憶這裡讀不到）"
 AGENT_KINDS = frozenset({"pitfall", "summary"})
 KIND_LABELS = {"decision": "決策", "pitfall": "踩坑", "summary": "摘要", "episodic": "對話",
                "handoff": "交接", "report": "報告", "spec": "規格"}
@@ -341,38 +345,51 @@ def search(
     # 現役永遠排在已取代之前；同層依分數，再依日期新到舊
     ranked = sorted(scored, key=lambda d: (d["_superseded"], -d["_final_score"], _neg_date(d), d["doc_id"]))
     picked = ranked[: max(1, limit)]
-    out: list[dict[str, Any]] = []
-    for d in picked:
-        row = {
-            "id": d["doc_id"], "project_id": d["_pid"], "kind": d["kind"], "date": str(d.get("valid_from") or "")[:10],
-            "status": "superseded" if d["_superseded"] else d["status"], "superseded": d["_superseded"],
-            "superseded_by": d["_sup_by"], "unverified": d["kind"] in AGENT_KINDS and d.get("decided_by") != "user",
-            "score": round(d["_final_score"], 4), "coverage": round(d["_cov"], 3), "local": round(d["_local"], 3),
-            "snippet": "", "foreign": d["_pid"] if d["_pid"].casefold() != pid.casefold() else "",
-        }
-        overhead = len(format_line(len(out) + 1, row).encode("utf-8")) + 1
-        budget = max(40, max_bytes // len(picked) - overhead)
-        row["snippet"] = _snippet(d["_text"], d["_hits"], d["_idf"], budget)
-        out.append(row)
-    return _result(pid, target_domain, query, out)
+    rows = [{
+        "id": d["doc_id"], "project_id": d["_pid"], "kind": d["kind"], "date": str(d.get("valid_from") or "")[:10],
+        "status": "superseded" if d["_superseded"] else d["status"], "superseded": d["_superseded"],
+        "superseded_by": d["_sup_by"], "unverified": d["kind"] in AGENT_KINDS and d.get("decided_by") != "user",
+        "score": round(d["_final_score"], 4), "coverage": round(d["_cov"], 3), "local": round(d["_local"], 3),
+        "snippet": "", "foreign": d["_pid"] if d["_pid"].casefold() != pid.casefold() else "",
+    } for d in picked]
+    # 預算算的是「真的印到 stdout 的 bytes」：每一行的固定欄位（序號、ID、日期、類型、標籤、分隔）與行尾都算進去，
+    # 剩下的才平分給節錄。固定欄位就放不下時少列幾筆（從排名後面的拿掉）並在最後一行講明，不超額。
+    fixed = [len(format_line(i + 1, r).encode("utf-8")) + NEWLINE_BYTES for i, r in enumerate(rows)]
+    keep = len(rows)
+
+    def room(n: int) -> int:
+        more = len(_more_line(len(rows) - n).encode("utf-8")) + NEWLINE_BYTES if n < len(rows) else 0
+        return max_bytes - sum(fixed[:n]) - more
+
+    while keep > 1 and room(keep) < keep * MIN_SNIPPET_BYTES:
+        keep -= 1
+    budget = max(0, room(keep)) // keep
+    for d, row in zip(picked[:keep], rows[:keep]):
+        row["snippet"] = _snippet(d["_text"], d["_hits"], d["_idf"], budget) if budget >= 8 else ""
+    return _result(pid, target_domain, query, rows[:keep], omitted=len(rows) - keep)
 
 
 def _neg_date(d: dict[str, Any]) -> int:
     return -mem._date_sort_num(d.get("valid_from"))
 
 
-def _result(pid: str, domain: str, query: str, rows: list[dict[str, Any]]) -> dict[str, Any]:
+def _more_line(omitted: int) -> str:
+    return f"（另有 {omitted} 筆排在後面沒列出：整份輸出有 bytes 上限，加關鍵詞或 --kind 縮小範圍）"
+
+
+def _result(pid: str, domain: str, query: str, rows: list[dict[str, Any]], *, omitted: int = 0) -> dict[str, Any]:
     if not rows:
         text = f"查無符合的記憶（專案 {pid}）。換關鍵詞再查，或這件事可能沒發生過。"
     else:
-        text = "\n".join(format_line(i + 1, r) for i, r in enumerate(rows))
+        text = "\n".join([*(format_line(i + 1, r) for i, r in enumerate(rows)), *([_more_line(omitted)] if omitted else [])])
     return {"ok": True, "project_id": pid, "domain": domain, "query": query, "abstained": not rows,
-            "results": rows, "text": text}
+            "results": rows, "omitted": omitted, "text": text}
 
 
 # ---------- 第二步：前後文；第三步：全文 ----------
 
-def _find_doc(state_dir: Path, pid: str, doc_id: str) -> tuple[dict[str, Any] | None, Path | None]:
+def _find_doc(state_dir: Path, pid: str, doc_id: str, domain: str) -> tuple[dict[str, Any] | None, Path | None]:
+    """依 ID 取一筆。跟第一步同一條領域邊界：這一筆寫下時的領域，現在的領域看不到就當作沒有（Q12）。"""
     if doc_id in mem.load_forgotten(state_dir, pid):
         return None, None
     for name in ("index.sqlite", "episodic.sqlite"):
@@ -383,7 +400,7 @@ def _find_doc(state_dir: Path, pid: str, doc_id: str) -> tuple[dict[str, Any] | 
             conn.row_factory = sqlite3.Row
             row = conn.execute("SELECT * FROM docs WHERE doc_id = ?", (doc_id,)).fetchone()
             if row is not None:
-                return dict(row), db
+                return (dict(row), db) if mem._domain_matches(str(row["domain"]), domain) else (None, None)
     return None, None
 
 
@@ -412,14 +429,15 @@ def _focus(body: str, query: str, limit_bytes: int) -> str:
 
 
 def context(state_dir: Path, project_id: str, doc_id: str, *, query: str = "", before: int = 2, after: int = 2,
-            max_bytes: int = 2400, env: dict[str, str] | None = None) -> dict[str, Any]:
+            max_bytes: int = 2400, domain: str = "", env: dict[str, str] | None = None) -> dict[str, Any]:
     """第二步：看某一筆的前後文。對話原文回同一場的前後幾則；其他種類回該筆最相關的一段。"""
     if _isolated(env):
         return {"ok": True, "isolated": True, "text": ""}
     pid = status_mod.validate_project_id(project_id)
-    doc, db = _find_doc(state_dir, pid, doc_id)
+    target_domain = mem_notes.proj_domain_of(state_dir, pid, domain, env)
+    doc, db = _find_doc(state_dir, pid, doc_id, target_domain)
     if doc is None or db is None:
-        return {"ok": False, "error": f"找不到 {doc_id}（先用 search 確認 ID）", "text": ""}
+        return {"ok": False, "error": NOT_FOUND, "text": ""}
     lines = [_head_line(state_dir, pid, doc)]
     if doc["kind"] != "episodic":
         lines.append(_focus(doc.get("body") or doc.get("why") or "", query, max_bytes - len(lines[0].encode("utf-8")) - 8))
@@ -427,8 +445,8 @@ def context(state_dir: Path, project_id: str, doc_id: str, *, query: str = "", b
     forgotten = mem.load_forgotten(state_dir, pid)
     with contextlib.closing(mem._ro_connect(db)) as conn:
         rows = [(str(r[0]), str(r[1]), str(r[2])) for r in conn.execute(
-            "SELECT doc_id, decided_by, body FROM docs WHERE rel_path = ? ORDER BY rowid", (doc["rel_path"],))
-            if str(r[0]) not in forgotten]
+            "SELECT doc_id, decided_by, body, domain FROM docs WHERE rel_path = ? ORDER BY rowid", (doc["rel_path"],))
+            if str(r[0]) not in forgotten and mem._domain_matches(str(r[3]), target_domain)]
     pos = next((i for i, r in enumerate(rows) if r[0] == doc_id), 0)
     lo, hi = max(0, pos - max(0, before)), min(len(rows), pos + max(0, after) + 1)
     side = max(160, (max_bytes // 2) // max(1, hi - lo - 1)) if hi - lo > 1 else 0
@@ -442,15 +460,15 @@ def context(state_dir: Path, project_id: str, doc_id: str, *, query: str = "", b
     return {"ok": True, "id": doc_id, "session": doc["rel_path"], "position": [pos + 1, len(rows)], "text": "\n".join(lines)}
 
 
-def get(state_dir: Path, project_id: str, doc_id: str, *, max_bytes: int = 0,
+def get(state_dir: Path, project_id: str, doc_id: str, *, max_bytes: int = 0, domain: str = "",
         env: dict[str, str] | None = None) -> dict[str, Any]:
     """第三步：取全文。有文字真相檔的讀真相檔（去敏後），對話原文讀索引裡存的那一則。"""
     if _isolated(env):
         return {"ok": True, "isolated": True, "text": ""}
     pid = status_mod.validate_project_id(project_id)
-    doc, _ = _find_doc(state_dir, pid, doc_id)
+    doc, _ = _find_doc(state_dir, pid, doc_id, mem_notes.proj_domain_of(state_dir, pid, domain, env))
     if doc is None:
-        return {"ok": False, "error": f"找不到 {doc_id}（先用 search 確認 ID）", "text": ""}
+        return {"ok": False, "error": NOT_FOUND, "text": ""}
     body = doc.get("body") or ""
     src = mem.status_proj_dir(state_dir, pid) / str(doc.get("rel_path") or "")
     if doc["kind"] != "episodic" and src.is_file() and not mem.is_excluded_path(src):
