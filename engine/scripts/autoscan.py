@@ -1013,6 +1013,9 @@ def main(argv=None, *, home: Path | None = None, environ: dict | None = None):
             md = autoscan_report.render(res)
             write_output(Path(args.report), md)
             print(f"已寫出建議配置：{args.report}")
+        else:
+            # 開場提示叫使用者跑的是 scan；scan 只寫統計，下一步印出實際路徑（不假設 ~/.omnikit/current 存在）
+            print(f"看一頁建議配置：uv run {Path(__file__).resolve().as_posix()} report")
         return 0
     if args.cmd == "check":
         t0 = time.perf_counter()

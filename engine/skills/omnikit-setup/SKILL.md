@@ -47,7 +47,9 @@ uv run scripts/setup.py scan --project <使用者現在的專案資料夾>
 | 名稱 `name` | `suggested_profile`（重設用上次名稱） | git 名字或登入名 |
 | 評估工具 `evaluate_tools` | 先不要（false） | 精簡開箱的 5 個 skill 不含評估（Q23） |
 
-語言、詳略與自主程度照建議頁那幾行（`language`：`zh-TW`／`en`；`verbosity`：`concise`／`detailed`；`autonomy`）。寫成答案 JSON 存到 `omnikit.answers_file`（格式見 `engine/schema/answers.schema.json`；`evaluate_tools` 為 false 時省略 `projects`），先跑預覽：
+**先問推不出來的，再寫答案**：建議頁 `問題` 段的題目，加上 `suggested_profile` 是 null 時的名稱，一起問完（Claude Code 用 AskUserQuestion，一次最多 4 題；Codex 列編號題）。選項照建議頁，第一個是建議。`問題：0 題` 且有建議名稱就不問。
+
+語言、詳略與自主程度照建議頁那幾行或剛才的回答（`language` 只收 `zh-TW`／`en`；`verbosity`：`concise`／`detailed`；`autonomy`）。寫成答案 JSON 存到 `omnikit.answers_file`（格式見 `engine/schema/answers.schema.json`；`evaluate_tools` 為 false 時省略 `projects`），先跑預覽：
 
 ```
 uv run scripts/setup.py profile --answers <answers_file>
@@ -55,7 +57,6 @@ uv run scripts/setup.py profile --answers <answers_file>
 
 一次給使用者看：建議表、預覽的 `AGENTS.md`、預覽最後的提醒（例如「套用時不裝 omnikit-eval」），說明這份會跟安全底線（`data/rules/baseline.md`）一起生效、底線不能放寬，然後問：「回『照建議』就建立並套用，或說『改第 N 行』。」
 
-- **只問推不出來的**：建議頁 `問題` 段的題目，加上 `suggested_profile` 是 null 時的名稱，一起問完（Claude Code 用 AskUserQuestion，一次最多 4 題；Codex 列編號題）。選項照建議頁，第一個是建議。`問題：0 題` 就不問。
 - **改第 N 行**：照下面的選項改答案 JSON，重跑預覽再問一次。
   - 領域：`omnikit.domains` 的 `id`（可複選；超過 3 個提醒建議會變多；都不符合就選最接近的，把實際工作寫進 `background`，建好後可加私有領域）。`omnikit.private_modules` 一律啟用；`private_skipped` 非空要照實講哪個檔沒載入與原因。
   - 習慣（不限數量）：`anti-fake-done` 防假完工、`no-verification` 附真實測試輸出、`guesses` 先查證、`scope-creep` 只改需求範圍、`manual-steps` 能自動做別丟回手動、`breaks-existing` 不改壞舊功能、`too-long` 回覆精簡、`english-drift` 維持指定語言、`no-plan` 跨多檔先列步驟。超過 5 項提醒聚焦 3～5 項；`too-long` 與 `detailed` 矛盾要擇一。

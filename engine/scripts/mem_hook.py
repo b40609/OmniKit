@@ -17,7 +17,8 @@
   標「未驗證，用前先查」）。Codex 的 PostCompact 文件沒有這個欄位，Antigravity 沒有壓縮事件：兩家退回收尾時寫。
 - 自動盤點開場比對（2026-12-09，實驗中，Q26–Q27）：Antigravity 沒有跑 t3_watch.py，所以它的 SessionStart 在這裡
   接 autoscan_hook.hint（由 main() 注入；只對 Antigravity 的輸入，Claude 交給 t3_watch 免得印兩次）。有提示時多一個
-  injectSteps；跟熱頭合起來超過 1,400 B 就捨棄提示、保住熱頭。閘門與 G1–G7 無關（OMNIKIT_MEM=off 不關這行）。
+  injectSteps。熱頭自己的 <= 1,400 B 契約不變；提示單獨 <= MAX_NOTICE_BYTES、合起來 <= MAX_JSON_WITH_NOTICE_BYTES，
+  超過就捨棄提示、保住熱頭。閘門與 G1–G7 無關（OMNIKIT_MEM=off 不關這行）。
 """
 from __future__ import annotations
 
@@ -37,6 +38,10 @@ import transcript_parser
 
 MAX_JSON_BYTES = 1400
 START_BUDGET_S = 0.8
+# 自動盤點提示（只有 Antigravity 走這裡）：熱頭自己的 1,400 B 契約不動，提示另外算。
+# 提示單獨 <= 600 B（目前最長的四類變更約 420 B），熱頭＋提示整份 JSON <= 2,000 B；超過一律捨棄提示、保住熱頭。
+MAX_NOTICE_BYTES = 600
+MAX_JSON_WITH_NOTICE_BYTES = 2000
 
 
 def render_context(
@@ -78,21 +83,27 @@ def format_output(provider: str, text: str) -> str:
 
 
 def format_agy_with_notice(text: str, notice: str | None) -> str:
-    """Antigravity：熱頭之外再加一個自動盤點提示的 injectSteps；超過 MAX_JSON_BYTES 就只留熱頭（絕不因提示丟掉熱頭）。"""
-    if not notice:
-        return format_output("agy", text)
-    steps = [{"systemMessage": {"systemMessage": part}} for part in (text, notice) if part]
+    """Antigravity：熱頭之外再加一個自動盤點提示的 injectSteps。
+
+    熱頭照舊單獨守 MAX_JSON_BYTES（超過就跟以前一樣不注入熱頭）；提示另守 MAX_NOTICE_BYTES，
+    兩個合起來守 MAX_JSON_WITH_NOTICE_BYTES。任一超限都只捨棄提示，絕不因提示丟掉熱頭。
+    """
+    base = format_output("agy", text)
+    if not notice or len(notice.encode("utf-8")) > MAX_NOTICE_BYTES:
+        return base
+    steps = [{"systemMessage": {"systemMessage": text}}] if base else []
+    steps.append({"systemMessage": {"systemMessage": notice}})
     encoded = json.dumps({"injectSteps": steps}, ensure_ascii=False)
-    if len(encoded.encode("utf-8")) > MAX_JSON_BYTES:
-        return format_output("agy", text)
+    if len(encoded.encode("utf-8")) > MAX_JSON_WITH_NOTICE_BYTES:
+        return base
     return encoded
 
 
-def _autoscan_hint(payload: dict[str, Any]) -> str | None:
-    """自動盤點開場比對（autoscan_hook.py）；壞掉一律回 None。"""
+def _autoscan_hint(payload: dict[str, Any], *, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
+    """自動盤點開場比對（autoscan_hook.py）；env／home 跟熱頭用同一組（不給就是真實環境）；壞掉一律回 None。"""
     try:
         import autoscan_hook
-        return autoscan_hook.hint(payload)
+        return autoscan_hook.hint(payload, env=env, home=home)
     except Exception:  # noqa: BLE001
         return None
 
@@ -118,7 +129,7 @@ def handle_start(
     if not is_agy or scan_hint is None:
         return format_output("agy" if is_agy else "claude", text)
     try:
-        notice = scan_hint(payload)
+        notice = scan_hint(payload, env=env, home=home)
     except Exception:  # noqa: BLE001  開場比對壞掉不能吃掉記憶熱頭
         notice = None
     return format_agy_with_notice(text, notice.strip() if isinstance(notice, str) and notice.strip() else None)
@@ -252,6 +263,18 @@ def dispatch(raw: str, args: list[str], *, env: dict[str, str] | None = None, st
     return handle_start(raw, scan_hint=scan_hint, **where)
 
 
+def read_stdin() -> str:
+    """hook 輸入一律當 UTF-8 讀（三家送的都是 UTF-8 JSON），不跟系統語系走：中文 Windows 預設 cp950，
+    直接 sys.stdin.read() 會在中文路徑上解碼失敗（整份輸入變空）或讀成亂碼。壞掉的位元組換成 U+FFFD，
+    下游（mem_gate 找不到該路徑、autoscan_hook 見 U+FFFD 就靜默）一律 fail-closed。"""
+    try:
+        if sys.stdin is None or sys.stdin.isatty():
+            return ""
+        return sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
+    except (OSError, ValueError, AttributeError):
+        return ""
+
+
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if "--selftest" in args:
@@ -263,16 +286,15 @@ def main(argv: list[str] | None = None) -> int:
         assert handle_post_compact("{}") == "" and handle_post_compact('{"compact_summary": ""}') == ""
         assert dispatch('{"hook_event_name": "PreCompact"}', []) == ""
         # 自動盤點開場比對：只對 Antigravity；Claude 的輸入（沒有 hookEventName）不加提示
-        agy = handle_start('{"hookEventName": "SessionStart"}', scan_hint=lambda p: "OmniKit 自動盤點：x")
+        agy = handle_start('{"hookEventName": "SessionStart"}', scan_hint=lambda p, **k: "OmniKit 自動盤點：x")
         assert json.loads(agy) == {"injectSteps": [{"systemMessage": {"systemMessage": "OmniKit 自動盤點：x"}}]}
-        assert handle_start('{"hook_event_name": "SessionStart"}', scan_hint=lambda p: "OmniKit 自動盤點：x") == ""
+        assert handle_start('{"hook_event_name": "SessionStart"}', scan_hint=lambda p, **k: "OmniKit 自動盤點：x") == ""
         assert format_agy_with_notice("熱頭", "x" * 2000) == format_output("agy", "熱頭")
+        near_full = "熱" * 333  # 999 B：接近 mem.HOT_MAX_BYTES 的真實熱頭，加上最長的四類提示（約 420 B）也要留住提示
+        assert "y" * 420 in format_agy_with_notice(near_full, "y" * 420)
         print("mem_hook.py selftest：全部通過")
         return 0
-    try:
-        raw = sys.stdin.read() if not sys.stdin.isatty() else ""
-    except (OSError, ValueError):
-        raw = ""
+    raw = read_stdin()
     try:
         out = dispatch(raw, args, scan_hint=_autoscan_hint)
     except Exception:  # noqa: BLE001  Hook 故障絕不阻斷對話

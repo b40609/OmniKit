@@ -15,9 +15,11 @@
 一律 0 輸出（回 None）的情況：
 - 環境變數 OMNIKIT_AUTOSCAN_CHECK 是 0／off／false／no（使用者關掉開場比對）；
 - OMNIKIT_BLIND 或 OMNIKIT_EVAL_ISOLATED 有設值（盲審、工具評測隔離）；
+- 輸入不是 JSON 物件（空 stdin、解析失敗、陣列等），或沒有 cwd／workspacePaths，或 cwd 解碼壞掉（含 U+FFFD）：
+  fail-closed，跟 mem_gate 的 G2 一致（三家 SessionStart 的輸入都帶 cwd，缺了就當看不出在哪，不冒險）；
 - 輸入看得出是子代理 session（agent_id、agent_type、subagent、isSubagent），或是 compact 觸發的 SessionStart；
-- cwd 在 T3 暫存對話（~/.t3/scratch）、~/.omnikit/harness 或系統暫存目錄底下，或 T3 worktree 名稱帶盲審字樣
-  （判斷沿用 mem_gate 的 G3、G6）；
+- cwd 在盲審／暫存隔離區：直接呼叫 mem_gate.isolation_reason（跟記憶注入同一份 G3＋G6 實作：scratch、harness、
+  系統暫存；worktree 名稱、linked worktree 的分支名與目錄名，原始路徑與真實路徑都驗、每層祖先都驗）；
 - 從沒跑過掃描（沒有基線檔）、基線檔損毀或版本不同（交給 autoscan.quick_check，照它的規則安靜結束）；
 - 比對超過 BUDGET_S 秒，或過程中任何例外（I/O、解析、匯入失敗）。
 
@@ -56,46 +58,47 @@ def _cwd(payload: dict) -> str:
     return str(payload.get("cwd") or (ws[0] if ws else "") or "").strip()
 
 
-def _isolated_cwd(raw_cwd: str, env: dict, home: Path) -> bool:
-    """cwd 落在盲審／暫存隔離區：沿用 mem_gate 的 G3（scratch、harness、系統暫存）與 G6（worktree 名稱帶盲審字樣）。"""
+def state_dir(home: Path, env: dict) -> Path:
+    """狀態目錄：跟 autoscan.default_out 同一套（homes.state_dir_for）；基線位置與 harness 隔離判斷都用它。"""
     _ensure_path()
-    import mem_gate as g
-    c_raw, c_real = g._norm_raw(raw_cwd), g._norm_real(raw_cwd)
-    sdir = Path(env.get("OMNIKIT_STATE_DIR") or (home / ".omnikit"))
-    bases = g._t3_base_dirs(home, env)
-    roots = [*(n for tb in bases for n in (g._norm_raw(tb / "scratch"), g._norm_real(tb / "scratch"))),
-             g._norm_raw(sdir / "harness"), g._norm_real(sdir / "harness"), *g._temp_roots(env)]
-    if any(g._inside(c_raw, r) or g._inside(c_real, r) for r in roots):
-        return True
-    wt_bases = [n for tb in bases for n in (g._norm_raw(tb / "worktrees"), g._norm_real(tb / "worktrees"))]
-    rel = g._worktree_rel_under(c_raw, wt_bases) or g._worktree_rel_under(c_real, wt_bases)
-    parts = [p for p in (rel or "").split(os.sep) if p]
-    return len(parts) >= 2 and g._has_blind_token(parts[1])
+    import homes
+    return homes.state_dir_for(home, env)
+
+
+def isolation(raw_cwd: str, env: dict, home: Path) -> str:
+    """cwd 在盲審／暫存隔離區時回原因（mem_gate.isolation_reason，跟記憶注入同一份實作），不在回空字串。"""
+    _ensure_path()
+    import mem_gate
+    return mem_gate.isolation_reason(raw_cwd, env=env, state_dir=state_dir(home, env), home=home)
 
 
 def silent_reason(payload, env: dict, home: Path) -> str | None:
-    """不用比對、直接 0 輸出的原因；None 表示要比對。只看環境變數與輸入，不讀基線以外的檔案。"""
+    """不用比對、直接 0 輸出的原因；None 表示要比對。只看環境變數、輸入與 cwd 路徑，不讀基線以外的檔案。"""
     if str(env.get(SWITCH) or "").strip().lower() in OFF_VALUES:
         return f"{SWITCH}=off"
     for var in BLIND_VARS:
         if str(env.get(var) or "").strip():
             return f"{var} 有設值"
-    p = payload if isinstance(payload, dict) else {}
-    if any(p.get(k) for k in SUBAGENT_KEYS):
+    if not isinstance(payload, dict):
+        return "輸入不是 JSON 物件"
+    if any(payload.get(k) for k in SUBAGENT_KEYS):
         return "子代理"
-    if str(p.get("source") or "").strip().lower() == "compact":
+    if str(payload.get("source") or "").strip().lower() == "compact":
         return "compact"
-    raw_cwd = _cwd(p)
-    if raw_cwd and _isolated_cwd(raw_cwd, env, home):
-        return "隔離目錄"
+    raw_cwd = _cwd(payload)
+    if not raw_cwd:
+        return "缺 cwd"
+    if "\N{REPLACEMENT CHARACTER}" in raw_cwd:  # stdin 不是合法 UTF-8：路徑已經壞了，看不出在哪就不冒險
+        return "cwd 解碼壞掉"
+    why = isolation(raw_cwd, env, home)
+    if why:
+        return f"隔離目錄（{why}）"
     return None
 
 
 def baseline_path(home: Path, env: dict) -> Path:
     """上次掃描的統計檔：跟 autoscan.default_out 同一個位置。"""
-    _ensure_path()
-    import homes
-    return homes.state_dir_for(home, env) / "autoscan" / "scan.json"
+    return state_dir(home, env) / "autoscan" / "scan.json"
 
 
 def _bounded(fn, budget_s: float):
@@ -114,21 +117,26 @@ def _bounded(fn, budget_s: float):
     return None if t.is_alive() else box.get("v")
 
 
+def _check(h: Path, e: dict, base: Path, checker):
+    """在 _bounded 的執行緒裡跑：連 import autoscan 一起算進 BUDGET_S（磁碟慢時匯入也不會拖住開場）。"""
+    if checker is None:
+        _ensure_path()
+        import autoscan
+        checker = autoscan.quick_check
+    return checker(h, dict(e), base)
+
+
 def hint(payload=None, *, env=None, home=None, against=None, budget_s: float = BUDGET_S, checker=None) -> str | None:
     """回一行提示或 None。任何錯誤都回 None，絕不丟例外。checker 只給測試替換 autoscan.quick_check。"""
     try:
         e = os.environ if env is None else env
         h = _home(home, e)
-        if silent_reason(payload, e, h):
-            return None
         base = Path(against) if against else baseline_path(h, e)
         if not base.is_file():
-            return None  # 從沒跑過掃描：照 autoscan.quick_check 的規則安靜，不在每次開場洗版
-        if checker is None:
-            _ensure_path()
-            import autoscan
-            checker = autoscan.quick_check
-        res = _bounded(lambda: checker(h, dict(e), base), budget_s)
+            return None  # 從沒跑過掃描：照 autoscan.quick_check 的規則安靜，不在每次開場洗版（先查，免得載入 mem_gate）
+        if silent_reason(payload, e, h):
+            return None
+        res = _bounded(lambda: _check(h, e, base, checker), budget_s)
         line = res[0] if isinstance(res, tuple) and res else None
         if not isinstance(line, str) or not line.strip() or "\n" in line.strip():
             return None
@@ -148,40 +156,63 @@ def selftest() -> int:
         if not cond:
             fails.append(name)
 
-    with tempfile.TemporaryDirectory() as t:
-        home = Path(t) / "home"
-        base = home / ".omnikit" / "autoscan" / "scan.json"
-        env = {"PATH": ""}
+    _ensure_path()
+    import mem_gate
+    real_temp_roots = mem_gate._temp_roots
+    # 只在自測裡：暫存目錄本身就是隔離區（Linux 的 /tmp 一律算），不關掉的話「正常 cwd」也會被判成隔離
+    mem_gate._temp_roots = lambda env: []
+    try:
+        with tempfile.TemporaryDirectory() as t:
+            home = Path(t) / "home"
+            base = home / ".omnikit" / "autoscan" / "scan.json"
+            env = {"PATH": ""}
+            proj = home / "repos" / "Proj"
+            proj.mkdir(parents=True)
+            start = {"hook_event_name": "SessionStart", "cwd": str(proj)}
 
-        def same(h, e, b):
-            return None, "相同"
+            def same(h, e, b):
+                return None, "相同"
 
-        def diff(h, e, b):
-            return "OmniKit 自動盤點：預設模型跟上次掃描不同，請跑 autoscan.py scan。", "不同"
+            def diff(h, e, b):
+                return "OmniKit 自動盤點：預設模型跟上次掃描不同，請跑 autoscan.py scan。", "不同"
 
-        ok("沒有基線檔：0 輸出（不呼叫比對）", hint({}, env=env, home=home, checker=lambda *a: 1 / 0) is None)
-        base.parent.mkdir(parents=True)
-        base.write_text(json.dumps({"fingerprint": {}}), encoding="utf-8")
-        ok("基線相同：0 輸出", hint({}, env=env, home=home, checker=same) is None)
-        ok("有變動：回一行", (hint({}, env=env, home=home, checker=diff) or "").count("\n") == 0
-           and "autoscan.py scan" in hint({}, env=env, home=home, checker=diff))
-        for k, v in ((SWITCH, "off"), (SWITCH, "0"), ("OMNIKIT_BLIND", "1"), ("OMNIKIT_EVAL_ISOLATED", "1")):
-            ok(f"{k}={v}：0 輸出", hint({}, env={**env, k: v}, home=home, checker=diff) is None)
-        for p in ({"agent_id": "x"}, {"agent_type": "Explore"}, {"source": "compact"}):
-            ok(f"輸入 {p}：0 輸出", hint(p, env=env, home=home, checker=diff) is None)
-        scratch = home / ".t3" / "scratch" / "blind-a"
-        scratch.mkdir(parents=True)
-        ok("cwd 在 T3 scratch：0 輸出", hint({"cwd": str(scratch)}, env=env, home=home, checker=diff) is None)
-        wt = home / ".t3" / "worktrees" / "Proj" / "blind-review-1"
-        wt.mkdir(parents=True)
-        ok("T3 worktree 名稱帶盲審字樣：0 輸出", hint({"cwd": str(wt)}, env=env, home=home, checker=diff) is None)
-        ok("比對丟例外：0 輸出", hint({}, env=env, home=home, checker=lambda *a: 1 / 0) is None)
-        ok("比對回多行：0 輸出", hint({}, env=env, home=home, checker=lambda *a: ("a\nb", "x")) is None)
-        t0 = time.perf_counter()
-        slow = hint({}, env=env, home=home, checker=lambda *a: time.sleep(3) or ("慢", "x"), budget_s=0.2)
-        ok("比對逾時：0 輸出且不等到底", slow is None and time.perf_counter() - t0 < 1.5)
-        base.write_text("{壞掉", encoding="utf-8")
-        ok("基線檔損毀（真的 quick_check）：0 輸出", hint({}, env=env, home=home) is None)
+            ok("沒有基線檔：0 輸出（不呼叫比對）", hint(start, env=env, home=home, checker=lambda *a: 1 / 0) is None)
+            base.parent.mkdir(parents=True)
+            base.write_text(json.dumps({"fingerprint": {}}), encoding="utf-8")
+            ok("基線相同：0 輸出", hint(start, env=env, home=home, checker=same) is None)
+            ok("有變動：回一行", (hint(start, env=env, home=home, checker=diff) or "").count("\n") == 0
+               and "autoscan.py scan" in hint(start, env=env, home=home, checker=diff))
+            for k, v in ((SWITCH, "off"), (SWITCH, "0"), ("OMNIKIT_BLIND", "1"), ("OMNIKIT_EVAL_ISOLATED", "1")):
+                ok(f"{k}={v}：0 輸出", hint(start, env={**env, k: v}, home=home, checker=diff) is None)
+            for extra in ({"agent_id": "x"}, {"agent_type": "Explore"}, {"source": "compact"}):
+                ok(f"輸入 {extra}：0 輸出", hint({**start, **extra}, env=env, home=home, checker=diff) is None)
+            for bad in (None, [], "字串", {}, {"hook_event_name": "SessionStart"}, {"cwd": "  "},
+                        {"cwd": str(proj) + "\N{REPLACEMENT CHARACTER}"}):
+                ok(f"輸入 {bad!r:.40}（非物件／缺 cwd／解碼壞掉）：0 輸出", hint(bad, env=env, home=home, checker=diff) is None)
+            scratch = home / ".t3" / "scratch" / "blind-a"
+            scratch.mkdir(parents=True)
+            ok("cwd 在 T3 scratch：0 輸出", hint({"cwd": str(scratch)}, env=env, home=home, checker=diff) is None)
+            wt = home / ".t3" / "worktrees" / "Proj" / "blind-review-1"
+            wt.mkdir(parents=True)
+            ok("T3 worktree 名稱帶盲審字樣：0 輸出", hint({"cwd": str(wt)}, env=env, home=home, checker=diff) is None)
+            meta = proj / ".git" / "worktrees" / "t3-deadbeef"
+            meta.mkdir(parents=True)
+            (meta / "commondir").write_text("../..\n", encoding="utf-8")
+            (meta / "HEAD").write_text("ref: refs/heads/blind-review-r1\n", encoding="utf-8")
+            hashed = home / ".t3" / "worktrees" / "Proj" / "t3-deadbeef"
+            hashed.mkdir(parents=True)
+            (hashed / ".git").write_text(f"gitdir: {meta.as_posix()}\n", encoding="utf-8")
+            ok("linked worktree 分支名帶盲審字樣（目錄名中性）：0 輸出",
+               hint({"cwd": str(hashed)}, env=env, home=home, checker=diff) is None)
+            ok("比對丟例外：0 輸出", hint(start, env=env, home=home, checker=lambda *a: 1 / 0) is None)
+            ok("比對回多行：0 輸出", hint(start, env=env, home=home, checker=lambda *a: ("a\nb", "x")) is None)
+            t0 = time.perf_counter()
+            slow = hint(start, env=env, home=home, checker=lambda *a: time.sleep(3) or ("慢", "x"), budget_s=0.2)
+            ok("比對逾時：0 輸出且不等到底", slow is None and time.perf_counter() - t0 < 1.5)
+            base.write_text("{壞掉", encoding="utf-8")
+            ok("基線檔損毀（真的 quick_check）：0 輸出", hint(start, env=env, home=home) is None)
+    finally:
+        mem_gate._temp_roots = real_temp_roots
     print("autoscan_hook selftest", "FAIL" if fails else "OK")
     return 1 if fails else 0
 

@@ -245,6 +245,9 @@ def selftest() -> int:
         code, text = run(lambda: "T3 連不上", scan_hint=lambda s: boom())
         ok("scan_hint 丟例外：T3 提醒照樣輸出、沒有 systemMessage",
            code == 0 and json.loads(text) == json.loads(output("T3 連不上")))
+        # fail-closed：空 stdin、解析失敗、不是 JSON 物件都不比對（不當成 {} 放行；這幾種在載入 autoscan_hook 前就回 None）
+        for bad in ("", "   ", "[]", '"字串"', "{壞掉", "null"):
+            ok(f"_autoscan_hint({bad!r})：不是 JSON 物件就 0 輸出", _autoscan_hint(bad) is None)
         ok("_codex_app_paths 包住例外：hook 不會因修復壞掉而失敗", callable(_codex_app_paths))
     print("t3_watch selftest", "FAIL" if fails else "OK")
     return 1 if fails else 0
@@ -308,14 +311,29 @@ def _codex_app_paths() -> str | None:
 
 def _autoscan_hint(stdin_text: str) -> str | None:
     """自動盤點的開場比對（Claude Code 與 Codex 共用這裡；Antigravity 走 mem_hook.py）。詳見 autoscan_hook.py；
-    壞掉一律安靜略過。"""
+    fail-closed：空 stdin、解析失敗或不是 JSON 物件一律回 None（不當成 {} 放行）；壞掉一律安靜略過。"""
     try:
-        payload = json.loads(stdin_text) if stdin_text and stdin_text.strip() else {}
+        if not stdin_text or not stdin_text.strip():
+            return None
+        payload = json.loads(stdin_text)
+        if not isinstance(payload, dict):
+            return None
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import autoscan_hook
-        return autoscan_hook.hint(payload if isinstance(payload, dict) else {})
+        return autoscan_hook.hint(payload)
     except Exception:  # noqa: BLE001
         return None
+
+
+def read_stdin() -> str:
+    """hook 的輸入一律當 UTF-8 讀（三家送的都是 UTF-8 JSON），不跟系統語系走：中文 Windows 預設 cp950，
+    直接 sys.stdin.read() 會在中文路徑上解碼失敗或讀成亂碼。壞掉的位元組換成 U+FFFD，交給下游 fail-closed。"""
+    try:
+        if sys.stdin is None:
+            return ""
+        return sys.stdin.buffer.read().decode("utf-8-sig", errors="replace")
+    except Exception:  # noqa: BLE001
+        return ""
 
 
 def run(fn=check, stdin_text: str = "", heal=None, scan_hint=None):
@@ -341,11 +359,7 @@ def main() -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     if "--selftest" in sys.argv:
         return selftest()
-    raw = ""
-    try:
-        raw = sys.stdin.read()
-    except Exception:  # noqa: BLE001
-        raw = ""
+    raw = read_stdin()
     code, text = run(stdin_text=raw, heal=_codex_app_paths, scan_hint=_autoscan_hint)
     if text:
         print(text)
