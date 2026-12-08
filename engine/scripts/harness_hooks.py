@@ -1740,10 +1740,11 @@ CODE_EXT = re.compile(r"(?i)\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|svelte|go|rs|j
 INNER_LITERAL = re.compile(r"[\"']([^\"']+)[\"']")
 
 
-def is_secret_path(path: str) -> bool:
+def is_secret_path(path: str, *, require_path_shape: bool = False) -> bool:
     raw = str(path or "").strip().strip("\"'")
     if SECRET_DIR.search(raw):
         return True
+    has_sep = "/" in raw or "\\" in raw
     name = re.split(r"[/\\]", raw)[-1]
     if not name or CODE_EXT.search(name):
         return False
@@ -1754,28 +1755,43 @@ def is_secret_path(path: str) -> bool:
         return False
     if SECRET_NAME.match(name):
         return True
-    stem = name.rsplit(".", 1)[0] if "." in name else name
+    has_ext = "." in name and not name.startswith(".") and not name.endswith(".")
+    # TAX-06（防誤擋 grep password / rg api_key / grep 金鑰）：在 shell token 掃描模式下，
+    # SENSITIVE_TEXT_NAME 僅對具備檔案路徑特徵（含路徑分隔符或副檔名）的參數生效，不擋純搜尋關鍵字。
+    if require_path_shape and not (has_sep or has_ext):
+        return False
+    stem = name.rsplit(".", 1)[0] if has_ext else name
     return bool(SENSITIVE_TEXT_NAME.search(stem))
 
 
 def detect_secret_in_output(text: str) -> list[str]:
-    """掃描助手回覆是否含未遮罩高置信度明文金鑰；只回傳命中類別名稱，絕不回印金鑰原文。"""
+    """掃描助手回覆是否含未遮罩高置信度明文金鑰（委派 anti_rot.detect_leaked_secrets 維持單一真源）；只回傳命中類別名稱，絕不回印原文。"""
     s = str(text or "")
     if not s:
         return []
-    hits: list[str] = []
-    for label, pat in _STOP_SECRET_OUTPUT_RES:
-        for m in pat.finditer(s):
-            if _STOP_SECRET_PLACEHOLDER_RE.search(m.group(0)):
-                continue
-            hits.append(label)
-            break
-    return hits
+    try:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import anti_rot
+        return list(anti_rot.detect_leaked_secrets(s))
+    except Exception:  # noqa: BLE001
+        hits: list[str] = []
+        for label, pat in _STOP_SECRET_OUTPUT_RES:
+            for m in pat.finditer(s):
+                if _STOP_SECRET_PLACEHOLDER_RE.search(m.group(0)):
+                    continue
+                hits.append(label)
+                break
+        return hits
 
 
 def _secret_in_token(t: str) -> bool:
-    return (is_secret_path(t) or any(is_secret_path(x) for x in re.split(r"[<>=(),]", t))
-            or any(is_secret_path(x) for x in INNER_LITERAL.findall(t)))
+    return (
+        is_secret_path(t, require_path_shape=True)
+        or any(is_secret_path(x, require_path_shape=True) for x in re.split(r"[<>=(),]", t))
+        or any(is_secret_path(x, require_path_shape=True) for x in INNER_LITERAL.findall(t))
+    )
 
 
 def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
@@ -2062,12 +2078,13 @@ def handle(data: dict, runner=None, env=None):
                 record_tripwire("lint-relax", sid, agy, env)
                 return deny(f"這次修改在 {name} 一次新增 {n} 個 ignore／disable／skip 類項目，看起來是在關掉門禁規則。"
                             "請改程式碼讓檢查通過；使用者明確要放寬時，請他設 OMNIKIT_LINT_RELAX=allow。", agy)
+        is_codex_payload = bool(raw_data.get("rollout_path")) or str(raw_data.get("provider") or "").lower() == "codex"
         has_handoff_meta = bool(
             raw_data.get("providerInstanceId")
             or raw_data.get("provider_instance_id")
             or str(raw_data.get("previousRunStatus") or raw_data.get("prev_run_status") or "").lower() in ("failed", "interrupted")
         )
-        if data.get("transcript_path") or has_handoff_meta:
+        if not is_codex_payload and (data.get("transcript_path") or has_handoff_meta):
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
                 import anti_rot

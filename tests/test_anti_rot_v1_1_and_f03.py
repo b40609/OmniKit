@@ -401,3 +401,126 @@ def test_tax04_done_claim_bridge_and_31_papercut_bank_eval_pipeline(tmp_path: Pa
     first_id = imp_p0["item_ids"][0]
     prom = papercut.promote_papercut(iso_state, first_id, out_dir=eval_out, fmt="claude-eval")
     assert prom["ok"] is True and Path(prom["case_path"]).is_file()
+
+
+# ---------- R1 跨家審查阻擋項（B1 / B2 / B3）與觀察回歸測試 ----------
+
+
+def test_r1_b1_standard_install_hooks_skip_and_equivalent_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "std-repo"
+    (repo / ".git").mkdir(parents=True)
+    (repo / ".githooks").mkdir(parents=True)
+    (repo / ".githooks" / "pre-commit").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    hp_val = [""]
+
+    def fake_run(cmd, **_kw):
+        class _R:
+            def __init__(self, rc, out="", err=""):
+                self.returncode, self.stdout, self.stderr = rc, out, err
+        if "core.hooksPath" in cmd:
+            if "--get" in cmd:
+                return _R(0 if hp_val[0] else 1, hp_val[0])
+            hp_val[0] = cmd[-1]
+            return _R(0)
+        return _R(1)
+
+    # 標準安裝不設 git hook → OK（不報 FAIL、不誘發 --fix-git-hooks 誤翻為 dev）
+    rows_std = doctor.check_repo_git_security(repo, run=fake_run, check_remote=False, is_dev=False)
+    assert rows_std[0]["status"] == doctor.OK
+    assert "--fix-git-hooks" not in rows_std[0]["detail"]
+
+    std_state = tmp_path / "std_state"
+    std_state.mkdir()
+    fix_denied, fix_msg = doctor.fix_git_hooks_path(repo, run=fake_run, state=std_state)
+    assert fix_denied is False and "標準安裝" in fix_msg
+
+    # 等價寫法 ./.githooks 與絕對路徑皆判 OK
+    for eq in ("./.githooks", ".githooks/", str((repo / ".githooks").resolve())):
+        hp_val[0] = eq
+        rows_eq = doctor.check_repo_git_security(repo, run=fake_run, check_remote=False, is_dev=True)
+        assert rows_eq[0]["status"] == doctor.OK, f"等價路徑 {eq} 應判 OK"
+
+
+def test_r1_b2_shell_grep_keywords_allowed_while_secret_files_still_blocked() -> None:
+    # 5 條 R1 重現的一般程式碼搜尋指令全部放行
+    allowed_cmds = [
+        "grep -rn password src/",
+        "rg -n api_key engine/",
+        "grep -rn secret .",
+        'grep -rn "金鑰" docs/',
+        "git log --oneline | grep 憑證",
+    ]
+    for cmd in allowed_cmds:
+        why = harness_hooks.secret_read_reason("Bash", {"command": cmd})
+        assert why is None, f"不應誤擋一般搜尋指令：{cmd} -> {why}"
+
+    # 真實敏感檔讀取（含副檔名或含路徑分隔符）仍 100% 攔截
+    blocked_cmds = [
+        "cat C:/Users/user/Desktop/交易所API密碼.txt",
+        "cat passwords.txt",
+        "Get-Content .\\帳號清單.txt",
+        "cat C:/Users/user/Desktop/我的密碼",
+    ]
+    for cmd in blocked_cmds:
+        why = harness_hooks.secret_read_reason("Bash", {"command": cmd})
+        assert why is not None, f"應攔截敏感檔讀取：{cmd}"
+
+
+def test_r1_b3_inline_tag_mentions_not_truncated_and_t3_wrapper_still_stripped() -> None:
+    # R1 重現案例 1：行內提到未閉合 <t3_code_instructions> 絕不截斷後續編號需求
+    in1 = (
+        "請審查 clean_user_prompt() 剝除 `<t3_code_instructions>`（含未閉合）。\n"
+        "1. 檢查 doctor.py\n2. 檢查 harness_hooks.py\n3. 報告寫到 reports/r1.md？"
+    )
+    out1 = anti_rot.clean_user_prompt(in1)
+    assert "1. 檢查 doctor.py" in out1 and "2. 檢查 harness_hooks.py" in out1 and "reports/r1.md" in out1
+
+    # R1 重現案例 2：原話舉例 <user_request>hi</user_request> 不覆蓋真正需求
+    in2 = "幫我 debug 這段 payload：<user_request>hi</user_request>\n真正需求：修好 1. A 2. B"
+    out2 = anti_rot.clean_user_prompt(in2)
+    assert "真正需求：修好 1. A 2. B" in out2 and "幫我 debug" in out2
+
+    # 真正的開頭截斷 7 KB <t3_code_instructions> 模板仍剝除為空字串
+    trunc_t3 = "<t3_code_instructions>\n## T3 Code interaction mode: Default\n" + ("x" * 6000)
+    assert anti_rot.clean_user_prompt(trunc_t3) == ""
+
+
+def test_r1_observations_tax04_stop_wiring_latest_run_order_and_external_bank_untrusted(tmp_path: Path) -> None:
+    # 觀察 1：TAX-04 真實接線至 evaluate_stop_guards（已壓縮對話 Stop 寫入 last_tax04_audit）
+    home, state, proj = _setup_workspace(tmp_path)
+    tfile = tmp_path / "tax04-stop.jsonl"
+    entries = [
+        {"type": "USER_INPUT", "created_at": "2026-12-08T01:00:00Z", "text": "1. 驗證 TAX-04 接線"},
+        {"type": "CHECKPOINT", "created_at": "2026-12-08T01:05:00Z"},
+    ]
+    tfile.write_text("\n".join(json.dumps(e, ensure_ascii=False) for e in entries) + "\n", encoding="utf-8")
+    payload = {"conversationId": "s-tax04-wire", "transcriptPath": str(tfile), "cwd": str(proj)}
+    # 第一次先觸發壓縮補位並核銷，第二次才走到 1.5 TAX-04 唯讀審計
+    anti_rot.evaluate_stop_guards(payload, last_reply_text="【進行中】確認中", state_dir=state, home=home)
+    anti_rot.evaluate_stop_guards(payload, last_reply_text="【完成待收尾】已完成。", state_dir=state, home=home)
+    doc = anti_rot.load_anchors("s-tax04-wire", state_dir=state, home=home)
+    audit = doc["hook_state"].get("last_tax04_audit")
+    assert isinstance(audit, dict) and audit["done_triggered"] is True and audit["has_gap"] is True
+
+    # 觀察 5：recentRuns 亂序時依時間挑最新（舊 run failed、新 run completed → 應放行）
+    out_of_order_thread = {
+        "threadId": "th-ooo",
+        "status": "idle",
+        "recentRuns": [
+            {"status": "failed", "completedAt": "2026-12-08T01:00:00Z"},
+            {"status": "completed", "completedAt": "2026-12-08T02:00:00Z"},
+        ],
+    }
+    res_g = threads_gov.check_settle_guard(out_of_order_thread, [], now=datetime(2026, 12, 8, 3, 0, tzinfo=UTC))
+    assert res_g["allow"] is True
+    assert thread_triage.detect_settled_on_failure({**out_of_order_thread, "settled": True}) is False
+
+    # 觀察 6：倉庫外任意路徑題庫匯入標記 untrusted_context=True
+    ext_bank = tmp_path / "external-bank.json"
+    ext_bank.write_text((ROOT / "data" / "evals" / "2026-12-08-anti-rot-papercut-bank.json").read_text(encoding="utf-8"), encoding="utf-8")
+    ext_state = tmp_path / "ext_pc_state"
+    imp_ext = papercut.import_papercut_bank(ext_state, ext_bank, severities={"P0"})
+    assert imp_ext["ok"] is True
+    st_doc = papercut.load_state(ext_state)
+    assert all(st_doc["items"][pid]["untrusted_context"] is True for pid in imp_ext["item_ids"])

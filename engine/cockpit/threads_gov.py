@@ -441,6 +441,26 @@ def recheck_proposal_artifacts(prop: dict[str, Any], *, thread_entry: dict[str, 
     return out
 
 
+def _latest_run(runs: Any) -> dict[str, Any] | None:
+    """從 recentRuns 挑出最新一筆 run（依 completedAt / startedAt / ordinal，不盲信索引 0 順序）。"""
+    if not isinstance(runs, list):
+        return None
+    dict_runs = [r for r in runs if isinstance(r, dict)]
+    if not dict_runs:
+        return None
+
+    def _key(item: tuple[int, dict[str, Any]]) -> tuple[float, int, int]:
+        idx, r = item
+        dt = _parse(r.get("completedAt") or r.get("completed_at") or r.get("startedAt") or r.get("started_at"))
+        ts_val = dt.timestamp() if dt is not None else float("-inf")
+        ord_raw = r.get("ordinal")
+        ord_val = int(ord_raw) if isinstance(ord_raw, int) and not isinstance(ord_raw, bool) else -1
+        # 若缺時間戳與 ordinal，保留原始位置靠前優先（預設 newest-first）
+        return (ts_val, ord_val, -idx)
+
+    return max(enumerate(dict_runs), key=_key)[1]
+
+
 def check_settle_guard(
     thread: dict[str, Any],
     scheduled_tasks: list[dict[str, Any]] | tuple[dict[str, Any], ...] = (),
@@ -482,8 +502,10 @@ def check_settle_guard(
     status = str(thread.get("status") or "").strip().lower()
     recent_runs = thread.get("recentRuns") or thread.get("recent_runs") or []
     last_run_status = str(thread.get("last_run_status") or "").strip().lower()
-    if not last_run_status and isinstance(recent_runs, list) and recent_runs and isinstance(recent_runs[0], dict):
-        last_run_status = str(recent_runs[0].get("status") or "").strip().lower()
+    if not last_run_status:
+        latest = _latest_run(recent_runs)
+        if latest is not None:
+            last_run_status = str(latest.get("status") or "").strip().lower()
     if status in FAILED_STATES or last_run_status in FAILED_STATES:
         eff = last_run_status if last_run_status in FAILED_STATES else status
         reasons.append(f"最後 run 狀態為 {eff}，嚴禁直接封存，請先將未完項落盤 NOW.md 或重開接手")

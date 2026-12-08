@@ -1221,6 +1221,13 @@ def import_papercut_bank(
             "case_ids": [c["case_id"] for c in selected],
         }
 
+    trusted_evals_root = (Path(__file__).resolve().parents[2] / "data" / "evals").resolve()
+    try:
+        bank_path.resolve().relative_to(trusted_evals_root)
+        is_external_bank = False
+    except ValueError:
+        is_external_bank = True
+
     imported = 0
     updated = 0
     item_ids: list[str] = []
@@ -1256,7 +1263,7 @@ def import_papercut_bank(
                     "last_seen": ts,
                     "summary": summary,
                     "repro_hint": repro,
-                    "untrusted_context": False,
+                    "untrusted_context": is_external_bank,
                     "promoted_case": None,
                     "resolved_commit": None,
                     "resolved_at": None,

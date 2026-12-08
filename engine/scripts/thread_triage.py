@@ -125,6 +125,25 @@ def _parse_iso_utc(raw: Any) -> datetime | None:
         return None
 
 
+def _latest_run(runs: Any) -> dict[str, Any] | None:
+    """從 recentRuns 挑出最新一筆 run（依 completedAt / startedAt / ordinal，不盲信索引 0 順序）。"""
+    if not isinstance(runs, list):
+        return None
+    dict_runs = [r for r in runs if isinstance(r, dict)]
+    if not dict_runs:
+        return None
+
+    def _key(item: tuple[int, dict[str, Any]]) -> tuple[float, int, int]:
+        idx, r = item
+        dt = _parse_iso_utc(r.get("completedAt") or r.get("completed_at") or r.get("startedAt") or r.get("started_at"))
+        ts_val = dt.timestamp() if dt is not None else float("-inf")
+        ord_raw = r.get("ordinal")
+        ord_val = int(ord_raw) if isinstance(ord_raw, int) and not isinstance(ord_raw, bool) else -1
+        return (ts_val, ord_val, -idx)
+
+    return max(enumerate(dict_runs), key=_key)[1]
+
+
 def detect_settled_on_failure(row: dict[str, Any]) -> bool:
     """TAX-05 / PC-HIST-023：偵測失敗或中斷當下（或最後 run 為 failed/interrupted）即被封存的斷尾對話。"""
     is_settled = bool(row.get("settled") or row.get("settledAt") or row.get("settled_at"))
@@ -132,21 +151,11 @@ def detect_settled_on_failure(row: dict[str, Any]) -> bool:
         return False
     status = str(row.get("status") or row.get("state") or "").strip().lower()
     last_run_status = str(row.get("last_run_status") or row.get("lastRunStatus") or "").strip().lower()
-    last_run_completed = row.get("last_run_completed_at") or row.get("lastRunCompletedAt")
-    runs = row.get("recentRuns") or row.get("recent_runs")
-    if isinstance(runs, list) and runs and isinstance(runs[0], dict):
-        if not last_run_status:
-            last_run_status = str(runs[0].get("status") or "").strip().lower()
-        if not last_run_completed:
-            last_run_completed = runs[0].get("completedAt") or runs[0].get("completed_at")
-    if last_run_status in ABNORMAL_STATUSES or status in ABNORMAL_STATUSES:
-        settled_dt = _parse_iso_utc(row.get("settledAt") or row.get("settled_at"))
-        comp_dt = _parse_iso_utc(last_run_completed)
-        if settled_dt is not None and comp_dt is not None:
-            # 失敗同毫秒或 60 秒內封存皆為極高危斷尾；即便延後封存，只要最後 run 是 failed 仍屬異常封存
-            return True
-        return True
-    return False
+    if not last_run_status:
+        latest = _latest_run(row.get("recentRuns") or row.get("recent_runs"))
+        if latest is not None:
+            last_run_status = str(latest.get("status") or "").strip().lower()
+    return last_run_status in ABNORMAL_STATUSES or status in ABNORMAL_STATUSES
 
 
 def detect_done_unsettled_24h(row: dict[str, Any], *, now: datetime | None = None) -> bool:

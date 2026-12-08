@@ -119,7 +119,8 @@ _GLOB_SECRET_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "serve
 # ---------- 系統注入包裝剝除與問題特徵正規式 ----------
 
 _T3_INSTR_RE = re.compile(r"<t3_code_instructions>[\s\S]*?</t3_code_instructions>\s*", re.IGNORECASE)
-_T3_INSTR_UNCLOSED_RE = re.compile(r"<t3_code_instructions>[\s\S]*$", re.IGNORECASE)
+_T3_INSTR_UNCLOSED_RE = re.compile(r"\A\s*(?:<USER_REQUEST>\s*)?<t3_code_instructions>[\s\S]*\Z", re.IGNORECASE)
+_T3_WRAP_DETECT_RE = re.compile(r"\A\s*(?:<USER_REQUEST>\s*)?<t3_code_instructions>", re.IGNORECASE)
 _INNER_USER_REQ_RE = re.compile(r"<user_request>([\s\S]*?)</user_request>")
 _RUNTIME_INFO_RE = re.compile(r"<runtime_info>[\s\S]*?</runtime_info>\s*", re.IGNORECASE)
 _SYS_MSG_TAG_RE = re.compile(r"<SYSTEM_MESSAGE>[\s\S]*?</SYSTEM_MESSAGE>\s*", re.IGNORECASE)
@@ -127,7 +128,8 @@ _ADD_META_RE = re.compile(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>\
 _SETTINGS_CHG_RE = re.compile(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>\s*", re.IGNORECASE)
 _T3_RELAY_LINE_RE = re.compile(r"^\s*\[T3 Code:.*?sent this message,\s*not the user\.\]\s*", re.IGNORECASE | re.MULTILINE)
 _T3_FEEDBACK_TAIL_RE = re.compile(r"`t3_feedback` reports are wanted and cheap\.[\s\S]*$", re.IGNORECASE)
-_USER_REQ_WRAP_RE = re.compile(r"</?USER_REQUEST>\s*|</?user_request>\s*")
+_USER_REQ_OUTER_OPEN_RE = re.compile(r"\A\s*<(?:USER_REQUEST|user_request)>\s*")
+_USER_REQ_OUTER_CLOSE_RE = re.compile(r"\s*</(?:USER_REQUEST|user_request)>\s*\Z")
 _MEM_SENTINEL_RE = re.compile(r"⟦omnikit-mem[^\n]*⟧[\s\S]*?⟦/omnikit-mem⟧")
 _ANTIROT_SENTINEL_RE = re.compile(r"⟦omnikit-antirot[^\n]*⟧[\s\S]*?⟦/omnikit-antirot⟧")
 
@@ -236,10 +238,13 @@ def clean_user_prompt(raw: str) -> str:
         return ""
     s = _MEM_SENTINEL_RE.sub("", raw)
     s = _ANTIROT_SENTINEL_RE.sub("", s)
-    # F-09 / PC-HIST-001：若外層含 7 KB <t3_code_instructions> 且內層有明確 <user_request>...</user_request>，直接精準抽取真正使用者原話
-    inner_reqs = _INNER_USER_REQ_RE.findall(s)
-    if inner_reqs:
-        s = "\n".join(part.strip() for part in inner_reqs if part.strip())
+    # F-09 / PC-HIST-001：僅在訊息本身為 T3 系統外框包裝（開頭含 <t3_code_instructions>）時，
+    # 才精準抽取內層 <user_request>...</user_request>；避免使用者一般原話行內舉例 <user_request> 時遭覆寫截斷。
+    has_t3_wrapper = bool(_T3_WRAP_DETECT_RE.search(s))
+    if has_t3_wrapper:
+        inner_reqs = _INNER_USER_REQ_RE.findall(s)
+        if inner_reqs:
+            s = "\n".join(part.strip() for part in inner_reqs if part.strip())
     s = _AGENTS_MD_BLOCK_RE.sub("", s)
     s = _INSTRUCTIONS_TAG_RE.sub("", s)
     s = _ENV_CTX_TAG_RE.sub("", s)
@@ -256,7 +261,8 @@ def clean_user_prompt(raw: str) -> str:
     s = _RUNTIME_INFO_RE.sub("", s)
     s = _ADD_META_RE.sub("", s)
     s = _SETTINGS_CHG_RE.sub("", s)
-    s = _USER_REQ_WRAP_RE.sub("", s)
+    s = _USER_REQ_OUTER_OPEN_RE.sub("", s)
+    s = _USER_REQ_OUTER_CLOSE_RE.sub("", s)
     s = _T3_RELAY_LINE_RE.sub("", s)
     s = _T3_FEEDBACK_TAIL_RE.sub("", s)
     if _STANDALONE_AGENTS_MD_HEAD_RE.match(s):
@@ -1065,8 +1071,7 @@ def _process_entry(
     ).strip()
     run_status = str(entry.get("run_status") or entry.get("runStatus") or ep.get("status") or "").strip().lower()
     is_fail_entry = (
-        etype == "ERROR_MESSAGE"
-        or (etype == "event_msg" and str(ep.get("type") or "") in ("turn_aborted", "task_interrupted", "error"))
+        (etype == "event_msg" and str(ep.get("type") or "") in ("task_interrupted", "error"))
         or (etype in ("run_meta", "RUN_META") and run_status in ("failed", "interrupted"))
     )
     if is_fail_entry:
@@ -1249,21 +1254,34 @@ def sync_anchors_from_payload(
     cur_size = tpath.stat().st_size if tfile_exists and tpath is not None else 0
     apath = anchors_path(sid, env=e, state_dir=sdir, home=home)
 
-    # 無鎖快路徑：anchors 檔已存在、transcript 大小未變、無 PreCompact 且無 payload 換手訊號時，僅 1 次 stat 即返回（< 1ms）
-    has_handoff_meta = bool(meta["provider_instance_id"] or meta["model"] or meta["previous_run_status"] in ("failed", "interrupted"))
-    if not mark_precompact and not has_handoff_meta and tfile_exists and apath.is_file():
+    # 無鎖快路徑：anchors 檔已存在、transcript 大小未變、無 PreCompact 且無實質新換手訊號時，僅 1 次 stat 即返回（< 1ms）
+    if not mark_precompact and tfile_exists and apath.is_file():
         doc_fast = load_anchors(sid, env=e, state_dir=sdir, home=home)
-        if cur_size == int(doc_fast.get("read_offset") or 0) and doc_fast.get("transcript_path") == tpath_str:
+        hs_fast = doc_fast.get("hook_state") or {}
+        prov_changed = bool(meta["provider_instance_id"] and meta["provider_instance_id"] != str(hs_fast.get("last_provider_instance") or ""))
+        model_changed = bool(meta["model"] and meta["model"] != str(hs_fast.get("last_model") or ""))
+        prev_failed = meta["previous_run_status"] in ("failed", "interrupted")
+        if (
+            not (prov_changed or model_changed or prev_failed)
+            and cur_size == int(doc_fast.get("read_offset") or 0)
+            and doc_fast.get("transcript_path") == tpath_str
+        ):
             return doc_fast
 
     with _anchors_lock(sid, env=e, state_dir=sdir, home=home):
         doc = load_anchors(sid, env=e, state_dir=sdir, home=home)
         dirty = False
         cur_size = tpath.stat().st_size if tfile_exists and tpath is not None else 0
+        hs_cur = doc.get("hook_state") or {}
+        has_new_handoff_meta = bool(
+            (meta["provider_instance_id"] and meta["provider_instance_id"] != str(hs_cur.get("last_provider_instance") or ""))
+            or (meta["model"] and meta["model"] != str(hs_cur.get("last_model") or ""))
+            or meta["previous_run_status"] in ("failed", "interrupted")
+        )
 
         if (
             not mark_precompact
-            and not has_handoff_meta
+            and not has_new_handoff_meta
             and tfile_exists
             and apath.is_file()
             and cur_size == int(doc.get("read_offset") or 0)
@@ -1349,7 +1367,7 @@ def sync_anchors_from_payload(
             dirty = True
 
         # TAX-01 v1.1：檢查 hook payload 層級之換帳號／換模型／前輪 failed 續接訊號
-        if has_handoff_meta:
+        if has_new_handoff_meta:
             prev_hc = int(doc["hook_state"].get("handoff_count") or 0)
             prev_p = doc["hook_state"].get("last_provider_instance") or ""
             prev_m = doc["hook_state"].get("last_model") or ""
@@ -1756,6 +1774,28 @@ def evaluate_stop_guards(
             save_anchors(doc, env=env, state_dir=sdir, home=home)
             recovery = render_six_checks(doc, agent=meta["provider"], trigger="handoff")
             return f"OmniKit 換手／異常續接復原護欄（偵測到換帳號／模型或前輪失敗續接，請核對原件後再收尾，僅提醒這一次）：\n{recovery}", "handoff-recovery"
+
+        # 1.5 TAX-04 唯讀宣稱／完工聯防審計（已發生壓縮或換手時於 Stop 唯讀稽核並留存指標，絕不改動 done_check 12-11 對照主判定）
+        if comp > 0 or hc > 0:
+            tax04_reply = last_reply_text
+            if tax04_reply is None:
+                try:
+                    import transcript_parser
+                    tax04_reply = transcript_parser.last_assistant_reply(raw_payload)
+                except Exception:  # noqa: BLE001
+                    tax04_reply = ""
+            if tax04_reply and tax04_reply.strip():
+                try:
+                    t4 = run_tax04_claim_audit(tax04_reply, cwd=meta["cwd"] or None)
+                    doc["hook_state"]["last_tax04_audit"] = {
+                        "done_triggered": t4["done_triggered"],
+                        "done_problems_count": len(t4["done_problems"]),
+                        "claim_blocked": t4["claim_blocked"],
+                        "has_gap": t4["has_gap"],
+                    }
+                    save_anchors(doc, env=env, state_dir=sdir, home=home)
+                except Exception as exc:  # noqa: BLE001
+                    doc["hook_state"]["last_tax04_audit"] = {"error": type(exc).__name__}
 
         # 2. 防線 3：跨專案勾稽守衛（「本輪實質交付」嚴格只看當輪 turn_writes，絕不拿歷史累積 edited_py_files 誤攔純問答或單專案輪次）
         scope_projs = _active_cross_project_scope(doc)
