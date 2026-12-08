@@ -443,7 +443,7 @@ def test_r1_b1_standard_install_hooks_skip_and_equivalent_paths(tmp_path: Path) 
 
 
 def test_r1_b2_shell_grep_keywords_allowed_while_secret_files_still_blocked() -> None:
-    # R1 與 R2 重現的一般程式碼搜尋指令（含帶點程式識別字）全部放行
+    # R1、R2 與 R3 重現的一般程式碼搜尋指令（含帶點識別字、正規式跳脫 \. 與路由 / 樣式）全部放行
     allowed_cmds = [
         "grep -rn password src/",
         "rg -n api_key engine/",
@@ -455,12 +455,19 @@ def test_r1_b2_shell_grep_keywords_allowed_while_secret_files_still_blocked() ->
         "grep -rn 'password.length' src/",
         'rg -n "api_key.strip()" engine/',
         'grep -rn "credential.helper" .',
+        r'rg -n "self\.password" src/',
+        r'rg -n "settings\.SECRET_KEY" .',
+        r'grep -rn "config\.api_key" engine/',
+        'rg -n "/reset-password" src/',
+        'grep -rn "/api/secrets" .',
+        'rg -n -e "/api/secrets" -e "self\\.password" src/',
+        'rg -n "password.log" src/',
     ]
     for cmd in allowed_cmds:
         why = harness_hooks.secret_read_reason("Bash", {"command": cmd})
         assert why is None, f"不應誤擋一般搜尋指令：{cmd} -> {why}"
 
-    # 真實敏感檔讀取（含白名單文件副檔名或含路徑分隔符）仍 100% 攔截
+    # 真實敏感檔讀取與搜尋指令的檔案位置參數仍 100% 攔截
     blocked_cmds = [
         "cat C:/Users/user/Desktop/交易所API密碼.txt",
         "cat passwords.txt",
@@ -468,6 +475,12 @@ def test_r1_b2_shell_grep_keywords_allowed_while_secret_files_still_blocked() ->
         "cat secrets_backup.json",
         "Get-Content .\\帳號清單.txt",
         "cat C:/Users/user/Desktop/我的密碼",
+        "grep -rn password passwords.txt",
+        "grep passwords.txt passwords.txt",
+        "rg foo Desktop/交易所API密碼.txt",
+        "grep -f passwords.txt src/",
+        "grep foo < passwords.txt",
+        r'Select-String -Pattern "self\.password" -Path .\帳號清單.txt',
     ]
     for cmd in blocked_cmds:
         why = harness_hooks.secret_read_reason("Bash", {"command": cmd})

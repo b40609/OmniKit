@@ -1745,7 +1745,7 @@ CODE_EXT = re.compile(r"(?i)\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|svelte|go|rs|j
 INNER_LITERAL = re.compile(r"[\"']([^\"']+)[\"']")
 
 
-def is_secret_path(path: str, *, require_path_shape: bool = False) -> bool:
+def is_secret_path(path: str, *, require_path_shape: bool = False, allow_text_name: bool = True) -> bool:
     raw = str(path or "").strip().strip("\"'")
     if SECRET_DIR.search(raw):
         return True
@@ -1760,6 +1760,8 @@ def is_secret_path(path: str, *, require_path_shape: bool = False) -> bool:
         return False
     if SECRET_NAME.match(name):
         return True
+    if not allow_text_name:
+        return False
     has_doc_ext = bool(SENSITIVE_DOC_EXT.search(name))
     # TAX-06（防誤擋 grep password / rg secrets.token_hex / grep password.length）：在 shell token 掃描模式下，
     # SENSITIVE_TEXT_NAME 僅對具備路徑分隔符或明確非程式碼文件副檔名白名單的參數生效，不擋程式識別字與搜尋關鍵字。
@@ -1791,11 +1793,108 @@ def detect_secret_in_output(text: str) -> list[str]:
         return hits
 
 
-def _secret_in_token(t: str) -> bool:
+_SEARCH_CMDS = frozenset({"grep", "egrep", "fgrep", "rg", "findstr", "select-string", "sls"})
+_SEARCH_PAT_FLAGS = frozenset({"-e", "--regexp", "-Pattern", "-pattern"})
+_SEARCH_FILE_FLAGS = frozenset({"-f", "--file", "-Path", "-path", "-LiteralPath", "-literalpath"})
+_SEARCH_OTHER_VALUE_FLAGS = frozenset({
+    "-A", "-B", "-C", "-m", "-g", "-t", "-T", "-j", "-M",
+    "--after-context", "--before-context", "--context", "--max-count", "--glob", "--iglob",
+    "--type", "--type-not", "--type-add", "--include", "--exclude", "--exclude-dir",
+    "--color", "--encoding", "--engine", "--sort", "--sortr", "--threads",
+    "--max-depth", "--max-filesize", "--max-columns", "--label", "--binary-files",
+    "-Context", "-context", "-Encoding", "-encoding",
+})
+
+
+def _partition_search_tokens(toks: list[str]) -> tuple[list[str], list[str]] | None:
+    """若該段指令主命令為搜尋工具（grep/rg/findstr/Select-String 等），依參數位置分離（樣式參數, 檔案參數）。
+    無法判別為搜尋指令時回傳 None。"""
+    t = list(toks)
+    while t and (ENV_ASSIGN.fullmatch(t[0]) or t[0].lower() in WRAPPERS):
+        t.pop(0)
+    if not t:
+        return None
+    cmd = re.split(r"[/\\]", t[0])[-1].lower().removesuffix(".exe")
+    if cmd not in _SEARCH_CMDS:
+        return None
+
+    pat_toks: list[str] = []
+    file_toks: list[str] = []
+    has_explicit_pat = False
+    has_file_pat_source = False
+    end_of_opts = False
+    i = 1
+    while i < len(t):
+        tok = t[i]
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            i += 1
+            continue
+        if not end_of_opts:
+            if tok in _SEARCH_PAT_FLAGS:
+                has_explicit_pat = True
+                if i + 1 < len(t):
+                    pat_toks.append(t[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if tok in _SEARCH_FILE_FLAGS:
+                if tok in ("-f", "--file"):
+                    has_file_pat_source = True
+                if i + 1 < len(t):
+                    file_toks.append(t[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if tok in _SEARCH_OTHER_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("--regexp="):
+                has_explicit_pat = True
+                pat_toks.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            if tok.startswith(("--file=",)):
+                has_file_pat_source = True
+                file_toks.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            if cmd == "findstr" and tok.lower().startswith("/c:"):
+                has_explicit_pat = True
+                pat_toks.append(tok[3:])
+                i += 1
+                continue
+            if cmd == "findstr" and tok.startswith("/") and len(tok) <= 4:
+                i += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                if tok.startswith("-e") and len(tok) > 2:
+                    has_explicit_pat = True
+                    pat_toks.append(tok[2:])
+                elif tok.lower().startswith("-pattern:"):
+                    has_explicit_pat = True
+                    pat_toks.append(tok.split(":", 1)[1])
+                elif tok.lower().startswith(("-path:", "-literalpath:")):
+                    file_toks.append(tok.split(":", 1)[1])
+                i += 1
+                continue
+
+        # 位置參數：若尚無顯式樣式旗標且非 -f/--file 模式，第一個位置參數為搜尋樣式，其餘皆為檔案／路徑參數
+        if not has_explicit_pat and not has_file_pat_source and not pat_toks:
+            pat_toks.append(tok)
+        else:
+            file_toks.append(tok)
+        i += 1
+    return pat_toks, file_toks
+
+
+def _secret_in_token(t: str, *, allow_text_name: bool = True) -> bool:
     return (
-        is_secret_path(t, require_path_shape=True)
-        or any(is_secret_path(x, require_path_shape=True) for x in re.split(r"[<>=(),]", t))
-        or any(is_secret_path(x, require_path_shape=True) for x in INNER_LITERAL.findall(t))
+        is_secret_path(t, require_path_shape=True, allow_text_name=allow_text_name)
+        or any(is_secret_path(x, require_path_shape=True, allow_text_name=allow_text_name) for x in re.split(r"[<>=(),]", t))
+        or any(is_secret_path(x, require_path_shape=True, allow_text_name=allow_text_name) for x in INNER_LITERAL.findall(t))
     )
 
 
@@ -1824,7 +1923,15 @@ def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
             verbs = {re.split(r"[/\\]", t)[-1].lower().removesuffix(".exe") for t in toks}
             redirect_in = "<" in seg
             api_read = bool(READ_API.search(seg))
-            hits = [t for t in toks if _secret_in_token(t)]
+            search_split = _partition_search_tokens(sh_toks or parsed) if not (redirect_in or api_read) else None
+            if search_split is not None:
+                pat_toks, file_toks = search_split
+                hits = (
+                    [t for t in file_toks if _secret_in_token(t, allow_text_name=True)]
+                    + [t for t in pat_toks if _secret_in_token(t, allow_text_name=False)]
+                )
+            else:
+                hits = [t for t in toks if _secret_in_token(t, allow_text_name=True)]
             if own_reader:
                 hits = [t for t in hits if not SECRET_DIR.search(t.strip("\"'"))]
             if hits and (verbs & READ_VERBS or redirect_in or api_read):
