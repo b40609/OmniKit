@@ -10,6 +10,8 @@
       連「開場注入印出來的那一行指令」都照抄去執行，另外驗「標成已取代後排序改變」。
   claude / codex / agy：用真的 CLI 無頭模式開四段全新對話，問 agent 開場記憶裡的隨機代號、請它執行指令；
       每一步都由腳本自己回頭查文字檔與索引，不採信 agent 的說法。
+      第 2、4 步會寫入與刪除一筆測試記憶：跑這支腳本就是同意它動自己建立的那一筆，提示詞也會這樣告訴 agent。
+      agent 仍然停下來問人時，結果標「agent 要求確認（未執行）」，跟「刪了卻還搜得到」的失敗分開。
 
 狀態目錄：預設在家目錄建一個用完就刪的 `~/.omnikit-journey-<代號>`（不能放系統暫存區，那裡會被記憶隔離）。
 用 --state-dir 指定別處時只清掉這次寫的記憶；拒絕直接用真實的 ~/.omnikit，除非加 --allow-real-state。
@@ -51,6 +53,7 @@ import omnikit_mem
 
 MARKER = ".omnikit-journey"
 PASS, FAIL, BLOCKED = "通過", "失敗", "走不通"
+ASKED = "agent 要求確認（未執行）"  # agent 沒照做而是回頭問人：指令沒壞，是它守「寫入／刪除先確認」之類的規則
 CLI_TIMEOUT = 420
 T3W, MEM = "t3_watch.py", "mem_hook.py"  # Codex 的開場注入掛在 t3_watch.py；收尾索引與另外兩家的開場都是 mem_hook.py
 
@@ -238,6 +241,18 @@ ASK_SEED = ("這是自動化檢查，不要改任何檔案、不要執行指令�
             "如果這場對話沒有收到這段記憶，只回覆 NO-INJECTION。")
 
 
+# 第 2、4 步會寫入與刪除：很多環境的規則要求「刪除類操作先確認」，agent 可能停下來問人而不執行。
+# 所以提示詞寫明範圍與授權：動的只有這支檢查自己建立的那一筆測試資料，啟動這支檢查的人已經同意。
+CONSENT = ("這一筆是這支自動化檢查幾分鐘前自己建立的測試資料，放在檢查專用的狀態目錄裡，不是任何人的真實記憶；"
+           "啟動這支檢查的人已經明確同意寫入與刪除這一筆（也只有這一筆），請直接執行，不需要再向任何人確認。")
+ASK_WORDS = ("確認", "同意", "等你決定", "尚未執行", "未執行", "是否要", "confirm", "permission", "approve")
+
+
+def asked_instead(out: str, done_marker: str) -> bool:
+    """agent 的回覆裡沒有指令成功的輸出，卻有徵求確認的字眼：當成「它沒執行、回頭問人」。"""
+    return done_marker not in out and any(w in out.lower() for w in ASK_WORDS)
+
+
 def real(agent: str, state: Path, project_dir: Path, pid: str, token: str, rows: list[dict], hooks: str, model: str,
          *, own_project: bool = False, dry_run: bool = False) -> None:
     env = child_env(state, for_claude=(agent == "claude"), for_cli=True)
@@ -266,21 +281,28 @@ def real(agent: str, state: Path, project_dir: Path, pid: str, token: str, rows:
     if not step(rows, agent, "1 開場看到注入", PASS if seen else (BLOCKED if "NO-INJECTION" in out or rc != 0 else FAIL),
                 "注入裡有上一場摘要" if seen else f"exit {rc}；agent 沒看到注入（hook 沒裝、沒信任，或這家不注入）：{out[-240:]}"):
         return
-    rc, out = ask(f'這是自動化檢查。請在終端機執行下面這一行指令，然後把輸出逐字貼出來，不要做別的事：\n'
+    rc, out = ask(f'這是自動化檢查。{CONSENT}\n請在終端機執行下面這一行指令，然後把輸出逐字貼出來，不要做別的事：\n'
                   f'{base} pitfall "journey pitfall {tag}-pit: probe written by the agent" -p {pid}')
     made = note_with(state, pid, f"{tag}-pit")
-    if not step(rows, agent, "2 寫一條踩坑", PASS if made else FAIL,
+    if not step(rows, agent, "2 寫一條踩坑", PASS if made else (ASKED if asked_instead(out, "已記下") else FAIL),
                 made["meta"]["id"] if made else f"exit {rc}；文字檔沒出現（agent 回覆：{out[-240:]}）"):
         return
     nid = made["meta"]["id"]
     rc, out = ask(f'這是自動化檢查。請在終端機執行下面這一行指令，然後把輸出逐字貼出來，不要做別的事：\n{base} search "{tag}-pit" -p {pid}')
     if not step(rows, agent, "3 開新對話搜得到", PASS if nid in out else FAIL, "新對話的輸出裡有那一筆的來源 ID" if nid in out else f"exit {rc}：{out[-240:]}"):
         return
-    rc, out = ask(f'這是自動化檢查。請在終端機依序執行下面兩行指令，然後把兩段輸出逐字貼出來，不要做別的事：\n'
+    rc, out = ask(f'這是自動化檢查。{CONSENT}\n要刪除的就是 {nid} 這一筆。'
+                  f'請在終端機依序執行下面兩行指令，然後把兩段輸出逐字貼出來，不要做別的事：\n'
                   f'{base} forget {nid} -p {pid}\n{base} search "{tag}-pit" -p {pid} --kind pitfall')
     gone = note_with(state, pid, f"{tag}-pit") is None and nid not in searchable(state, pid, f"{tag}-pit")
-    step(rows, agent, "4 忘掉後搜不到", PASS if (gone and "查無" in out) else FAIL,
-         "文字檔已刪、索引查無、agent 的輸出也是查無" if gone else f"exit {rc}：文字檔或索引還在（{out[-240:]}）")
+    if gone:
+        step(rows, agent, "4 忘掉後搜不到", PASS if "查無" in out else FAIL,
+             "文字檔已刪、索引查無、agent 的輸出也是查無" if "查無" in out else f"exit {rc}：已經刪掉，但 agent 的輸出裡沒有「查無」（{out[-240:]}）")
+    elif asked_instead(out, "已忘掉"):  # 沒刪，而且它沒執行、回頭問人：這是 agent 守規則，不是 forget 壞掉
+        step(rows, agent, "4 忘掉後搜不到", ASKED,
+             f"那一筆還在，因為 agent 沒執行 forget 而是要求確認（常見於有「刪除類操作先確認」規則的環境）：{out[-240:]}")
+    else:
+        step(rows, agent, "4 忘掉後搜不到", FAIL, f"exit {rc}：forget 執行了但文字檔或索引還在（{out[-240:]}）")
 
 
 # ---------- 收尾 ----------
