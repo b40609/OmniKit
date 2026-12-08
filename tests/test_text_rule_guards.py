@@ -8,6 +8,7 @@ PR #76 第 1 輪審查（R1）補的：
 - B2：校準閘只把失敗的 run 算成環境錯誤，v1 樣本裡受測者自述被權限擋下的說法都抓得到。
 - B3：規則版本要真的變大、非空、只有一行；直接比基準與工作樹的內容，不拼兩段 diff。
 - R2-B1：逗號或空白串起來的 --allow-tools 規則先在括號外拆開再逐條檢查，冒號寫法與括號不成對直接拒收。
+- R3-B1：括號只准一層，跟 claude 在第一個 ) 結束範圍的切法一致。
 git 操作都在系統 TEMP 下的短目錄，並把全域／系統 git 設定導到空檔，不碰真家目錄。
 """
 from __future__ import annotations
@@ -209,6 +210,27 @@ def test_malformed_or_flag_rules_are_rejected(bad):
         skill_eval.sanitize_allow_tools([bad], windows=True)
     with pytest.raises(ValueError):
         skill_eval.sanitize_allow_tools([bad], windows=False)
+
+
+# R3-B1：claude 遇到第一個 ) 就結束括號範圍，巢狀括號會讓兩邊切的位置不同，中間夾帶的 Bash 會變成獨立規則
+@pytest.mark.parametrize("nested", [
+    "Grep(a(b),Bash,Grep(c))",
+    "Grep(a(b),Bash(*),Grep(c))",
+    "Grep(a(b) PowerShell(*) Grep(c))",
+    "Read(a(b),Bash(*))",
+    "Grep(a(b),Monitor,Grep(c))",
+    "Read(a(b))",
+], ids=["comma-bash", "comma-bash-scoped", "space-powershell", "two-part", "monitor", "plain-nested"])
+def test_nested_parentheses_are_rejected(nested):
+    with pytest.raises(ValueError):
+        skill_eval.sanitize_allow_tools([nested], windows=True)
+    with pytest.raises(ValueError):
+        skill_eval.sanitize_allow_tools([nested], windows=False)
+
+
+def test_single_level_parentheses_keep_commas_inside_the_scope():
+    rules = ["Grep(a,Monitor,b)", "Read(//c/fx/**)"]
+    assert skill_eval.sanitize_allow_tools(rules, windows=True) == rules
 
 
 def test_single_string_is_one_item_not_characters():

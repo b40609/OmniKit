@@ -425,7 +425,9 @@ _TOOL_NAME_RE = re.compile(r"^(?:mcp__[A-Za-z0-9_*?-]+|[A-Za-z*?][A-Za-z0-9_*?]*
 def _split_tool_rules(item: str) -> list[str]:
     """把一項 --allow-tools 拆成單一規則。claude 的工具清單收逗號或空白分隔（`claude --help` 的 --allowed-tools），
     所以 `Read,Bash(*)`、`Read Bash` 都是兩條；括號裡的逗號與空白屬於範圍，不拆。
-    括號不成對、或 `)` 後面沒接分隔符就接了字元，丟 ValueError。"""
+    括號只准一層：claude 遇到第一個 `)` 就結束範圍（2026-12-09 實測 claude.exe 2.1.339），
+    `Grep(a(b),Bash,Grep(c))` 在 claude 那邊會拆出獨立的 `Bash`，這裡若照巢狀深度算會當成一條放行。
+    括號裡再出現 `(`、括號不成對、或 `)` 後面沒接分隔符就接了字元，丟 ValueError。"""
     rules: list[str] = []
     buf: list[str] = []
     depth = 0
@@ -440,6 +442,8 @@ def _split_tool_rules(item: str) -> list[str]:
         if closed:
             raise ValueError(f"--allow-tools 規則的 ) 後面要接逗號或空白：{item!r}")
         if ch == "(":
+            if depth:
+                raise ValueError(f"--allow-tools 規則的括號裡不能再有括號（claude 會在第一個 ) 切開）：{item!r}")
             depth += 1
         elif ch == ")":
             depth -= 1
@@ -1011,7 +1015,9 @@ def selftest() -> int:
     )
     compound = ["Read,Bash", "Read,Bash(*)", "Read(//c/fx/**),Bash(rm -rf *)", "Read Bash(*)",
                 "Read(//c/fx/**) PowerShell(*)", "mcp__srv__*,Bash", "Grep(a, b) Glob"]
-    malformed = ["Bash:whoami", "Read,--publish", "Read --publish", "Read(", "Read)", "Read(a)Bash", ",", " , "]
+    malformed = ["Bash:whoami", "Read,--publish", "Read --publish", "Read(", "Read)", "Read(a)Bash", ",", " , ",
+                 "Grep(a(b),Bash,Grep(c))", "Grep(a(b),Bash(*),Grep(c))", "Grep(a(b) PowerShell(*) Grep(c))",
+                 "Read(a(b),Bash(*))", "Grep(a(b),Monitor,Grep(c))", "Read(a(b))"]
     malformed_ok = []
     for bad in malformed:
         try:
@@ -1019,10 +1025,11 @@ def selftest() -> int:
         except ValueError:
             malformed_ok.append(bad)
     check(
-        "--allow-tools：逗號或空白串起來的規則先在括號外拆開再逐條檢查；冒號寫法、旗標、括號不成對直接拒收；單一字串不會被拆成字元",
+        "--allow-tools：逗號或空白串起來的規則先在括號外拆開再逐條檢查；冒號寫法、旗標、括號不成對、括號裡再有括號直接拒收；單一字串不會被拆成字元",
         sanitize_allow_tools(compound, windows=True)
         == ["Read", "Read", "Read(//c/fx/**)", "Read", "Read(//c/fx/**)", "mcp__srv__*", "Grep(a, b)", "Glob"]
         and malformed_ok == malformed
+        and sanitize_allow_tools(["Grep(a,Monitor,b)", "Read(//c/fx/**)"], windows=True) == ["Grep(a,Monitor,b)", "Read(//c/fx/**)"]
         and sanitize_allow_tools("Bash", windows=True) == []
         and sanitize_allow_tools("Read,Grep", windows=False) == ["Read", "Grep"]
         and run_ablation(Path("no-such-suite"), allow_uncalibrated=True, allow_tools=["-x"], dry_run=True).get("blocked_by")
