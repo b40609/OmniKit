@@ -9,7 +9,7 @@ description: 評估內建或外部 agent 工具（skill、MCP、plugin、CLI）�
 
 情境以 `peers.py` 輸出的 `slot.scenarios` 為準：已經套上這台選的 profile，沒寫到的槽位才是範本。情境裡還有 `<你的專案>` 這類佔位時，先問使用者換成哪個真實專案，再把答案寫進 `peers.py` 輸出的 `profile_dir` 裡的 `scenarios.yaml`（不在公開 repo 裡，放 `~/.omnikit/profiles/<名稱>/scenarios.yaml`）。`profile` 是 `default` 或空的話，不要寫進 `data/profiles/default`：先請使用者輸入 `/omnikit-setup`（Codex 用 `$omnikit-setup`）或 `/ok 設定`建立自己的 profile（存在 repo 外，不會被 commit）。不要拿佔位直接評。
 
-三層各自獨立、JSON 進出：第 0、1 層便宜，可以批次跑；第 2 層只在使用者點名時跑。建立任何新評測或啟動 > 5 次 LLM 呼叫前，必先執行 `uv run engine/scripts/mem.py search "評測" --project OmniKit` 與確認本機官方 `claude plugin eval` 可用狀態。
+三層各自獨立、JSON 進出：第 0、1 層便宜，可以批次跑；第 2 層只在使用者點名時跑。建立任何新評測或啟動 > 5 次 LLM 呼叫前，必先執行 `omnikit-mem search "評測" -p OmniKit` 與確認本機官方 `claude plugin eval` 可用狀態。
 
 ## 內建與外部 Skill 消融評測（Uber×Anthropic 四環漏斗，D-20261203-01）
 

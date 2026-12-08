@@ -51,6 +51,7 @@ disable-model-invocation: true
 1. 工作的修改先 commit（有遠端的專案一併上傳工作分支，未完成用 `wip:` 前綴；純本機專案寫明「只在這台」）。
 2. 先跑 `status.py sync`，在 `~/.omnikit/status/<專案代號>/handoffs/` 寫入交接檔（記下目標、已完成、進行中、下三步、規則版本與分支），同時更新 `NOW.md`（進行中的線改連到新交接檔），再跑 `status.py save -m "handoff(<專案代號>): <主題>"`（有設遠端同步者加 `--push`）。
 3. Claude 桌面版：直接開新對話接手，簡報裡寫交接檔路徑。其他介面：給使用者一句可以貼進新對話的起始 prompt：「讀 <交接檔路徑> 接著做」。
+4. 收尾記憶：`omnikit-mem summary "<一到三句：做了什麼、結論、沒做完的>"`；這場找到的根因各記一條 `omnikit-mem pitfall "<根因>"`。下一場開場會自動帶入這句摘要（盲審與評測對話不寫）。
 
 ## 接手
 

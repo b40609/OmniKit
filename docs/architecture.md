@@ -123,7 +123,7 @@ engine/                      引擎：不用改
   skills/omnikit/            /omnikit、$omnikit：轉發到 skills/ok/SKILL.md 的同一個總選單
   skills/ambitious/          破局、瘦身（sweep）與四維度體檢（audit）的手動 skill
   skills/omnikit-verify/     防假完工真機驗收的 skill
-  skills/omnikit-mem/        跨對話記憶（查、寫、撤回定案）的手動 skill
+  skills/omnikit-mem/        跨對話記憶（三步檢索、踩坑與收尾摘要、已取代、忘掉）的手動 skill
   skills/omnikit-watch/      OmniKeep 收藏對照巡檢的手動 skill
   skills/omnikit-setup/      訪談建立個人 profile 的 skill
   skills/omnikit-eval/       評估新工具的 skill

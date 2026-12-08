@@ -3,7 +3,9 @@
 # dependencies = []
 # ///
 """在 Codex 的 ~/.codex/config.toml 註冊 OmniKit 的 hook：Stop 的開新對話提醒（session_nudge.py）、
-說做不到查證（claim_check.py）與完工宣稱檢查（done_check.py），SessionStart 的 T3 MCP 斷線防護（t3_watch.py）。
+說做不到查證（claim_check.py）、完工宣稱檢查（done_check.py）與跨對話記憶增量索引（mem_hook.py），
+SessionStart 的 T3 MCP 斷線防護（t3_watch.py，順帶注入記憶開場），PreCompact 的防壓縮失真錨點（anti_rot.py）
+與記憶壓縮前保底（mem_compact_hook.py）。
 每支各寫成一段 [[hooks.<事件>]]，可以分開加、分開拿掉。
 
 寫進 config.toml 而不是 hooks.json：同一層兩種都有時 Codex 每次啟動都會警告，
@@ -38,6 +40,8 @@ from claude_allow import (
     CLAIM,
     DONE,
     HOOK_NAMES,
+    MEM,
+    MEMC,
     NUDGE,
     RECORD,
     ROOT,
@@ -49,9 +53,9 @@ from claude_allow import (
 )
 from fsretry import flaky, retry  # 防毒短暫鎖住檔案時等一下再試（FR-34）
 
-SCRIPTS = (NUDGE, CLAIM, T3W, DONE, ANTIROT)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
-EVENTS = {NUDGE: "Stop", CLAIM: "Stop", T3W: "SessionStart", DONE: "Stop", ANTIROT: "PreCompact"}
-TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15, ANTIROT: 10}
+SCRIPTS = (NUDGE, CLAIM, T3W, DONE, ANTIROT, MEM, MEMC)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
+EVENTS = {NUDGE: "Stop", CLAIM: "Stop", T3W: "SessionStart", DONE: "Stop", ANTIROT: "PreCompact", MEM: "Stop", MEMC: "PreCompact"}
+TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15, ANTIROT: 10, MEM: 10, MEMC: 10}
 MARKS = {script: f"# OmniKit：{HOOK_NAMES[script]}（install.ps1 加入、uninstall.ps1 移除）" for script in SCRIPTS}
 MARK = MARKS[NUDGE]
 
@@ -268,6 +272,17 @@ def selftest() -> int:
     assert "[[hooks.PreCompact]]" in five and MARKS[ANTIROT] in five and add(five, antirot, ANTIROT) is None
     assert [h["timeout"] for g in event_groups(tomllib.loads(five), "PreCompact") for h in g["hooks"]] == [10]
     assert remove(five, ANTIROT) == four
+    # 跨對話記憶：Stop 的增量索引（mem_hook.py）與 PreCompact 的壓縮前保底（mem_compact_hook.py）各一段；
+    # 兩支檔名互不為子字串，加與移除都不會動到對方，也不會動到同事件的其他 hook
+    mem_cmd, memc_cmd = cmd.replace(NUDGE, MEM), cmd.replace(NUDGE, MEMC)
+    six = add(five, mem_cmd, MEM)
+    assert MARKS[MEM] in six and add(six, mem_cmd, MEM) is None and len(stop_groups(tomllib.loads(six))) == 4
+    seven = add(six, memc_cmd, MEMC)
+    assert MARKS[MEMC] in seven and add(seven, memc_cmd, MEMC) is None and add(seven, mem_cmd, MEM) is None
+    assert [h["command"] for g in event_groups(tomllib.loads(seven), "PreCompact") for h in g["hooks"]] == [antirot, memc_cmd]
+    assert remove(seven, MEMC) == six and remove(six, MEM) == five
+    assert [h["command"] for g in event_groups(tomllib.loads(remove(seven, MEM)), "PreCompact") for h in g["hooks"]] == [antirot, memc_cmd]
+    assert MEM not in MEMC and MEMC not in MEM and set(SCRIPTS) == set(EVENTS) == set(TIMEOUTS)
     # 防毒短暫鎖住 config.toml（FR-34）：等一下再試，寫進去的內容與換行照原本的
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.toml"

@@ -126,7 +126,14 @@ uv run engine/scripts/profiles.py --migrate       # 舊版存在 repo 裡的 pro
 | `/ok 評估`（或 `/ok eval`） | `omnikit-eval`（評估新工具；選不評估時不裝） |
 | `/ok <白話需求>` | 依語意對應最接近的一項，拿不準列主選單並提示 `/plan`、`/grill-me` |
 
-另提供純手動跨對話記憶入口 `/omnikit-mem`（Codex 用 `$omnikit-mem`，零常駐描述預算），用於手動查、寫、撤回專案定案與重建 FTS5 索引。
+跨對話記憶平常不用手動：開新對話會自動帶入「有效決策、一句上一場摘要、一行可用的指令」（1,000 bytes 以內）。指令是 `omnikit-mem`，任何資料夾都能跑（安裝時放到 PATH 上；沒放好時注入會改印 `uv run "<OmniKit>/engine/scripts/omnikit_mem.py"`）：
+
+- 查，三步由省到多：`omnikit-mem search "<關鍵詞>"`（每筆一行，預設 3 筆）→ `context <ID>`（前後文）→ `get <ID>`（全文）。
+- 記：`omnikit-mem pitfall "<根因或發現>"`、`omnikit-mem summary "<收尾一到三句>"`；agent 寫的都標「未驗證，用前先查」。決策只有使用者拍板才算（`decide … --user-said "<原話>"`）。
+- 整理：`supersede <舊ID> --by <新ID>`（排到現役後面）、`forget <ID>`；`omnikit-mem doctor` 真的來回寫讀刪一次。
+- 盲審、評測與暫存資料夾裡不讀也不寫；搜尋預設只搜當前專案。
+
+完整手冊在純手動入口 `/omnikit-mem`（Codex 用 `$omnikit-mem`，零常駐描述預算）。
 
 ### 評估新工具
 
