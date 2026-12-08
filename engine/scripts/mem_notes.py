@@ -363,11 +363,53 @@ def read_last_session(state_dir: Path, project_id: str) -> dict[str, Any]:
     return {}
 
 
+START_INJECTION_MAX_BYTES = 1400   # 記號裡留存的「這一場開場實際注入」上限（與 SessionStart 整份 JSON 上限同）
+START_INJECTION_SCAN_BYTES = 512 * 1024   # 只掃 transcript 開頭這麼多 bytes：開場注入一定在最前面
+_START_BLOCK_RE = re.compile(r"⟦omnikit-mem [^\n⟧]*⟧[\s\S]*?⟦/omnikit-mem⟧")
+
+
+def _strings_in(obj: Any) -> list[str]:
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, dict):
+        return [s for v in obj.values() for s in _strings_in(v)]
+    if isinstance(obj, list):
+        return [s for v in obj for s in _strings_in(v)]
+    return []
+
+
+def extract_start_injection(transcript_path: str | Path, *, max_scan_bytes: int = START_INJECTION_SCAN_BYTES) -> str:
+    """從這一場的 transcript 開頭找出開場注入的 ⟦omnikit-mem⟧ 區塊（三家格式通用：逐行解 JSON 掃字串，解不開就掃原文）。
+
+    SessionStart 契約是絕不寫檔，所以「開場實際注入了什麼」改由 Stop 從 transcript 擷取後記進 last-session.json（Q16）。
+    找不到、讀不到一律回空字串，不丟例外。
+    """
+    with contextlib.suppress(OSError):
+        with open(transcript_path, "rb") as fh:
+            head = fh.read(max(0, int(max_scan_bytes)))
+        for line in head.decode("utf-8", errors="ignore").splitlines():
+            if "omnikit-mem" not in line:  # \u6a19\u8a18\u672c\u8eab\u662f ASCII\uff1aJSON \u628a \u27e6 \u8f49\u7fa9\u6642\u4e5f\u7be9\u5f97\u5230
+                continue
+            try:
+                texts = _strings_in(json.loads(line))
+            except ValueError:
+                texts = [line]
+            for text in texts:
+                m = _START_BLOCK_RE.search(text)
+                if m:
+                    raw = m.group(0).encode("utf-8")
+                    return m.group(0) if len(raw) <= START_INJECTION_MAX_BYTES else _one_line(m.group(0), START_INJECTION_MAX_BYTES)
+    return ""
+
+
 def note_session_stop(state_dir: Path, project_id: str, provider: str, session_id: str, added: int, *,
-                      compacted: bool = False, domain: str = "", env: dict[str, str] | None = None) -> dict[str, Any]:
+                      compacted: bool = False, domain: str = "", env: dict[str, str] | None = None,
+                      start_injection: str = "") -> dict[str, Any]:
     """Stop／壓縮時呼叫：記下最後一場，並把這一場寫的、還沒標對話的記憶歸給它。對話代號就是 session id。
 
     只認領這個領域寫下的記憶（same_domain）：專案改過領域後，舊領域留下的筆記不會被新領域的對話改寫。
+    start_injection：這一場開場實際注入的內容（extract_start_injection 擷取）；同一場後續 Stop 沒擷取到就沿用先前那份，
+    並記下寫入時的領域，讀的一方（Cockpit 記憶頁）只在領域完全相同時才顯示。
     """
     pid = status_mod.validate_project_id(project_id)
     key = session_id.strip()
@@ -382,6 +424,10 @@ def note_session_stop(state_dir: Path, project_id: str, provider: str, session_i
             "stop_ts": int(time.time()), "docs": (int(prev.get("docs") or 0) if same else 0) + max(0, int(added)),
             "compactions": (int(prev.get("compactions") or 0) if same else 0) + (1 if compacted else 0),
         }
+        injected = start_injection.strip() or (str(prev.get("start_injection") or "") if same else "")
+        if injected:
+            marker["start_injection"] = injected
+            marker["start_domain"] = (str(prev.get("start_domain") or "") if same and not start_injection.strip() else "") or dom
         mem._atomic_write_text(_marker_path(state_dir, pid), json.dumps(marker, ensure_ascii=False) + "\n")
         claimed = 0
         for note in list_notes(state_dir, pid):

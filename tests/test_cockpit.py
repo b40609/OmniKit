@@ -1261,14 +1261,6 @@ def test_home_thread_command_deck_assets_and_overview_thread_buckets(short_tmp: 
     assert by_id["ProjAlpha"]["t3"]["waiting_count"] == 1
     assert by_id["ProjAlpha"]["t3"]["running_count"] == 1
     assert by_id["ProjBeta"]["t3"]["ready_to_settle_count"] == 1
-
-    static_dir = ROOT / "engine" / "cockpit" / "static"
-    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
-    style_css = (static_dir / "style.css").read_text(encoding="utf-8")
-    assert "function renderThreadCommandDeck(" in app_js
-    assert 'id="thread-command-deck"' in app_js
-    assert "data-goto-project" in app_js
-    assert ".cmd-deck-grid" in style_css
-    assert ".cmd-thread-row" in style_css
+    # Q2（2026-12-09）：對話指揮台的網頁入口已移到 T3 DeskCat；這裡只守 overview 後端契約（DeskCat 仍 import collector）
 
 
