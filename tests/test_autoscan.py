@@ -1016,6 +1016,9 @@ def test_r2_sanitize_merges_collisions_in_counts_shares_and_nested_rows():
     assert gw["languages"]["share"] == {"<已遮蔽>": 0.75, "en": 0.25}
     assert gw["permission_modes"] == {"codex:<已遮蔽>/workspace-write": 3}
     assert got["t3"]["by_driver"] == {"<已遮蔽>": {"enabled": 1, "disabled": 2}}
+    # 加總後變成最多的那一個要排到最前面（報告的「用最多的工具」照順序取前幾名）
+    tools = autoscan.sanitize({"history": {"windows": {"30d": {"tools": {"Read": 4, "zq1": 2, "zq2": 3}}}}}, redact)
+    assert list(tools["history"]["windows"]["30d"]["tools"].items()) == [("<已遮蔽>", 5), ("Read", 4)]
 
 
 @pytest.mark.parametrize("label,bucket", [
