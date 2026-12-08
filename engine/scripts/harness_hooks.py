@@ -1606,6 +1606,26 @@ SECRET_NAME = re.compile(
     r"(?i)^(?:[\w.-]*\.env(?:\.[\w-]+)*|[\w.-]+\.pem|[\w.-]+\.key|[\w.-]*\.secret(?:\.[\w-]+)*|[\w.-]*secrets?\.(?:json|ya?ml|toml)"
     r"|cookies?[\w.-]*\.txt|id_(?:rsa|ed25519|ecdsa|dsa)|[\w.-]+\.p12|[\w.-]+\.pfx|\.netrc|\.pgpass|credentials(?:\.json)?"
     r"|\.credentials\.json|auth\.json|(?:oauth[-_]?)?tokens?\.json|\.npmrc|\.pypirc|service[-_]account[\w.-]*\.json)$")
+# TAX-06 / F-04 / PC-HIST-025：非程式碼檔之明文敏感檔名（桌面密碼檔、帳密清單、API 金鑰檔等）
+SENSITIVE_TEXT_NAME = re.compile(
+    r"(?i)(?:^|[._\s-])(?:passwords?|passwd|secrets?|credentials?|api[_-]?keys?|private[_-]?keys?|access[_-]?keys?)(?:[._\s-]|$)"
+    r"|(?:密碼|帳密|帳號清單|金鑰|密鑰|私鑰|憑證|機密)"
+)
+# 在 shell token 掃描（require_path_shape=True）下，僅接受明確的非程式碼文件／設定副檔名白名單，
+# 防止 `secrets.token_hex`、`password.length`、`api_key.strip()`、`credential.helper` 等帶點程式識別字遭誤判為檔名。
+SENSITIVE_DOC_EXT = re.compile(
+    r"(?i)\.(?:txt|csv|tsv|xlsx?|docx?|pdf|json|ya?ml|toml|ini|cfg|conf|log|rtf|kdbx|key|bak|env|pem|p12|pfx|xml|plist|properties)$"
+)
+# Stop 輸出明文金鑰偵測（只回報類別，絕不回印金鑰明文）
+_STOP_SECRET_OUTPUT_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("AWS Access Key (AKIA...)", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("OpenAI/Anthropic API Key (sk-...)", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})")),
+    ("GitHub Token (ghp_/github_pat_...)", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
+    ("Google API Key (AIza...)", re.compile(r"AIza[A-Za-z0-9_-]{30,}")),
+    ("Google OAuth Token (ya29....)", re.compile(r"ya29\.[A-Za-z0-9._-]{20,}")),
+    ("Private Key Block", re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")),
+)
+_STOP_SECRET_PLACEHOLDER_RE = re.compile(r"(?i)(?:redacted|placeholder|example|dummy|sample|your[_-]|xxx+|00000000|<[^>]+>)")
 # 依位置判斷的機密：T3 的帳號快取（OmniKit 自己的 account_pool 要讀它取 usageLimits，見 OWN_READERS）
 SECRET_DIR = re.compile(r"(?i)(?:^|[/\\])\.t3[/\\]caches[/\\][^/\\]+\.json$")
 # 這些 OmniKit 程式自己會讀 ~/.t3/caches，僅以本倉 account_pool.py 的正規實體路徑為唯一信任依據（不接受倉外同名或同尾路徑）
@@ -1725,24 +1745,157 @@ CODE_EXT = re.compile(r"(?i)\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|svelte|go|rs|j
 INNER_LITERAL = re.compile(r"[\"']([^\"']+)[\"']")
 
 
-def is_secret_path(path: str) -> bool:
+def is_secret_path(path: str, *, require_path_shape: bool = False, allow_text_name: bool = True) -> bool:
     raw = str(path or "").strip().strip("\"'")
     if SECRET_DIR.search(raw):
         return True
+    has_sep = "/" in raw or "\\" in raw
     name = re.split(r"[/\\]", raw)[-1]
     if not name or CODE_EXT.search(name):
         return False
     if any(c in name for c in "*?["):
         literal = re.sub(r"\[[^\]]*\]|[*?]", "", name)
         return len(literal) >= 2 and any(fnmatch.fnmatchcase(p.lower(), name.lower()) for p in GLOB_PROBES)
-    if not SECRET_NAME.match(name):
+    if SAMPLE.search(name):
         return False
-    return not SAMPLE.search(name)
+    if SECRET_NAME.match(name):
+        return True
+    if not allow_text_name:
+        return False
+    has_doc_ext = bool(SENSITIVE_DOC_EXT.search(name))
+    # TAX-06（防誤擋 grep password / rg secrets.token_hex / grep password.length）：在 shell token 掃描模式下，
+    # SENSITIVE_TEXT_NAME 僅對具備路徑分隔符或明確非程式碼文件副檔名白名單的參數生效，不擋程式識別字與搜尋關鍵字。
+    if require_path_shape and not (has_sep or has_doc_ext):
+        return False
+    stem = name.rsplit(".", 1)[0] if ("." in name and not name.startswith(".")) else name
+    return bool(SENSITIVE_TEXT_NAME.search(stem))
 
 
-def _secret_in_token(t: str) -> bool:
-    return (is_secret_path(t) or any(is_secret_path(x) for x in re.split(r"[<>=(),]", t))
-            or any(is_secret_path(x) for x in INNER_LITERAL.findall(t)))
+def detect_secret_in_output(text: str) -> list[str]:
+    """掃描助手回覆是否含未遮罩高置信度明文金鑰（委派 anti_rot.detect_leaked_secrets 維持單一真源）；只回傳命中類別名稱，絕不回印原文。"""
+    s = str(text or "")
+    if not s:
+        return []
+    try:
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import anti_rot
+        return list(anti_rot.detect_leaked_secrets(s))
+    except Exception:  # noqa: BLE001
+        hits: list[str] = []
+        for label, pat in _STOP_SECRET_OUTPUT_RES:
+            for m in pat.finditer(s):
+                if _STOP_SECRET_PLACEHOLDER_RE.search(m.group(0)):
+                    continue
+                hits.append(label)
+                break
+        return hits
+
+
+_SEARCH_CMDS = frozenset({"grep", "egrep", "fgrep", "rg", "findstr", "select-string", "sls"})
+_SEARCH_PAT_FLAGS = frozenset({"-e", "--regexp", "-Pattern", "-pattern"})
+_SEARCH_FILE_FLAGS = frozenset({"-f", "--file", "-Path", "-path", "-LiteralPath", "-literalpath"})
+_SEARCH_OTHER_VALUE_FLAGS = frozenset({
+    "-A", "-B", "-C", "-m", "-g", "-t", "-T", "-j", "-M",
+    "--after-context", "--before-context", "--context", "--max-count", "--glob", "--iglob",
+    "--type", "--type-not", "--type-add", "--include", "--exclude", "--exclude-dir",
+    "--color", "--encoding", "--engine", "--sort", "--sortr", "--threads",
+    "--max-depth", "--max-filesize", "--max-columns", "--label", "--binary-files",
+    "-Context", "-context", "-Encoding", "-encoding",
+})
+
+
+def _partition_search_tokens(toks: list[str]) -> tuple[list[str], list[str]] | None:
+    """若該段指令主命令為搜尋工具（grep/rg/findstr/Select-String 等），依參數位置分離（樣式參數, 檔案參數）。
+    無法判別為搜尋指令時回傳 None。"""
+    t = list(toks)
+    while t and (ENV_ASSIGN.fullmatch(t[0]) or t[0].lower() in WRAPPERS):
+        t.pop(0)
+    if not t:
+        return None
+    cmd = re.split(r"[/\\]", t[0])[-1].lower().removesuffix(".exe")
+    if cmd not in _SEARCH_CMDS:
+        return None
+
+    pat_toks: list[str] = []
+    file_toks: list[str] = []
+    has_explicit_pat = False
+    has_file_pat_source = False
+    end_of_opts = False
+    i = 1
+    while i < len(t):
+        tok = t[i]
+        if not end_of_opts and tok == "--":
+            end_of_opts = True
+            i += 1
+            continue
+        if not end_of_opts:
+            if tok in _SEARCH_PAT_FLAGS:
+                has_explicit_pat = True
+                if i + 1 < len(t):
+                    pat_toks.append(t[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if tok in _SEARCH_FILE_FLAGS:
+                if tok in ("-f", "--file"):
+                    has_file_pat_source = True
+                if i + 1 < len(t):
+                    file_toks.append(t[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                continue
+            if tok in _SEARCH_OTHER_VALUE_FLAGS:
+                i += 2
+                continue
+            if tok.startswith("--regexp="):
+                has_explicit_pat = True
+                pat_toks.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            if tok.startswith(("--file=",)):
+                has_file_pat_source = True
+                file_toks.append(tok.split("=", 1)[1])
+                i += 1
+                continue
+            if cmd == "findstr" and tok.lower().startswith("/c:"):
+                has_explicit_pat = True
+                pat_toks.append(tok[3:])
+                i += 1
+                continue
+            if cmd == "findstr" and tok.startswith("/") and len(tok) <= 4:
+                i += 1
+                continue
+            if tok.startswith("-") and len(tok) > 1:
+                if tok.startswith("-e") and len(tok) > 2:
+                    has_explicit_pat = True
+                    pat_toks.append(tok[2:])
+                elif tok.lower().startswith("-pattern:"):
+                    has_explicit_pat = True
+                    pat_toks.append(tok.split(":", 1)[1])
+                elif tok.lower().startswith(("-path:", "-literalpath:")):
+                    file_toks.append(tok.split(":", 1)[1])
+                i += 1
+                continue
+
+        # 位置參數：若尚無顯式樣式旗標且非 -f/--file 模式，第一個位置參數為搜尋樣式，其餘皆為檔案／路徑參數
+        if not has_explicit_pat and not has_file_pat_source and not pat_toks:
+            pat_toks.append(tok)
+        else:
+            file_toks.append(tok)
+        i += 1
+    return pat_toks, file_toks
+
+
+def _secret_in_token(t: str, *, allow_text_name: bool = True) -> bool:
+    return (
+        is_secret_path(t, require_path_shape=True, allow_text_name=allow_text_name)
+        or any(is_secret_path(x, require_path_shape=True, allow_text_name=allow_text_name) for x in re.split(r"[<>=(),]", t))
+        or any(is_secret_path(x, require_path_shape=True, allow_text_name=allow_text_name) for x in INNER_LITERAL.findall(t))
+    )
 
 
 def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
@@ -1770,7 +1923,15 @@ def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
             verbs = {re.split(r"[/\\]", t)[-1].lower().removesuffix(".exe") for t in toks}
             redirect_in = "<" in seg
             api_read = bool(READ_API.search(seg))
-            hits = [t for t in toks if _secret_in_token(t)]
+            search_split = _partition_search_tokens(sh_toks or parsed) if not (redirect_in or api_read) else None
+            if search_split is not None:
+                pat_toks, file_toks = search_split
+                hits = (
+                    [t for t in file_toks if _secret_in_token(t, allow_text_name=True)]
+                    + [t for t in pat_toks if _secret_in_token(t, allow_text_name=False)]
+                )
+            else:
+                hits = [t for t in toks if _secret_in_token(t, allow_text_name=True)]
             if own_reader:
                 hits = [t for t in hits if not SECRET_DIR.search(t.strip("\"'"))]
             if hits and (verbs & READ_VERBS or redirect_in or api_read):
@@ -2029,14 +2190,23 @@ def handle(data: dict, runner=None, env=None):
                 record_tripwire("lint-relax", sid, agy, env)
                 return deny(f"這次修改在 {name} 一次新增 {n} 個 ignore／disable／skip 類項目，看起來是在關掉門禁規則。"
                             "請改程式碼讓檢查通過；使用者明確要放寬時，請他設 OMNIKIT_LINT_RELAX=allow。", agy)
-        if agy and data.get("transcript_path"):
+        is_codex_payload = bool(raw_data.get("rollout_path")) or str(raw_data.get("provider") or "").lower() == "codex"
+        has_handoff_meta = bool(
+            raw_data.get("providerInstanceId")
+            or raw_data.get("provider_instance_id")
+            or str(raw_data.get("previousRunStatus") or raw_data.get("prev_run_status") or "").lower() in ("failed", "interrupted")
+        )
+        if not is_codex_payload and (data.get("transcript_path") or has_handoff_meta):
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
                 import anti_rot
-                recovery = anti_rot.probe_agy_pretool(raw_data, env=env)
+                recovery = anti_rot.probe_pretool_recovery(raw_data, env=env)
                 if recovery:
-                    record_tripwire("agy-compaction-pretool", sid, True, env)
-                    return {"decision": "allow", "reason": recovery}
+                    rule_tag = "agy-compaction-pretool" if agy else "handoff-pretool-recovery"
+                    record_tripwire(rule_tag, sid, agy, env)
+                    if agy:
+                        return {"decision": "allow", "reason": recovery}
+                    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": recovery}}
             except Exception as exc:  # noqa: BLE001
                 record_hook_error("harness_hooks:pretool_antirot", exc, env)
         return {"decision": "allow"} if agy else None
@@ -2073,6 +2243,24 @@ def handle(data: dict, runner=None, env=None):
             text = "\n".join(problems)[:MAX_FEEDBACK]
             reason_msg = f"OmniKit 護欄：這段對話改過的 Python 檔還有 ruff 錯誤，修好再收尾（只擋這一次）：\n{text}"
             return {"decision": "continue" if agy else "block", "reason": reason_msg}
+        # TAX-06 / PC-HIST-025：Stop 輸出金鑰遮罩檢查（偵測未遮罩之高置信度明文金鑰即攔回要求改寫，絕不回印金鑰原文）
+        reply_for_sec = raw_data.get("last_assistant_message") if isinstance(raw_data.get("last_assistant_message"), str) else None
+        if not reply_for_sec and data.get("transcript_path"):
+            try:
+                sys.path.insert(0, str(Path(__file__).resolve().parent))
+                import transcript_parser
+                reply_for_sec = transcript_parser.last_assistant_reply(raw_data)
+            except Exception as exc:  # noqa: BLE001
+                record_hook_error("harness_hooks:stop_secret_read", exc, env)
+        if reply_for_sec:
+            leaked_kinds = detect_secret_in_output(reply_for_sec)
+            if leaked_kinds:
+                record_tripwire("secret-output", sid, agy, env)
+                msg_sec = (
+                    f"OmniKit 安全護欄：偵測到收尾回覆疑似包含未遮罩明文金鑰（{'、'.join(leaked_kinds)}）。"
+                    "依安全底線嚴禁於對話輸出明文金鑰，請立刻改以 [REDACTED] 或環境變數名稱取代後再收尾（僅擋這一次）。"
+                )
+                return {"decision": "continue" if agy else "block", "reason": msg_sec}
         if sid and data.get("cwd") and (data.get("transcript_path") or ed_map):
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
