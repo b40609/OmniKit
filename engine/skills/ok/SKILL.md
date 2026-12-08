@@ -26,6 +26,7 @@ disable-model-invocation: true
 | `research`、`調研` | 照 `omnikit-research` 做 |
 | `dispatch`、`分派` | 照 `omnikit-dispatch` 做 |
 | `setup`、`設定` | 照 `omnikit-setup` 做（或直接打開本機控制面板修改） |
+| `scan`、`盤點`、`掃描` | （實驗中，不列在主選單）照 `omnikit-setup` 做，交給它的字是 `盤點`：本機自動盤點、列出一頁建議配置，使用者點頭才套用；開場出現「OmniKit 自動盤點」提示時用這個 |
 | `capabilities`、`清點`、`能力` | 照 `omnikit-capabilities` 做 |
 | `doctor`、`診斷` | 執行 `uv run ~/.omnikit/current/engine/scripts/doctor.py` 檢查 OmniKit 本身有沒有接好，只摘要失敗與警告項和它給的修法 |
 | `papercut`、`卡關`、`報修` | 執行 `uv run ~/.omnikit/current/engine/scripts/papercut.py log --surface <skill:.../script:...> --summary "<摘要>"` 記錄 OmniKit 真實翻車（無參數則跑 `summary` 列待處置與回歸項） |

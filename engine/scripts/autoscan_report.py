@@ -179,20 +179,35 @@ def build(scan: dict) -> dict:
             f"近 {rdays} 天有使用者文字的對話 0 場；系統語系 {locale or '讀不到（照預設）'}", "language")
     else:
         top, cnt = max(langs.items(), key=lambda kv: kv[1])
-        if cnt / total_l >= LANG_MAJORITY:
-            rec(f"回覆語言設成 {LANG_SETTING.get(top, top)}（{LANG_LABEL.get(top, top)}），回覆精簡",
+        if cnt / total_l >= LANG_MAJORITY and top in LANG_SETTING:
+            rec(f"回覆語言設成 {LANG_SETTING[top]}（{LANG_LABEL.get(top, top)}），回覆精簡",
                 f"近 {rdays} 天有使用者文字的 {n(total_l)} 場中，{n(cnt)} 場以{LANG_LABEL.get(top, top)}為主（{pct(cnt, total_l)}）",
                 "language")
         else:
-            ranked = sorted(langs.items(), key=lambda kv: -kv[1])[:3]
-            opts = [{"label": f"{LANG_LABEL.get(k, k)}（{LANG_SETTING.get(k, k)}）" + ("（建議）" if i == 0 else ""),
-                     "why": f"近 {rdays} 天 {n(v)} 場（{pct(v, total_l)}）" + ("，場數最多" if i == 0 else "")}
-                    for i, (k, v) in enumerate(ranked)]
-            if len(opts) < 2:
-                opts.append({"label": "英文（en）", "why": "程式碼與錯誤訊息多為英文"})
-            questions.append({"id": "language",
-                              "text": f"近 {rdays} 天的對話語言沒有一種超過 {round(LANG_MAJORITY * 100)}%，回覆要用哪種語言？",
-                              "options": opts})
+            # 選項只給 profile 收得下的值（answers.schema.json 的 language 只有 zh-TW、en）：簡中、日文、韓文推不出設定值，
+            # 改成題目問，不建議一個預覽會擋下的值
+            opts, seen = [], set()
+            for k, v in sorted(langs.items(), key=lambda kv: -kv[1]):
+                code = LANG_SETTING.get(k)
+                if code and code not in seen and len(opts) < 3:
+                    seen.add(code)
+                    opts.append({"label": f"{LANG_LABEL.get(k, k)}（{code}）",
+                                 "why": f"近 {rdays} 天 {n(v)} 場（{pct(v, total_l)}）" + ("，場數最多" if k == top else "")})
+            for code, label, why in (("zh-TW", "繁體中文（zh-TW）", "回覆語言目前只有 zh-TW、en 兩種"),
+                                     ("en", "英文（en）", "程式碼與錯誤訊息多為英文")):
+                if len(opts) < 2 and code not in seen:
+                    seen.add(code)
+                    opts.append({"label": label, "why": why})
+            # 建議項：場數最多的語言收得下就是它；收不下時中文（簡中）建議 zh-TW，其他語言建議 en
+            nearest = LANG_SETTING.get(top) or ("zh-TW" if str(top).startswith("zh") else "en")
+            opts.sort(key=lambda o: f"（{nearest}）" not in o["label"])
+            opts[0]["label"] += "（建議）"
+            if top in LANG_SETTING:
+                text = f"近 {rdays} 天的對話語言沒有一種超過 {round(LANG_MAJORITY * 100)}%，回覆要用哪種語言？"
+            else:
+                text = (f"近 {rdays} 天的對話以{LANG_LABEL.get(top, top)}為主（{pct(cnt, total_l)}），"
+                        f"但回覆語言目前只能設 zh-TW 或 en，要用哪個？")
+            questions.append({"id": "language", "text": text, "options": opts})
 
     # 7. 自主程度（權限模式）
     buckets = {}

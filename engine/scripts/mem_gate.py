@@ -16,6 +16,9 @@
       （原始路徑與真實路徑都驗，先於 G4；相對路徑先轉絕對；每一層祖先的 linked worktree 都驗，盲審 worktree 裡的
       submodule 或巢狀 repo 也算在盲審區；絕不檢查專案根目錄以下路徑，如 engine/skills/omnikit-eval 照常放行）；
 - G7：回傳該專案所屬 domain（預設 personal，或依專案登記／NOW.md 領域設定），跨 domain 嚴格隔離。
+
+公開的隔離判斷 isolation_reason／is_isolated_cwd：只抽 G3 隔離根目錄與 G6 盲審 worktree 兩段（缺 cwd 或解析失敗
+一律當隔離），跟 should_inject 共用同一份實作；給「不注入記憶、但在盲審區也必須 0 輸出」的開場 hook 用（autoscan_hook）。
 """
 from __future__ import annotations
 
@@ -325,6 +328,82 @@ def _nested_repo_below(c_real: str, root_norm: str) -> bool:
     return False
 
 
+def _wt_bases(t3_bases: list[Path]) -> list[str]:
+    return [norm for tb in t3_bases for norm in (_norm_raw(tb / "worktrees"), _norm_real(tb / "worktrees"))]
+
+
+def _isolated_root_reason(c_raw: str, c_real: str, t3_bases: list[Path], sdir: Path, e: dict[str, str]) -> str:
+    """G3：原始 cwd 與 realpath(cwd) 任一落於 scratch、harness 或系統暫存根目錄 → 回原因；否則回空字串。"""
+    iso_roots = [
+        *(norm for tb in t3_bases for norm in (_norm_raw(tb / "scratch"), _norm_real(tb / "scratch"))),
+        *(_norm_raw(sdir / "harness"), _norm_real(sdir / "harness")),
+        *_temp_roots(e),
+    ]
+    for root in iso_roots:
+        if _inside(c_raw, root) or _inside(c_real, root):
+            return "G3:isolated_root"
+    return ""
+
+
+def _blind_worktree_reason(c_raw: str, c_real: str, wt_bases: list[str]) -> str:
+    """G6：原始路徑與真實路徑都驗（不短路），worktrees/<Project>/<wt_name> 名稱，以及每一層祖先 linked worktree 的分支名與目錄名。"""
+    # 原始路徑與真實路徑只要有一個落於 worktrees/<Project>/<wt_name> 就先檢查盲審名稱。
+    # 兩個方向都要擋：指向主 repo 的 junction（原始路徑是盲審 worktree），與工作區外中性名稱、指向盲審 worktree 的 junction（真實路徑才是）。
+    for rel in (_worktree_rel_under(c_raw, wt_bases), _worktree_rel_under(c_real, wt_bases)):
+        rel_parts = [seg for seg in (rel or "").split(os.sep) if seg]
+        if len(rel_parts) >= 2 and _has_blind_token(rel_parts[1]):
+            return f"G6:blind_worktree_token:{rel_parts[1]}"
+
+    # linked worktree（含 T3 t3-<hash> 與專案內 .claude/worktrees/*）純讀檔驗 HEAD 分支名與 worktree 目錄名；
+    # 經 junction 或 symlink 進來時，真實路徑上的目錄名也要驗（別名取得再中性也一樣）。
+    # 一律用絕對路徑（cwd 給 "." 或 "sub" 也一樣），而且每一層祖先都驗：盲審 worktree 裡的 submodule 或巢狀 repo 仍在盲審區。
+    for start in dict.fromkeys((c_raw, c_real)):
+        blind_why = _blind_worktree_above(start)
+        if blind_why:
+            return blind_why
+    return ""
+
+
+def isolation_reason(
+    raw_cwd: str | Path | None,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> str:
+    """公開的單一事實來源：cwd 是不是在盲審／暫存隔離區（G3 隔離根目錄 ＋ G6 盲審 worktree），回原因；不是回空字串。
+
+    跟 should_inject 用同一組判斷（G3 先、G6 後，原始與真實路徑都驗、每層祖先的分支名與目錄名都驗），
+    給「不是記憶注入、但也必須在盲審區閉嘴」的開場 hook 共用（例如 autoscan_hook）。fail-closed：
+    cwd 空白回 G2:missing_cwd，路徑解析失敗回 G3:cwd_unresolvable。
+    不含 G1 環境變數、G2 子代理、家目錄根與 G4／G5 專案登記：那些是「要不要注入記憶」的判斷，不是隔離。
+    """
+    e = os.environ if env is None else env
+    h = home if home is not None else Path.home()
+    sdir = state_dir if state_dir is not None else Path(e.get("OMNIKIT_STATE_DIR") or (h / ".omnikit"))
+    raw = str(raw_cwd or "").strip()
+    if not raw:
+        return "G2:missing_cwd"
+    try:
+        c_raw = _norm_raw(raw)
+        c_real = _norm_real(raw)
+    except (OSError, ValueError):
+        return "G3:cwd_unresolvable"
+    t3_bases = _t3_base_dirs(h, e)
+    return _isolated_root_reason(c_raw, c_real, t3_bases, sdir, e) or _blind_worktree_reason(c_raw, c_real, _wt_bases(t3_bases))
+
+
+def is_isolated_cwd(
+    raw_cwd: str | Path | None,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> bool:
+    """isolation_reason 的布林版：True 表示 cwd 在隔離區（或缺 cwd、解析失敗，一律當隔離）。"""
+    return bool(isolation_reason(raw_cwd, env=env, state_dir=state_dir, home=home))
+
+
 def should_inject(
     payload: dict[str, Any] | None,
     *,
@@ -367,33 +446,17 @@ def should_inject(
         return False, "G3:cwd_unresolvable", None
 
     t3_bases = _t3_base_dirs(h, e)
-    iso_roots = [
-        *(norm for tb in t3_bases for norm in (_norm_raw(tb / "scratch"), _norm_real(tb / "scratch"))),
-        *(_norm_raw(sdir / "harness"), _norm_real(sdir / "harness")),
-        *_temp_roots(e),
-    ]
-    for root in iso_roots:
-        if _inside(c_raw, root) or _inside(c_real, root):
-            return False, "G3:isolated_root", None
+    iso_why = _isolated_root_reason(c_raw, c_real, t3_bases, sdir, e)
+    if iso_why:
+        return False, iso_why, None
     if c_real in (_norm_raw(h), _norm_real(h)):
         return False, "G3:home_root", None
 
-    # G6 前置守門（先於 G4）：原始路徑與真實路徑只要有一個落於 worktrees/<Project>/<wt_name> 就先檢查盲審名稱。
-    # 兩個方向都要擋：指向主 repo 的 junction（原始路徑是盲審 worktree），與工作區外中性名稱、指向盲審 worktree 的 junction（真實路徑才是）。
-    wt_bases = [norm for tb in t3_bases for norm in (_norm_raw(tb / "worktrees"), _norm_real(tb / "worktrees"))]
-    raw_wt_rel = _worktree_rel_under(c_raw, wt_bases)
-    for rel in (raw_wt_rel, _worktree_rel_under(c_real, wt_bases)):
-        rel_parts = [seg for seg in (rel or "").split(os.sep) if seg]
-        if len(rel_parts) >= 2 and _has_blind_token(rel_parts[1]):
-            return False, f"G6:blind_worktree_token:{rel_parts[1]}", None
-
-    # linked worktree（含 T3 t3-<hash> 與專案內 .claude/worktrees/*）純讀檔驗 HEAD 分支名與 worktree 目錄名；
-    # 經 junction 或 symlink 進來時，真實路徑上的目錄名也要驗（別名取得再中性也一樣）。
-    # 一律用絕對路徑（cwd 給 "." 或 "sub" 也一樣），而且每一層祖先都驗：盲審 worktree 裡的 submodule 或巢狀 repo 仍在盲審區。
-    for start in dict.fromkeys((c_raw, c_real)):
-        blind_why = _blind_worktree_above(start)
-        if blind_why:
-            return False, blind_why, None
+    # G6 前置守門（先於 G4）：與 isolation_reason 共用 _blind_worktree_reason（原始＋真實路徑、每層祖先分支名與目錄名）
+    wt_bases = _wt_bases(t3_bases)
+    blind_why = _blind_worktree_reason(c_raw, c_real, wt_bases)
+    if blind_why:
+        return False, blind_why, None
     main_repo = _resolve_worktree_info(c_raw)[0]
 
     reg = projects if projects is not None else registered_projects(sdir, env=e)
@@ -406,7 +469,7 @@ def should_inject(
         return True, "G4:registered_project", hit
 
     # G5：僅允許 <t3_base>/worktrees/<Project>/<name>/ 底下之 linked worktree 對回已登記主 repo
-    wt_rel = raw_wt_rel or _worktree_rel_under(c_real, wt_bases)
+    wt_rel = _worktree_rel_under(c_raw, wt_bases) or _worktree_rel_under(c_real, wt_bases)
     if not wt_rel:
         return False, "G5:outside_whitelisted_worktrees", None
 

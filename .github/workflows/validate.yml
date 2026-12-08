@@ -113,6 +113,10 @@ jobs:
       - run: uv run engine/scripts/privacy_rules.py --selftest
       # 安裝後自動盤點（實驗中，Q25–Q27）：唯讀掃描、憑證檔守門、去敏、空家目錄 0 題、快速比對指紋
       - run: uv run engine/scripts/autoscan.py --selftest
+      # 自動盤點開場比對（t3_watch.py 與 mem_hook.py 的 SessionStart 共用）：零干擾閘門、逾時、例外一律 0 輸出
+      - run: uv run engine/scripts/autoscan_hook.py --selftest
+      - run: uv run engine/scripts/t3_watch.py --selftest
+      - run: uv run engine/scripts/mem_hook.py --selftest
       - run: uv run engine/scripts/home_watch.py --selftest
       # 狀態資料夾放 ~/.omnikit，舊位置（%LOCALAPPDATA%\omnikit 與封裝的 app 轉存的副本）合併成一份
       - run: uv run engine/scripts/statedir.py --selftest
