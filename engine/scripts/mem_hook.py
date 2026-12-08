@@ -11,6 +11,9 @@
   - Antigravity（偵測 hookEventName camelCase）：{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}
 - Stop：增量索引當前對話紀錄至 episodic.sqlite（盲審路徑跳過、逾時 <= 3s、任何錯誤 exit 0），
   且 Antigravity Stop 一律輸出空字串（絕不輸出任何內容避免觸發 continuation）。
+- 自動盤點開場比對（2026-12-09，實驗中，Q26–Q27）：Antigravity 沒有跑 t3_watch.py，所以它的 SessionStart 在這裡
+  接 autoscan_hook.hint（由 main() 注入；只對 Antigravity 的輸入，Claude 交給 t3_watch 免得印兩次）。有提示時多一個
+  injectSteps；跟熱頭合起來超過 1,400 B 就捨棄提示、保住熱頭。閘門與 G1–G7 無關（OMNIKIT_MEM=off 不關這行）。
 """
 from __future__ import annotations
 
@@ -67,6 +70,26 @@ def format_output(provider: str, text: str) -> str:
     return encoded
 
 
+def format_agy_with_notice(text: str, notice: str | None) -> str:
+    """Antigravity：熱頭之外再加一個自動盤點提示的 injectSteps；超過 MAX_JSON_BYTES 就只留熱頭（絕不因提示丟掉熱頭）。"""
+    if not notice:
+        return format_output("agy", text)
+    steps = [{"systemMessage": {"systemMessage": part}} for part in (text, notice) if part]
+    encoded = json.dumps({"injectSteps": steps}, ensure_ascii=False)
+    if len(encoded.encode("utf-8")) > MAX_JSON_BYTES:
+        return format_output("agy", text)
+    return encoded
+
+
+def _autoscan_hint(payload: dict[str, Any]) -> str | None:
+    """自動盤點開場比對（autoscan_hook.py）；壞掉一律回 None。"""
+    try:
+        import autoscan_hook
+        return autoscan_hook.hint(payload)
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def handle_start(
     stdin_text: str,
     *,
@@ -74,7 +97,9 @@ def handle_start(
     state_dir: Path | None = None,
     home: Path | None = None,
     repo_root: Path | None = mem.ROOT,
+    scan_hint=None,
 ) -> str:
+    """scan_hint 只由 main() 注入（單元測試不碰真家目錄）；只用在 Antigravity 的輸入。"""
     try:
         payload = json.loads(stdin_text) if stdin_text.strip() else {}
     except ValueError:
@@ -83,7 +108,13 @@ def handle_start(
         return ""
     is_agy = "hookEventName" in payload
     text = render_context(payload, env=env, state_dir=state_dir, home=home, repo_root=repo_root)
-    return format_output("agy" if is_agy else "claude", text)
+    if not is_agy or scan_hint is None:
+        return format_output("agy" if is_agy else "claude", text)
+    try:
+        notice = scan_hint(payload)
+    except Exception:  # noqa: BLE001  開場比對壞掉不能吃掉記憶熱頭
+        notice = None
+    return format_agy_with_notice(text, notice.strip() if isinstance(notice, str) and notice.strip() else None)
 
 
 def handle_stop(
@@ -150,6 +181,11 @@ def main(argv: list[str] | None = None) -> int:
         assert handle_stop("{}") == ""
         assert _is_stop_event('{"hookEventName": "Stop"}', []) is True
         assert _is_stop_event('{"hook_event_name": "SessionStart"}', []) is False
+        # 自動盤點開場比對：只對 Antigravity；Claude 的輸入（沒有 hookEventName）不加提示
+        agy = handle_start('{"hookEventName": "SessionStart"}', scan_hint=lambda p: "OmniKit 自動盤點：x")
+        assert json.loads(agy) == {"injectSteps": [{"systemMessage": {"systemMessage": "OmniKit 自動盤點：x"}}]}
+        assert handle_start('{"hook_event_name": "SessionStart"}', scan_hint=lambda p: "OmniKit 自動盤點：x") == ""
+        assert format_agy_with_notice("熱頭", "x" * 2000) == format_output("agy", "熱頭")
         print("mem_hook.py selftest：全部通過")
         return 0
     try:
@@ -157,7 +193,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError):
         raw = ""
     try:
-        out = handle_stop(raw) if _is_stop_event(raw, args) else handle_start(raw)
+        out = handle_stop(raw) if _is_stop_event(raw, args) else handle_start(raw, scan_hint=_autoscan_hint)
     except Exception:  # noqa: BLE001  Hook 故障絕不阻斷對話
         return 0
     if out:

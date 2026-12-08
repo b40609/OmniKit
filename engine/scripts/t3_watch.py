@@ -18,6 +18,10 @@ agent 不能自己重撥，只能使用者在該對話打 /mcp 按 Reconnect。`
    請使用者 /mcp 重連，在那之前改用 `t3 thread` CLI。
 5. （2026-12-05）Codex App 自動更新後，Codex 設定裡 node_repl／cua_repl MCP 還指著已移除的舊版安裝資料夾：
    交給 codex_app_paths.py 改指新版，有修就一併告訴 agent。
+6. （2026-12-09，自動盤點實驗中，Q26–Q27）開場順手比對「帳號與模型設定」跟上次掃描是否相同：交給 autoscan_hook.py
+   （行程內呼叫、最多 1.5 秒、不連網、不呼叫模型）；相同或從沒掃過就 0 輸出，不同才多一行提示，同時放進
+   additionalContext（agent 知道）與 systemMessage（使用者看得到）。OMNIKIT_AUTOSCAN_CHECK=off 可關。
+   Antigravity 沒有跑這支，由 mem_hook.py 的 SessionStart 接同一個 autoscan_hook。
 
 全部時間壓在 25 秒內（hook 設定 30 秒，見 claude_allow.HOOKS）；任何錯誤都安靜結束（exit 0），不能讓對話開不起來。
 
@@ -130,9 +134,11 @@ def check(home: Path | None = None, environ=None, probe=is_open, running=is_runn
     return MESSAGE.format(port=port, state=state)
 
 
-def output(msg: str) -> str:
-    return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}},
-                      ensure_ascii=False)
+def output(msg: str, notice: str | None = None) -> str:
+    obj = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}
+    if notice:
+        obj["systemMessage"] = notice  # 自動盤點的一行提示：讓使用者直接看到，不靠 agent 轉述
+    return json.dumps(obj, ensure_ascii=False)
 
 
 def selftest() -> int:
@@ -229,6 +235,16 @@ def selftest() -> int:
            code == 0 and json.loads(text)["hookSpecificOutput"]["additionalContext"] == "已改指新版")
         ok("heal 沒事：不輸出", run(lambda: None, heal=lambda: None) == (0, ""))
         ok("沒注入 heal（自測、單元測試）：不碰真家目錄", run(lambda: None) == (0, ""))
+        # 自動盤點開場比對（autoscan_hook.py）：有提示就同時進 additionalContext 與 systemMessage；沒有就不輸出
+        code, text = run(lambda: None, scan_hint=lambda s: "OmniKit 自動盤點：預設模型變了")
+        got = json.loads(text) if text else {}
+        ok("scan_hint 有提示：additionalContext 與 systemMessage 都是那一行",
+           got.get("systemMessage") == "OmniKit 自動盤點：預設模型變了"
+           and got["hookSpecificOutput"]["additionalContext"] == "OmniKit 自動盤點：預設模型變了")
+        ok("scan_hint 沒提示：不輸出", run(lambda: None, scan_hint=lambda s: None) == (0, ""))
+        code, text = run(lambda: "T3 連不上", scan_hint=lambda s: boom())
+        ok("scan_hint 丟例外：T3 提醒照樣輸出、沒有 systemMessage",
+           code == 0 and json.loads(text) == json.loads(output("T3 連不上")))
         ok("_codex_app_paths 包住例外：hook 不會因修復壞掉而失敗", callable(_codex_app_paths))
     print("t3_watch selftest", "FAIL" if fails else "OK")
     return 1 if fails else 0
@@ -275,15 +291,32 @@ def _codex_app_paths() -> str | None:
         return None
 
 
-def run(fn=check, stdin_text: str = "", heal=None):
-    """跑一次 hook；回傳（exit code, 輸出）。heal 只由 main() 注入（自測不碰真家目錄的 Codex 設定）。"""
+def _autoscan_hint(stdin_text: str) -> str | None:
+    """自動盤點的開場比對（Claude Code 與 Codex 共用這裡；Antigravity 走 mem_hook.py）。詳見 autoscan_hook.py；
+    壞掉一律安靜略過。"""
+    try:
+        payload = json.loads(stdin_text) if stdin_text and stdin_text.strip() else {}
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import autoscan_hook
+        return autoscan_hook.hint(payload if isinstance(payload, dict) else {})
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def run(fn=check, stdin_text: str = "", heal=None, scan_hint=None):
+    """跑一次 hook；回傳（exit code, 輸出）。heal、scan_hint 只由 main() 注入（自測、單元測試不碰真家目錄）。"""
     try:
         # 先修（查 Appx 最多 codex_app_paths.HOOK_TIMEOUT 秒），再做可能等到 20 秒的 T3 檢查，整支壓在 hook 的 30 秒內
         fixed = heal() if heal else None
         msg = fn()
         hot = _mem_hot_for_codex(stdin_text)
-        combined = "\n\n".join(part for part in (fixed, msg, hot) if part)
-        return 0, output(combined) if combined else ""
+        try:
+            notice = scan_hint(stdin_text) if scan_hint else None  # 最多 autoscan_hook.BUDGET_S 秒
+        except Exception:  # noqa: BLE001  開場比對壞掉不能吃掉 T3 提醒與記憶熱頭
+            notice = None
+        notice = notice.strip() if isinstance(notice, str) and notice.strip() else None
+        combined = "\n\n".join(part for part in (fixed, msg, hot, notice) if part)
+        return 0, output(combined, notice) if combined else ""
     except Exception:  # noqa: BLE001
         # 檢查壞掉不能干擾對話
         return 0, ""
@@ -298,7 +331,7 @@ def main() -> int:
         raw = sys.stdin.read()
     except Exception:  # noqa: BLE001
         raw = ""
-    code, text = run(stdin_text=raw, heal=_codex_app_paths)
+    code, text = run(stdin_text=raw, heal=_codex_app_paths, scan_hint=_autoscan_hint)
     if text:
         print(text)
     return code

@@ -2,7 +2,11 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""自動盤點（Q25–Q27，狀態：實驗中，預設不啟用、不進 README、還沒接進安裝流程與開場 hook）。
+"""自動盤點（Q25–Q27，狀態：實驗中，不進 README；要過 Q21 三關才改標穩定）。
+
+接線（2026-12-09）：使用者主動觸發走 omnikit-setup（/omnikit-setup、/ok 設定；只重新盤點用 /ok 盤點，
+setup.py autoscan 轉發到這支）；開場比對走 autoscan_hook.py（掛在 t3_watch.py 與 mem_hook.py 既有的 SessionStart），
+從沒跑過 scan 的電腦沒有基線檔，開場比對一律 0 輸出，等於預設不啟用。
 
 裝完 OmniKit 後在本機統計這台的 agent 環境與使用習慣，產出一份統計 JSON；agent 之後只讀這份統計，不讀對話原文。
 建議報告由 autoscan_report.py 用固定規則產生（不呼叫模型）。報告只是建議：這支程式不套用任何設定。
@@ -18,8 +22,8 @@
   uv run engine/scripts/autoscan.py check [--against <json>] [--verbose]
       快速比對（開場用）：只重算「帳號實例與啟用狀態、預設模型、可用模型名字」的指紋跟上次掃描比。
       相同（或還沒掃過）不輸出任何東西；不同印一行說是哪一類變了，請使用者跑 scan。不呼叫模型、不連網、不跑外部指令。
-  uv run engine/scripts/autoscan.py report --scan <json> [--out <md>]
-      把統計轉成一頁建議配置。
+  uv run engine/scripts/autoscan.py report [--scan <json>] [--out <md>]
+      把統計轉成一頁建議配置（--scan 預設讀 scan 的預設輸出 ~/.omnikit/autoscan/scan.json；沒給 --out 就印到 stdout）。
   uv run engine/scripts/autoscan.py --selftest
 
 安全與隱私（硬性）：
@@ -958,7 +962,8 @@ def quick_check(home: Path, environ: dict, against: Path):
         return None, ("相同" if cur["models"] == old.get("models") else "只有路由表認得的模型增減，照 Q27 不提示")
     when = str(old.get("at") or "")[:10]
     line = (f"OmniKit 自動盤點：{'、'.join(cats)}跟上次掃描{f'（{when}）' if when else ''}不同，"
-            f"請跑 uv run engine/scripts/autoscan.py scan 更新建議配置。")
+            f"想更新建議配置請在對話打 /ok 盤點（Codex 用 $ok 盤點），"
+            f"或跑 uv run ~/.omnikit/current/engine/scripts/autoscan.py scan；不會自動改設定。")
     return line, "不同"
 
 
@@ -990,7 +995,7 @@ def main(argv=None, *, home: Path | None = None, environ: dict | None = None):
     c.add_argument("--against")
     c.add_argument("--verbose", action="store_true")
     r = sub.add_parser("report", help="把統計轉成一頁建議配置")
-    r.add_argument("--scan", required=True)
+    r.add_argument("--scan", help="統計 JSON（預設：scan 的預設輸出）")
     r.add_argument("--out")
     args = ap.parse_args(argv)
     if args.selftest:
@@ -1019,7 +1024,7 @@ def main(argv=None, *, home: Path | None = None, environ: dict | None = None):
             print(f"（{why}，{(time.perf_counter() - t0) * 1000:.0f} ms）", file=sys.stderr)
         return 0
     if args.cmd == "report":
-        doc = read_json(args.scan)
+        doc = read_json(args.scan or default_out(home, environ))
         if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
             print("讀不到掃描結果或格式不對", file=sys.stderr)
             return 2
