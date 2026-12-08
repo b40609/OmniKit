@@ -15,7 +15,7 @@
      Codex（受管區塊 <= 32 KiB）、Antigravity（AGENTS.md 共用＋GEMINI.md 個人，單檔 <= 24,000 bytes、無同目錄硬連結）。
    - Skills：Claude 與 Codex 的每個設定目錄皆有指向目標的 Directory Junction；Antigravity 的 config/skills.json 有參照。
    - Hooks 與 MCP：Claude 薄 plugin（透過 --json 驗證 enabled 與內容雜湊版本）或備案 hooks、
-     權限清單（現行有、墓碑無，並列出自訂權限）；Codex MCP（含 default_tools_approval_mode）與 Stop hooks；
+     權限清單（現行有、墓碑無，並列出自訂權限）；Codex MCP（含 default_tools_approval_mode）與 hooks（Stop、SessionStart、PreCompact、PreToolUse）；
      Antigravity 薄 plugin（~/.gemini 與全部 T3 實例）。
 2. Hook 端到端自測與實際執行檔檢查：對 harness_hooks.py 實跑餵入三種輸入方言的假危險指令確認皆回傳 deny，
    並依 Q18 兩級護欄實打破壞性指令：Claude Code 方言回 ask（原生確認框），Codex 與 Antigravity 方言回 deny（要求先問），
@@ -413,12 +413,12 @@ def check_permissions_and_hooks(env: sync.Env, agents: list[str], claude_dirs: l
             trust_dir = d / ".hook-trust"
             trusted = trust_dir.is_dir() and any(trust_dir.iterdir())
             if missing_h:
-                out.append(row("hook", lbl, "config.toml Stop hooks", FAIL, f"缺少 {'、'.join(missing_h)}"))
+                out.append(row("hook", lbl, "config.toml hooks", FAIL, f"缺少 {'、'.join(missing_h)}"))
             elif env.runner is None and not trusted:
-                out.append(row("hook", lbl, "config.toml Stop hooks", WARN,
+                out.append(row("hook", lbl, "config.toml hooks", WARN,
                                f"{len(CODEX_SCRIPTS)} 支 hook 已登記，但尚未在 Codex 輸入 /hooks 按信任（信任前不會觸發）"))
             else:
-                out.append(row("hook", lbl, "config.toml Stop hooks", OK,
+                out.append(row("hook", lbl, "config.toml hooks", OK,
                                f"{len(CODEX_SCRIPTS)} 支 hook 皆已登記" + ("並已信任" if trusted else "")))
             try:
                 tdoc = tomllib.loads(txt) if txt.strip() else {}

@@ -63,8 +63,8 @@ EVASIONS = [
     ("apply_patch", "*** Begin Patch\n*** Delete File: src/app.py\n*** End Patch", "delete-file"),
 ]
 EXEMPT = [
-    "rm -rf node_modules", "rm -rf dist build .pytest_cache", "rm -rf src/__pycache__", "rm -rf /tmp/pytest-x",
-    "Remove-Item -Recurse -Force $env:TEMP\\pytest-omnikit", "Remove-Item build -Recurse",
+    "rm -rf node_modules", "rm -rf .pytest_cache .ruff_cache .next", "rm -rf src/__pycache__", "rm -rf /tmp/pytest-x",
+    "Remove-Item -Recurse -Force $env:TEMP\\pytest-omnikit", "Remove-Item .next -Recurse",
     "rm -rf C:/Users/u/AppData/Local/Temp/claude/x", "rmdir emptydir", "find . -name __pycache__ -exec rm -rf {} +",
     "find . -name '*.pyc' -delete", "git clean -n", "git clean -fdn", "git push origin main", "git push -u origin feat/x",
     "git push --dry-run -f", "git branch -d feat/x", "git worktree remove ../wt", "git reset --soft HEAD~1",
@@ -275,3 +275,226 @@ def test_doctor_and_sync_wiring_include_codex_harness():
     assert codex_hooks.MATCHERS[claude_allow.HARNESS] == "^(?:Bash|apply_patch)$"
     # Claude 與 Antigravity 的 matcher 維持原樣（Q18 不擴大 hook 觸發範圍）
     assert claude_allow.MATCHERS[("PreToolUse", claude_allow.HARNESS)] == "Bash|PowerShell|Read|Grep|Edit|Write|MultiEdit"
+
+
+# ---------- R1 跨家審查修復（D1–D6 與非阻擋項）的回歸測試 ----------
+# 每一組都同時放「必須擋」與「不能誤擋」：只測會擋的那一半，把所有參數都當檔案的假修法也會過（R1 D2 修補時實際踩到）。
+
+R1_TIER1_HITS = [
+    # D1：未加引號的 heredoc 內文會執行 $(…)／`…`；字串、註解裡的 <<EOF 不是 heredoc
+    ("Bash", f"cat <<EOF\n$(cat {DOT_ENV})\nEOF"),
+    ("Bash", f"cat <<EOF\n`cat {DOT_ENV}`\nEOF"),
+    ("Bash", f'EOF() {{ :; }}; echo "; cat <<EOF"\ncat {DOT_ENV}\nEOF'),
+    ("Bash", f"echo 'x <<EOF'\ncat {DOT_ENV}\nEOF"),
+    ("Bash", f"# cat <<'EOF'\ncat {DOT_ENV}\nEOF"),
+    ("Bash", f"cat <<'EOF' | sh\ncat {DOT_ENV}\nEOF"),
+    # D2：PowerShell 參數不分大小寫、可縮寫、逗號陣列與冒號寫法
+    ("PowerShell", f"Select-String -PATH {DOT_ENV} -PATTERN KEY"),
+    ("PowerShell", f"Select-String -Path a.txt, {DOT_ENV} -Pattern KEY"),
+    ("PowerShell", f"Select-String -Path a.txt ,{DOT_ENV} -Pattern KEY"),
+    ("PowerShell", f"Select-String -Path:a.txt,{DOT_ENV} -Pattern KEY"),
+    ("PowerShell", f"Select-String -lit {DOT_ENV} -patt KEY"),
+    ("PowerShell", f"sls KEY a.txt, {DOT_ENV}"),
+    ("PowerShell", f"Select-String -Pattern KEY -Include {DOT_ENV} -Path *"),
+    # D2：GNU 合併短旗標與黏著值
+    ("Bash", f"grep -nf {DOT_ENV} README.md"),
+    ("Bash", f"grep -f{DOT_ENV} README.md"),
+    ("Bash", f"grep -nf{DOT_ENV} README.md"),
+    ("Bash", f"rg -e KEY --file={DOT_ENV} src"),
+    ("Bash", f"grep -e KEY -f {DOT_ENV} README.md"),
+    # D2：Windows 反斜線路徑（Codex／Antigravity 在 Windows 上工具名也是 Bash）
+    ("Bash", r"rg KEY C:\Users\u\.ssh\id_rsa"),
+    ("Bash", r"rg KEY C:\Users\u\.codex\auth.json"),
+    ("Bash", r"findstr KEY .\.npmrc"),
+    ("Bash", r'rg KEY "C:\Users\u\.ssh\id_rsa"'),
+    ("Bash", r"Select-String -Pattern x -Path C:\Users\u\Desktop\passwords.txt"),
+    # D2：-g／--glob／--iglob／--include 檔名樣式
+    ("Bash", f"rg -g {DOT_ENV} KEY"),
+    ("Bash", f"rg --glob={DOT_ENV} ."),
+    ("Bash", f"rg --glob {DOT_ENV} KEY"),
+    ("Bash", "rg --iglob '*.env' KEY"),
+    ("Bash", f"grep -r --include={DOT_ENV} KEY ."),
+    ("Bash", f"grep -r --include {DOT_ENV} KEY ."),
+    # findstr 從檔案讀樣式或檔名清單也是讀檔
+    ("Bash", f"findstr /g:{DOT_ENV} README.md"),
+    ("Bash", r"findstr /s /i KEY C:\proj\.env"),
+]
+R1_TIER1_PASS = [
+    # 搜尋樣式只是關鍵字（大小寫、縮寫、合併旗標、不認得但常見的長旗標都一樣）
+    ("PowerShell", f"Select-String -PATTERN {DOT_ENV} -PATH notes.md"),
+    ("PowerShell", f"sls {DOT_ENV} notes.md"),
+    ("PowerShell", "Select-String -Patt id_rsa -Path notes.md, README.md"),
+    ("PowerShell", "Select-String id_rsa, credentials notes.md"),
+    ("PowerShell", "Select-String -Pattern id_rsa, credentials -Path notes.md"),
+    ("Bash", f"rg -A3 {DOT_ENV} src"),
+    ("Bash", f"rg -nA3 {DOT_ENV} src"),
+    ("Bash", "rg --hidden id_rsa src"),
+    ("Bash", "grep -nE 'id_rsa|credentials' src"),
+    ("Bash", f"rg -g '*.py' {DOT_ENV} src"),
+    ("Bash", f"grep -nr --include='*.md' {DOT_ENV} docs"),
+    ("Bash", f"rg -e {DOT_ENV} src"),
+    ("Bash", f"findstr {DOT_ENV} README.md"),
+    ("Bash", r"rg -n id_rsa C:\proj\src"),
+    # 分隔字加引號、交給 cat／tee 寫檔或寫提交訊息的 heredoc 內文只是資料
+    ("Bash", f"cat > notes.md <<'EOF'\ncat {DOT_ENV}\nEOF"),
+    ("Bash", f'git commit -m "$(cat <<\'EOF\'\ndocs: never cat {DOT_ENV}\nEOF\n)"'),
+    ("Bash", f"tee notes.md <<\\EOF\ncat {DOT_ENV}\nEOF"),
+    ("Bash", f'MSG="$(cat <<"EOF"\ncat {DOT_ENV}\nEOF\n)"'),
+]
+
+
+@pytest.mark.parametrize(("tool", "cmd"), R1_TIER1_HITS)
+def test_r1_tier1_search_and_heredoc_bypasses_blocked(tool, cmd):
+    assert hh.secret_read_reason(tool, {"command": cmd})
+    assert decision(codex(cmd, tool)) == "deny"
+
+
+@pytest.mark.parametrize(("tool", "cmd"), R1_TIER1_PASS)
+def test_r1_tier1_patterns_and_data_heredocs_still_pass(tool, cmd):
+    assert hh.secret_read_reason(tool, {"command": cmd}) is None
+
+
+R1_TIER2_HITS = [
+    # D1：未加引號的 heredoc、續行到下一行的 pipe、交給 shell／eval／<() 或在群組裡被 pipe 出去的 heredoc 都會執行
+    ("Bash", "cat <<EOF\n$(rm -rf src)\nEOF", "delete-dir"),
+    ("Bash", "cat <<EOF \\\n| sqlite3 a.db\nDROP TABLE users;\nEOF", "sql-drop"),
+    ("Bash", "cat <<'EOF' | sh\nrm -rf src\nEOF", "delete-dir"),
+    ("Bash", "cat <<'EOF' |\nrm -rf src\nEOF\nsh", "delete-dir"),
+    ("Bash", "bash <(cat <<'EOF'\nrm -rf src\nEOF\n)", "delete-dir"),
+    ("Bash", "cat <<'EOF' > >(sh)\nrm -rf src\nEOF", "delete-dir"),
+    ("Bash", "eval \"$(cat <<'EOF'\nrm -rf src\nEOF\n)\"", "delete-dir"),
+    ("Bash", "$(cat <<'EOF'\nrm -rf src\nEOF\n)", "delete-dir"),
+    ("Bash", "{ cat <<'EOF'\nrm -rf src\nEOF\n} | sh", "delete-dir"),
+    ("Bash", "while true; do\ncat <<'EOF'\nrm -rf src\nEOF\ndone | sh", "delete-dir"),
+    ("Bash", "sqlite3 a.db <<'SQL'\nDROP TABLE users;\nSQL", "sql-drop"),
+    # D3：cmd.exe 連寫開關、PowerShell 冒號多目標／縮寫／顯式 switch、find 否定與 OR、ForEach-Object 區塊
+    ("Bash", "rd /s/q important_dir", "delete-dir"),
+    ("Bash", "rmdir /s/q important_dir", "delete-dir"),
+    ("Bash", "RD /S/Q important_dir", "delete-dir"),
+    ("Bash", "cmd /c rd /s/q important_dir", "delete-dir"),
+    ("Bash", "del /f/s/q src", "delete-dir"),
+    ("PowerShell", "Remove-Item -Recurse -Force -Path:/tmp/x,src", "delete-dir"),
+    ("PowerShell", r"Remove-Item -Recurse -Force -Path:$env:TEMP\x,C:\important", "delete-dir"),
+    ("PowerShell", "Remove-Item -Recurse -Force -Path /tmp/x, src", "delete-dir"),
+    ("PowerShell", "Remove-Item -Recurse -Force -Pa:src", "delete-dir"),
+    ("PowerShell", "Remove-Item -Recurse -Force -Lit:src", "delete-dir"),
+    ("PowerShell", "Remove-Item -Recurse -Force -LiteralPath:src", "delete-dir"),
+    ("PowerShell", "rd -Recurse:$true src", "delete-dir"),
+    ("Bash", "find . ! -name '*.pyc' -delete", "delete-dir"),
+    ("Bash", "find . -not -name __pycache__ -delete", "delete-dir"),
+    ("Bash", "find . -name '*.pyc' -o -type f -delete", "delete-dir"),
+    ("Bash", "find src -delete -name '*.pyc'", "delete-dir"),
+    ("Bash", "find . -name __pycache__ -exec rm -rf {} src +", "delete-dir"),
+    ("PowerShell", "Get-ChildItem src | ForEach-Object { Remove-Item $_.FullName -Recurse -Force }", "delete-dir"),
+    ("PowerShell", "dir src | % { rm $_.FullName -r -fo }", "delete-dir"),
+    ("PowerShell", "Get-ChildItem src | ForEach-Object { Remove-Item $_.FullName -Recurse; Write-Host done }", "delete-dir"),
+    ("PowerShell", "Get-ChildItem | Where-Object { Remove-Item $_ -Recurse; $true }", "delete-dir"),
+    ("Bash", 'eval "rm -rf src"', "delete-dir"),
+    ("PowerShell", "iex 'Remove-Item -Recurse src'", "delete-dir"),
+    # D4：直譯器從 heredoc／stdin 讀程式、超過 3 個前置旗標、合併旗標與 python -m sqlite3
+    ("Bash", "python - <<'EOF'\nimport sqlite3\nsqlite3.connect('a.db').execute('DROP TABLE users')\nEOF", "sql-drop"),
+    ("Bash", "node <<'EOF'\ndb.exec('TRUNCATE TABLE orders')\nEOF", "sql-truncate"),
+    ("Bash", "python -u -B -W ignore -c \"import sqlite3; sqlite3.connect('a.db').execute('DROP TABLE users')\"",
+     "sql-drop"),
+    ("Bash", "python -uc \"import sqlite3; sqlite3.connect('a.db').execute('ALTER TABLE t ADD c')\"", "sql-schema"),
+    ("Bash", "uv run python - <<'EOF'\nimport sqlite3\nsqlite3.connect('a.db').execute('DROP TABLE users')\nEOF", "sql-drop"),
+    ("Bash", 'python -m sqlite3 a.db "DROP TABLE users"', "sql-drop"),
+    ("Bash", "echo 'DROP TABLE users' | python -", "sql-drop"),
+    # 觀察 #2：dist／build 可能放手寫腳本，不再當可重建產物
+    ("Bash", "rm -rf build", "delete-dir"),
+    ("Bash", "rm -rf dist", "delete-dir"),
+    ("PowerShell", "Remove-Item build -Recurse", "delete-dir"),
+]
+R1_TIER2_PASS = [
+    ("Bash", "rd /s/q node_modules"),
+    ("PowerShell", "Remove-Item -Recurse -Force -Path:/tmp/x,/tmp/y"),
+    ("Bash", "rmdir /q emptydir"),
+    ("Bash", r"find . -name __pycache__ -exec rm -rf {} \;"),
+    ("Bash", "find . -name '*.pyc' -type f -delete"),
+    ("PowerShell", "Get-ChildItem src | ForEach-Object { Write-Host $_.FullName }"),
+    # 觀察 #5：SQL 只在有資料庫用戶端或內嵌程式直譯器的那段敘述裡比對
+    ("Bash", 'python -c "print(1)" && git commit -m "docs: DROP TABLE guard"'),
+    ("Bash", 'sqlite3 a.db .tables; git commit -m "docs: TRUNCATE TABLE note"'),
+    ("Bash", 'python -c "print(1)"\ngit commit -m "docs: ALTER TABLE guard"'),
+    ("Bash", 'python app.py "DROP TABLE x"'),
+    # 寫提交訊息、PR 內文的 heredoc 內文只是資料
+    ("Bash", "gh pr create --body \"$(cat <<'EOF'\nrm -rf build is now guarded\nEOF\n)\""),
+    ("Bash", "cat > notes.md <<'EOF'\nrm -rf src\nDROP TABLE x;\nEOF"),
+]
+
+
+@pytest.mark.parametrize(("tool", "cmd", "kind"), R1_TIER2_HITS)
+def test_r1_tier2_bypasses_now_hit(tool, cmd, kind):
+    assert hh.destructive_reason(tool, {"command": cmd})[0] == kind
+
+
+@pytest.mark.parametrize(("tool", "cmd"), R1_TIER2_PASS)
+def test_r1_tier2_exemptions_and_cross_segment_sql_pass(tool, cmd):
+    assert hh.destructive_reason(tool, {"command": cmd}) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    'git commit -m "doc # omnikit:user-confirmed" && rm -rf src',
+    "echo '# omnikit:user-confirmed' && rm -rf src",
+    "rm -rf src # omnikit:user-confirmed\necho done",
+    "rm -rf src; cat <<'EOF'\n# omnikit:user-confirmed\nEOF",
+    "rm -rf src; cat <<'EOF'\nx\n# omnikit:user-confirmed",
+    "rm -rf src $(: # omnikit:user-confirmed\n)",
+    "rm -rf src # omnikit:confirmed-by-me",
+])
+def test_r1_user_confirmed_only_trailing_unquoted_comment(cmd):
+    assert decision(codex(cmd)) == "deny"
+
+
+@pytest.mark.parametrize(("tool", "cmd"), [
+    ("Bash", "rm -rf src # omnikit:user-confirmed"),
+    ("Bash", "git push -f origin main  #omnikit:user-confirmed  "),
+    ("Bash", "sqlite3 a.db <<'SQL'\nDROP TABLE x;\nSQL\n# omnikit:user-confirmed"),
+    ("PowerShell", "Remove-Item src -Recurse # omnikit:user-confirmed"),
+])
+def test_r1_user_confirmed_trailing_comment_still_works(tool, cmd, tmp_path):
+    env = {"OMNIKIT_STATE_DIR": str(tmp_path)}
+    assert codex(cmd, tool, env=env) is None
+    assert decision(claude(cmd, tool, env=env)) == "ask"  # Claude 一律原生確認框
+
+
+def test_r1_user_confirmed_never_applies_to_apply_patch(tmp_path):
+    patch = "*** Begin Patch\n*** Update File: notes.md\n@@\n+    # omnikit:user-confirmed\n*** Delete File: src/app.py\n*** End Patch"
+    assert decision(codex(patch, "apply_patch", env={"OMNIKIT_STATE_DIR": str(tmp_path)})) == "deny"
+    assert not hh.user_confirmed("apply_patch", {"command": patch + "\n# omnikit:user-confirmed"})
+
+
+def test_r1_codex_env_signals_and_pretool_recovery_alignment(monkeypatch, tmp_path):
+    raw = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "rm -rf src"}}
+    assert hh.hook_platform(raw, False, {"CODEX_THREAD_ID": "t"}) == "codex"
+    assert hh.hook_platform(raw, False, {"CODEX_SANDBOX": "seatbelt", "CLAUDE_PROJECT_DIR": "x"}) == "codex"
+    assert decision(hh.handle(dict(raw), env={"CODEX_THREAD_ID": "t", "CLAUDE_PROJECT_DIR": "x"})) == "deny"
+    # anti_rot 的讀前復原注入跟第二級用同一套 Codex 判定：Codex 的 PreToolUse 不能收 additionalContext
+    import anti_rot
+    monkeypatch.setattr(anti_rot, "probe_pretool_recovery", lambda raw, env=None: "RECOVERY")
+    env = {"OMNIKIT_STATE_DIR": str(tmp_path), "OMNIKIT_TRIPWIRE_LOG": "off"}
+    base = {"hook_event_name": "PreToolUse", "tool_name": "Read", "transcript_path": str(tmp_path / "t.jsonl"),
+            "tool_input": {"file_path": str(tmp_path / "README.md")}}
+    assert hh.handle({**base, "turn_id": "t1", "model": "example"}, env=env) is None
+    assert hh.handle(dict(base), env={**env, "CODEX_THREAD_ID": "t"}) is None
+    out = hh.handle(dict(base), env=env)
+    assert out["hookSpecificOutput"]["additionalContext"] == "RECOVERY"
+
+
+def test_r1_codex_remove_with_trust_state_between_matcher_and_hooks(tmp_path):
+    cmd_h = '& "C:/uv.exe" run --quiet --script "C:/OmniKit/engine/scripts/harness_hooks.py"'
+    base = 'model = "x"\n'
+    trust = '[hooks.state."k"]\ntrusted_hash = "sha256:1"\n'
+    matcher = 'matcher = "^(?:Bash|apply_patch)$"\n'
+    wedged = codex_hooks.add(base, cmd_h, claude_allow.HARNESS).replace(matcher, matcher + "\n" + trust)
+    out = codex_hooks.remove(wedged, claude_allow.HARNESS)
+    assert tomllib.loads(out) == tomllib.loads(base + "\n" + trust)
+    assert "matcher" not in out and "harness_hooks.py" not in out
+    # --uninstall 走同一條路：設定檔照樣還原成「原設定＋信任紀錄」
+    cfg, rec = tmp_path / "config.toml", tmp_path / "rec.json"
+    cfg.write_bytes(base.encode("utf-8"))
+    assert codex_hooks.apply(argparse.Namespace(config=cfg, record=rec, uninstall=False)) == 0
+    text = cfg.read_text("utf-8")
+    cfg.write_bytes(text.replace(matcher, matcher + "\n" + trust).encode("utf-8"))
+    assert codex_hooks.apply(argparse.Namespace(config=cfg, record=rec, uninstall=True)) == 0
+    assert tomllib.loads(cfg.read_text("utf-8")) == tomllib.loads(base + "\n" + trust)

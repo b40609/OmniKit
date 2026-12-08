@@ -195,9 +195,15 @@ def remove(text: str, script: str = NUDGE) -> str | None:
     while end - 1 > cmd and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
         end -= 1  # 後面的空行與下一個表上方的註解留給下一個表
     # 候選：連同最近的 [[hooks.Stop]] 標頭（與上方的 OmniKit 註解）一起拿掉；或只拿掉 hooks 表
-    # group 標頭與 hooks 表之間沒有別的表時，中間那幾行（matcher 等）是這個 group 自己的鍵，一起拿掉
-    drops = [set(range(start, end)) | {g} | ({g - 1} if g and lines[g - 1] == MARKS[script] else set())
-             | (set(range(g + 1, start)) if not any(HEADER.match(lines[i]) for i in range(g + 1, start)) else set())
+    # group 標頭到下一個表頭之間的鍵（matcher 等）是這個 group 自己的，一起拿掉；Codex 信任時寫的 [hooks.state."…"]
+    # 就算插在 matcher 與 [[hooks.PreToolUse.hooks]] 中間也不受影響（R1 D6）
+    def own_keys(g: int) -> set[int]:
+        nxt = next((i for i in range(g + 1, len(lines)) if HEADER.match(lines[i])), len(lines))
+        while nxt - 1 > g and (not lines[nxt - 1].strip() or lines[nxt - 1].lstrip().startswith("#")):
+            nxt -= 1  # 下一個表上方的空行與註解留給它
+        return set(range(g + 1, nxt))
+
+    drops = [set(range(start, end)) | {g} | ({g - 1} if g and lines[g - 1] == MARKS[script] else set()) | own_keys(g)
              for g in range(start - 1, -1, -1) if group.match(lines[g])]
     drops.append(set(range(start, end)))
     for drop in drops:
@@ -287,6 +293,10 @@ def selftest() -> int:
     assert [g.get("matcher") for g in pre] == ["^(?:Bash|apply_patch)$"]
     assert [h["timeout"] for g in pre for h in g["hooks"]] == [10]
     assert remove(six, HARNESS) == five and remove(add(base, harness, HARNESS), HARNESS) == base
+    # 信任紀錄插在 matcher 與 [[hooks.PreToolUse.hooks]] 中間：matcher 是 group 自己的鍵，跟著拿掉，信任紀錄留著（R1 D6）
+    matcher_line = f"matcher = {toml_str(MATCHERS[HARNESS])}\n"
+    wedged = add(base, harness, HARNESS).replace(matcher_line, matcher_line + "\n" + trust)
+    assert tomllib.loads(remove(wedged, HARNESS)) == tomllib.loads(base + "\n" + trust)
     # 使用者自己的 PreToolUse group（帶自己的 matcher）留著：只拿掉我們的
     theirs = '\n[[hooks.PreToolUse]]\nmatcher = "^Bash$"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "their-guard"\n'
     mixed = add(base + theirs, harness, HARNESS)
