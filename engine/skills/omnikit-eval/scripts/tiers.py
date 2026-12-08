@@ -38,6 +38,7 @@ from pathlib import Path
 # _omnikit 要先 import（它把 engine/scripts 加進 sys.path，validate 才找得到）
 import _github
 import _omnikit
+import batch0
 import layer0
 
 # isort: split
@@ -64,7 +65,7 @@ SCREEN = {
     "stale": f"超過 {STALE_DAYS} 天沒有 push",
     "maintainer_fail": "維護者確認淘汰（data/funnel/decisions.yaml）",
     "prior_layer1_reject": "第 1 層既有結果是 reject（沿用，不重跑模型）",
-    "duplicate_of_decided": "網址跟公開名冊的定案卡相同",
+    "duplicate_of_decided": "網址或 id 跟公開名冊的定案卡相同（同 id 以公開名冊為準）",
     "no_slot": "沒有對應的槽位（用途）",
     "frozen_slot_only": "所有槽位都已凍結（focus: frozen）",
 }
@@ -82,37 +83,76 @@ LAYER1_RANK = {"deep_eval": 0, None: 1, "keep_pending": 2}
 
 
 def norm_url(url):
-    """比對重複用：小寫、去掉結尾斜線與 .git、http 換成 https。"""
-    u = (url or "").strip().lower().replace("http://", "https://").rstrip("/")
+    """比對重複用：小寫、去掉結尾斜線與 .git、http 換成 https。不是字串就當沒有網址。"""
+    u = (url if isinstance(url, str) else "").strip().lower().replace("http://", "https://").rstrip("/")
     return u.removesuffix(".git")
+
+
+def slot_list(value):
+    """卡片的 slots：手寫成單一字串就當一個槽位；不是 list 就當沒有；只留字串。"""
+    if isinstance(value, str):
+        value = [value]
+    return [s for s in value if isinstance(s, str)] if isinstance(value, list) else []
+
+
+def _warn(path, e):
+    sys.stderr.write(f"略過（讀不懂）：{path}：{(str(e).splitlines() or [type(e).__name__])[0][:160]}\n")
+
+
+def _read(path, loader):
+    """讀一個 JSON／YAML 檔；壞檔印到 stderr 回 None，不讓單一檔案拖垮整批。"""
+    try:
+        return loader(Path(path).read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as e:  # json.JSONDecodeError 是 ValueError
+        _warn(path, e)
+        return None
 
 
 def load_cards(tools_dir):
     cards = {}
     for path in sorted(Path(tools_dir).glob("*.yaml")):
-        doc = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
-        if isinstance(doc, dict) and doc.get("status") == "pending":
-            cards[doc.get("id") or path.stem] = doc
+        doc = _read(path, yaml.safe_load)
+        if not isinstance(doc, dict) or doc.get("status") != "pending":
+            continue
+        tid = doc.get("id") if isinstance(doc.get("id"), str) and doc.get("id") else path.stem
+        url = doc.get("url")
+        cards[tid] = {**doc, "id": tid, "slots": slot_list(doc.get("slots")), "url": url if isinstance(url, str) else None}
     return cards
 
 
+def _dicts(items):
+    return [c for c in items if isinstance(c, dict)] if isinstance(items, list) else []
+
+
 def load_funnel(funnel):
+    """第 1 層結果、外部證據卡、維護者決定。壞檔、缺欄或型別不對的節點略過（印到 stderr），不整支停。"""
     funnel = Path(funnel)
     layer1 = {}
     for p in sorted((funnel / "layer1").glob("*.json")):
-        d = json.loads(p.read_text(encoding="utf-8"))
-        layer1[d["tool_id"]] = {"recommendation": d.get("recommendation"), "summary": (d.get("summary") or "")[:160]}
+        d = _read(p, json.loads)
+        if not isinstance(d, dict):
+            continue
+        tid = d.get("tool_id") if isinstance(d.get("tool_id"), str) and d.get("tool_id") else p.stem
+        summary = d.get("summary")
+        layer1[tid] = {"recommendation": d.get("recommendation"), "summary": (summary if isinstance(summary, str) else "")[:160]}
     evidence = {}
     for p in sorted((funnel / "evidence").glob("*.yaml")):
-        d = yaml.safe_load(p.read_text(encoding="utf-8")) or {}
-        items = d.get("cards") or []
-        evidence[d.get("tool") or p.stem] = {
+        d = _read(p, yaml.safe_load)
+        if not isinstance(d, dict):
+            continue
+        items = _dicts(d.get("cards"))
+        tool = d.get("tool") if isinstance(d.get("tool"), str) and d.get("tool") else p.stem
+        evidence[tool] = {
             "cards": len(items),
             "plus": sum(1 for c in items if c.get("direction") == "+"),
             "minus": sum(1 for c in items if c.get("direction") == "-"),
         }
     dpath = funnel / "decisions.yaml"
-    decisions = ((yaml.safe_load(dpath.read_text(encoding="utf-8")) or {}).get("tools") or {}) if dpath.exists() else {}
+    doc = _read(dpath, yaml.safe_load) if dpath.exists() else None
+    tools = doc.get("tools") if isinstance(doc, dict) else None
+    # 只收 fail 是 batch0 認得的淘汰理由（malicious／high_risk／incompatible），跟 batch0.assess 同一套
+    decisions = {tid: d for tid, d in tools.items()
+                 if isinstance(d, dict) and d.get("fail") in batch0.DECISION_FAILS} if isinstance(tools, dict) else {}
     return layer1, evidence, decisions
 
 
@@ -152,16 +192,26 @@ def fetch_snapshot(cards, client, today):
 
 
 def _days(since, today):
-    return (today - date.fromisoformat(since)).days if since else None
+    """since 是日期或完整 ISO 時間戳（只看前 10 碼）；空的或解析不了回 None。"""
+    if not isinstance(since, str) or not since:
+        return None
+    try:
+        return (today - date.fromisoformat(since[:10])).days
+    except ValueError:
+        return None
 
 
 def classify(cards, public_tools, slots, snapshot, layer1, evidence, decisions, today):
     """純函式：回傳 {"tools": [...], "summary": {...}}。slots 是 {槽位 id: 槽位}（名冊的 slots）。"""
-    repos = (snapshot or {}).get("repos") or {}
+    repos = (snapshot or {}).get("repos") if isinstance(snapshot, dict) else None
+    repos = repos if isinstance(repos, dict) else {}
+    decided = {tid for tid, t in public_tools.items() if t.get("status") != "pending"}
     decided_urls = {norm_url(t.get("url")): tid for tid, t in public_tools.items()
-                    if t.get("url") and t.get("status") != "pending"}
+                    if tid in decided and norm_url(t.get("url"))}
     first_by_url = {}
     for tid in sorted(cards, key=lambda t: (str(cards[t].get("added") or ""), t)):
+        if tid in decided:
+            continue
         u = norm_url(cards[tid].get("url"))
         if u:
             first_by_url.setdefault(u, tid)
@@ -169,16 +219,20 @@ def classify(cards, public_tools, slots, snapshot, layer1, evidence, decisions, 
     for tid in sorted(cards):
         c = cards[tid]
         screen, flags = [], []
-        repo = layer0.parse_repo(c.get("url") or "")
+        url = c.get("url") if isinstance(c.get("url"), str) else ""
+        repo = layer0.parse_repo(url)
         gh = repos.get(repo.lower()) if repo else None
-        if not repo:
+        if gh is not None and not isinstance(gh, dict):
+            gh = None
+            flags.append("no_snapshot")  # 快照這筆格式不對：當成沒查到，不當成 repo 不存在
+        elif not repo:
             flags.append("not_github")
         elif repo.lower() not in repos:
             flags.append("no_snapshot")
         elif gh is None:
             screen.append("repo_missing")
-        else:
-            if gh["archived"]:
+        if gh:
+            if gh.get("archived"):
                 screen.append("archived")
             if not gh.get("license"):
                 screen.append("no_license")
@@ -192,27 +246,33 @@ def classify(cards, public_tools, slots, snapshot, layer1, evidence, decisions, 
             age = _days(gh.get("created"), today)
             if age is not None and age < YOUNG_DAYS:
                 flags.append("young")
-            if gh.get("stars", 0) < LOW_STARS:
+            stars = gh.get("stars")
+            if isinstance(stars, int) and stars < LOW_STARS:
                 flags.append("low_adoption")
         if tid in decisions:
             screen.append("maintainer_fail")
         l1 = layer1.get(tid) or {}
         if l1.get("recommendation") == "reject":
             screen.append("prior_layer1_reject")
-        u = norm_url(c.get("url"))
+        u = norm_url(url)
         dup_of = None
-        if u and u in decided_urls:
+        if tid in decided:  # 同 id 已在公開名冊定案（lab 草稿還沒刪）：以公開名冊為準，同 _omnikit.roster()
+            screen.append("duplicate_of_decided")
+            dup_of = tid
+        elif u and u in decided_urls:
             screen.append("duplicate_of_decided")
             dup_of = decided_urls[u]
         elif u and first_by_url.get(u) != tid:
             flags.append("same_repo_as_draft")
             dup_of = first_by_url[u]
-        own = [s for s in c.get("slots") or [] if s in slots]
+        card_slots = slot_list(c.get("slots"))
+        own = [s for s in card_slots if s in slots]
+        active = [s for s in own if slots[s].get("focus") != "frozen"]
         if not own:
             screen.append("no_slot")
-        elif all(slots[s].get("focus") == "frozen" for s in own):
+        elif not active:
             screen.append("frozen_slot_only")
-        gaps = [s for s in own if s in GAP_SLOTS]
+        gaps = [s for s in active if s in GAP_SLOTS]
         text = " ".join(str(c.get(k) or "") for k in ("notes", "reason")) + " " + " ".join(map(str, c.get("sources") or []))
         tested = sorted({m.group(1) for m in EVAL_REF.finditer(text)} - set(DESK_REPORTS))
         if tested:
@@ -225,7 +285,9 @@ def classify(cards, public_tools, slots, snapshot, layer1, evidence, decisions, 
             tier, label = 2, LABEL_TESTED if tested else LABEL_EXTERNAL
         ev = evidence.get(tid) or {"cards": 0, "plus": 0, "minus": 0}
         rows.append({
-            "id": tid, "name": c.get("name", tid), "url": c.get("url"), "slots": c.get("slots") or [],
+            "id": tid, "name": c.get("name", tid), "url": url or None, "slots": card_slots,
+            # 分組用的槽位：第一個名冊有、沒凍結的；全凍結或都不認得時才退回第一個認得的（只出現在第一層）
+            "slot": (active or own or [None])[0],
             "added": str(c.get("added") or ""), "tier": tier, "label": label,
             "screened_by": screen, "flags": flags, "gap_slots": gaps, "duplicate_of": dup_of,
             "github": gh, "layer1": l1.get("recommendation"), "layer1_summary": l1.get("summary"), "eval_docs": tested,
@@ -246,9 +308,9 @@ def classify(cards, public_tools, slots, snapshot, layer1, evidence, decisions, 
 
 def priority_key(row):
     """已經測過的排最後（先拍板），其次第 1 層建議實測的、外部證據卡多的、星數高的。"""
-    gh = row["github"] or {}
-    return (bool(row["eval_docs"]), LAYER1_RANK.get(row["layer1"], 1), -row["evidence"]["cards"], -(gh.get("stars") or 0),
-            row["id"])
+    stars = (row["github"] or {}).get("stars")
+    return (bool(row["eval_docs"]), LAYER1_RANK.get(row["layer1"], 1), -row["evidence"]["cards"],
+            -(stars if isinstance(stars, int) else 0), row["id"])
 
 
 def incumbents(slot, public_tools):
@@ -264,7 +326,9 @@ def _gh_brief(row):
     gh = row["github"]
     if not gh:
         return "GitHub 無資料"
-    return f"★{gh['stars']:,}、{gh.get('license') or '無授權'}、最後 push {gh.get('pushed') or '?'}"
+    stars = gh.get("stars")
+    star = f"★{stars:,}" if isinstance(stars, int) else "★?"
+    return f"{star}、{gh.get('license') or '無授權'}、最後 push {gh.get('pushed') or '?'}"
 
 
 def _flags(row):
@@ -303,7 +367,7 @@ def render_md(result, meta, slots, public_tools):
     by_slot = {}
     for r in rows:
         if r["tier"] == 2:
-            by_slot.setdefault(r["slots"][0] if r["slots"] else "（無）", []).append(r)
+            by_slot.setdefault(r.get("slot") or "（無）", []).append(r)
     for sid in sorted(by_slot):
         name = (slots.get(sid) or {}).get("name", sid)
         out.append(f"### {name}（`{sid}`，{len(by_slot[sid])} 張）")
@@ -378,11 +442,15 @@ def cmd_run(args):
         print(f"{args.cards} 沒有 pending 卡：待評草稿在 omnikit-lab，請設 OMNIKIT_LAB 或用 --cards 指定")
         return 1
     snap_path = Path(args.snapshot) if args.snapshot else latest_snapshot(args.funnel)
-    snapshot = json.loads(snap_path.read_text(encoding="utf-8")) if snap_path else None
+    snapshot = _read(snap_path, json.loads) if snap_path else None
+    if snap_path and not isinstance(snapshot, dict):
+        sys.stderr.write(f"快照 {snap_path.name} 讀不懂或格式不對：當成沒有快照（GitHub 健康度規則全部不判）\n")
+        snapshot = None
     public_tools, slots = public_roster()
     layer1, evidence, decisions = load_funnel(args.funnel)
     result = classify(cards, public_tools, slots, snapshot, layer1, evidence, decisions, args.today)
-    meta = {"today": args.today.isoformat(), "snapshot": snapshot["generated"] if snapshot else "（沒有，先跑 fetch）",
+    generated = (snapshot.get("generated") or snap_path.stem.removeprefix("github-")) if snapshot else None
+    meta = {"today": args.today.isoformat(), "snapshot": generated or "（沒有，先跑 fetch）",
             "cards": str(args.cards), "funnel": str(args.funnel)}
     out = Path(args.funnel) / "tiers"
     out.mkdir(parents=True, exist_ok=True)

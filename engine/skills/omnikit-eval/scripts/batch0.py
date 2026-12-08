@@ -37,9 +37,12 @@ import urllib.request
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
+# 同目錄的模組另成一段（# isort: split）：在 repo 根目錄與這個目錄跑 ruff 都排得對
 import _github
 import _omnikit
 import layer0
+
+# isort: split
 import yaml
 
 FUNNEL = _omnikit.FUNNEL  # 設了 OMNIKIT_LAB 就是 lab 的 data/funnel
