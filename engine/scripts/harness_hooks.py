@@ -1611,6 +1611,11 @@ SENSITIVE_TEXT_NAME = re.compile(
     r"(?i)(?:^|[._\s-])(?:passwords?|passwd|secrets?|credentials?|api[_-]?keys?|private[_-]?keys?|access[_-]?keys?)(?:[._\s-]|$)"
     r"|(?:密碼|帳密|帳號清單|金鑰|密鑰|私鑰|憑證|機密)"
 )
+# 在 shell token 掃描（require_path_shape=True）下，僅接受明確的非程式碼文件／設定副檔名白名單，
+# 防止 `secrets.token_hex`、`password.length`、`api_key.strip()`、`credential.helper` 等帶點程式識別字遭誤判為檔名。
+SENSITIVE_DOC_EXT = re.compile(
+    r"(?i)\.(?:txt|csv|tsv|xlsx?|docx?|pdf|json|ya?ml|toml|ini|cfg|conf|log|rtf|kdbx|key|bak|env|pem|p12|pfx|xml|plist|properties)$"
+)
 # Stop 輸出明文金鑰偵測（只回報類別，絕不回印金鑰明文）
 _STOP_SECRET_OUTPUT_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("AWS Access Key (AKIA...)", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
@@ -1755,12 +1760,12 @@ def is_secret_path(path: str, *, require_path_shape: bool = False) -> bool:
         return False
     if SECRET_NAME.match(name):
         return True
-    has_ext = "." in name and not name.startswith(".") and not name.endswith(".")
-    # TAX-06（防誤擋 grep password / rg api_key / grep 金鑰）：在 shell token 掃描模式下，
-    # SENSITIVE_TEXT_NAME 僅對具備檔案路徑特徵（含路徑分隔符或副檔名）的參數生效，不擋純搜尋關鍵字。
-    if require_path_shape and not (has_sep or has_ext):
+    has_doc_ext = bool(SENSITIVE_DOC_EXT.search(name))
+    # TAX-06（防誤擋 grep password / rg secrets.token_hex / grep password.length）：在 shell token 掃描模式下，
+    # SENSITIVE_TEXT_NAME 僅對具備路徑分隔符或明確非程式碼文件副檔名白名單的參數生效，不擋程式識別字與搜尋關鍵字。
+    if require_path_shape and not (has_sep or has_doc_ext):
         return False
-    stem = name.rsplit(".", 1)[0] if has_ext else name
+    stem = name.rsplit(".", 1)[0] if ("." in name and not name.startswith(".")) else name
     return bool(SENSITIVE_TEXT_NAME.search(stem))
 
 

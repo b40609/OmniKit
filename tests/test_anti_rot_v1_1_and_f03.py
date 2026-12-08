@@ -443,22 +443,29 @@ def test_r1_b1_standard_install_hooks_skip_and_equivalent_paths(tmp_path: Path) 
 
 
 def test_r1_b2_shell_grep_keywords_allowed_while_secret_files_still_blocked() -> None:
-    # 5 條 R1 重現的一般程式碼搜尋指令全部放行
+    # R1 與 R2 重現的一般程式碼搜尋指令（含帶點程式識別字）全部放行
     allowed_cmds = [
         "grep -rn password src/",
         "rg -n api_key engine/",
         "grep -rn secret .",
         'grep -rn "金鑰" docs/',
         "git log --oneline | grep 憑證",
+        'rg -n "secrets.token_hex" engine/',
+        'rg -n "secrets.compare_digest" engine/',
+        "grep -rn 'password.length' src/",
+        'rg -n "api_key.strip()" engine/',
+        'grep -rn "credential.helper" .',
     ]
     for cmd in allowed_cmds:
         why = harness_hooks.secret_read_reason("Bash", {"command": cmd})
         assert why is None, f"不應誤擋一般搜尋指令：{cmd} -> {why}"
 
-    # 真實敏感檔讀取（含副檔名或含路徑分隔符）仍 100% 攔截
+    # 真實敏感檔讀取（含白名單文件副檔名或含路徑分隔符）仍 100% 攔截
     blocked_cmds = [
         "cat C:/Users/user/Desktop/交易所API密碼.txt",
         "cat passwords.txt",
+        "cat api_keys.csv",
+        "cat secrets_backup.json",
         "Get-Content .\\帳號清單.txt",
         "cat C:/Users/user/Desktop/我的密碼",
     ]
