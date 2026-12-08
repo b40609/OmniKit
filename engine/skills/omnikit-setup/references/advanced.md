@@ -4,7 +4,7 @@
 
 ## 常見補充說明（有才講）
 
-- 第 5 題選「先不要」：輸出會有「不裝 omnikit-eval」，評估工具的 skill 已經拿掉；之後想用，重新訪談選「要」就會裝回來。
+- 評估工具那行選「先不要」：輸出會有「不裝 omnikit-eval」，評估工具的 skill 已經拿掉；之後想用，重跑 `/omnikit-setup` 把那行改成「要」就會裝回來。
 - 輸出提到某個 agent 的規則「沒有覆蓋」或「沒有加回去」：那是使用者自己改過的檔案，這次沒動；要接上就在 repo 根目錄重跑 `install.ps1`。
 - 使用者問 profile 存在哪、怎麼手動改：存在這台的 `profiles_dir`（`~/.omnikit/profiles/<名稱>/`），在 repo 外，不會被 commit 或上傳；直接改那裡的 `AGENTS.md`，再在 repo 根目錄跑 `uv run engine/scripts/profiles.py` 重新接上（Claude Code 直接讀這份；Codex 與 Antigravity 讀的是接在一起的副本）；換別的 profile 跑 `uv run engine/scripts/profiles.py --set <名稱>`。三家指令對照看 `docs/cli-features.md`；新電腦該裝什麼看 `docs/starter.md`。
 
@@ -27,7 +27,7 @@
      uv run scripts/setup.py pool render --answers <答案.json>
      ```
      同意後加 `--write`（已存在需 `--force`，舊檔先備份成 `dispatch.md.bak`），寫進 repo 外的 `~/.omnikit/profiles/<名稱>/dispatch.md`；再跑 `uv run engine/scripts/profiles.py`、`uv run engine/scripts/dispatch.py show` 確認結果，並依需要照 `omnikit-dispatch` 的 `accounts.py probe-plan` 探測新帳號模型。
-2. **回覆要不要精簡？**（第 3 題選精簡的才問）
+2. **回覆要不要精簡？**（語言那行選精簡的才問）
    - Claude Code：在 `~/.claude/settings.json` 設 `"outputStyle": "Concise"`（先講結果，不寫開場與回顧；工作一樣仔細）。
    - Codex：在 `~/.codex/config.toml` 設 `model_verbosity = "low"`。
 3. **要不要設自動壓縮的門檻？**
@@ -40,7 +40,7 @@
 
 ## 5. 名冊沒有的領域（私有模組）
 
-使用者的工作不在第 1 題的領域裡，或直接說「幫我加一個領域」時做。不用重新訪談。私有模組存在 repo 外的 `omnikit.modules_dir`（`~/.omnikit/modules/`），只在這台生效，不會被 commit；放進去就啟用，給建議與找候選時會看，公開的看板不會。
+使用者的工作不在領域那行的選項裡，或直接說「幫我加一個領域」時做。不用重新設定。私有模組存在 repo 外的 `omnikit.modules_dir`（`~/.omnikit/modules/`），只在這台生效，不會被 commit；放進去就啟用，給建議與找候選時會看，公開的看板不會。
 
 1. 請使用者用幾句話講這份工作：平常要交出什麼成果、用到哪些檔案或軟體。不夠具體就追問一次，不要自己編。
 2. 草擬一個模組，存成 JSON 放在暫存資料夾（不要放進 repo）：
