@@ -1250,6 +1250,55 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
     return out
 
 
+def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True) -> tuple[bool, str]:
+    """真實讀取 Codex config.toml，核對 [features].hooks、t3_watch/session_nudge 掛載與信任狀態。"""
+    toml_p = codex_dir / "config.toml"
+    if not toml_p.is_file():
+        return False, f"{codex_dir.name}/config.toml 不存在"
+    try:
+        raw = toml_p.read_text(encoding="utf-8-sig", errors="replace")
+        tdoc = tomllib.loads(raw) if raw.strip() else {}
+    except (OSError, ValueError) as exc:
+        return False, f"{codex_dir.name}/config.toml 解析失敗（{exc}）"
+    features = tdoc.get("features") if isinstance(tdoc.get("features"), dict) else {}
+    if features.get("hooks") is False:
+        return False, f"{codex_dir.name}/config.toml 的 [features].hooks=false"
+    hooks_tbl = tdoc.get("hooks") if isinstance(tdoc.get("hooks"), dict) else {}
+
+    def _event_has_script(ev_name: str, script_name: str) -> bool:
+        groups = hooks_tbl.get(ev_name)
+        if not isinstance(groups, list):
+            return False
+        for g in groups:
+            if not isinstance(g, dict):
+                continue
+            entries = g.get("hooks") if isinstance(g.get("hooks"), list) else [g]
+            for h in entries:
+                if isinstance(h, dict) and script_name in str(h.get("command") or ""):
+                    return True
+        return False
+
+    missing: list[str] = []
+    if not _event_has_script("SessionStart", "t3_watch.py"):
+        missing.append("SessionStart:t3_watch.py")
+    if not _event_has_script("Stop", "session_nudge.py"):
+        missing.append("Stop:session_nudge.py")
+    if missing:
+        return False, f"{codex_dir.name}/config.toml 缺少 {', '.join(missing)}"
+
+    if check_trust:
+        trust_dir = codex_dir / ".hook-trust"
+        has_trust_dir = trust_dir.is_dir() and any(trust_dir.iterdir())
+        hook_state = hooks_tbl.get("state") if isinstance(hooks_tbl.get("state"), dict) else {}
+        has_toml_trust = any(
+            "config.toml" in str(k).lower() and isinstance(v, dict) and bool(v.get("trusted_hash"))
+            for k, v in hook_state.items()
+        )
+        if not (has_trust_dir or has_toml_trust):
+            return False, f"{codex_dir.name} hooks 尚未信任（請於 Codex 執行 /hooks 信任）"
+    return True, ""
+
+
 def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], codex_dirs: list[Path]) -> list[dict]:
     """記憶引擎健康檢查：三家 mem_hook 接線、盲審 0-byte 可重跑金絲雀、NOW.md 長度閘與 decisions lint。"""
     import mem as mem_mod
@@ -1257,13 +1306,44 @@ def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], 
     import status as status_mod
 
     out: list[dict] = []
-    # 1. 三家 hook 接線檢查
+    # 1. 三家 hook 接線檢查（實際讀取設定檔，不只看常數或原始碼）
     missing_wire: list[str] = []
     if "claude-code" in agents:
         has_ss = any(ev == "SessionStart" and sc == claude_allow.MEM for ev, sc, _ in claude_allow.HOOKS)
         has_st = any(ev == "Stop" and sc == claude_allow.MEM for ev, sc, _ in claude_allow.HOOKS)
         if not (has_ss and has_st):
             missing_wire.append("Claude（claude_allow.HOOKS 缺 mem_hook.py）")
+        else:
+            c_targets = claude_dirs or [env.home / ".claude"]
+            for cdir in c_targets:
+                sp = cdir / "settings.json"
+                if not sp.is_file():
+                    continue
+                try:
+                    sdoc = claude_allow.load(sp)
+                except (OSError, ValueError):
+                    missing_wire.append(f"Claude({cdir.name}) settings.json 無法讀取")
+                    continue
+                ep = sdoc.get("enabledPlugins") if isinstance(sdoc, dict) else {}
+                plug_on = isinstance(ep, dict) and ep.get(sync.PLUGIN_ID) is True
+                has_fallback_mem = any(
+                    claude_allow.is_ours(h, claude_allow.MEM)
+                    for ev in ("SessionStart", "Stop")
+                    for g in ((sdoc.get("hooks") or {}).get(ev) or [])
+                    if isinstance(g, dict)
+                    for h in (g.get("hooks") or [])
+                    if isinstance(h, dict)
+                )
+                if plug_on:
+                    cache_root = cdir / "plugins" / "cache" / "omnikit-local" / "omnikit"
+                    hook_files = (
+                        sorted(cache_root.glob("*/hooks/hooks.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+                        if cache_root.is_dir() else []
+                    )
+                    if hook_files and "mem_hook.py" not in hook_files[0].read_text("utf-8", errors="replace"):
+                        missing_wire.append(f"Claude({cdir.name}) 薄 plugin hooks.json 缺 mem_hook.py")
+                elif not has_fallback_mem and env.runner is None:
+                    missing_wire.append(f"Claude({cdir.name}) 未啟用薄 plugin 且 settings.json 缺 mem_hook.py")
     if "antigravity" in agents:
         gp = env.home / ".gemini" / "config" / "plugins" / "omnikit" / "hooks.json"
         if not gp.is_file() or "mem_hook.py" not in gp.read_text("utf-8", errors="replace"):
@@ -1276,6 +1356,12 @@ def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], 
             sn.is_file() and "capture_considered_from_hook" not in sn.read_text("utf-8", errors="replace")
         ):
             missing_wire.append("Codex（t3_watch/session_nudge 未掛記憶或 considered 捕捉）")
+        else:
+            x_targets = codex_dirs or [env.home / ".codex"]
+            for xdir in x_targets:
+                ok_x, why_x = _codex_toml_hooks_wired(xdir, check_trust=(env.runner is None))
+                if not ok_x:
+                    missing_wire.append(f"Codex（{why_x}）")
     out.append(row("記憶核心", "", "三家 Hook 接線", OK if not missing_wire else WARN,
                    "Claude / Codex / Antigravity 接線完整" if not missing_wire else "；".join(missing_wire)))
 
@@ -1707,6 +1793,194 @@ def _expand_claude_md_bytes(claude_md: Path) -> tuple[int, int]:
     return len(joined.encode("utf-8")), _est_tokens_str(joined)
 
 
+_THINKING_OPTION_IDS = frozenset({"thought_level", "effort", "reasoningEffort", "reasoning_effort", "variant"})
+_THINKING_MODEL_PREFIXES = ("gemini-", "claude-", "gpt-", "o1", "o3", "o4")
+_THINKING_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh|max|ultra)$", re.IGNORECASE)
+
+
+def _parse_agy_posix_path(raw: str) -> Path | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:/", s):
+        s = s[1:]
+    return Path(s)
+
+
+def _scan_gemini_skills_all(gem_dir: Path, *, seen_real: set[str] | None = None) -> tuple[int, int, int, int]:
+    """掃描 ~/.gemini 下所有生效 skills 來源（config/skills、config/skills.json、~/.gemini/skills），去重統計。"""
+    import yaml as _yaml
+
+    seen = set() if seen_real is None else seen_real
+    roots: list[tuple[Path, set[str]]] = []
+    if (gem_dir / "config" / "skills").is_dir():
+        roots.append((gem_dir / "config" / "skills", set()))
+    sj = gem_dir / "config" / "skills.json"
+    if sj.is_file():
+        try:
+            sdoc = json.loads(sj.read_text("utf-8-sig", errors="replace"))
+            if isinstance(sdoc, dict) and isinstance(sdoc.get("entries"), list):
+                for entry in sdoc["entries"]:
+                    if not isinstance(entry, dict):
+                        continue
+                    p = _parse_agy_posix_path(entry.get("path", ""))
+                    if p is not None and p.is_dir():
+                        excl = {str(x) for x in (entry.get("exclude") or []) if isinstance(x, str)}
+                        roots.append((p, excl))
+        except (OSError, ValueError):
+            pass
+    if (gem_dir / "skills").is_dir():
+        roots.append((gem_dir / "skills", set()))
+
+    total_b, total_tok, ok_cnt, ext_cnt = 0, 0, 0, 0
+    for sdir, excl in roots:
+        for child in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+            if child.name in excl:
+                continue
+            sm = child / "SKILL.md"
+            if not (child.is_dir() or sync.is_link(child)) or not sm.is_file():
+                continue
+            try:
+                key = os.path.normcase(str(child.resolve()))
+            except OSError:
+                key = os.path.normcase(str(child))
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                raw = sm.read_bytes().decode("utf-8-sig", errors="replace")
+            except OSError:
+                continue
+            parts = raw.split("---", 2)
+            fm = {}
+            if len(parts) >= 3:
+                try:
+                    loaded = _yaml.safe_load(parts[1])
+                    if isinstance(loaded, dict):
+                        fm = loaded
+                except _yaml.YAMLError:
+                    fm = {}
+            if fm.get("disable-model-invocation") is True:
+                continue
+            name = str(fm.get("name") or child.name).strip()
+            desc = str(fm.get("description") or "").strip()
+            entry_s = f"{name}: {desc}"
+            total_b += len(entry_s.encode("utf-8"))
+            total_tok += _est_tokens_str(entry_s)
+            if sync.is_omnikit_skill(child.name):
+                ok_cnt += 1
+            else:
+                ext_cnt += 1
+    return total_b, total_tok, ok_cnt, ext_cnt
+
+
+def _scan_gemini_enabled_mcps(gem_dir: Path) -> list[str]:
+    """讀取 ~/.gemini 實際啟用的 MCP 伺服器清單（antigravity/mcp_config.json、plugins/*/mcp_config.json、settings.json）。"""
+    enabled: set[str] = set()
+    candidates: list[Path] = [
+        gem_dir / "antigravity" / "mcp_config.json",
+        gem_dir / "settings.json",
+    ]
+    pdir = gem_dir / "config" / "plugins"
+    if pdir.is_dir():
+        for sub in sorted(pdir.iterdir(), key=lambda p: p.name.lower()):
+            if not sub.is_dir():
+                continue
+            for fn in ("mcp_config.json", "mcp.json", ".mcp.json"):
+                fp = sub / fn
+                if fp.is_file():
+                    candidates.append(fp)
+    for cfg in candidates:
+        if not cfg.is_file():
+            continue
+        try:
+            doc = json.loads(cfg.read_text("utf-8-sig", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        ms = doc.get("mcpServers")
+        if not isinstance(ms, dict):
+            continue
+        for mname, mspec in ms.items():
+            if not isinstance(mspec, dict):
+                continue
+            if mspec.get("enabled") is False or mspec.get("disabled") is True:
+                continue
+            enabled.add(str(mname))
+    return sorted(enabled)
+
+
+def _selection_has_thinking(sel: dict) -> bool:
+    model = str(sel.get("model") or "").strip()
+    if _THINKING_SUFFIX_RE.search(model):
+        return True
+    for k in _THINKING_OPTION_IDS:
+        val = sel.get(k)
+        if isinstance(val, str) and val.strip():
+            return True
+    opts = sel.get("options")
+    if isinstance(opts, list):
+        for item in opts:
+            if isinstance(item, dict) and str(item.get("id") or "") in _THINKING_OPTION_IDS:
+                val = item.get("value")
+                if isinstance(val, str) and val.strip():
+                    return True
+    elif isinstance(opts, dict):
+        for k, val in opts.items():
+            if str(k) in _THINKING_OPTION_IDS and isinstance(val, str) and val.strip():
+                return True
+    return False
+
+
+def check_t3_model_selections(t3_doc: dict) -> list[dict]:
+    """檢核 ~/.t3/userdata/settings.json 的預設／備援／專案模型選擇：指向已停用或不存在實例，或漏設思考程度，一律報 FAIL。"""
+    if not isinstance(t3_doc, dict) or not t3_doc:
+        return []
+    raw_insts = t3_doc.get("providerInstances")
+    inst_enabled: dict[str, bool] = {}
+    if isinstance(raw_insts, dict):
+        for iid, spec in raw_insts.items():
+            if isinstance(spec, dict):
+                inst_enabled[str(iid)] = spec.get("enabled") is not False
+    elif isinstance(raw_insts, list):
+        for spec in raw_insts:
+            if isinstance(spec, dict) and spec.get("id"):
+                inst_enabled[str(spec["id"])] = spec.get("enabled") is not False
+
+    selections: list[tuple[str, dict]] = []
+    for key, val in t3_doc.items():
+        if isinstance(val, dict) and key.lower().endswith("modelselection"):
+            selections.append((key, val))
+    proj_ov = t3_doc.get("projectSettingsOverrides")
+    if isinstance(proj_ov, dict):
+        for pid, cfg in proj_ov.items():
+            if not isinstance(cfg, dict):
+                continue
+            for skey, sval in cfg.items():
+                if isinstance(sval, dict) and skey.lower().endswith("modelselection"):
+                    selections.append((f"projectSettingsOverrides[{pid}].{skey}", sval))
+
+    if not selections:
+        return []
+
+    problems: list[str] = []
+    for label, sel in selections:
+        iid = str(sel.get("instanceId") or sel.get("providerInstanceId") or sel.get("provider") or "").strip()
+        model = str(sel.get("model") or "").strip()
+        if iid and inst_enabled:
+            if iid not in inst_enabled:
+                problems.append(f"{label} 指向不存在的實例 {iid}")
+            elif not inst_enabled[iid]:
+                problems.append(f"{label} 指向已停用實例 {iid}")
+        if model and model.lower().startswith(_THINKING_MODEL_PREFIXES) and not _selection_has_thinking(sel):
+            problems.append(f"{label}（{model}）漏設思考程度")
+
+    if problems:
+        return [row("T3 健康", "T3 Code", "預設與備援模型選擇", FAIL, "；".join(problems))]
+    return [row("T3 健康", "T3 Code", "預設與備援模型選擇", OK, f"已驗 {len(selections)} 項預設／備援／專案模型，皆指向啟用實例且已設思考程度")]
+
+
 def check_startup_token_audit(
     env: sync.Env,
     agents: list[str],
@@ -1796,7 +2070,7 @@ def check_startup_token_audit(
         )
         out.append(row("開局預算審計", "Codex", "真實開局常駐總量", OK, x_detail))
 
-    # 3. Antigravity（含 T3 實例獨立外部 config/skills 與重型 Eager MCP）真實開局總預算
+    # 3. Antigravity（含 ~/.gemini/config/skills.json、~/.gemini MCP、T3 實例獨立外部 config/skills 與重型 Eager MCP）真實開局總預算
     if "antigravity" in agents:
         gem_dir = env.home / ".gemini"
         g_ag = profiles.text(gem_dir / "AGENTS.md") if (gem_dir / "AGENTS.md").is_file() else ""
@@ -1804,7 +2078,8 @@ def check_startup_token_audit(
         g_g_rb = len((g_ag + g_pe).encode("utf-8"))
         g_g_rtok = _est_tokens_str(g_ag + g_pe)
         g_rb, g_rtok = g_g_rb + proj_ag_rb, g_g_rtok + proj_ag_rtok
-        g_sb, g_stok, g_ok_n, g_ext_n = _scan_skill_dir_frontmatter(gem_dir / "config" / "skills", dialect="antigravity")
+        seen_gem_skills: set[str] = set()
+        g_sb, g_stok, g_ok_n, g_ext_n = _scan_gemini_skills_all(gem_dir, seen_real=seen_gem_skills)
         # 補掃 T3 Antigravity 實例獨立目錄下未連結到 ~/.gemini 的外部 config/skills（取最大實例代表最差開局）
         max_inst_ext_b, max_inst_ext_tok, max_inst_ext_n = 0, 0, 0
         prov_root = t3_root / "providers" / "antigravity"
@@ -1827,18 +2102,30 @@ def check_startup_token_audit(
                 ib, itok, _iok, iext = _scan_skill_dir_frontmatter(cand_sk, dialect="antigravity")
                 if itok > max_inst_ext_tok:
                     max_inst_ext_b, max_inst_ext_tok, max_inst_ext_n = ib, itok, iext
-        heavy_tok = sum(t for _, t in enabled_heavy_mcps)
+        gem_mcps = _scan_gemini_enabled_mcps(gem_dir)
+        all_ag_mcps = sorted(set(enabled_t3_mcp_names) | set(gem_mcps))
+        ag_heavy_mcps = list(enabled_heavy_mcps)
+        seen_heavy = {n for n, _ in ag_heavy_mcps}
+        for gm in gem_mcps:
+            if gm in HEAVY_EAGER_MCPS and gm not in seen_heavy:
+                ag_heavy_mcps.append((gm, HEAVY_EAGER_MCPS[gm]))
+                seen_heavy.add(gm)
+        heavy_tok = sum(t for _, t in ag_heavy_mcps)
         ag_total = g_rtok + g_stok + max_inst_ext_tok + heavy_tok
         heavy_note = (
-            f"；警告：啟用重型 Eager MCP（{'、'.join(f'{n} ~{t:,} tok' for n, t in enabled_heavy_mcps)}），建議於 T3 停用改按需載入"
-            if enabled_heavy_mcps else f"；T3 啟用 MCP {len(enabled_t3_mcp_names)} 個"
+            f"；警告：啟用重型 Eager MCP（{'、'.join(f'{n} ~{t:,} tok' for n, t in ag_heavy_mcps)}），建議於 T3 停用改按需載入"
+            if ag_heavy_mcps else f"；啟用 MCP {len(all_ag_mcps)} 個（T3 {len(enabled_t3_mcp_names)}、Gemini {len(gem_mcps)}）"
         )
         ag_detail = (
             f"估算 ~{ag_total:,} tok（規則 {g_rb:,} B / ~{g_rtok:,} tok［全域 {g_g_rtok:,}＋專案 {proj_ag_rtok:,}］；"
             f"開場 Skills {g_ok_n + g_ext_n + max_inst_ext_n} 個［內建 {g_ok_n}、外部 {g_ext_n + max_inst_ext_n}］"
             f"{g_sb + max_inst_ext_b:,} B / ~{g_stok + max_inst_ext_tok:,} tok{heavy_note}）"
         )
-        out.append(row("開局預算審計", "Antigravity", "真實開局常駐總量", WARN if enabled_heavy_mcps else OK, ag_detail))
+        out.append(row("開局預算審計", "Antigravity", "真實開局常駐總量", WARN if ag_heavy_mcps else OK, ag_detail))
+
+    # 3.5 T3 預設／備援／專案覆寫模型選擇健康檢查（指向停用實例或漏思考程度一律 FAIL）
+    if t3_doc:
+        out.extend(check_t3_model_selections(t3_doc))
 
     # 4. 殭屍／孤兒帳號殘留與廢棄 .claude/worktrees 磁碟膨脹檢查
     bloat_notes: list[str] = []
