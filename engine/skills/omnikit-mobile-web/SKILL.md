@@ -20,8 +20,8 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
 
 - **依打擾程度選對元件**：
   - `Tooltip`：補充說明（手機無 hover，關鍵資訊不可只藏在裡面）。
-  - `Toast`：2 秒自動消失，只報操作結果、不放按鈕、文案簡短。
-  - `Alert`：頂部橫幅提醒但不攔截操作；避免同時掛超過兩條。
+  - `Toast`：2 秒自動消失，只報一般成功或無須處置的操作結果、不放按鈕、文案簡短；關鍵操作失敗或系統異常改用 `Alert`。
+  - `Alert`：頂部橫幅提醒但不攔截操作（用於關鍵失敗或狀態異常時，須具語意配色與關閉按鈕）；避免同時掛超過兩條。
   - `Popconfirm`：貼在觸發按鈕旁的輕量確認，適合高頻後台操作。
   - `Drawer`：側滑面板，適合需對照底層清單的檢視或長表單編輯。
   - `Modal`：全頁攔截，只用於不可逆刪除、付款、未存檔離開等高風險動作。
@@ -44,6 +44,7 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
   沒跑就照安全底線〈誠實回報〉寫明沒跑。
 - **確定性檢查優先**：能寫成規則的用確定性工具擋（stylelint 禁用值、ast-grep 規則、axe-core 開 `wcag22aa` 並補 44×44px 觸控目標檢查），不要只靠文字提醒；工具卡在 `data/tools/`，槽位 `static-guardrails`、`mobile-web-verify`。
 - **現代 Web 標準互補（按需）**：寫新互動元件（`<dialog>`、Popover、CSS、表單、無障礙、PWA）或重構舊前端時，可按需執行 `npx modern-web-guidance@1.0.2 legacy-scan .` 或 `search "<主題>"`（需 Node >= 22，`data/tools/modern-web-guidance.yaml`）查 Chrome／Edge／Firefox／MDN 官方最新寫法，再套用本檔 WebKit 行動端底線。
+- **實測導向效能工程與自動化閘門（按需）**：進行首屏減重、切頁零閃白、動畫幀率、SWR／HTTP 快取優化，或落地自動化效能回歸閘門（`perf:gate`）時，先讀 [references/perf-engineering.md](references/perf-engineering.md)。
 
 ## 待挑選多版樣品與靜態交付物（Cockpit 預覽畫廊）
 

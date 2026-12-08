@@ -41,3 +41,7 @@ uv run ~/.omnikit/current/engine/scripts/wiring_audit.py --project "<目前專�
 | 核心流程真實執行 | 實跑觀察 | 實際啟動並操作完整路徑 | 通過（附關鍵結果） | 本回合工具輸出或截圖路徑 |
 沒驗的範圍：…（沒有就寫「無」）
 ```
+
+## 前後端契約對帳（按需）
+
+涉及前後端 API 串接、修改或恢復舊介面、SWR／ETag 304／指紋快取防吞告警，或核對門檻／指標與錯誤提示真實性時，先讀 [references/contract-reconciliation.md](references/contract-reconciliation.md)。
