@@ -28,6 +28,7 @@ import autoscan_hook
 import claude_allow
 import codex_hooks
 import homes
+import mem_gate
 import mem_hook
 import sync
 import t3_watch
@@ -128,8 +129,10 @@ def test_hook_subagent_and_compact_are_silent(machine, payload):
     assert autoscan_hook.hint(payload, env=env, home=home) is None
 
 
-def test_hook_isolated_cwd_is_silent_but_normal_cwd_is_not(machine, tmp_path):
+def test_hook_isolated_cwd_is_silent_but_normal_cwd_is_not(machine, tmp_path, monkeypatch):
     home, env = machine
+    # 系統暫存根目錄只認這個測試指定的 TEMP（Linux CI 的 tmp_path 本身就在 /tmp 底下，不然一般目錄也會被當成隔離區）
+    monkeypatch.setattr(mem_gate, "_temp_roots", lambda e: [mem_gate._norm_raw(e["TEMP"]), mem_gate._norm_real(e["TEMP"])])
     baseline(home, env)
     change_default_model(home)
     scratch = home / ".t3" / "scratch" / "x"
