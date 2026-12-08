@@ -74,7 +74,7 @@ files:
       - {at: 61, class: 3, action: 精簡, done: true, reason: "done_check 預設 log 模式由 selftest 鎖；「沒指示不改攔截主判定」是判斷，留", guard: "部分：engine/scripts/done_check.py selftest"}
       - {at: 65, class: 2, action: 已有護欄可刪, done: true, reason: "2e：doctor.py 靜態守門零遞迴刪除；sync_project_bridges 不覆寫手寫 CLAUDE.md 有測試", guard: "engine/scripts/doctor.py:989、tests/test_wave1_b1_convergence.py"}
       - {at: 66, class: 2, action: 精簡, done: true, reason: "2e：gitleaks 與 privacy_rules 在 pre-commit 與 CI；留「測試用假代號」這條寫測試的判斷", guard: ".github/workflows/validate.yml（gitleaks、privacy_rules）"}
-      - {at: 67, class: 2, action: 精簡, done: true, reason: "2e＋1b：main 分支保護、harness_hooks 擋 --no-verify；跨家審查與 3 輪上限是 dispatch.md:5 的重複。留一行指向 dispatch.md", guard: "GitHub 分支保護、engine/scripts/harness_hooks.py"}
+      - {at: 67, class: 2, action: 精簡, done: true, reason: "2e＋1b：main 分支保護；跨家審查與 3 輪上限是 dispatch.md:5 的重複，留一行指向 dispatch.md。--no-verify 只有 Claude／Codex 的 harness_hooks 擋得到，Antigravity 與裸終端沒有，照 R1 審查留在這一行", guard: "GitHub 分支保護、engine/scripts/harness_hooks.py"}
       - {at: 68, class: 1, action: 鎖定, done: true, reason: "1b：dispatch.md:6 已常駐同一條，dispatch.py 也擋；但 tests/test_checkup_1207.py:82 刻意要求 AGENTS.md 留這句禁令（考卷鎖），只刪掉官方加價沿革與 issue 編號", guard: "tests/test_checkup_1207.py:82、engine/scripts/dispatch.py:2902、engine/scripts/accounts.py"}
 
   # ───────── 按需：技能（觸發或點名才讀；自動觸發技能的 description 常駐）─────────

@@ -56,5 +56,5 @@ uv run --with ruff ruff check <修改的 .py 檔>
 ## 4. 安全、隱私與分支工作流
 
 - 公開倉庫：程式碼、測試樣本、文件與 commit 訊息不放個人帳號實例名、真實信箱、內部機器名或金鑰（pre-commit 與 CI 跑 gitleaks 與 `engine/scripts/privacy_rules.py`）；測試一律用 `ag_main`、`cl_a`、`example` 這類假代號。
-- 改碼走獨立 worktree 分支與 PR（`main` 有分支保護），跨家審查與合併照 `data/rules/dispatch.md`。
+- 改碼走獨立 worktree 分支與 PR（`main` 有分支保護），commit 不加 `--no-verify`，跨家審查與合併照 `data/rules/dispatch.md`。
 - 派 Antigravity 一律用預設通用 Agent，嚴禁建立或傳入自訂 `--agent`；未登記 `owner: self` 的實例一律拒用。

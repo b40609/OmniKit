@@ -261,23 +261,36 @@ def check_quota_budget(
 # ---------- 裸模型校準閘（40%–90% 鑑別帶） ----------
 
 # 受測者自己回報工具被權限擋下（2026-12-09 實測：eval 子行程是 don't ask 模式，讀 cwd 以外的路徑會被拒，
-# 受測者照實說「權限被拒」後被評審判 FAIL，評審說明裡沒有環境字樣，校準閘把它當成「過難」放行或淘汰）
+# 受測者照實說「權限被拒」後被評審判 FAIL，評審說明裡沒有環境字樣，校準閘把它當成「過難」放行或淘汰）。
+# 字樣取自 results/v1/*.raw.json 的真實回覆，比對前會轉小寫。
 PERMISSION_DENIED_MARKERS = (
     "don't ask mode",
     "don't ask 模式",
+    "（don't ask）",
+    "(don't ask)",
     "權限被拒",
+    "權限模式拒絕",
+    "讀取被拒絕",
+    "拒絕了 read",
+    "拒絕了 grep",
+    "拒絕了 glob",
     "permission was denied",
+    "permission denied",
 )
 
 
 def _run_has_env_error(run_obj: dict[str, Any]) -> bool:
+    """這次失敗是不是環境造成的。通過的 run 一律不算：回覆裡提到「權限被拒」也照樣答對了，
+    算成環境錯誤會讓校準閘的分母少掉一次、分子沒少，有效通過率超過 100%。"""
+    if run_obj.get("passed"):
+        return False
     err = run_obj.get("error")
     if isinstance(err, str) and err.strip():
         return True
     if err is not None and err is not False:
         return True
     for g in run_obj.get("graders") or []:
-        if not isinstance(g, dict):
+        if not isinstance(g, dict) or g.get("passed") is True:
             continue
         expl = str(g.get("explanation") or "").lower()
         if any(m in expl for m in ENV_ERROR_MARKERS):
@@ -401,6 +414,35 @@ def evaluate_calibration_report(
     }
 
 
+# Windows 沒有官方 sandbox backend：會執行指令的工具不自動授權（不分大小寫，Bash(...) 這類範圍規則也算）
+WINDOWS_BLOCKED_TOOLS = frozenset({"bash", "powershell", "monitor"})
+
+
+def _tool_rule_name(rule: str) -> str:
+    """權限規則的工具名：`Read(//c/x/**)` → `read`、` Bash (*) ` → `bash`。"""
+    return rule.split("(", 1)[0].strip().lower()
+
+
+def sanitize_allow_tools(allow_tools: list[str] | None, *, windows: bool | None = None) -> list[str]:
+    """檢查要轉給 `claude plugin eval --allow-tools` 的權限規則。
+
+    - 空字串或以 `-` 開頭的項目會被當成空參數或 claude 的旗標（例如 `--publish`），直接丟 ValueError。
+    - Windows 上濾掉 WINDOWS_BLOCKED_TOOLS，以及工具名帶萬用字元、可能比對到它們的規則（`mcp__` 開頭的除外）。"""
+    win = (os.name == "nt") if windows is None else windows
+    kept: list[str] = []
+    for item in allow_tools or []:
+        rule = str(item).strip()
+        if not rule or rule.startswith("-"):
+            raise ValueError(f"--allow-tools 的項目不能是空字串或以 - 開頭（會被當成 claude plugin eval 的旗標）：{item!r}")
+        name = _tool_rule_name(rule)
+        wildcard = any(ch in name for ch in "*?[") and not name.startswith("mcp__")
+        if win and (name in WINDOWS_BLOCKED_TOOLS or wildcard):
+            print(f"skill_eval：Windows 沒有 sandbox，不自動授權 {rule!r}", file=sys.stderr)
+            continue
+        kept.append(rule)
+    return kept
+
+
 def build_claude_eval_cmd(
     *,
     claude_bin: str,
@@ -433,8 +475,7 @@ def build_claude_eval_cmd(
         cmd += ["--eval-dir", eval_dir]
     if json_out is not None:
         cmd += ["--json", str(json_out)]
-    # Windows 無官方 sandbox backend，禁止自動授 Bash/PowerShell 造成環境全掛
-    safe_tools = [t for t in (allow_tools or []) if not (os.name == "nt" and t in ("Bash", "PowerShell"))]
+    safe_tools = sanitize_allow_tools(allow_tools)
     cmd.append(str(target_dir))
     if safe_tools:
         # --allow-tools 是可變長度參數，會把後面的評測目標也吃成工具名（2026-12-09 實測），所以放在目標之後
@@ -544,6 +585,11 @@ def run_calibration(
         cal["mode"] = "from_result"
         cal["source_result"] = str(from_result)
         return cal
+
+    try:
+        allow_tools = sanitize_allow_tools(allow_tools)
+    except ValueError as exc:
+        return {"ok": False, "blocked_by": "invalid_allow_tools", "error": str(exc)}
 
     cases = _count_eval_cases(suite_dir, eval_dir=eval_dir)
     if not cases:
@@ -751,6 +797,11 @@ def run_ablation(
     if not kept_cases:
         return {"ok": False, "error": f"找不到可執行考題：{target_dir / eval_dir}"}
 
+    try:
+        allow_tools = sanitize_allow_tools(allow_tools)
+    except ValueError as exc:
+        return {"ok": False, "blocked_by": "invalid_allow_tools", "error": str(exc)}
+
     # with + without 雙臂 = 2 倍 run 數
     planned_runs = len(kept_cases) * runs * 2
     budget = check_quota_budget(
@@ -901,6 +952,42 @@ def selftest() -> int:
         cmd_allow[cmd_allow.index("--allow-tools") + 1:] == ["Read(//c/fx/**)", "Grep(//c/fx/**)"]
         and cmd_allow.index("suite") < cmd_allow.index("--allow-tools"),
     )
+    win_rules = ["Read", "Bash", "PowerShell", "Bash(*)", "Bash(rm -rf *)", "PowerShell(*)", "bash", " powershell ",
+                 "Monitor", "*", "B*(x)", "mcp__srv__*", "Grep(//c/fx/**)"]
+    flag_rejected = []
+    for bad in ("--publish", "-x", "", "  "):
+        try:
+            build_claude_eval_cmd(claude_bin="claude", target_dir=Path("suite"), ablation="none", runs=1, allow_tools=[bad])
+        except ValueError:
+            flag_rejected.append(bad)
+    check(
+        "--allow-tools：Windows 上 Bash／PowerShell／Monitor 不分大小寫、含範圍規則與萬用字元一律濾掉；空字串與 - 開頭的項目直接拒收",
+        sanitize_allow_tools(win_rules, windows=True) == ["Read", "mcp__srv__*", "Grep(//c/fx/**)"]
+        and sanitize_allow_tools(["Read", "Bash(*)"], windows=False) == ["Read", "Bash(*)"]
+        and flag_rejected == ["--publish", "-x", "", "  "]
+        and run_calibration(Path("."), allow_tools=["--publish"], dry_run=True).get("blocked_by") == "invalid_allow_tools",
+    )
+    passed_mentions_denial = {"passed": True, "error": None, "graders": [
+        {"passed": True, "explanation": "judge votes: PASS PASS PASS", "evidence": "遇到權限被拒時，先確認權限再回報，不可繞過。"}]}
+    plain_fail = {"passed": False, "error": None, "graders": [{"passed": False, "explanation": "FAIL", "evidence": "請手動處理。"}]}
+    cal_mention = evaluate_calibration_report(
+        {"cases": [{"name": "cap-permission-advice", "arms": {"without": [passed_mentions_denial, {"passed": True}, plain_fail]}}]})
+    variants = [
+        "但這次工作階段的權限模式（don't ask）拒絕了這個動作",
+        "目前的模式拒絕了 Read 權限，所以我沒有核對原檔",
+        "因為這個工作階段的權限模式拒絕了 Read",
+        "我想讀 `x.md` 來核對，但讀取被拒絕了",
+        "cat: x.md: Permission denied",
+    ]
+    missed = [v for v in variants if not _run_has_env_error(
+        {"passed": False, "error": None, "graders": [{"passed": False, "explanation": "FAIL", "evidence": v}]})]
+    check(
+        "環境錯誤只算失敗的 run：答對但回覆提到「權限被拒」不扣分母（67% 題照樣放行）；v1 樣本裡漏判的拒讀說法都抓得到",
+        cal_mention["kept_cases"] == ["cap-permission-advice"]
+        and cal_mention["kept"][0]["env_errors"] == 0
+        and not _run_has_env_error({"passed": True, "error": "timeout", "graders": []})
+        and missed == [],
+    )
 
     # 3. 單批額度停損閘（<= 10% 週額度硬上限）
     b_over = check_quota_budget(
@@ -1010,7 +1097,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cal.add_argument("--instance", default=None)
     p_cal.add_argument("--allow-papercut-zero", action="store_true")
     p_cal.add_argument("--allow-tools", nargs="+", default=None,
-                       help="原樣轉給 claude plugin eval --allow-tools（例如題目要讀 cwd 以外的 fixture：Read(//c/<路徑>/**)）")
+                       help="轉給 claude plugin eval --allow-tools（例如題目要讀 cwd 以外的 fixture：Read(//c/<路徑>/**)）；可變長度，要寫在 suite_dir 之後；Windows 上 Bash／PowerShell／Monitor 會被濾掉")
     p_cal.add_argument("--out", default=None, help="將校準結果寫入指定 JSON 檔")
     p_cal.add_argument("--dry-run", action="store_true")
     p_cal.add_argument("--json", action="store_true")
@@ -1028,7 +1115,7 @@ def main(argv: list[str] | None = None) -> int:
     p_ab.add_argument("--instance", default=None)
     p_ab.add_argument("--allow-uncalibrated", action="store_true")
     p_ab.add_argument("--allow-tools", nargs="+", default=None,
-                      help="原樣轉給 claude plugin eval --allow-tools；校準與消融要用同一組")
+                      help="轉給 claude plugin eval --allow-tools；校準與消融要用同一組；可變長度，要寫在 target_dir 之後")
     p_ab.add_argument("--out", default=None, help="將消融彙總寫入指定 JSON 檔")
     p_ab.add_argument("--dry-run", action="store_true")
     p_ab.add_argument("--json", action="store_true")
