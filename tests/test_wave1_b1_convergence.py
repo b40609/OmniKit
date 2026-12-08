@@ -995,7 +995,7 @@ def test_review_breaker_final_round_auto_merge_exit_and_baseline_exemptions():
     # 驗證安全底線豁免條文（含 --ignored 與無 --force 保護、無非空目錄矛盾）與規則版本遞增
     baseline = (ROOT / "data" / "rules" / "baseline.md").read_text(encoding="utf-8")
     assert "已合併進主幹" in baseline and "0-byte 空資料夾" in baseline and "未備份檔案" in baseline
-    assert "--ignored" in baseline and "git worktree remove" in baseline and "--force" in baseline
+    assert "--ignored" in baseline and "--untracked-files=all" in baseline and "git worktree remove" in baseline and "--force" in baseline
     assert "除上列豁免外之非空目錄" in baseline
     disp_md = (ROOT / "data" / "rules" / "dispatch.md").read_text(encoding="utf-8")
     assert "R3 末輪修正" in disp_md and "自 `settle`" in disp_md and "NOW.md" in disp_md

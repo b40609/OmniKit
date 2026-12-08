@@ -5,7 +5,7 @@
 所有人都套用這一份。個人規則（`data/profiles/<名稱>/AGENTS.md`）可以更嚴，不能放寬這裡的任何一條。
 
 ## 先確認才做
-- 刪除類操作：刪檔、清空目錄、`git reset --hard`、`git push -f`、`git clean -fd`，以及資料庫 DROP、TRUNCATE 或改 schema；豁免零資料損失可重建／已合併清理（已合併進主幹且 `git status --porcelain --ignored` 僅餘可重建快取的臨時 worktree，以無 `--force` 之 `git worktree remove` 移除、0-byte 空資料夾、過期冷卻快取、已拍板退役舊服務／排程），未備份檔案、未合併分支與除上列豁免外之非空目錄仍須先確認。
+- 刪除類操作：刪檔、清空目錄、`git reset --hard`、`git push -f`、`git clean -fd`，以及資料庫 DROP、TRUNCATE 或改 schema；豁免零資料損失可重建／已合併清理（已合併進主幹且 `git status --porcelain --ignored --untracked-files=all` 僅餘可重建快取的臨時 worktree，以無 `--force` 之 `git worktree remove` 移除、0-byte 空資料夾、過期冷卻快取、已拍板退役舊服務／排程），未備份檔案、未合併分支與除上列豁免外之非空目錄仍須先確認。
 - 對外發送：寄信、發訊息、發文、留言。
 - 付款、購買，以及修改系統或安全設定。
 
