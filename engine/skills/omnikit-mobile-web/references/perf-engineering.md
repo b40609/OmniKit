@@ -33,19 +33,19 @@
 
 ### 2.3 零跳動佈局（CLS 打平）與合成層動畫
 
-- **鎖定容器與字體度量**：非同步載入的卡片、圖表與並排統計列預先給予明確 `min-h` 與比例佔位，並設定系統 fallback 字體度量（如 `size-adjust`）對齊實際字體，將冷啟動 CLS 壓低至 `<= 0.005`、熱重整 CLS 壓低至 `0`。
-- **合成層優先與低負載轉場**：側欄收合、抽屜滑出與展開動畫優先使用合成器屬性（`transform`、`opacity`）並避免高成本全螢幕 `backdrop-filter` 重繪，確保標準 1x 桌機負載下互動幀率穩定達標（如 `>= 58 fps`）。
+- **鎖定容器與字體度量**：非同步載入的卡片、圖表與並排統計列預先給予明確 `min-h` 與比例佔位，並設定系統 fallback 字體度量（如 `size-adjust`）對齊實際字體，將冷啟動與熱重整 CLS 壓至專案預算內（範例嚴格預算：冷開 `<= 0.005`、熱重整 `= 0`；一般 Web Vitals 良好門檻為 `<= 0.1`，依專案實況調整）。
+- **合成層優先與低負載轉場**：側欄收合、抽屜滑出與展開動畫優先使用合成器屬性（`transform`、`opacity`）並避免高成本全螢幕 `backdrop-filter` 重繪，確保標準 1x 桌機負載下互動幀率穩定達標（範例嚴格預算 `>= 58 fps`，依專案實況調整）。
 
 ### 2.4 唯讀 SWR 瞬顯與 HTTP 傳輸加速（附新鮮度邊界）
 
 - **客戶端唯讀 `sessionStorage` SWR 鏡像**：
-  - 僅針對唯讀總覽／狀態資料寫入本機暫存，使 F5 重整或冷開第 1 幀即可呈現上次畫面（`0 ms` 無讀取佔位閃爍），同時背景立即發起校準請求。
+  - 僅針對唯讀總覽／狀態資料寫入 `sessionStorage`，使**同一分頁重新整理（F5 熱重整）**的第 1 幀即可呈現上次畫面（`0 ms` 無讀取佔位閃爍），同時背景立即發起校準請求；注意開新分頁或關閉分頁後 `sessionStorage` 即清空，不適用跨分頁冷開，若需冷開瞬顯應改採明確過期與登出清除的持久化儲存。
   - 必須具備：明確的 schema 版本鍵（如 `app:swr:v1:<key>`）、容量上限與 `QuotaExceededError` 自癒退回機制、切換環境／模式或執行寫入後主動失效清除。
   - **時間戳保真原則**：水合時必須保留原先快照寫入時的 `fetchedAt`，**嚴禁**將水合時刻偽裝成資料新鮮時刻；一旦後端斷線或快照逾時未更新，UI 必須顯著標示舊快照時間與離線警告（契約與防吞告警細則見 `omnikit-verify` 契約對帳參考手冊）。
 - **HTTP 快取分流、壓縮與 ETag/304**：
-  - 帶內容雜湊的靜態資源（如 `/assets/*`）設定長效不可變快取（`Cache-Control: public, max-age=31536000, immutable`）；HTML 入口、404 與所有 `/api/*` 維持 `no-store, max-age=0`，避免更新後舊 HTML 指到失效資源或 API 被中間層錯誤快取。
-  - 對回應體積超過門檻（如 `>= 512 bytes`）的資源啟用 GZip／Brotli 壓縮。
-  - 高頻且大體積的唯讀端點應在壓縮前計算內容雜湊或版本 `ETag`，正確支援 `If-None-Match` → `304 Not Modified` 零傳輸短路；客戶端 adapter 若遇到「本地已無快取卻收到 304」的邊界競態，**最多補發 1 次**不帶 `If-None-Match` 的無條件請求取得完整 payload，若仍失敗則明確呈現錯誤，不可把 `304` 直接丟給使用者看。
+  - 帶內容雜湊的靜態資源（如 `/assets/*`）設定長效不可變快取（`Cache-Control: public, max-age=31536000, immutable`）；HTML 入口、404 與所有 `/api/*` 維持 `no-store, max-age=0`，避免更新後舊 HTML 指到失效資源或 API 被瀏覽器／中間層錯誤快取。
+  - 對回應體積超過門檻（範例嚴格預算 `>= 512 bytes`，依專案實況調整）的資源啟用 GZip／Brotli 壓縮。
+  - 由於 `/api/*` 設為 `no-store`，瀏覽器 HTTP 快取不會代送條件請求；高頻且大體積的唯讀端點若要節流，應由 **app 層 adapter 自行保存上次 `ETag` 並於輪詢請求主動帶上 `If-None-Match`**，於後端比對命中時回傳 `304 Not Modified`（無 body 零傳輸）再沿用記憶體已驗證資料。於壓縮中介層之前計算、跨多種編碼（gzip／br／identity）共用的 `ETag` 應採用弱驗證器格式（`W/"..."`）。客戶端 adapter 若遇到「本地已無快取卻收到 304」的邊界競態，**最多補發 1 次**不帶 `If-None-Match` 的無條件請求取得完整 payload，若仍失敗則明確呈現錯誤，不可把 `304` 直接丟給使用者看。
 
 ---
 
@@ -53,14 +53,14 @@
 
 效能優化若只做一次手動測試，幾個 commit 後就會悄悄退化。應將核心指標收斂為單一可執行腳本（例如在前端 `package.json` 註冊 `"perf:gate"`），以真實無頭瀏覽器直測生產 build，任一硬預算未過即以非零結束碼（`exit 1`）阻斷交付：
 
-| # | 硬預算項目 | 建議通過門檻 | 確定性量測方式（瀏覽器 API） |
+| # | 硬預算項目 | 範例嚴格預算（依專案實況調整） | 確定性量測方式（瀏覽器 API） |
 |---|---|---|---|
-| 1 | 首屏 JS 體積與重型依賴隔離 | `decodedBodySize <= 預算 KB`；指定重型模組為 0 KB | `performance.getEntriesByType("resource")` 過濾實際載入 `.js`/`.mjs`（驗證網路層真實載入，非僅打包報告） |
-| 2 | 首屏佈局位移（CLS） | `CLS <= 0.005`（熱重整 `= 0`） | `PerformanceObserver` 監聽 `layout-shift`（排除 `hadRecentInput`） |
+| 1 | 首屏 JS 體積與重型依賴隔離 | `decodedBodySize <= 預算 KB`；指定重型模組為 0 KB | `performance.getEntriesByType("resource")` 過濾實際載入 `.js`/`.mjs`（驗證網路層真實載入）；注意跨來源 `no-cors` script 的 `decodedBodySize` 會回傳 `0`，須將 `.js` 回 `0` 判 FAIL（防假綠燈）或改由 Playwright／CDP 讀取實際回應大小 |
+| 2 | 首屏佈局位移（CLS） | `CLS <= 0.005`（範例嚴格預算；熱重整 `= 0`） | **僅於 Chromium** 以 `PerformanceObserver` 監聽 `layout-shift`（排除 `hadRecentInput`）；WebKit 不支援 `layout-shift` 條目，切勿誤把 WebKit 恆 `0` 判為通過 |
 | 3 | 路由切換外殼保留率 | 代表性冷／熱切換 `100%` 保留 | 切換前在側欄／導覽容器掛載識別記號（如 DOM 屬性），全部切頁後逐次核對仍為同一節點實例 |
 | 4 | 全螢幕載入閃爍次數 | `= 0` | `MutationObserver` 監聽 `document.body` 子樹，確保切頁與 F5 首幀不出現全螢幕「載入中…」遮罩文字 |
-| 5 | 關鍵動畫幀率（1x 互動） | `avgFps >= 58`（無長期卡頓） | 觸發側欄收合／展開或主面板轉場期間以 `requestAnimationFrame` 記錄每幀間隔並計算平均 FPS 與掉幀數 |
-| 6 | 雙引擎執行期零錯誤 | Console / Page / HTTP `>= 400` 均 `= 0` | Chromium 桌機＋WebKit 行動端同步監聽 `console`（error）、`pageerror` 與 `requestfinished` 狀態碼 |
+| 5 | 關鍵動畫幀率（1x 互動） | `avgFps >= 58`（範例嚴格預算，無長期卡頓） | 觸發側欄收合／展開或主面板轉場期間以 `requestAnimationFrame` 記錄每幀間隔並計算平均 FPS 與掉幀數 |
+| 6 | 雙引擎執行期零錯誤 | Console / Page / HTTP `>= 400` / 網路失敗均 `= 0` | Chromium 桌機＋WebKit 行動端同步監聽 `console`（error）、`pageerror`、`requestfinished`（須讀取 `response()?.status() >= 400`）與 `requestfailed`（捕捉連線拒絕／逾時等無 HTTP 回應之失敗） |
 | 7 | 行動端 WebKit 底線護欄 | 全數路由 0 溢位、可捲動、輸入框 `>= 16px`、首幀無桌機側欄 | 以 `webkit` 啟動 `390x844`（`hasTouch: true, isMobile: true`），驗 `scrollWidth <= innerWidth`、`scrollTop` 可推進與歸零、`input/select/textarea` 計算字級 `>= 16px` |
 
 ---
