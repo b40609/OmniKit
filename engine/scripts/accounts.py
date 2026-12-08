@@ -65,6 +65,25 @@ def t3_home():
     return (Path(base) / "userdata") if base else Path.home() / ".t3" / "userdata"
 
 
+def t3_default_instance_id(home=None):
+    """讀取 T3 settings.json 的 defaultModelSelection 目標實例 ID；讀不到或未設定回 None。"""
+    path = Path(home or t3_home()) / "settings.json"
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(doc, dict):
+        return None
+    sel = doc.get("defaultModelSelection")
+    if not isinstance(sel, dict):
+        return None
+    for key in ("instanceId", "providerInstanceId", "provider"):
+        val = sel.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
 def t3_instances(home=None):
     """T3 settings.json 的 providerInstances。讀不到或頂層非物件回 None（這台沒有 T3）。"""
     path = Path(home or t3_home()) / "settings.json"
@@ -999,6 +1018,7 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
     """回傳 (名冊, 判斷函式, 模型過濾函式)。判斷函式 (實例, 模型) → (能不能自動派, 原因)。"""
     import account_pool
     t3_map = t3_instances() if t3 is None else t3
+    t3_def_id = t3_default_instance_id() if t3 is None else None
     rows = registry(t3_map, mine, load_terms(data))
     reg = by_id(rows)
     rates = rates_index() if rates is None else rates
@@ -1021,6 +1041,15 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
                         return False, f"T3 裡所有 {drv_label} 實例已停用"
                     if drv in drv_t3 and drv_t3[drv].get("enabled", True) is False:
                         return False, f"T3 裡預設 {drv_label} 實例已停用"
+                    if t3_def_id and t3_def_id in drv_t3 and drv_t3[t3_def_id].get("enabled", True) is False:
+                        return False, f"T3 裡預設 {drv_label} 實例已停用"
+                    if (
+                        drv_t3
+                        and drv not in drv_t3
+                        and any(v.get("enabled", True) is False for v in drv_t3.values())
+                        and not (t3_def_id and t3_def_id in drv_t3 and drv_t3[t3_def_id].get("enabled", True))
+                    ):
+                        return False, f"T3 裡找不到啟用中的預設 {drv_label} 實例"
             return True, "目前這段對話的帳號"
         r = reg.get(iid)
         if r is None:

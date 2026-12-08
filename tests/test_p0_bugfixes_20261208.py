@@ -5,10 +5,12 @@
 """
 from __future__ import annotations
 
+import concurrent.futures
 import json
 import os
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 import pytest
@@ -446,11 +448,15 @@ def test_p0_7_mem_health_reads_real_codex_config_toml(tmp_path: Path):
     wire_disabled = next(r for r in rows_disabled if r["item"] == "三家 Hook 接線")
     assert wire_disabled["status"] != doctor.OK, f"Codex [features] hooks=false 竟報 OK：{wire_disabled}"
 
-    # 情境 C：config.toml 啟用 hooks=true、登記 t3_watch.py 與 session_nudge.py，且已信任
+    # 情境 C：config.toml 啟用 hooks=true、登記 t3_watch.py 與 session_nudge.py，且兩個 handler 皆具精確 trusted_hash
+    h_ss = doctor._codex_hook_hash("session_start", {}, {"type": "command", "command": "python t3_watch.py"})
+    h_st = doctor._codex_hook_hash("stop", {}, {"type": "command", "command": "python session_nudge.py"})
     (codex_dir / "config.toml").write_text(
         '[features]\nhooks = true\n\n[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\n'
         'command = "python t3_watch.py"\n\n[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\n'
-        'command = "python session_nudge.py"\n\n[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "sha256:abc"\n',
+        'command = "python session_nudge.py"\n\n'
+        f'[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "{h_ss}"\n\n'
+        f'[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "{h_st}"\n',
         encoding="utf-8",
     )
     rows_ok = doctor.check_mem_health(env, ["codex"], [], [codex_dir])
@@ -688,3 +694,304 @@ def test_p0_8_and_p0_3_cli_subprocess_end_to_end(tmp_path: Path):
     assert b_json["review"]["instance"] == "codex_main"
     assert b_json["primary"]["instance"] not in ("native", "claudeAgent", "claudeAgent_2")
 
+
+# ---------------------------------------------------------------------------
+# R1 審查 7 項阻擋缺陷專屬回歸測試（Sol high 審查報告 2026-12-08）
+# ---------------------------------------------------------------------------
+
+
+def test_r1_1_stop_once_guard_never_skips_other_gates_and_is_atomic(tmp_path: Path):
+    """R1 #1：Stop 一次性標記按護欄獨立（不跳過輸出掃描與 anti-rot），stop_hook_active=False 必全查，並發 Stop 僅擋一次。"""
+    project = tmp_path / "project"
+    project.mkdir()
+    sample = project / "unused.py"
+    sample.write_text("import os\n", encoding="utf-8")
+    env = {"OMNIKIT_STATE_DIR": str(tmp_path / "state"), "OMNIKIT_TRIPWIRE_LOG": "0"}
+
+    # A. Claude 明確傳 stop_hook_active=False：上輪 ruff 擋後修好，本輪仍必呼叫 detect_secret_in_output
+    hh.remember_edit("repeat", str(sample), env)
+    stop = {
+        "hook_event_name": "Stop",
+        "session_id": "repeat",
+        "cwd": str(project),
+        "stop_hook_active": False,
+        "last_assistant_message": "review note",
+    }
+    first = hh.handle(stop, runner=_bad_ruff_runner, env=env)
+    assert first and first.get("decision") == "block" and "F401" in first.get("reason", "")
+    sample.write_text("print(1)\n", encoding="utf-8")
+    calls: list[int] = []
+
+    def _prof(frame, event, _arg):
+        if event == "call" and frame.f_code is hh.detect_secret_in_output.__code__:
+            calls.append(1)
+
+    sys.setprofile(_prof)
+    try:
+        second = hh.handle(stop, runner=lambda _c: (0, ""), env=env)
+        second_calls = len(calls)
+        baseline = hh.handle({**stop, "session_id": "clean"}, runner=lambda _c: (0, ""), env=env)
+    finally:
+        sys.setprofile(None)
+    assert second is None and second_calls == 1
+    assert baseline is None and len(calls) == 2
+
+    # B. Antigravity 未帶 continuationActive：上輪被 ruff 擋後，本輪跳過 ruff 仍必須跑輸出金鑰檢查
+    sample.write_text("import os\n", encoding="utf-8")
+    hh.remember_edit("ag-cross", str(sample), env)
+    ag1 = hh.handle({"hookEventName": "Stop", "sessionId": "ag-cross", "cwd": str(project)}, runner=_bad_ruff_runner, env=env)
+    assert ag1 and ag1.get("decision") == "continue" and "F401" in ag1.get("reason", "")
+    ag_calls: list[int] = []
+
+    def _prof_ag(frame, event, _arg):
+        if event == "call" and frame.f_code is hh.detect_secret_in_output.__code__:
+            ag_calls.append(1)
+
+    sys.setprofile(_prof_ag)
+    try:
+        ag2 = hh.handle(
+            {"hookEventName": "Stop", "sessionId": "ag-cross", "cwd": str(project), "last_assistant_message": "clean reply"},
+            runner=_bad_ruff_runner,
+            env=env,
+        )
+    finally:
+        sys.setprofile(None)
+    assert ag2 == {} and len(ag_calls) == 1
+
+    # C. 兩條並發 Stop 同時通過 barrier 進入 ruff：原子仲裁只允許恰好 1 條回 continue
+    race_py = project / "race.py"
+    race_py.write_text("import os\n", encoding="utf-8")
+    hh.remember_edit("concurrent", str(race_py), env)
+    payload_c = {"hookEventName": "Stop", "sessionId": "concurrent", "cwd": str(project)}
+    barrier = threading.Barrier(2)
+
+    def _sync_bad_ruff(cmd: list[str]) -> tuple[int, str]:
+        barrier.wait(timeout=5)
+        return _bad_ruff_runner(cmd)
+
+    with concurrent.futures.ThreadPoolExecutor(2) as pool:
+        outcomes = list(pool.map(lambda _: hh.handle(payload_c, runner=_sync_bad_ruff, env=env), range(2)))
+    decisions = [o.get("decision") if isinstance(o, dict) else o for o in outcomes]
+    assert decisions.count("continue") == 1 and decisions.count(None) == 1, f"並發 Stop 應僅擋 1 次：{decisions}"
+
+
+def test_r1_2_no_roots_skips_external_real_ruff_and_tracks_relative_path(tmp_path: Path):
+    """R1 #2：缺工作區欄位時不對 repo 外檔案執行真實 ruff；有 cwd 時正確解析並追蹤相對路徑。"""
+    env = {"OMNIKIT_STATE_DIR": str(tmp_path / "state"), "OMNIKIT_TRIPWIRE_LOG": "0"}
+    external = tmp_path / "outside.py"
+    external.write_text("import os\n", encoding="utf-8")
+    post_ext = {
+        "hookEventName": "PostToolUse",
+        "sessionId": "external-no-roots",
+        "toolCall": {"name": "write_file", "args": {"Path": str(external)}},
+    }
+    hh.handle(post_ext, env=env)
+    outside = hh.handle({"hookEventName": "Stop", "sessionId": "external-no-roots"}, env=env)
+    assert outside == {}, f"缺工作區欄位卻對 repo 外檔案跑真實 ruff：{outside}"
+
+    project = tmp_path / "project"
+    project.mkdir()
+    rel_py = project / "unused.py"
+    rel_py.write_text("import os\n", encoding="utf-8")
+    post_rel = {
+        "hookEventName": "PostToolUse",
+        "sessionId": "relative-track",
+        "cwd": str(project),
+        "toolCall": {"name": "write_file", "args": {"Path": "unused.py"}},
+    }
+    hh.handle(post_rel, env=env)
+    tracked = hh.edited_files("relative-track", env)
+    assert tracked, "payload cwd 下的合法相對路徑竟漏管未被記錄"
+    assert any(Path(p).resolve() == rel_py.resolve() for p in tracked)
+
+
+def test_r1_3_custom_default_claude_disabled_never_routes_ghost_native(tmp_path: Path):
+    """R1 #3：T3 以非慣用 ID（cl_primary）作為預設 Claude 並停用時，dispatch brief 絕不回幽靈 native。"""
+    home = tmp_path / "home"
+    t3 = home / ".t3" / "userdata"
+    t3.mkdir(parents=True)
+    state = home / ".omnikit"
+    (state / "dispatch").mkdir(parents=True)
+    profile = state / "profiles" / "test-r1-3"
+    profile.mkdir(parents=True)
+    (profile / "AGENTS.md").write_text("# Test profile\n", encoding="utf-8")
+    (profile / "dispatch.md").write_text(
+        "```yaml\n"
+        "visibility: visible\n"
+        "instances:\n"
+        "  cl_primary: {driver: claudeAgent, classes: [claude-opus, claude-sonnet], owner: self, tos_ack: '2026-12-01'}\n"
+        "  codex_main: {driver: codex, classes: [codex-sol, codex-astra], owner: self, tos_ack: '2026-12-01'}\n"
+        "  cl_secondary: {driver: claudeAgent, classes: [claude-opus, claude-sonnet], owner: self, tos_ack: '2026-12-01'}\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    (state / "profile.json").write_text(json.dumps({"profile": "test-r1-3"}), encoding="utf-8")
+    tcfg = t3 / "settings.json"
+    env_map = {
+        **os.environ,
+        "HOME": str(home),
+        "USERPROFILE": str(home),
+        "T3CODE_HOME": str(t3.parent),
+        "OMNIKIT_STATE_DIR": str(state),
+        "PYTHONUTF8": "1",
+    }
+
+    def _run_brief(main_id: str) -> str | None:
+        tcfg.write_text(
+            json.dumps({
+                "providerInstances": {
+                    main_id: {"driver": "claudeAgent", "enabled": False},
+                    "cl_secondary": {"driver": "claudeAgent", "enabled": True},
+                    "codex_main": {"driver": "codex", "enabled": True},
+                },
+                "defaultModelSelection": {
+                    "provider": main_id,
+                    "model": "claude-opus-5-5",
+                    "options": {"effort": "high"},
+                },
+            }),
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [sys.executable, str(SCRIPTS / "dispatch.py"), "brief", "--task", "verify", "--author-class", "gemini-pro", "--json"],
+            capture_output=True, text=True, encoding="utf-8", check=True, env=env_map, cwd=str(ROOT),
+        )
+        return (json.loads(res.stdout).get("primary") or {}).get("instance")
+
+    assert _run_brief("cl_primary") == "codex_main"
+    assert _run_brief("claudeAgent") == "codex_main"
+
+
+def test_r1_4_codex_trust_requires_exact_handler_id_enabled_and_hash(tmp_path: Path):
+    """R1 #4：Codex 健檢不可被無關事件、空 .hook-trust 檔、缺 Stop、已停用或過期雜湊騙過。"""
+    xdir = tmp_path / ".codex"
+    xdir.mkdir()
+    cfg = xdir / "config.toml"
+    source = (
+        '[features]\nhooks = true\n\n'
+        '[[hooks.SessionStart]]\n[[hooks.SessionStart.hooks]]\ntype = "command"\ncommand = "python t3_watch.py"\n\n'
+        '[[hooks.Stop]]\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "python session_nudge.py"\n'
+    )
+    cfg.write_text(source, encoding="utf-8-sig")
+    assert doctor._codex_toml_hooks_wired(xdir)[0] is False
+
+    # 無關 pre_tool_use state
+    cfg.write_text(source + '\n[hooks.state."config.toml:pre_tool_use:0:0"]\ntrusted_hash = "example"\n', encoding="utf-8-sig")
+    assert doctor._codex_toml_hooks_wired(xdir)[0] is False
+
+    # 空的無關 .hook-trust 檔案
+    trust = xdir / ".hook-trust"
+    trust.mkdir()
+    (trust / "unrelated").touch()
+    cfg.write_text(source, encoding="utf-8-sig")
+    assert doctor._codex_toml_hooks_wired(xdir)[0] is False
+
+    # 僅 SessionStart 信任（缺 Stop）
+    h_ss = doctor._codex_hook_hash("session_start", {}, {"type": "command", "command": "python t3_watch.py"})
+    h_st = doctor._codex_hook_hash("stop", {}, {"type": "command", "command": "python session_nudge.py"})
+    cfg.write_text(
+        source + f'\n[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "{h_ss}"\n',
+        encoding="utf-8-sig",
+    )
+    assert doctor._codex_toml_hooks_wired(xdir)[0] is False
+
+    # 雙事件存在但其中一條 enabled = false
+    cfg.write_text(
+        source
+        + f'\n[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "{h_ss}"\nenabled = false\n'
+        + f'[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "{h_st}"\n',
+        encoding="utf-8-sig",
+    )
+    assert doctor._codex_toml_hooks_wired(xdir)[0] is False
+
+    # 雙事件皆有但 hash 已漂移（假指紋）
+    cfg.write_text(
+        source
+        + '\n[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "sha256:stale"\n'
+        + f'[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "{h_st}"\n',
+        encoding="utf-8-sig",
+    )
+    assert doctor._codex_toml_hooks_wired(xdir)[0] is False
+
+    # 雙事件皆啟用且指紋完全吻合 -> True
+    cfg.write_text(
+        source
+        + f'\n[hooks.state."config.toml:session_start:0:0"]\ntrusted_hash = "{h_ss}"\n'
+        + f'[hooks.state."config.toml:stop:0:0"]\ntrusted_hash = "{h_st}"\n',
+        encoding="utf-8-sig",
+    )
+    assert doctor._codex_toml_hooks_wired(xdir)[0] is True
+
+
+def test_r1_5_claude_mem_health_requires_both_events_and_real_install(tmp_path: Path):
+    """R1 #5：Claude 記憶接線檢查於空目錄、僅單事件、僅宣告 plugin 無安裝檔時皆不得報 OK；雙事件完整才報 OK。"""
+    home = tmp_path / "home"
+    cdir = home / ".claude"
+    cdir.mkdir(parents=True)
+    doc_env = sync.Env(home=home, repo=ROOT, state=home / "state")
+
+    # 1. 空目錄（缺 settings.json）-> 非 OK
+    r_empty = doctor.check_mem_health(doc_env, ["claude-code"], [cdir], [])[0]
+    assert r_empty["status"] != doctor.OK
+
+    # 2. 只有 SessionStart、缺 Stop -> 非 OK
+    (cdir / "settings.json").write_text(
+        json.dumps({"hooks": {"SessionStart": [{"hooks": [{"type": "command", "command": "python mem_hook.py"}]}]}}),
+        encoding="utf-8",
+    )
+    r_half = doctor.check_mem_health(doc_env, ["claude-code"], [cdir], [])[0]
+    assert r_half["status"] != doctor.OK
+
+    # 3. 僅宣告 enabledPlugins 但無實際 plugin hooks.json 安裝檔 -> 非 OK
+    (cdir / "settings.json").write_text(json.dumps({"enabledPlugins": {sync.PLUGIN_ID: True}}), encoding="utf-8")
+    r_ghost_plug = doctor.check_mem_health(doc_env, ["claude-code"], [cdir], [])[0]
+    assert r_ghost_plug["status"] != doctor.OK
+
+    # 4. 實際安裝雙事件 plugin hooks.json -> OK
+    install_dir = cdir / "plugins" / "cache" / "omnikit-local" / "omnikit" / "1.0.0"
+    (install_dir / "hooks").mkdir(parents=True)
+    (install_dir / "hooks" / "hooks.json").write_text(
+        json.dumps({
+            "hooks": {
+                "SessionStart": [{"hooks": [{"type": "command", "command": "python mem_hook.py"}]}],
+                "Stop": [{"hooks": [{"type": "command", "command": "python mem_hook.py"}]}],
+            }
+        }),
+        encoding="utf-8",
+    )
+    r_plug_ok = doctor.check_mem_health(doc_env, ["claude-code"], [cdir], [])[0]
+    assert r_plug_ok["status"] == doctor.OK
+
+
+def test_r1_6_gemini_audit_deduplicates_skill_across_skills_json_and_t3_instance(tmp_path: Path):
+    """R1 #6：同一個實體 SKILL.md 同時經 skills.json 與 T3 Antigravity 實例目錄出現時，開局審計只計 1 次。"""
+    home = tmp_path / "home"
+    t3 = home / ".t3" / "userdata"
+    skill = t3 / "providers" / "antigravity" / "ag_a" / "config" / "skills" / "sample-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: sample-skill\ndescription: A sample\n---\n", encoding="utf-8")
+    gem = home / ".gemini" / "config"
+    gem.mkdir(parents=True)
+    (gem / "skills.json").write_text(json.dumps({"entries": [{"path": skill.parent.as_posix()}]}), encoding="utf-8")
+    state = home / ".omnikit"
+    env_map = {"T3CODE_HOME": str(t3.parent), "OMNIKIT_STATE_DIR": str(state)}
+    doc_env = sync.Env(home=home, repo=ROOT, state=state, environ=env_map)
+
+    detail = next(
+        r["detail"] for r in doctor.check_startup_token_audit(doc_env, ["antigravity"], [], [], env_map)
+        if r["agent"] == "Antigravity" and r["item"] == "真實開局常駐總量"
+    )
+    assert "開場 Skills 1 個" in detail, f"同一實體 SKILL.md 遭重複計數：{detail}"
+
+
+def test_r1_7_t3_model_selection_fails_when_provider_instances_empty():
+    """R1 #7：providerInstances 為空名冊 {} 時，明確指向不存在實例 ID 的預設／專案選擇仍必須報 FAIL。"""
+    sel = {"provider": "cl_missing", "model": "claude-opus-example", "options": {"effort": "high"}}
+    doc = {
+        "providerInstances": {},
+        "defaultModelSelection": sel,
+        "projectSettingsOverrides": {"example": {"backupModelSelection": sel}},
+    }
+    rows = doctor.check_t3_model_selections(doc)
+    assert rows and rows[0]["status"] == doctor.FAIL
+    assert "cl_missing" in rows[0]["detail"]
