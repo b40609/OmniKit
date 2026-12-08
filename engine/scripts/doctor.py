@@ -37,6 +37,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -1250,6 +1251,235 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
     return out
 
 
+_CODEX_MATCHER_EVENTS = frozenset({
+    "pre_tool_use",
+    "permission_request",
+    "post_tool_use",
+    "session_start",
+    "session_end",
+    "subagent_start",
+    "subagent_stop",
+    "pre_compact",
+    "post_compact",
+})
+_CODEX_CTX_LIMIT_EVENTS = frozenset({
+    "pre_tool_use",
+    "post_tool_use",
+    "session_start",
+    "user_prompt_submit",
+    "subagent_start",
+})
+_CODEX_DEFAULT_TIMEOUT_SEC = 600
+_CODEX_DEFAULT_CTX_LIMIT = 2500
+
+
+def _codex_effective_command(handler: dict) -> str:
+    """依 openai/codex discovery.rs 選出本平台實際執行的命令（Windows 優先 commandWindows／command_windows）。"""
+    cmd = handler.get("command") if isinstance(handler.get("command"), str) else ""
+    if os.name == "nt":
+        win_cmd = handler.get("commandWindows") if "commandWindows" in handler else handler.get("command_windows")
+        if isinstance(win_cmd, str):
+            return win_cmd
+    return cmd
+
+
+def _codex_normalize_timeout(ev_label: str, raw_timeout: object) -> int:
+    val = int(raw_timeout) if isinstance(raw_timeout, int) and not isinstance(raw_timeout, bool) else None
+    if ev_label in ("session_end", "interrupt"):
+        return max(1, min(3, 1 if val is None else val))
+    return max(1, _CODEX_DEFAULT_TIMEOUT_SEC if val is None else val)
+
+
+def _codex_hook_hash(ev_label: str, group: dict, handler: dict) -> str:
+    """依 openai/codex rust-v0.174.0 discovery.rs::hook_hash 與 fingerprint.rs::version_for_toml 計算正規化指紋（sha256:...）。"""
+    htype = str(handler.get("type") or "command")
+    h_norm: dict[str, object] = {}
+    if htype == "command":
+        h_norm["type"] = "command"
+        h_norm["command"] = _codex_effective_command(handler)
+        h_norm["timeout"] = _codex_normalize_timeout(ev_label, handler.get("timeout"))
+        h_norm["async"] = bool(handler.get("async", False))
+        if isinstance(handler.get("statusMessage"), str):
+            h_norm["statusMessage"] = handler["statusMessage"]
+        if handler.get("onFailure") is not None:
+            h_norm["onFailure"] = handler["onFailure"]
+        acl = handler.get("additionalContextLimit")
+        if (
+            ev_label in _CODEX_CTX_LIMIT_EVENTS
+            and isinstance(acl, int)
+            and not isinstance(acl, bool)
+            and acl != _CODEX_DEFAULT_CTX_LIMIT
+        ):
+            h_norm["additionalContextLimit"] = acl
+    else:
+        for k, v in handler.items():
+            if v is not None:
+                h_norm[k] = v
+        h_norm["timeout"] = _codex_normalize_timeout(ev_label, handler.get("timeout"))
+    obj: dict[str, object] = {"event_name": ev_label, "hooks": [h_norm]}
+    matcher = group.get("matcher")
+    if ev_label in _CODEX_MATCHER_EVENTS and isinstance(matcher, str):
+        obj["matcher"] = matcher
+    raw = json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    return "sha256:" + hashlib.sha256(raw).hexdigest()
+
+
+def _codex_state_for_handler(
+    hook_state: dict, toml_p: Path, ev_label: str, gi: int, hi: int
+) -> dict | None:
+    """從 [hooks.state] 精準比對 Codex 0.174.0 完整字串 key（區分大小寫與路徑分隔符，拒收別名與短 ID）。"""
+    accepted = {str(toml_p)}
+    try:
+        accepted.add(str(toml_p.resolve()))
+    except OSError:
+        pass
+    suffix = f":{ev_label}:{gi}:{hi}"
+    for key, val in hook_state.items():
+        if not isinstance(val, dict):
+            continue
+        ks = str(key)
+        if not ks.endswith(suffix):
+            continue
+        src = ks[: -len(suffix)]
+        if src in accepted:
+            return val
+    return None
+
+
+def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True) -> tuple[bool, str]:
+    """真實讀取 Codex config.toml，核對 [features].hooks、t3_watch/session_nudge 掛載、enabled 與 trusted_hash。"""
+    toml_p = codex_dir / "config.toml"
+    if not toml_p.is_file():
+        return False, f"{codex_dir.name}/config.toml 不存在"
+    try:
+        raw = toml_p.read_text(encoding="utf-8-sig", errors="replace")
+        tdoc = tomllib.loads(raw) if raw.strip() else {}
+    except (OSError, ValueError) as exc:
+        return False, f"{codex_dir.name}/config.toml 解析失敗（{exc}）"
+    features = tdoc.get("features") if isinstance(tdoc.get("features"), dict) else {}
+    if features.get("hooks") is False:
+        return False, f"{codex_dir.name}/config.toml 的 [features].hooks=false"
+    hooks_tbl = tdoc.get("hooks") if isinstance(tdoc.get("hooks"), dict) else {}
+
+    def _find_handlers(ev_name: str, script_name: str) -> list[tuple[int, int, dict, dict]]:
+        matches: list[tuple[int, int, dict, dict]] = []
+        groups = hooks_tbl.get(ev_name)
+        if not isinstance(groups, list):
+            return matches
+        for gi, g in enumerate(groups):
+            if not isinstance(g, dict):
+                continue
+            entries = g.get("hooks") if isinstance(g.get("hooks"), list) else [g]
+            for hi, h in enumerate(entries):
+                if not isinstance(h, dict):
+                    continue
+                eff_cmd = _codex_effective_command(h)
+                if eff_cmd.strip() and script_name in eff_cmd:
+                    matches.append((gi, hi, g, h))
+        return matches
+
+    required = (
+        ("SessionStart", "session_start", "t3_watch.py"),
+        ("Stop", "stop", "session_nudge.py"),
+    )
+    missing: list[str] = []
+    found_map: dict[str, tuple[str, list[tuple[int, int, dict, dict]]]] = {}
+    for ev_name, ev_label, script_name in required:
+        hits = _find_handlers(ev_name, script_name)
+        if not hits:
+            missing.append(f"{ev_name}:{script_name}")
+        else:
+            found_map[f"{ev_name}:{script_name}"] = (ev_label, hits)
+    if missing:
+        return False, f"{codex_dir.name}/config.toml 缺少 {', '.join(missing)}"
+
+    if check_trust:
+        hook_state = hooks_tbl.get("state") if isinstance(hooks_tbl.get("state"), dict) else {}
+        untrusted: list[str] = []
+        for label, (ev_label, hits) in found_map.items():
+            trusted_one = False
+            for gi, hi, g, h in hits:
+                st = _codex_state_for_handler(hook_state, toml_p, ev_label, gi, hi)
+                if st is None or st.get("enabled") is False:
+                    continue
+                th = str(st.get("trusted_hash") or "").strip()
+                if th and th == _codex_hook_hash(ev_label, g, h):
+                    trusted_one = True
+                    break
+            if not trusted_one:
+                untrusted.append(label)
+        if untrusted:
+            return False, f"{codex_dir.name} hooks 尚未信任、已停用或指紋不符（{', '.join(untrusted)}；請於 Codex 執行 /hooks 信任）"
+    return True, ""
+
+
+def _hooks_doc_has_mem_both(doc: object) -> tuple[bool, list[str]]:
+    """檢查 settings.json 或 hooks.json 是否同時於 SessionStart 與 Stop 掛載 mem_hook.py。"""
+    if not isinstance(doc, dict):
+        return False, ["SessionStart", "Stop"]
+    hooks_obj = doc.get("hooks")
+    if not isinstance(hooks_obj, dict):
+        return False, ["SessionStart", "Stop"]
+    missing: list[str] = []
+    for ev in ("SessionStart", "Stop"):
+        groups = hooks_obj.get(ev)
+        ok_ev = isinstance(groups, list) and any(
+            claude_allow.is_ours(h, claude_allow.MEM)
+            for g in groups
+            if isinstance(g, dict)
+            for h in (g.get("hooks") if isinstance(g.get("hooks"), list) else [])
+            if isinstance(h, dict)
+        )
+        if not ok_ev:
+            missing.append(ev)
+    return not missing, missing
+
+
+def _claude_active_plugin_hooks_path(env: sync.Env, cdir: Path, *, allow_cli: bool = False) -> Path | None:
+    """定位 Claude 設定目錄中 omnikit@omnikit-local 作用中的實際 hooks.json 檔案。
+    若 installed_plugins.json 已明確登記作用中版本，絕不回退到 cache 內舊版目錄替代。"""
+    if allow_cli:
+        claude_exe = env.which("claude") or "claude"
+        entry = sync.find_claude_plugin_entry(env, claude_exe, sync.claude_cli_env(env.home, cdir))
+        if isinstance(entry, dict) and entry.get("enabled") is True:
+            rdf = str(entry.get("readFromFolder") or "").strip()
+            if rdf:
+                hp = Path(rdf) / "hooks" / "hooks.json"
+                if hp.is_file():
+                    return hp
+    inst_p = cdir / "plugins" / "installed_plugins.json"
+    if inst_p.is_file():
+        try:
+            idoc = json.loads(inst_p.read_text("utf-8-sig", errors="replace"))
+        except (OSError, ValueError):
+            idoc = None
+        if isinstance(idoc, dict):
+            plugs = idoc.get("plugins")
+            entries: list[dict] = []
+            if isinstance(plugs, dict):
+                val = plugs.get(sync.PLUGIN_ID)
+                if isinstance(val, list):
+                    entries = [x for x in val if isinstance(x, dict)]
+                elif isinstance(val, dict):
+                    entries = [val]
+            elif isinstance(plugs, list):
+                entries = [x for x in plugs if isinstance(x, dict) and x.get("id") == sync.PLUGIN_ID]
+            if entries:
+                for ent in entries:
+                    ip = str(ent.get("installPath") or ent.get("readFromFolder") or "").strip()
+                    if ip:
+                        hp = Path(ip) / "hooks" / "hooks.json"
+                        if hp.is_file():
+                            return hp
+                return None  # 作用中版本已由 installed_plugins.json 指定但缺 hooks.json，不可拿舊 cache 混充
+    cache_root = cdir / "plugins" / "cache" / "omnikit-local" / "omnikit"
+    if cache_root.is_dir():
+        hook_files = sorted(cache_root.glob("*/hooks/hooks.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+        if hook_files:
+            return hook_files[0]
+    return None
+
+
 def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], codex_dirs: list[Path]) -> list[dict]:
     """記憶引擎健康檢查：三家 mem_hook 接線、盲審 0-byte 可重跑金絲雀、NOW.md 長度閘與 decisions lint。"""
     import mem as mem_mod
@@ -1257,13 +1487,56 @@ def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], 
     import status as status_mod
 
     out: list[dict] = []
-    # 1. 三家 hook 接線檢查
+    # 1. 三家 hook 接線檢查（實際讀取設定檔，不只看常數或原始碼）
     missing_wire: list[str] = []
     if "claude-code" in agents:
         has_ss = any(ev == "SessionStart" and sc == claude_allow.MEM for ev, sc, _ in claude_allow.HOOKS)
         has_st = any(ev == "Stop" and sc == claude_allow.MEM for ev, sc, _ in claude_allow.HOOKS)
         if not (has_ss and has_st):
             missing_wire.append("Claude（claude_allow.HOOKS 缺 mem_hook.py）")
+        else:
+            c_targets = claude_dirs or [env.home / ".claude"]
+            for cdir in c_targets:
+                sp = cdir / "settings.json"
+                sdoc = None
+                if sp.is_file():
+                    try:
+                        sdoc = claude_allow.load(sp)
+                    except (OSError, ValueError):
+                        missing_wire.append(f"Claude({cdir.name}) settings.json 無法讀取")
+                        continue
+                    if isinstance(sdoc, dict) and sdoc.get("disableAllHooks") is True:
+                        missing_wire.append(f"Claude({cdir.name}) settings.json 已設 disableAllHooks=true（全部 hooks 已停用）")
+                        continue
+                fb_ok, fb_missing = _hooks_doc_has_mem_both(sdoc) if sdoc is not None else (False, ["SessionStart", "Stop"])
+                ep = sdoc.get("enabledPlugins") if isinstance(sdoc, dict) else {}
+                plug_disabled_explicitly = isinstance(ep, dict) and ep.get(sync.PLUGIN_ID) is False
+                plug_on = isinstance(ep, dict) and ep.get(sync.PLUGIN_ID) is True
+                plug_ok = False
+                plug_err: str | None = None
+                if plug_on or (not plug_disabled_explicitly and env.runner is not None):
+                    hp = _claude_active_plugin_hooks_path(env, cdir, allow_cli=(env.runner is not None))
+                    if hp is None:
+                        if plug_on:
+                            plug_err = f"Claude({cdir.name}) 已啟用薄 plugin 但找不到實際安裝的 hooks.json"
+                    else:
+                        try:
+                            hdoc = json.loads(hp.read_text("utf-8-sig", errors="replace"))
+                            p_ok, p_miss = _hooks_doc_has_mem_both(hdoc)
+                            if p_ok:
+                                plug_ok = True
+                            else:
+                                plug_err = f"Claude({cdir.name}) 薄 plugin hooks.json 缺少 {', '.join(f'{e}:mem_hook.py' for e in p_miss)}"
+                        except (OSError, ValueError):
+                            plug_err = f"Claude({cdir.name}) 薄 plugin hooks.json 無法讀取"
+                if plug_ok or fb_ok:
+                    continue
+                if plug_err:
+                    missing_wire.append(plug_err)
+                elif sdoc is None:
+                    missing_wire.append(f"Claude({cdir.name}) 缺少 settings.json 與薄 plugin 安裝檔")
+                else:
+                    missing_wire.append(f"Claude({cdir.name}) settings.json 缺少 {', '.join(f'{e}:mem_hook.py' for e in fb_missing)}")
     if "antigravity" in agents:
         gp = env.home / ".gemini" / "config" / "plugins" / "omnikit" / "hooks.json"
         if not gp.is_file() or "mem_hook.py" not in gp.read_text("utf-8", errors="replace"):
@@ -1276,6 +1549,12 @@ def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], 
             sn.is_file() and "capture_considered_from_hook" not in sn.read_text("utf-8", errors="replace")
         ):
             missing_wire.append("Codex（t3_watch/session_nudge 未掛記憶或 considered 捕捉）")
+        else:
+            x_targets = codex_dirs or [env.home / ".codex"]
+            for xdir in x_targets:
+                ok_x, why_x = _codex_toml_hooks_wired(xdir, check_trust=(env.runner is None))
+                if not ok_x:
+                    missing_wire.append(f"Codex（{why_x}）")
     out.append(row("記憶核心", "", "三家 Hook 接線", OK if not missing_wire else WARN,
                    "Claude / Codex / Antigravity 接線完整" if not missing_wire else "；".join(missing_wire)))
 
@@ -1628,16 +1907,37 @@ def _est_tokens_str(text: str) -> int:
     return max(1, ascii_n // 4 + int(non_ascii_n * 0.65))
 
 
-def _scan_skill_dir_frontmatter(sdir: Path, *, dialect: str) -> tuple[int, int, int, int]:
+def _skill_real_key(sm: Path) -> str:
+    """以實際檔案身分（st_dev/st_ino，退回 realpath）識別 SKILL.md，正確去重 Windows junction／symlink 別名。"""
+    try:
+        st = sm.stat()
+        if st.st_ino:
+            return f"ino:{st.st_dev}:{st.st_ino}"
+    except OSError:
+        pass
+    try:
+        return os.path.normcase(os.path.realpath(str(sm)))
+    except OSError:
+        return os.path.normcase(str(sm))
+
+
+def _scan_skill_dir_frontmatter(
+    sdir: Path, *, dialect: str, exclude_real: set[str] | None = None
+) -> tuple[int, int, int, int]:
     """掃描單一 skills 目錄下會被隱式載入開場的技能描述：(總 bytes, 估算 tok, OmniKit 內建數, 外部未納管數)。"""
     import yaml as _yaml
     if not sdir.is_dir():
         return 0, 0, 0, 0
+    local_seen: set[str] = set()
     total_b, total_tok, ok_cnt, ext_cnt = 0, 0, 0, 0
     for child in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
         sm = child / "SKILL.md"
         if not (child.is_dir() or sync.is_link(child)) or not sm.is_file():
             continue
+        real_key = _skill_real_key(sm)
+        if (exclude_real is not None and real_key in exclude_real) or real_key in local_seen:
+            continue
+        local_seen.add(real_key)
         try:
             raw = sm.read_bytes().decode("utf-8-sig", errors="replace")
         except OSError:
@@ -1705,6 +2005,207 @@ def _expand_claude_md_bytes(claude_md: Path) -> tuple[int, int]:
                     pass
     joined = "\n".join(chunks)
     return len(joined.encode("utf-8")), _est_tokens_str(joined)
+
+
+_THINKING_OPTION_IDS = frozenset({"thought_level", "effort", "reasoningEffort", "reasoning_effort", "variant"})
+_THINKING_MODEL_PREFIXES = ("gemini-", "claude-", "gpt-", "o1", "o3", "o4")
+_THINKING_SUFFIX_RE = re.compile(r"-(?:low|medium|high|xhigh|max|ultra)$", re.IGNORECASE)
+
+
+def _parse_agy_posix_path(raw: str) -> Path | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    s = raw.strip()
+    if os.name == "nt" and re.match(r"^/[A-Za-z]:/", s):
+        s = s[1:]
+    return Path(s)
+
+
+def _scan_gemini_skills_all(gem_dir: Path, *, seen_real: set[str] | None = None) -> tuple[int, int, int, int]:
+    """掃描 ~/.gemini 下所有生效 skills 來源（config/skills、config/skills.json、~/.gemini/skills），去重統計。"""
+    import yaml as _yaml
+
+    seen = set() if seen_real is None else seen_real
+    roots: list[tuple[Path, set[str]]] = []
+    if (gem_dir / "config" / "skills").is_dir():
+        roots.append((gem_dir / "config" / "skills", set()))
+    sj = gem_dir / "config" / "skills.json"
+    if sj.is_file():
+        try:
+            sdoc = json.loads(sj.read_text("utf-8-sig", errors="replace"))
+            if isinstance(sdoc, dict) and isinstance(sdoc.get("entries"), list):
+                for entry in sdoc["entries"]:
+                    if not isinstance(entry, dict):
+                        continue
+                    p = _parse_agy_posix_path(entry.get("path", ""))
+                    if p is not None and p.is_dir():
+                        excl = {str(x) for x in (entry.get("exclude") or []) if isinstance(x, str)}
+                        roots.append((p, excl))
+        except (OSError, ValueError):
+            pass
+    if (gem_dir / "skills").is_dir():
+        roots.append((gem_dir / "skills", set()))
+
+    total_b, total_tok, ok_cnt, ext_cnt = 0, 0, 0, 0
+    for sdir, excl in roots:
+        for child in sorted(sdir.iterdir(), key=lambda p: p.name.lower()):
+            if child.name in excl:
+                continue
+            sm = child / "SKILL.md"
+            if not (child.is_dir() or sync.is_link(child)) or not sm.is_file():
+                continue
+            key = _skill_real_key(sm)
+            if key in seen:
+                continue
+            seen.add(key)
+            try:
+                raw = sm.read_bytes().decode("utf-8-sig", errors="replace")
+            except OSError:
+                continue
+            parts = raw.split("---", 2)
+            fm = {}
+            if len(parts) >= 3:
+                try:
+                    loaded = _yaml.safe_load(parts[1])
+                    if isinstance(loaded, dict):
+                        fm = loaded
+                except _yaml.YAMLError:
+                    fm = {}
+            if fm.get("disable-model-invocation") is True:
+                continue
+            name = str(fm.get("name") or child.name).strip()
+            desc = str(fm.get("description") or "").strip()
+            entry_s = f"{name}: {desc}"
+            total_b += len(entry_s.encode("utf-8"))
+            total_tok += _est_tokens_str(entry_s)
+            if sync.is_omnikit_skill(child.name):
+                ok_cnt += 1
+            else:
+                ext_cnt += 1
+    return total_b, total_tok, ok_cnt, ext_cnt
+
+
+def _scan_gemini_enabled_mcps(gem_dir: Path) -> list[str]:
+    """讀取 ~/.gemini 實際啟用的 MCP 伺服器清單（antigravity/mcp_config.json、plugins/*/mcp_config.json、settings.json）。"""
+    enabled: set[str] = set()
+    candidates: list[Path] = [
+        gem_dir / "antigravity" / "mcp_config.json",
+        gem_dir / "settings.json",
+    ]
+    pdir = gem_dir / "config" / "plugins"
+    if pdir.is_dir():
+        for sub in sorted(pdir.iterdir(), key=lambda p: p.name.lower()):
+            if not sub.is_dir():
+                continue
+            for fn in ("mcp_config.json", "mcp.json", ".mcp.json"):
+                fp = sub / fn
+                if fp.is_file():
+                    candidates.append(fp)
+    for cfg in candidates:
+        if not cfg.is_file():
+            continue
+        try:
+            doc = json.loads(cfg.read_text("utf-8-sig", errors="replace"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(doc, dict):
+            continue
+        ms = doc.get("mcpServers")
+        if not isinstance(ms, dict):
+            continue
+        for mname, mspec in ms.items():
+            if not isinstance(mspec, dict):
+                continue
+            if mspec.get("enabled") is False or mspec.get("disabled") is True:
+                continue
+            enabled.add(str(mname))
+    return sorted(enabled)
+
+
+def _selection_has_thinking(sel: dict) -> bool:
+    model = str(sel.get("model") or "").strip()
+    if _THINKING_SUFFIX_RE.search(model):
+        return True
+    for k in _THINKING_OPTION_IDS:
+        val = sel.get(k)
+        if isinstance(val, str) and val.strip():
+            return True
+    opts = sel.get("options")
+    if isinstance(opts, list):
+        for item in opts:
+            if isinstance(item, dict) and str(item.get("id") or "") in _THINKING_OPTION_IDS:
+                val = item.get("value")
+                if isinstance(val, str) and val.strip():
+                    return True
+    elif isinstance(opts, dict):
+        for k, val in opts.items():
+            if str(k) in _THINKING_OPTION_IDS and isinstance(val, str) and val.strip():
+                return True
+    return False
+
+
+def check_t3_model_selections(t3_doc: dict) -> list[dict]:
+    """檢核 ~/.t3/userdata/settings.json 的預設／備援／專案模型選擇：指向已停用或不存在實例，或漏設思考程度，一律報 FAIL。"""
+    if not isinstance(t3_doc, dict) or not t3_doc:
+        return []
+    raw_insts = t3_doc.get("providerInstances")
+    has_registry = isinstance(raw_insts, (dict, list))
+    inst_enabled: dict[str, bool] = {}
+    driver_enabled: dict[str, list[bool]] = {}
+    if isinstance(raw_insts, dict):
+        for iid, spec in raw_insts.items():
+            if isinstance(spec, dict):
+                en = spec.get("enabled") is not False
+                inst_enabled[str(iid)] = en
+                drv = str(spec.get("driver") or "").strip()
+                if drv:
+                    driver_enabled.setdefault(drv, []).append(en)
+    elif isinstance(raw_insts, list):
+        for spec in raw_insts:
+            if isinstance(spec, dict) and spec.get("id"):
+                en = spec.get("enabled") is not False
+                inst_enabled[str(spec["id"])] = en
+                drv = str(spec.get("driver") or "").strip()
+                if drv:
+                    driver_enabled.setdefault(drv, []).append(en)
+
+    selections: list[tuple[str, dict]] = []
+    for key, val in t3_doc.items():
+        if isinstance(val, dict) and key.lower().endswith("modelselection"):
+            selections.append((key, val))
+    proj_ov = t3_doc.get("projectSettingsOverrides")
+    if isinstance(proj_ov, dict):
+        for pid, cfg in proj_ov.items():
+            if not isinstance(cfg, dict):
+                continue
+            for skey, sval in cfg.items():
+                if isinstance(sval, dict) and skey.lower().endswith("modelselection"):
+                    selections.append((f"projectSettingsOverrides[{pid}].{skey}", sval))
+
+    if not selections:
+        return []
+
+    problems: list[str] = []
+    for label, sel in selections:
+        explicit_iid = str(sel.get("instanceId") or sel.get("providerInstanceId") or "").strip()
+        provider_val = str(sel.get("provider") or "").strip()
+        iid = explicit_iid or provider_val
+        model = str(sel.get("model") or "").strip()
+        if iid and has_registry:
+            if iid in inst_enabled:
+                if not inst_enabled[iid]:
+                    problems.append(f"{label} 指向已停用實例 {iid}")
+            elif not explicit_iid and provider_val in driver_enabled:
+                if not any(driver_enabled[provider_val]):
+                    problems.append(f"{label} 指向已全數停用的供應商 {provider_val}")
+            else:
+                problems.append(f"{label} 指向不存在的實例 {iid}")
+        if model and model.lower().startswith(_THINKING_MODEL_PREFIXES) and not _selection_has_thinking(sel):
+            problems.append(f"{label}（{model}）漏設思考程度")
+
+    if problems:
+        return [row("T3 健康", "T3 Code", "預設與備援模型選擇", FAIL, "；".join(problems))]
+    return [row("T3 健康", "T3 Code", "預設與備援模型選擇", OK, f"已驗 {len(selections)} 項預設／備援／專案模型，皆指向啟用實例且已設思考程度")]
 
 
 def check_startup_token_audit(
@@ -1796,7 +2297,7 @@ def check_startup_token_audit(
         )
         out.append(row("開局預算審計", "Codex", "真實開局常駐總量", OK, x_detail))
 
-    # 3. Antigravity（含 T3 實例獨立外部 config/skills 與重型 Eager MCP）真實開局總預算
+    # 3. Antigravity（含 ~/.gemini/config/skills.json、~/.gemini MCP、T3 實例獨立外部 config/skills 與重型 Eager MCP）真實開局總預算
     if "antigravity" in agents:
         gem_dir = env.home / ".gemini"
         g_ag = profiles.text(gem_dir / "AGENTS.md") if (gem_dir / "AGENTS.md").is_file() else ""
@@ -1804,7 +2305,8 @@ def check_startup_token_audit(
         g_g_rb = len((g_ag + g_pe).encode("utf-8"))
         g_g_rtok = _est_tokens_str(g_ag + g_pe)
         g_rb, g_rtok = g_g_rb + proj_ag_rb, g_g_rtok + proj_ag_rtok
-        g_sb, g_stok, g_ok_n, g_ext_n = _scan_skill_dir_frontmatter(gem_dir / "config" / "skills", dialect="antigravity")
+        seen_gem_skills: set[str] = set()
+        g_sb, g_stok, g_ok_n, g_ext_n = _scan_gemini_skills_all(gem_dir, seen_real=seen_gem_skills)
         # 補掃 T3 Antigravity 實例獨立目錄下未連結到 ~/.gemini 的外部 config/skills（取最大實例代表最差開局）
         max_inst_ext_b, max_inst_ext_tok, max_inst_ext_n = 0, 0, 0
         prov_root = t3_root / "providers" / "antigravity"
@@ -1824,21 +2326,35 @@ def check_startup_token_audit(
                         continue
                 except OSError:
                     pass
-                ib, itok, _iok, iext = _scan_skill_dir_frontmatter(cand_sk, dialect="antigravity")
+                ib, itok, _iok, iext = _scan_skill_dir_frontmatter(
+                    cand_sk, dialect="antigravity", exclude_real=seen_gem_skills
+                )
                 if itok > max_inst_ext_tok:
                     max_inst_ext_b, max_inst_ext_tok, max_inst_ext_n = ib, itok, iext
-        heavy_tok = sum(t for _, t in enabled_heavy_mcps)
+        gem_mcps = _scan_gemini_enabled_mcps(gem_dir)
+        all_ag_mcps = sorted(set(enabled_t3_mcp_names) | set(gem_mcps))
+        ag_heavy_mcps = list(enabled_heavy_mcps)
+        seen_heavy = {n for n, _ in ag_heavy_mcps}
+        for gm in gem_mcps:
+            if gm in HEAVY_EAGER_MCPS and gm not in seen_heavy:
+                ag_heavy_mcps.append((gm, HEAVY_EAGER_MCPS[gm]))
+                seen_heavy.add(gm)
+        heavy_tok = sum(t for _, t in ag_heavy_mcps)
         ag_total = g_rtok + g_stok + max_inst_ext_tok + heavy_tok
         heavy_note = (
-            f"；警告：啟用重型 Eager MCP（{'、'.join(f'{n} ~{t:,} tok' for n, t in enabled_heavy_mcps)}），建議於 T3 停用改按需載入"
-            if enabled_heavy_mcps else f"；T3 啟用 MCP {len(enabled_t3_mcp_names)} 個"
+            f"；警告：啟用重型 Eager MCP（{'、'.join(f'{n} ~{t:,} tok' for n, t in ag_heavy_mcps)}），建議於 T3 停用改按需載入"
+            if ag_heavy_mcps else f"；啟用 MCP {len(all_ag_mcps)} 個（T3 {len(enabled_t3_mcp_names)}、Gemini {len(gem_mcps)}）"
         )
         ag_detail = (
             f"估算 ~{ag_total:,} tok（規則 {g_rb:,} B / ~{g_rtok:,} tok［全域 {g_g_rtok:,}＋專案 {proj_ag_rtok:,}］；"
             f"開場 Skills {g_ok_n + g_ext_n + max_inst_ext_n} 個［內建 {g_ok_n}、外部 {g_ext_n + max_inst_ext_n}］"
             f"{g_sb + max_inst_ext_b:,} B / ~{g_stok + max_inst_ext_tok:,} tok{heavy_note}）"
         )
-        out.append(row("開局預算審計", "Antigravity", "真實開局常駐總量", WARN if enabled_heavy_mcps else OK, ag_detail))
+        out.append(row("開局預算審計", "Antigravity", "真實開局常駐總量", WARN if ag_heavy_mcps else OK, ag_detail))
+
+    # 3.5 T3 預設／備援／專案覆寫模型選擇健康檢查（指向停用實例或漏思考程度一律 FAIL）
+    if t3_doc:
+        out.extend(check_t3_model_selections(t3_doc))
 
     # 4. 殭屍／孤兒帳號殘留與廢棄 .claude/worktrees 磁碟膨脹檢查
     bloat_notes: list[str] = []
