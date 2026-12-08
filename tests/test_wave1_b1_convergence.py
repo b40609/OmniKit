@@ -954,3 +954,48 @@ def test_manual_skills_caller_paths_consistent_with_dmi():
             if pat in txt:
                 hits.append(f"{p.relative_to(ROOT)}:{pat}")
     assert hits == [], f"純手動技能仍殘留舊自然語言觸發語：{hits}"
+
+
+def test_review_breaker_final_round_auto_merge_exit_and_baseline_exemptions():
+    """驗證 2026-12-08 規則去摩擦：R3 末輪全綠放行出口、安全底線可重建清理豁免與子線收尾自動閉環。"""
+    pol = dispatch.policy(ROOT / "data")
+    rcb = pol.get("review_circuit_breaker") or {}
+    assert rcb.get("max_rounds") == 3
+    fam = rcb.get("final_round_auto_merge")
+    assert isinstance(fam, str) and "直接合併" in fam and "架構／安全變更" in fam
+
+    # 驗證空字串 final_round_auto_merge 會被 dispatch.check 擋下
+    bad_pol = {**pol, "review_circuit_breaker": {**rcb, "final_round_auto_merge": "   "}}
+    errs = dispatch.check(bad_pol)
+    assert any("final_round_auto_merge" in e for e in errs)
+
+    # 驗證觸發第 4 輪斷路器時明確提示「R3 末輪全綠直接合併」與「分歧／架構安全【等你決定】」兩條出口
+    three_done = [
+        {"schema_version": 2, "origin": "field", "project": "OmniKit", "work_id": "pr-68", "role": "reviewer", "verdict": "fail", "subject_pass": False, "model_ok": True}
+        for _ in range(3)
+    ]
+    with pytest.raises(SystemExit) as ei:
+        dispatch.enforce_review_circuit_breaker(
+            pol, three_done, (), task="major-change", author_class="gemini-carbon", work_id="pr-68", project="OmniKit"
+        )
+    msg = str(ei.value)
+    assert "審查斷路器觸發" in msg
+    assert "R3 末輪修正" in msg and "直接合併" in msg
+    assert "架構／安全變更" in msg and "【等你決定】" in msg
+
+    # 驗證移除 final_round_auto_merge 時不輸出「直接合併」出口（保留舊政策行為）
+    legacy_pol = {**pol, "review_circuit_breaker": {k: v for k, v in rcb.items() if k != "final_round_auto_merge"}}
+    with pytest.raises(SystemExit) as ei_legacy:
+        dispatch.enforce_review_circuit_breaker(
+            legacy_pol, three_done, (), task="major-change", author_class="gemini-carbon", work_id="pr-68", project="OmniKit"
+        )
+    assert "審查斷路器觸發" in str(ei_legacy.value)
+    assert "直接合併" not in str(ei_legacy.value)
+
+    # 驗證安全底線豁免條文（含 --ignored 與無 --force 保護、無非空目錄矛盾）與規則版本遞增
+    baseline = (ROOT / "data" / "rules" / "baseline.md").read_text(encoding="utf-8")
+    assert "已合併進主幹" in baseline and "0-byte 空資料夾" in baseline and "未備份檔案" in baseline
+    assert "--ignored" in baseline and "--untracked-files=all" in baseline and "git worktree remove" in baseline and "--force" in baseline
+    assert "除上列豁免外之非空目錄" in baseline
+    disp_md = (ROOT / "data" / "rules" / "dispatch.md").read_text(encoding="utf-8")
+    assert "R3 末輪修正" in disp_md and "自 `settle`" in disp_md and "NOW.md" in disp_md

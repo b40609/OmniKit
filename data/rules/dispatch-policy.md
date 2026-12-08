@@ -10,7 +10,7 @@
 3. 每個委派子任務的說明都要寫明最長時間或回合上限（見 `runaway_guard`），超過由主控 `task_cancel`。照 `channels` 選管道；派給 Antigravity 的模型時，管道照你的偏好 `visibility`（個人層 `dispatch.md` 的 `visibility`，沒寫用這裡的 `visibility.default`）；開子對話或派子代理時，在任務說明寫明級別與思考程度。派給 Antigravity 的模型時，任務說明還要照 `antigravity_turns.brief` 寫明交付檔與完成標記，驗收照 `antigravity_turns.verify`。
    - 唯讀審查與驗收（`second_opinion`、`verify`、`readonly`）的任務說明加一行：跑任何指令前後用 fs_guard 比對（`uv run engine/scripts/fs_guard.py run --watch <根目錄…> --allow <交付檔的絕對路徑> -- <指令>`，根目錄含被 .gitignore 的資料夾與專案宣告的家目錄路徑；`--allow` 不含萬用字元時是字面路徑，寫絕對路徑或相對於根目錄的路徑，不會放行子資料夾裡的同名檔），允許清單外有變動就停下回報，不能宣稱沒改檔。
 4. 重大架構盲審（`architecture`）與工具評測子對話，嚴格遵守 `blind_review` 協定並**隔離跨對話記憶注入**。
-5. 子任務結果收回、驗收完、要 settle 之前，記一行委派紀錄（`run.py log`）；一次委派一行，重跑與升級記在同一行。
+5. 子任務結果收回、驗收完、要 settle 之前，記一行委派紀錄（`run.py log`）；一次委派一行，重跑與升級記在同一行。獨立審查／調研子線若已獲授權寫入狀態倉且產出完成態報告落盤（非 FAIL／卡住／【等你決定】），可自動同步結論回對應專案 `NOW.md` 並自 `settle`（主控仍須驗收並補記 `run.py log`）；凡標示「【agent 可直接做】」且零風險的項目應直接收尾或接續委派推進。
 6. 驗收不過照 `escalation` 升級，升級也要記。
 7. 專案規則對模型分工或驗收另有規定時，照專案規則。
 
@@ -305,6 +305,8 @@ channels:
       {id: "serviceTier", value: "default"}；實際可用的值以 orchestrator_capabilities 查到的為準（2026-11-25 實查 7 個 Antigravity 實例皆列出 Neon、Hydrogen、Carbon）。
     settle: >-
       t3_thread_organize 帶 action settle 與 threadId，再用 t3_thread_read 回讀確認 settled 是 true（2026-11-18 實測）。
+      獨立開出的審查／調研子線產出報告落盤後，自動將結論同步回對應專案 NOW.md 並自 settle（不留在側邊欄製造噪音），
+      且凡標示「【agent 可直接做】」且零風險的項目應直接順手收掉或接續委派推進。
       跨對話 settle 前必讀目標最後回覆，嚴禁封存標有【等你決定】／【進行中】／【卡住】或綁定未來排程之對話（除非使用者明確點名清除）；
       若子任務因失敗／中斷／卡住遭 T3 自動封存，父對話必須把未完項落盤專案 NOW.md 或立即補派；常駐主線應釘選（pin）並在 T3 關閉 sidebarAutoSettleOnMerge 防 PR 合併誤封存。
 
@@ -448,12 +450,18 @@ runaway_guard:
   enforce: 超過上限還在跑的，由主控 task_cancel（只有 t3_cli 時請使用者在 T3 停止），回報寫明做到哪、為什麼超時
   measure: 委派紀錄的 duration_sec 超過任務說明上限的筆數，就是失控子任務次數
 
-# 跨家審查 3 輪硬斷路器與精簡審查模板（2026-12-02 定案：PR #29 R9、PR #30 R6、PR #31 R15 觸發改判條件）：
-# 同一工作包（work_id）實質審查（排除撞額度或 skipped 未產出結論者）硬上限 3 輪；第 4 次派發審查直接由 dispatch.py brief 硬攔截停機，
-# 交由使用者拍板（僅在使用者明確特批時傳入 --force-review "<理由>" 放行）。
+# 跨家審查 3 輪硬斷路器與精簡審查模板（2026-12-02 定案，2026-12-08 補全綠自動放行出口）：
+# 同一工作包（work_id）實質審查（排除撞額度或 skipped 未產出結論者）硬上限 3 輪；第 4 次派發審查直接由 dispatch.py brief 硬攔截。
+# 出口分流：
+#   - 停機交使用者拍板：雙方分歧、修不過、或涉及架構／安全變更（僅使用者明確特批時傳 --force-review "<理由>" 放行第 4 輪）。
+#   - R3 末輪修正全綠直接合併：R3 審查後的末輪修正已通過原審查者所有失敗重現腳本＋全倉單元測試＋CI 全綠，且無架構／安全變更時，
+#     依個人規則（如 merge 也直接做）直接合併並於完工回執註記，不再停機問合併、不加審第 4 輪。
 review_circuit_breaker:
   max_rounds: 3
   prompt_rule: 只列出你會因此阻擋合併的真實缺陷，每項必附 file:line、錯誤原因與可執行的失敗重現證明
+  final_round_auto_merge: >-
+    R3 末輪修正已通過原審查者所有失敗重現腳本＋全倉測試＋CI 全綠，且無架構／安全變更 → 依個人合併規則直接合併並於回執註記（免加審第 4 輪）；
+    若仍有雙方分歧、修不過或涉架構／安全變更，才停機以【等你決定】交使用者拍板
 
 # Sonnet 低優先退路品質保護（2026-11-27 拍板結案保留，原 16 筆 medium 一次通過率 75.0% 未達退回門檻）。
 trials:
