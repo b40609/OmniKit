@@ -437,7 +437,7 @@ def main(argv: list[str] | None = None, *, cwd: str | Path | None = None, env: d
         print(json.dumps(obj, ensure_ascii=False) if as_json or not text else text, file=stream)
 
     if args.cmd == "doctor":
-        res = roundtrip(state, env=dict(e))
+        res = roundtrip(state, env=dict(e), home=home)
         emit(res, res["line"])
         return 0 if res["ok"] else 1
     if args.cmd == "reindex" and args.all:

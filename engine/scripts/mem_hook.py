@@ -204,16 +204,19 @@ def _is_stop_event(raw: str, args: list[str]) -> bool:
     return event_of(raw, args) in ("Stop", "SubagentStop")
 
 
-def dispatch(raw: str, args: list[str]) -> str:
+def dispatch(raw: str, args: list[str], *, env: dict[str, str] | None = None, state_dir: Path | None = None,
+             home: Path | None = None) -> str:
+    """依事件分派。env／state_dir／home 不給就用真實環境（正式入口 main 就是這樣）；測試一律要帶暫存的那一組。"""
+    where: dict[str, Any] = {"env": env, "state_dir": state_dir, "home": home}
     ev = event_of(raw, args)
     if ev in ("Stop", "SubagentStop"):
-        return handle_stop(raw)
+        return handle_stop(raw, **where)
     if ev == "PreCompact":
-        handle_stop(raw, compacted=True)
+        handle_stop(raw, compacted=True, **where)
         return ""
     if ev == "PostCompact":
-        return handle_post_compact(raw)
-    return handle_start(raw)
+        return handle_post_compact(raw, **where)
+    return handle_start(raw, **where)
 
 
 def main(argv: list[str] | None = None) -> int:

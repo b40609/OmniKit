@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import io
 import json
 import os
@@ -29,6 +30,10 @@ import omnikit_mem
 import sync
 import t3_watch
 
+# 真實的家目錄與狀態目錄：在任何 fixture 改環境變數之前先記下來，只拿來「讀」，確認測試沒有寫進去
+REAL_HOME = Path.home()
+REAL_STATE = Path(os.environ.get("OMNIKIT_STATE_DIR") or (REAL_HOME / ".omnikit"))
+
 LINE_RE = re.compile(r"^\d+\. (\S+)｜(\d{4}-\d{2}-\d{2})｜(決策|踩坑|摘要|對話|交接|報告|規格)(@\S+?)?(［已取代[^］]*］)?(〔未驗證，用前先查〕)?｜.+$")
 
 
@@ -39,6 +44,38 @@ def _isolate_sys_temp_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     fake_temp.mkdir(exist_ok=True)
     roots = [mem_gate._norm_raw(fake_temp), mem_gate._norm_real(fake_temp)]
     monkeypatch.setattr(mem_gate, "_temp_roots", lambda _env: roots)
+
+
+def _real_mem_fingerprint() -> tuple[str, tuple[str, ...]]:
+    """真實記憶目錄的指紋：專案登記檔的 SHA-256 與最上層的項目清單（只讀）。"""
+    mem_dir = REAL_STATE / "mem"
+    reg = mem_dir / "projects.json"
+    digest = hashlib.sha256(reg.read_bytes()).hexdigest() if reg.is_file() else ""
+    return digest, (tuple(sorted(p.name for p in mem_dir.iterdir())) if mem_dir.is_dir() else ())
+
+
+def _entries(root: Path) -> list[str]:
+    return sorted(p.relative_to(root).as_posix() for p in root.rglob("*")) if root.is_dir() else []
+
+
+@pytest.fixture(autouse=True)
+def _no_test_touches_the_real_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """護欄：這個檔案裡任何測試都不准寫到真實的家目錄或狀態目錄。
+
+    hook 與指令沒帶 env／state_dir／home 時會退回「環境變數與家目錄」。這裡把那兩個預設值導到 tmp_path 底下的
+    誘餌資料夾：漏帶參數的呼叫只會寫進誘餌（不會弄髒真的），而誘餌裡多出任何東西、或真實記憶目錄的指紋變了，
+    這個測試就失敗。兩道一起看：誘餌抓「漏帶參數」，指紋抓「繞過環境變數直接寫真實路徑」。
+    """
+    decoy_home, decoy_state = tmp_path / "decoy-home", tmp_path / "decoy-state"
+    decoy_home.mkdir()
+    for key in ("HOME", "USERPROFILE"):
+        monkeypatch.setenv(key, str(decoy_home))
+    monkeypatch.setenv("OMNIKIT_STATE_DIR", str(decoy_state))
+    before = _real_mem_fingerprint()
+    yield
+    leaked = [f"decoy-state/{x}" for x in _entries(decoy_state)] + [f"decoy-home/{x}" for x in _entries(decoy_home)]
+    assert not leaked, f"有呼叫沒帶 env／state_dir／home，退回了預設的家目錄或狀態目錄（已導到誘餌）：{leaked[:8]}"
+    assert _real_mem_fingerprint() == before, f"測試期間真實的 {REAL_STATE / 'mem'} 被改動了（projects.json 或項目清單不同）"
 
 
 def _env(tmp_path: Path, project_id: str = "DemoProj", domain: str = "personal", decide: bool = True):
@@ -593,7 +630,23 @@ def test_compaction_hooks_keep_raw_text_and_store_compact_summary(tmp_path: Path
     base = {"cwd": str(proj_root), "session_id": "sess-k", "transcript_path": str(tfile)}
 
     # 壓縮前：原文先索引完、記一次壓縮；不輸出、不擋壓縮
-    assert mem_hook.dispatch(json.dumps({**base, "hook_event_name": "PreCompact", "trigger": "auto"}), []) is not None
+    # 先經分派入口走一次：帶另一組暫存的狀態目錄與家目錄（不帶就會退回真實環境，護欄會擋），
+    # 確認 PreCompact 真的被分派到壓縮前流程、不輸出；其餘三種事件也都把這組參數往下傳
+    home2, state2, proj2, _ = _env(tmp_path / "via-dispatch", decide=False)
+    where = {"env": {}, "state_dir": state2, "home": home2}
+    via = {**base, "cwd": str(proj2)}
+    got = mem_hook.dispatch(json.dumps({**via, "hook_event_name": "PreCompact", "trigger": "auto"}), [], **where)
+    assert got is not None
+    assert got == ""
+    assert mem_notes.read_last_session(state2, "DemoProj")["compactions"] == 1
+    assert mem_hook.dispatch(json.dumps({**via, "hook_event_name": "Stop"}), [], **where) == ""
+    assert mem_notes.read_last_session(state2, "DemoProj")["key"] == "sess-k"
+    assert mem_hook.dispatch(json.dumps({**via, "hook_event_name": "PostCompact", "compact_summary": "經分派入口存的壓縮摘要"}),
+                             [], **where) == ""
+    assert [n["meta"]["source"] for n in mem_notes.list_notes(state2, "DemoProj", ("summary",))] == ["compact"]
+    started = mem_hook.dispatch(json.dumps({"hook_event_name": "SessionStart", "cwd": str(proj2), "session_id": "sess-y"}), [], **where)
+    assert "⟦omnikit-mem" in started and "-p DemoProj" in started
+    assert not mem_notes.list_notes(state, "DemoProj"), "經分派入口寫的東西只在那一組暫存目錄，沒有跑到別的狀態目錄"
     out = mem_hook.handle_stop(json.dumps({**base, "hook_event_name": "PreCompact"}), env={}, state_dir=state, home=home,
                                compacted=True)
     assert out == ""
