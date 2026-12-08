@@ -32,6 +32,12 @@ DRIVER_FAMILY = {"claudeAgent": "claude-code", "codex": "codex", "antigravity": 
 DRIVER_LABEL = {"claudeAgent": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
 MIXED_MODE_SUFFIX = ":（混合）"   # autoscan_history.session_mode：同一場中途換過權限模式
 AUTONOMY_LABEL = {"hands-off": "大多放手（hands-off）", "balanced": "專案內直接做（balanced）", "cautious": "每步先問（cautious）"}
+# 認得的權限模式（白名單）：不在這裡的一律不歸類、不進已知分母，免得把沒看過的嚴格模式當成較寬的一類
+CLAUDE_MODES = {"bypassPermissions": "hands-off", "dontAsk": "hands-off", "acceptEdits": "balanced", "auto": "balanced",
+                "default": "cautious", "plan": "cautious"}
+CODEX_APPROVALS = frozenset({"untrusted", "on-failure", "on-request", "never"})
+CODEX_SANDBOXES = frozenset({"read-only", "workspace-write", "danger-full-access"})
+_CLAUDE_MODES_LOWER = {k.lower(): v for k, v in CLAUDE_MODES.items()}
 FRONTEND_EXTS = (".css", ".scss", ".sass", ".less", ".styl", ".html", ".htm", ".vue", ".jsx", ".tsx", ".svelte", ".astro")
 PLACEHOLDER_PROJECTS = {"（未知）", "（T3 暫存）", "（家目錄）"}
 
@@ -45,21 +51,22 @@ def pct(a, b) -> str:
 
 
 def mode_bucket(label: str) -> str | None:
-    """「provider:模式」→ 自主程度三類；未知回 None。對應 omnikit-setup 第 4 題的 autonomy。"""
+    """「provider:模式」→ 自主程度三類；未知回 None。對應 omnikit-setup 第 4 題的 autonomy。
+    Codex 的模式是「approval/sandbox」：兩段都要在白名單裡才歸類；缺欄（?）或不認得的值（例如 granular、
+    日後新增的模式）回 None，不猜成任何一類。"""
     prov, _, mode = label.partition(":")
     mode = mode.lower()
     if not mode or mode.startswith("（"):
         return None
     if prov == "claude-code":
-        return {"bypasspermissions": "hands-off", "dontask": "hands-off", "acceptedits": "balanced", "auto": "balanced",
-                "default": "cautious", "plan": "cautious"}.get(mode)
+        return _CLAUDE_MODES_LOWER.get(mode)
     if prov == "codex":
         approval, _, sandbox = mode.partition("/")
+        if approval not in CODEX_APPROVALS or sandbox not in CODEX_SANDBOXES:
+            return None
         if sandbox == "read-only" or approval == "untrusted":
             return "cautious"
-        if sandbox == "danger-full-access":
-            return "hands-off"
-        return "balanced"
+        return "hands-off" if sandbox == "danger-full-access" else "balanced"
     return None
 
 

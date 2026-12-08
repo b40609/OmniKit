@@ -29,7 +29,10 @@
   homes.discover 讀 OmniKit／T3 設定、privacy_rules 讀公開規則與私有清單，也拿 guarded_reader 當 reader。
 - 輸出只有計數與名稱；寫出前來源資料的字串（含「鍵是資料」的字典的鍵，見 DATA_KEYED）都過 privacy_rules.redactor()：
   金鑰樣式、信箱、路徑裡的使用者名稱、公開規則與私有清單命中的片段換成 <已遮蔽>，另外遮目前登入的使用者名稱。
-  固定欄名、程式自己寫的文字與機器比對值（指紋、家族、driver）不去敏，結構不會被改壞。
+  固定欄名、程式自己寫的文字與機器比對值（指紋、家族、driver）不去敏，結構不會被改壞；程式自己產生的固定列舉
+  （語言碼、權限模式、內建實例名等，見 KEEP_VALUES／DATA_KEYED）在該出現的位置完全相同才原樣保留。
+  不同的鍵去敏後撞成同一個時計數加總，不會互相覆蓋。
+- 外部 JSON（各家設定、快取、--t3-tasks、上次的統計）每個欄位都先檢查型別；格式不對的部分當作沒有，不中止掃描或比對。
 - T3 實例 id 是使用者自取的別名，統計與報告只放代號（instance_code：內建三個預設實例照原名，其他 inst-雜湊前 8 碼）。
 - 對輸出檔以外的地方零寫入（含不寫 __pycache__）；只在需要時建立輸出檔的上層資料夾。
 """
@@ -109,12 +112,14 @@ def read_text(path, max_bytes=4 * 1024 * 1024):
 
 
 def read_json(path):
+    """外部 JSON：讀不到或格式不對回 None。極深的巢狀會讓 json 丟 RecursionError（不是 ValueError），一樣當格式不對。
+    回傳的內容型別不保證，呼叫端每個欄位都要先檢查型別再用。"""
     t = read_text(path)
     if t is None:
         return None
     try:
         return json.loads(t)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
 
 
@@ -124,7 +129,7 @@ def read_toml(path):
         return None
     try:
         return tomllib.loads(t)
-    except (tomllib.TOMLDecodeError, ValueError):
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError):
         return None
 
 
@@ -182,7 +187,9 @@ def config_dirs(home: Path, environ: dict):
     """三家 CLI 的設定目錄（預設＋homes.discover 的明確清單），只回存在的。Antigravity 回 (資料夾, 是否 T3 實例)。"""
     try:
         found = homes.discover(home, environ, reader=guarded_reader)
-    except OSError:
+    except (OSError, ValueError, TypeError, AttributeError, KeyError, IndexError, RecursionError):
+        # homes 讀的 OmniKit 設定與 T3 設定是外部 JSON：欄位型別不對（例如 driver 是陣列）或巢狀太深時，
+        # 只少列明確宣告的額外目錄，預設目錄照算；scan 與開場 check 都不能因此中止
         found = []
     out = {"claude-code": [], "codex": [], "antigravity": []}
     for agent, d in (("claude-code", home / ".claude"), ("codex", home / ".codex")):
@@ -240,7 +247,8 @@ def parse_t3_settings(doc):
 
 
 def load_t3_tasks(path):
-    """--t3-tasks：T3 MCP list_scheduled_tasks 的回應，或自備的 [{enabled, modelSelection:{instanceId, model}}]。"""
+    """--t3-tasks：T3 MCP list_scheduled_tasks 的回應，或自備的 [{enabled, modelSelection:{instanceId, model}}]。
+    外部檔案：實例與模型只收非空字串（比照 parse_t3_settings），其他型別當作沒寫。"""
     doc = read_json(path) if path else None
     if doc is None:
         return None
@@ -253,11 +261,13 @@ def load_t3_tasks(path):
         if isinstance(t.get("model_selection_json"), str):
             try:
                 ms = json.loads(t["model_selection_json"])
-            except ValueError:
+            except (ValueError, RecursionError):
                 ms = None
+        ms = ms if isinstance(ms, dict) else {}
+        iid, model = ms.get("instanceId"), ms.get("model")
         out.append({"enabled": t.get("enabled") is not False,
-                    "instance": ms.get("instanceId") if isinstance(ms, dict) else None,
-                    "model": ms.get("model") if isinstance(ms, dict) else None})
+                    "instance": iid if isinstance(iid, str) and iid else None,
+                    "model": model if isinstance(model, str) else None})
     return out
 
 
@@ -293,13 +303,17 @@ def claude_catalog(d: Path):
         files = []
     if not files:
         return None, None
-    newest = max(files, key=lambda p: p.stat().st_mtime)
+    try:
+        newest = max(files, key=lambda p: p.stat().st_mtime)
+    except OSError:  # 列出之後被刪掉
+        return None, None
     doc = read_json(newest)
     catalog = doc.get("catalog") if isinstance(doc, dict) else None
     if not isinstance(catalog, dict):
         return None, None
     cfg = catalog.get("config") if isinstance(catalog.get("config"), dict) else {}
-    ids = [m.get("id") for m in cfg.get("models") or [] if isinstance(m, dict) and isinstance(m.get("id"), str)]
+    models = cfg.get("models") if isinstance(cfg.get("models"), list) else []  # 內部快取沒有公開格式：不是陣列就當沒有
+    ids = [m.get("id") for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)]
     st = catalog.get("state") if isinstance(catalog.get("state"), dict) else {}
     return ids or None, st.get("model") if isinstance(st.get("model"), str) else None
 
@@ -675,57 +689,193 @@ def collect_rules(home: Path, dirs: dict):
 
 # 去敏只管來源資料（字串值，與「鍵是資料」的字典的鍵）；程式自己定的欄名、固定文字與機器比對值原樣保留，
 # 免得使用者名稱剛好跟欄名同字（例如 history）時把結構改壞。路徑不含 list 索引，"*" 配任一段。
+#
+# 程式自己產生的固定列舉（家族、driver、T3 內建實例名、語言碼、已知權限模式與佔位符、shell 名、常見副檔名、
+# 已知工具名、OmniKit 自己的 skill 名、路由表上的模型名）在它該出現的位置「整個字串完全相同」才原樣保留：
+# 這些是公開的固定名稱，不是使用者資料。登入名去敏是不分大小寫的子字串替換，登入名剛好是 codex、ant、han、ted、
+# read、dan、don、ash、tsx、kit 這類常見字時，不保留它們就會把統計與建議改壞（甚至把每步先問改成放寬）。
+# 不在白名單的字串照常去敏；同一個字串出現在別的位置（例如專案名剛好叫 codex）也照常去敏。
 _W = ("history", "windows", "*")
-ENUM_VALUES = frozenset({*PRIMARY_DRIVERS, *PRIMARY_DRIVERS.values(), "t3", "missing", "disabled"})
-# 鍵是資料的字典 → 鍵的處理方式：free＝整個鍵去敏；enum＝固定列舉（家族、driver）原樣、其他去敏；
-# label＝「前綴:其餘」，前綴是固定列舉就保留，只遮後面（實例代號也保留）
-DATA_KEYED = {("t3", "by_driver"): "enum", ("models", "sources"): "label",
-              _W + ("by_provider",): "enum", _W + ("automated_sessions_excluded",): "enum",
-              _W + ("permission_modes",): "label",
-              **{_W + tail: "free" for tail in (("projects",), ("languages", "sessions"), ("languages", "share"),
-                                                ("edited_file_types", "edits"), ("edited_file_types", "sessions"),
-                                                ("tools",), ("skills",), ("slash_commands",), ("models_used_sessions",))}}
-# 程式自己寫的固定文字與機器比對值：不去敏
+PROVIDERS = frozenset(PRIMARY_DRIVERS.values())
+DRIVERS = frozenset(PRIMARY_DRIVERS)
+MODE_PLACEHOLDERS = frozenset({hist.MIXED_MODE, hist.UNKNOWN_MODE})
+CLAUDE_MODE_NAMES = frozenset(autoscan_report.CLAUDE_MODES)
+# granular 是本機 Codex 紀錄裡實際出現的 approval 名稱（自主程度不歸類，見 autoscan_report.mode_bucket）；
+# custom 與 ? 是 autoscan_history._codex_mode 自己的佔位
+CODEX_APPROVAL_NAMES = autoscan_report.CODEX_APPROVALS | {"granular", "custom", "?"}
+CODEX_SANDBOX_NAMES = autoscan_report.CODEX_SANDBOXES | {"?"}
+OS_NAMES = frozenset({"Windows", "Linux", "Darwin"})
+ARCH_NAMES = frozenset({"AMD64", "x86_64", "ARM64", "arm64", "aarch64", "x86", "i386", "i686"})
+LOCALE_RE = re.compile(r"[A-Za-z]{2,3}(?:[-_][A-Za-z0-9]{2,8}){0,3}")
+RULE_FILE_NAMES = frozenset({"CLAUDE.md", "AGENTS.md", "AGENTS.override.md", "GEMINI.md", "config/AGENTS.md",
+                             "config/GEMINI.md"})
+COMMON_EXTS = frozenset({".md", ".py", ".json", ".jsonc", ".jsonl", ".txt", ".ts", ".mts", ".cts", ".js", ".mjs", ".cjs",
+                         ".yml", ".yaml", ".toml", ".ini", ".cfg", ".sh", ".ps1", ".bat", ".cmd", ".rs", ".go", ".java",
+                         ".kt", ".c", ".h", ".cpp", ".hpp", ".cs", ".rb", ".php", ".swift", ".sql", ".csv", ".xml", ".svg",
+                         ".lock", ".ipynb", ".lua", ".dart"})
+KNOWN_EXTS = hist.FRONTEND_EXTS | COMMON_EXTS | {hist.NO_EXT, hist.OTHER_EXT}
+KNOWN_TOOLS = frozenset({*hist.CLAUDE_WRITE_TOOLS, *hist.AGY_WRITE_TOOLS,
+                         "Read", "Bash", "PowerShell", "Grep", "Glob", "Skill", "Task", "Agent", "WebFetch", "WebSearch",
+                         "TodoWrite", "ToolSearch", "shell", "apply_patch", "update_plan", "web_search", "view_image",
+                         "image_generation", "read_file", "view_file", "run_command", "grep_search", "search_web"})
+
+
+def _public_names(sub, pattern):
+    """這個 repo 公開的名稱（engine/skills 的資料夾名、data/rules 的檔名）：只列目錄，不開檔。"""
+    try:
+        return frozenset(p.name for p in (ROOT / sub).glob(pattern))
+    except OSError:
+        return frozenset()
+
+
+PUBLIC_SKILLS = frozenset(sid for sid, _ in autoscan_report.CORE_SKILLS) | _public_names("engine/skills", "*/")
+RULE_NAMES = RULE_FILE_NAMES | _public_names("data/rules", "*.md")
+
+
+def _in(vocab):
+    def keep(v, pub):
+        return v in vocab
+    return keep
+
+
+def _is_code(v, pub=None) -> bool:
+    """實例代號：T3 內建的三個預設實例名，或 inst- 加雜湊。"""
+    return v in IMPLICIT_T3_INSTANCES or bool(INSTANCE_CODE_RE.fullmatch(v))
+
+
+def _is_public_model(v, pub) -> bool:
+    """路由表（repo 裡公開的分派政策）上的模型名，去掉思考檔位後完全相同才算。"""
+    return norm_model(v) in pub
+
+
+def _is_locale(v, pub) -> bool:
+    return bool(LOCALE_RE.fullmatch(v))
+
+
+# 值是固定列舉、實例代號或公開名稱時原樣保留的欄位（list 的每一項同一個路徑）
+KEEP_VALUES = {
+    ("accounts", "families"): _in(PROVIDERS), ("accounts", "families_t3_enabled"): _in(PROVIDERS),
+    ("accounts", "families_cli_config"): _in(PROVIDERS), ("rules", "max_agent"): _in(PROVIDERS),
+    ("t3", "instances", "driver"): _in(DRIVERS), ("issues", "problem"): _in({"missing", "disabled"}),
+    ("t3", "instances", "id"): _is_code, ("t3", "selections", "instance"): _is_code, ("issues", "instance"): _is_code,
+    ("system", "shells"): _in(SHELLS), ("system", "os", "system"): _in(OS_NAMES), ("system", "os", "arch"): _in(ARCH_NAMES),
+    ("system", "locale"): _is_locale,
+    ("rules", "agents", "*", "config_dirs", "files", "name"): _in(RULE_NAMES),
+    ("agents", "codex", "config_dirs", "approval_policy"): _in(CODEX_APPROVAL_NAMES),
+    ("agents", "codex", "config_dirs", "sandbox_mode"): _in(CODEX_SANDBOX_NAMES),
+    **{p: _is_public_model for p in (("models", "available"), ("models", "routing_known"), ("models", "unknown_to_routing"),
+                                     ("t3", "selections", "model"), ("issues", "model"),
+                                     ("agents", "*", "config_dirs", "default_model"))},
+}
+
+
+def _key_keep(pred):
+    def key(k, redact, pub):
+        return k if pred(k, pub) else redact(k)
+    return key
+
+
+def _source_key(k, redact, pub):
+    """models.sources 的鍵：「t3:實例代號」或「家族:第幾個設定目錄」。"""
+    head, sep, rest = k.partition(":")
+    if sep and ((head == "t3" and _is_code(rest)) or (head in PROVIDERS and rest.isascii() and rest.isdigit())):
+        return k
+    if sep and head in PROVIDERS | {"t3"}:
+        return head + sep + redact(rest)
+    return redact(k)
+
+
+def _mode_key(k, redact, pub):
+    """permission_modes 的鍵：「家族:模式」；Codex 的模式是「approval/sandbox」，兩段各自比白名單。"""
+    head, sep, rest = k.partition(":")
+    if not sep or head not in PROVIDERS:
+        return redact(k)
+    if rest in MODE_PLACEHOLDERS or (head == "claude-code" and rest in CLAUDE_MODE_NAMES):
+        return k
+    if head == "codex":
+        approval, slash, sandbox = rest.partition("/")
+        if slash:
+            return (f"{head}:{approval if approval in CODEX_APPROVAL_NAMES else redact(approval)}"
+                    f"/{sandbox if sandbox in CODEX_SANDBOX_NAMES else redact(sandbox)}")
+    return head + sep + redact(rest)
+
+
+# 鍵是資料的字典 → 鍵怎麼處理（值都是計數或比例；去敏後撞成同一個鍵的會加總，見 _merge）
+DATA_KEYED = {
+    ("t3", "by_driver"): _key_keep(_in(DRIVERS | {"unknown"})),
+    ("models", "sources"): _source_key,
+    _W + ("by_provider",): _key_keep(_in(PROVIDERS)),
+    _W + ("automated_sessions_excluded",): _key_keep(_in(PROVIDERS)),
+    _W + ("permission_modes",): _mode_key,
+    _W + ("projects",): _key_keep(_in(autoscan_report.PLACEHOLDER_PROJECTS)),
+    _W + ("languages", "sessions"): _key_keep(_in(hist.LANG_CODES)),
+    _W + ("languages", "share"): _key_keep(_in(hist.LANG_CODES)),
+    _W + ("edited_file_types", "edits"): _key_keep(_in(KNOWN_EXTS)),
+    _W + ("edited_file_types", "sessions"): _key_keep(_in(KNOWN_EXTS)),
+    _W + ("tools",): _key_keep(_in(KNOWN_TOOLS)),
+    _W + ("skills",): _key_keep(_in(PUBLIC_SKILLS)),
+    _W + ("slash_commands",): _key_keep(_in(PUBLIC_SKILLS)),
+    _W + ("models_used_sessions",): _key_keep(_is_public_model),
+}
+# 程式自己寫的固定文字與機器比對值：整個子樹不去敏（"*" 配任一段）
 FIXED_VALUES = (("schema",), ("status",), ("generated_at",), ("notice",), ("options",), ("unverified",),
                 ("elapsed_seconds",), ("fingerprint", "version"), ("fingerprint", "at"), ("fingerprint", "accounts"),
-                ("fingerprint", "default_model"), ("fingerprint", "models"), ("fingerprint", "combined"))
-# 這些欄位的值是固定列舉或實例代號（本身就是雜湊）時原樣保留；其他位置同樣的字串照常去敏（例如專案名剛好叫 codex）
-ENUM_FIELDS = frozenset({("accounts", "families"), ("accounts", "families_t3_enabled"),
-                         ("accounts", "families_cli_config"), ("t3", "instances", "driver"), ("issues", "problem"),
-                         ("rules", "max_agent")})
-CODE_FIELDS = frozenset({("t3", "instances", "id"), ("t3", "selections", "instance"), ("issues", "instance")})
+                ("fingerprint", "default_model"), ("fingerprint", "models"), ("fingerprint", "combined"),
+                ("t3", "selections", "where"), ("issues", "where"), ("scheduled_tasks",), ("system", "version_probes"),
+                ("agents", "*", "config_dirs", "source"), ("agents", "antigravity", "default_model_status"))
 
 
 def _path_match(path, pattern) -> bool:
     return len(path) == len(pattern) and all(q in ("*", p) for p, q in zip(path, pattern, strict=True))
 
 
-def _redact_key(k: str, kind: str, redact) -> str:
-    if kind == "enum" and k in ENUM_VALUES:
-        return k
-    if kind == "label":
-        head, sep, rest = k.partition(":")
-        if sep and head in ENUM_VALUES:
-            return head + sep + (rest if INSTANCE_CODE_RE.fullmatch(rest) else redact(rest))
-    return redact(k)
+def _prefix_match(path, pattern) -> bool:
+    return len(path) >= len(pattern) and _path_match(path[:len(pattern)], pattern)
 
 
-def sanitize(obj, redact, path=()):
-    if isinstance(obj, str):
-        if any(path[:len(p)] == p for p in FIXED_VALUES):
-            return obj
-        if (path in ENUM_FIELDS and obj in ENUM_VALUES) or (path in CODE_FIELDS and INSTANCE_CODE_RE.fullmatch(obj)):
-            return obj
-        return redact(obj)
-    if isinstance(obj, dict):
-        kind = next((v for p, v in DATA_KEYED.items() if _path_match(path, p)), None)
-        if kind:
-            return {(_redact_key(k, kind, redact) if isinstance(k, str) else k): sanitize(v, redact, (*path, "*"))
-                    for k, v in obj.items()}
-        return {k: sanitize(v, redact, (*path, k)) for k, v in obj.items()}
-    if isinstance(obj, (list, tuple, set)):
-        return [sanitize(v, redact, path) for v in obj]
-    return obj
+def _number(v) -> bool:
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+def _merge(a, b):
+    """兩個不同的鍵去敏後變成同一個鍵：計數與比例相加（巢狀字典逐欄相加），不讓後一筆蓋掉前一筆。"""
+    if _number(a) and _number(b):
+        s = a + b
+        return round(s, 3) if isinstance(s, float) else s
+    if isinstance(a, dict) and isinstance(b, dict):
+        out = dict(a)
+        for k, v in b.items():
+            out[k] = _merge(out[k], v) if k in out else v
+        return out
+    return a  # 型別不同（不該發生）：留先到的
+
+
+def sanitize(obj, redact, path=(), public_models=frozenset()):
+    """依位置去敏（規則見上面的表）。public_models：路由表認得的模型名（正規化後），這些名字原樣保留。"""
+    pub = frozenset(public_models)
+
+    def walk(o, p):
+        if isinstance(o, str):
+            if any(_prefix_match(p, f) for f in FIXED_VALUES):
+                return o
+            keep = next((k for pat, k in KEEP_VALUES.items() if _path_match(p, pat)), None)
+            return o if keep is not None and keep(o, pub) else redact(o)
+        if isinstance(o, dict):
+            key_fn = next((k for pat, k in DATA_KEYED.items() if _path_match(p, pat)), None)
+            if key_fn is None:
+                return {k: walk(v, (*p, k)) for k, v in o.items()}
+            out = {}
+            for k, v in o.items():
+                nk, nv = (key_fn(k, redact, pub) if isinstance(k, str) else k), walk(v, (*p, "*"))
+                out[nk] = _merge(out[nk], nv) if nk in out else nv
+            if len(out) < len(o) and all(_number(v) for v in out.values()):
+                out = dict(sorted(out.items(), key=lambda kv: -kv[1]))  # 加總後照多到少重排，跟 most_common 一致
+            return out
+        if isinstance(o, (list, tuple, set)):
+            return [walk(v, p) for v in o]
+        return o
+
+    return walk(obj, tuple(path))
 
 
 def make_redactor(home: Path, environ: dict):
@@ -765,7 +915,7 @@ def scan(home: Path, environ: dict, *, history=True, days=60, recent=30, t3_task
     out["unverified"] = UNVERIFIED
     out["elapsed_seconds"] = round(time.perf_counter() - t0, 2)
     red, info = make_redactor(home, environ)
-    out = sanitize(out, red)
+    out = sanitize(out, red, public_models=acct["models"]["routing_known"])
     out["redaction"] = info
     return out
 
@@ -862,7 +1012,12 @@ def main(argv=None, *, home: Path | None = None, environ: dict | None = None):
         if not isinstance(doc, dict) or doc.get("schema") != SCHEMA:
             print("讀不到掃描結果或格式不對", file=sys.stderr)
             return 2
-        md = autoscan_report.render(doc)
+        try:
+            md = autoscan_report.render(doc)
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError, RecursionError):
+            # 統計檔是外部輸入（可能被手改或截斷）：欄位型別不對時照實回報，不丟 traceback
+            print("掃描結果的欄位格式不對，請重新跑 scan", file=sys.stderr)
+            return 2
         if args.out:
             write_output(Path(args.out), md)
             print(f"已寫出建議配置：{args.out}")

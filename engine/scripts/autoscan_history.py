@@ -56,6 +56,8 @@ TRAD_CHARS = frozenset("這個們為會說對來時麼後檔設處開關還與�
 SIMP_CHARS = frozenset("这个们为会说对来时么后档设处开关还与从无吗让请测试机脚资写读点题实现环报装确认问页选项当过样应该发据帮给头变动进错误经东种间长号码数网线电脑统计结构类别准备执输条业务启闭记忆体检状态单双并标签预择显隐传图视键盘语简繁历纪录专帐审验证画划须层级范围旧删复制贴载换见页员边里丽产医药价买卖场热气温")
 SIMP_ONLY = SIMP_CHARS - TRAD_CHARS
 TRAD_ONLY = TRAD_CHARS - SIMP_CHARS
+LANG_CODES = frozenset({"zh-Hant", "zh-Hans", "zh", "en", "ja", "ko", "unknown"})  # lang_weights／dominant_lang 只會產生這幾個
+NO_EXT, OTHER_EXT = "（無副檔名）", "（其他）"
 
 
 @dataclass
@@ -84,9 +86,9 @@ def ext_of(path) -> str:
         return ""
     name = re.split(r"[\\/]", path.strip().strip("\"'"))[-1]
     if "." not in name.strip("."):
-        return "（無副檔名）"
+        return NO_EXT
     ext = "." + name.rsplit(".", 1)[-1].lower()
-    return ext if re.fullmatch(r"\.[a-z0-9_+\-]{1,12}", ext) else "（其他）"
+    return ext if re.fullmatch(r"\.[a-z0-9_+\-]{1,12}", ext) else OTHER_EXT
 
 
 def project_of(cwd, home: Path | None = None) -> str:

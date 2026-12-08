@@ -752,3 +752,291 @@ def test_r1_mixed_permission_modes_count_once_and_do_not_widen(tmp_path):
     doc_many, _, _ = run_scan(make_home(tmp_path / "m"), tmp_path / "m")  # 一般情況：每場剛好算一次
     w_many = doc_many["history"]["windows"]["30d"]
     assert sum(w_many["permission_modes"].values()) == w_many["sessions"]
+
+
+# ---------- R2 跨家審查回歸（2026-12-08，四項） ----------
+# 登入名去敏是不分大小寫的子字串替換。下面這些登入名各自是某個程式固定列舉的子字串：
+# codex／ant／claude（內建實例名）、han／unknown（語言碼）、ted／read／dan／don（權限模式）、ash（shell）、
+# tsx（副檔名）、kit（OmniKit skill）、sol／neon（路由表模型名）。資料本身完全不含這些字。
+R2_LOGINS = ["codex", "ant", "claude", "han", "unknown", "ted", "read", "dan", "don", "ash", "tsx", "kit", "sol", "neon"]
+R2_BASE_LOGIN = "zqxbase"
+
+
+def _fake_bin(root: Path) -> str:
+    """PATH 上放幾個空的假執行檔，讓 system.shells 有東西（--no-exec 不會真的執行）。"""
+    b = root / "bin"
+    b.mkdir(parents=True, exist_ok=True)
+    for n in ("bash", "pwsh", "cmd", "git", "uv"):
+        for name in (n + ".exe", n):
+            f = b / name
+            f.write_bytes(b"")
+            f.chmod(0o755)
+    return str(b)
+
+
+def _r2_claude(cwd, text, mode, edits=(), skill=None):
+    content = [{"type": "tool_use", "name": "Read", "input": {"file_path": "q.txt"}},
+               {"type": "tool_use", "name": "Bash", "input": {"command": "x"}}]
+    content += [{"type": "tool_use", "name": "Edit", "input": {"file_path": f"D:\\zq1\\src\\q{i}{e}"}}
+                for i, e in enumerate(edits)]
+    if skill:
+        content.append({"type": "tool_use", "name": "Skill", "input": {"skill": skill}})
+    return [{"type": "user", "cwd": cwd, "permissionMode": mode, "message": {"content": text}},
+            {"type": "assistant", "cwd": cwd, "requestedModel": "claude-opus-5-5", "message": {"content": content}}]
+
+
+def _r2_codex(cwd, approval, sandbox):
+    tc = {"model": "gpt-6.2-sol", "approval_policy": approval}
+    if sandbox:
+        tc["sandbox_policy"] = {"type": sandbox}
+    return [{"type": "session_meta", "payload": {"cwd": cwd, "originator": "codex_cli_rs"}},
+            {"type": "turn_context", "payload": tc},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "Please run the tests"}}]
+
+
+def _r2_home(home: Path) -> Path:
+    """固定列舉都會出現的假電腦；只有一個專案資料夾名含登入名（D:\\<登入名>-proj），證明去敏照常生效。"""
+    cl = home / ".claude" / "projects" / "a"
+    jl(cl / "s1.jsonl", _r2_claude("D:\\zq1", "這個設定請幫我確認一下", "default", (".tsx", ".css"), "omnikit-setup"))
+    jl(cl / "s2.jsonl", _r2_claude("D:\\zq1", "这个设置请帮我确认一下", "acceptEdits", (".vue", ".html"), "omnikit-mobile-web"))
+    jl(cl / "s3.jsonl", _r2_claude("D:\\zq2", "Please fix the build", "bypassPermissions", (".jsx", ".py"), "omnikit-verify"))
+    jl(cl / "s4.jsonl", _r2_claude("D:\\zq2", "このファイルを確認してください", "plan", (".md",), "omnikit-handoff"))
+    jl(cl / "s5.jsonl", _r2_claude("D:\\" + home.name + "-proj", "확인해 주세요", "dontAsk", (".toml",), "omnikit-mem"))
+    jl(cl / "s6.jsonl", [{"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Read", "input": {"file_path": "x"}}]}}])  # 沒有使用者文字 → 語言 unknown、模式（未知）
+    jl(cl / "s7.jsonl", _r2_claude("D:\\zq3", "mix", "default") + _r2_claude("D:\\zq3", "mix", "plan")[:1])
+    write(home / ".claude" / "settings.json", json.dumps({"model": "claude-opus-5-5"}))
+    write(home / ".claude" / "CLAUDE.md", "rules\n")
+    cx = home / ".codex"
+    for i, (a, s) in enumerate([("untrusted", "workspace-write"), ("on-request", "read-only"),
+                                ("never", "danger-full-access"), ("on-request", "workspace-write"), ("future-x", None)]):
+        jl(cx / "sessions" / "2026" / "12" / "01" / f"r{i}.jsonl", _r2_codex("D:\\zq4", a, s))
+    write(cx / "config.toml", 'model = "gpt-6.2-sol"\napproval_policy = "on-request"\nsandbox_mode = "workspace-write"\n')
+    write(cx / "AGENTS.md", "rules\n")
+    write(cx / "models_cache.json", json.dumps({"models": [{"slug": "gpt-6.2-sol"}]}))
+    jl(home / ".gemini" / "antigravity-cli" / "brain" / "c1" / ".system_generated" / "logs" / "transcript.jsonl",
+       [{"type": "USER_INPUT", "content": "<USER_REQUEST>請修這個元件</USER_REQUEST>\nworking directory: D:\\zq5"},
+        {"type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "tool_calls": [
+            {"name": "write_file", "args": {"Path": "D:\\zq5\\a.vue"}}, {"name": "run_command", "args": {}}]}])
+    write(home / ".gemini" / "GEMINI.md", "# r\n")
+    write(home / ".t3" / "userdata" / "settings.json", json.dumps({
+        "providerInstances": {"codex": {"driver": "codex", "enabled": False},
+                              "antigravity": {"driver": "antigravity", "enabled": True},
+                              "claudeAgent": {"driver": "claudeAgent", "enabled": True},
+                              "zq_inst": {"driver": "antigravity", "enabled": True}},
+        "defaultModelSelection": {"instanceId": "codex", "model": "gpt-6.2-sol"},
+        "textGenerationModelSelection": {"instanceId": "claudeAgent", "model": "claude-sonnet-5-5"}}))
+    caches = home / ".t3" / "caches"
+    write(caches / "antigravity.json", json.dumps({"models": [{"slug": "gemini-4-neon"}, {"slug": "gemini-4-carbon"}]}))
+    write(caches / "claudeAgent.json", json.dumps({"models": [{"slug": "claude-opus-5-5"}]}))
+    write(caches / "zq_inst.json", json.dumps({"models": [{"slug": "gemini-4-hydrogen"}]}))
+    return home
+
+
+def _r2_scan(tmp: Path, login: str):
+    home = _r2_home(tmp / login / login)
+    env = {"PATH": _fake_bin(tmp / login), "USERNAME": login, "USER": login}
+    out, rep = tmp / login / "scan.json", tmp / login / "report.md"
+    assert autoscan.main(["scan", "--out", str(out), "--report", str(rep), "--no-exec"], home=home, environ=env) == 0
+    return json.loads(out.read_text(encoding="utf-8")), rep.read_text(encoding="utf-8"), home, env
+
+
+def _r2_comparable(doc, md):
+    """拿掉每次都會變的（時間、耗時、紀錄檔位元組數：專案路徑含登入名，長度跟著變）與本來就該照外部字串去敏的
+    （帳號指紋含設定目錄實際路徑、硬體名、OS 版本字串）。"""
+    doc = json.loads(json.dumps(doc))
+    for k in ("generated_at", "elapsed_seconds", "redaction"):
+        doc.pop(k)
+    for k in ("seconds", "bytes"):
+        doc["history"]["read"].pop(k)
+    for k in ("at", "accounts", "combined"):
+        doc["fingerprint"].pop(k)
+    for k in ("cpu", "gpus", "disk"):
+        doc["system"].pop(k)
+    doc["system"]["os"] = {k: doc["system"]["os"][k] for k in ("system", "arch")}
+    lines = [ln for ln in md.splitlines() if not ln.startswith(("- 產生時間", "- 電腦：", "- 這次讀了"))]
+    return doc, lines
+
+
+@pytest.fixture(scope="module")
+def r2_baseline(tmp_path_factory):
+    tmp = tmp_path_factory.mktemp("r2base")
+    doc, md, _, _ = _r2_scan(tmp, R2_BASE_LOGIN)
+    return doc, md
+
+
+def test_r2_baseline_home_exercises_every_fixed_vocabulary(r2_baseline):
+    # 對照組本身要真的用到每一類固定列舉，下一個測試的「跟對照組一樣」才有意義
+    doc, md = r2_baseline
+    w = doc["history"]["windows"]["30d"]
+    assert {i["id"] for i in doc["t3"]["instances"]} >= {"codex", "antigravity", "claudeAgent"}
+    assert doc["issues"][0]["instance"] == "codex" and "t3:antigravity" in doc["models"]["sources"]
+    assert set(w["languages"]["sessions"]) >= {"zh-Hant", "zh-Hans", "ja", "ko", "en", "unknown"}
+    assert set(w["permission_modes"]) >= {"claude-code:dontAsk", "claude-code:（未知）", "claude-code:（混合）",
+                                          "codex:untrusted/workspace-write", "codex:on-request/read-only",
+                                          "codex:never/danger-full-access", "codex:future-x/?"}
+    assert {"bash", "pwsh", "cmd"} <= set(doc["system"]["shells"])
+    assert ".tsx" in w["edited_file_types"]["sessions"] and "omnikit-setup" in w["skills"]
+    assert "gpt-6.2-sol" in doc["models"]["available"] and "<已遮蔽>-proj" in w["projects"]
+    assert "Codex 實例 codex" in md and "omnikit-setup 1 次" in md and ".tsx 1 場" in md
+
+
+@pytest.mark.parametrize("login", R2_LOGINS)
+def test_r2_fixed_vocabulary_is_identical_whatever_the_login_name(tmp_path, r2_baseline, login):
+    # R2 第 1 項：同一份資料只換登入名，統計與報告要跟對照組一模一樣；含登入名的專案名照樣遮
+    doc, md, _, _ = _r2_scan(tmp_path, login)
+    base_doc, base_lines = _r2_comparable(*r2_baseline)
+    got_doc, got_lines = _r2_comparable(doc, md)
+    assert got_doc == base_doc
+    assert got_lines == base_lines
+    assert "<已遮蔽>-proj" in doc["history"]["windows"]["30d"]["projects"]
+
+
+@pytest.mark.parametrize("login,kind,mode,expect", [
+    ("ted", "codex", ("untrusted", "workspace-write"), "每步先問（cautious）"),
+    ("read", "codex", ("on-request", "read-only"), "每步先問（cautious）"),
+    ("dan", "codex", ("never", "danger-full-access"), "大多放手（hands-off）"),
+    ("don", "claude", "dontAsk", "大多放手（hands-off）"),
+])
+def test_r2_permission_mode_names_survive_login_names_and_keep_direction(tmp_path, login, kind, mode, expect):
+    # R2 第 1 項（審查重現原案）：登入名改寫權限模式後，100% 每步先問被放寬成專案內直接做
+    home = tmp_path / login
+    if kind == "codex":
+        jl(home / ".codex" / "sessions" / "2026" / "12" / "01" / "r.jsonl", _r2_codex("D:\\zq", *mode))
+        label = f"codex:{mode[0]}/{mode[1]}"
+    else:
+        jl(home / ".claude" / "projects" / "p" / "s.jsonl",
+           [{"type": "user", "cwd": "D:\\zq", "permissionMode": mode, "message": {"content": "Please run tests."}}])
+        label = f"claude-code:{mode}"
+    doc, _, _ = run_scan(home, tmp_path)
+    assert doc["history"]["windows"]["30d"]["permission_modes"] == {label: 1}
+    r = _rec(autoscan_report.build(doc), "autonomy")[0]
+    assert r["text"] == f"agent 自主程度設成{expect}" and f"100%：{label} 1" in r["basis"]
+
+
+@pytest.mark.parametrize("login", ["han", "unknown"])
+def test_r2_language_codes_survive_login_names(tmp_path, login):
+    # R2 第 1 項：zh-Hant 被 han 改成 zh-<已遮蔽>t、unknown 被遮後繞過過濾，報告建議「回覆語言設成 <已遮蔽>」
+    home = tmp_path / login
+    jl(home / ".claude" / "projects" / "p" / "a.jsonl",
+       [{"type": "user", "cwd": "D:\\zq", "message": {"content": "這個設定請幫我確認一下"}}])
+    jl(home / ".claude" / "projects" / "p" / "b.jsonl", [{"type": "assistant", "message": {"content": [
+        {"type": "tool_use", "name": "Read", "input": {"file_path": "a.py"}}]}}])
+    doc, _, md = run_scan(home, tmp_path)
+    assert doc["history"]["windows"]["30d"]["languages"]["sessions"] == {"zh-Hant": 1, "unknown": 1}
+    r = _rec(autoscan_report.build(doc), "language")[0]
+    assert r["text"] == "回覆語言設成 zh-TW（繁體中文），回覆精簡" and "<已遮蔽>" not in md
+
+
+@pytest.mark.parametrize("damage", ["catalog_models_int", "catalog_models_junk", "catalog_config_list",
+                                    "tasks_instance_list", "tasks_instance_dict", "tasks_model_list",
+                                    "tasks_selection_json_deep", "t3_settings_deep", "t3_driver_list",
+                                    "omnikit_config_deep", "claude_settings_deep", "codex_toml_deep"])
+def test_r2_malformed_external_json_never_crashes_scan_or_check(tmp_path, capsys, damage):
+    # R2 第 2 項：外部 JSON／TOML 欄位型別不對或巢狀極深時 TypeError／RecursionError 讓 scan 與開場 check 中止
+    home = tmp_path / "home"
+    write(home / ".claude" / "settings.json", json.dumps({"model": "claude-opus-5-5"}))
+    write(home / ".codex" / "config.toml", 'model = "gpt-6.2-sol"\n')
+    write(home / ".t3" / "userdata" / "settings.json", json.dumps({
+        "providerInstances": {"ag_old": {"driver": "antigravity", "enabled": False}}}))
+    base = tmp_path / "base.json"
+    assert autoscan.main(["scan", "--no-exec", "--no-history", "--out", str(base)], home=home, environ=dict(ENV)) == 0
+    deep = "[" * 100_000
+    catalog = home / ".claude" / "cache" / "model-catalog" / "a-cc.json"
+    tasks = None
+    if damage.startswith("catalog_"):
+        cfg = {"catalog_models_int": {"models": 123}, "catalog_models_junk": {"models": ["x", 5, {"id": 7}]},
+               "catalog_config_list": [1]}[damage]
+        write(catalog, json.dumps({"catalog": {"config": cfg, "state": {"model": "claude-opus-5-5"}}}))
+    elif damage.startswith("tasks_"):
+        sel = {"tasks_instance_list": {"modelSelection": {"instanceId": ["bad"], "model": "x"}},
+               "tasks_instance_dict": {"modelSelection": {"instanceId": {"a": 1}, "model": "x"}},
+               "tasks_model_list": {"modelSelection": {"instanceId": "ag_old", "model": [1]}},
+               "tasks_selection_json_deep": {"model_selection_json": deep}}[damage]
+        tasks = write(tmp_path / "tasks.json", json.dumps([{"enabled": True, **sel}]))
+    else:
+        target, text = {"t3_settings_deep": (home / ".t3" / "userdata" / "settings.json", deep),
+                        "t3_driver_list": (home / ".t3" / "userdata" / "settings.json",
+                                           json.dumps({"providerInstances": {"x": {"driver": ["a"]}}})),
+                        "omnikit_config_deep": (home / ".omnikit" / "config.json", deep),
+                        "claude_settings_deep": (home / ".claude" / "settings.json", deep),
+                        "codex_toml_deep": (home / ".codex" / "config.toml", "a = " + deep)}[damage]
+        write(target, text)
+    out = tmp_path / "scan.json"
+    args = ["scan", "--no-exec", "--no-history", "--out", str(out)] + (["--t3-tasks", str(tasks)] if tasks else [])
+    assert autoscan.main(args, home=home, environ=dict(ENV)) == 0
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    if damage == "tasks_model_list":  # 實例照報（停用），型別不對的模型名當作沒寫
+        assert [(i["instance"], i["model"]) for i in doc["issues"]] == [(autoscan.instance_code("ag_old"), None)]
+    if damage in ("tasks_instance_list", "tasks_instance_dict"):
+        assert doc["issues"] == [] and doc["scheduled_tasks"]["t3"]["with_instance"] == 0
+    capsys.readouterr()
+    assert autoscan.main(["check", "--against", str(base)], home=home, environ=dict(ENV)) == 0
+    assert capsys.readouterr().out.count("\n") <= 1  # 安靜或一行，不丟 traceback
+
+
+def test_r2_report_command_on_malformed_scan_json_fails_cleanly(tmp_path, capsys):
+    # R2 第 2 項巡檢：report --scan 讀的統計檔也是外部輸入，欄位型別不對時回 2 並說明，不丟 traceback
+    bad = write(tmp_path / "scan.json", json.dumps({"schema": autoscan.SCHEMA, "issues": [1]}))
+    assert autoscan.main(["report", "--scan", str(bad)], home=tmp_path, environ=dict(ENV)) == 2
+    assert "格式不對" in capsys.readouterr().err
+
+
+def test_r2_redacted_keys_that_collide_are_summed_not_overwritten(tmp_path):
+    # R2 第 3 項（審查重現原案）：兩個不同的專案名／driver 去敏後都變成 <已遮蔽>，後一筆蓋掉前一筆
+    home = tmp_path / "home"
+    for i in range(5):
+        jl(home / ".claude" / "projects" / "p1" / f"a{i}.jsonl",
+           [{"type": "user", "cwd": "D:\\alice@example.org", "permissionMode": "default", "message": {"content": "hi"}}])
+    jl(home / ".claude" / "projects" / "p2" / "b0.jsonl",
+       [{"type": "user", "cwd": "D:\\bob@example.org", "permissionMode": "default", "message": {"content": "hi"}}])
+    write(home / ".t3" / "userdata" / "settings.json", json.dumps({"providerInstances": {
+        "c1": {"driver": "a@example.org"}, "c2": {"driver": "a@example.org"},
+        "c3": {"driver": "b@example.org", "enabled": False}}}))
+    doc, raw, _ = run_scan(home, tmp_path)
+    w = doc["history"]["windows"]["30d"]
+    assert w["sessions"] == 6 and w["projects"] == {"<已遮蔽>": 6}
+    assert sum(w["projects"].values()) + w["projects_other_sessions"] == w["sessions"]
+    assert doc["t3"]["by_driver"] == {"<已遮蔽>": {"enabled": 2, "disabled": 1}}
+    assert doc["accounts"]["instances_total"] == 3 and "example.org" not in raw
+
+
+def test_r2_sanitize_merges_collisions_in_counts_shares_and_nested_rows():
+    # R2 第 3 項：直接驗 sanitize：計數相加、比例相加、巢狀列逐欄相加；加總後照多到少重排
+    def redact(s):
+        return "<已遮蔽>" if s.startswith("zq") else s
+
+    w = {"projects": {"zq1": 2, "keep": 4, "zq2": 3}, "languages": {"share": {"zq-a": 0.25, "zq-b": 0.5, "en": 0.25}},
+         "permission_modes": {"codex:zq1/workspace-write": 1, "codex:zq2/workspace-write": 2}}
+    doc = {"history": {"windows": {"30d": w}},
+           "t3": {"by_driver": {"zq-a": {"enabled": 1, "disabled": 0}, "zq-b": {"enabled": 0, "disabled": 2}}}}
+    got = autoscan.sanitize(doc, redact)
+    gw = got["history"]["windows"]["30d"]
+    assert list(gw["projects"].items()) == [("<已遮蔽>", 5), ("keep", 4)]
+    assert gw["languages"]["share"] == {"<已遮蔽>": 0.75, "en": 0.25}
+    assert gw["permission_modes"] == {"codex:<已遮蔽>/workspace-write": 3}
+    assert got["t3"]["by_driver"] == {"<已遮蔽>": {"enabled": 1, "disabled": 2}}
+
+
+@pytest.mark.parametrize("label,bucket", [
+    ("codex:future-strict-mode/?", None), ("codex:on-request/?", None), ("codex:?/workspace-write", None),
+    ("codex:granular/danger-full-access", None), ("codex:custom/workspace-write", None),
+    ("codex:on-request/future-sandbox", None), ("claude-code:somethingNew", None), ("antigravity:auto", None),
+    ("codex:on-request/workspace-write", "balanced"), ("codex:on-failure/workspace-write", "balanced"),
+    ("codex:never/workspace-write", "balanced"), ("codex:untrusted/workspace-write", "cautious"),
+    ("codex:on-request/read-only", "cautious"), ("codex:never/danger-full-access", "hands-off"),
+    ("claude-code:dontAsk", "hands-off"), ("claude-code:acceptEdits", "balanced"), ("claude-code:plan", "cautious"),
+])
+def test_r2_codex_modes_are_classified_only_from_a_whitelist(label, bucket):
+    # R2 第 4 項：Codex 不認得或缺欄的模式以前一律算成 balanced
+    assert autoscan_report.mode_bucket(label) == bucket
+
+
+def test_r2_unknown_codex_mode_is_not_counted_as_a_known_mode(tmp_path):
+    # R2 第 4 項（審查重現原案）：只有 approval_policy=future-strict-mode 的一場，被當成「已知權限模式 1 場、100% balanced」
+    home = tmp_path / "home"
+    jl(home / ".codex" / "sessions" / "2026" / "12" / "01" / "u.jsonl", _r2_codex("D:\\zq", "future-strict-mode", None))
+    doc, _, _ = run_scan(home, tmp_path)
+    assert doc["history"]["windows"]["30d"]["permission_modes"] == {"codex:future-strict-mode/?": 1}
+    r = _rec(autoscan_report.build(doc), "autonomy")[0]
+    assert "已知權限模式的對話 0 場，照預設" in r["basis"]
