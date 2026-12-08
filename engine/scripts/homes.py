@@ -90,11 +90,16 @@ def state_dir_for(home, environ=None):
     return home / ".omnikit"
 
 
-def from_omnikit_config(home, environ=None):
-    """讀取 ~/.omnikit/config.json 明確列出的 claude_homes 與 codex_homes。"""
+def _read_text(path):
+    return Path(path).read_text(encoding="utf-8-sig")
+
+
+def from_omnikit_config(home, environ=None, reader=None):
+    """讀取 ~/.omnikit/config.json 明確列出的 claude_homes 與 codex_homes。
+    reader：選用的讀檔函式（路徑 -> 文字，失敗丟 OSError）；自動盤點傳自己的守門讀檔，預設直接讀。"""
     cfg_path = state_dir_for(home, environ) / "config.json"
     try:
-        doc = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+        doc = json.loads((reader or _read_text)(cfg_path))
     except (OSError, ValueError):
         return []
     if not isinstance(doc, dict):
@@ -134,11 +139,11 @@ def t3_initialized(home, environ=None):
     )
 
 
-def t3_instances(home, environ=None):
-    """讀取 T3 Code 的 providerInstances，並補上預設 antigravity 實例。"""
+def t3_instances(home, environ=None, reader=None):
+    """讀取 T3 Code 的 providerInstances，並補上預設 antigravity 實例。reader 同 from_omnikit_config。"""
     userdata = t3_userdata_dir(home, environ)
     try:
-        doc = json.loads((userdata / "settings.json").read_text(encoding="utf-8-sig"))
+        doc = json.loads((reader or _read_text)(userdata / "settings.json"))
     except FileNotFoundError:
         if not t3_initialized(home, environ):
             return {}
@@ -287,7 +292,7 @@ def t3_codex_shadow_conflicts(shared, shadow):
     return sorted(conflicts)
 
 
-def t3_antigravity_profiles(home, environ=None):
+def t3_antigravity_profiles(home, environ=None, reader=None):
     """列舉 T3 的 Antigravity 實例目錄：結合 providers/antigravity/* 實體目錄與 settings.json 宣告。
     回傳 (實例 Found 串列, 錯誤訊息或 None)。若 ~/.t3 已初始化但列舉出 0 個實例則回傳錯誤不沉默。"""
     t3_root = t3_base_dir(home, environ)
@@ -295,7 +300,7 @@ def t3_antigravity_profiles(home, environ=None):
         return [], None
     prov_root = t3_root / "userdata" / "providers" / "antigravity"
     by_hash = {}
-    for iid, inst in t3_instances(home, environ).items():
+    for iid, inst in t3_instances(home, environ, reader).items():
         if isinstance(inst, dict) and inst.get("driver") == "antigravity":
             d = t3_antigravity_dir(home, iid, environ)
             by_hash[d.name.lower()] = (str(iid), d, f"T3 Code 的 {iid} 實例")
@@ -320,9 +325,9 @@ def t3_antigravity_profiles(home, environ=None):
     return out, None
 
 
-def from_t3(home, environ=None):
+def from_t3(home, environ=None, reader=None):
     out = []
-    for iid, inst in t3_instances(home, environ).items():
+    for iid, inst in t3_instances(home, environ, reader).items():
         if not isinstance(inst, dict) or inst.get("driver") not in T3_DRIVERS:
             continue
         agent = T3_DRIVERS[inst["driver"]]
@@ -331,7 +336,7 @@ def from_t3(home, environ=None):
         config = inst.get("config") if isinstance(inst.get("config"), dict) else {}
         if isinstance(config.get("homePath"), str) and config["homePath"].strip():
             out.append(Found(agent, expand_home(config["homePath"], home), f"T3 Code 的 {iid} 實例"))
-    agy_found, _ = t3_antigravity_profiles(home, environ)
+    agy_found, _ = t3_antigravity_profiles(home, environ, reader)
     out.extend(agy_found)
     return out
 
@@ -355,15 +360,16 @@ def isolated_environ(home, base=None):
     return env
 
 
-def discover(home=HOME, environ=None):
+def discover(home=HOME, environ=None, reader=None):
     """預設目錄以外、由明確清單宣告的設定目錄（絕不掃描 ~/.claude-mem 等工具目錄）。
-    沒給 environ 時才讀這個行程的環境變數，而且只在 home 是真家目錄時讀：隔離家目錄不得沿用真環境指的設定資料夾。"""
+    沒給 environ 時才讀這個行程的環境變數，而且只在 home 是真家目錄時讀：隔離家目錄不得沿用真環境指的設定資料夾。
+    reader：選用的讀檔函式，傳給讀設定檔的 launcher（自動盤點用它讓每次開檔都經過憑證檔守門）。"""
     if environ is None:
         environ = os.environ if is_real_home(home) else {}
     found =[Found(agent, expand_home(environ[var], home), f"環境變數 {var}")
              for agent, var in ENV_VARS.items() if environ.get(var, "").strip()]
     for launcher in LAUNCHERS:
-        found += launcher(home, environ)
+        found += launcher(home, environ) if reader is None else launcher(home, environ, reader=reader)
     seen = {os.path.normcase(str(canonical(home / d))) for d in DEFAULTS.values()}
     # 明確防禦：永遠排除 ~/.claude-mem 與非目錄檔案
     blocked = {os.path.normcase(str(canonical(home / ".claude-mem")))}
