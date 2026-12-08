@@ -358,7 +358,7 @@ def test_episodic_watermark_truncation_and_feedback_loop_exclusion(tmp_path: Pat
         assert mem.recall(state, "DemoProj", noise, domain="personal")["results"] == []
     assert mem.recall(state, "DemoProj", "脈衝壓測", domain="personal")["results"]
 
-    # 截斷變短 → 清舊重算不留孤兒
+    # 截斷變短 → 已收錄的舊原文一則都不刪（對話原文是保底資料，只有明確 forget 才刪）；新內容從頭收錄、另起一代編號，不蓋掉舊的
     time.sleep(0.02)
     tfile.write_text(
         json.dumps({"type": "assistant", "timestamp": "2026-12-02T06:00:00Z", "message": {"role": "assistant", "content": "截斷後的新紀錄：改用熱備援"}}) + "\n",
@@ -366,7 +366,19 @@ def test_episodic_watermark_truncation_and_feedback_loop_exclusion(tmp_path: Pat
     )
     r2 = mem.index_session_incremental(state, "DemoProj", tfile, provider="claude", session_id="s1", domain="personal")
     assert r2["ok"] and r2["added"] == 1
-    assert mem.recall(state, "DemoProj", "脈衝壓測", domain="personal")["results"] == []
+    assert [h["doc_id"] for h in mem.recall(state, "DemoProj", "脈衝壓測", domain="personal")["results"]] == ["ep:claude:s1:0:0"]
+    assert mem.recall(state, "DemoProj", "熱備援", domain="personal")["results"]
+    assert [h["doc_id"] for h in mem.recall(state, "DemoProj", "熱備援", domain="personal")["results"]] == ["ep:claude:s1:r1.0:0"]
+    # 截短後再接著寫：只收新增的那一段，沿用同一代編號，前兩則都還在
+    time.sleep(0.02)
+    with tfile.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "assistant", "timestamp": "2026-12-02T07:00:00Z",
+                             "message": {"role": "assistant", "content": "接著寫的第三則：切換演練完成"}}) + "\n")
+    r3 = mem.index_session_incremental(state, "DemoProj", tfile, provider="claude", session_id="s1", domain="personal")
+    assert r3["ok"] and r3["added"] == 1
+    third = [h["doc_id"] for h in mem.recall(state, "DemoProj", "切換演練", domain="personal")["results"] if h["kind"] == "episodic"]
+    assert len(third) == 1 and third[0].startswith("ep:claude:s1:r1.") and third[0] != "ep:claude:s1:r1.0:0"
+    assert mem.recall(state, "DemoProj", "脈衝壓測", domain="personal")["results"]
     assert mem.recall(state, "DemoProj", "熱備援", domain="personal")["results"]
 
     # Antigravity Stop 一律輸出空字串（防 continuation）

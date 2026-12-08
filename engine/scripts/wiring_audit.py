@@ -1038,7 +1038,8 @@ def audit_omnikit_repo(
                     "file": "engine/scripts/codex_hooks.py",
                     "detail": f"Codex Hook 註冊了不存在的腳本：engine/scripts/{sc_name}",
                 })
-        for req_script in ("anti_rot.py", "thread_triage.py", "harness_hooks.py", "mem_hook.py"):
+        for req_script in ("anti_rot.py", "thread_triage.py", "harness_hooks.py", "mem_hook.py", "mem_compact_hook.py",
+                           "omnikit_mem.py", "mem_search.py", "mem_notes.py"):
             if not (scripts_dir / req_script).is_file():
                 problems.append({
                     "kind": "missing_guard_script",
