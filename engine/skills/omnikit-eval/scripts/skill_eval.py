@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -285,9 +286,10 @@ def _run_has_env_error(run_obj: dict[str, Any]) -> bool:
     if run_obj.get("passed"):
         return False
     err = run_obj.get("error")
-    if isinstance(err, str) and err.strip():
-        return True
-    if err is not None and err is not False:
+    if isinstance(err, str):
+        if err.strip():
+            return True
+    elif err is not None and err is not False:
         return True
     for g in run_obj.get("graders") or []:
         if not isinstance(g, dict) or g.get("passed") is True:
@@ -416,30 +418,70 @@ def evaluate_calibration_report(
 
 # Windows 沒有官方 sandbox backend：會執行指令的工具不自動授權（不分大小寫，Bash(...) 這類範圍規則也算）
 WINDOWS_BLOCKED_TOOLS = frozenset({"bash", "powershell", "monitor"})
+# 單一權限規則的工具名：一般工具是識別字（可帶 * ? 萬用字元），MCP 工具是 mcp__ 開頭；後面可接一段括號範圍
+_TOOL_NAME_RE = re.compile(r"^(?:mcp__[A-Za-z0-9_*?-]+|[A-Za-z*?][A-Za-z0-9_*?]*)$")
 
 
-def _tool_rule_name(rule: str) -> str:
-    """權限規則的工具名：`Read(//c/x/**)` → `read`、` Bash (*) ` → `bash`。"""
-    return rule.split("(", 1)[0].strip().lower()
+def _split_tool_rules(item: str) -> list[str]:
+    """把一項 --allow-tools 拆成單一規則。claude 的工具清單收逗號或空白分隔（`claude --help` 的 --allowed-tools），
+    所以 `Read,Bash(*)`、`Read Bash` 都是兩條；括號裡的逗號與空白屬於範圍，不拆。
+    括號不成對、或 `)` 後面沒接分隔符就接了字元，丟 ValueError。"""
+    rules: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    closed = False
+    for ch in item:
+        if depth == 0 and (ch == "," or ch.isspace()):
+            if buf:
+                rules.append("".join(buf))
+                buf = []
+            closed = False
+            continue
+        if closed:
+            raise ValueError(f"--allow-tools 規則的 ) 後面要接逗號或空白：{item!r}")
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                raise ValueError(f"--allow-tools 規則的括號不成對：{item!r}")
+            closed = depth == 0
+        buf.append(ch)
+    if depth:
+        raise ValueError(f"--allow-tools 規則的括號不成對：{item!r}")
+    if buf:
+        rules.append("".join(buf))
+    return rules
 
 
-def sanitize_allow_tools(allow_tools: list[str] | None, *, windows: bool | None = None) -> list[str]:
-    """檢查要轉給 `claude plugin eval --allow-tools` 的權限規則。
+def sanitize_allow_tools(allow_tools: list[str] | str | None, *, windows: bool | None = None) -> list[str]:
+    """檢查要轉給 `claude plugin eval --allow-tools` 的權限規則，回傳拆開、過濾後的單一規則清單。
 
-    - 空字串或以 `-` 開頭的項目會被當成空參數或 claude 的旗標（例如 `--publish`），直接丟 ValueError。
+    - 每一項先照 claude 的寫法在括號外依逗號或空白拆開；誤傳單一字串當成一項，不會被拆成一個個字元。
+    - 拆不出規則、規則以 `-` 開頭（會被當成 claude 的旗標，例如 `--publish`）、工具名不是「識別字」或
+      「mcp__…」（例如 `Bash:whoami`）、括號不成對，一律丟 ValueError。
     - Windows 上濾掉 WINDOWS_BLOCKED_TOOLS，以及工具名帶萬用字元、可能比對到它們的規則（`mcp__` 開頭的除外）。"""
     win = (os.name == "nt") if windows is None else windows
+    items = [allow_tools] if isinstance(allow_tools, str) else list(allow_tools or [])
     kept: list[str] = []
-    for item in allow_tools or []:
-        rule = str(item).strip()
-        if not rule or rule.startswith("-"):
-            raise ValueError(f"--allow-tools 的項目不能是空字串或以 - 開頭（會被當成 claude plugin eval 的旗標）：{item!r}")
-        name = _tool_rule_name(rule)
-        wildcard = any(ch in name for ch in "*?[") and not name.startswith("mcp__")
-        if win and (name in WINDOWS_BLOCKED_TOOLS or wildcard):
-            print(f"skill_eval：Windows 沒有 sandbox，不自動授權 {rule!r}", file=sys.stderr)
-            continue
-        kept.append(rule)
+    for item in items:
+        if not isinstance(item, str):
+            raise TypeError(f"--allow-tools 的項目要是字串：{item!r}")
+        rules = _split_tool_rules(item)
+        if not rules:
+            raise ValueError(f"--allow-tools 的項目不能是空字串：{item!r}")
+        for rule in rules:
+            if rule.startswith("-"):
+                raise ValueError(f"--allow-tools 的規則不能以 - 開頭（會被當成 claude plugin eval 的旗標）：{item!r}")
+            raw_name = rule.split("(", 1)[0]
+            if not _TOOL_NAME_RE.match(raw_name):
+                raise ValueError(f"--allow-tools 規則要寫成「工具名」或「工具名(範圍)」：{rule!r}（來自 {item!r}）")
+            name = raw_name.lower()
+            wildcard = ("*" in name or "?" in name) and not name.startswith("mcp__")
+            if win and (name in WINDOWS_BLOCKED_TOOLS or wildcard):
+                print(f"skill_eval：Windows 沒有 sandbox，不自動授權 {rule!r}", file=sys.stderr)
+                continue
+            kept.append(rule)
     return kept
 
 
@@ -588,7 +630,7 @@ def run_calibration(
 
     try:
         allow_tools = sanitize_allow_tools(allow_tools)
-    except ValueError as exc:
+    except (TypeError, ValueError) as exc:
         return {"ok": False, "blocked_by": "invalid_allow_tools", "error": str(exc)}
 
     cases = _count_eval_cases(suite_dir, eval_dir=eval_dir)
@@ -770,6 +812,11 @@ def run_ablation(
     dry_run: bool = False,
     runner=None,
 ) -> dict[str, Any]:
+    try:
+        allow_tools = sanitize_allow_tools(allow_tools)
+    except (TypeError, ValueError) as exc:
+        return {"ok": False, "blocked_by": "invalid_allow_tools", "error": str(exc)}
+
     kept_cases: list[str] = []
     if calibration_path is not None:
         try:
@@ -796,11 +843,6 @@ def run_ablation(
 
     if not kept_cases:
         return {"ok": False, "error": f"找不到可執行考題：{target_dir / eval_dir}"}
-
-    try:
-        allow_tools = sanitize_allow_tools(allow_tools)
-    except ValueError as exc:
-        return {"ok": False, "blocked_by": "invalid_allow_tools", "error": str(exc)}
 
     # with + without 雙臂 = 2 倍 run 數
     planned_runs = len(kept_cases) * runs * 2
@@ -966,6 +1008,30 @@ def selftest() -> int:
         and sanitize_allow_tools(["Read", "Bash(*)"], windows=False) == ["Read", "Bash(*)"]
         and flag_rejected == ["--publish", "-x", "", "  "]
         and run_calibration(Path("."), allow_tools=["--publish"], dry_run=True).get("blocked_by") == "invalid_allow_tools",
+    )
+    compound = ["Read,Bash", "Read,Bash(*)", "Read(//c/fx/**),Bash(rm -rf *)", "Read Bash(*)",
+                "Read(//c/fx/**) PowerShell(*)", "mcp__srv__*,Bash", "Grep(a, b) Glob"]
+    malformed = ["Bash:whoami", "Read,--publish", "Read --publish", "Read(", "Read)", "Read(a)Bash", ",", " , "]
+    malformed_ok = []
+    for bad in malformed:
+        try:
+            sanitize_allow_tools([bad], windows=True)
+        except ValueError:
+            malformed_ok.append(bad)
+    check(
+        "--allow-tools：逗號或空白串起來的規則先在括號外拆開再逐條檢查；冒號寫法、旗標、括號不成對直接拒收；單一字串不會被拆成字元",
+        sanitize_allow_tools(compound, windows=True)
+        == ["Read", "Read", "Read(//c/fx/**)", "Read", "Read(//c/fx/**)", "mcp__srv__*", "Grep(a, b)", "Glob"]
+        and malformed_ok == malformed
+        and sanitize_allow_tools("Bash", windows=True) == []
+        and sanitize_allow_tools("Read,Grep", windows=False) == ["Read", "Grep"]
+        and run_ablation(Path("no-such-suite"), allow_uncalibrated=True, allow_tools=["-x"], dry_run=True).get("blocked_by")
+        == "invalid_allow_tools",
+    )
+    check(
+        "環境錯誤：失敗的 run 帶空字串 error 不算環境錯誤，非空字串照算",
+        not _run_has_env_error({"passed": False, "error": "", "graders": []})
+        and _run_has_env_error({"passed": False, "error": "timed out", "graders": []}),
     )
     passed_mentions_denial = {"passed": True, "error": None, "graders": [
         {"passed": True, "explanation": "judge votes: PASS PASS PASS", "evidence": "遇到權限被拒時，先確認權限再回報，不可繞過。"}]}

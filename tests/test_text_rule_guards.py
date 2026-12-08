@@ -7,6 +7,7 @@ PR #76 第 1 輪審查（R1）補的：
 - B1：skill_eval --allow-tools 在 Windows 上擋掉各種寫法的 Bash／PowerShell，拒收以 - 開頭的項目。
 - B2：校準閘只把失敗的 run 算成環境錯誤，v1 樣本裡受測者自述被權限擋下的說法都抓得到。
 - B3：規則版本要真的變大、非空、只有一行；直接比基準與工作樹的內容，不拼兩段 diff。
+- R2-B1：逗號或空白串起來的 --allow-tools 規則先在括號外拆開再逐條檢查，冒號寫法與括號不成對直接拒收。
 git 操作都在系統 TEMP 下的短目錄，並把全域／系統 git 設定導到空檔，不碰真家目錄。
 """
 from __future__ import annotations
@@ -184,9 +185,52 @@ def test_flag_like_or_empty_allow_tools_are_rejected(bad):
     assert res["ok"] is False and res["blocked_by"] == "invalid_allow_tools"
 
 
+# ---------- R2-B1：逗號／空白串起來的規則要拆開再檢查 ----------
+
+@pytest.mark.parametrize("rule, kept", [
+    ("Read,Bash", ["Read"]),
+    ("Read,Bash(*)", ["Read"]),
+    ("Read(//c/fx/**),Bash(rm -rf *)", ["Read(//c/fx/**)"]),
+    ("Read Bash(*)", ["Read"]),
+    ("Read(//c/fx/**) PowerShell(*)", ["Read(//c/fx/**)"]),
+    ("mcp__srv__*,Bash", ["mcp__srv__*"]),
+    ("mcp__srv__* Bash(*)", ["mcp__srv__*"]),
+    ("Grep(a, b) Glob", ["Grep(a, b)", "Glob"]),
+], ids=["comma", "comma-scoped", "scoped-comma-scoped", "space-scoped", "scoped-space-ps", "mcp-comma", "mcp-space",
+        "comma-inside-parens"])
+def test_compound_rules_are_split_before_windows_filter(rule, kept):
+    assert skill_eval.sanitize_allow_tools([rule], windows=True) == kept
+
+
+@pytest.mark.parametrize("bad", ["Bash:whoami", "Read,--publish", "Read --publish", "Read(", "Read)", "Read(a)Bash",
+                                 ",", " , "])
+def test_malformed_or_flag_rules_are_rejected(bad):
+    with pytest.raises(ValueError):
+        skill_eval.sanitize_allow_tools([bad], windows=True)
+    with pytest.raises(ValueError):
+        skill_eval.sanitize_allow_tools([bad], windows=False)
+
+
+def test_single_string_is_one_item_not_characters():
+    assert skill_eval.sanitize_allow_tools("Bash", windows=True) == []
+    assert skill_eval.sanitize_allow_tools("Read,Grep(//c/fx/**)", windows=False) == ["Read", "Grep(//c/fx/**)"]
+    with pytest.raises(TypeError):
+        skill_eval.sanitize_allow_tools([None], windows=True)
+
+
+def test_ablation_checks_allow_tools_before_looking_for_cases():
+    res = skill_eval.run_ablation(Path("no-such-suite"), allow_uncalibrated=True, allow_tools=["-x"], dry_run=True)
+    assert res["ok"] is False and res["blocked_by"] == "invalid_allow_tools"
+
+
 # ---------- R1-B2：環境錯誤只算失敗的 run ----------
 
 V1_RAW = ROOT / "data" / "evals" / "2026-12-09-text-rule-debt-audit" / "results" / "v1"
+
+
+def test_empty_error_string_is_not_an_env_error():
+    assert not skill_eval._run_has_env_error({"passed": False, "error": "", "graders": []})
+    assert skill_eval._run_has_env_error({"passed": False, "error": "timed out", "graders": []})
 
 
 def test_passing_run_that_mentions_denial_is_not_an_env_error():
