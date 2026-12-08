@@ -739,3 +739,37 @@ def test_doctor_roundtrip_writes_finds_from_another_folder_forgets_and_leaves_no
     assert warn[0]["status"] == doctor.WARN
     fail = doctor.check_mem_roundtrip(env_obj, {}, runner=broken_search)
     assert fail[0]["status"] == doctor.FAIL
+
+
+def test_roundtrip_still_runs_when_state_dir_sits_in_an_isolated_temp_root(tmp_path: Path) -> None:
+    """狀態目錄放在暫存區（試用、CI）時，第二個資料夾改用別的非隔離資料夾，照樣真的來回一次；第一個資料夾在隔離區才略過。"""
+    home, _state, proj_root, _ = _env(tmp_path)
+    temp_state = tmp_path / "sys_temp" / "trial-state"  # autouse fixture 把 tmp_path/sys_temp 當成系統暫存根
+    seen: list[tuple[str, str]] = []
+    inner = omnikit_mem._inprocess_runner(home)
+
+    def spy(argv, cwd, env):
+        seen.append((argv[2], str(cwd)))
+        return inner(argv, cwd, env)
+
+    res = omnikit_mem.roundtrip(temp_state, runner=spy, env={}, home=home, cwd_a=proj_root)
+    assert res["ok"] is True and not res.get("skipped"), res["line"]
+    assert res["line"].startswith("記憶來回測試：通過（寫入→換資料夾搜到→忘掉→搜不到；")
+    assert [s[0] for s in seen] == ["pitfall", "search", "forget", "search"]
+    assert seen[1][1] == str(proj_root.parent) and seen[1][1] != seen[0][1]  # 沒有拿隔離區裡的狀態目錄當第二個資料夾
+    assert not (temp_state / "status" / omnikit_mem.SELFCHECK_PROJECT).exists()
+    assert not (proj_root / "engine").exists()  # 候選資料夾不存在就不用，也不會替別人的專案建資料夾
+
+    # 呼叫端明確指定的第二個資料夾在隔離區：不偷換，照實略過，也不在隔離區建資料夾
+    picked = tmp_path / "sys_temp" / "picked"
+    iso = omnikit_mem.roundtrip(temp_state, runner=spy, env={}, home=home, cwd_a=proj_root, cwd_b=picked)
+    assert iso.get("skipped") is True and str(picked) in iso["line"] and not picked.exists()
+
+    # 第一個資料夾就在隔離區：略過，講的是第一個資料夾
+    seen.clear()
+    iso_a = omnikit_mem.roundtrip(temp_state, runner=spy, env={}, home=home, cwd_a=tmp_path / "sys_temp" / "repo")
+    assert iso_a.get("skipped") is True and "repo" in iso_a["line"] and seen == []
+
+    # 健檢列：狀態目錄在暫存區也是真的測過的 OK，不是略過的 WARN
+    rows = doctor.check_mem_roundtrip(sync.Env(repo=ROOT, home=home, state=temp_state, environ={}), {})
+    assert rows[0]["status"] == doctor.OK and "寫入→換資料夾搜到→忘掉→搜不到" in rows[0]["detail"]

@@ -272,12 +272,20 @@ def roundtrip(state_dir: Path, *, runner=None, env: dict[str, str] | None = None
         return {"ok": True, "skipped": True, "line": "記憶來回測試：略過（盲審或評測對話，記憶已隔離）"}
     e["OMNIKIT_STATE_DIR"] = str(state_dir)
     a = cwd_a or mem.ROOT
-    b = cwd_b or state_dir
-    b.mkdir(parents=True, exist_ok=True)
-    for where in (a, b):  # 兩個資料夾有一個落在隔離區（暫存、scratch）就測不了，照實說略過，不當成通過
+
+    def iso(where: Path) -> str:
         st, _, why = resolve_project(where, explicit=SELFCHECK_PROJECT, state_dir=state_dir, env=e, home=home)
-        if st == "isolated":
-            return {"ok": True, "skipped": True, "line": f"記憶來回測試：略過（{where} 在隔離區 {why}，這裡不讀也不寫）"}
+        return why if st == "isolated" else ""
+
+    # 第二個資料夾：呼叫端有指定就只用那個。沒指定時先用狀態目錄；狀態目錄落在隔離區（放在暫存區的試用、測試、CI）
+    # 就依序改用第一個資料夾的上一層、它底下的 engine（都只拿來當搜尋時的所在位置，不會寫東西進去）。
+    others = [cwd_b] if cwd_b else [state_dir, *(p for p in (a.parent, a / "engine") if p.is_dir())]
+    why_a = iso(a)
+    b = None if why_a else next((o for o in others if o != a and not iso(o)), None)
+    if b is None:  # 兩個資料夾有一個落在隔離區（暫存、scratch）就測不了，照實說略過，不當成通過
+        where, why = (a, why_a) if why_a else (others[0], iso(others[0]))
+        return {"ok": True, "skipped": True, "line": f"記憶來回測試：略過（{where} 在隔離區 {why}，這裡不讀也不寫）"}
+    b.mkdir(parents=True, exist_ok=True)
     token = "selfcheck" + uuid.uuid4().hex[:10]
     base = ["--state-dir", str(state_dir)]
     t0 = time.monotonic()
