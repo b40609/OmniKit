@@ -514,11 +514,13 @@ def test_r1_blind_worktrees_and_junction_are_silent_like_mem_gate(places, which)
 def test_r1_blind_worktrees_e2e_real_hooks(places, tmp_path):
     """子行程真的跑 t3_watch.py（Claude Code、Codex）與 mem_hook.py（Antigravity）：一般 worktree 有提示，盲審場景全部 0 提示。"""
     _, env, normal, found = places
+    # 盲審路徑只放在輸入的 cwd（hook 只看輸入，不看行程的 cwd）；行程本身在 tmp_path 跑：
+    # CI 刻意用超長、含空白與中文的暫存路徑，worktree 再往下幾層就超過 Windows 建行程時工作目錄的長度上限（WinError 267）
     for script, at in (("t3_watch.py", claude_at), ("mem_hook.py", agy_at)):
-        rc, out, _ = run_hook(script, at(normal), env, tmp_path, where=normal)
+        rc, out, _ = run_hook(script, at(normal), env, tmp_path)
         assert rc == 0 and hint_from(script, out), (script, "normal")
         for which, cwd in found.items():
-            rc, out, _ = run_hook(script, at(cwd), env, tmp_path, where=cwd)
+            rc, out, _ = run_hook(script, at(cwd), env, tmp_path)
             assert rc == 0 and "自動盤點" not in out, (script, which)
 
 
