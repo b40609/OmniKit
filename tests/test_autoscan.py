@@ -1043,3 +1043,13 @@ def test_r2_unknown_codex_mode_is_not_counted_as_a_known_mode(tmp_path):
     assert doc["history"]["windows"]["30d"]["permission_modes"] == {"codex:future-strict-mode/?": 1}
     r = _rec(autoscan_report.build(doc), "autonomy")[0]
     assert "已知權限模式的對話 0 場，照預設" in r["basis"]
+
+
+def test_r2_scan_output_does_not_depend_on_directory_listing_order(tmp_path, r2_baseline, monkeypatch):
+    # CI 的 Linux runner 抓到的：Linux 列目錄不照字母排，同分的副檔名先後跟著變，報告的前端前 4 名會換掉 .tsx
+    orig = Path.glob
+    monkeypatch.setattr(Path, "glob", lambda self, pattern, *a, **k: iter(sorted(orig(self, pattern, *a, **k),
+                                                                                    reverse=True)))
+    doc, md, _, _ = _r2_scan(tmp_path, R2_BASE_LOGIN)
+    assert _r2_comparable(doc, md) == _r2_comparable(*r2_baseline)
+    assert ".tsx 1 場" in md and ".css 1 場" in md

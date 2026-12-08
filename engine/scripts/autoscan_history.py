@@ -475,7 +475,8 @@ def _glob_recent(root: Path, pattern: str, cutoff: float):
     try:
         if not root.is_dir():
             return
-        for p in root.glob(pattern):
+        # 排序：Linux 列目錄不照字母排，同分項目（副檔名、skill、語言）的先後與報告前幾名會跟著檔案系統變
+        for p in sorted(root.glob(pattern)):
             try:
                 st = p.stat()
             except OSError:
