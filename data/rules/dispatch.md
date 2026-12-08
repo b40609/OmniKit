@@ -8,6 +8,6 @@
 - **重大架構兩階段防迎合盲審**：重大架構決策採用兩階段盲審（Stage 1 不看既有提案，先將零錨定獨立設計寫入磁碟；Stage 2 才讀提案正面對決並列出改判條件）。**盲審與工具評測子對話必須隔離跨對話記憶注入**（如中性目錄、停用記憶 hook 或排除本專案觀察注入），嚴防記憶系統提前洩漏前輪結論。
 - **看不看得到過程與 Antigravity 防呆**：派給 Antigravity 的子任務照個人 `dispatch.md` 的 `visibility`（沒寫用政策預設，`brief` 會印管道）；**Antigravity 一律用預設通用 Agent ＋ 按需 Skill／規則，嚴禁建立或傳入自訂 `--agent`**（官方加價 11-30 已撤回，防濫用機制未定）。
 - **派之前**：先跑 `run.py brief --task <類型> --track` 選級別、模型與思考程度（Claude 設 `effort`，Antigravity 設 `thought_level`，Codex 設 `reasoningEffort`），連同 `brief` 印出的收尾或證偽判準寫進任務說明；不要沿用主線設定或靠預設值。任務標唯讀時，「唯讀」指交付物以外的檔案前後雜湊不變，跑測試必包在 `fs_guard run`（`uv run engine/scripts/fs_guard.py run --watch <根目錄…> --allow <交付檔> -- <指令>`，含被 `.gitignore` 的資料夾與專案宣告的家目錄路徑）裡；有允許清單外的變動就停下回報，不能宣稱沒改檔。
-- **派之後**：結果由主控驗收（讀改檔、跑測試與考卷檢核），不只看回覆。收完、settle 前用 `run.py log`（或 `--from-brief`）記一行；驗收不過照升級表處理並記錄。獨立審查／調研子線報告落盤後自動同步結論回 `NOW.md` 並自 `settle`，【agent 可直接做】零風險項直接收尾或委派推進。
+- **派之後**：結果由主控驗收（讀改檔、跑測試與考卷檢核），不只看回覆。收完記 `run.py log`（或 `--from-brief`）；驗收不過照升級表處理並記錄。獨立審查／調研子線完成報告落盤後（非 FAIL／卡住／【等你決定】）可同步 `NOW.md` 並自 `settle`，【agent 可直接做】零風險項直接推進。
 - **不在 T3 裡也能派給 T3**：主控是 Claude Code、Codex 或 Antigravity 時，優先用 T3 MCP（`t3_thread_launch`），或呼叫本機 CLI `t3 thread start`（PowerShell 打 `t3`；Git Bash 打 `t3.cmd`）指定帳號實例與模型。
 - 專案規則對模型分工或驗收另有規定時，照專案規則。

@@ -3249,17 +3249,24 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
         return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1,
                 "forced_by": None, "effective_work_id": eff_wid}
     if not reason_clean:
+        fam_rule = str(rcb.get("final_round_auto_merge") or "").strip()
+        auto_merge_clause = (
+            f"若 R{max_rounds} 末輪修正已通過原審查者所有失敗重現腳本＋全倉測試＋CI 全綠"
+            "且無架構／安全變更（回執須寫明未觸及 baseline／hooks／fs_guard／權限設定之依據），"
+            "請依個人規則直接合併並於完工回執註記（無需加審）；"
+            "若仍有雙方分歧、修不過或涉架構／安全變更，請立即停下並以【等你決定】彙整現況與殘留爭議交由使用者拍板"
+            if fam_rule
+            else "請立即停下並以【等你決定】彙整現況與殘留爭議交由使用者拍板"
+        )
         if unscoped:
             raise SystemExit(
                 f"【審查斷路器觸發】專案「{project or '目前專案'}」未指定 --work 的審查已累計 {done_n} 輪（硬上限 {max_rounds} 輪）："
-                f"若屬不同工作包請顯式加上 --work <工作包ID>；若屬同一工作包禁止自動派發第 {done_n + 1} 輪，"
-                "請立即停下並以【等你決定】交由使用者拍板（僅特批時可傳 --force-review \"<理由>\"）。"
+                f"若屬不同工作包請顯式加上 --work <工作包ID>；若屬同一工作包禁止自動派發第 {done_n + 1} 輪，{auto_merge_clause}"
+                "（僅特批時可傳 --force-review \"<理由>\"）。"
             )
         raise SystemExit(
             f"【審查斷路器觸發】工作包「{display_wid}」已累計 {done_n} 輪審查（硬上限 {max_rounds} 輪）："
-            f"禁止自動派發第 {done_n + 1} 輪審查！若 R{max_rounds} 末輪修正已通過原審查者所有失敗重現腳本＋全倉測試＋CI 全綠"
-            "且無架構／安全變更，請依個人規則直接合併並於完工回執註記（無需加審）；"
-            "若仍有雙方分歧、修不過或涉架構／安全變更，請立即停下並以【等你決定】彙整現況與殘留爭議交由使用者拍板"
+            f"禁止自動派發第 {done_n + 1} 輪審查！{auto_merge_clause}"
             "（僅在使用者明確特批加審時，才可傳入 --force-review \"<使用者授權理由>\" 放行）。"
         )
     return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1,

@@ -983,8 +983,19 @@ def test_review_breaker_final_round_auto_merge_exit_and_baseline_exemptions():
     assert "R3 末輪修正" in msg and "直接合併" in msg
     assert "架構／安全變更" in msg and "【等你決定】" in msg
 
-    # 驗證安全底線豁免條文與規則版本遞增
+    # 驗證移除 final_round_auto_merge 時不輸出「直接合併」出口（保留舊政策行為）
+    legacy_pol = {**pol, "review_circuit_breaker": {k: v for k, v in rcb.items() if k != "final_round_auto_merge"}}
+    with pytest.raises(SystemExit) as ei_legacy:
+        dispatch.enforce_review_circuit_breaker(
+            legacy_pol, three_done, (), task="major-change", author_class="gemini-carbon", work_id="pr-68", project="OmniKit"
+        )
+    assert "審查斷路器觸發" in str(ei_legacy.value)
+    assert "直接合併" not in str(ei_legacy.value)
+
+    # 驗證安全底線豁免條文（含 --ignored 與無 --force 保護、無非空目錄矛盾）與規則版本遞增
     baseline = (ROOT / "data" / "rules" / "baseline.md").read_text(encoding="utf-8")
     assert "已合併進主幹" in baseline and "0-byte 空資料夾" in baseline and "未備份檔案" in baseline
+    assert "--ignored" in baseline and "git worktree remove" in baseline and "--force" in baseline
+    assert "除上列豁免外之非空目錄" in baseline
     disp_md = (ROOT / "data" / "rules" / "dispatch.md").read_text(encoding="utf-8")
     assert "R3 末輪修正" in disp_md and "自 `settle`" in disp_md and "NOW.md" in disp_md

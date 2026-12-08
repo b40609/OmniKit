@@ -10,7 +10,7 @@
 3. 每個委派子任務的說明都要寫明最長時間或回合上限（見 `runaway_guard`），超過由主控 `task_cancel`。照 `channels` 選管道；派給 Antigravity 的模型時，管道照你的偏好 `visibility`（個人層 `dispatch.md` 的 `visibility`，沒寫用這裡的 `visibility.default`）；開子對話或派子代理時，在任務說明寫明級別與思考程度。派給 Antigravity 的模型時，任務說明還要照 `antigravity_turns.brief` 寫明交付檔與完成標記，驗收照 `antigravity_turns.verify`。
    - 唯讀審查與驗收（`second_opinion`、`verify`、`readonly`）的任務說明加一行：跑任何指令前後用 fs_guard 比對（`uv run engine/scripts/fs_guard.py run --watch <根目錄…> --allow <交付檔的絕對路徑> -- <指令>`，根目錄含被 .gitignore 的資料夾與專案宣告的家目錄路徑；`--allow` 不含萬用字元時是字面路徑，寫絕對路徑或相對於根目錄的路徑，不會放行子資料夾裡的同名檔），允許清單外有變動就停下回報，不能宣稱沒改檔。
 4. 重大架構盲審（`architecture`）與工具評測子對話，嚴格遵守 `blind_review` 協定並**隔離跨對話記憶注入**。
-5. 子任務結果收回、驗收完、要 settle 之前，記一行委派紀錄（`run.py log`）；一次委派一行，重跑與升級記在同一行。獨立審查／調研子線產出報告落盤後，須自動將結論同步回對應專案 `NOW.md` 並自 `settle`，凡標示「【agent 可直接做】」且零風險的項目應直接收尾或接續委派推進。
+5. 子任務結果收回、驗收完、要 settle 之前，記一行委派紀錄（`run.py log`）；一次委派一行，重跑與升級記在同一行。獨立審查／調研子線若已獲授權寫入狀態倉且產出完成態報告落盤（非 FAIL／卡住／【等你決定】），可自動同步結論回對應專案 `NOW.md` 並自 `settle`（主控仍須驗收並補記 `run.py log`）；凡標示「【agent 可直接做】」且零風險的項目應直接收尾或接續委派推進。
 6. 驗收不過照 `escalation` 升級，升級也要記。
 7. 專案規則對模型分工或驗收另有規定時，照專案規則。
 
