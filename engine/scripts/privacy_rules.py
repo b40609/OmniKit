@@ -16,9 +16,14 @@
   uv run engine/scripts/privacy_rules.py config --out <檔案>   寫出合併後的 gitleaks 設定（stderr 印條數與來源）
   uv run engine/scripts/privacy_rules.py scan                 掃這份 repo 的 index（就是下一次 commit 的內容）
   uv run engine/scripts/privacy_rules.py --selftest
+
+另外提供 redactor()：本機統計（例如 autoscan.py）輸出前，把字串裡的金鑰樣式、信箱、路徑裡的使用者名稱、
+公開規則的 regex 與私有清單命中的片段換成固定標記。只遮蔽、不回報命中內容。
 """
 import argparse
+import getpass
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -30,6 +35,92 @@ ROOT = Path(__file__).resolve().parents[2]
 BASE = ROOT / ".github" / "gitleaks-tree.toml"
 ENV = "OMNIKIT_PRIVATE_DENYLIST"
 LOCAL = Path.home() / ".omnikit" / "private-denylist.txt"
+REDACTED = "<已遮蔽>"
+
+# gitleaks 預設規則（useDefault）編在 gitleaks 執行檔裡，本機輸出去敏拿不到，這裡放常見金鑰樣式的精簡版。
+# 寧可多遮：遮錯只是統計少一個名字，漏遮是外洩。
+SECRET_PATTERNS = (
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)",
+    r"\bsk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_\-]{16,}",
+    r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}",
+    r"\bgithub_pat_[A-Za-z0-9_]{20,}",
+    r"\bglpat-[A-Za-z0-9_\-]{16,}",
+    r"\bxox[abposr]-[A-Za-z0-9\-]{10,}",
+    r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+    r"\bAIza[0-9A-Za-z_\-]{30,}",
+    r"\bya29\.[0-9A-Za-z_\-]{20,}",
+    r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}",
+    r"\bnpm_[A-Za-z0-9]{30,}",
+    r"\bhf_[A-Za-z0-9]{30,}",
+    r"(?i)\b(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password|passwd|bearer)\b\s*[:=]\s*[\"']?[^\s\"']{6,}",
+)
+EMAIL_RE = r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}"
+# 路徑裡的使用者名稱：C:\Users\<名>、/Users/<名>、/home/<名>（只換名字那一段）
+USER_PATH_RE = r"(?i)((?:[A-Za-z]:)?[\\/]+(?:Users|home)[\\/]+)([^\\/\s\"'<>|:*?]+)"
+
+
+def public_regexes(base=BASE):
+    """公開規則檔裡有 regex 的規則（只取 regex，path 規則不適用於字串）。讀不到就回空清單。"""
+    try:
+        doc = tomllib.loads(Path(base).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    return [r["regex"] for r in doc.get("rules", []) if isinstance(r, dict) and isinstance(r.get("regex"), str)]
+
+
+def redactor(environ=None, local=LOCAL, base=BASE, denylist=None, extra_literals=()):
+    """回傳 (redact, info)。redact(str) -> str：命中的片段換成 REDACTED；info 只有條數，不含內容。
+
+    來源：SECRET_PATTERNS、信箱、路徑使用者名稱、公開規則的 regex、私有清單（source() 同一套優先順序）、
+    extra_literals（例如目前登入的使用者名稱，長度 >= 3 才遮，免得把一般單字遮光）。
+    私有清單是 RE2 語法，Python 編不過的那條略過並計數（不印內容）。
+    """
+    pats, bad = [], 0
+    for p in (*SECRET_PATTERNS, EMAIL_RE, *public_regexes(base)):
+        try:
+            pats.append(re.compile(p))
+        except re.error:
+            bad += 1
+    try:
+        text, _ = source(denylist, environ, local)
+        private = parse(text)
+    except (OSError, ValueError):
+        private = []
+    for p in private:
+        try:
+            pats.append(re.compile(p))
+        except re.error:
+            bad += 1
+    lits = sorted({s for s in extra_literals if isinstance(s, str) and len(s.strip()) >= 3}, key=len, reverse=True)
+    lit_re = re.compile("|".join(re.escape(s) for s in lits), re.IGNORECASE) if lits else None
+    user_path = re.compile(USER_PATH_RE)
+
+    def redact(value):
+        if not isinstance(value, str) or not value:
+            return value
+        s = user_path.sub(lambda m: m.group(1) + REDACTED, value)
+        for rx in pats:
+            s = rx.sub(REDACTED, s)
+        if lit_re is not None:
+            s = lit_re.sub(REDACTED, s)
+        return s
+
+    return redact, {"patterns": len(pats), "private": len(private), "skipped": bad, "literals": len(lits)}
+
+
+def current_user_literals(environ=None):
+    """目前登入的使用者名稱與家目錄的資料夾名（去重）；拿不到就略過。"""
+    environ = os.environ if environ is None else environ
+    out = set()
+    try:
+        out.add(getpass.getuser())
+    except (OSError, KeyError, ImportError):
+        pass
+    for k in ("USERNAME", "USER"):
+        if environ.get(k):
+            out.add(environ[k])
+    out.add(Path.home().name)
+    return out
 
 
 def parse(text):
@@ -270,6 +361,16 @@ def selftest():
     check("公開規則有 tailnet 主機名、個人 profile、評測 patch，並沿用 gitleaks 預設規則",
           {"omnikit-tailnet-hostname", "omnikit-personal-profile", "omnikit-eval-patch"} <= ids
           and base["extend"]["useDefault"] is True)
+    with tempfile.TemporaryDirectory() as tmp:
+        red, info = redactor(environ={ENV: "(?i)secret-proj\n(?P<bad\n"}, local=Path(tmp) / "none",
+                             extra_literals=("canaryuser", "ab"))
+        fake_key = "sk-ant-api03-" + "Q" * 24
+        s = red(f"key {fake_key} mail a.b@example.com C:\\Users\\canaryuser\\x box.example.ts.net Secret-Proj ab")
+        check("redactor 遮金鑰、信箱、路徑使用者名稱、tailnet 主機名、私有清單；短字面不遮；編不過的私有規則只計數",
+              fake_key not in s and "a.b@example.com" not in s and "canaryuser" not in s
+              and "box.example.ts.net" not in s and "Secret-Proj" not in s and s.endswith(" ab")
+              and info["skipped"] == 1 and info["private"] == 2 and info["literals"] == 1)
+        check("redactor 不改沒有命中的字串與非字串", red("gpt-6.2-sol .tsx") == "gpt-6.2-sol .tsx" and red(3) == 3)
     print("全部通過" if not failures else f"{len(failures)} 項失敗")
     return 1 if failures else 0
 
