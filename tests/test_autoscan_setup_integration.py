@@ -8,6 +8,7 @@
 - 使用者觸發入口：setup.py autoscan 轉發、report 預設讀上次統計、/ok 盤點路由、提示裡的指令都真的存在。
 - omnikit-setup SKILL.md 的 Q25 契約：先盤點、照建議／改第 N 行、新電腦 0 題、點頭才套用、純手動與體積上限。
 """
+import importlib
 import io
 import json
 import subprocess
@@ -32,7 +33,8 @@ import mem_gate
 import mem_hook
 import sync
 import t3_watch
-import test_autoscan as ta
+
+ta = importlib.import_module("test_autoscan")  # 共用 test_autoscan 的「用過一陣子的假電腦」產生器
 
 CONFIG_VARS = ("OMNIKIT_AUTOSCAN_HOME", "OMNIKIT_STATE_DIR", "OMNIKIT_BLIND", "OMNIKIT_EVAL_ISOLATED",
                "OMNIKIT_AUTOSCAN_CHECK", "T3CODE_HOME")
