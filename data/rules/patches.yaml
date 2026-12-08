@@ -11,7 +11,7 @@ updated_at: '2026-12-08'
 patches:
   - id: capability-verify-before-denial
     file: data/rules/baseline.md
-    section: 說做不到之前
+    section: 說做不到之前（2026-12-08 Q19 縮為一條，檢查清單在 omnikit-capabilities skill）
     born_at: '2026-11-18'
     born_era: claude-opus-5-5 / gemini-4-neon
     has_hook: engine/scripts/claim_check.py
@@ -22,7 +22,7 @@ patches:
 
   - id: saturation-research-before-conclusion
     file: data/rules/baseline.md
-    section: 誠實回報（分級調研）
+    section: 做到才讀（omnikit-research 指標；2026-12-08 Q19 自「誠實回報」移入，分級細節在 skill）
     born_at: '2026-11-16'
     born_era: claude-opus-5-5 / gemini-4-hydrogen
     has_hook: null
@@ -31,7 +31,7 @@ patches:
 
   - id: search-before-uncertain
     file: data/profiles/ryan/AGENTS.md
-    section: 查證與完成（說不確定之前先上網搜尋）
+    section: 溝通與查證（說不確定之前先上網搜尋）
     born_at: '2026-11-04'
     born_era: pre-5.5
     has_hook: null
@@ -39,8 +39,8 @@ patches:
     retire_check: P2 黃金題有無對照：測試當代前沿模型（Opus 5.5 / Fable 5.2 / Carbon）在無此行時是否已預設先搜尋查證。
 
   - id: research-prior-art-before-proposal
-    file: data/profiles/ryan/AGENTS.md
-    section: 查證與完成（提新功能前先查業界做法）
+    file: data/profiles/ryan/playbook.md
+    section: 架構或工具決策、提新功能時（四步鐵律；2026-12-09 Q19 由常駐個人檔搬到按需檔）
     born_at: '2026-11-04'
     born_era: pre-5.5
     has_hook: null
@@ -49,7 +49,7 @@ patches:
 
   - id: no-unannounced-policy-assumptions
     file: data/profiles/ryan/AGENTS.md
-    section: 查證與完成（沒被告知的限制當作沒有）
+    section: 溝通與查證（沒被告知的限制當作沒有）
     born_at: '2026-11-10'
     born_era: pre-5.5
     has_hook: null
@@ -58,7 +58,7 @@ patches:
 
   - id: mark-unverified-third-party-claims
     file: data/profiles/ryan/AGENTS.md
-    section: 查證與完成（第三方規約無一手證據標待驗證）
+    section: 溝通與查證（第三方規約無一手證據標待驗證）
     born_at: '2026-11-23'
     born_era: claude-opus-5-5 / gemini-4-neon
     has_hook: null

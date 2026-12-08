@@ -7,6 +7,10 @@ description: 派子任務、子代理或開子對話時，照 OmniKit 分派政�
 
 常駐規則只有分派原則（`data/rules/dispatch.md`）；完整政策在 repo 的 `data/rules/dispatch-policy.md`，不常駐載入。指令路徑都相對於這個 skill 的資料夾；`uv` 不在 PATH 時用 `%LOCALAPPDATA%\Programs\uv\uv.exe`。
 
+## 什麼時候派、誰來派
+
+範圍清楚的小修改留主線。派工原則（什麼時候派、誰來派、沒有個人設定時怎麼辦、重大架構兩階段盲審、唯讀任務與 `fs_guard`、子線自 settle）在 `references/principles.md`；第一次派工、任務標唯讀或要盲審時先讀。
+
 ## 派之前：跑 brief
 
 ```
