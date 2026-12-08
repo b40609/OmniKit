@@ -11,7 +11,7 @@ updated_at: '2026-12-08'
 patches:
   - id: capability-verify-before-denial
     file: data/rules/baseline.md
-    section: 說做不到之前
+    section: 說做不到之前（2026-12-08 Q19 縮為一條，檢查清單在 omnikit-capabilities skill）
     born_at: '2026-11-18'
     born_era: claude-opus-5-5 / gemini-4-neon
     has_hook: engine/scripts/claim_check.py
@@ -22,7 +22,7 @@ patches:
 
   - id: saturation-research-before-conclusion
     file: data/rules/baseline.md
-    section: 誠實回報（分級調研）
+    section: 做到才讀（omnikit-research 指標；2026-12-08 Q19 自「誠實回報」移入，分級細節在 skill）
     born_at: '2026-11-16'
     born_era: claude-opus-5-5 / gemini-4-hydrogen
     has_hook: null

@@ -5,12 +5,12 @@ schema_version: 1
 updated_at: '2026-12-08'
 
 limits:
-  # Antigravity ~/.gemini/AGENTS.md 共用受管區塊上限（2026-12-08 規則版 2026-12-08-2 補刪除類 --ignored --untracked-files=all 清理豁免、R3 末輪全綠出口與子線自 settle 閉環後實測 7,048 bytes）
-  antigravity_shared_max_bytes: 7100
-  # Antigravity ~/.gemini/GEMINI.md 個人受管區塊上限（2026-12-08 完整個人 profile 實測 8,281 bytes；平台硬上限 24,000 bytes）
-  antigravity_personal_max_bytes: 8300
-  # Codex ~/.codex/AGENTS.md 合併受管區塊上限（2026-12-08 規則版 2026-12-08-2 合併完整個人 profile 實測 15,231 bytes；平台硬上限 32,768 bytes）
-  codex_combined_max_bytes: 15300
+  # Antigravity ~/.gemini/AGENTS.md 共用受管區塊上限（2026-12-08 Q19 常駐瘦身：規則版 2026-12-08-3 把做某件事才需要的條文搬進對應 skill 後實測 2,977 bytes；瘦身前 7,048）
+  antigravity_shared_max_bytes: 3050
+  # Antigravity ~/.gemini/GEMINI.md 個人受管區塊上限（2026-12-08 Q19 常駐瘦身：最大者為 default 加 onboarding 實測 2,836 bytes；手寫個人 profile 須同步瘦到這個上限內；平台硬上限 24,000 bytes）
+  antigravity_personal_max_bytes: 2900
+  # Codex ~/.codex/AGENTS.md 合併受管區塊上限（2026-12-08 Q19 常駐瘦身：最大者為 default 加 onboarding 實測 5,715 bytes；瘦身前合併完整個人 profile 為 15,231；平台硬上限 32,768 bytes）
+  codex_combined_max_bytes: 5800
   # 所有未設 disable-model-invocation: true 的 engine/skills/*/SKILL.md 之 description 總 UTF-8 bytes
   # 2026-12-03 將 3 個低頻技能轉純手動並補齊其餘自動技能負面觸發界線後，6 個自動技能實測 2,719 B，收緊棘輪至 2,800 B
   auto_skill_desc_max_bytes: 2800
