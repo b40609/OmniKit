@@ -4,7 +4,7 @@
 # ///
 """OmniKit 跨對話 × 跨模型記憶核心（omnikit-mem Phase 1，核心實作 <= 900 行）。
 
-契約（2026-11-29 定案規格 × 2026-12-02 兩階段盲審 §2–§4）：
+契約（2026-11-29 定案規格 × 2026-12-02 兩階段盲審 §2–§4；2026-12-08 預設層：踩坑與收尾摘要見 mem_notes.py、三步檢索見 mem_search.py）：
 - 真相源：~/.omnikit/status/<project_id>/decisions/YYYY/D-YYYYMMDD-NN-<slug>.md（Git 版控）；
 - 可刪衍生快取：~/.omnikit/mem/<project_id_casefold>/index.sqlite（中文 bigram + unicode61）
   與內容尋址凍結熱頭 hot.<digest[:16]>.txt（<= 1,000 B，無時分秒）；
@@ -240,16 +240,15 @@ def list_decisions(state_dir: Path, project_id: str) -> list[dict[str, Any]]:
 
 
 def compute_source_digest(state_dir: Path, project_id: str, domain: str) -> str:
-    """遞迴掃描 decisions/**/*.md（排序 relpath|size|mtime_ns）＋ project_id ＋ domain ＋ hv1。"""
-    ddir, h = status_proj_dir(state_dir, project_id) / "decisions", hashlib.sha256()
-    if ddir.is_dir():
-        rows: list[str] = []
-        for p in ddir.rglob("*.md"):
+    """遞迴掃描真相檔 decisions／pitfalls／summaries 的 *.md（排序 relpath|size|mtime_ns）＋ project_id ＋ domain ＋ hv1。"""
+    pdir, h, rows = status_proj_dir(state_dir, project_id), hashlib.sha256(), []
+    for sub in ("decisions", *mem_notes.NOTE_FOLDERS):
+        for p in ((pdir / sub).rglob("*.md") if (pdir / sub).is_dir() else ()):
             with contextlib.suppress(OSError):
                 st = p.stat()
-                rows.append(f"{p.relative_to(ddir).as_posix()}|{st.st_size}|{st.st_mtime_ns}")
-        for r in sorted(rows):
-            h.update((r + "\n").encode())
+                rows.append(f"{p.relative_to(pdir / sub).as_posix() if sub == 'decisions' else p.relative_to(pdir).as_posix()}|{st.st_size}|{st.st_mtime_ns}")
+    for r in sorted(rows):
+        h.update((r + "\n").encode())
     h.update(f"pid={project_id}|domain={domain}|ver={HOT_VERSION}\n".encode())
     return h.hexdigest()
 
@@ -285,9 +284,10 @@ def _date_sort_num(val: Any) -> int:
 
 
 def render_hot_header(
-    state_dir: Path, project_id: str, domain: str, *, repo_root: Path | None = ROOT, env: dict[str, str] | None = None
+    state_dir: Path, project_id: str, domain: str, *, repo_root: Path | None = ROOT, env: dict[str, str] | None = None,
+    tail: list[str] | None = None,
 ) -> str:
-    """產出決定性凍結熱頭（<= 1,000 UTF-8 B、無時分秒、超過從尾端整條裁切）。"""
+    """產出決定性凍結熱頭（<= 1,000 UTF-8 B、無時分秒、超過從尾端整條裁切）；tail 為開場注入的動態尾段（摘要、查詢指令）。"""
     active = [
         d for d in list_decisions(state_dir, project_id)
         if str(d["meta"].get("status") or "").lower() == "active"
@@ -295,13 +295,13 @@ def render_hot_header(
         and not d["meta"].get("invalid_at")
         and _domain_matches(str(d["meta"].get("domain") or ""), domain)
     ]
-    if not active:
+    if not active and not tail:
         return ""
     active.sort(key=lambda d: (str(d["meta"].get("domain") or ""), -_date_sort_num(d["meta"].get("valid_from")), str(d["meta"].get("id") or "")))
     picked = active[:MAX_HOT_ITEMS]
-    head = f"⟦omnikit-mem {HOT_VERSION} {project_id}⟧\n有效決策（{domain}）："
+    head = f"⟦omnikit-mem {HOT_VERSION} {project_id}⟧"
     footer = "\n".join([*_skill_conflict_warnings(picked, repo_root),
-                        f'查：uv run engine/scripts/mem.py search "<關鍵詞>" --project {project_id}', "⟦/omnikit-mem⟧"])
+                        *(tail or [mem_notes.query_line(project_id, env=env)]), "⟦/omnikit-mem⟧"])
     items: list[str] = []
     for d in picked:
         m = d["meta"]
@@ -310,12 +310,13 @@ def render_hot_header(
         sup = m.get("supersedes") or []
         sup_tag = f"［取代 {sup[0]}］" if isinstance(sup, list) and sup else ""
         items.append(f"- {m['id']}（{str(m.get('valid_from') or '')[:10]}）：{title}{sup_tag}（revisit：{rv}）")
-    while items:
-        cand = _CONTRACT_TIME_RE.sub("", "\n".join([head, *items, footer]))
-        if len(cand.encode("utf-8")) <= HOT_MAX_BYTES:
+    while True:
+        cand = _CONTRACT_TIME_RE.sub("", "\n".join([head, *([f"有效決策（{domain}）："] if items else []), *items, footer]))
+        if len(cand.encode("utf-8")) <= HOT_MAX_BYTES and (items or tail):
             return cand
+        if not items:
+            return ""
         items.pop()
-    return ""
 
 
 def hot_cache_path(state_dir: Path, project_id: str, digest: str) -> Path:
@@ -330,9 +331,8 @@ def write_hot_cache(
     target = hot_cache_path(state_dir, project_id, digest)
     _atomic_write_text(target, text)
     old = sorted(mem_dir(state_dir, project_id).glob("hot.*.txt"), key=lambda p: p.stat().st_mtime, reverse=True)
-    for stale in old[3:]:
-        if stale != target:
-            stale.unlink(missing_ok=True)
+    for stale in (s for s in old[3:] if s != target):
+        stale.unlink(missing_ok=True)
     return target, text
 
 
@@ -507,6 +507,7 @@ def rebuild_index(
                         decided_by="doc",
                     ))
                     count += 1
+            count += mem_notes.index_notes(conn, state_dir, pid, proj_domain, forgotten, env=env)
             conn.commit()
             conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             conn.close()
@@ -640,14 +641,11 @@ def _search_db(db: Path, query: str, limit: int, *, raise_corrupt: bool = False)
 
 def _hit_row(doc_id: str, project_id: str, kind: str, status_v: str, title: str, why: str, revisit_when: str,
              valid_from: str, tree_context: str, score: float, snippet: str, note: str | None = None) -> dict[str, Any]:
-    row: dict[str, Any] = {
+    return {
         "doc_id": doc_id, "project_id": project_id, "kind": kind, "status": status_v, "title": title,
         "why": why, "revisit_when": revisit_when, "valid_from": valid_from, "tree_context": tree_context,
-        "score": round(score, 4), "snippet": snippet,
+        "score": round(score, 4), "snippet": snippet, **({"note": note} if note else {}),
     }
-    if note:
-        row["note"] = note
-    return row
 
 
 def recall(
@@ -816,15 +814,14 @@ def doctor_status(state_dir: Path, project_id: str, *, repo_root: Path | None = 
     digest, idx_db = compute_source_digest(state_dir, pid, dom), mem_dir(state_dir, pid) / "index.sqlite"
     idx_present = idx_db.is_file()
     idx_corrupt, idx_stale = _index_integrity_state(idx_db, digest) if idx_present else (False, bool(decs))
-    out: dict[str, Any] = {
+    return {
         "ok": not idx_corrupt, "project_id": pid, "lint_errors": len(lint_decisions(state_dir, pid)), "source_digest": digest,
         "decisions_active": sum(1 for d in decs if str(d["meta"].get("status") or "").lower() == "active"),
         "decisions_proposed": sum(1 for d in decs if str(d["meta"].get("status") or "").lower() == "proposed"),
         "hot_bytes": len(read_hot_header_readonly(state_dir, pid, dom, repo_root=repo_root).encode("utf-8")),
         "index_present": idx_present, "index_stale": idx_stale, "index_corrupt": idx_corrupt,
-        **({"hint": f"索引已損毀，請執行 uv run engine/scripts/mem.py rebuild --project {pid}"} if idx_corrupt else {}),
+        **({"hint": f"索引已損毀，請執行 {mem_notes.base_command()} rebuild --project {pid}"} if idx_corrupt else {}),
     }
-    return out
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -894,6 +891,8 @@ def main(argv: list[str] | None = None) -> int:
     print(json.dumps(out, ensure_ascii=False, indent=2 if getattr(args, "json", False) else None))
     return 0 if out.get("ok", True) else 1
 
+
+import mem_notes  # 循環匯入（mem_notes 也用到本檔）放最後
 
 if __name__ == "__main__":
     sys.exit(main())

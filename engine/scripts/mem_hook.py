@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""omnikit-mem 三家 Hook 入口（SessionStart 唯讀注入凍結熱頭 ＋ Stop 靜默增量索引）。
+"""omnikit-mem 三家 Hook 入口（SessionStart 唯讀開場注入 ＋ Stop 靜默增量索引 ＋ 壓縮前後保底）。
 
 契約（對齊 Wave 2 B2 鎖定契約 §2–§3 與 P2-3/P2-4）：
 - SessionStart：先跑 mem_gate.should_inject（G1–G7），通過後唯讀讀取內容尋址凍結熱頭（絕不寫檔），
@@ -11,6 +11,10 @@
   - Antigravity（偵測 hookEventName camelCase）：{"injectSteps": [{"systemMessage": {"systemMessage": "..."}}]}
 - Stop：增量索引當前對話紀錄至 episodic.sqlite（盲審路徑跳過、逾時 <= 3s、任何錯誤 exit 0），
   且 Antigravity Stop 一律輸出空字串（絕不輸出任何內容避免觸發 continuation）。
+  還沒登記的專案（git 專案根目錄）在第一次 Stop 時自動登記並建索引；記下「最後一場」供下一場開場判斷要不要補摘要。
+- PreCompact（Claude Code、Codex）：壓縮前先把原文增量索引完，並記一次壓縮；不輸出任何內容、不擋壓縮。
+- PostCompact（Claude Code 2.1.76 起；輸入帶 compact_summary）：把壓縮摘要存成一條收尾摘要（source: compact，
+  標「未驗證，用前先查」）。Codex 的 PostCompact 文件沒有這個欄位，Antigravity 沒有壓縮事件：兩家退回收尾時寫。
 """
 from __future__ import annotations
 
@@ -25,6 +29,7 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mem
 import mem_gate
+import mem_notes
 import transcript_parser
 
 MAX_JSON_BYTES = 1400
@@ -39,7 +44,7 @@ def render_context(
     home: Path | None = None,
     repo_root: Path | None = mem.ROOT,
 ) -> str:
-    """回傳純文字熱頭（不通過盲審閘或無有效決策時回傳空字串，絕不寫檔）。"""
+    """回傳開場注入全文：決策、一句上一場摘要、一行可用的指令（不通過盲審閘或沒東西可講時回空字串，絕不寫檔）。"""
     t0 = time.monotonic()
     allowed, _, proj = mem_gate.should_inject(payload, env=env, state_dir=state_dir, home=home)
     if not allowed or not proj:
@@ -47,7 +52,9 @@ def render_context(
     e = os.environ if env is None else env
     h = home if home is not None else Path.home()
     sdir = state_dir if state_dir is not None else Path(e.get("OMNIKIT_STATE_DIR") or (h / ".omnikit"))
-    text = mem.read_hot_header_readonly(sdir, proj["project_id"], proj["domain"], repo_root=repo_root, env=e)
+    p = payload if isinstance(payload, dict) else {}
+    current = str(p.get("session_id") or p.get("conversationId") or p.get("sessionId") or "").strip()
+    text = mem_notes.render_start(sdir, proj["project_id"], proj["domain"], current_key=current, repo_root=repo_root, env=e)
     if time.monotonic() - t0 > START_BUDGET_S or not text:
         return ""
     return text
@@ -86,14 +93,30 @@ def handle_start(
     return format_output("agy" if is_agy else "claude", text)
 
 
+def project_for_write(payload: dict[str, Any], e: dict[str, str], sdir: Path, h: Path) -> dict[str, str] | None:
+    """寫入用的專案判斷：先過同一套盲審閘；只有「這個資料夾還沒登記」（G5）時才試著自動登記 git 專案根目錄。"""
+    allowed, reason, proj = mem_gate.should_inject(payload, env=e, state_dir=sdir, home=h)
+    if allowed and proj:
+        return proj
+    if reason.split(":")[0] != "G5":
+        return None
+    import omnikit_mem
+    cwd = str(transcript_parser.normalize(payload)[0].get("cwd") or "").strip()
+    if not cwd:
+        return None
+    status_v, found, _ = omnikit_mem.resolve_project(cwd, state_dir=sdir, env=dict(e), home=h, auto_register=True)
+    return found if status_v == "ok" else None
+
+
 def handle_stop(
     stdin_text: str,
     *,
     env: dict[str, str] | None = None,
     state_dir: Path | None = None,
     home: Path | None = None,
+    compacted: bool = False,
 ) -> str:
-    """Stop 增量索引至 episodic.sqlite（Antigravity 一律回傳空字串，不觸發 continuation）。"""
+    """Stop（或壓縮前）增量索引至 episodic.sqlite（Antigravity 一律回傳空字串，不觸發 continuation）。"""
     try:
         payload = json.loads(stdin_text) if stdin_text.strip() else {}
     except ValueError:
@@ -103,24 +126,29 @@ def handle_stop(
     norm, is_agy = transcript_parser.normalize(payload)
     if norm.get("stop_hook_active"):
         return ""
-    allowed, _, proj = mem_gate.should_inject(payload, env=env, state_dir=state_dir, home=home)
-    if not allowed or not proj:
+    e = os.environ if env is None else env
+    h = home if home is not None else Path.home()
+    sdir = state_dir if state_dir is not None else Path(e.get("OMNIKIT_STATE_DIR") or (h / ".omnikit"))
+    proj = project_for_write(payload, e, sdir, h)
+    if not proj:
         return ""
     tpath = str(norm.get("agy_transcript") if is_agy else (norm.get("transcript_path") or "")).strip()
     if not tpath:
         return ""
-    e = os.environ if env is None else env
-    h = home if home is not None else Path.home()
-    sdir = state_dir if state_dir is not None else Path(e.get("OMNIKIT_STATE_DIR") or (h / ".omnikit"))
-    mem.index_session_incremental(
+    sid = str(norm.get("session_id") or "")
+    res = mem.index_session_incremental(
         sdir,
         proj["project_id"],
         tpath,
         provider="agy" if is_agy else "",
-        session_id=str(norm.get("session_id") or ""),
+        session_id=sid,
         domain=proj["domain"],
         env=e,
     )
+    with contextlib.suppress(Exception):
+        mem_notes.note_session_stop(sdir, proj["project_id"], str(res.get("provider") or ("agy" if is_agy else "")),
+                                    sid or Path(tpath).stem, int(res.get("added") or 0), compacted=compacted, env=e)
+        mem_notes.ensure_index(sdir, proj["project_id"], domain=proj["domain"], env=e)
     if is_agy:
         with contextlib.suppress(Exception):
             import inbox
@@ -130,17 +158,62 @@ def handle_stop(
     return ""
 
 
-def _is_stop_event(raw: str, args: list[str]) -> bool:
+def handle_post_compact(
+    stdin_text: str,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> str:
+    """壓縮完成後：輸入帶壓縮摘要（Claude Code 的 compact_summary）就存成一條收尾摘要；沒有就什麼都不做。一律不輸出。"""
+    try:
+        payload = json.loads(stdin_text) if stdin_text.strip() else {}
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    summary = str(payload.get("compact_summary") or "").strip()
+    if not summary:
+        return ""
+    e = os.environ if env is None else env
+    h = home if home is not None else Path.home()
+    sdir = state_dir if state_dir is not None else Path(e.get("OMNIKIT_STATE_DIR") or (h / ".omnikit"))
+    proj = project_for_write(payload, e, sdir, h)
+    if not proj:
+        return ""
+    mem_notes.write_note(sdir, proj["project_id"], "summary", summary, title="壓縮摘要（自動）", source="compact",
+                         session=str(payload.get("session_id") or ""), domain=proj["domain"], env=e)
+    return ""
+
+
+def event_of(raw: str, args: list[str]) -> str:
+    """這次是哪個事件：指令列旗標優先（--stop、--compact），否則看輸入的 hook_event_name。"""
     if "--stop" in args:
-        return True
+        return "Stop"
     try:
         obj = json.loads(raw) if raw.strip() else {}
     except ValueError:
-        return False
-    if not isinstance(obj, dict):
-        return False
-    ev = str(obj.get("hook_event_name") or obj.get("hookEventName") or "").strip()
-    return ev in ("Stop", "SubagentStop")
+        obj = {}
+    ev = str(obj.get("hook_event_name") or obj.get("hookEventName") or "").strip() if isinstance(obj, dict) else ""
+    if "--compact" in args and ev not in ("PreCompact", "PostCompact"):
+        return "PreCompact"
+    return ev
+
+
+def _is_stop_event(raw: str, args: list[str]) -> bool:
+    return event_of(raw, args) in ("Stop", "SubagentStop")
+
+
+def dispatch(raw: str, args: list[str]) -> str:
+    ev = event_of(raw, args)
+    if ev in ("Stop", "SubagentStop"):
+        return handle_stop(raw)
+    if ev == "PreCompact":
+        handle_stop(raw, compacted=True)
+        return ""
+    if ev == "PostCompact":
+        return handle_post_compact(raw)
+    return handle_start(raw)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -150,6 +223,9 @@ def main(argv: list[str] | None = None) -> int:
         assert handle_stop("{}") == ""
         assert _is_stop_event('{"hookEventName": "Stop"}', []) is True
         assert _is_stop_event('{"hook_event_name": "SessionStart"}', []) is False
+        assert event_of("{}", ["--compact"]) == "PreCompact" and event_of('{"hook_event_name": "PostCompact"}', ["--compact"]) == "PostCompact"
+        assert handle_post_compact("{}") == "" and handle_post_compact('{"compact_summary": ""}') == ""
+        assert dispatch('{"hook_event_name": "PreCompact"}', []) == ""
         print("mem_hook.py selftest：全部通過")
         return 0
     try:
@@ -157,7 +233,7 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError):
         raw = ""
     try:
-        out = handle_stop(raw) if _is_stop_event(raw, args) else handle_start(raw)
+        out = dispatch(raw, args)
     except Exception:  # noqa: BLE001  Hook 故障絕不阻斷對話
         return 0
     if out:

@@ -115,7 +115,7 @@ def _parse_now_project_path(raw_line_val: str) -> str:
 
 
 def registered_projects(state_dir: Path, *, env: dict[str, str] | None = None) -> list[dict[str, str]]:
-    """從 cockpit/config.json 與 status/*/NOW.md 讀取已登記專案（不開 git 子行程）。"""
+    """從 cockpit/config.json、status/*/NOW.md 與 mem/projects.json 讀取已登記專案（不開 git 子行程）。"""
     by_id: dict[str, dict[str, str]] = {}
     cfg = state_dir / "cockpit" / "config.json"
     if cfg.is_file():
@@ -164,6 +164,23 @@ def registered_projects(state_dir: Path, *, env: dict[str, str] | None = None) -
                 }
             elif dom:
                 by_id[key]["domain"] = infer_domain(entry.name, raw_val, dom, env=env)
+
+    # 第三來源：omnikit-mem 自動登記的專案（<狀態目錄>/mem/projects.json）；不覆蓋前兩個來源已有的代號
+    auto = state_dir / "mem" / "projects.json"
+    if auto.is_file():
+        try:
+            doc = json.loads(auto.read_text(encoding="utf-8-sig"))
+            for p in (doc.get("projects") or []) if isinstance(doc, dict) else []:
+                if not isinstance(p, dict):
+                    continue
+                pid, raw_path = str(p.get("id") or "").strip(), str(p.get("path") or "").strip()
+                if pid and raw_path and pid.casefold() not in by_id:
+                    by_id[pid.casefold()] = {
+                        "project_id": pid, "root": raw_path,
+                        "domain": infer_domain(pid, raw_path, str(p.get("domain") or ""), env=env),
+                    }
+        except (OSError, ValueError):
+            pass
     return list(by_id.values())
 
 
