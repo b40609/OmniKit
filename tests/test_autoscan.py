@@ -655,6 +655,23 @@ def test_r1_home_named_like_a_field_keeps_json_structure(tmp_path, name):
     assert autoscan.quick_check(home, dict(ENV), out)[0] is None
 
 
+def test_r1_provider_and_driver_keys_survive_when_login_name_is_a_provider(tmp_path):
+    # R1 第 3 項（突變 R3c 補洞）：登入名剛好是 codex 時，by_provider／by_driver 的列舉鍵不能被遮，
+    # 專案名等資料裡同樣的字串照常遮
+    home = tmp_path / "codex"
+    jl(home / ".claude" / "projects" / "D--x" / "a.jsonl", claude_rows("D:\\codex", "hi"))
+    jl(home / ".codex" / "sessions" / "2026" / "12" / "01" / "rollout-a.jsonl",
+       codex_rows("D:\\codex", "Please refactor the parser"))
+    write(home / ".t3" / "userdata" / "settings.json", json.dumps({"providerInstances": {"cx_a": {"driver": "codex"}}}))
+    doc, _, md = run_scan(home, tmp_path)
+    w = doc["history"]["windows"]["60d"]
+    assert w["by_provider"] == {"claude-code": 1, "codex": 1}
+    assert w["permission_modes"] == {"claude-code:bypassPermissions": 1, "codex:on-request/workspace-write": 1}
+    assert doc["t3"]["by_driver"] == {"codex": {"enabled": 1, "disabled": 0}}
+    assert list(w["projects"]) == ["<已遮蔽>"]
+    assert "OpenAI（Codex） 1" in md
+
+
 def test_r1_one_malformed_transcript_does_not_abort_scan(tmp_path):
     # R1 第 4 項：文字區塊 text 是 null 時 TypeError 中止整次掃描，其他正常對話的統計一起沒了
     home = tmp_path / "home"
