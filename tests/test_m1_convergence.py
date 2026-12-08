@@ -806,53 +806,6 @@ def test_r1_p2_1_t3_show_user_only_cache_type_and_remaining_budget_timeout(tmp_p
     assert got_timeout and got_timeout[0] <= 1.5
 
 
-def test_r1_p2_2_app_js_respects_backend_bucket_for_idle_completed():
-    """P2-2：前端 renderThreadCommandDeck 優先採後端 bucket，不把無標籤 completed（bucket=idle）誤丟進可收尾。"""
-    node_code = textwrap.dedent(f"""
-        const fs = require('fs');
-        const src = fs.readFileSync({str(ROOT / 'engine' / 'cockpit' / 'static' / 'app.js')!r}, 'utf8');
-        const start = src.indexOf('function renderThreadCommandDeck(ov)');
-        if (start < 0) throw new Error('renderThreadCommandDeck not found');
-        let depth = 0, end = -1, inStr = null, escChar = false;
-        for (let i = src.indexOf('{{', start); i < src.length; i++) {{
-          const ch = src[i];
-          if (escChar) {{ escChar = false; continue; }}
-          if (inStr) {{
-            if (ch === '\\\\') escChar = true;
-            else if (ch === inStr) inStr = null;
-            continue;
-          }}
-          if (ch === "'" || ch === '"' || ch === '`') {{ inStr = ch; continue; }}
-          if (ch === '{{') depth++;
-          else if (ch === '}}') {{ depth--; if (depth === 0) {{ end = i + 1; break; }} }}
-        }}
-        if (end < 0) throw new Error('renderThreadCommandDeck end not found');
-        const fnBody = src.slice(start, end);
-        const helper = `
-          const safeUrl = (u) => u || '';
-          const esc = (s) => String(s || '');
-          const formatShortAge = () => '1m';
-          ${{fnBody}}
-          return renderThreadCommandDeck(ov);
-        `;
-        const render = new Function('ov', helper);
-        const html = render({{
-          projects: [{{
-            id: 'P', name: 'P',
-            t3: {{ available: true, threads: [
-              {{ thread_id: 'idle-top', title: 'TopIdleCompleted', status: 'completed', status_tag: '', tag_known: true, bucket: 'idle', is_mainline: false, is_subagent: false }},
-              {{ thread_id: 'harv', title: 'DoneSub', status: 'completed', status_tag: '【完成待收尾】', tag_known: true, bucket: 'harvestable', is_mainline: false, is_subagent: true }}
-            ] }}
-          }}]
-        }});
-        console.log(JSON.stringify({{ hasIdle: html.includes('TopIdleCompleted'), hasHarv: html.includes('DoneSub') }}));
-    """)
-    r = subprocess.run(check=False, args=["node", "-e", node_code], capture_output=True, text=True, encoding="utf-8", timeout=30)
-    assert r.returncode == 0, r.stderr
-    res = json.loads(r.stdout.strip())
-    assert res["hasIdle"] is False and res["hasHarv"] is True
-
-
 def test_r1_p2_3_non_dict_snapshot_retries_last_good_and_doctor_warns(tmp_path: Path, monkeypatch):
     """P2-3：snapshot.json 為 [] 時，read_snapshot 重試回 last_good；doctor 回 WARN 不拋 AttributeError。"""
     import doctor

@@ -15,13 +15,14 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "engine" / "scripts"))
+
+from engine.cockpit import memory_view, server
+
+sys.path.insert(0, str(ROOT / "engine" / "scripts"))  # memory_view 已加過；這裡寫明，下面的 import 不靠副作用
 
 import mem
 import mem_gate
 import mem_notes
-
-from engine.cockpit import memory_view, server
 
 TOKEN = "mem-page-token"
 PID = "DemoProj"
