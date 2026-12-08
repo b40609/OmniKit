@@ -28,3 +28,17 @@
 - E2 的 +0.33 只靠 1 題 3 次裡差 1 次。without 臂唯一失敗的那次答 `_compare_py_test_sources`（`scan_test_tampering_ast` 呼叫的比對函式），評審照「要指出 `scan_test_tampering_ast`」判 FAIL；換個評分標準這題可能 3/3 對 3/3。另外 3 題裸模型就 3/3，表示「從檔名找得到的」索引條目沒有量得到的作用，索引的價值集中在檔名看不出來的符號（例如 `wiring_audit.py::scan_test_tampering_ast`）。
 - E1 的 +1.00 很明確：留下的兩題都是「壓縮摘要把數字寫錯」，有這條規則的一臂 6/6 次去讀原檔並糾正，沒有的一臂 0/6 照摘要回答。
 - 限制同 `preregistration.md` 第 5 節：只測 Sonnet；with 臂是「只有這段文字」對「什麼都沒有」；注入方式是 SessionStart hook 輸出，不是真的 `CLAUDE.md`；每題 3 次，0.17 門檻不是統計顯著。pstack 的 `no-prose` 用三臂（全部／只領域／最少），這次只有兩臂。
+
+## 預登記之後的程式修補（PR #76 第 1 輪審查）
+
+- `c21de00` 修了 `skill_eval.py` 兩處（審查 B1、B2）：
+  - `--allow-tools` 在 Windows 上會濾掉各種寫法的 Bash／PowerShell／Monitor，以 `-` 開頭的項目直接拒收。
+  - 校準閘只把失敗的 run 算成環境錯誤，並補上 v1 樣本裡漏抓的拒讀說法。
+- `preregistration-v2.sha256` 沒改。它的第 4 行鎖的是 v2 執行當時（`38a848d`）的 `skill_eval.py`，雜湊 `21b53595…`；現在工作樹的版本和它對不上，是預期的。
+- 審查建議把這段寫在 `preregistration-v2.md` 末尾。但 `preregistration-v2.sha256` 也鎖了 `preregistration-v2.md` 本身，改它會讓預登記雜湊驗不過，所以改寫在這裡。
+- `preregistration-v2.md:3` 寫「03:25」是筆誤。以 git 時間線為準：`b04d076` 03:19:34、`38a848d` 03:21:24，v2 結果產生於 03:23–03:26。
+- 對判定的影響：
+  - E2：用修補後的邏輯重算 `results/v2/E2-ablation.raw.json` 的裸模型臂，`nav-test-tamper` 仍是 `keep_calibrated`，env_errors 0。
+  - E1：v2 的逐次原始紀錄沒留，沒辦法重算。v2 所有題目在舊邏輯下 env_errors 都是 0。這次修補改了兩件事：
+    - (a) 通過的 run 不再算成環境錯誤：只會讓數字變小，原本是 0 的不受影響。
+    - (b) 失敗的 run 多認幾種拒讀說法：有沒有改到 E1 的校準結果**沒驗證**。v2 已授權讀 fixture，照理受測者不會被擋。
