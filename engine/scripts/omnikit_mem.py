@@ -745,12 +745,17 @@ def main(argv: list[str] | None = None, *, cwd: str | Path | None = None, env: d
         return 2
     pid, domain = proj["project_id"], proj["domain"]
 
-    if args.cmd in ("search", "context", "get", "supersede", "forget"):  # 後兩個要照索引裡那一筆的領域判斷能不能動
+    sem_search_on = (
+        args.cmd == "search"
+        and mem_optional.load_config(state, pid)["semantic"]["enabled"] is True
+    )
+    if not sem_search_on and args.cmd in ("search", "context", "get", "supersede", "forget"):  # 後兩個要照索引裡那一筆的領域判斷能不能動
         with contextlib.suppress(OSError, ValueError, mem.sqlite3.Error):
             mem_notes.ensure_index(state, pid, domain=domain, env=dict(e))
     if args.cmd == "search":
         res = mem_search.search(state, pid, args.query, limit=args.limit, domain=domain, cross_project=args.cross_project,
-                                kinds=set(args.kind) or None, include_sessions=not args.no_sessions, env=dict(e))
+                                kinds=set(args.kind) or None, include_sessions=not args.no_sessions, env=dict(e),
+                                cwd=here, home=home)
     elif args.cmd == "context":
         res = mem_search.context(state, pid, args.doc_id, query=args.query, before=args.before, after=args.after,
                                  domain=domain, env=dict(e))

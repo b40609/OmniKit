@@ -10,8 +10,11 @@ import os
 import subprocess
 import sys
 import urllib.error
+import urllib.request
+import urllib.response
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -179,7 +182,11 @@ def test_per_project_toggle_and_work_domain_hard_forbidden(tmp_path: Path) -> No
 
     # 2. 單專案開啟 SideApp（支援 --spare-command 帶 -- 旗標），不影響 OtherSide
     rc_set, _ = _cli(
-        ["optional", "set", "--driver", "spare_cli", "--spare-cli", "on", "--spare-command", "spare-cli --headless"],
+        [
+            "optional", "set", "--driver", "spare_cli", "--spare-cli", "on",
+            "--spare-command", "spare-cli --headless",
+            "--spare-home", str(tmp_path / "spare-side"),
+        ],
         cwd=personal_root, state=state, home=home,
     )
     assert rc_set == 0
@@ -387,15 +394,18 @@ def test_three_tier_drivers_and_graceful_fallback_preserve_truth_files(tmp_path:
     assert bad_url["ok"] is False and "loopback" in bad_url["error"]
 
     # 測試 5 種選配驅動異常：CLI 逾時、CLI 非零結束碼、本機模型連線錯誤、本機模型回祈使規則句、本機模型空回應
+    spare_home = str(tmp_path / "spare-resilient")
     mem_optional.configure_project(
         state, "ResilientApp", extract_driver="spare_cli", spare_cli_enabled=True,
-        spare_cli_command=["spare-cli"], cwd=proj_root, env={}, home=home,
+        spare_cli_command=["spare-cli"], spare_cli_home=spare_home, cwd=proj_root, env={}, home=home,
     )
     failures = [
         ("spare_cli", mem_optional.SpareCliSummaryDriver(
-            ["spare-cli"], runner=lambda cmd, s, e, t: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, t)))),
+            ["spare-cli"], home_dir=spare_home,
+            runner=lambda cmd, s, e, t: (_ for _ in ()).throw(subprocess.TimeoutExpired(cmd, t)))),
         ("spare_cli", mem_optional.SpareCliSummaryDriver(
-            ["spare-cli"], runner=lambda cmd, s, e, t: (127, "", "command not found"))),
+            ["spare-cli"], home_dir=spare_home,
+            runner=lambda cmd, s, e, t: (127, "", "command not found"))),
         ("local_model", mem_optional.LocalModelSummaryDriver(
             model="local-3b", transport=lambda ep, pl, t: (_ for _ in ()).throw(urllib.error.URLError("connection refused")))),
         ("local_model", mem_optional.LocalModelSummaryDriver(
@@ -532,7 +542,7 @@ def test_optional_semantic_search_hybrid_rerank_and_seamless_fts5_fallback(tmp_p
 
     # 1. 預設關閉時：用完全換句話說的查詢（字面 0 重疊），純 FTS5 回查無
     paraphrase_q = "網路瞬斷恢復後為什麼漏掉即時通知"
-    fts_only = mem_search.search(state, "SearchApp", paraphrase_q, domain="personal", env={})
+    fts_only = mem_search.search(state, "SearchApp", paraphrase_q, domain="personal", cwd=proj_root, home=home, env={})
     assert fts_only["abstained"] is True and fts_only["results"] == []
 
     # 2. 啟用向量語意後端並建立預建索引 semantic.sqlite，驗證查詢期 0 寫入且能命中換句話說目標
@@ -578,7 +588,9 @@ def test_optional_semantic_search_hybrid_rerank_and_seamless_fts5_fallback(tmp_p
         return emb_backend.score_documents(q, docs, state_dir=state, project_id="SearchApp")
 
     mem_semantic.register_custom_backend("SearchApp", mem_semantic.CallableSemanticBackend(checking_scorer))
-    sem_hit = mem_search.search(state, "SearchApp", paraphrase_q, domain="personal", cross_project=True, env={})
+    sem_hit = mem_search.search(
+        state, "SearchApp", paraphrase_q, domain="personal", cross_project=True, cwd=proj_root, home=home, env={},
+    )
     after_digests = dir_digests()
     assert before_digests == after_digests, "語意搜尋查詢期間必須 100% 唯讀，不得寫入或新增檔案"
 
@@ -607,12 +619,16 @@ def test_optional_semantic_search_hybrid_rerank_and_seamless_fts5_fallback(tmp_p
             domain="personal", day="2026-12-08",
         )
     mem_notes.ensure_index(state, "SearchApp", domain="personal", env={})
-    dense_hit = mem_search.search(state, "SearchApp", paraphrase_q, limit=5, domain="personal", env={})
+    dense_hit = mem_search.search(
+        state, "SearchApp", paraphrase_q, limit=5, domain="personal", cwd=proj_root, home=home, env={},
+    )
     assert len((dense_hit["text"].replace("\n", "\r\n") + "\r\n").encode("utf-8")) <= mem_search.MAX_TOTAL_BYTES
 
     # 3. 語意後端逾時或壞掉時：無縫透明退回純 FTS5（與未開語意層的 FTS5 結果完全一致）
     mem_optional.configure_project(state, "SearchApp", semantic_enabled=False, cwd=proj_root, env={}, home=home)
-    baseline_fts = mem_search.search(state, "SearchApp", "WebSocket lastEventId", domain="personal", env={})
+    baseline_fts = mem_search.search(
+        state, "SearchApp", "WebSocket lastEventId", domain="personal", cwd=proj_root, home=home, env={},
+    )
     assert baseline_fts["abstained"] is False
 
     mem_optional.configure_project(state, "SearchApp", semantic_enabled=True, semantic_provider="custom",
@@ -621,7 +637,9 @@ def test_optional_semantic_search_hybrid_rerank_and_seamless_fts5_fallback(tmp_p
         "SearchApp",
         mem_semantic.CallableSemanticBackend(lambda q, ds: (_ for _ in ()).throw(TimeoutError("semantic backend down"))),
     )
-    degraded = mem_search.search(state, "SearchApp", "WebSocket lastEventId", domain="personal", env={})
+    degraded = mem_search.search(
+        state, "SearchApp", "WebSocket lastEventId", domain="personal", cwd=proj_root, home=home, env={},
+    )
     assert [r["id"] for r in degraded["results"]] == [r["id"] for r in baseline_fts["results"]]
     assert degraded["text"] == baseline_fts["text"]
 
@@ -678,3 +696,235 @@ def test_security_boundary_mutation_detection_harnesses(tmp_path: Path, monkeypa
         target_domain="personal", for_spare_cli=True, state_dir=state, env={},
     )
     assert fake_sk not in safe_p["excerpt"]
+
+
+# ---------- 8. R1 審查 7 項阻擋缺陷正式自動化回歸測試 ----------
+
+def test_r1_batch_domain_preflight_blocks_unknown_and_post_budget_work(tmp_path: Path) -> None:
+    """R1 #1：缺領域、非字串領域與排在 bytes 額度之後的 work/work/* 紀錄，皆必須於組裝前整批封鎖（0 bytes）。"""
+    _home, state, _repo = _setup_project(tmp_path, "BatchAudit", "personal")
+
+    def rec(dom: Any, text: str = "Synthetic note.") -> dict[str, Any]:
+        return {"domain": dom, "role": "user", "text": text}
+
+    cases: list[list[dict[str, Any]]] = [
+        [rec("work"), rec("personal")],
+        [rec(None)],
+        [{"role": "user", "text": "missing domain key"}],
+        [rec(12)],
+        [rec("personal", "Synthetic record fragment. " * 12), rec("personal"), rec("work/sub")],
+    ]
+    for rows in cases:
+        res = mem_optional.prepare_outbound_payload(
+            rows, target_domain="personal", for_spare_cli=True, state_dir=state, env={}, max_bytes=64,
+        )
+        assert res["ok"] is False
+        assert res["blocked"] == "work_domain_record"
+        assert res["records"] == 0
+        assert res["bytes"] == 0
+        assert res["excerpt"] == ""
+
+
+def test_r1_spare_cli_requires_isolated_home_and_scrubs_parent_secrets(tmp_path: Path) -> None:
+    """R1 #2：未指定獨立備用設定目錄或指回主帳號目錄時硬拒送；子行程環境採白名單，不繼承父行程機密環境變數。"""
+    home, state, proj_root = _setup_project(tmp_path, "SpareEnvApp", "personal")
+    observed: dict[str, Any] = {}
+
+    def spy_runner(_cmd: list[str], _txt: str, child_env: dict[str, str], _to: float) -> tuple[int, str, str]:
+        observed["called"] = True
+        observed["env"] = dict(child_env)
+        return 0, "安全的備用帳號摘要結果。", ""
+
+    parent_env = {
+        "DEMO_API_KEY": "synthetic-secret-placeholder",
+        "OPENAI_API_KEY": "synthetic-openai-placeholder",
+        "CLAUDE_CONFIG_DIR": str(home / ".claude"),
+        "CODEX_HOME": str(home / ".codex"),
+        "APPDATA": str(home / "AppData" / "Roaming"),
+        "LOCALAPPDATA": str(home / "AppData" / "Local"),
+        "PATH": "/usr/bin",
+    }
+
+    # 1. 缺 home_dir：validate_ready 拒絕，spy_runner 0 次呼叫
+    missing_drv = mem_optional.SpareCliSummaryDriver(["fixture-cli"], base_env=parent_env, runner=spy_runner)
+    with pytest.raises(RuntimeError, match="home_dir"):
+        missing_drv.extract(mem_optional.ExtractRequest("SpareEnvApp", "personal", "s1", "節錄", 1, 6))
+    assert not observed
+
+    # 2. home_dir 指回父行程主帳號 CLAUDE_CONFIG_DIR：同樣拒絕
+    same_root_drv = mem_optional.SpareCliSummaryDriver(
+        ["fixture-cli"], home_dir=str(home / ".claude"), base_env=parent_env, runner=spy_runner,
+    )
+    with pytest.raises(RuntimeError, match="主帳號"):
+        same_root_drv.extract(mem_optional.ExtractRequest("SpareEnvApp", "personal", "s1", "節錄", 1, 6))
+    assert not observed
+
+    # 3. distill_session 在未設 spare_cli_home 時退回預設層且 0 次呼叫 runner、0 筆 outbound log
+    mem_optional.configure_project(
+        state, "SpareEnvApp", extract_driver="spare_cli", spare_cli_enabled=True,
+        spare_cli_command=["fixture-cli"], spare_cli_home="", cwd=proj_root, home=home, env={},
+    )
+    fb = mem_optional.distill_session(
+        state, "SpareEnvApp", "s-no-home",
+        records=[{"role": "user", "text": "測試缺備用目錄退回預設層", "domain": "personal"}],
+        cli_runner=spy_runner, cwd=proj_root, home=home, env=parent_env,
+    )
+    assert fb["ok"] is True and fb["driver"] == "default" and fb["fallback_from"] == "spare_cli"
+    assert not observed and mem_optional.read_outbound_log(state, "SpareEnvApp", cwd=proj_root, home=home, env={}) == []
+
+    # 4. 指定獨立備用目錄：正常執行，且父行程所有機密變數與主帳號路徑完全被阻斷與覆寫
+    spare_dir = str(home / "spare-fixture")
+    ok_drv = mem_optional.SpareCliSummaryDriver(
+        ["fixture-cli"], home_dir=spare_dir, base_env=parent_env, runner=spy_runner,
+    )
+    out = ok_drv.extract(mem_optional.ExtractRequest("SpareEnvApp", "personal", "s2", "安全節錄", 1, 12))
+    assert out.summary == "安全的備用帳號摘要結果。"
+    cenv = observed["env"]
+    assert "DEMO_API_KEY" not in cenv
+    assert "OPENAI_API_KEY" not in cenv
+    assert cenv["CLAUDE_CONFIG_DIR"] == spare_dir
+    assert cenv["CODEX_HOME"] == spare_dir
+    assert cenv["HOME"] == spare_dir
+    assert cenv["USERPROFILE"] == spare_dir
+    assert cenv["APPDATA"] != parent_env["APPDATA"]
+    assert cenv["LOCALAPPDATA"] != parent_env["LOCALAPPDATA"]
+    assert cenv["OMNIKIT_MEM"] == "off" and cenv["OMNIKIT_HARNESS"] == "off"
+
+
+def test_r1_loopback_http_bypasses_system_proxy_on_both_drivers() -> None:
+    """R1 #3：摘要與語意兩個 HTTP 驅動皆須停用系統 ProxyHandler，確保請求直連 127.0.0.1 不被導向外部代理。"""
+    targets: list[str] = []
+
+    def intercept(_handler: Any, req: urllib.request.Request) -> Any:
+        targets.append(req.host)
+        resp = urllib.response.addinfourl(io.BytesIO(b'{"response":"ok","embeddings":[[0.1,0.2]]}'), {}, req.full_url, 200)
+        resp.msg = "OK"
+        return resp
+
+    with (
+        patch.object(urllib.request, "getproxies", return_value={"http": "http://proxy.invalid:8080", "https": "http://proxy.invalid:8080"}),
+        patch.object(urllib.request, "proxy_bypass", return_value=False),
+        patch.object(urllib.request.HTTPHandler, "http_open", intercept),
+    ):
+        mem_optional._default_http_transport("http://127.0.0.1:11434/api/generate", {"model": "m", "prompt": "p"}, 0.1)
+        mem_semantic._ollama_embed_http("http://127.0.0.1:11434/api/embed", "fixture-emb", ["synthetic"], 0.1)
+
+    assert targets == ["127.0.0.1:11434", "127.0.0.1:11434"]
+
+
+def test_r1_malformed_endpoints_and_huge_json_int_fail_closed_without_crashing_fts(tmp_path: Path) -> None:
+    """R1 #4：端點型別錯誤或非法值須強制關閉 enabled=False；超大整數 timeout 不得引發 OverflowError 炸毀預設 FTS 搜尋。"""
+    home, state, proj_root = _setup_project(tmp_path, "CfgGuard", "personal")
+    note = mem_notes.write_note(state, "CfgGuard", "pitfall", "Synthetic database migration pitfall.", domain="personal")
+    assert note["ok"]
+
+    cpath = mem_optional.config_path(state, "CfgGuard")
+    cpath.parent.mkdir(parents=True, exist_ok=True)
+    malformed = mem_optional.default_config()
+    malformed["semantic"].update(enabled=True, provider="ollama", model="fixture", endpoint=5)
+    malformed["extract"]["local_model"].update(enabled=True, model="fixture", endpoint=[])
+    cpath.write_text(json.dumps(malformed), encoding="utf-8")
+
+    resolved = mem_optional.load_config(state, "CfgGuard")
+    assert resolved["semantic"]["enabled"] is False
+    assert resolved["extract"]["local_model"]["enabled"] is False
+
+    huge_num = mem_optional.default_config()
+    huge_num["semantic"]["timeout_s"] = 10**400
+    huge_num["extract"]["spare_cli"]["timeout_s"] = 10**400
+    cpath.write_text(json.dumps(huge_num), encoding="utf-8")
+
+    rc, out = _cli(["search", "database", "-p", "CfgGuard", "--json"], cwd=proj_root, state=state, home=home)
+    assert rc == 0
+    parsed = json.loads(out)
+    assert parsed["ok"] is True and parsed["results"][0]["id"] == note["id"]
+
+
+def test_r1_disabled_semantic_reindex_refuses_to_embed_or_create_db(tmp_path: Path) -> None:
+    """R1 #5：optional disable（semantic.enabled=False）後執行 reindex-semantic 必須拒絕送出文件且不建立 semantic.sqlite。"""
+    home, state, proj_root = _setup_project(tmp_path, "InertSem", "personal")
+    mem_notes.write_note(state, "InertSem", "pitfall", "測試停用後重建指令必須完全無害拒送。", domain="personal")
+
+    enabled = mem_optional.configure_project(
+        state, "InertSem", domain="personal", cwd=proj_root, home=home, env={},
+        semantic_enabled=True, semantic_provider="ollama", semantic_model="fixture-model",
+    )
+    assert enabled["ok"] is True
+    rc_off, _ = _cli(["optional", "disable", "-p", "InertSem"], cwd=proj_root, state=state, home=home)
+    assert rc_off == 0 and mem_optional.load_config(state, "InertSem")["semantic"]["enabled"] is False
+
+    batches: list[int] = []
+
+    def spy_embed(_self: Any, texts: list[str], _timeout: float) -> list[list[float]]:
+        batches.append(len(texts))
+        return [[1.0] for _ in texts]
+
+    with patch.object(mem_semantic.EmbeddingSemanticBackend, "embed", spy_embed):
+        rc_reidx, out_reidx = _cli(["optional", "reindex-semantic", "-p", "InertSem"], cwd=proj_root, state=state, home=home)
+
+    sem_db = mem.mem_dir(state, "InertSem") / mem_semantic.SEMANTIC_DB_FILE
+    assert rc_reidx != 0
+    assert "停用" in out_reidx
+    assert batches == []
+    assert not sem_db.exists()
+
+
+def test_r1_default_cwd_enforces_g6_isolation_and_cli_semantic_search_zero_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R1 #6 & #7：選配 API 省略 cwd 時預設檢核實際工作目錄（G6 阻斷）；啟用語意之 CLI search 查詢期零寫入（不重建 index.sqlite）。"""
+    home, state, proj_root = _setup_project(tmp_path, "G6AndRO", "personal")
+    note = mem_notes.write_note(state, "G6AndRO", "pitfall", "唯讀語意查詢測試紀錄 database pool。", domain="personal")
+    assert note["ok"]
+
+    # 先在正常專案目錄啟用 custom 語意搜尋
+    ok_cfg = mem_optional.configure_project(
+        state, "G6AndRO", domain="personal", cwd=proj_root, home=home, env={},
+        semantic_enabled=True, semantic_provider="custom",
+    )
+    assert ok_cfg["ok"] is True
+    cpath = mem_optional.config_path(state, "G6AndRO")
+    cfg_bytes_before = cpath.read_bytes()
+
+    # #7：刪除 index.sqlite 後執行 CLI search（啟用語意），不得重建 index.sqlite，且可從真相檔唯讀召回
+    idx_db = mem.mem_dir(state, "G6AndRO") / "index.sqlite"
+    idx_db.unlink()
+    mem_semantic.register_custom_backend(
+        "G6AndRO",
+        mem_semantic.CallableSemanticBackend(lambda _q, ds: {str(d["doc_id"]): 0.91 for d in ds}),
+    )
+    rc_s, out_s = _cli(["search", "無字面重疊查詢", "-p", "G6AndRO", "--json"], cwd=proj_root, state=state, home=home)
+    assert rc_s == 0
+    assert not idx_db.exists(), "啟用語意的 CLI search 查詢期必須 0 寫入，不得重建 index.sqlite"
+    assert json.loads(out_s)["results"][0]["id"] == note["id"]
+
+    # #6：切換當前工作目錄至 G6 盲審 linked worktree，並省略 cwd 參數呼叫選配 API
+    blind_wt = home / ".t3" / "worktrees" / "G6AndRO" / "review-b8-audit"
+    blind_wt.mkdir(parents=True)
+    git_wt_dir = proj_root / ".git" / "worktrees" / "review-b8-audit"
+    git_wt_dir.mkdir(parents=True)
+    (git_wt_dir / "HEAD").write_text("ref: refs/heads/feat/demo\n", encoding="utf-8")
+    (git_wt_dir / "commondir").write_text("../..\n", encoding="utf-8")
+    (blind_wt / ".git").write_text(f"gitdir: {git_wt_dir.as_posix()}\n", encoding="utf-8")
+
+    monkeypatch.chdir(blind_wt)
+    assert mem_gate.isolation_reason(Path.cwd(), env={}, state_dir=state, home=home).startswith("G6:")
+
+    implicit_cfg = mem_optional.configure_project(state, "G6AndRO", env={}, home=home, semantic_enabled=False)
+    assert implicit_cfg["ok"] is False and implicit_cfg.get("isolated") is True
+    assert cpath.read_bytes() == cfg_bytes_before, "省略 cwd 時站在 G6 目錄不得寫入設定檔"
+
+    implicit_distill = mem_optional.distill_session(
+        state, "G6AndRO", "sess-g6",
+        records=[{"role": "user", "text": "不該被送出", "domain": "personal"}],
+        env={}, home=home,
+    )
+    assert implicit_distill["ok"] is False and implicit_distill.get("isolated") is True
+
+    sem_called: list[str] = []
+    mem_semantic.register_custom_backend(
+        "G6AndRO",
+        mem_semantic.CallableSemanticBackend(lambda q, _ds: (sem_called.append(q), {})[1]),
+    )
+    mem_search.search(state, "G6AndRO", "無字面重疊查詢", domain="personal", env={}, home=home)
+    assert sem_called == [], "省略 cwd 時站在 G6 目錄不得呼叫語意後端"

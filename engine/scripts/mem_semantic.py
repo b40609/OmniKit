@@ -30,6 +30,7 @@ import sys
 import tempfile
 import urllib.request
 from collections.abc import Callable, Mapping
+from datetime import date
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -124,7 +125,7 @@ def _ollama_embed_http(endpoint: str, model: str, texts: list[str], timeout_s: f
         raise ValueError("未指定語意模型名稱")
     if not texts:
         return []
-    opener = urllib.request.build_opener(mem_optional._NoRedirectHandler())
+    opener = mem_optional.build_loopback_opener()
     clipped = [(t or "")[:MAX_EMBED_CHARS] for t in texts]
     if endpoint.rstrip("/").endswith("/api/embeddings"):
         vecs: list[list[float]] = []
@@ -297,12 +298,17 @@ def resolve_backend(
     project_id: str,
     *,
     explicit_backend: SemanticBackend | ScoreFn | None = None,
+    cwd: str | Path | None = None,
     env: dict[str, str] | None = None,
+    home: Path | None = None,
 ) -> tuple[SemanticBackend | None, dict[str, Any]]:
-    """判斷該次搜尋是否啟用語意層。預設未開啟時回傳 (None, cfg)，呼叫端走純 FTS5 零開銷路徑。"""
-    if mem_optional.isolation_violation(None, state_dir=state_dir, env=env):
+    """判斷該次搜尋是否啟用語意層。預設未開啟或命中隔離區時回傳 (None, cfg)，呼叫端走純 FTS5 零開銷路徑。"""
+    if mem_optional.isolation_violation(cwd, state_dir=state_dir, env=env, home=home):
         return None, mem_optional.default_config()["semantic"]
-    cfg = mem_optional.load_config(state_dir, project_id)["semantic"]
+    try:
+        cfg = mem_optional.load_config(state_dir, project_id)["semantic"]
+    except Exception:  # noqa: BLE001
+        return None, mem_optional.default_config()["semantic"]
     if explicit_backend is not None:
         if callable(explicit_backend) and not hasattr(explicit_backend, "score_documents"):
             return CallableSemanticBackend(explicit_backend), cfg
@@ -365,6 +371,82 @@ def load_eligible_docs(
     return out
 
 
+def load_eligible_truth_docs_readonly(
+    state_dir: Path,
+    project_id: str,
+    *,
+    forgotten: set[str],
+    target_domain: str,
+    kinds: set[str] | None,
+    env: dict[str, str] | None = None,
+    limit_rows: int = MAX_CANDIDATE_SCAN,
+) -> list[dict[str, Any]]:
+    """當 index.sqlite 不存在且語意查詢維持零寫入時，純唯讀從文字真相檔載入符合隔離規則的候選至記憶體。"""
+    import mem_notes
+    pid = status_mod.validate_project_id(project_id)
+    pdir = mem.status_proj_dir(state_dir, pid)
+    proj_domain = mem_notes.proj_domain_of(state_dir, pid, target_domain, env)
+    rows: list[dict[str, Any]] = []
+    for d in mem.list_decisions(state_dir, pid):
+        m = d["meta"]
+        did = str(m.get("id") or "")
+        if not did or did in forgotten:
+            continue
+        rows.append(mem._doc_row(
+            did, "decision", d["rel"], mem.redact(str(m.get("title") or did), state_dir=state_dir, env=env),
+            mem.redact(d["body"], state_dir=state_dir, env=env), str(m.get("domain") or proj_domain).lower(),
+            str(m.get("valid_from") or "")[:10], mem.tree_context_for(pid, d["rel"]),
+            status_v=str(m.get("status") or "active").lower(),
+            decided_by=str(m.get("decided_by") or "user").lower(),
+            recorded_at=str(m.get("recorded_at") or m.get("valid_from") or "")[:10],
+            invalid_at=str(m.get("invalid_at"))[:10] if m.get("invalid_at") else None,
+            superseded_by=str(m.get("superseded_by")) if m.get("superseded_by") else None,
+            why=mem.redact(str(m.get("why") or ""), state_dir=state_dir, env=env),
+            revisit_when=mem.redact(str(m.get("revisit_when") or ""), state_dir=state_dir, env=env),
+        ))
+    for note in mem_notes.list_notes(state_dir, pid):
+        if str(note["meta"]["id"]) in forgotten:
+            continue
+        rows.append(mem_notes._row_for(pid, note, proj_domain, state_dir, env))
+    for sub_name in ("specs", "handoffs", "reports"):
+        sfolder = pdir / sub_name
+        if not sfolder.is_dir():
+            continue
+        for fp in sorted(sfolder.rglob("*.md")):
+            rel = fp.relative_to(pdir).as_posix()
+            doc_id = f"doc:{rel}"
+            if mem.is_excluded_path(fp) or doc_id in forgotten:
+                continue
+            try:
+                raw = fp.read_text(encoding="utf-8-sig", errors="replace")[:32768]
+            except OSError:
+                continue
+            title = next((ln.lstrip("# ").strip() for ln in raw.splitlines() if ln.strip()), fp.stem)
+            m_dt = mem._ABS_DATE_RE.search(fp.name)
+            dt_s = m_dt.group(0) if m_dt else date.fromtimestamp(fp.stat().st_mtime).isoformat()
+            rows.append(mem._doc_row(
+                doc_id, sub_name[:-1], rel, mem.redact(title[:160], state_dir=state_dir, env=env),
+                mem.redact(raw, state_dir=state_dir, env=env), mem_notes.doc_domain(raw, proj_domain), dt_s,
+                mem.tree_context_for(pid, rel), decided_by="doc",
+            ))
+
+    out: list[dict[str, Any]] = []
+    for doc in rows:
+        if doc["doc_id"] in forgotten or not mem._domain_matches(doc["domain"], target_domain):
+            continue
+        if doc["status"] in ("retracted", "proposed") or (kinds and doc["kind"] not in kinds):
+            continue
+        title, body = doc.get("title") or "", doc.get("body") or ""
+        if title and body.lstrip("#-* ").startswith(title):
+            title = ""
+        doc["_text"] = "\n".join(x for x in (title, doc.get("why") or "", body) if x)
+        doc["_final"] = False
+        out.append(doc)
+        if len(out) >= limit_rows:
+            break
+    return out
+
+
 def safe_score_documents(
     backend: SemanticBackend,
     query: str,
@@ -395,22 +477,39 @@ def build_semantic_index(
     env: dict[str, str] | None = None,
     home: Path | None = None,
 ) -> dict[str, Any]:
-    """顯式預建單一專案的可刪語意向量快取 semantic.sqlite（查詢期只讀不寫）。"""
+    """顯式預建單一專案的可刪語意向量快取 semantic.sqlite（語意層停用時立即拒送並回傳錯誤；查詢期只讀不寫）。"""
     iso = mem_optional.isolation_violation(cwd, state_dir=state_dir, env=env, home=home)
     if iso:
         return {"ok": False, "isolated": True, "reason": iso, "indexed": 0}
     pid = status_mod.validate_project_id(project_id)
+    cfg = mem_optional.load_config(state_dir, pid)["semantic"]
+    if cfg.get("enabled") is not True:
+        return {
+            "ok": False,
+            "disabled": True,
+            "error": f"專案 {pid} 的選配語意搜尋層已停用（enabled=false），拒絕送出文件或建立語意向量快取",
+            "indexed": 0,
+        }
     import mem_notes
     dom = mem_notes.proj_domain_of(state_dir, pid, domain, env)
     mem_notes.ensure_index(state_dir, pid, domain=dom, env=env)
-    cfg = mem_optional.load_config(state_dir, pid)["semantic"]
     emb_backend = backend
     if emb_backend is None:
-        ep = str(cfg.get("endpoint") or "")
-        mdl = str(cfg.get("model") or "").strip()
-        if not mem_optional.is_loopback_url(ep) or not mdl:
-            return {"ok": False, "error": "尚未設定有效的本機語意模型（需 loopback endpoint 與 model 名稱）", "indexed": 0}
-        emb_backend = EmbeddingSemanticBackend(name="ollama", endpoint=ep, model=mdl)
+        prov = str(cfg.get("provider") or "none").lower()
+        if prov == "custom":
+            cand = _CUSTOM_BACKENDS.get(pid.casefold()) or _CUSTOM_BACKENDS.get("*")
+            if isinstance(cand, EmbeddingSemanticBackend):
+                emb_backend = cand
+            else:
+                return {"ok": False, "error": "自訂語意後端未提供向量 embed 介面，無須建立 semantic.sqlite", "indexed": 0}
+        elif prov == "ollama":
+            ep = str(cfg.get("endpoint") or "")
+            mdl = str(cfg.get("model") or "").strip()
+            if not mem_optional.is_loopback_url(ep) or not mdl:
+                return {"ok": False, "error": "尚未設定有效的本機語意模型（需 loopback endpoint 與 model 名稱）", "indexed": 0}
+            emb_backend = EmbeddingSemanticBackend(name="ollama", endpoint=ep, model=mdl)
+        else:
+            return {"ok": False, "error": f"語意搜尋後端為 {prov}，無法建立向量快取", "indexed": 0}
 
     mdir = mem.mem_dir(state_dir, pid)
     forgotten = mem.load_forgotten(state_dir, pid)

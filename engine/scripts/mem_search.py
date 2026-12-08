@@ -309,7 +309,7 @@ def search(
     state_dir: Path, project_id: str, query: str, *, limit: int = DEFAULT_LIMIT, domain: str = "",
     cross_project: bool = False, kinds: set[str] | None = None, include_sessions: bool = True,
     env: dict[str, str] | None = None, max_bytes: int = MAX_TOTAL_BYTES, min_local: float = MIN_LOCAL,
-    semantic_backend: Any = None,
+    semantic_backend: Any = None, cwd: str | Path | None = None, home: Path | None = None,
 ) -> dict[str, Any]:
     """第一步：回精簡索引。預設只搜當前專案；cross_project 也只跨同一個 domain。選配語意層未啟用或故障時透明退回純 FTS5。"""
     if _isolated(env):
@@ -321,7 +321,12 @@ def search(
     if cross_project:
         pids += [p["project_id"] for p in mem_gate.registered_projects(state_dir, env=env)
                  if p["project_id"].casefold() != pid.casefold() and mem._domain_matches(p["domain"], target_domain)]
-    sem_backend, sem_cfg = mem_semantic.resolve_backend(state_dir, pid, explicit_backend=semantic_backend, env=env)
+    try:
+        sem_backend, sem_cfg = mem_semantic.resolve_backend(
+            state_dir, pid, explicit_backend=semantic_backend, cwd=cwd, env=env, home=home,
+        )
+    except Exception:  # noqa: BLE001
+        sem_backend, sem_cfg = None, {}
     scored: list[dict[str, Any]] = []
     if sem_backend is None:
         for cur in pids:
@@ -353,7 +358,8 @@ def search(
         for cur in pids:
             mdir = mem.mem_dir(state_dir, cur)
             forgotten, marks = mem.load_forgotten(state_dir, cur), load_marks(state_dir, cur)
-            dbs = [mdir / "index.sqlite"] + ([mdir / "episodic.sqlite"] if include_sessions else [])
+            idx_db = mdir / "index.sqlite"
+            dbs = [idx_db] + ([mdir / "episodic.sqlite"] if include_sessions else [])
             for db in dbs:
                 for doc in score_db(db, terms):
                     if doc["doc_id"] in forgotten or not mem._domain_matches(doc["domain"], target_domain):
@@ -370,7 +376,14 @@ def search(
                     skey = mem_semantic.doc_score_key(doc)
                     seen_keys.add(skey)
                     pool.append(doc)
-                for doc in mem_semantic.load_eligible_docs(db, forgotten=forgotten, target_domain=target_domain, kinds=kinds):
+                extra_docs = (
+                    mem_semantic.load_eligible_truth_docs_readonly(
+                        state_dir, cur, forgotten=forgotten, target_domain=target_domain, kinds=kinds, env=env,
+                    )
+                    if db == idx_db and not idx_db.is_file()
+                    else mem_semantic.load_eligible_docs(db, forgotten=forgotten, target_domain=target_domain, kinds=kinds)
+                )
+                for doc in extra_docs:
                     doc["_pid"] = cur
                     skey = mem_semantic.doc_score_key(doc)
                     if skey in seen_keys:

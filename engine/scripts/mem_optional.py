@@ -28,6 +28,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -64,6 +65,12 @@ DEFAULT_LOCAL_SEMANTIC_ENDPOINT = "http://127.0.0.1:11434/api/embed"
 MAX_EXTRACT_BYTES = 12_000
 _AGY_BIN_RE = re.compile(r"(?i)^(?:agy|antigravity)(?:\.(?:exe|cmd|bat|ps1))?$")
 _REDACTED_ONLY_RE = re.compile(r"^(?:«redacted»|<已遮蔽>|[\s\W_])+$", re.UNICODE)
+_SAFE_SUBPROCESS_ENV_KEYS = frozenset({
+    "PATH", "PATHEXT", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC",
+    "TEMP", "TMP", "TMPDIR",
+    "PROGRAMDATA", "PROGRAMFILES", "PROGRAMFILES(X86)",
+    "LANG", "LC_ALL", "LC_CTYPE", "TERM", "PYTHONIOENCODING", "PYTHONUTF8",
+})
 
 
 class SecretLeakBlockedError(RuntimeError):
@@ -75,6 +82,11 @@ class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         raise urllib.error.HTTPError(req.full_url, code, "禁止選配模型端點跨位址重導向", headers, fp)
+
+
+def build_loopback_opener() -> urllib.request.OpenerDirector:
+    """建立本機直連 opener：顯式以 ProxyHandler({}) 停用系統／環境代理，並禁止跨位址重導向。"""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
 
 
 # ---------- 安全邊界基礎判斷 ----------
@@ -129,7 +141,7 @@ def isolation_violation(
     env: dict[str, str] | None = None,
     home: Path | None = None,
 ) -> str:
-    """盲審與評測隔離統一檢查（G1 環境變數 ＋ G3／G6 工作目錄）。命中回原因字串，放行回空字串。"""
+    """盲審與評測隔離統一檢查（G1 環境變數 ＋ G3／G6 工作目錄；省略 cwd 時預設檢核實際當前工作目錄）。"""
     e = os.environ if env is None else env
     if str(e.get("OMNIKIT_MEM") or "").strip().lower() in mem_gate.OFF_VALUES:
         return "G1:OMNIKIT_MEM_off"
@@ -139,10 +151,13 @@ def isolation_violation(
         return "G1:OMNIKIT_BLIND_set"
     if str(e.get("OMNIKIT_EVAL_ISOLATED") or "").strip():
         return "G1:OMNIKIT_EVAL_ISOLATED_set"
-    if cwd is not None:
-        why = mem_gate.isolation_reason(cwd, env=e, state_dir=state_dir, home=home)
-        if why:
-            return why
+    try:
+        eff_cwd: str | Path = Path.cwd() if cwd is None else cwd
+    except OSError:
+        return "G3:cwd_unresolvable"
+    why = mem_gate.isolation_reason(eff_cwd, env=e, state_dir=state_dir, home=home)
+    if why:
+        return why
     return ""
 
 
@@ -223,14 +238,55 @@ def _strict_bool(val: Any) -> bool:
 def _safe_float(val: Any, default: float, *, lo: float, hi: float) -> float:
     if isinstance(val, bool) or not isinstance(val, (int, float)):
         return default
-    f = float(val)
-    if not (lo <= f <= hi):
+    try:
+        f = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return default
+    if not math.isfinite(f) or not (lo <= f <= hi):
         return default
     return f
 
 
+def _valid_loopback_field(section: dict[str, Any], key: str, default_url: str) -> tuple[bool, str]:
+    """未提供欄位時沿用預設位址；一旦提供則必須為合法 loopback 字串，否則回 False 強制關閉該部件。"""
+    if key not in section:
+        return True, default_url
+    raw_val = section.get(key)
+    if not isinstance(raw_val, str):
+        return False, default_url
+    cleaned = raw_val.strip()
+    if not cleaned or not is_loopback_url(cleaned):
+        return False, default_url
+    return True, cleaned
+
+
+def _valid_float_field(section: dict[str, Any], key: str, default: float, *, lo: float, hi: float) -> tuple[bool, float]:
+    """未提供數值欄位時沿用預設值；一旦提供則必須為有限且在範圍內的數值，否則回 False 強制關閉該部件。"""
+    if key not in section:
+        return True, default
+    val = section.get(key)
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return False, default
+    try:
+        f = float(val)
+    except (OverflowError, ValueError, TypeError):
+        return False, default
+    if not math.isfinite(f) or not (lo <= f <= hi):
+        return False, default
+    return True, f
+
+
+def _valid_str_field(section: dict[str, Any], key: str) -> tuple[bool, str]:
+    if key not in section:
+        return True, ""
+    val = section.get(key)
+    if not isinstance(val, str):
+        return False, ""
+    return True, val.strip()
+
+
 def _normalize_config(raw: Any) -> dict[str, Any]:
-    """正規化外部 JSON 設定；任何損壞或型別異常欄位一律 fail-closed 退回預設關閉。"""
+    """正規化外部 JSON 設定；任何損壞、溢位或欄位型別異常一律 fail-closed 強制關閉該部件。"""
     cfg = default_config()
     if not isinstance(raw, dict):
         return cfg
@@ -241,51 +297,63 @@ def _normalize_config(raw: Any) -> dict[str, Any]:
             cfg["extract"]["driver"] = drv
         sc = ext.get("spare_cli")
         if isinstance(sc, dict):
-            cmd_raw = sc.get("command")
-            cmd = [s.strip() for s in cmd_raw if isinstance(s, str) and s.strip()] if isinstance(cmd_raw, list) else []
+            cmd_ok = ("command" not in sc) or (
+                isinstance(sc.get("command"), list) and all(isinstance(s, str) for s in sc["command"])
+            )
+            cmd = [s.strip() for s in sc.get("command", []) if isinstance(s, str) and s.strip()] if cmd_ok else []
+            prov_ok, prov_s = _valid_str_field(sc, "provider")
+            home_ok, home_s = _valid_str_field(sc, "home_dir")
+            to_ok, to_val = _valid_float_field(sc, "timeout_s", 30.0, lo=0.1, hi=300.0)
             cfg["extract"]["spare_cli"] = {
-                "enabled": _strict_bool(sc.get("enabled")),
-                "provider": sc.get("provider").strip() if isinstance(sc.get("provider"), str) else "",
+                "enabled": _strict_bool(sc.get("enabled")) and cmd_ok and prov_ok and home_ok and to_ok,
+                "provider": prov_s,
                 "command": cmd,
-                "home_dir": sc.get("home_dir").strip() if isinstance(sc.get("home_dir"), str) else "",
-                "timeout_s": _safe_float(sc.get("timeout_s"), 30.0, lo=0.1, hi=300.0),
+                "home_dir": home_s,
+                "timeout_s": to_val,
             }
         lm = ext.get("local_model")
         if isinstance(lm, dict):
-            ep = lm.get("endpoint").strip() if isinstance(lm.get("endpoint"), str) and lm.get("endpoint").strip() else DEFAULT_LOCAL_EXTRACT_ENDPOINT
+            ep_ok, ep = _valid_loopback_field(lm, "endpoint", DEFAULT_LOCAL_EXTRACT_ENDPOINT)
+            mdl_ok, mdl_s = _valid_str_field(lm, "model")
+            to_ok, to_val = _valid_float_field(lm, "timeout_s", 20.0, lo=0.1, hi=300.0)
             cfg["extract"]["local_model"] = {
-                "enabled": _strict_bool(lm.get("enabled")) and is_loopback_url(ep),
-                "endpoint": ep if is_loopback_url(ep) else DEFAULT_LOCAL_EXTRACT_ENDPOINT,
-                "model": lm.get("model").strip() if isinstance(lm.get("model"), str) else "",
-                "timeout_s": _safe_float(lm.get("timeout_s"), 20.0, lo=0.1, hi=300.0),
+                "enabled": _strict_bool(lm.get("enabled")) and ep_ok and mdl_ok and to_ok,
+                "endpoint": ep,
+                "model": mdl_s,
+                "timeout_s": to_val,
             }
     sem = raw.get("semantic")
     if isinstance(sem, dict):
-        prov = sem.get("provider").strip().lower() if isinstance(sem.get("provider"), str) else "none"
-        if prov not in ("none", "ollama", "custom"):
-            prov = "none"
-        sep = sem.get("endpoint").strip() if isinstance(sem.get("endpoint"), str) and sem.get("endpoint").strip() else DEFAULT_LOCAL_SEMANTIC_ENDPOINT
+        raw_prov = sem.get("provider")
+        prov_ok = ("provider" not in sem) or (
+            isinstance(raw_prov, str) and raw_prov.strip().lower() in ("none", "ollama", "custom")
+        )
+        prov = raw_prov.strip().lower() if isinstance(raw_prov, str) and prov_ok else "none"
+        sep_ok, sep = _valid_loopback_field(sem, "endpoint", DEFAULT_LOCAL_SEMANTIC_ENDPOINT)
+        mdl_ok, mdl_s = _valid_str_field(sem, "model")
+        to_ok, to_val = _valid_float_field(sem, "timeout_s", 1.5, lo=0.05, hi=30.0)
+        wt_ok, wt_val = _valid_float_field(sem, "weight", 0.35, lo=0.0, hi=1.0)
         cfg["semantic"] = {
-            "enabled": _strict_bool(sem.get("enabled")) and (prov == "custom" or is_loopback_url(sep)),
+            "enabled": _strict_bool(sem.get("enabled")) and prov_ok and prov != "none" and sep_ok and mdl_ok and to_ok and wt_ok,
             "provider": prov,
-            "endpoint": sep if is_loopback_url(sep) else DEFAULT_LOCAL_SEMANTIC_ENDPOINT,
-            "model": sem.get("model").strip() if isinstance(sem.get("model"), str) else "",
-            "timeout_s": _safe_float(sem.get("timeout_s"), 1.5, lo=0.05, hi=30.0),
-            "weight": _safe_float(sem.get("weight"), 0.35, lo=0.0, hi=1.0),
+            "endpoint": sep,
+            "model": mdl_s,
+            "timeout_s": to_val,
+            "weight": wt_val,
         }
     return cfg
 
 
 def load_config(state_dir: Path, project_id: str) -> dict[str, Any]:
-    """唯讀載入單一專案選配設定；無檔案或格式損壞一律安全退回預設全關（0 寫入）。"""
-    path = config_path(state_dir, project_id)
-    if not path.is_file():
-        return default_config()
+    """唯讀載入單一專案選配設定；無檔案、格式損壞或數值溢位一律安全退回預設全關（0 寫入）。"""
     try:
+        path = config_path(state_dir, project_id)
+        if not path.is_file():
+            return default_config()
         doc = json.loads(path.read_text(encoding="utf-8-sig"))
-    except (OSError, ValueError, RecursionError):
+        return _normalize_config(doc)
+    except Exception:  # noqa: BLE001
         return default_config()
-    return _normalize_config(doc)
 
 
 def configure_project(
@@ -519,8 +587,31 @@ def _default_cli_runner(cmd: list[str], stdin_text: str, env: dict[str, str], ti
     )
 
 
+def _build_spare_cli_env(base_env: dict[str, str], spare_home: str) -> dict[str, str]:
+    """建立備用 CLI 最小必要環境白名單：阻斷父行程 API 金鑰與主帳號目錄外洩，並關閉記憶與護欄 hook 防遞迴。"""
+    child: dict[str, str] = {
+        str(k): str(v)
+        for k, v in base_env.items()
+        if isinstance(k, str) and isinstance(v, str) and k.upper() in _SAFE_SUBPROCESS_ENV_KEYS
+    }
+    spare_path = Path(spare_home)
+    child["HOME"] = spare_home
+    child["USERPROFILE"] = spare_home
+    child["APPDATA"] = str(spare_path / "AppData" / "Roaming")
+    child["LOCALAPPDATA"] = str(spare_path / "AppData" / "Local")
+    child["XDG_CONFIG_HOME"] = str(spare_path / ".config")
+    child["XDG_DATA_HOME"] = str(spare_path / ".local" / "share")
+    child["XDG_STATE_HOME"] = str(spare_path / ".local" / "state")
+    child["CLAUDE_CONFIG_DIR"] = spare_home
+    child["CODEX_HOME"] = spare_home
+    child["OMNIKIT_SPARE_HOME"] = spare_home
+    child["OMNIKIT_MEM"] = "off"
+    child["OMNIKIT_HARNESS"] = "off"
+    return child
+
+
 class SpareCliSummaryDriver:
-    """選配 1：使用者指定備用帳號之無頭 CLI，閒置時整批提煉（stdin 餵入、shell=False、防 hook 遞迴）。"""
+    """選配 1：使用者指定備用帳號之無頭 CLI，閒置時整批提煉（強制獨立備用目錄、環境白名單、stdin 餵入、shell=False）。"""
 
     name = "spare_cli"
 
@@ -534,7 +625,7 @@ class SpareCliSummaryDriver:
         runner: CliRunner | None = None,
     ) -> None:
         self.command = [str(c).strip() for c in command if str(c).strip()]
-        self.home_dir = home_dir.strip()
+        self.home_dir = home_dir.strip() if isinstance(home_dir, str) else ""
         self.timeout_s = timeout_s
         self.base_env = dict(os.environ if base_env is None else base_env)
         self.runner = runner or _default_cli_runner
@@ -544,18 +635,25 @@ class SpareCliSummaryDriver:
             raise RuntimeError("spare_cli 未設定無頭 CLI 指令")
         if _has_forbidden_agy_agent_flag(self.command):
             raise RuntimeError("Antigravity CLI 嚴禁傳入 --agent")
-        if self.home_dir and is_forbidden_source_path(self.home_dir):
+        if not self.home_dir:
+            raise RuntimeError("spare_cli 必須明確指定獨立備用帳號設定目錄（home_dir），禁止沿用主帳號")
+        if is_forbidden_source_path(self.home_dir):
             raise RuntimeError("spare_cli home_dir 不可指向金鑰或敏感檔案路徑")
+        with contextlib.suppress(OSError, ValueError):
+            spare_norm = mem_gate._norm_real(self.home_dir)
+            forbidden_roots = [Path.home()]
+            for key in ("HOME", "USERPROFILE", "CLAUDE_CONFIG_DIR", "CODEX_HOME"):
+                raw_p = str(self.base_env.get(key) or "").strip()
+                if raw_p:
+                    forbidden_roots.append(Path(raw_p))
+            for root_p in forbidden_roots:
+                with contextlib.suppress(OSError, ValueError):
+                    if spare_norm == mem_gate._norm_real(root_p):
+                        raise RuntimeError("spare_cli home_dir 不可與父行程主帳號目錄相同")
 
     def extract(self, req: ExtractRequest) -> ExtractOutput:
         self.validate_ready()
-        child_env = dict(self.base_env)
-        # 阻斷無頭子 CLI 再次觸發記憶與護欄 hook 造成遞迴或寫入污染；絕不讀取或搬移任何 OAuth Token
-        child_env["OMNIKIT_MEM"] = "off"
-        child_env["OMNIKIT_HARNESS"] = "off"
-        if self.home_dir:
-            child_env["CLAUDE_CONFIG_DIR"] = self.home_dir
-            child_env["CODEX_HOME"] = self.home_dir
+        child_env = _build_spare_cli_env(self.base_env, self.home_dir)
         prompt = _build_extract_prompt(req)
         rc, stdout, _ = self.runner(self.command, prompt, child_env, min(self.timeout_s, req.timeout_s))
         if rc != 0:
@@ -579,7 +677,7 @@ def _default_http_transport(endpoint: str, payload: dict[str, Any], timeout_s: f
         headers={"Content-Type": "application/json; charset=utf-8"},
         method="POST",
     )
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    opener = build_loopback_opener()
     with opener.open(req, timeout=timeout_s) as resp:
         raw = resp.read(256 * 1024)
     doc = json.loads(raw.decode("utf-8", errors="replace"))
@@ -679,6 +777,20 @@ def prepare_outbound_payload(
     if for_spare_cli and is_work_domain(target_domain):
         return {"ok": False, "blocked": "work_domain_forbidden", "excerpt": "", "records": 0, "bytes": 0, "excluded_sources": 0}
 
+    # 第一階段：全批領域預檢（不受 max_bytes 截斷影響；缺領域、非字串領域或混有 work/work/* 一律整批封鎖 0 bytes）
+    for item in records:
+        if not isinstance(item, dict):
+            if for_spare_cli:
+                return {"ok": False, "blocked": "work_domain_record", "excerpt": "", "records": 0, "bytes": 0, "excluded_sources": 0}
+            continue
+        raw_dom = item.get("domain")
+        if not isinstance(raw_dom, str) or not raw_dom.strip():
+            if for_spare_cli:
+                return {"ok": False, "blocked": "work_domain_record", "excerpt": "", "records": 0, "bytes": 0, "excluded_sources": 0}
+            continue
+        if for_spare_cli and is_work_domain(raw_dom):
+            return {"ok": False, "blocked": "work_domain_record", "excerpt": "", "records": 0, "bytes": 0, "excluded_sources": 0}
+
     excluded_sources = 0
     extra_items: list[dict[str, Any]] = []
     for sf in source_files or []:
@@ -701,10 +813,14 @@ def prepare_outbound_payload(
     for item in [*records, *extra_items]:
         if not isinstance(item, dict):
             continue
-        rec_dom = str(item.get("domain") or target_domain).strip().lower()
-        if for_spare_cli and is_work_domain(rec_dom):
-            return {"ok": False, "blocked": "work_domain_record", "excerpt": "", "records": 0, "bytes": 0,
-                    "excluded_sources": excluded_sources}
+        raw_dom = item.get("domain")
+        if for_spare_cli:
+            if not isinstance(raw_dom, str) or not raw_dom.strip() or is_work_domain(raw_dom):
+                return {"ok": False, "blocked": "work_domain_record", "excerpt": "", "records": 0, "bytes": 0,
+                        "excluded_sources": excluded_sources}
+            rec_dom = raw_dom.strip().lower()
+        else:
+            rec_dom = raw_dom.strip().lower() if isinstance(raw_dom, str) and raw_dom.strip() else target_domain
         if not mem_notes.same_domain(rec_dom, target_domain):
             continue
         src_p = item.get("source_path")
@@ -1101,22 +1217,34 @@ def selftest() -> int:
     with tempfile.TemporaryDirectory(prefix="ok-mem-opt-st-") as tmp:
         root = Path(tmp)
         st = root / "state"
-        env: dict[str, str] = {"OMNIKIT_DOMAIN_RULES": "workproj=work,subwork=work/dept"}
+        home = root / "home"
+        proj_dir = root / "repos" / "DemoApp"
+        (proj_dir / ".git").mkdir(parents=True)
+        home.mkdir()
+        env: dict[str, str] = {
+            "OMNIKIT_DOMAIN_RULES": "workproj=work,subwork=work/dept",
+            "TEMP": str(root / "blank-temp"),
+            "TMP": str(root / "blank-temp"),
+            "TMPDIR": str(root / "blank-temp"),
+        }
         # 1. 預設全關
         cfg0 = load_config(st, "DemoApp")
         assert cfg0["status"] == STATUS and cfg0["extract"]["driver"] == "default"
         assert cfg0["extract"]["spare_cli"]["enabled"] is False and cfg0["semantic"]["enabled"] is False
 
         # 2. 工作領域硬禁止開啟備用帳號
-        bad_work = configure_project(st, "WorkProj", extract_driver="spare_cli", spare_cli_enabled=True, env=env)
+        bad_work = configure_project(st, "WorkProj", extract_driver="spare_cli", spare_cli_enabled=True,
+                                     cwd=proj_dir, home=home, env=env)
         assert bad_work["ok"] is False and bad_work.get("forbidden_domain") is True
-        bad_sub = configure_project(st, "SubWork", spare_cli_enabled=True, env=env)
+        bad_sub = configure_project(st, "SubWork", spare_cli_enabled=True, cwd=proj_dir, home=home, env=env)
         assert bad_sub["ok"] is False and bad_sub.get("forbidden_domain") is True
 
-        # 3. 單專案開啟＋送出去敏＋金鑰路徑剔除＋日誌僅六欄
+        # 3. 單專案開啟＋備用設定目錄＋送出去敏＋金鑰路徑剔除＋日誌僅六欄
         ok_cfg = configure_project(
             st, "DemoApp", extract_driver="spare_cli", spare_cli_enabled=True,
-            spare_cli_command=["spare-cli", "--headless"], env=env,
+            spare_cli_command=["spare-cli", "--headless"],
+            spare_cli_home=str(home / "spare-account"),
+            cwd=proj_dir, home=home, env=env,
         )
         assert ok_cfg["ok"] is True
         assert load_config(st, "OtherApp")["extract"]["spare_cli"]["enabled"] is False
@@ -1128,6 +1256,7 @@ def selftest() -> int:
 
         def fake_runner(cmd: list[str], stdin_txt: str, cenv: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
             assert cenv.get("OMNIKIT_MEM") == "off"
+            assert "OMNIKIT_DOMAIN_RULES" not in cenv
             captured.append(stdin_txt)
             return 0, "完成了選配層介面設計與離線批次測試驗證。", ""
 
@@ -1137,11 +1266,11 @@ def selftest() -> int:
             records=[{"role": "user", "text": f"請幫忙檢查 token {fake_tok} 的處理", "domain": "personal"}],
             source_files=[secret_file],
             cli_runner=fake_runner,
-            env=env,
+            cwd=proj_dir, home=home, env=env,
         )
         assert res["ok"] is True and res["written"] is True and res["excluded_sources"] == 1
         assert fake_tok not in captured[0] and "sk-proj-" not in captured[0]
-        logs = read_outbound_log(st, "DemoApp", env=env)
+        logs = read_outbound_log(st, "DemoApp", cwd=proj_dir, home=home, env=env)
         assert len(logs) == 1 and tuple(logs[0].keys()) == OUTBOUND_ALLOWED_KEYS
         assert fake_tok not in json.dumps(logs) and "完成了選配層" not in json.dumps(logs)
 
@@ -1155,7 +1284,7 @@ def selftest() -> int:
             st, "DemoApp", "sess-2",
             records=[{"role": "user", "text": "測試逾時退回預設層", "domain": "personal"}],
             cli_runner=broken_runner,
-            env=env,
+            cwd=proj_dir, home=home, env=env,
         )
         assert fb["ok"] is True and fb["driver"] == "default" and fb["fallback_from"] == "spare_cli"
         assert len(mem_notes.list_notes(st, "DemoApp", ("summary",))) == notes_before
