@@ -219,12 +219,30 @@ def is_sensitive(path) -> bool:
 
 
 def guarded_open(path, mode="rb"):
-    """掃描器唯一的開檔入口：只准讀，憑證／金鑰檔一律拒絕。"""
+    """掃描器唯一的開檔入口：只准讀，憑證／金鑰檔一律拒絕。
+    看得到的路徑與解析連結（symlink、junction）後的實際路徑都要過 is_sensitive；開的是解析後的那個檔，
+    免得「名字看起來無害、實際指向憑證檔」的連結繞過檢查。"""
     if any(ch in mode for ch in "wax+"):
         raise PermissionError("autoscan 只讀")
     if is_sensitive(path):
         raise SensitivePathError("拒絕開啟憑證或金鑰檔")
-    return open(path, mode)
+    try:
+        real = os.path.realpath(path, strict=True)
+    except (OSError, ValueError):
+        raise FileNotFoundError("找不到檔案或無法解析實際路徑") from None
+    if is_sensitive(real):
+        raise SensitivePathError("拒絕開啟憑證或金鑰檔（連結指向）")
+    return open(real, mode)
+
+
+def guarded_read_text(path, max_bytes=4 * 1024 * 1024) -> str:
+    """經 guarded_open 讀整個小檔成文字（utf-8-sig）。找不到丟 FileNotFoundError、太大或憑證檔丟 PermissionError；
+    給 homes.discover 與 privacy_rules.redactor 當 reader，讓它們讀設定檔與私有清單也走同一道守門。"""
+    with guarded_open(path, "rb") as f:
+        raw = f.read(max_bytes + 1)
+    if len(raw) > max_bytes:
+        raise PermissionError("檔案太大，不讀")
+    return raw.decode("utf-8-sig", errors="replace")
 
 
 def _iter_json_lines(path: Path, skip=()):
@@ -290,7 +308,9 @@ def parse_claude(path: Path, mtime: float, home: Path | None = None) -> Session 
             if isinstance(content, list):
                 if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
                     continue
-                content = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+                # 文字區塊的 text 可能是 null 或其他型別（不完整的紀錄）：只收字串，其餘略過
+                content = "\n".join(b["text"] for b in content
+                                    if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str))
             if not isinstance(content, str) or not content.strip():
                 continue
             for m in SLASH_RE.finditer(content):
@@ -502,7 +522,7 @@ def collect(sources: dict, *, now: float | None = None, days: int = 60, home: Pa
     now = time.time() if now is None else now
     t0 = time.perf_counter()
     files = transcript_files(sources, now - days * 86400)
-    sessions, nbytes, errors = [], 0, 0
+    sessions, nbytes, errors, bad_format = [], 0, 0, 0
     for provider, p, st, via_t3 in files:
         try:
             if provider == "antigravity":
@@ -513,9 +533,13 @@ def collect(sources: dict, *, now: float | None = None, days: int = 60, home: Pa
         except (OSError, UnicodeError, RecursionError):  # 含 SensitivePathError（PermissionError 子類）
             errors += 1
             continue
+        except (TypeError, ValueError, AttributeError, KeyError, IndexError):
+            # 格式不是預期的那一場：這場不計、照實計數（read.format_errors），其他對話照常統計，不中止整次掃描
+            bad_format += 1
+            continue
         if s is not None:
             sessions.append(s)
-    return sessions, {"files": len(files), "bytes": nbytes, "unreadable": errors,
+    return sessions, {"files": len(files), "bytes": nbytes, "unreadable": errors, "format_errors": bad_format,
                       "seconds": round(time.perf_counter() - t0, 2)}
 
 
@@ -525,6 +549,18 @@ def _top(counter: Counter, n: int) -> tuple[dict, int]:
     items = counter.most_common()
     head = {k: (round(v, 1) if isinstance(v, float) else v) for k, v in items[:n]}
     return head, int(sum(v for _, v in items[n:]))
+
+
+MIXED_MODE = "（混合）"
+UNKNOWN_MODE = "（未知）"
+
+
+def session_mode(s: Session) -> str:
+    """每場對話只歸一種權限模式：整場只出現一種就是那一種；中途換過（例如先放手、最後改回預設）記「（混合）」，
+    不拆成多場、也不拿來推更寬的權限；完全沒紀錄記「（未知）」。"""
+    if len(s.modes) == 1:
+        return next(iter(s.modes))
+    return MIXED_MODE if s.modes else UNKNOWN_MODE
 
 
 def summarize(sessions, *, days: int, now: float | None = None) -> dict:
@@ -547,10 +583,7 @@ def summarize(sessions, *, days: int, now: float | None = None) -> dict:
         tools.update(s.tools)
         skills.update(s.skills)
         slash.update(s.slash)
-        for m in s.modes:
-            modes[f"{s.provider}:{m}"] += 1
-        if not s.modes:
-            modes[f"{s.provider}:（未知）"] += 1
+        modes[f"{s.provider}:{session_mode(s)}"] += 1
         models.update(set(s.models))
         via_t3 += 1 if s.via_t3 else 0
         if s.compactions:

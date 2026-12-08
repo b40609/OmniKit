@@ -59,30 +59,36 @@ EMAIL_RE = r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,
 USER_PATH_RE = r"(?i)((?:[A-Za-z]:)?[\\/]+(?:Users|home)[\\/]+)([^\\/\s\"'<>|:*?]+)"
 
 
-def public_regexes(base=BASE):
-    """公開規則檔裡有 regex 的規則（只取 regex，path 規則不適用於字串）。讀不到就回空清單。"""
+def _read_text(path):
+    return Path(path).read_text(encoding="utf-8-sig")
+
+
+def public_regexes(base=BASE, reader=None):
+    """公開規則檔裡有 regex 的規則（只取 regex，path 規則不適用於字串）。讀不到就回空清單。
+    reader：選用的讀檔函式（路徑 -> 文字，失敗丟 OSError），預設直接讀。"""
     try:
-        doc = tomllib.loads(Path(base).read_text(encoding="utf-8"))
+        doc = tomllib.loads(reader(base) if reader else Path(base).read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return []
     return [r["regex"] for r in doc.get("rules", []) if isinstance(r, dict) and isinstance(r.get("regex"), str)]
 
 
-def redactor(environ=None, local=LOCAL, base=BASE, denylist=None, extra_literals=()):
+def redactor(environ=None, local=LOCAL, base=BASE, denylist=None, extra_literals=(), reader=None):
     """回傳 (redact, info)。redact(str) -> str：命中的片段換成 REDACTED；info 只有條數，不含內容。
 
     來源：SECRET_PATTERNS、信箱、路徑使用者名稱、公開規則的 regex、私有清單（source() 同一套優先順序）、
     extra_literals（例如目前登入的使用者名稱，長度 >= 3 才遮，免得把一般單字遮光）。
     私有清單是 RE2 語法，Python 編不過的那條略過並計數（不印內容）。
+    reader：選用的讀檔函式，公開規則檔與私有清單檔都經過它（autoscan.py 傳自己的憑證檔守門讀檔）。
     """
     pats, bad = [], 0
-    for p in (*SECRET_PATTERNS, EMAIL_RE, *public_regexes(base)):
+    for p in (*SECRET_PATTERNS, EMAIL_RE, *public_regexes(base, reader)):
         try:
             pats.append(re.compile(p))
         except re.error:
             bad += 1
     try:
-        text, _ = source(denylist, environ, local)
+        text, _ = source(denylist, environ, local, reader)
         private = parse(text)
     except (OSError, ValueError):
         private = []
@@ -136,15 +142,16 @@ def parse(text):
     return out
 
 
-def source(denylist=None, environ=None, local=LOCAL):
-    """回傳（清單內容, 來源說明）。來源說明不含清單內容。"""
+def source(denylist=None, environ=None, local=LOCAL, reader=None):
+    """回傳（清單內容, 來源說明）。來源說明不含清單內容。reader 同 public_regexes。"""
     environ = os.environ if environ is None else environ
+    read = reader or _read_text
     if denylist:
-        return Path(denylist).read_text(encoding="utf-8-sig"), f"檔案 {denylist}"
+        return read(denylist), f"檔案 {denylist}"
     if environ.get(ENV, "").strip():
         return environ[ENV], f"環境變數 {ENV}"
-    if local.is_file():
-        return local.read_text(encoding="utf-8-sig"), f"本機 {local}"
+    if Path(local).is_file():
+        return read(local), f"本機 {local}"
     return "", "沒有（只跑公開規則）"
 
 

@@ -300,10 +300,12 @@ def test_no_history_flag_skips_transcripts_and_still_zero_questions(tmp_path):
 # ---------- 停用／不存在的實例 ----------
 
 def test_default_model_pointing_to_disabled_instance_is_reported(tmp_path):
-    doc, _, md = run_scan(make_home(tmp_path), tmp_path)
-    assert [(i["where"], i["instance"], i["problem"]) for i in doc["issues"]] == [("T3 預設模型", "ag_old", "disabled")]
-    assert "修正：T3 預設模型指向已停用的實例 ag_old" in md
-    assert "ag_old 的 enabled=false" in md
+    doc, raw, md = run_scan(make_home(tmp_path), tmp_path)
+    old = autoscan.instance_code("ag_old")  # R1：實例只用代號指認，原名不進統計與報告
+    assert [(i["where"], i["instance"], i["problem"]) for i in doc["issues"]] == [("T3 預設模型", old, "disabled")]
+    assert f"修正：T3 預設模型指向已停用的 Antigravity 實例 {old}" in md
+    assert f"Antigravity 實例 {old} 的 enabled=false" in md
+    assert "ag_old" not in raw and "ag_old" not in md
 
 
 def test_missing_instance_and_scheduled_task_on_disabled_instance_are_reported(tmp_path):
@@ -312,11 +314,13 @@ def test_missing_instance_and_scheduled_task_on_disabled_instance_are_reported(t
         {"enabled": True, "model_selection_json": json.dumps({"instanceId": "ag_old", "model": "gemini-4-neon"})},
         {"enabled": False, "modelSelection": {"instanceId": "ag_old"}},
         {"enabled": True, "modelSelection": {"instanceId": "ag_main"}}]))
-    doc, _, md = run_scan(home, tmp_path, "--t3-tasks", str(tasks))
+    doc, raw, md = run_scan(home, tmp_path, "--t3-tasks", str(tasks))
     got = [(i["where"], i["instance"], i["problem"]) for i in doc["issues"]]
-    assert got == [("T3 預設模型", "ag_gone", "missing"), ("T3 排程任務第 1 個", "ag_old", "disabled")]
+    gone, old = autoscan.instance_code("ag_gone"), autoscan.instance_code("ag_old")
+    assert got == [("T3 預設模型", gone, "missing"), ("T3 排程任務第 1 個", old, "disabled")]
     assert doc["scheduled_tasks"]["t3"]["tasks"] == 3 and doc["scheduled_tasks"]["t3"]["enabled"] == 2
-    assert "找不到 ag_gone" in md
+    assert f"找不到 {gone}" in md
+    assert all(a not in raw and a not in md for a in ("ag_gone", "ag_old"))
 
 
 def test_scheduled_tasks_unknown_without_export(tmp_path):
@@ -532,3 +536,202 @@ def test_check_cli_prints_nothing_when_same(tmp_path, capsys):
     capsys.readouterr()
     assert autoscan.main(["check", "--against", str(tmp_path / "out" / "scan.json")], home=home, environ=dict(ENV)) == 0
     assert capsys.readouterr().out == ""
+
+
+# ---------- R1 跨家審查回歸（2026-12-08，七項各一組） ----------
+
+GUARD_AUDIT = r"""
+import json, sys
+from pathlib import Path
+sys.dont_write_bytecode = True
+scripts, home, out, result = sys.argv[1:5]
+watched = [Path(p) for p in sys.argv[5:]]
+sys.path.insert(0, scripts)
+import autoscan
+admitted, opened = set(), set()
+real_guard = autoscan.hist.guarded_open
+def counted(path, mode="rb"):
+    admitted.add(Path(path))
+    return real_guard(path, mode)
+autoscan.hist.guarded_open = counted
+def hook(event, args):
+    if event == "open" and isinstance(args[0], str):
+        opened.add(Path(args[0]))
+sys.addaudithook(hook)
+rc = autoscan.main(["scan", "--no-exec", "--no-history", "--out", out], home=Path(home), environ={"PATH": ""})
+rc2 = autoscan.main(["check", "--against", out], home=Path(home), environ={"PATH": ""})
+Path(result).write_text(json.dumps({"rc": [rc, rc2], "opened": [str(p) for p in watched if p in opened],
+                                    "unmediated": [str(p) for p in watched if p in opened and p not in admitted]}),
+                        encoding="utf-8")
+"""
+
+
+def test_r1_config_t3_settings_and_denylist_reads_all_go_through_guard(tmp_path):
+    # R1 第 1 項：homes.discover 讀 OmniKit／T3 設定、privacy_rules 讀私有清單，以前直接 read_text 繞過守門
+    home = tmp_path / "home"
+    cfg = write(home / ".omnikit" / "config.json", "{}")
+    deny = write(home / ".omnikit" / "private-denylist.txt", "zqx-demo\n")
+    t3 = write(home / ".t3" / "userdata" / "settings.json", "{}")
+    out, res = tmp_path / "out" / "scan.json", tmp_path / "guard.json"
+    script = write(tmp_path / "guard_run.py", GUARD_AUDIT)
+    r = subprocess.run([sys.executable, "-B", str(script), str(SCRIPTS), str(home), str(out), str(res),
+                        str(cfg), str(t3), str(deny)],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, check=False)
+    assert r.returncode == 0, r.stderr[-2000:]
+    data = json.loads(res.read_text(encoding="utf-8"))
+    assert data["rc"] == [0, 0]
+    assert sorted(data["opened"]) == sorted(map(str, (cfg, t3, deny)))  # 三個都真的讀了
+    assert data["unmediated"] == []                                     # 而且每一次都經過 guarded_open
+    assert json.loads(out.read_text(encoding="utf-8"))["redaction"]["private"] == 1  # 私有清單有生效
+
+
+def _link_dir(link: Path, target: Path):
+    """建資料夾連結：Windows 用 junction（不需系統管理員權限），其他系統用 symlink。"""
+    if os.name == "nt":
+        import _winapi
+        _winapi.CreateJunction(str(target), str(link))
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def test_r1_guarded_open_checks_where_links_really_point(tmp_path):
+    # R1 第 1 項：名字看起來無害、實際指向憑證資料夾的連結，以前只比對看得到的路徑就放行
+    write(tmp_path / "secrets" / "a.json", "{}")
+    _link_dir(tmp_path / "plain", tmp_path / "secrets")
+    disguised = tmp_path / "plain" / "a.json"
+    assert disguised.is_file() and not hist.is_sensitive(disguised)  # 只看名字會放行
+    with pytest.raises(hist.SensitivePathError):
+        hist.guarded_open(disguised, "rb")
+    assert autoscan.read_text(disguised) is None
+    with pytest.raises(hist.SensitivePathError):
+        hist.guarded_read_text(disguised)
+    write(tmp_path / "data" / "ok.json", "{}")  # 指向一般資料夾的連結照常可讀
+    _link_dir(tmp_path / "alias", tmp_path / "data")
+    with hist.guarded_open(tmp_path / "alias" / "ok.json", "rb") as f:
+        assert f.read() == b"{}"
+
+
+def test_r1_instance_aliases_never_appear_and_codes_are_stable(tmp_path):
+    # R1 第 2 項：使用者自取的實例別名（可能含人名、代號）原樣進了統計與報告
+    alias = "cl_example-team-alias"
+    home = tmp_path / "home"
+    write(home / ".t3" / "userdata" / "settings.json", json.dumps({
+        "providerInstances": {alias: {"driver": "claudeAgent", "enabled": False},
+                              "cl_b": {"driver": "claudeAgent", "enabled": True}},
+        "defaultModelSelection": {"instanceId": alias, "model": "claude-opus"},
+        "projectSettingsOverrides": {"p": {"textGenerationModelSelection": {"instanceId": alias}}}}))
+    write(home / ".t3" / "caches" / "cl_b.json", json.dumps({"models": [{"slug": "claude-opus-5-5"}]}))
+    tasks = write(tmp_path / "tasks.json", json.dumps([{"enabled": True, "modelSelection": {"instanceId": alias}}]))
+    doc, raw, md = run_scan(home, tmp_path, "--t3-tasks", str(tasks))
+    code, code_b = autoscan.instance_code(alias), autoscan.instance_code("cl_b")
+    assert autoscan.INSTANCE_CODE_RE.fullmatch(code) and code != code_b
+    for s in (alias, "cl_b"):
+        assert s not in raw and s not in md
+    assert [i["instance"] for i in doc["issues"]] == [code, code, code]  # 預設模型、專案覆寫、排程任務
+    assert sorted(x["id"] for x in doc["t3"]["instances"]) == sorted([code, code_b])
+    assert f"t3:{code_b}" in doc["models"]["sources"]
+    assert f"Claude 實例 {code}" in md
+    doc2, _, _ = run_scan(home, tmp_path / "again", "--t3-tasks", str(tasks))  # 同一個實例每次掃描代號相同
+    assert [i["instance"] for i in doc2["issues"]] == [i["instance"] for i in doc["issues"]]
+    assert autoscan.instance_code("claudeAgent") == "claudeAgent"  # T3 內建預設實例是公開固定名稱，照原名
+
+
+@pytest.mark.parametrize("name", ["history", "codex"])
+def test_r1_home_named_like_a_field_keeps_json_structure(tmp_path, name):
+    # R1 第 3 項：家目錄名（＝要遮的登入名）剛好跟欄名同字時，去敏把固定欄名改壞，CLI 寫出壞 JSON 後 KeyError
+    home = tmp_path / name
+    jl(home / ".claude" / "projects" / "D--x" / "a.jsonl", claude_rows("D:\\" + name, "hi"))
+    write(home / ".codex" / "config.toml", 'model = "gpt-6.2-sol"\n')
+    out, rep = tmp_path / "out" / "scan.json", tmp_path / "out" / "report.md"
+    assert autoscan.main(["scan", "--out", str(out), "--report", str(rep), "--no-exec"], home=home, environ=dict(ENV)) == 0
+    doc = json.loads(out.read_text(encoding="utf-8"))
+    assert {"history", "accounts", "fingerprint", "rules", "system", "options"} <= set(doc)
+    w = doc["history"]["windows"]["60d"]
+    assert w["sessions"] == 1 and list(w["projects"]) == ["<已遮蔽>"]  # 資料裡同名的專案照樣遮
+    assert doc["accounts"]["families"] == ["claude-code", "codex"]   # 機器比對值不被遮
+    assert list(w["permission_modes"]) == ["claude-code:bypassPermissions"]
+    assert name not in json.dumps(w, ensure_ascii=False)
+    assert "## 建議" in rep.read_text(encoding="utf-8")
+    assert autoscan.quick_check(home, dict(ENV), out)[0] is None
+
+
+def test_r1_one_malformed_transcript_does_not_abort_scan(tmp_path):
+    # R1 第 4 項：文字區塊 text 是 null 時 TypeError 中止整次掃描，其他正常對話的統計一起沒了
+    home = tmp_path / "home"
+    proj = home / ".claude" / "projects" / "example"
+    jl(proj / "good.jsonl", [{"type": "user", "message": {"content": "Please show the example."}}])
+    jl(proj / "partial.jsonl", [{"type": "user", "message": {"content": [{"type": "text", "text": None}]}}])
+    jl(proj / "mixed.jsonl", [{"type": "user", "message": {"content": [{"type": "text", "text": None},
+                                                                       {"type": "text", "text": "real words here"}]}}])
+    jl(proj / "odd.jsonl", [{"type": "user", "message": {"content": "hello there"}},
+                            {"type": "assistant", "message": {"content": 5}}])
+    doc, _, md = run_scan(home, tmp_path)
+    read = doc["history"]["read"]
+    assert read["files"] == 4 and read["format_errors"] == 1 and read["unreadable"] == 0
+    # good 與 mixed（null 區塊略過、其餘文字照算）各一場；partial 沒有有效文字；odd 格式不對整場略過並計數
+    assert doc["history"]["windows"]["60d"]["sessions"] == 2
+    assert "1 個格式不對略過" in md
+
+
+@pytest.mark.parametrize("damage", ["unknown_models_int", "accounts_list", "old_version", "fingerprint_list",
+                                    "truncated"])
+def test_r1_quick_check_quiet_when_baseline_is_damaged_or_old(tmp_path, capsys, damage):
+    # R1 第 5 項：語法正確但欄位型別錯的基準（unknown_models 是整數）讓 check 丟 TypeError
+    home = make_home(tmp_path)
+    doc, _, _ = run_scan(home, tmp_path)
+    base = tmp_path / "out" / "scan.json"
+    settings = home / ".t3" / "userdata" / "settings.json"
+    s = json.loads(settings.read_text(encoding="utf-8"))
+    s["defaultModelSelection"]["model"] = "gemini-4-other"
+    settings.write_text(json.dumps(s), encoding="utf-8")
+    assert _check(home, base)  # 對照：完好的基準會抓到這個變動
+    fp = doc["fingerprint"]
+    if damage == "unknown_models_int":
+        fp["unknown_models"] = 1
+    elif damage == "accounts_list":
+        fp["accounts"] = ["x"]
+    elif damage == "old_version":
+        fp["version"] = 1
+    elif damage == "fingerprint_list":
+        doc["fingerprint"] = [1]
+    base.write_text("{" if damage == "truncated" else json.dumps(doc), encoding="utf-8")
+    capsys.readouterr()
+    assert autoscan.main(["check", "--against", str(base)], home=home, environ=dict(ENV)) == 0
+    got = capsys.readouterr()
+    assert got.out == "" and got.err == ""
+    line, why = autoscan.quick_check(home, dict(ENV), base)
+    assert line is None and "還沒" in why
+
+
+def test_r1_quick_check_and_scan_share_cli_account_sources(tmp_path):
+    # R1 第 6 項：scan 把 ~/.gemini/antigravity-cli 算成一家帳號，check 的帳號指紋卻沒算，變動漏報
+    home = tmp_path / "home"
+    write(home / ".codex" / "config.toml", 'model = "gpt-6.2-sol"\n')
+    (home / ".gemini").mkdir()  # 只有 ~/.gemini、沒有 CLI 資料夾：兩邊都不算一家
+    doc1, _, _ = run_scan(home, tmp_path / "a", "--no-history")
+    base = tmp_path / "a" / "out" / "scan.json"
+    assert doc1["accounts"]["families"] == ["codex"] and _check(home, base) is None
+    (home / ".gemini" / "antigravity-cli").mkdir()
+    line = _check(home, base)
+    assert line and "帳號實例或啟用狀態" in line and "\n" not in line
+    doc2, _, _ = run_scan(home, tmp_path / "b", "--no-history")
+    assert doc2["accounts"]["families"] == ["antigravity", "codex"]
+    assert doc1["fingerprint"]["accounts"] != doc2["fingerprint"]["accounts"]
+    assert _check(home, tmp_path / "b" / "out" / "scan.json") is None
+
+
+def test_r1_mixed_permission_modes_count_once_and_do_not_widen(tmp_path):
+    # R1 第 7 項：同一場換過三種權限模式被拆成三場，報告據此建議「大多放手」
+    home = tmp_path / "home"
+    jl(home / ".claude" / "projects" / "example" / "session.jsonl",
+       [{"type": "user", "permissionMode": m, "message": {"content": "Please show the example."}}
+        for m in ("bypassPermissions", "dontAsk", "default")])
+    doc, _, md = run_scan(home, tmp_path)
+    w = doc["history"]["windows"]["30d"]
+    assert w["sessions"] == 1 and w["permission_modes"] == {"claude-code:（混合）": 1}
+    r = _rec(autoscan_report.build(doc), "autonomy")[0]
+    assert r["text"].startswith("agent 自主程度設成專案內直接做") and "大多放手" not in md
+    assert "另有 1 場中途換過權限模式，不計入" in r["basis"]
+    doc_many, _, _ = run_scan(make_home(tmp_path / "m"), tmp_path / "m")  # 一般情況：每場剛好算一次
+    w_many = doc_many["history"]["windows"]["30d"]
+    assert sum(w_many["permission_modes"].values()) == w_many["sessions"]

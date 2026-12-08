@@ -29,6 +29,8 @@ LANG_LABEL = {"zh-Hant": "繁體中文", "zh-Hans": "簡體中文", "zh": "中�
 LANG_SETTING = {"zh-Hant": "zh-TW", "zh": "zh-TW", "en": "en"}
 FAMILY_LABEL = {"claude-code": "Anthropic（Claude Code）", "codex": "OpenAI（Codex）", "antigravity": "Google（Antigravity）"}
 DRIVER_FAMILY = {"claudeAgent": "claude-code", "codex": "codex", "antigravity": "antigravity"}
+DRIVER_LABEL = {"claudeAgent": "Claude", "codex": "Codex", "antigravity": "Antigravity"}
+MIXED_MODE_SUFFIX = ":（混合）"   # autoscan_history.session_mode：同一場中途換過權限模式
 AUTONOMY_LABEL = {"hands-off": "大多放手（hands-off）", "balanced": "專案內直接做（balanced）", "cautious": "每步先問（cautious）"}
 FRONTEND_EXTS = (".css", ".scss", ".sass", ".less", ".styl", ".html", ".htm", ".vue", ".jsx", ".tsx", ".svelte", ".astro")
 PLACEHOLDER_PROJECTS = {"（未知）", "（T3 暫存）", "（家目錄）"}
@@ -88,15 +90,18 @@ def build(scan: dict) -> dict:
     def rec(text, basis, key):
         recs.append({"id": key, "text": text, "basis": basis})
 
-    # 1. 指向停用／不存在實例（最該先修）
+    # 1. 指向停用／不存在實例（最該先修）。實例只用代號指認（統計裡沒有使用者自取的實例原名）
     total_inst = acct.get("instances_total", 0)
+    drivers = {x.get("id"): x.get("driver") for x in t3.get("instances") or [] if isinstance(x, dict)}
     for i in scan.get("issues") or []:
         state = "已停用" if i.get("problem") == "disabled" else "不存在"
         model = f"（模型 {i['model']}）" if i.get("model") else ""
-        basis = (f"T3 的 {n(total_inst)} 個實例裡，{i['instance']} 的 enabled=false"
+        drv = DRIVER_LABEL.get(drivers.get(i["instance"]))
+        basis = (f"T3 的 {n(total_inst)} 個實例裡，{drv + ' ' if drv else ''}實例 {i['instance']} 的 enabled=false"
                  if i.get("problem") == "disabled" else
                  f"T3 的 {n(total_inst)} 個實例裡找不到 {i['instance']}")
-        rec(f"修正：{i['where']}指向{state}的實例 {i['instance']}{model}，改成啟用中的實例", basis, "fix-selection")
+        rec(f"修正：{i['where']}指向{state}的{' ' + drv + ' ' if drv else ''}實例 {i['instance']}{model}，改成啟用中的實例"
+            "（代號是實例名稱的雜湊，原名只在 T3 設定裡）", basis, "fix-selection")
 
     # 2. 精簡開箱核心 5 個 skill（Q1、Q23）
     names = "、".join(f"{label}（{sid}）" for sid, label in CORE_SKILLS)
@@ -191,8 +196,11 @@ def build(scan: dict) -> dict:
             buckets[b][0] += cnt
             buckets[b][1].append(f"{label} {n(cnt)}")
     known = sum(v[0] for v in buckets.values())
+    # 每場只算一次；中途換過模式的場次不拿來推（尤其不拿來推更寬的權限），只在依據裡交代
+    mixed = sum(c for label, c in (w30.get("permission_modes") or {}).items() if label.endswith(MIXED_MODE_SUFFIX))
     preset = ((scan.get("agents") or {}).get("antigravity") or {}).get("permission_preset")
-    agy_note = f"；Antigravity 全域權限預設 {preset}" if preset else ""
+    agy_note = (f"；另有 {n(mixed)} 場中途換過權限模式，不計入" if mixed else "") + (
+        f"；Antigravity 全域權限預設 {preset}" if preset else "")
     if fresh or not known:
         rec(f"agent 自主程度設成{AUTONOMY_LABEL['balanced']}：下載安裝、改專案以外的才先問",
             f"近 {rdays} 天已知權限模式的對話 0 場，照預設{agy_note}", "autonomy")
@@ -284,7 +292,9 @@ def _summary_lines(scan):
     h = scan.get("history") or {}
     if h.get("enabled"):
         r = h.get("read") or {}
-        out.append(f"- 這次讀了 {n(r.get('files', 0))} 個紀錄檔、{r.get('bytes', 0) / 1e6:,.1f} MB，花 {r.get('seconds', 0)} 秒")
+        skipped = "".join(f"，{n(r[k])} 個{label}略過" for k, label in (("unreadable", "讀不到"), ("format_errors", "格式不對"))
+                          if r.get(k))
+        out.append(f"- 這次讀了 {n(r.get('files', 0))} 個紀錄檔、{r.get('bytes', 0) / 1e6:,.1f} MB，花 {r.get('seconds', 0)} 秒{skipped}")
     return out
 
 

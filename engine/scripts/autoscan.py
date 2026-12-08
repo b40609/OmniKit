@@ -25,8 +25,12 @@
 安全與隱私（硬性）：
 - 不開任何存放登入憑證或金鑰的檔案（autoscan_history.is_sensitive：credentials、auth、token、oauth、.env、
   secrets 資料夾、~/.claude.json、google_accounts.json、T3 的 statev2.sqlite…）；只能從憑證檔得知的事標「未知」。
-- 輸出只有計數與名稱；寫出前每個字串（含字典的鍵）都過 privacy_rules.redactor()：金鑰樣式、信箱、路徑裡的使用者名稱、
-  公開規則與私有清單命中的片段換成 <已遮蔽>，另外遮目前登入的使用者名稱。
+  每次開檔都經 autoscan_history.guarded_open（看得到的路徑與解析連結後的實際路徑都檢查）；
+  homes.discover 讀 OmniKit／T3 設定、privacy_rules 讀公開規則與私有清單，也拿 guarded_reader 當 reader。
+- 輸出只有計數與名稱；寫出前來源資料的字串（含「鍵是資料」的字典的鍵，見 DATA_KEYED）都過 privacy_rules.redactor()：
+  金鑰樣式、信箱、路徑裡的使用者名稱、公開規則與私有清單命中的片段換成 <已遮蔽>，另外遮目前登入的使用者名稱。
+  固定欄名、程式自己寫的文字與機器比對值（指紋、家族、driver）不去敏，結構不會被改壞。
+- T3 實例 id 是使用者自取的別名，統計與報告只放代號（instance_code：內建三個預設實例照原名，其他 inst-雜湊前 8 碼）。
 - 對輸出檔以外的地方零寫入（含不寫 __pycache__）；只在需要時建立輸出檔的上層資料夾。
 """
 from __future__ import annotations
@@ -60,8 +64,11 @@ STATUS = "實驗中"
 NOTICE = ("OmniKit 自動盤點：只在本機統計（不上傳、不呼叫模型、不連網），不開金鑰與登入憑證檔，只輸出計數與名稱；"
           "加 --no-history 可不掃對話紀錄。")
 RESIDENT_TARGET = 5000
+FP_VERSION = 2  # 2：帳號指紋納入本機 Antigravity CLI；版本不同的舊基準當作沒有基準
 PRIMARY_DRIVERS = {"claudeAgent": "claude-code", "codex": "codex", "antigravity": "antigravity"}
 IMPLICIT_T3_INSTANCES = frozenset(PRIMARY_DRIVERS)  # T3 內建、沒寫進 providerInstances 也存在的預設實例
+AGY_CLI_SUBDIRS = ("antigravity", "antigravity-cli", "antigravity-ide")
+INSTANCE_CODE_RE = re.compile(r"inst-[0-9a-f]{8}")
 SELECTION_KEYS = {"defaultModelSelection": "T3 預設模型", "fallbackModelSelection": "T3 備援模型",
                   "textGenerationModelSelection": "T3 文字生成模型"}
 SAFE_VERSION_CMDS = {"git": ("--version",), "uv": ("--version",), "node": ("--version",),
@@ -86,15 +93,17 @@ UNVERIFIED = [
 ]
 
 
-# ---------- 讀檔（全部經過 hist.guarded_open） ----------
+# ---------- 讀檔（全部經過 hist.guarded_open；homes 與 privacy_rules 也拿 guarded_reader 當 reader） ----------
+
+def guarded_reader(path) -> str:
+    """給 homes.discover 與 privacy_rules.redactor 的 reader：讀 OmniKit 設定、T3 設定與私有清單也走同一道守門。
+    每次呼叫時才查 hist 的函式，掃描器內外看到的是同一個入口。"""
+    return hist.guarded_read_text(path)
+
 
 def read_text(path, max_bytes=4 * 1024 * 1024):
-    p = Path(path)
     try:
-        if not p.is_file() or p.stat().st_size > max_bytes:
-            return None
-        with hist.guarded_open(p, "rb") as f:
-            return f.read().decode("utf-8-sig", errors="replace")
+        return hist.guarded_read_text(path, max_bytes)
     except OSError:
         return None
 
@@ -120,13 +129,25 @@ def read_toml(path):
 
 
 def safe_cache_models(path, kind):
-    """經 cachescan 白名單讀模型快取（不解碼 auth 等其他鍵）；憑證檔一律不開。"""
-    p = Path(path)
-    if hist.is_sensitive(p) or not p.is_file():
-        return None
+    """模型快取：經 guarded_open 讀進來，再交給 cachescan 白名單投影（不解碼 auth 等其他鍵）；憑證檔一律不開。"""
+    limit = cachescan.T3_CACHE_MAX_BYTES
     try:
-        proj = (cachescan.project_t3_cache_models(p) if kind == "t3" else cachescan.project_codex_models_cache(p))
-    except (OSError, UnicodeDecodeError, cachescan.CacheFormatError):
+        with hist.guarded_open(path, "rb") as f:
+            raw = f.read(limit + 1)
+    except OSError:
+        return None
+    text = None
+    if len(raw) <= limit:
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            text = None  # 不在 except 裡回傳，免得例外鏈夾帶原始位元組
+    if text is None:
+        return None
+    project = cachescan.project_t3_cache_models if kind == "t3" else cachescan.project_codex_models_cache
+    try:
+        proj = project(text, is_text=True)
+    except cachescan.CacheFormatError:
         return None
     return [m["id"] for m in (proj or {}).get("models") or [] if isinstance(m.get("id"), str)]
 
@@ -145,12 +166,22 @@ def sha(items) -> str:
     return hashlib.sha256("\n".join(sorted(items)).encode("utf-8")).hexdigest()[:16]
 
 
+def instance_code(iid) -> str:
+    """T3 實例在統計與報告裡的代號。實例 id 是使用者自取的別名（可能含人名或代號），輸出一律不放原名：
+    T3 內建的三個預設實例（claudeAgent、codex、antigravity）是公開的固定名稱，照原名；
+    其他用 inst- 加雜湊前 8 碼，同一個實例每次掃描、統計與報告裡都一樣，可以互相對照。"""
+    s = str(iid)
+    if s in IMPLICIT_T3_INSTANCES:
+        return s
+    return "inst-" + hashlib.sha256(("omnikit-autoscan/instance:" + s).encode("utf-8")).hexdigest()[:8]
+
+
 # ---------- 設定目錄 ----------
 
 def config_dirs(home: Path, environ: dict):
     """三家 CLI 的設定目錄（預設＋homes.discover 的明確清單），只回存在的。Antigravity 回 (資料夾, 是否 T3 實例)。"""
     try:
-        found = homes.discover(home, environ)
+        found = homes.discover(home, environ, reader=guarded_reader)
     except OSError:
         found = []
     out = {"claude-code": [], "codex": [], "antigravity": []}
@@ -166,6 +197,13 @@ def config_dirs(home: Path, environ: dict):
         elif f.agent == "antigravity" and Path(f.path).is_dir():
             out["antigravity"].append((Path(f.path), True))
     return out
+
+
+def cli_accounts(dirs: dict) -> dict:
+    """本機 CLI 的帳號來源（不經 T3）：完整掃描的 families 與快速比對的帳號指紋共用這一份，兩邊才不會一邊認列、一邊漏比。
+    Antigravity 只算 ~/.gemini 底下實際存在的 CLI／IDE 資料夾（T3 實例目錄另外由 T3 設定的實例代表）。"""
+    agy = [d / sub for d, via in dirs["antigravity"] if not via for sub in AGY_CLI_SUBDIRS if (d / sub).is_dir()]
+    return {"claude-code": list(dirs["claude-code"]), "codex": list(dirs["codex"]), "antigravity": agy}
 
 
 def t3_paths(home: Path, environ: dict):
@@ -285,7 +323,7 @@ def collect_accounts(home: Path, environ: dict, dirs: dict, t3_tasks=None):
 
     for iid, spec in sorted(instances.items()):
         if spec["enabled"] and spec["driver"] in PRIMARY_DRIVERS:
-            add_models(f"t3:{iid}", safe_cache_models(t3_base / "caches" / f"{iid}.json", "t3"))
+            add_models(f"t3:{instance_code(iid)}", safe_cache_models(t3_base / "caches" / f"{iid}.json", "t3"))
 
     cli_defaults, agents = [], {}
     claude_rows = []
@@ -321,8 +359,8 @@ def collect_accounts(home: Path, environ: dict, dirs: dict, t3_tasks=None):
     if isinstance(agy_cfg, dict) and isinstance(agy_cfg.get("userSettings"), dict):
         v = agy_cfg["userSettings"].get("permissionPreset")
         preset = v if isinstance(v, str) else None
-    agy_dirs = [d for d, via in dirs["antigravity"] if not via]
-    agy_local = any((d / sub).is_dir() for d in agy_dirs for sub in ("antigravity", "antigravity-cli", "antigravity-ide"))
+    cli = cli_accounts(dirs)
+    agy_local = bool(cli["antigravity"])
     agents["antigravity"] = {"installed": agy_local or bool(which("agy", environ) or which("antigravity", environ)),
                              "on_path": bool(which("agy", environ) or which("antigravity", environ)),
                              "permission_preset": preset, "default_model": None,
@@ -334,6 +372,7 @@ def collect_accounts(home: Path, environ: dict, dirs: dict, t3_tasks=None):
     task_sel = [{"where": f"T3 排程任務第 {n} 個", "instance": t["instance"], "model": t["model"]}
                 for n, t in enumerate(t3_task_rows or [], 1) if t["enabled"] and t["instance"]]
     issues = selection_issues(instances, selections + task_sel) if (instances or selections or task_sel) else []
+    issues = [{**i, "instance": instance_code(i["instance"])} for i in issues]
 
     by_driver = {}
     for spec in instances.values():
@@ -343,7 +382,7 @@ def collect_accounts(home: Path, environ: dict, dirs: dict, t3_tasks=None):
     for spec in instances.values():
         if spec["enabled"] and spec["driver"] in PRIMARY_DRIVERS:
             families.add(PRIMARY_DRIVERS[spec["driver"]])
-    cli_families = {a for a in ("claude-code", "codex") if dirs[a]} | ({"antigravity"} if agy_local else set())
+    cli_families = {a for a, found in cli.items() if found}
 
     known = routing_models()
     primary_available = sorted(available)
@@ -357,12 +396,13 @@ def collect_accounts(home: Path, environ: dict, dirs: dict, t3_tasks=None):
                              "binds_instance": False},
              "codex": {"automations": sum(_count_files(d / "automations") for d in dirs["codex"]), "binds_instance": False}}
     t3 = {"installed": t3_installed, "settings_readable": t3_doc is not None, "version": version,
-          "instances": [{"id": iid, "driver": spec["driver"], "enabled": spec["enabled"]}
+          "instances": [{"id": instance_code(iid), "driver": spec["driver"], "enabled": spec["enabled"]}
                         for iid, spec in sorted(instances.items())],
-          "by_driver": by_driver, "selections": selections}
+          "by_driver": by_driver,
+          "selections": [{**s, "instance": instance_code(s["instance"])} for s in selections]}
     fp_raw = {
         "accounts": [f"t3:{s['driver']}:{iid}:{int(s['enabled'])}" for iid, s in instances.items()]
-        + [f"cli:{a}:{sha([os.path.normcase(str(x))])}" for a in ("claude-code", "codex") for x in dirs[a]],
+        + [f"cli:{a}:{sha([os.path.normcase(str(x))])}" for a, found in cli.items() for x in found],
         "default_model": cli_defaults,
         "models": primary_available,
         "unknown_models": unknown,
@@ -396,7 +436,7 @@ def _count_files(d: Path) -> int:
 
 def fingerprint(fp_raw: dict, now: str) -> dict:
     parts = {k: sha(fp_raw[k]) for k in ("accounts", "default_model", "models")}
-    return {"version": 1, "at": now, **parts, "unknown_models": sorted(fp_raw["unknown_models"]),
+    return {"version": FP_VERSION, "at": now, **parts, "unknown_models": sorted(fp_raw["unknown_models"]),
             "combined": sha([f"{k}={v}" for k, v in parts.items()])}
 
 
@@ -633,24 +673,73 @@ def collect_rules(home: Path, dirs: dict):
 
 # ---------- 主流程 ----------
 
-def sanitize(obj, redact):
+# 去敏只管來源資料（字串值，與「鍵是資料」的字典的鍵）；程式自己定的欄名、固定文字與機器比對值原樣保留，
+# 免得使用者名稱剛好跟欄名同字（例如 history）時把結構改壞。路徑不含 list 索引，"*" 配任一段。
+_W = ("history", "windows", "*")
+ENUM_VALUES = frozenset({*PRIMARY_DRIVERS, *PRIMARY_DRIVERS.values(), "t3", "missing", "disabled"})
+# 鍵是資料的字典 → 鍵的處理方式：free＝整個鍵去敏；enum＝固定列舉（家族、driver）原樣、其他去敏；
+# label＝「前綴:其餘」，前綴是固定列舉就保留，只遮後面（實例代號也保留）
+DATA_KEYED = {("t3", "by_driver"): "enum", ("models", "sources"): "label",
+              _W + ("by_provider",): "enum", _W + ("automated_sessions_excluded",): "enum",
+              _W + ("permission_modes",): "label",
+              **{_W + tail: "free" for tail in (("projects",), ("languages", "sessions"), ("languages", "share"),
+                                                ("edited_file_types", "edits"), ("edited_file_types", "sessions"),
+                                                ("tools",), ("skills",), ("slash_commands",), ("models_used_sessions",))}}
+# 程式自己寫的固定文字與機器比對值：不去敏
+FIXED_VALUES = (("schema",), ("status",), ("generated_at",), ("notice",), ("options",), ("unverified",),
+                ("elapsed_seconds",), ("fingerprint", "version"), ("fingerprint", "at"), ("fingerprint", "accounts"),
+                ("fingerprint", "default_model"), ("fingerprint", "models"), ("fingerprint", "combined"))
+# 這些欄位的值是固定列舉或實例代號（本身就是雜湊）時原樣保留；其他位置同樣的字串照常去敏（例如專案名剛好叫 codex）
+ENUM_FIELDS = frozenset({("accounts", "families"), ("accounts", "families_t3_enabled"),
+                         ("accounts", "families_cli_config"), ("t3", "instances", "driver"), ("issues", "problem"),
+                         ("rules", "max_agent")})
+CODE_FIELDS = frozenset({("t3", "instances", "id"), ("t3", "selections", "instance"), ("issues", "instance")})
+
+
+def _path_match(path, pattern) -> bool:
+    return len(path) == len(pattern) and all(q in ("*", p) for p, q in zip(path, pattern, strict=True))
+
+
+def _redact_key(k: str, kind: str, redact) -> str:
+    if kind == "enum" and k in ENUM_VALUES:
+        return k
+    if kind == "label":
+        head, sep, rest = k.partition(":")
+        if sep and head in ENUM_VALUES:
+            return head + sep + (rest if INSTANCE_CODE_RE.fullmatch(rest) else redact(rest))
+    return redact(k)
+
+
+def sanitize(obj, redact, path=()):
     if isinstance(obj, str):
+        if any(path[:len(p)] == p for p in FIXED_VALUES):
+            return obj
+        if (path in ENUM_FIELDS and obj in ENUM_VALUES) or (path in CODE_FIELDS and INSTANCE_CODE_RE.fullmatch(obj)):
+            return obj
         return redact(obj)
     if isinstance(obj, dict):
-        out = {}
-        for k, v in obj.items():
-            out[redact(k) if isinstance(k, str) else k] = sanitize(v, redact)
-        return out
+        kind = next((v for p, v in DATA_KEYED.items() if _path_match(path, p)), None)
+        if kind:
+            return {(_redact_key(k, kind, redact) if isinstance(k, str) else k): sanitize(v, redact, (*path, "*"))
+                    for k, v in obj.items()}
+        return {k: sanitize(v, redact, (*path, k)) for k, v in obj.items()}
     if isinstance(obj, (list, tuple, set)):
-        return [sanitize(v, redact) for v in obj]
+        return [sanitize(v, redact, path) for v in obj]
     return obj
 
 
 def make_redactor(home: Path, environ: dict):
     lits = {x for x in privacy_rules.current_user_literals(environ) | {home.name} if x.lower() not in GENERIC_USERS}
     local = homes.state_dir_for(home, environ) / "private-denylist.txt"
-    red, info = privacy_rules.redactor(environ=environ, local=local, extra_literals=lits)
+    red, info = privacy_rules.redactor(environ=environ, local=local, extra_literals=lits, reader=guarded_reader)
     return red, info
+
+
+def valid_fingerprint(fp) -> bool:
+    """上次掃描的指紋能不能拿來比：版本相同、三類雜湊是字串、unknown_models 是字串清單。"""
+    return (isinstance(fp, dict) and fp.get("version") == FP_VERSION
+            and all(isinstance(fp.get(k), str) for k in ("accounts", "default_model", "models"))
+            and isinstance(fp.get("unknown_models"), list) and all(isinstance(x, str) for x in fp["unknown_models"]))
 
 
 def scan(home: Path, environ: dict, *, history=True, days=60, recent=30, t3_tasks=None, allow_exec=True, now=None):
@@ -687,10 +776,13 @@ def quick_check(home: Path, environ: dict, against: Path):
     if not isinstance(prev, dict) or not isinstance(prev.get("fingerprint"), dict):
         return None, "還沒有上次的掃描結果"
     old = prev["fingerprint"]
+    if not valid_fingerprint(old):
+        # 舊版或欄位型別不對（檔案損毀、被改過）：當作沒有可用基準，跟還沒掃過一樣安靜結束
+        return None, "上次的掃描結果版本不同或格式不對，當作還沒掃過"
     dirs = config_dirs(home, environ)
     _, fp_raw = collect_accounts(home, environ, dirs)
     red, _ = make_redactor(home, environ)
-    cur = sanitize(fingerprint(fp_raw, ""), red)
+    cur = sanitize(fingerprint(fp_raw, ""), red, ("fingerprint",))
     cats = []
     if cur["accounts"] != old.get("accounts"):
         cats.append("帳號實例或啟用狀態")
