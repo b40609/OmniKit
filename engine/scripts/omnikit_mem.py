@@ -164,7 +164,8 @@ def _portable(path: Path, home: Path, *, windows: bool) -> str:
     with contextlib.suppress(ValueError):
         rel = path.resolve().relative_to(home.resolve())
         return ("%USERPROFILE%\\" + str(rel).replace("/", "\\")) if windows else ("$HOME/" + rel.as_posix())
-    return str(path) if windows else path.as_posix()
+    # .cmd 一律用反斜線：在非 Windows 上產生時 str(path) 是正斜線，兩個分支要給同一種寫法（那裡的 .cmd 不會被執行，只求內容一致）
+    return str(path).replace("/", "\\") if windows else path.as_posix()
 
 
 def shim_files(script: Path, home: Path) -> dict[str, str]:

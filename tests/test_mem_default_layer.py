@@ -138,6 +138,16 @@ def test_shims_put_command_on_path_without_touching_path(tmp_path: Path) -> None
     assert cmd.startswith("@echo off\r\n") and "%*" in cmd and "engine\\scripts\\omnikit_mem.py" in cmd
     assert omnikit_mem.install_shims(state, target, home, environ={"PATH": str(tmp_path / "nowhere")}) == []
 
+    # 兩種啟動檔各用自己的路徑寫法，在哪個作業系統產生都一樣：.cmd 引號裡沒有正斜線，sh 引號裡沒有反斜線；
+    # 家目錄底下的腳本改用環境變數表示，不把家目錄路徑寫死進去
+    def quoted(text: str) -> str:
+        return text.split('"')[1]
+
+    assert "/" not in quoted(cmd) and "\\" not in quoted(sh)
+    in_home = omnikit_mem.shim_files(home / "kit" / "engine" / "scripts" / "omnikit_mem.py", home)
+    assert quoted(in_home["omnikit-mem.cmd"]) == "%USERPROFILE%\\kit\\engine\\scripts\\omnikit_mem.py"
+    assert quoted(in_home["omnikit-mem"]) == "$HOME/kit/engine/scripts/omnikit_mem.py"
+
     # ~/.local/bin 已在 PATH 上：也放一份，對帳模式只回報不寫
     on_path = {"PATH": os.pathsep.join([str(tmp_path / "nowhere"), str(local_bin)])}
     assert len(omnikit_mem.install_shims(state, target, home, environ=on_path, check_only=True)) == 2
