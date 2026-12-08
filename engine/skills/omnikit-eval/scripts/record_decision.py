@@ -123,7 +123,11 @@ def _layer2_request_validator():
 
 
 def _resolve_tool_id(payload, repo, roster):
-    """優先命中名冊同 repo 既有卡片 id，否則正規化 payload.tool_id 或 repo 名稱。"""
+    """明確指定的 tool_id 名冊已有就用它（合集 repo 多張卡同一個網址時不會被同 repo 的別張搶走）；
+    否則優先命中名冊同 repo 既有卡片 id，再不然正規化 payload.tool_id 或 repo 名稱。"""
+    raw_explicit = str(payload.get("tool_id") or "").strip()
+    if raw_explicit and _slugify(raw_explicit) in roster["tools"]:
+        return _slugify(raw_explicit)
     if repo:
         matches = layer0.roster_matches(repo, roster)
         if matches:
@@ -139,8 +143,15 @@ def _resolve_tool_id(payload, repo, roster):
     return ""
 
 
+def _str_list(value):
+    """手寫卡的清單欄位（sources、slots）：單一字串當一個元素（不逐字元拆）；不是 list 就當沒有；只留非空字串。"""
+    if isinstance(value, str):
+        value = [value]
+    return [v for v in value if isinstance(v, str) and v] if isinstance(value, list) else []
+
+
 def _merge_sources(existing_sources, source_item_id):
-    sources = list(existing_sources or [])
+    sources = _str_list(existing_sources)
     tag = f"omnikeep:{source_item_id}" if source_item_id else "omnikeep"
     if tag not in sources:
         sources.append(tag)
@@ -160,8 +171,8 @@ def _append_note(existing_notes, addition):
 def _valid_slots(raw_slots, roster):
     known = {s["id"] for s in roster["slots"]}
     out = []
-    for s in raw_slots or []:
-        if isinstance(s, str) and s in known and s not in out:
+    for s in _str_list(raw_slots):
+        if s in known and s not in out:
             out.append(s)
     return out
 
@@ -378,7 +389,7 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
     lookup = roster
     if not data_dir and _omnikit.LAB is not None:
         lab = _omnikit.lab_tools({s["id"] for s in roster["slots"]})
-        lookup = {**roster, "tools": {**lab, **roster["tools"]}}
+        lookup = {**roster, "tools": {**roster["tools"], **{k: v for k, v in lab.items() if k not in roster["tools"]}}}
     tool_id = _resolve_tool_id(payload, parsed_repo, lookup)
     if not tool_id:
         return _error_response("缺少可辨識的 tool_id、target_repo 或 target_url", decision=decision)
@@ -411,6 +422,11 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
             return _error_response(f"讀不懂既有卡片 {source_path}：{str(e).splitlines()[0][:160]}", decision=decision, tool_id=tool_id)
         if not isinstance(existing_card, dict):
             return _error_response(f"既有卡片 {source_path} 不是 YAML 物件，先修好再拍板", decision=decision, tool_id=tool_id)
+        # 清單欄位寫成數字、布林或物件：猜不出原意，不默默丟掉，回錯誤請人修卡（單一字串照一個元素收）
+        bad = [k for k in ("slots", "sources") if existing_card.get(k) is not None and not isinstance(existing_card[k], (list, str))]
+        if bad:
+            return _error_response(f"既有卡片 {source_path} 的 {'、'.join(bad)} 要是清單或單一字串，先修好再拍板",
+                                   decision=decision, tool_id=tool_id)
     tool_name = (
         str(payload.get("tool_name") or "").strip()
         or (existing_card.get("name") if existing_card else "")

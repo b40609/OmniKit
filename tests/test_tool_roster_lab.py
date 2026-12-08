@@ -318,3 +318,73 @@ def test_r1_b4_tiers_tolerates_broken_inputs(tmp_path, capsys):
     assert rows["b"]["flags"] == ["no_snapshot"] and rows["b"]["slot"] == "dev-workflow"
     tiers.render_md({"tools": list(rows.values()), "summary": tiers.classify(two, {}, TIER_SLOTS, snap, {}, {}, {}, today)["summary"]},
                     {"today": "2026-12-09", "snapshot": "x"}, TIER_SLOTS, {})
+
+
+# ---------- R2 審查（2026-12-09）R2-B1、R2-B2 回歸 ----------
+
+def test_r2_b1_list_fields_keep_strings_whole_and_reject_bad_types(pub_lab, tmp_path):
+    rd, pub, lab_dir = pub_lab(use_lab=True)
+    tools = lab_dir / "data" / "tools"
+    write_card(tools, "str-src", body=(
+        "id: str-src\nname: StrSrc\nslots: browser\nstatus: pending\nsources: interview\nadded: '2026-11-04'\n"))
+    res = rd.record_decision(decision("str-src", "on_demand"), state_dir=tmp_path / "s")
+    assert res["status"] == "ok", res
+    card = validate.load_yaml(pub / "data" / "tools" / "str-src.yaml")
+    assert card["sources"] == ["interview", "omnikeep"] and card["slots"] == ["browser"]
+    for tid, field in (("int-slots", "slots: 123\n"), ("bool-src", "slots: [browser]\nsources: true\n")):
+        write_card(tools, tid, body=f"id: {tid}\nname: X\n{field}status: pending\nadded: '2026-11-04'\n")
+        res = rd.record_decision(decision(tid, "reject"), state_dir=tmp_path / "s")
+        assert res["status"] == "error" and "要是清單或單一字串" in res["error"], res
+        assert not (pub / "data" / "tools" / f"{tid}.yaml").exists()
+    # payload 的 slots 亂給（數字）只是忽略，不拋 TypeError
+    res = rd.record_decision(decision("payload-int-slots", "on_demand", slots=123), state_dir=tmp_path / "s")
+    assert res["status"] == "ok", res
+
+
+def test_r2_b1_lookup_prefers_public_card_then_explicit_tool_id(pub_lab, tmp_path):
+    rd, _, lab_dir = pub_lab(use_lab=True)
+    # lab 草稿 id 排在前面、網址跟公開卡 bmad 同一個 repo（合集 repo 的情況）
+    write_card(lab_dir / "data" / "tools", "aaa-bmad-plugin", body=(
+        "id: aaa-bmad-plugin\nname: A\nslots: [browser]\nstatus: pending\n"
+        "url: https://github.com/bmad-code-org/BMAD-METHOD\nadded: '2026-11-04'\n"))
+    repo_only = {"schema_version": "1.0", "target_repo": "bmad-code-org/BMAD-METHOD", "decided_at": "2026-12-09"}
+    res = rd.record_decision({**repo_only, "decision": "approve_l2"}, state_dir=tmp_path / "s")
+    assert res["status"] == "ok" and res["tool_id"] == "bmad", res
+    res = rd.record_decision({**repo_only, "decision": "approve_l2", "tool_id": "aaa-bmad-plugin"}, state_dir=tmp_path / "s")
+    assert res["status"] == "ok" and res["tool_id"] == "aaa-bmad-plugin", res
+
+
+def test_r2_b2_tiers_type_edges(tmp_path):
+    import tiers
+    today = date(2026, 12, 9)
+    cards_dir = tmp_path / "cards"
+    write_card(cards_dir, "s-str", body=(
+        "id: s-str\nname: S1\nslots: [dev-workflow]\nstatus: pending\nsources: data/evals/2026-11-27-trial-expiry.md\n"))
+    write_card(cards_dir, "s-int", body="id: s-int\nname: S2\nslots: [dev-workflow]\nstatus: pending\nsources: 123\n")
+    loaded = tiers.load_cards(cards_dir)
+    assert loaded["s-str"]["sources"] == ["data/evals/2026-11-27-trial-expiry.md"] and loaded["s-int"]["sources"] == []
+    rows = {r["id"]: r for r in tiers.classify(loaded, {}, TIER_SLOTS, None, {}, {}, {}, today)["tools"]}
+    assert rows["s-str"]["label"] == tiers.LABEL_TESTED and rows["s-str"]["eval_docs"] == ["2026-11-27-trial-expiry"]
+    assert rows["s-int"]["label"] == tiers.LABEL_EXTERNAL
+    # classify 直接收到沒正規化的 sources（數字）也不崩潰
+    raw = {"r": {"id": "r", "slots": ["dev-workflow"], "status": "pending", "sources": 123}}
+    assert tiers.classify(raw, {}, TIER_SLOTS, None, {}, {}, {}, today)["tools"][0]["tier"] == 2
+    for stars in (True, False):
+        snap = {"repos": {"o/b": {"archived": False, "license": "MIT", "pushed": "2026-12-08", "stars": stars}}}
+        row = tiers.classify({"b": {"id": "b", "slots": ["dev-workflow"], "url": "https://github.com/o/b"}},
+                             {}, TIER_SLOTS, snap, {}, {}, {}, today)["tools"][0]
+        assert "low_adoption" not in row["flags"] and tiers._gh_brief(row).startswith("★?、MIT")
+        assert tiers.priority_key(row)[3] == 0
+    assert tiers.star_count({"stars": 50}) == 50 and tiers.star_count({"stars": "50"}) is None
+    funnel = tmp_path / "f"
+    (funnel / "layer1").mkdir(parents=True)
+    (funnel / "layer1" / "m.json").write_text('{"recommendation": ["reject"], "summary": {"x": 1}}', encoding="utf-8")
+    (funnel / "decisions.yaml").write_text("tools:\n  m:\n    fail: [malicious]\n  n:\n    fail: {a: 1}\n", encoding="utf-8")
+    layer1, evidence, decisions = tiers.load_funnel(funnel)
+    assert layer1 == {"m": {"recommendation": None, "summary": ""}} and decisions == {}
+    slots = {**TIER_SLOTS, "memory": {"id": "memory", "name": "記憶", "focus": "active"}}
+    res = tiers.classify({"m": {"id": "m", "slots": ["memory"], "status": "pending"}}, {}, slots, None,
+                         {"m": {"recommendation": ["reject"]}}, evidence, decisions, today)
+    assert res["tools"][0]["layer1"] is None and res["tools"][0]["tier"] == 3
+    assert "`m`" in tiers.render_md(res, {"today": "2026-12-09", "snapshot": "x"}, slots, {})
+    assert "m（客觀；第三層優先 3 張）" in tiers.render_todo(res, slots, {}, "2026-12-09")

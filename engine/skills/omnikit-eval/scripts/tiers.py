@@ -88,11 +88,24 @@ def norm_url(url):
     return u.removesuffix(".git")
 
 
-def slot_list(value):
-    """卡片的 slots：手寫成單一字串就當一個槽位；不是 list 就當沒有；只留字串。"""
+def str_list(value):
+    """手寫卡的清單欄位（slots、sources）：單一字串當一個元素（不逐字元拆）；不是 list 就當沒有；只留非空字串。"""
     if isinstance(value, str):
         value = [value]
-    return [s for s in value if isinstance(s, str)] if isinstance(value, list) else []
+    return [s for s in value if isinstance(s, str) and s] if isinstance(value, list) else []
+
+
+slot_list = str_list
+
+
+def star_count(gh):
+    """快照的星數：只認真正的整數（bool 是 int 的子類別，True／False 不算星數）；其他當未知回 None。"""
+    stars = (gh or {}).get("stars") if isinstance(gh, dict) else None
+    return stars if isinstance(stars, int) and not isinstance(stars, bool) else None
+
+
+def _str_or_none(value):
+    return value if isinstance(value, str) else None
 
 
 def _warn(path, e):
@@ -116,7 +129,8 @@ def load_cards(tools_dir):
             continue
         tid = doc.get("id") if isinstance(doc.get("id"), str) and doc.get("id") else path.stem
         url = doc.get("url")
-        cards[tid] = {**doc, "id": tid, "slots": slot_list(doc.get("slots")), "url": url if isinstance(url, str) else None}
+        cards[tid] = {**doc, "id": tid, "slots": str_list(doc.get("slots")), "sources": str_list(doc.get("sources")),
+                      "url": url if isinstance(url, str) else None}
     return cards
 
 
@@ -134,7 +148,7 @@ def load_funnel(funnel):
             continue
         tid = d.get("tool_id") if isinstance(d.get("tool_id"), str) and d.get("tool_id") else p.stem
         summary = d.get("summary")
-        layer1[tid] = {"recommendation": d.get("recommendation"), "summary": (summary if isinstance(summary, str) else "")[:160]}
+        layer1[tid] = {"recommendation": _str_or_none(d.get("recommendation")), "summary": (_str_or_none(summary) or "")[:160]}
     evidence = {}
     for p in sorted((funnel / "evidence").glob("*.yaml")):
         d = _read(p, yaml.safe_load)
@@ -152,7 +166,7 @@ def load_funnel(funnel):
     tools = doc.get("tools") if isinstance(doc, dict) else None
     # 只收 fail 是 batch0 認得的淘汰理由（malicious／high_risk／incompatible），跟 batch0.assess 同一套
     decisions = {tid: d for tid, d in tools.items()
-                 if isinstance(d, dict) and d.get("fail") in batch0.DECISION_FAILS} if isinstance(tools, dict) else {}
+                 if isinstance(d, dict) and _str_or_none(d.get("fail")) in batch0.DECISION_FAILS} if isinstance(tools, dict) else {}
     return layer1, evidence, decisions
 
 
@@ -246,13 +260,14 @@ def classify(cards, public_tools, slots, snapshot, layer1, evidence, decisions, 
             age = _days(gh.get("created"), today)
             if age is not None and age < YOUNG_DAYS:
                 flags.append("young")
-            stars = gh.get("stars")
-            if isinstance(stars, int) and stars < LOW_STARS:
+            stars = star_count(gh)
+            if stars is not None and stars < LOW_STARS:
                 flags.append("low_adoption")
         if tid in decisions:
             screen.append("maintainer_fail")
         l1 = layer1.get(tid) or {}
-        if l1.get("recommendation") == "reject":
+        rec = _str_or_none(l1.get("recommendation"))
+        if rec == "reject":
             screen.append("prior_layer1_reject")
         u = norm_url(url)
         dup_of = None
@@ -273,7 +288,7 @@ def classify(cards, public_tools, slots, snapshot, layer1, evidence, decisions, 
         elif not active:
             screen.append("frozen_slot_only")
         gaps = [s for s in active if s in GAP_SLOTS]
-        text = " ".join(str(c.get(k) or "") for k in ("notes", "reason")) + " " + " ".join(map(str, c.get("sources") or []))
+        text = " ".join(str(c.get(k) or "") for k in ("notes", "reason")) + " " + " ".join(str_list(c.get("sources")))
         tested = sorted({m.group(1) for m in EVAL_REF.finditer(text)} - set(DESK_REPORTS))
         if tested:
             flags.append("self_tested_before")
@@ -290,7 +305,7 @@ def classify(cards, public_tools, slots, snapshot, layer1, evidence, decisions, 
             "slot": (active or own or [None])[0],
             "added": str(c.get("added") or ""), "tier": tier, "label": label,
             "screened_by": screen, "flags": flags, "gap_slots": gaps, "duplicate_of": dup_of,
-            "github": gh, "layer1": l1.get("recommendation"), "layer1_summary": l1.get("summary"), "eval_docs": tested,
+            "github": gh, "layer1": rec, "layer1_summary": l1.get("summary"), "eval_docs": tested,
             "evidence": ev,
         })
     by_rule = {k: sum(1 for r in rows if k in r["screened_by"]) for k in SCREEN}
@@ -308,9 +323,8 @@ def classify(cards, public_tools, slots, snapshot, layer1, evidence, decisions, 
 
 def priority_key(row):
     """已經測過的排最後（先拍板），其次第 1 層建議實測的、外部證據卡多的、星數高的。"""
-    stars = (row["github"] or {}).get("stars")
-    return (bool(row["eval_docs"]), LAYER1_RANK.get(row["layer1"], 1), -row["evidence"]["cards"],
-            -(stars if isinstance(stars, int) else 0), row["id"])
+    return (bool(row["eval_docs"]), LAYER1_RANK.get(_str_or_none(row["layer1"]), 1), -row["evidence"]["cards"],
+            -(star_count(row["github"]) or 0), row["id"])
 
 
 def incumbents(slot, public_tools):
@@ -326,8 +340,8 @@ def _gh_brief(row):
     gh = row["github"]
     if not gh:
         return "GitHub 無資料"
-    stars = gh.get("stars")
-    star = f"★{stars:,}" if isinstance(stars, int) else "★?"
+    stars = star_count(gh)
+    star = "★?" if stars is None else f"★{stars:,}"
     return f"{star}、{gh.get('license') or '無授權'}、最後 push {gh.get('pushed') or '?'}"
 
 
