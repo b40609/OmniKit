@@ -6,6 +6,11 @@
   "required": ["title", "tagline", "repo", "marketplace", "owner"],
   "additionalProperties": false,
   "properties": {
+    "version": {
+      "description": "OmniKit 語意版本號（單一版本來源）",
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
     "title": { "type": "string", "minLength": 1 },
     "tagline": { "type": "string", "minLength": 1 },
     "repo": { "description": "owner/repo", "type": "string", "pattern": "^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$" },

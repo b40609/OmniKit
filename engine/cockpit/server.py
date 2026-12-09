@@ -51,6 +51,8 @@ SCRIPTS_DIR = collector.ROOT / "engine" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import omnikit_version
+
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAP_FILE = collector.ROOT / "engine" / "site" / "map.html"
 MAX_BODY_BYTES = 128 * 1024  # 128 KB 支援匯入設定包，防畸形大封包
@@ -76,7 +78,7 @@ def _source_build(root: Path) -> str:
     return digest.hexdigest()[:16]
 
 
-SERVER_VERSION = f"0.3.1+{_source_build(collector.ROOT)}"
+SERVER_VERSION = f"{omnikit_version.OMNIKIT_VERSION}+{_source_build(collector.ROOT)}"
 QUERY_IN_REQ_RE = re.compile(r'(\"[A-Z]+\s+[^\s?\"]+)\?[^\s\"]*(\s+HTTP/[^\"]+\")')
 
 HABIT_CATALOG = [
@@ -1723,7 +1725,15 @@ def _make_handler(app: CockpitApp):
 
                         if sync_mod.detect_agents(env) or (app.state_dir / "config.json").is_file():
                             with app._mutate_lock, contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-                                sync_mod.run_sync(env, take_over=True, respect_drift=True)
+                                sync_mod.run_sync(
+                                    env,
+                                    do_rules=False,
+                                    do_skills=False,
+                                    do_mcp=True,
+                                    do_user_plugins=False,
+                                    take_over=True,
+                                    respect_drift=True,
+                                )
                     app.invalidate("bootstrap", "tools")
                     cat = kit_mod.build_workbench_catalog(app.state_dir, app.data_dir)
                     self._send_json(HTTPStatus.OK, {**res, "budget": cat["budget"], "workbench": cat})

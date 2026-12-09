@@ -26,7 +26,7 @@
    ```powershell
    git clone https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
    cd "$env:USERPROFILE\OmniKit"
-   # 若已知發行版號，也可直接：git clone --branch v0.2.1 https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
+   # 若已知發行版號，也可直接：git clone --branch v1.0.0 https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
    ```
 
 2. **安裝。** 先加 `-WhatIf` 預覽，什麼都不會改；確認之後拿掉 `-WhatIf` 再跑一次。開始前會先做安裝前檢查（git、連得到 GitHub、npm、PyPI、proxy、防毒、PowerShell 執行原則），任一項不通過就停下來、列出處理方式，什麼都不寫入。完整清單見[安裝會改動哪些地方](#安裝會改動哪些地方)。
@@ -34,20 +34,20 @@
    ```powershell
    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
-   # 指定特定發行 tag：加上 -Tag v0.2.1
+   # 指定特定發行 tag：加上 -Tag v1.0.0
    ```
 
    預設為標準穩定安裝：不設 git hook，預設鎖定穩定發行 tag（不受開發分支變動影響）；免問核准權限預設皆須本人明確同意或於控制面板開關。見[標準安裝與開發模式（`-Dev`）](#標準安裝與開發模式-dev)。
 
-3. **在本機控制面板一鍵完成個人化與精選工作台。** 安裝完成後會自動啟動本機控制面板（預設 `http://127.0.0.1:3780/`，無頭或遠端環境可加 `-NoBrowser` / `-NoLaunch`）：在網頁勾選目標套餐、AI 工作習慣（全部 9 項自由複選）與精選工具，按「一鍵套用」即可同步到這台所有已安裝的 Agent，並自動初始化免 GitHub 帳號的本機 `NOW.md` 狀態板。
+3. **完成個人化與控制台檢查。** 安裝完成後會自動初始化本機 `NOW.md` 狀態板並按需開啟本機控制台（預設 `http://127.0.0.1:3780/`，三頁：環境設定、健康診斷、記憶瀏覽；預設不常駐、不開機自啟，無頭環境可加 `-NoBrowser` / `-NoLaunch`）。想依工作習慣建立個人規則，可在對話輸入 `/ok 設定`（見 `engine/skills/omnikit-setup/SKILL.md`）。
 
-4. **確認接上了。** 在控制面板切到「Agent 與額度」分頁查看健康檢查（Doctor），或開一個新的對話問「OmniKit 規則版本與 profile 是什麼？」確認規則已生效。細節見[使用指南](usage.md#確認接上了)。
+4. **確認接上了。** 在控制台切到「健康診斷」分頁查看檢查結果（等同 `doctor.py`，含記憶來回讀寫測試），或開一個新的對話問「OmniKit 規則版本與 profile 是什麼？」確認規則已生效。細節見[使用指南](usage.md#確認接上了)。
 
 之後要更新到新發行版：`git fetch --tags --force; git checkout <新版本>`，先跑 `install.ps1 -Tag <新版本> -WhatIf` 預覽，確認後跑 `install.ps1 -Tag <新版本>` 套用。`git fetch` 本身不會改任何設定。
 
 ## Fork 一份自己維護（開發模式 `-Dev`）
 
-想換成自己的名冊、看板與 marketplace，就 fork 一份。fork 會帶著原作者已經整理好的 160 多張工具卡，可以直接當起點。另外需要 GitHub 帳號。
+想換成自己的名冊、看板與 marketplace，就 fork 一份。fork 會帶著原作者已經實測整理好的 36 張精選工具卡，可以直接當起點。另外需要 GitHub 帳號。
 
 1. **Fork 並開啟看板。** 按 repo 頁右上角的 **Fork**，接著在你的 fork 上：
    - **Actions** 分頁：fork 的 workflow 預設是關的，按 **I understand my workflows, go ahead and enable them**。
@@ -108,7 +108,7 @@
 
 ### 控制面板一鍵啟停精選套件
 
-完整安裝 OmniKit 時，`install.ps1` 會預先初始化免金鑰精選工具（寫入 `~/.omnikit/kit.yaml` 並從本機鎖定版本目錄 `~/.omnikit/current` 掛載對應外掛與內建 MCP），之後隨時可在**本機控制面板 → 工作台**分頁開啟或停用外掛與 MCP（外部命令列工具則記錄偏好並提供安裝指令）。若你只想單獨從遠端裝某一個 plugin 而不裝整套 OmniKit，可照上方表格指令手動安裝；用自己的 fork 時：
+完整安裝 OmniKit 時，`install.ps1` 會預先初始化免金鑰精選工具（寫入 `~/.omnikit/kit.yaml` 並從本機鎖定版本目錄 `~/.omnikit/current` 掛載對應外掛與內建 MCP），之後隨時可執行 `uv run engine/scripts/kit.py toggle <工具代號> --tier resident|disabled` 開啟或停用外掛與 MCP（外部命令列工具則記錄偏好並提供安裝指令）。若你只想單獨從遠端裝某一個 plugin 而不裝整套 OmniKit，可照上方表格指令手動安裝；用自己的 fork 時：
 
 - 把指令裡的 `b40609/OmniKit` 換成你的 fork。
 - `@` 後面的 marketplace 名稱換成你 `data/omnikit.yaml` 的 `marketplace`，例如 `omnikit-<你的帳號小寫>`。
@@ -125,7 +125,7 @@
 | `~/.gemini/AGENTS.md`、`~/.gemini/GEMINI.md` | Antigravity 的規則：拆成 `AGENTS.md`（共用層）與 `GEMINI.md`（個人層）兩份受管區塊，強制檢查單檔 <= 24,000 bytes 避免靜默截斷；原本的內容留在區塊外，先備份成 `.pre-omnikit`。原地改寫，避免硬連結斷裂 |
 | `~/.claude/skills`、`~/.codex/skills` | `engine/skills` 的每個 skill 用 Directory Junction 連結至 `~/.omnikit/current/engine/skills`（加 `--dev` 則直連工作區），零檔案複製與零雜湊帳本 |
 | `~/.gemini/config/skills.json` | Antigravity 的（App、IDE、CLI 與 T3 Code 實例共用）：原生參照實體 skills 路徑，T3 自動同步至全部實例 |
-| `~/.omnikit/claude-marketplace`、`~/.codex/config.toml`、`~/.gemini/config/plugins/omnikit/` | 無帳本掛載 `data/mcp/servers.yaml` 的 MCP server 與護欄 hooks：Claude 安裝本地薄 plugin `omnikit@omnikit-local`；Codex 用 `codex mcp` CLI 與 `config.toml` 的提醒類 hooks（不含確定性護欄）；Antigravity 與各 T3 實例放置三檔薄 plugin 宣告（不動頂層 `mcp_config.json`，保留 T3 自動標題生成） |
+| `~/.omnikit/claude-marketplace`、`~/.codex/config.toml`、`~/.gemini/config/plugins/omnikit/` | 無帳本掛載 `data/mcp/servers.yaml` 的 MCP server 與護欄 hooks：Claude 安裝本地薄 plugin `omnikit@omnikit-local`；Codex 用 `codex mcp` CLI 與 `config.toml` 掛載兩級確定性護欄（PreToolUse）與提醒／記憶 hooks；Antigravity 與各 T3 實例放置三檔薄 plugin 宣告（不動頂層 `mcp_config.json`，保留 T3 自動標題生成） |
 | `~/.omnikit/`（Windows 是 `%USERPROFILE%\.omnikit`；可用環境變數 `OMNIKIT_STATE_DIR` 改位置） | 不放 `%LOCALAPPDATA%`：從 Claude 桌面版這類 MSIX 封裝的 app 裡跑時，那裡新建的檔會被轉存成另一份；舊版留在 `%LOCALAPPDATA%\omnikit` 與轉存副本的，安裝、同步時會合併過來（原檔備份在 `legacy\`）。`current/` 是保護工作區免受穿透刪除的乾淨 git clone；`profiles/<名稱>/` 是訪談產生的 profile（個人資料，不在 repo 裡；移除時也不刪）；`profile.json` 記這台選的 profile；`edition.json` 記這台是標準安裝還是開發模式（`-Dev`）；`consent.json` 記你同意了哪些工具免問；`config.json` 記啟用的 agent 與明確列舉的額外設定目錄 |
 | 舊版的 skillshare | 以前用 skillshare 接的電腦，重跑 `install.ps1` 會改由 OmniKit 接手，並拿掉 skillshare 設定裡 OmniKit 的部分；skillshare 本身不刪 |
 | npm 全域套件 | 安裝 `data/mcp/packages.txt` 指定的固定版本 |

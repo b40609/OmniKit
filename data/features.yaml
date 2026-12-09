@@ -1,0 +1,164 @@
+# OmniKit 單一權威功能清單與發版門檻（Q21 定案，由 engine/scripts/validate.py 確定性守門）
+# 防半成品三條：
+#   1. 每項功能明確標註 stable 或 experimental；experimental 必須預設關閉（default_enabled: false），且不可混入 README.md 穩定功能段落。
+#   2. experimental 功能升級為 stable 必須通過三關（promotion_gates）。
+#   3. experimental 功能同時總數硬上限 <= 2（超過直接阻斷 CI）。
+
+schema_version: 1
+updated_at: '2026-12-09'
+platform: Windows 11
+
+policy:
+  max_experimental: 2
+  experimental_requires_default_off: true
+  experimental_excluded_from_readme: true
+  promotion_gates:
+    - id: clean_home_install
+      summary: 全新使用者目錄從安裝走完（隔離家目錄下 install.ps1、三家同步、健檢與移除乾淨還原）
+    - id: non_omnikit_project
+      summary: 非 OmniKit 專案實際跑通（於獨立非 OmniKit 程式碼儲存庫完成端到端核心流程）
+    - id: cross_family_no_mock_verify
+      summary: 另一家模型驗收且不 mock（由不同模型家族執行真實無 Mock 審查並確認 0 阻擋缺陷）
+
+features:
+  - id: layered-rules
+    name: 雙層常駐規則編譯與 5 KB 預算棘輪
+    status: stable
+    default_enabled: true
+    summary: 共用安全底線、分派原則與個人 profile 編譯至 Claude Code、Codex、Antigravity，由 budget.yaml 位元組棘輪強制把關。
+    entrypoints:
+      - data/rules/baseline.md
+      - data/rules/dispatch.md
+      - data/rules/budget.yaml
+      - engine/scripts/profiles.py
+
+  - id: ledgerless-sync
+    name: 無帳本跨三家同步與健康診斷
+    status: stable
+    default_enabled: true
+    summary: 零雜湊帳本、零遞迴刪除同步規則、Skills Junction、薄外掛與 MCP，支援多帳號目錄、T3 實例與 doctor 對帳修復。
+    entrypoints:
+      - engine/scripts/install.ps1
+      - engine/scripts/uninstall.ps1
+      - engine/scripts/sync.py
+      - engine/scripts/doctor.py
+      - engine/scripts/homes.py
+
+  - id: deterministic-guardrails
+    name: 跨三家兩級確定性護欄與完工回執
+    status: stable
+    default_enabled: true
+    summary: 硬擋機密檔讀取與 --no-verify，對 9 類破壞性指令要求使用者確認，搭配防壓縮失真、說做不到查證、完工回執與 AST 考卷保護鎖。
+    entrypoints:
+      - engine/scripts/harness_hooks.py
+      - engine/scripts/codex_hooks.py
+      - engine/scripts/done_check.py
+      - engine/scripts/claim_check.py
+      - engine/scripts/anti_rot.py
+      - engine/scripts/fs_guard.py
+      - engine/scripts/wiring_audit.py
+
+  - id: multi-account-dispatch
+    name: T3 即時實例分派、按需榜單建議與 3 輪跨家審查斷路器
+    status: stable
+    default_enabled: true
+    summary: 直讀 T3 啟用實例與快取額度（單一帳號零設定），提供 <= 1,500 B brief 選路、異家唯讀審查 3 輪斷路器與按需模型榜單建議。
+    entrypoints:
+      - data/rules/dispatch-policy.md
+      - engine/scripts/dispatch.py
+      - engine/scripts/account_pool.py
+      - engine/scripts/accounts.py
+      - engine/scripts/routing_compiler.py
+
+  - id: local-status-board
+    name: 免帳號本機 NOW.md 專案狀態板與交接
+    status: stable
+    default_enabled: true
+    summary: 免建 GitHub 帳號於本機建立 Git 狀態庫與 6 KB 硬上限 NOW.md 狀態板，支援跨對話交接與歷史檢視。
+    entrypoints:
+      - engine/scripts/status.py
+      - engine/scripts/now_tick.py
+      - engine/skills/omnikit-handoff/SKILL.md
+
+  - id: mem-default
+    name: 跨對話記憶預設層與盲審 0-byte 隔離
+    status: stable
+    default_enabled: true
+    summary: 零額外付費、零外部相依之中文 bigram FTS5 三步檢索，區分決策、踩坑與收尾摘要文字真相檔，開場注入 <= 1,000 B 且盲審 G1-G7 硬隔離。
+    entrypoints:
+      - engine/scripts/omnikit_mem.py
+      - engine/scripts/mem.py
+      - engine/scripts/mem_notes.py
+      - engine/scripts/mem_gate.py
+      - engine/scripts/mem_hook.py
+
+  - id: tiered-research
+    name: 分級飽和式調研與競品巡檢
+    status: stable
+    default_enabled: true
+    summary: L0/L1/L2 分級調研漏斗與答案飽和停損機制，搭配競品儲存庫更新掃描。
+    entrypoints:
+      - engine/skills/omnikit-research/scripts/sweep.py
+      - engine/scripts/competitor_watch.py
+
+  - id: curated-tool-roster
+    name: 實測精選工具名冊與評測漏斗
+    status: stable
+    default_enabled: true
+    summary: 公開主倉僅留 36 張實測定案精選工具卡（26 個槽位），搭配 Uber×Anthropic 裸模型校準閘評測漏斗與雙邊 marketplace 生成。
+    entrypoints:
+      - engine/scripts/validate.py
+      - engine/scripts/build.py
+      - engine/scripts/dispositions.py
+      - engine/skills/omnikit-eval/SKILL.md
+
+  - id: cockpit-console
+    name: 按需三頁本機控制面板（Cockpit）
+    status: stable
+    default_enabled: true
+    summary: 按需啟動、不開機自啟之本機三頁 Web 控制台（環境設定、健康診斷、記憶瀏覽），並保留後端快照與預覽 API 相容層。
+    entrypoints:
+      - engine/cockpit/server.py
+      - engine/cockpit/memory_view.py
+      - engine/cockpit/static/app.js
+      - scripts/cockpit.py
+
+  - id: builtin-skills-and-verify
+    name: 內建按需／純手動技能選單與防假完工真機驗收
+    status: stable
+    default_enabled: true
+    summary: /omnikit（/ok）共用單一選單、純手動技能 0 B 常駐開銷、WebKit 行動端工程底線與無塵室真瀏覽器端到端驗收。
+    entrypoints:
+      - engine/skills/ok/SKILL.md
+      - engine/skills/omnikit-verify/SKILL.md
+      - engine/skills/omnikit-mobile-web/SKILL.md
+      - engine/scripts/cleanroom_e2e.py
+
+  - id: mem_optional
+    name: 記憶選配層（備用帳號無頭 CLI／本機模型提煉與選配語意搜尋）
+    status: experimental
+    default_enabled: false
+    summary: 選配之備用帳號無頭 CLI 閒置提煉、本機 loopback 模型摘要與語意嵌入檢索（Q3/Q5/Q13）；壞掉自動退回預設層，工作領域硬禁止外送。
+    entrypoints:
+      - engine/scripts/mem_optional.py
+      - engine/scripts/mem_semantic.py
+    readme_forbidden_terms:
+      - mem_optional
+      - mem_semantic
+      - 記憶選配層
+      - 備用帳號提煉
+      - 選配語意搜尋
+
+  - id: autoscan
+    name: 安裝後本機自動盤點與配置建議
+    status: experimental
+    default_enabled: false
+    summary: 本機唯讀統計三家設定、近 60 天對話計數與硬體規格並產出一頁建議配置（Q25-Q27）；不呼叫模型、不連網，未掃描過開場 0 輸出。
+    entrypoints:
+      - engine/scripts/autoscan.py
+      - engine/scripts/autoscan_hook.py
+    readme_forbidden_terms:
+      - autoscan
+      - 自動盤點
+      - /ok 盤點
+      - $ok 盤點
