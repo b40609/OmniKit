@@ -322,15 +322,3 @@ def test_api_threads_defer_e2e_and_security_guards(tmp_path: Path) -> None:
     finally:
         srv.shutdown()
         srv.server_close()
-
-
-def test_frontend_assets_wire_defer_controls_and_drawer() -> None:
-    static = ROOT / "engine" / "cockpit" / "static"
-    app_js = (static / "app.js").read_text(encoding="utf-8")
-    style_css = (static / "style.css").read_text(encoding="utf-8")
-    assert 'id="cmd-deferred-box"' in app_js
-    assert "data-defer-thread" in app_js
-    assert "/api/threads/defer" in app_js
-    assert "data-write-only" in app_js
-    assert ".cmd-deferred-box" in style_css
-    assert ".cmd-thread-actions" in style_css

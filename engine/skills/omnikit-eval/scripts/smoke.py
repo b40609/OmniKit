@@ -33,7 +33,6 @@
       uv run scripts/smoke.py --selftest
 """
 import argparse
-import hashlib
 import http.server
 import json
 import os
@@ -52,7 +51,7 @@ import _omnikit
 import batch0
 import layer0
 
-FUNNEL = _omnikit.ROOT / "data" / "funnel"
+FUNNEL = _omnikit.FUNNEL  # 設了 OMNIKIT_LAB 就是 lab 的 data/funnel
 CONTRACTS = Path(__file__).resolve().parents[1] / "contracts"
 NODE = {"version": "v24.22.1", "sha256": "d2046d28c2c3dcd211ac5145c0bf30e2047ef9dfb306693c8c6e2eccd8b95fa5"}
 CLAUDE_KEEP = {".credentials.json", ".claude.json"}
@@ -198,7 +197,7 @@ def fetch_source(args, run_dir):
     dest = run_dir / "src"
     cmd = ["git", "-c", "core.longpaths=true", "clone", "--depth", "1", "--quiet"] + (["--branch", ref] if ref else [])
     subprocess.run(cmd + [f"https://github.com/{repo}.git", str(dest)], check=True, capture_output=True)
-    sha = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    sha = subprocess.run(["git", "-C", str(dest), "rev-parse", "HEAD"], check=False, capture_output=True, text=True).stdout.strip()
     return dest, {"repo": repo, "sha": sha}
 
 
@@ -319,7 +318,7 @@ def measure_once(agent, home, cwd, capture, extra_args, base_url_for_codex, fake
         cmd = [shutil.which("codex"), "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral", "Reply OK"]
         suffix = "/responses"
     capture.bodies.clear()
-    subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, timeout=180, stdin=subprocess.DEVNULL)
+    subprocess.run(cmd, cwd=cwd, env=env, check=False, capture_output=True, timeout=180, stdin=subprocess.DEVNULL)
     body = capture.largest(suffix)
     return body.decode("utf-8", "replace") if body else None
 
@@ -439,7 +438,7 @@ def worktree(project, dest):
 
 
 def drop_worktree(project, dest):
-    subprocess.run(["git", "-C", str(project), "worktree", "remove", "--force", str(dest)], capture_output=True)
+    subprocess.run(["git", "-C", str(project), "worktree", "remove", "--force", str(dest)], check=False, capture_output=True)
 
 
 def real_run(name, skills, plugin, mcp, run_dir, agents, prompt, project, model, allow_exec, fake_home=False):
@@ -466,7 +465,7 @@ def real_run(name, skills, plugin, mcp, run_dir, agents, prompt, project, model,
                     cmd += ["--mcp-config", str(mcp_file), "--strict-mcp-config"]
                 env = clean_env(keep=("CLAUDE_CODE_OAUTH_TOKEN",), fake_home=run_dir / "fakehome-claude" if fake_home else None,
                                 CLAUDE_CONFIG_DIR=str(home))
-                proc = subprocess.run(cmd, cwd=wt, env=env, capture_output=True, text=True, encoding="utf-8",
+                proc = subprocess.run(cmd, cwd=wt, env=env, check=False, capture_output=True, text=True, encoding="utf-8",
                                       errors="replace", timeout=900, stdin=subprocess.DEVNULL)
                 out[agent] = parse_claude(proc.stdout.splitlines(), skill_names, list(mcp))
             else:
@@ -476,7 +475,7 @@ def real_run(name, skills, plugin, mcp, run_dir, agents, prompt, project, model,
                 cmd = [shutil.which("codex"), "exec", "--json", "--skip-git-repo-check", "--sandbox", "read-only", "--ephemeral",
                        "-C", str(wt)] + (["-m", model] if model else []) + [prompt]
                 env = clean_env(fake_home=run_dir / "fakehome-codex" if fake_home else None, CODEX_HOME=str(home))
-                proc = subprocess.run(cmd, cwd=wt, env=env, capture_output=True, text=True, encoding="utf-8",
+                proc = subprocess.run(cmd, cwd=wt, env=env, check=False, capture_output=True, text=True, encoding="utf-8",
                                       errors="replace", timeout=900, stdin=subprocess.DEVNULL)
                 out[agent] = parse_codex(proc.stdout.splitlines(), skill_names, list(mcp))
         except subprocess.TimeoutExpired:
@@ -572,7 +571,7 @@ def sandbox_script(installs, mcp, need_node):
 
 
 def wsb(*args, timeout=600):
-    proc = subprocess.run(["wsb", *args, "--raw"], capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
+    proc = subprocess.run(["wsb", *args, "--raw"], check=False, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout)
     try:
         return json.loads(proc.stdout) if proc.stdout.strip() else {}
     except json.JSONDecodeError:
@@ -620,7 +619,7 @@ def env_check(live=False):
     out = {"eval_root_outside_profile": outside_profile(root), "agents": {}, "auth": auth_state()}
     for agent in ("claude", "codex"):
         exe = shutil.which(agent)
-        version = subprocess.run([exe, "--version"], capture_output=True, text=True).stdout.strip() if exe else None
+        version = subprocess.run([exe, "--version"], check=False, capture_output=True, text=True).stdout.strip() if exe else None
         out["agents"][agent] = version
     out["windows_sandbox"] = {"cli": bool(shutil.which("wsb"))}
     if live and shutil.which("wsb"):
@@ -631,7 +630,7 @@ def env_check(live=False):
                 f"github = try {{ (Invoke-WebRequest https://api.github.com -UseBasicParsing).StatusCode }} catch {{ 0 }} }} | ConvertTo-Json | "
                 f"Set-Content -Encoding utf8 '{SANDBOX_DIR}\\result.json'\r\n", encoding="utf-8-sig")
             out["windows_sandbox"]["live"] = run_sandbox(folder, "probe.ps1", timeout=300)
-    wsl = subprocess.run(["wsl.exe", "-l", "-q"], capture_output=True, env={**os.environ, "WSL_UTF8": "1"}) if shutil.which("wsl.exe") else None
+    wsl = subprocess.run(["wsl.exe", "-l", "-q"], check=False, capture_output=True, env={**os.environ, "WSL_UTF8": "1"}) if shutil.which("wsl.exe") else None
     distros = [d.strip() for d in (wsl.stdout.decode("utf-8", "replace") if wsl else "").splitlines() if d.strip()] if wsl and wsl.returncode == 0 else []
     out["wsl"] = {"installed": bool(shutil.which("wsl.exe")), "distros": distros}
     return out
@@ -654,8 +653,8 @@ def login_lines():
     root = eval_root()
     return [
         "隔離的設定資料夾要各登入一次（登入資訊只留在這些資料夾，OmniKit 不讀不傳）：",
-        f"- Claude（二選一）：執行 `claude setup-token`，把產生的 token 設成使用者環境變數 CLAUDE_CODE_OAUTH_TOKEN；"
-        f"或在 PowerShell 執行 `$env:CLAUDE_CONFIG_DIR='{root}\\claude-home'; claude`，在裡面打 /login。",
+        ("- Claude（二選一）：執行 `claude setup-token`，把產生的 token 設成使用者環境變數 CLAUDE_CODE_OAUTH_TOKEN；"
+         f"或在 PowerShell 執行 `$env:CLAUDE_CONFIG_DIR='{root}\\claude-home'; claude`，在裡面打 /login。"),
         f"- Codex：在 PowerShell 執行 `$env:CODEX_HOME='{root}\\codex-home'; codex login`。",
         "- 登入完跑 smoke.py env 確認。",
     ]
@@ -698,8 +697,9 @@ def summarize(doc):
 # ---------- 自我測試 ----------
 
 def selftest():
-    import jsonschema
     import urllib.request
+
+    import jsonschema
 
     checks = []
 
@@ -780,7 +780,7 @@ def selftest():
                 req = urllib.request.Request(cap.url + "/v1/messages?beta=true", data=b"x" * size, method="POST")
                 try:
                     urllib.request.urlopen(req, timeout=5)
-                except Exception:  # 400 是預期的
+                except Exception:  # noqa: BLE001, S110 — 400 是預期的，結果由下一行的檢查判定
                     pass
             check("攔截伺服器：記下請求、取最大的一份、回 400", len(cap.largest("/v1/messages")) == 300 and cap.largest("/responses") is None)
         finally:

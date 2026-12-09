@@ -21,7 +21,6 @@ if str(ROOT) not in sys.path:
 
 from engine.cockpit import collector, reconciler, server
 
-
 TOKEN = "test-token"
 
 
@@ -946,6 +945,7 @@ def test_v021_review_regressions_anti_framing_collision_and_answer_merge(short_t
 def test_drift_restore_no_reentrant_lock_deadlock_and_unicode_shortcut(short_tmp: Path):
     """回歸測試（PR #12 跨家複審 P1-A / P1-B / P2-6）：漂移還原不死結、全失敗回滾 tier、Windows 原生 Unicode 捷徑不失真。"""
     import importlib.util
+
     import kit as kit_mod  # type: ignore
 
     state = short_tmp / "state"
@@ -1261,14 +1261,6 @@ def test_home_thread_command_deck_assets_and_overview_thread_buckets(short_tmp: 
     assert by_id["ProjAlpha"]["t3"]["waiting_count"] == 1
     assert by_id["ProjAlpha"]["t3"]["running_count"] == 1
     assert by_id["ProjBeta"]["t3"]["ready_to_settle_count"] == 1
-
-    static_dir = ROOT / "engine" / "cockpit" / "static"
-    app_js = (static_dir / "app.js").read_text(encoding="utf-8")
-    style_css = (static_dir / "style.css").read_text(encoding="utf-8")
-    assert "function renderThreadCommandDeck(" in app_js
-    assert 'id="thread-command-deck"' in app_js
-    assert "data-goto-project" in app_js
-    assert ".cmd-deck-grid" in style_css
-    assert ".cmd-thread-row" in style_css
+    # Q2（2026-12-09）：對話指揮台的網頁入口已移到 T3 DeskCat；這裡只守 overview 後端契約（DeskCat 仍 import collector）
 
 
