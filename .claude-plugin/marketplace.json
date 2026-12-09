@@ -5,6 +5,9 @@
     "name": "b40609",
     "url": "https://github.com/b40609"
   },
+  "metadata": {
+    "version": "1.0.0"
+  },
   "plugins": [
     {
       "name": "claude-code-setup",
