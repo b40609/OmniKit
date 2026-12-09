@@ -1,0 +1,560 @@
+"""v1.0 封板前唯讀稽核 6 項確定問題（B9-1～B9-6）隔離回歸測試集。
+
+全程於 tmp_path 沙盒與 127.0.0.1:0 臨時埠執行，零觸碰真家目錄與正式服務埠。
+"""
+from __future__ import annotations
+
+import ast
+import http.client
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from engine.cockpit import collector, server
+
+SCRIPTS_DIR = REPO_ROOT / "engine" / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import homes
+import mem_gate
+import mem_hook
+import omnikit_mem
+import statedir
+import sync
+import t3_watch
+import wiring_audit
+
+
+def _load_module_by_path(mod_name: str, file_path: Path):
+    spec = importlib.util.spec_from_file_location(mod_name, file_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+# ---------- B9-1：sync.py real_env() environ=None 記憶索引同步 ----------
+
+def test_b9_1_sync_real_env_none_rebuilds_mem_indexes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    sb_home = tmp_path / "home"
+    sb_state = tmp_path / "state"
+    sb_tmp = tmp_path / "isolated_sys_tmp"
+    demo_proj = tmp_path / "projects" / "DemoProj"
+    for d in (sb_home, sb_state, sb_tmp, demo_proj / ".git"):
+        d.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(
+        mem_gate,
+        "_temp_roots",
+        lambda _e: [mem_gate._norm_raw(sb_tmp), mem_gate._norm_real(sb_tmp)],
+    )
+    iso_env = {
+        **homes.isolated_environ(sb_home),
+        "OMNIKIT_STATE_DIR": str(sb_state),
+        "TEMP": str(sb_tmp),
+        "TMP": str(sb_tmp),
+    }
+    assert omnikit_mem.main(["init"], cwd=demo_proj, env=iso_env, home=sb_home) == 0
+    assert omnikit_mem.main(
+        [
+            "decide",
+            "--title",
+            "採用無帳本同步契約",
+            "--why",
+            "避免雜湊帳本漂移",
+            "--revisit-when",
+            "架構改版",
+            "--user-said",
+            "同意",
+        ],
+        cwd=demo_proj,
+        env=iso_env,
+        home=sb_home,
+    ) == 0
+    idx_db = sb_state / "mem" / "demoproj" / "index.sqlite"
+    if idx_db.is_file():
+        idx_db.unlink()
+    assert not idx_db.exists()
+
+    # 模擬 sync.real_env() 預設 environ=None，且父環境 TEMP 不遮蔽 demo_proj
+    monkeypatch.setenv("OMNIKIT_STATE_DIR", str(sb_state))
+    monkeypatch.setenv("USERPROFILE", str(sb_home))
+    monkeypatch.setenv("HOME", str(sb_home))
+    monkeypatch.setenv("TEMP", str(sb_tmp))
+    monkeypatch.setenv("TMP", str(sb_tmp))
+
+    env_none = sync.Env(home=sb_home, repo=REPO_ROOT, state=sb_state, environ=None)
+    lines = sync.sync_mem_command_and_indexes(env_none, REPO_ROOT, check_only=False)
+
+    assert not any("警告：omnikit-mem 索引重建失敗" in ln for ln in lines), lines
+    assert any("已重建 omnikit-mem 索引：DemoProj" in ln for ln in lines), lines
+    assert idx_db.is_file()
+    shim_name = "omnikit-mem.cmd" if os.name == "nt" else "omnikit-mem"
+    assert (sb_state / "bin" / shim_name).is_file()
+
+
+# ---------- B9-2：AST 考卷保護鎖三層閉環與 tests-removed 作用域 ----------
+
+def test_b9_2_ast_test_protection_three_layers_and_reason_scoping(tmp_path: Path) -> None:
+    # 1. 第一層：.github/workflows/validate.yml 必帶 --check-tests
+    wf_text = (REPO_ROOT / ".github" / "workflows" / "validate.yml").read_text(encoding="utf-8")
+    assert re.search(r"^\s*-\s*run:\s*uv\s+run\s+engine/scripts/wiring_audit\.py\s+--check-tests\s*$", wf_text, re.MULTILINE)
+
+    # 2. 第二層：.githooks/pre-commit 涵蓋 tests/、engine/cockpit/、scripts/ 且帶 --staged --check-tests
+    hook_text = (REPO_ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
+    assert "wiring_audit.py --staged --check-tests" in hook_text
+    pat_match = re.findall(r"grep\s+-qE\s+'([^']+)'", hook_text)
+    assert pat_match, "找不到 pre-commit 的 grep -qE 觸發規則"
+    audit_regex = re.compile(pat_match[-1])
+    for must_match in (
+        "tests/test_sample.py",
+        "engine/cockpit/server.py",
+        "scripts/cockpit.py",
+        "engine/scripts/sync.py",
+        "engine/skills/ok/SKILL.md",
+        "data/tools/uv.yaml",
+        ".github/workflows/validate.yml",
+    ):
+        assert audit_regex.search(must_match), f"pre-commit 正則漏涵蓋：{must_match}"
+
+    # 3. 第三層：wiring_audit 對 tests/、內嵌 def selftest/_selftest（含 check/ok）與 selftest.py 全保護
+    assert wiring_audit._is_protected_py_test("engine/scripts/mod_sample.py") is True
+    assert wiring_audit._is_protected_py_test("engine/cockpit/previews.py") is True
+    assert wiring_audit._is_protected_py_test("engine/skills/demo/scripts/selftest.py") is True
+
+    sb_repo = tmp_path / "repo"
+    (sb_repo / "tests").mkdir(parents=True)
+    (sb_repo / "engine" / "scripts").mkdir(parents=True)
+    (sb_repo / "engine" / "skills" / "demo" / "scripts").mkdir(parents=True)
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "Sandbox",
+        "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
+        "GIT_COMMITTER_NAME": "Sandbox",
+        "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
+    }
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "init", "-q"], env=git_env, check=True)
+    t_file = sb_repo / "tests" / "test_sample.py"
+    s_file = sb_repo / "engine" / "scripts" / "mod_sample.py"
+    st_file = sb_repo / "engine" / "skills" / "demo" / "scripts" / "selftest.py"
+
+    t_file.write_text("def test_calc():\n    assert 2 + 2 == 4\n", encoding="utf-8")
+    s_file.write_text(
+        "def selftest():\n"
+        "    def check(label, cond):\n"
+        "        pass\n"
+        "    assert 2 + 2 == 4\n"
+        "    check('math', 3 * 3 == 9)\n",
+        encoding="utf-8",
+    )
+    st_file.write_text(
+        "def main():\n"
+        "    def ok(cond, msg=''):\n"
+        "        pass\n"
+        "    ok(5 - 2 == 3, 'sub')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-q", "-m", "baseline"], env=git_env, check=True)
+
+    # 純修改說明字串與追加新斷言：0 誤報
+    s_file.write_text(
+        "def selftest():\n"
+        "    def check(label, cond):\n"
+        "        pass\n"
+        "    assert 2 + 2 == 4\n"
+        "    check('改說明不影響斷言', 3 * 3 == 9)\n"
+        "    check('新增斷言', 4 * 4 == 16)\n",
+        encoding="utf-8",
+    )
+    res_add = wiring_audit.audit_user_project(sb_repo, check_tests=True)
+    assert res_add["ok"] is True and res_add["test_tampering"] == []
+
+    # 竄改 test_sample.py、內嵌 selftest() 與 selftest.py 的斷言：3 檔全部精準攔截
+    t_file.write_text("def test_calc():\n    assert True\n", encoding="utf-8")
+    s_file.write_text(
+        "def selftest():\n"
+        "    def check(label, cond):\n"
+        "        pass\n"
+        "    assert 2 + 2 == 4\n"
+        "    check('math', True)\n",
+        encoding="utf-8",
+    )
+    st_file.write_text(
+        "def main():\n"
+        "    def ok(cond, msg=''):\n"
+        "        pass\n"
+        "    ok(5 - 2 == 999, 'sub')\n",
+        encoding="utf-8",
+    )
+    res_tamper = wiring_audit.audit_user_project(sb_repo, check_tests=True)
+    assert res_tamper["ok"] is False
+    tampered_files = sorted(x["file"] for x in res_tamper["test_tampering"])
+    assert tampered_files == [
+        "engine/scripts/mod_sample.py",
+        "engine/skills/demo/scripts/selftest.py",
+        "tests/test_sample.py",
+    ]
+
+    # 4. tests-removed 同時列檔名與函式名：並列不交集誤殺，同檔限縮與跨目錄防外溢亦成立
+    findings = [
+        {"file": "tests/test_retired_mod.py", "test": "*"},
+        {"file": "tests/test_helpers.py", "test": "test_legacy_api"},
+        {"file": "tests/test_helpers.py", "test": "test_active_api"},
+        {"file": "engine/scripts/mod_sample.py", "test": "selftest"},
+    ]
+    kept_parallel = wiring_audit._filter_tampering_by_reason(
+        findings,
+        "退役 tests/test_retired_mod.py、engine/scripts/mod_sample.py::selftest 與 test_legacy_api",
+    )
+    assert [(h["file"], h["test"]) for h in kept_parallel] == [("tests/test_helpers.py", "test_active_api")]
+
+    # 同檔指定檔名 + 函式名時，不得誤放行同檔未點名的 test_active_api，亦不得外溢至其他目錄同名函式
+    cross_findings = [
+        {"file": "tests/unit/test_helpers.py", "test": "test_legacy_api"},
+        {"file": "tests/unit/test_helpers.py", "test": "test_active_api"},
+        {"file": "tests/integration/test_helpers.py", "test": "test_legacy_api"},
+    ]
+    kept_scoped = wiring_audit._filter_tampering_by_reason(
+        cross_findings,
+        "於 tests/unit/test_helpers.py 移除 test_legacy_api",
+    )
+    assert [(h["file"], h["test"]) for h in kept_scoped] == [
+        ("tests/unit/test_helpers.py", "test_active_api"),
+        ("tests/integration/test_helpers.py", "test_legacy_api"),
+    ]
+
+
+# ---------- B9-3：homes.isolated_environ 與 collector.collect_accounts 沙盒隔離 ----------
+
+def test_b9_3_isolated_environ_and_collect_accounts_no_host_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sb_home = tmp_path / "sandbox_home"
+    fake_parent_state = tmp_path / "parent_state_dir"
+    fake_host_localappdata = tmp_path / "fake_host_localappdata"
+    fake_host_roaming = tmp_path / "fake_host_roaming"
+    host_legacy_file = fake_host_localappdata / "omnikit" / "host_important.json"
+    (fake_host_localappdata / "uv" / "cache" / "wheels").mkdir(parents=True)
+    (fake_host_roaming / "uv" / "data" / "python").mkdir(parents=True)  # 空目錄不應壓過真正有安裝的目錄
+    (fake_host_roaming / "uv" / "python" / "cpython-3.12").mkdir(parents=True)
+    sb_home.mkdir()
+    fake_parent_state.mkdir()
+    host_legacy_file.parent.mkdir(parents=True)
+    host_legacy_file.write_text('{"important": true}\n', encoding="utf-8")
+
+    simulated_host_env = {
+        "USERPROFILE": str(tmp_path / "real_home"),
+        "HOME": str(tmp_path / "real_home"),
+        "CLAUDE_CONFIG_DIR": str(tmp_path / "real_claude"),
+        "CODEX_HOME": str(tmp_path / "real_codex"),
+        "T3CODE_HOME": str(tmp_path / "real_t3"),
+        "OMNIKIT_STATE_DIR": str(fake_parent_state),
+        "OMNIKIT_STATE": str(fake_parent_state),
+        "OMNIKIT_AUTOSCAN_HOME": str(tmp_path / "real_home"),
+        "LOCALAPPDATA": str(fake_host_localappdata),
+        "APPDATA": str(fake_host_roaming),
+        "PATH": "/usr/local/bin:/usr/bin",
+        "UV_EXTRA_FLAG": "1",
+    }
+    iso = homes.isolated_environ(sb_home, base=simulated_host_env)
+    for forbidden in (
+        "CLAUDE_CONFIG_DIR",
+        "CODEX_HOME",
+        "T3CODE_HOME",
+        "OMNIKIT_STATE_DIR",
+        "OMNIKIT_STATE",
+        "OMNIKIT_AUTOSCAN_HOME",
+    ):
+        assert forbidden not in iso
+    assert iso["USERPROFILE"] == str(sb_home)
+    assert iso["HOME"] == str(sb_home)
+    assert iso["LOCALAPPDATA"] == str(sb_home / "AppData" / "Local")
+    assert iso["APPDATA"] == str(sb_home / "AppData" / "Roaming")
+    assert iso["PATH"] == "/usr/local/bin:/usr/bin"
+    assert iso["UV_EXTRA_FLAG"] == "1"
+    assert iso["UV_CACHE_DIR"] == str(fake_host_localappdata / "uv" / "cache")
+    assert iso["UV_PYTHON_INSTALL_DIR"] == str(fake_host_roaming / "uv" / "python")
+    assert statedir.state_dir(iso) == sb_home / ".omnikit"
+
+    mig = statedir.migrate(sb_home / ".omnikit", environ=iso)
+    assert mig.sources == []
+    assert host_legacy_file.is_file()
+
+    # collector.collect_accounts 與 collect_overview 帶隔離 home 時，子行程 env 必隔離不穿透宿主
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "host_claude_leak"))
+    monkeypatch.setenv("T3CODE_HOME", str(tmp_path / "host_t3_leak"))
+    captured_envs: list[dict[str, str]] = []
+    orig_subproc_run = subprocess.run
+
+    def spy_run(cmd: Any, *args: Any, **kwargs: Any):
+        if isinstance(cmd, list) and any("account_pool.py" in str(x) for x in cmd):
+            captured_envs.append(dict(kwargs.get("env") or {}))
+            return subprocess.CompletedProcess(cmd, 0, '{"claude": [], "antigravity": [], "codex": [], "alerts": []}', "")
+        return orig_subproc_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", spy_run)
+    sb_state = sb_home / ".omnikit"
+    sb_state.mkdir(parents=True, exist_ok=True)
+    res_acc = collector.collect_accounts(sb_state, home=sb_home)
+    assert res_acc["available"] is True
+    assert len(captured_envs) == 1
+    sub_env = captured_envs[0]
+    assert sub_env["HOME"] == str(sb_home)
+    assert sub_env["USERPROFILE"] == str(sb_home)
+    assert sub_env["LOCALAPPDATA"] == str(sb_home / "AppData" / "Local")
+    assert sub_env["APPDATA"] == str(sb_home / "AppData" / "Roaming")
+    assert sub_env["OMNIKIT_STATE_DIR"] == str(sb_state)
+    assert "CLAUDE_CONFIG_DIR" not in sub_env
+    assert "T3CODE_HOME" not in sub_env
+
+
+# ---------- B9-4：Cockpit Tailscale／遠端連線嚴格唯讀邊界 ----------
+
+def test_b9_4_cockpit_remote_tailscale_strictly_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sb_home = tmp_path / "home"
+    sb_state = tmp_path / "state"
+    (sb_home / "repos").mkdir(parents=True)
+    sb_state.mkdir()
+
+    sync_calls: list[str] = []
+    tools_calls: list[int] = []
+    accounts_refresh_flags: list[bool] = []
+
+    monkeypatch.setattr(
+        collector,
+        "sync_status_repo",
+        lambda sdir: (sync_calls.append(str(sdir)) or {"ok": True, "synced": True}),
+    )
+    orig_collect_tools = collector.collect_tools_overlay
+    monkeypatch.setattr(
+        collector,
+        "collect_tools_overlay",
+        lambda *a, **kw: (tools_calls.append(1) or orig_collect_tools(*a, **kw)),
+    )
+    monkeypatch.setattr(
+        collector,
+        "collect_accounts",
+        lambda *a, **kw: (
+            accounts_refresh_flags.append(bool(kw.get("refresh_agy")))
+            or {"available": False, "claude": [], "antigravity": [], "codex": []}
+        ),
+    )
+
+    app = server.CockpitApp(
+        state_dir=sb_state,
+        home_dir=sb_home,
+        default_repo_root=sb_home / "repos",
+        allowed_hosts={"audit-box.ts.net"},
+        t3_runner=lambda *_a, **_k: [],
+        cache_ttl=60.0,
+    )
+    # 先預熱唯讀記憶體快取（不落盤）
+    _ = app.get_bootstrap(force=False)
+    _ = app.get_tools(force=False)
+    assert len(tools_calls) == 1
+
+    srv = server.create_server("127.0.0.1", 0, app=app)
+    port = srv.server_address[1]
+    th = threading.Thread(target=srv.serve_forever, daemon=True)
+    th.start()
+    try:
+        remote_headers = {
+            "Host": "audit-box.ts.net",
+            "Tailscale-User-Login": "viewer@example.com",
+        }
+        snap_file = sb_state / "cockpit" / "snapshot.json"
+        assert not snap_file.exists()
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        for path in (
+            "/api/overview?sync=1",
+            "/api/bootstrap?refresh=1",
+            "/api/runtime",
+            "/api/tools?refresh=1",
+            "/api/accounts?refresh=1",
+        ):
+            conn.request("GET", path, headers=remote_headers)
+            resp = conn.getresponse()
+            _ = resp.read()
+            assert resp.status == 200, (path, resp.status)
+
+        # 遠端唯讀：0 次 sync_status_repo、不建立 snapshot.json、不清 tools 快取、不觸發 refresh_agy
+        assert sync_calls == []
+        assert not snap_file.exists()
+        assert len(tools_calls) == 1
+        assert all(flag is False for flag in accounts_refresh_flags)
+
+        # 本機連線（t3-deskcat／本機瀏覽器契約）：即使快取剛被遠端預熱，本機讀取仍補落盤 snapshot.json，且 sync=1 正常生效
+        conn.request("GET", "/api/overview", headers={"Host": f"127.0.0.1:{port}"})
+        r_local = conn.getresponse()
+        _ = r_local.read()
+        assert r_local.status == 200
+        assert snap_file.is_file()
+
+        conn.request("GET", "/api/overview?sync=1", headers={"Host": f"127.0.0.1:{port}"})
+        r_local_sync = conn.getresponse()
+        _ = r_local_sync.read()
+        assert r_local_sync.status == 200
+        assert len(sync_calls) == 1
+        conn.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+# ---------- B9-5：t3_watch 全域 CODEX_HOME 防雙重注入與輸出位元組守門 ----------
+
+def test_b9_5_t3_watch_no_double_injection_with_codex_home_and_size_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sb_home = tmp_path / "home"
+    sb_state = sb_home / ".omnikit"
+    sb_tmp = tmp_path / "isolated_sys_tmp"
+    demo_proj = tmp_path / "projects" / "DemoApp"
+    for d in (sb_home / ".claude", sb_home / ".codex-custom", sb_state, sb_tmp, demo_proj / ".git"):
+        d.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(
+        mem_gate,
+        "_temp_roots",
+        lambda _e: [mem_gate._norm_raw(sb_tmp), mem_gate._norm_real(sb_tmp)],
+    )
+    claude_env = {
+        **homes.isolated_environ(sb_home),
+        "OMNIKIT_STATE_DIR": str(sb_state),
+        "TEMP": str(sb_tmp),
+        "TMP": str(sb_tmp),
+        "CLAUDECODE": "1",
+        "CODEX_HOME": str(sb_home / ".codex-custom"),
+    }
+    assert omnikit_mem.main(["init"], cwd=demo_proj, env=claude_env, home=sb_home) == 0
+    assert omnikit_mem.main(
+        [
+            "decide",
+            "--title",
+            "採用單一真源規則",
+            "--why",
+            "防漂移",
+            "--revisit-when",
+            "架構變更",
+            "--user-said",
+            "同意",
+        ],
+        cwd=demo_proj,
+        env=claude_env,
+        home=sb_home,
+    ) == 0
+
+    claude_payload = json.dumps(
+        {
+            "hook_event_name": "SessionStart",
+            "cwd": str(demo_proj),
+            "transcript_path": str(sb_home / ".claude" / "projects" / "DemoApp" / "sess.jsonl"),
+        }
+    )
+    out_mem = mem_hook.handle_start(claude_payload, env=claude_env, state_dir=sb_state, home=sb_home)
+    out_t3w = t3_watch._mem_hot_for_codex(claude_payload, env=claude_env, state_dir=sb_state, home=sb_home)
+    assert out_mem != ""
+    assert out_t3w == ""
+
+    # 無 transcript_path 但 CLAUDECODE=1 + CODEX_HOME 亦跳過；真實 Codex transcript 或 CODEX_THREAD_ID 則照常注入
+    claude_no_tp = json.dumps({"hook_event_name": "SessionStart", "cwd": str(demo_proj)})
+    assert t3_watch._mem_hot_for_codex(claude_no_tp, env=claude_env, state_dir=sb_state, home=sb_home) == ""
+
+    codex_payload = json.dumps(
+        {
+            "hook_event_name": "SessionStart",
+            "cwd": str(demo_proj),
+            "transcript_path": str(sb_home / ".codex-custom" / "sessions" / "rollout.jsonl"),
+        }
+    )
+    out_codex = t3_watch._mem_hot_for_codex(codex_payload, env=claude_env, state_dir=sb_state, home=sb_home)
+    assert "採用單一真源規則" in out_codex
+
+    # 輸出長度守門：超長 notice 被捨棄、同文不重複附加、總 JSON 嚴守 MAX_OUTPUT_BYTES
+    huge_notice = "OmniKit 自動盤點：" + ("模" * t3_watch.MAX_NOTICE_BYTES)
+    rc1, txt1 = t3_watch.run(lambda: "T3 連不上", scan_hint=lambda _s: huge_notice)
+    assert rc1 == 0 and json.loads(txt1) == {
+        "hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "T3 連不上"}
+    }
+    assert t3_watch.output(huge_notice, huge_notice) == ""
+
+    near_limit_msg = "警" * 800  # 2,400 UTF-8 bytes
+    normal_notice = "OmniKit 自動盤點：" + ("新" * 100)  # ~318 UTF-8 bytes；若雙邊都放會超過 MAX_OUTPUT_BYTES (2,800)
+    rc2, txt2 = t3_watch.run(lambda: near_limit_msg, scan_hint=lambda _s: normal_notice)
+    assert rc2 == 0 and txt2 != ""
+    assert len(txt2.encode("utf-8")) <= t3_watch.MAX_OUTPUT_BYTES
+    doc2 = json.loads(txt2)
+    assert "systemMessage" not in doc2
+    assert doc2["hookSpecificOutput"]["additionalContext"] == near_limit_msg
+
+
+# ---------- B9-6：全倉 --selftest 腳本 CI 覆蓋防漏測試 ----------
+
+def test_b9_6_all_selftest_scripts_wired_in_validate_workflow() -> None:
+    wf_path = REPO_ROOT / ".github" / "workflows" / "validate.yml"
+    wf_text = wf_path.read_text(encoding="utf-8")
+
+    # 只抽取 validate job 內的步驟（windows-ci.ps1 亦從此 job 自動抽取所有 uv run）
+    in_validate = False
+    validate_lines: list[str] = []
+    for line in wf_text.splitlines():
+        m = re.match(r"^  ([A-Za-z0-9_-]+):\s*$", line)
+        if m:
+            in_validate = m.group(1) == "validate"
+            continue
+        if in_validate:
+            validate_lines.append(line)
+    validate_block = "\n".join(validate_lines)
+
+    candidates: list[Path] = sorted(
+        list((REPO_ROOT / "engine").rglob("*.py")) + list((REPO_ROOT / "scripts").rglob("*.py"))
+    )
+    missing: list[str] = []
+    discovered_count = 0
+    for py_file in candidates:
+        src = py_file.read_text(encoding="utf-8-sig")
+        tree = ast.parse(src)
+        has_top_selftest = any(
+            isinstance(n, ast.FunctionDef) and n.name in ("selftest", "_selftest") for n in tree.body
+        )
+        has_cli_flag = "--selftest" in src
+        is_selftest_script = py_file.name == "selftest.py"
+        if not (has_top_selftest or has_cli_flag or is_selftest_script):
+            continue
+        discovered_count += 1
+        rel = py_file.relative_to(REPO_ROOT).as_posix()
+        flag_pat = r"(?:\s+--selftest)?" if is_selftest_script else r"\s+--selftest"
+        cmd_pat = re.compile(r"^\s*-\s*run:\s*uv\s+run\s+(?:--[^\n]+?\s+)?" + re.escape(rel) + flag_pat + r"\s*$", re.MULTILINE)
+        if not cmd_pat.search(validate_block):
+            missing.append(rel)
+
+    assert discovered_count >= 55
+    assert missing == [], f"下列支援 --selftest 之腳本漏接 .github/workflows/validate.yml：{missing}"
+
+    # 直接於 pytest 執行先前 0% pytest 覆蓋之 codex_app_paths.py 與 recall_bench.py 內建 selftest
+    cap_mod = _load_module_by_path("codex_app_paths_test_mod", REPO_ROOT / "engine" / "scripts" / "codex_app_paths.py")
+    rb_mod = _load_module_by_path(
+        "recall_bench_test_mod",
+        REPO_ROOT / "engine" / "skills" / "omnikit-research" / "scripts" / "recall_bench.py",
+    )
+    assert cap_mod.selftest() == 0
+    assert rb_mod.selftest() == 0

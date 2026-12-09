@@ -44,6 +44,9 @@ UPDATING = 180  # installer.exe 幾秒內有寫入就當成正在自動更新，
 EXES = ("T3 Code (Nightly).exe", "T3 Code.exe")
 BREAKAWAY = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB：hook 結束後 T3 要繼續跑
 DETACHED = 0x00000008  # DETACHED_PROCESS
+MAX_HOT_JSON_BYTES = 1400  # 對齊 mem_hook.MAX_JSON_BYTES：單獨熱頭 JSON 上限
+MAX_NOTICE_BYTES = 600  # 對齊 mem_hook.MAX_NOTICE_BYTES：單行自動盤點提示上限
+MAX_OUTPUT_BYTES = 2800  # 整份 SessionStart JSON 總輸出位元組上限（超限優先捨棄 notice，再捨棄 hot，保住 T3 救援提醒）
 
 MESSAGE = ("OmniKit：開這段對話時 T3 Code 的 MCP（127.0.0.1:{port}）連不上{state}，所以 t3 MCP 這次可能沒接上"
            "（工具清單沒有 mcp__t3__*，或 /mcp 顯示 t3 ECONNREFUSED、failed）。這代表 T3 當時在重啟、自動更新或沒開，"
@@ -134,11 +137,38 @@ def check(home: Path | None = None, environ=None, probe=is_open, running=is_runn
     return MESSAGE.format(port=port, state=state)
 
 
+def _strip_notice_from_msg(msg: str, notice: str) -> str:
+    if msg == notice:
+        return ""
+    suffix = "\n\n" + notice
+    if msg.endswith(suffix):
+        return msg[: -len(suffix)]
+    return msg
+
+
 def output(msg: str, notice: str | None = None) -> str:
-    obj = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}
-    if notice:
-        obj["systemMessage"] = notice  # 自動盤點的一行提示：讓使用者直接看到，不靠 agent 轉述
-    return json.dumps(obj, ensure_ascii=False)
+    valid_notice = notice if (notice and len(notice.encode("utf-8")) <= MAX_NOTICE_BYTES) else None
+    if notice and valid_notice is None:
+        msg = _strip_notice_from_msg(msg, notice)
+    if not msg:
+        return ""
+    obj: dict = {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}
+    if valid_notice:
+        obj["systemMessage"] = valid_notice  # 自動盤點的一行提示：讓使用者直接看到，不靠 agent 轉述
+    encoded = json.dumps(obj, ensure_ascii=False)
+    if len(encoded.encode("utf-8")) <= MAX_OUTPUT_BYTES:
+        return encoded
+    if valid_notice:
+        trimmed = _strip_notice_from_msg(msg, valid_notice)
+        if not trimmed:
+            return ""
+        fallback = json.dumps(
+            {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": trimmed}},
+            ensure_ascii=False,
+        )
+        if len(fallback.encode("utf-8")) <= MAX_OUTPUT_BYTES:
+            return fallback
+    return ""
 
 
 def selftest() -> int:
@@ -249,6 +279,24 @@ def selftest() -> int:
         for bad in ("", "   ", "[]", '"字串"', "{壞掉", "null"):
             ok(f"_autoscan_hint({bad!r})：不是 JSON 物件就 0 輸出", _autoscan_hint(bad) is None)
         ok("_codex_app_paths 包住例外：hook 不會因修復壞掉而失敗", callable(_codex_app_paths))
+        # B9-5 防護：全域設有 CODEX_HOME 時 Claude Code 工作階段絕不重複注入熱頭，且超長 notice 自動捨棄守住上限
+        ok("B9-5 防護：設有全域 CODEX_HOME 時 Claude Code 工作階段（含 .claude transcript 或 CLAUDECODE=1）跳過熱頭注入",
+           not _is_codex_session(
+               {"hook_event_name": "SessionStart", "transcript_path": str(home / ".claude" / "projects" / "p" / "s.jsonl")},
+               {"CLAUDECODE": "1", "CODEX_HOME": str(home / ".codex-custom")},
+           )
+           and not _is_codex_session(
+               {"hook_event_name": "SessionStart", "cwd": str(home)},
+               {"CLAUDECODE": "1", "CODEX_HOME": str(home / ".codex-custom")},
+           )
+           and _is_codex_session(
+               {"hook_event_name": "SessionStart", "transcript_path": str(home / ".codex-custom" / "sessions" / "r.jsonl")},
+               {"CLAUDECODE": "1", "CODEX_HOME": str(home / ".codex-custom")},
+           ))
+        over_notice = "OmniKit 自動盤點：" + ("長" * MAX_NOTICE_BYTES)
+        code_ov, text_ov = run(lambda: "T3 連不上", scan_hint=lambda s: over_notice)
+        ok("B9-5 防護：超長 notice 被輸出長度守門捨棄，保住 T3 提醒且無 systemMessage",
+           code_ov == 0 and json.loads(text_ov) == json.loads(output("T3 連不上")))
     print("t3_watch selftest", "FAIL" if fails else "OK")
     return 1 if fails else 0
 
@@ -267,6 +315,27 @@ def _mem_compact_hint(payload: dict, e, state_dir: Path | None, home: Path | Non
     return hint if len(hint.encode("utf-8")) <= room else ""
 
 
+def _is_codex_session(payload: dict, e) -> bool:
+    """判定當前 SessionStart 是否為 Codex 工作階段（排除系統設了全域 CODEX_HOME 之 Claude Code／Antigravity 工作階段）。"""
+    raw_tpath = str(payload.get("transcript_path") or "").strip()
+    norm_tpath = raw_tpath.replace("\\", "/").lower()
+    if "/.claude/" in norm_tpath or norm_tpath.startswith(".claude/"):
+        return False
+    claude_cfg = str(e.get("CLAUDE_CONFIG_DIR") or "").strip().replace("\\", "/").rstrip("/").lower()
+    if claude_cfg and norm_tpath and (norm_tpath == claude_cfg or norm_tpath.startswith(claude_cfg + "/")):
+        return False
+    if str(e.get("CODEX_THREAD_ID") or "").strip():
+        return True
+    if "/.codex/" in norm_tpath or norm_tpath.startswith(".codex/"):
+        return True
+    codex_home = str(e.get("CODEX_HOME") or "").strip().replace("\\", "/").rstrip("/").lower()
+    if codex_home and norm_tpath and (norm_tpath == codex_home or norm_tpath.startswith(codex_home + "/")):
+        return True
+    if e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") or e.get("CLAUDE_CONFIG_DIR"):
+        return False
+    return not ("hookEventName" in payload and "hook_event_name" not in payload)
+
+
 def _mem_hot_for_codex(stdin_text: str, *, env: dict[str, str] | None = None, state_dir: Path | None = None,
                        home: Path | None = None) -> str:
     """零信任摩擦附掛（僅對 Codex SessionStart；Claude Code 已有獨立 mem_hook.py 避免重複注入）。"""
@@ -279,11 +348,7 @@ def _mem_hot_for_codex(stdin_text: str, *, env: dict[str, str] | None = None, st
     if not isinstance(payload, dict):
         return ""
     e = os.environ if env is None else env
-    tpath = str(payload.get("transcript_path") or "").lower()
-    is_claude = bool(
-        e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") or e.get("CLAUDE_CONFIG_DIR") or ".claude" in tpath
-    )
-    if is_claude and not (e.get("CODEX_HOME") or e.get("CODEX_THREAD_ID") or ".codex" in tpath):
+    if not _is_codex_session(payload, e):
         return ""
     try:
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -292,7 +357,10 @@ def _mem_hot_for_codex(stdin_text: str, *, env: dict[str, str] | None = None, st
             recovery = anti_rot.render_compact_recovery(payload, env=e, state_dir=state_dir, home=home)
             return recovery + _mem_compact_hint(payload, e, state_dir, home, room=1200 - len(recovery.encode("utf-8")))
         import mem_hook
-        return mem_hook.render_context(payload, env=e, state_dir=state_dir, home=home)
+        rendered = mem_hook.render_context(payload, env=e, state_dir=state_dir, home=home)
+        if rendered and not mem_hook.format_output("codex", rendered):
+            return ""
+        return rendered
     except Exception:  # noqa: BLE001
         # 熱頭或壓縮復原讀取異常絕不影響 t3_watch
         return ""
@@ -348,8 +416,21 @@ def run(fn=check, stdin_text: str = "", heal=None, scan_hint=None):
         except Exception:  # noqa: BLE001  開場比對壞掉不能吃掉 T3 提醒與記憶熱頭
             notice = None
         notice = notice.strip() if isinstance(notice, str) and notice.strip() else None
-        combined = "\n\n".join(part for part in (fixed, msg, hot, notice) if part)
-        return 0, output(combined, notice) if combined else ""
+        if notice and len(notice.encode("utf-8")) > MAX_NOTICE_BYTES:
+            notice = None
+        base_parts = [part for part in (fixed, msg, hot) if part]
+        parts = list(base_parts)
+        if notice and not any(notice in p for p in base_parts):
+            parts.append(notice)
+        combined = "\n\n".join(parts)
+        if not combined:
+            return 0, ""
+        rendered = output(combined, notice)
+        if not rendered and hot and (fixed or msg):
+            # 若熱頭加上 T3 斷線提醒超過總輸出上限，捨棄熱頭以保住關鍵 T3 斷線救援提示
+            rescue_parts = [part for part in (fixed, msg) if part]
+            rendered = output("\n\n".join(rescue_parts), None)
+        return 0, rendered
     except Exception:  # noqa: BLE001
         # 檢查壞掉不能干擾對話
         return 0, ""

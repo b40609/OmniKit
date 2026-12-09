@@ -326,6 +326,8 @@ class CockpitApp:
         self._runtime: dict[str, Any] | None = None
         self._runtime_at = 0.0
         self._runtime_signature: tuple | None = None
+        self._runtime_persisted = False
+        self._overview_persisted = False
         self._snapshot_error: str | None = None
         self.reconciler = reconciler.ReconcileManager(
             state_dir=self.state_dir,
@@ -342,9 +344,12 @@ class CockpitApp:
             if not keys:
                 self._cache.clear()
                 self._preview_pack_cache.clear()
+                self._overview_persisted = False
             else:
                 for k in keys:
                     self._cache.pop(k, None)
+                if "overview" in keys:
+                    self._overview_persisted = False
                 if "overview" in keys or "previews" in keys:
                     self._preview_pack_cache.clear()
 
@@ -400,10 +405,11 @@ class CockpitApp:
             for pid, proj in (runtime.get("projects") or {}).items() for svc in proj.get("services") or []
         ))
 
-    def refresh_runtime(self, *, force: bool = False, tick: bool = False) -> dict[str, Any]:
-        """掃一輪所有專案的探針，更新記憶體裡的運行態並寫進 snapshot.json。
+    def refresh_runtime(self, *, force: bool = False, tick: bool = False, persist: bool = True) -> dict[str, Any]:
+        """掃一輪所有專案的探針，更新記憶體裡的運行態，並在非唯讀模式寫進 snapshot.json。
 
-        tick 只有背景巡檢那條線傳 True（推進休眠喚醒偵測）；force 是使用者按「立即重掃」，連排程查詢的快取也不用。
+        tick 只有背景巡檢那條線傳 True（推進休眠喚醒偵測）；force 是使用者按「立即重掃」，連排程查詢的快取也不用；
+        persist=False 供 Tailscale 遠端唯讀連線冷啟動查詢使用，確保遠端 GET 零磁碟寫入。
         """
         with self._scan_lock:
             cfg = collector.load_config(self.state_dir)
@@ -424,23 +430,37 @@ class CockpitApp:
             with self._lock:
                 if signature != self._runtime_signature:
                     self._cache.pop("overview", None)
+                    self._overview_persisted = False
                 self._runtime = runtime
                 self._runtime_at = time.monotonic()
                 self._runtime_signature = signature
+                if not persist:
+                    self._runtime_persisted = False
+            if persist:
+                try:
+                    collector.write_snapshot(self.state_dir, runtime=runtime)
+                    self._snapshot_error = None
+                    with self._lock:
+                        self._runtime_persisted = True
+                except OSError as exc:
+                    self._snapshot_error = collector.sanitize(exc, 200)
+            return runtime
+
+    def current_runtime(self, *, persist: bool = True) -> dict[str, Any]:
+        """最新的運行態。有背景巡檢時直接用它掃好的（不替它遮掩卡住）；沒有（測試、還沒掃完第一輪）就當場掃。"""
+        with self._lock:
+            runtime, made, persisted = self._runtime, self._runtime_at, self._runtime_persisted
+        polling = self.poller is not None and self.poller.is_alive()
+        if runtime is None or (not polling and (time.monotonic() - made) >= self.cache_ttl):
+            runtime = self.refresh_runtime(persist=persist)
+        elif persist and not persisted:
             try:
                 collector.write_snapshot(self.state_dir, runtime=runtime)
                 self._snapshot_error = None
+                with self._lock:
+                    self._runtime_persisted = True
             except OSError as exc:
                 self._snapshot_error = collector.sanitize(exc, 200)
-            return runtime
-
-    def current_runtime(self) -> dict[str, Any]:
-        """最新的運行態。有背景巡檢時直接用它掃好的（不替它遮掩卡住）；沒有（測試、還沒掃完第一輪）就當場掃。"""
-        with self._lock:
-            runtime, made = self._runtime, self._runtime_at
-        polling = self.poller is not None and self.poller.is_alive()
-        if runtime is None or (not polling and (time.monotonic() - made) >= self.cache_ttl):
-            runtime = self.refresh_runtime()
         return runtime
 
     def _check_home_watch(self) -> str | None:
@@ -551,10 +571,10 @@ class CockpitApp:
                 out["restarts_last_hour"] = sum(1 for t in stamps if t is not None and t >= cutoff)
         return out
 
-    def runtime_payload(self) -> dict[str, Any]:
+    def runtime_payload(self, *, read_only: bool = False) -> dict[str, Any]:
         # server_time：前端拿它當時間基準判斷快照有沒有過期，手機時鐘不準也不會誤報
         return {
-            **self.current_runtime(),
+            **self.current_runtime(persist=not read_only),
             "poller": self.poller_status(),
             "watchdog": self.watchdog_status(),
             "server_time": datetime.now(UTC).isoformat(timespec="seconds"),
@@ -583,29 +603,46 @@ class CockpitApp:
         by_id = {str(k).lower(): v for k, v in runtime["projects"].items()}
         return {**res, "layers": probes.describe_layers(self.state_dir, pid, root), "runtime": by_id.get(pid.lower())}
 
-    def get_overview(self, *, force_sync: bool = False) -> dict[str, Any]:
+    def get_overview(self, *, force_sync: bool = False, read_only: bool = False) -> dict[str, Any]:
+        if read_only:
+            force_sync = False
         now_m = time.monotonic()
         data = None
+        need_persist_cached = False
         if not force_sync:
             with self._lock:
                 cached = self._cache.get("overview")
                 if cached and (now_m - cached[0]) < self.cache_ttl:
                     data = cached[1]
+                    need_persist_cached = (not read_only) and (not self._overview_persisted)
+        if data is not None and need_persist_cached:
+            runtime = self.current_runtime(persist=True)
+            try:
+                collector.write_snapshot(self.state_dir, data, runtime=runtime)
+                with self._lock:
+                    self._overview_persisted = True
+            except OSError:
+                pass
         if data is None:
-            runtime = self.current_runtime()
+            runtime = self.current_runtime(persist=not read_only)
             data = collector.collect_overview(
                 self.state_dir,
                 sync=force_sync,
                 default_repo_root=self.default_repo_root,
                 t3_runner=self.t3_runner,
                 runtime=runtime,
+                home=self.home_dir,
             )
-            try:
-                collector.write_snapshot(self.state_dir, data, runtime=runtime)
-            except OSError:
-                pass
+            persisted = False
+            if not read_only:
+                try:
+                    collector.write_snapshot(self.state_dir, data, runtime=runtime)
+                    persisted = True
+                except OSError:
+                    pass
             with self._lock:
                 self._cache["overview"] = (time.monotonic(), data)
+                self._overview_persisted = persisted
         return {**data, "reconcile": self.reconciler.snapshot()}
 
     def get_snapshot(self) -> dict[str, Any]:
@@ -1456,6 +1493,7 @@ def _make_handler(app: CockpitApp):
 
             if not self._guard_read():
                 return
+            _, is_remote = self._access()
             try:
                 if path == "/api/session":
                     sfs = str(self.headers.get("Sec-Fetch-Site") or "").strip().lower()
@@ -1473,13 +1511,12 @@ def _make_handler(app: CockpitApp):
                     if self._is_preview_referer():
                         self._send_json(HTTPStatus.FORBIDDEN, {"error": "預覽沙盒頁面不得讀取工作階段憑證"})
                         return
-                    _, remote = self._access()
                     self._send_json(
                         HTTPStatus.OK,
                         {
-                            "writable": not remote,
-                            "mode": "remote" if remote else "local",
-                            "token": None if remote else app.token,
+                            "writable": not is_remote,
+                            "mode": "remote" if is_remote else "local",
+                            "token": None if is_remote else app.token,
                         },
                     )
                     return
@@ -1498,13 +1535,16 @@ def _make_handler(app: CockpitApp):
                     return
 
                 if path == "/api/bootstrap":
-                    force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    force = (not is_remote) and (qs.get("refresh", ["0"])[0] in ("1", "true", "yes"))
                     self._send_json(HTTPStatus.OK, app.get_bootstrap(force=force))
                     return
 
                 if path == "/api/overview":
-                    sync = qs.get("sync", ["0"])[0] in ("1", "true", "yes")
-                    self._send_json(HTTPStatus.OK, app.overview_with_preview_caps(app.get_overview(force_sync=sync)))
+                    sync = (not is_remote) and (qs.get("sync", ["0"])[0] in ("1", "true", "yes"))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        app.overview_with_preview_caps(app.get_overview(force_sync=sync, read_only=is_remote)),
+                    )
                     return
 
                 if path == "/api/snapshot":
@@ -1512,7 +1552,7 @@ def _make_handler(app: CockpitApp):
                     return
 
                 if path == "/api/runtime":
-                    self._send_json(HTTPStatus.OK, app.runtime_payload())
+                    self._send_json(HTTPStatus.OK, app.runtime_payload(read_only=is_remote))
                     return
 
                 if path == "/api/reconcile/status":
@@ -1520,12 +1560,12 @@ def _make_handler(app: CockpitApp):
                     return
 
                 if path == "/api/tools":
-                    force = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    force = (not is_remote) and (qs.get("refresh", ["0"])[0] in ("1", "true", "yes"))
                     self._send_json(HTTPStatus.OK, app.get_tools(force=force))
                     return
 
                 if path == "/api/accounts":
-                    refresh = qs.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                    refresh = (not is_remote) and (qs.get("refresh", ["0"])[0] in ("1", "true", "yes"))
                     self._send_json(HTTPStatus.OK, app.get_accounts(refresh_agy=refresh))
                     return
 

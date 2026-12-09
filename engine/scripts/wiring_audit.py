@@ -58,7 +58,7 @@ TEST_FILE_RE = re.compile(r"(?:^test_|_test\.py$|\.(?:test|spec)\.[A-Za-z0-9]+$)
 
 # 淨刪測試偵測：重構時連 corner case 的回歸測試一起刪掉，新增行掃描看不到（數字黑魔法影片 5 對照報告 5.3 節 B）
 PY_TEST_ITEM_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\s*(?:async\s+)?def\s+test_?\w*\s*\("),
+    re.compile(r"^\s*(?:async\s+)?def\s+(?:test_?\w*|_?selftest(?:_\w+)?)\s*\("),
     re.compile(r"^\s*assert\b"),
     re.compile(r"\bself\.assert[A-Z]\w*\s*\("),
 )
@@ -242,14 +242,13 @@ def scan_removed_tests(
     return warnings
 
 
-PY_PROTECTED_TEST_RE = re.compile(r"(?:^|/)(?:tests/.+\.py|test_[^/]+\.py|[^/]+_test\.py)$", re.IGNORECASE)
+PY_SELFTEST_FILE_RE = re.compile(r"(?:^|/)(?:selftest|selftest_[^/]+|[^/]+_selftest)\.py$", re.IGNORECASE)
 
 
 def _is_protected_py_test(rel_path: str) -> bool:
+    """所有非豁免之 .py 檔皆納入 AST 考卷掃描候選（無 test_* / selftest 函式者於 AST 抽取階段為空，0 誤報）。"""
     norm = rel_path.replace("\\", "/").lstrip("./")
-    if not norm or norm in SELF_EXEMPT_FILES or not norm.lower().endswith(".py"):
-        return False
-    return bool(PY_PROTECTED_TEST_RE.search(norm))
+    return bool(norm and norm not in SELF_EXEMPT_FILES and norm.lower().endswith(".py"))
 
 
 def _norm_call_sig(call: ast.Call, *, drop_msg_kw: bool = False) -> str:
@@ -272,40 +271,90 @@ def _is_pytest_raises_call(node: ast.AST) -> bool:
     return bool(isinstance(fn, ast.Name) and fn.id in ("raises", "warns"))
 
 
-def _collect_func_assertions(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> Counter[str]:
-    """抽取單一測試函式內所有斷言的正規化 AST 結構簽章多重集（忽略註解、空白排版與 assert 說明字串）。"""
+def _helper_cond_index(fn_def: ast.FunctionDef | ast.AsyncFunctionDef) -> int | None:
+    args = fn_def.args.args
+    if not args:
+        return None
+    if args[0].arg in ("cond", "condition", "ok", "passed"):
+        return 0
+    return 1 if len(args) >= 2 else None
+
+
+def _collect_func_assertions(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    module_helpers: dict[str, int] | None = None,
+) -> Counter[str]:
+    """抽取單一測試／自測函式內所有斷言的正規化 AST 結構簽章多重集（含內嵌 selftest 常用之 check/ok 輔助函式，忽略說明字串）。"""
     counts: Counter[str] = Counter()
-    for sub in ast.walk(fn_node):
-        if isinstance(sub, ast.Assert):
-            counts[f"assert {ast.unparse(sub.test)}"] += 1
-        elif isinstance(sub, (ast.With, ast.AsyncWith)):
-            for item in sub.items:
-                if _is_pytest_raises_call(item.context_expr) and isinstance(item.context_expr, ast.Call):
-                    counts[f"with {_norm_call_sig(item.context_expr)}"] += 1
-        elif (
-            isinstance(sub, ast.Call)
-            and isinstance(sub.func, ast.Attribute)
-            and isinstance(sub.func.value, ast.Name)
-            and sub.func.value.id == "self"
-            and sub.func.attr.startswith("assert")
-        ):
-            counts[_norm_call_sig(sub, drop_msg_kw=True)] += 1
+    helpers: dict[str, int] = dict(module_helpers or {})
+    helper_nodes: set[int] = set()
+    for sub_def in ast.walk(fn_node):
+        if sub_def is not fn_node and isinstance(sub_def, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub_def.name in ("check", "ok"):
+            idx = _helper_cond_index(sub_def)
+            if idx is not None:
+                helpers[sub_def.name] = idx
+                helper_nodes.add(id(sub_def))
+
+    def _walk(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if id(child) in helper_nodes:
+                continue
+            if isinstance(child, ast.Assert):
+                counts[f"assert {ast.unparse(child.test)}"] += 1
+            elif isinstance(child, (ast.With, ast.AsyncWith)):
+                for item in child.items:
+                    if _is_pytest_raises_call(item.context_expr) and isinstance(item.context_expr, ast.Call):
+                        counts[f"with {_norm_call_sig(item.context_expr)}"] += 1
+            elif (
+                isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Attribute)
+                and isinstance(child.func.value, ast.Name)
+                and child.func.value.id == "self"
+                and child.func.attr.startswith("assert")
+            ):
+                counts[_norm_call_sig(child, drop_msg_kw=True)] += 1
+            elif (
+                helpers
+                and isinstance(child, ast.Call)
+                and isinstance(child.func, ast.Name)
+                and child.func.id in helpers
+            ):
+                idx = helpers[child.func.id]
+                if len(child.args) > idx:
+                    counts[f"assert {ast.unparse(child.args[idx])}"] += 1
+            _walk(child)
+
+    _walk(fn_node)
     return counts
 
 
-def _extract_py_test_assertions(source: str) -> dict[str, Counter[str]] | None:
-    """回傳 {測試函式全名: Counter(正規化斷言簽章)}；語法錯誤回 None。"""
+def _is_protected_test_func_name(name: str, *, is_selftest_file: bool = False) -> bool:
+    if name in ("test", "selftest", "_selftest") or name.startswith(("test_", "selftest_", "_selftest_")):
+        return True
+    return bool(is_selftest_file and name == "main")
+
+
+def _extract_py_test_assertions(source: str, *, rel_file: str = "") -> dict[str, Counter[str]] | None:
+    """回傳 {測試／自測函式全名: Counter(正規化斷言簽章)}；語法錯誤回 None。"""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return None
     out: dict[str, Counter[str]] = {}
+    is_st_file = bool(rel_file and PY_SELFTEST_FILE_RE.search(rel_file.replace("\\", "/")))
+    mod_helpers: dict[str, int] = {}
+    for top in tree.body:
+        if isinstance(top, (ast.FunctionDef, ast.AsyncFunctionDef)) and top.name in ("check", "ok"):
+            idx = _helper_cond_index(top)
+            if idx is not None:
+                mod_helpers[top.name] = idx
 
     def visit_suite(stmts: list[ast.stmt], cls_prefix: str = "") -> None:
         for node in stmts:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if node.name == "test" or node.name.startswith("test_"):
-                    out[f"{cls_prefix}{node.name}"] = _collect_func_assertions(node)
+                if _is_protected_test_func_name(node.name, is_selftest_file=bool(is_st_file and not cls_prefix)):
+                    out[f"{cls_prefix}{node.name}"] = _collect_func_assertions(node, module_helpers=mod_helpers)
             elif isinstance(node, ast.ClassDef):
                 visit_suite(node.body, f"{cls_prefix}{node.name}.")
 
@@ -325,8 +374,8 @@ def _is_tautology_sig(sig: str) -> bool:
 
 
 def _compare_py_test_sources(rel_file: str, old_src: str, new_src: str | None) -> list[dict[str, Any]]:
-    """對單一 Python 測試檔比對基準版與當前版的 AST 斷言多重集差集（純新增測試或新增斷言 0 誤報）。"""
-    old_map = _extract_py_test_assertions(old_src)
+    """對單一 Python 測試／自測檔比對基準版與當前版的 AST 斷言多重集差集（純新增測試或新增斷言 0 誤報）。"""
+    old_map = _extract_py_test_assertions(old_src, rel_file=rel_file)
     if old_map is None or not old_map:
         return []
     if new_src is None:
@@ -343,7 +392,7 @@ def _compare_py_test_sources(rel_file: str, old_src: str, new_src: str | None) -
                 "若因功能退役合法移除，請於 commit 訊息註明 `tests-removed: <理由>`"
             ),
         }]
-    new_map = _extract_py_test_assertions(new_src)
+    new_map = _extract_py_test_assertions(new_src, rel_file=rel_file)
     if new_map is None:
         return [{
             "kind": "test_tampering",
@@ -468,18 +517,20 @@ def _filter_tampering_by_reason(findings: list[dict[str, Any]], reason: str | No
             file_specs.add(("stem", Path(raw_p).stem.lower()))
 
     # 先抽取帶引號的含空白／Unicode 路徑，避免空白把完整相對路徑截斷成後段目錄
+    fn_pat = r"(?:Test[A-Za-z0-9_]*\.)?(?:test_[A-Za-z0-9_]+|_?selftest(?:_[A-Za-z0-9_]+)?)"
+
     def _sub_quoted_pair(m: re.Match[str]) -> str:
         _add_pair(m.group(2), m.group(3))
         return " "
 
     cleaned = re.sub(
-        r"""(["'`])([^"'`\r\n]+?\.py)::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)\1""",
+        rf"""(["'`])([^"'`\r\n]+?\.py)::({fn_pat})\1""",
         _sub_quoted_pair,
         txt,
         flags=re.IGNORECASE,
     )
     cleaned = re.sub(
-        r"""(["'`])([^"'`\r\n]+?\.py)\1::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)""",
+        rf"""(["'`])([^"'`\r\n]+?\.py)\1::({fn_pat})""",
         _sub_quoted_pair,
         cleaned,
         flags=re.IGNORECASE,
@@ -496,17 +547,39 @@ def _filter_tampering_by_reason(findings: list[dict[str, Any]], reason: str | No
 
     # 再抽取未帶引號的路徑與測試點名
     unquoted_path = r"""[^\s"'`,;()[\]{}:：；，、（）【】]+?"""
-    for m in re.finditer(rf"({unquoted_path})::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)", cleaned):
+    for m in re.finditer(rf"({unquoted_path})::({fn_pat})", cleaned):
         _add_pair(m.group(1), m.group(2))
-    cleaned = re.sub(rf"{unquoted_path}::(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+", " ", cleaned)
+    cleaned = re.sub(rf"{unquoted_path}::{fn_pat}", " ", cleaned)
 
     unquoted_py = r"""[^\s"'`,;()[\]{}:：；，、（）【】]+\.py(?=$|[\s"'`,;()[\]{}:：；，、（）【】])"""
     for m in re.finditer(unquoted_py, cleaned, re.IGNORECASE):
         _add_file(m.group(0))
     cleaned2 = re.sub(unquoted_py, " ", cleaned, flags=re.IGNORECASE)
-    test_tokens = set(re.findall(r"\b(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+\b", cleaned2))
+    test_tokens = set(re.findall(rf"\b{fn_pat}\b", cleaned2))
     if not explicit_pairs and not file_specs and not test_tokens:
         return []
+
+    # 認領作用域：若某 file_spec 在 findings 中有同檔函式命中 test_tokens，則該檔限縮為僅豁免被點名函式並認領該 token；
+    # 未被 file_specs 內函式認領之剩餘 token（或整檔刪除／並列點名之獨立檔名與函式名）則各自獨立匹配，避免交集誤殺與跨目錄外溢。
+    scoped_files: set[str] = set()
+    claimed_tokens: set[str] = set()
+    matched_specs: set[tuple[str, str]] = set()
+    if file_specs and test_tokens:
+        for f in findings:
+            norm_f = _norm_test_rel_path(str(f.get("file") or ""))
+            f_stem = Path(norm_f).stem.lower()
+            t_name = str(f.get("test") or "")
+            t_short = t_name.rsplit(".", 1)[-1]
+            spec_hits = [sp for sp in file_specs if _match_test_file_spec(sp[0], sp[1], norm_f, f_stem)]
+            if spec_hits:
+                matched_specs.update(spec_hits)
+                tok_hits = {tok for tok in test_tokens if tok in (t_name, t_short)}
+                if tok_hits:
+                    scoped_files.add(norm_f)
+                    claimed_tokens.update(tok_hits)
+    unmatched_specs = file_specs - matched_specs
+    unclaimed_tokens = set() if unmatched_specs else (test_tokens - claimed_tokens)
+    unclaimed_lower = {x.lower() for x in unclaimed_tokens}
 
     kept: list[dict[str, Any]] = []
     for f in findings:
@@ -518,9 +591,11 @@ def _filter_tampering_by_reason(findings: list[dict[str, Any]], reason: str | No
         if any(_match_test_file_spec(k, v, norm_f, f_stem) and t in (t_name, t_short) for k, v, t in explicit_pairs):
             matched = True
         elif file_specs and test_tokens:
-            matched = any(_match_test_file_spec(k, v, norm_f, f_stem) for k, v in file_specs) and (
-                t_name in test_tokens or t_short in test_tokens
-            )
+            in_f = any(_match_test_file_spec(k, v, norm_f, f_stem) for k, v in file_specs)
+            if in_f:
+                matched = (t_name in test_tokens or t_short in test_tokens) if norm_f in scoped_files else True
+            elif unclaimed_tokens:
+                matched = (t_name in unclaimed_tokens or t_short in unclaimed_tokens or f_stem in unclaimed_lower)
         elif file_specs:
             matched = any(_match_test_file_spec(k, v, norm_f, f_stem) for k, v in file_specs)
         elif test_tokens:
@@ -1285,6 +1360,25 @@ def selftest() -> int:
                 new_sources={"tests/test_p.py": "def test_x():\n    assert True\n"},
                 allow_reason="API 規格正式改版",
             ) == [],
+        )
+        tamp_selftest = scan_test_tampering_ast(
+            ROOT,
+            old_sources={"engine/scripts/mod_s.py": "def selftest():\n    def check(label, cond):\n        pass\n    check('math', 2 + 2 == 4)\n"},
+            new_sources={"engine/scripts/mod_s.py": "def selftest():\n    def check(label, cond):\n        pass\n    check('math', True)\n"},
+        )
+        parallel_hits = _filter_tampering_by_reason(
+            [
+                {"file": "tests/test_old_mod.py", "test": "*"},
+                {"file": "tests/test_utils.py", "test": "test_legacy_fn"},
+                {"file": "tests/test_utils.py", "test": "test_keep_fn"},
+            ],
+            "移除 tests/test_old_mod.py 與 test_legacy_fn",
+        )
+        check(
+            "B9-2 防護：內嵌 def selftest()（含 check/ok 輔助斷言）納入 AST 保護鎖，且 tests-removed 並列檔名與函式名不交集誤殺",
+            len(tamp_selftest) == 1
+            and tamp_selftest[0]["rule"] == "assertion_tautology"
+            and [h["test"] for h in parallel_hits] == ["test_keep_fn"],
         )
 
     print(f"\n{'wiring_audit.py selftest：全部通過' if not fails else f'wiring_audit.py selftest：{len(fails)} 項失敗'}")
