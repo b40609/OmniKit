@@ -471,7 +471,7 @@ def effective_personal(
     def_ack = _clean_ack_str(raw_def_ack)
     def_auto_api = merged.get("default_auto_api_key") is True
     raw_opt_in = merged.get("opt_in_classes")
-    opt_in = tuple(c for c in raw_opt_in if isinstance(c, str)) if isinstance(raw_opt_in, (list, tuple)) else ()
+    opt_in = validated_opt_in_classes(pol_doc, raw_opt_in)
 
     synth_insts: dict[str, dict] = {}
     enabled_primary: list[str] = []
@@ -485,16 +485,28 @@ def effective_personal(
             continue
         enabled = live_spec.get("enabled", True) is not False
         ov_sp = dict(ov_insts.get(iid) or {})
-        raw_ov_cls = ov_sp.get("classes") if "classes" in ov_sp else None
+        has_ov_cls = "classes" in ov_sp and ov_sp.get("classes") is not None
+        raw_ov_cls = ov_sp.get("classes") if has_ov_cls else None
         valid_ov_cls = (
-            [c for c in raw_ov_cls if isinstance(c, str)]
-            if isinstance(raw_ov_cls, (list, tuple))
+            validated_instance_classes(pol_doc, raw_ov_cls, driver=drv)
+            if has_ov_cls
             else None
+        )
+        invalid_nonempty_ov_cls = bool(
+            has_ov_cls
+            and not valid_ov_cls
+            and (not isinstance(raw_ov_cls, (list, tuple)) or len(raw_ov_cls) > 0)
         )
         if not enabled:
             if iid in ov_insts:
                 entry_off = {"driver": drv, **ov_sp}
-                entry_off["classes"] = list(valid_ov_cls or [])
+                if invalid_nonempty_ov_cls:
+                    entry_off["usage_scope"] = "manual_only"
+                entry_off["classes"] = (
+                    list(valid_ov_cls or [])
+                    if is_auto_eligible_scope(entry_off.get("usage_scope"))
+                    else []
+                )
                 synth_insts[iid] = entry_off
             continue
 
@@ -508,30 +520,35 @@ def effective_personal(
         _, term = accounts.terms_row(terms_doc, drv, auth_mode)
         perm = term.get("auto_dispatch", "needs_ack")
         explicit_inst_auto = (
-            ov_sp.get("usage_scope") in ("auto_dispatch", "fallback_only")
-            or bool(valid_ov_cls)
+            not invalid_nonempty_ov_cls
+            and (
+                ov_sp.get("usage_scope") in ("auto_dispatch", "fallback_only")
+                or bool(valid_ov_cls)
+            )
         )
         if perm == "needs_ack":
             consent_ok = bool(tos_ack)
         elif perm == "allowed":
-            # B1：API key／規約 allowed 實例不因規約單獨升為自動派工，必須有顯式計費派工同意
+            # B1：API key／規約 allowed 實例不因規約單獨升為自動派工，必須有顯式且合法的計費派工同意
             consent_ok = bool(inst_auto_api or explicit_inst_auto)
         else:
             consent_ok = False
         owner_ok = (owner == "self") if drv == "antigravity" else (owner in (None, "self"))
 
-        if "usage_scope" in ov_sp and ov_sp["usage_scope"] is not None:
+        if invalid_nonempty_ov_cls:
+            scope = "manual_only"
+        elif "usage_scope" in ov_sp and ov_sp["usage_scope"] is not None:
             scope = ov_sp["usage_scope"]
-        elif "classes" in ov_sp and ov_sp["classes"] is not None and not valid_ov_cls:
+        elif has_ov_cls and not valid_ov_cls:
             scope = "manual_only"
         elif consent_ok and owner_ok:
             scope = "auto_dispatch"
         else:
             scope = "manual_only"
 
-        if "classes" in ov_sp and ov_sp["classes"] is not None:
-            cls_list = list(valid_ov_cls or [])
-        elif scope == "manual_only":
+        if has_ov_cls:
+            cls_list = list(valid_ov_cls or []) if is_auto_eligible_scope(scope) else []
+        elif not is_auto_eligible_scope(scope):
             cls_list = []
         else:
             cls_list = accounts.infer_t3_instance_classes(
@@ -578,13 +595,18 @@ def effective_personal(
                 orphan.pop("tos_ack", None)
         elif def_ack is not None:
             orphan["tos_ack"] = def_ack
-        raw_orc = orphan.get("classes")
-        if "classes" in orphan:
-            orphan["classes"] = [c for c in raw_orc if isinstance(c, str)] if isinstance(raw_orc, (list, tuple)) else []
+        has_orc_cls = "classes" in orphan and orphan.get("classes") is not None
+        raw_orc = orphan.get("classes") if has_orc_cls else None
+        if has_orc_cls:
+            valid_orc = validated_instance_classes(pol_doc, raw_orc, driver=drv)
+            if not valid_orc and (not isinstance(raw_orc, (list, tuple)) or len(raw_orc) > 0):
+                orphan["usage_scope"] = "manual_only"
+            orphan["classes"] = valid_orc if is_auto_eligible_scope(orphan.get("usage_scope")) else []
         else:
             orphan["classes"] = (
-                [] if orphan.get("usage_scope") == "manual_only"
-                else list(accounts.DEFAULT_CLASSES_BY_DRIVER.get(drv, ()))
+                list(accounts.DEFAULT_CLASSES_BY_DRIVER.get(drv, ()))
+                if is_auto_eligible_scope(orphan.get("usage_scope"))
+                else []
             )
         synth_insts[iid] = orphan
 
@@ -926,7 +948,9 @@ def check(pol, mine=None):
             if not isinstance(raw_sp, dict):
                 errors.append(f"個人層 {where_prefix}.{inst_id} 要是對照表")
                 return
-            if "usage_scope" in raw_sp and raw_sp.get("usage_scope") is not None and raw_sp.get("usage_scope") not in accounts.SCOPES:
+            if "usage_scope" in raw_sp and raw_sp.get("usage_scope") is not None and (
+                not isinstance(raw_sp.get("usage_scope"), str) or raw_sp.get("usage_scope") not in accounts.SCOPES
+            ):
                 errors.append(f"個人層 {where_prefix}.{inst_id}.usage_scope 要是 {list(accounts.SCOPES)} 之一：{raw_sp.get('usage_scope')}")
             if "tos_ack" in raw_sp and raw_sp.get("tos_ack") is not None and (
                 not isinstance(raw_sp.get("tos_ack"), str) or not raw_sp["tos_ack"].strip()
@@ -955,7 +979,7 @@ def check(pol, mine=None):
                     errors.append(f"個人層 {where_prefix}.{inst_id}.classes 要是模型類別清單：{c_val!r}")
                 else:
                     for cls in c_val:
-                        if not isinstance(cls, str) or (cls not in classes and not is_auto_class_key(cls)):
+                        if not is_valid_model_class(pol, cls):
                             errors.append(f"個人層 {where_prefix}.{inst_id}：模型類別不存在：{cls}")
                         elif raw_sp.get("driver") and cls in classes and classes[cls].get("driver") != raw_sp["driver"]:
                             errors.append(f"個人層 {where_prefix}.{inst_id}：{cls} 要用 {classes[cls]['driver']} 的實例，這個是 {raw_sp['driver']}")
@@ -974,11 +998,11 @@ def check(pol, mine=None):
                 errors.append("個人層 opt_in_classes 要是模型類別清單，例如 [claude-fable]")
             else:
                 for cls in opt:
-                    if cls not in classes:
+                    if not isinstance(cls, str) or cls not in classes:
                         errors.append(f"個人層 opt_in_classes：模型類別不存在：{cls}")
                     elif not classes[cls].get("opt_in"):
                         errors.append(f"個人層 opt_in_classes：{cls} 不是選配類別，不用宣告")
-        if "visibility" in mine and mine.get("visibility") not in VISIBILITY:
+        if "visibility" in mine and (not isinstance(mine.get("visibility"), str) or mine.get("visibility") not in VISIBILITY):
             errors.append(f"個人層 visibility 要是 {list(VISIBILITY)} 之一：{mine.get('visibility')}")
         per_forbid = mine.get("forbid_thinking")
         if per_forbid is not None:
@@ -986,9 +1010,9 @@ def check(pol, mine=None):
                 errors.append("個人層 forbid_thinking 要是對照表（{模型類別或 gemini: [思考程度…]}），例如 {gemini: [low, medium]}")
             else:
                 for k, ths in per_forbid.items():
-                    if k not in classes and k not in FORBID_FAMILY_KEYS and not is_auto_class_key(k):
+                    if not isinstance(k, str) or (k not in classes and k not in FORBID_FAMILY_KEYS and not is_auto_class_key(k)):
                         errors.append(f"個人層 forbid_thinking 的鍵要是模型類別、auto:<模型> 或家族鍵 {'、'.join(FORBID_FAMILY_KEYS)}：{k}")
-                    elif not isinstance(ths, list) or any(t not in THINKING for t in ths):
+                    elif not isinstance(ths, list) or any(not isinstance(t, str) or t not in THINKING for t in ths):
                         errors.append(f"個人層 forbid_thinking.{k} 要是 {THINKING} 組成的清單：{ths}")
         et = mine.get("effort_trials")
         if et is not None:
@@ -997,7 +1021,7 @@ def check(pol, mine=None):
                 errors.append("個人層 effort_trials 要是降檔閘名稱清單，例如 [effort-opus-high-vs-xhigh]")
             else:
                 for tname in et:
-                    tr = trials.get(tname)
+                    tr = trials.get(tname) if isinstance(tname, str) else None
                     if not isinstance(tr, dict) or tr.get("kind") != "effort":
                         errors.append(f"個人層 effort_trials：共用層 trials 沒有這個降檔閘（kind: effort）：{tname}")
                         continue
@@ -1012,7 +1036,7 @@ def check(pol, mine=None):
                 errors.append("個人層 brief_trials 要是深化區塊試行名稱清單，例如 [ambitious-brief]")
             else:
                 for tname in bt_list:
-                    tr = trials.get(tname)
+                    tr = trials.get(tname) if isinstance(tname, str) else None
                     if not isinstance(tr, dict) or tr.get("kind") != "brief_block":
                         errors.append(f"個人層 brief_trials：共用層 trials 沒有這個深化區塊試行（kind: brief_block）：{tname}")
         if mine.get("pins") is not None:
@@ -1030,11 +1054,13 @@ def check(pol, mine=None):
                 for k, th in overrides.items():
                     # 鍵可以是「模型類別」「級別」或「級別.模型類別」（effective_thinking 依序查 級別.類別 → 級別 → 類別）
                     lvl, cname = str(k).split(".", 1) if "." in str(k) else (None, k)
-                    if lvl is not None and (lvl not in levels or cname not in classes):
+                    if not isinstance(k, str):
+                        errors.append(f"個人層 effort_overrides 的鍵不是模型類別也不是級別：{k}")
+                    elif lvl is not None and (lvl not in levels or cname not in classes):
                         errors.append(f"個人層 effort_overrides 的鍵要是「級別.模型類別」：{k}")
                     elif lvl is None and k not in classes and k not in levels:
                         errors.append(f"個人層 effort_overrides 的鍵不是模型類別也不是級別：{k}")
-                    elif th not in THINKING:
+                    elif not isinstance(th, str) or th not in THINKING:
                         errors.append(f"個人層 effort_overrides.{k} 要是 {THINKING} 之一：{th}")
                     elif cname in classes:
                         if THINKING.index(th) > THINKING.index(classes[cname].get("max_thinking", "max")):
@@ -1046,9 +1072,11 @@ def check(pol, mine=None):
                              ("on_exhausted", account_pool.ON_EXHAUSTED_MODES),
                              ("account_strategy", account_pool.ACCOUNT_STRATEGIES),
                              ("notify", account_pool.NOTIFY_MODES)):
-            if key in mine and mine.get(key) not in allowed:
+            if key in mine and (not isinstance(mine.get(key), str) or mine.get(key) not in allowed):
                 errors.append(f"個人層 {key} 要是 {list(allowed)} 之一：{mine.get(key)}")
-        if "instances_source" in mine and mine.get("instances_source") not in INSTANCES_SOURCES:
+        if "instances_source" in mine and (
+            not isinstance(mine.get("instances_source"), str) or mine.get("instances_source") not in INSTANCES_SOURCES
+        ):
             errors.append(f"個人層 instances_source 要是 {list(INSTANCES_SOURCES)} 之一：{mine.get('instances_source')}")
         if "weekly_benchmark_refresh" in mine and not isinstance(mine.get("weekly_benchmark_refresh"), bool):
             errors.append(f"個人層 weekly_benchmark_refresh 要是 true 或 false：{mine.get('weekly_benchmark_refresh')}")
@@ -1113,24 +1141,101 @@ def opt_in_parent_class(pol, cls_or_model: str | None) -> str | None:
     return None
 
 
+AUTO_ELIGIBLE_INSTANCE_SCOPES = ("auto_dispatch", "fallback_only")
+
+
+def is_auto_eligible_scope(scope) -> bool:
+    """判斷實例 usage_scope 是否允許參與自動派工（None 代表未顯式限制，排除 manual_only 與任何非法值）。"""
+    return scope is None or (isinstance(scope, str) and scope in AUTO_ELIGIBLE_INSTANCE_SCOPES)
+
+
+def is_valid_model_class(pol, cls, *, driver=None) -> bool:
+    """判斷單一模型類別名稱是否合法（非空白字串、存在於 pol.model_classes 或為合法 auto:<slug>，且若已知類別則 driver 須相符）。"""
+    if not isinstance(cls, str) or not cls.strip() or cls != cls.strip():
+        return False
+    mc = ((pol or {}).get("model_classes") or {}) if isinstance(pol, dict) else {}
+    if cls in mc:
+        spec = mc.get(cls)
+        if not isinstance(spec, dict):
+            return False
+        return not (driver and spec.get("driver") and spec.get("driver") != driver)
+    return bool(is_auto_class_key(cls))
+
+
+def validated_instance_classes(pol, raw_classes, *, driver=None) -> list[str]:
+    """驗證實例 classes 清單：須為非空 list/tuple 且『所有元素』皆通過 is_valid_model_class；
+    含任何空白、未知、非字串／不可雜湊或跨 driver 錯配元素時，整組 fail-closed 回傳 []。"""
+    if not isinstance(raw_classes, (list, tuple)) or not raw_classes:
+        return []
+    out: list[str] = []
+    for c in raw_classes:
+        if not is_valid_model_class(pol, c, driver=driver):
+            return []
+        out.append(c)
+    return out
+
+
+def validated_opt_in_classes(pol, raw_opt) -> tuple[str, ...]:
+    """驗證個人層 opt_in_classes 清單：須為非空 list/tuple 且全部元素皆為 pol.model_classes 中 opt_in: true 之合法字串類別；
+    含任何非字串／不可雜湊、不存在或非選配元素時，整組 fail-closed 回傳 ()。"""
+    if not isinstance(raw_opt, (list, tuple)) or not raw_opt:
+        return ()
+    mc = ((pol or {}).get("model_classes") or {}) if isinstance(pol, dict) else {}
+    out: list[str] = []
+    for c in raw_opt:
+        if not isinstance(c, str) or not c.strip() or c != c.strip():
+            return ()
+        if mc and (c not in mc or not isinstance(mc[c], dict) or not mc[c].get("opt_in")):
+            return ()
+        out.append(c)
+    return tuple(out)
+
+
 def opted_in(pol, mine, cls):
     """選配類別（opt_in: true，含同家族後繼如 auto:claude-fable-6）：個人層 opt_in_classes 有列、
-    或有實例的 classes 宣告它（或其選配家族基礎類別），才算這個人有；一般類別一律算有。"""
+    或非 manual_only 可自動派實例的有效 classes 宣告它（或其選配家族基礎類別），才算這個人有；一般類別一律算有。"""
     cls_cfg = ((pol or {}).get("model_classes") or {}).get(cls) or {}
     parent = opt_in_parent_class(pol, cls)
     if not cls_cfg.get("opt_in") and parent is None:
         return True
     mine = mine or {}
     valid_tags = {cls} | ({parent} if parent else set())
-    raw_opt = mine.get("opt_in_classes")
-    if isinstance(raw_opt, (list, tuple)) and (valid_tags & {c for c in raw_opt if isinstance(c, str)}):
+    if valid_tags & set(validated_opt_in_classes(pol, mine.get("opt_in_classes"))):
         return True
-    return any(
-        isinstance(spec, dict)
-        and isinstance(spec.get("classes"), (list, tuple))
-        and bool(valid_tags & {c for c in spec["classes"] if isinstance(c, str)})
-        for spec in ((mine.get("instances") if isinstance(mine.get("instances"), dict) else {}) or {}).values()
-    )
+    insts = (mine.get("instances") if isinstance(mine.get("instances"), dict) else {}) or {}
+    for spec in insts.values():
+        if not isinstance(spec, dict) or not is_auto_eligible_scope(spec.get("usage_scope")):
+            continue
+        valid_c = set(validated_instance_classes(pol, spec.get("classes"), driver=spec.get("driver")))
+        if valid_tags & valid_c:
+            return True
+    return False
+
+
+def _native_opt_in_allowed(pol, mine, cls, ag_drv) -> bool:
+    """確認選配類別（或其後繼）是否允許走同供應商 native：
+    除了 opted_in 為 True 外，若個人層未設全域 opt_in_classes 且 mine.instances 明列了預設主實例（如 claudeAgent），
+    該主實例本身必須為可自動派工且其有效 classes 包含該選配家族，避免副實例或手動實例擴散選配權限至 native。"""
+    if not opted_in(pol, mine, cls):
+        return False
+    cls_cfg = ((pol or {}).get("model_classes") or {}).get(cls) or {}
+    parent = opt_in_parent_class(pol, cls)
+    if not cls_cfg.get("opt_in") and parent is None:
+        return True
+    mine = mine or {}
+    valid_tags = {cls} | ({parent} if parent else set())
+    if valid_tags & set(validated_opt_in_classes(pol, mine.get("opt_in_classes"))):
+        return True
+    insts = (mine.get("instances") if isinstance(mine.get("instances"), dict) else {}) or {}
+    if ag_drv and ag_drv in insts:
+        primary_spec = insts.get(ag_drv)
+        if not isinstance(primary_spec, dict) or not is_auto_eligible_scope(primary_spec.get("usage_scope")):
+            return False
+        primary_cls = set(
+            validated_instance_classes(pol, primary_spec.get("classes"), driver=primary_spec.get("driver") or ag_drv)
+        )
+        return bool(valid_tags & primary_cls)
+    return True
 
 
 GEMINI_FAMILY = "gemini"  # 個人層 forbid_thinking 的家族鍵：model 以 gemini- 開頭的類別（含之後新增的）
@@ -1192,7 +1297,7 @@ def instances_for(pol, mine, cls, agent="claude"):
     found = []
     cls_spec = pol["model_classes"][cls]
     ag_drv = AGENT_DRIVER.get(agent)
-    if cls_spec.get("driver") == ag_drv and opted_in(pol, mine, cls):
+    if cls_spec.get("driver") == ag_drv and _native_opt_in_allowed(pol, mine, cls, ag_drv):
         if cls.startswith(("claude-",)) or (ag_drv == "claudeAgent" and class_family(cls_spec) == "claude"):
             found.append("native")
         elif ag_drv in ("codex", "antigravity"):
@@ -1224,9 +1329,8 @@ def instances_for(pol, mine, cls, agent="claude"):
             has_configured_drv_inst = any(
                 isinstance(sp, dict)
                 and sp.get("driver") == ag_drv
-                and isinstance(sp.get("classes"), (list, tuple))
-                and bool(sp.get("classes"))
-                and sp.get("usage_scope") != "manual_only"
+                and is_auto_eligible_scope(sp.get("usage_scope"))
+                and bool(validated_instance_classes(pol, sp.get("classes"), driver=ag_drv))
                 for sp in insts_map.values()
             )
             if (
@@ -1238,20 +1342,32 @@ def instances_for(pol, mine, cls, agent="claude"):
                 found.append("native")
     insts_iter = ((mine or {}).get("instances") or {}) if isinstance((mine or {}).get("instances"), dict) else {}
     for inst, spec in insts_iter.items():
-        raw_c = (spec or {}).get("classes") if isinstance(spec, dict) else None
-        if isinstance(raw_c, (list, tuple)) and cls in raw_c:
+        if not isinstance(spec, dict) or not is_auto_eligible_scope(spec.get("usage_scope")):
+            continue
+        valid_c = validated_instance_classes(pol, spec.get("classes"), driver=spec.get("driver"))
+        if cls in valid_c:
             found.append(inst)
     if is_auto_class_key(cls) and opted_in(pol, mine, cls) and not [x for x in found if x != "native"]:
         target_drv = cls_spec.get("driver")
+        opt_parent = opt_in_parent_class(pol, cls)
+        req_opt_tags: set[str] = set()
+        global_opt_ok = True
+        if cls_spec.get("opt_in") or opt_parent is not None:
+            req_opt_tags = {cls} | ({opt_parent} if opt_parent else set())
+            global_opt_ok = bool(
+                req_opt_tags & set(validated_opt_in_classes(pol, (mine or {}).get("opt_in_classes")))
+            )
         for inst, spec in insts_iter.items():
-            if (
-                isinstance(spec, dict)
-                and spec.get("driver") == target_drv
-                and spec.get("usage_scope") != "manual_only"
-                and isinstance(spec.get("classes"), (list, tuple))
-                and bool(spec.get("classes"))
-                and inst not in found
-            ):
+            if not isinstance(spec, dict) or spec.get("driver") != target_drv:
+                continue
+            if not is_auto_eligible_scope(spec.get("usage_scope")):
+                continue
+            valid_c = validated_instance_classes(pol, spec.get("classes"), driver=target_drv)
+            if not valid_c:
+                continue
+            if req_opt_tags and not global_opt_ok and not (req_opt_tags & set(valid_c)):
+                continue
+            if inst not in found:
                 found.append(inst)
     return found
 
@@ -1333,8 +1449,14 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
     if claude_order:
         orders["claudeAgent"] = claude_order
     # 第二家：只算真的能派的實例（有 classes、不是只給手動）；登記了但只給手動的帳號不算有第二家
-    configured_drivers = {(spec or {}).get("driver") for spec in ((mine or {}).get("instances") or {}).values()
-                          if (spec or {}).get("driver") and (spec or {}).get("classes") and (spec or {}).get("usage_scope") != "manual_only"}
+    configured_drivers = {
+        (spec or {}).get("driver")
+        for spec in (((mine or {}).get("instances") if isinstance((mine or {}).get("instances"), dict) else {}) or {}).values()
+        if isinstance(spec, dict)
+        and spec.get("driver")
+        and is_auto_eligible_scope(spec.get("usage_scope"))
+        and bool(validated_instance_classes(pol, spec.get("classes"), driver=spec.get("driver")))
+    }
     if AGENT_DRIVER.get(agent):
         configured_drivers.add(AGENT_DRIVER[agent])
 
@@ -1452,8 +1574,14 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
     if not cfg:
         return {"triggered": False, "reason": "政策沒有 second_opinion_burn", "swaps": []}
     hrs, pct = cfg.get("within_hours", 48), cfg.get("min_weekly_remaining_pct", 20)
-    configured = {(spec or {}).get("driver") for spec in ((mine or {}).get("instances") or {}).values()
-                  if (spec or {}).get("driver") and (spec or {}).get("classes") and (spec or {}).get("usage_scope") != "manual_only"}
+    configured = {
+        (spec or {}).get("driver")
+        for spec in (((mine or {}).get("instances") if isinstance((mine or {}).get("instances"), dict) else {}) or {}).values()
+        if isinstance(spec, dict)
+        and spec.get("driver")
+        and is_auto_eligible_scope(spec.get("usage_scope"))
+        and bool(validated_instance_classes(pol, spec.get("classes"), driver=spec.get("driver")))
+    }
     if AGENT_DRIVER.get(agent):
         configured.add(AGENT_DRIVER[agent])
     expiring = {d: lst for d, lst in (cands or {}).items() if lst and d in configured}

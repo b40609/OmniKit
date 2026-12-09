@@ -1079,8 +1079,8 @@ def _extract_candidates(
 ) -> list[dict[str, Any]]:
     """從 pol.model_classes 與環境發現快照整理已過濾（步驟 1）之合規候選清單。"""
     classes = (pol or {}).get("model_classes") or {}
-    opt_in_declared = set((mine or {}).get("opt_in_classes") or [])
-    mine_insts = (mine or {}).get("instances") or {}
+    opt_in_declared = set(dispatch.validated_opt_in_classes(pol, (mine or {}).get("opt_in_classes")))
+    mine_insts = ((mine or {}).get("instances") if isinstance((mine or {}).get("instances"), dict) else {}) or {}
 
     # 收集每個 driver 在環境中可用的非 denied 模型與支援檔位
     inv_models_by_drv: dict[str, dict[str, list[str]]] = {}
@@ -1113,8 +1113,8 @@ def _extract_candidates(
     # 哪些類別在個人設定或環境裡真的有實例可用
     declared_classes: set[str] = set()
     for sp in mine_insts.values():
-        if isinstance(sp, dict) and sp.get("usage_scope") != "manual_only":
-            declared_classes.update(sp.get("classes") or [])
+        if isinstance(sp, dict) and dispatch.is_auto_eligible_scope(sp.get("usage_scope")):
+            declared_classes.update(dispatch.validated_instance_classes(pol, sp.get("classes"), driver=sp.get("driver")))
 
     cands: list[dict[str, Any]] = []
     seen_models: set[tuple[str, str]] = set()
@@ -1631,14 +1631,15 @@ def plan(
     proposed["candidates_explained"] = candidate["candidates_explained"]
 
     pins_raw = (mine or {}).get("pins") or {}
-    opt_in_declared = set((mine or {}).get("opt_in_classes") or [])
-    mine_insts = (mine or {}).get("instances") or {}
+    opt_in_declared = set(dispatch.validated_opt_in_classes(pol, (mine or {}).get("opt_in_classes")))
+    mine_insts = ((mine or {}).get("instances") if isinstance((mine or {}).get("instances"), dict) else {}) or {}
     declared_classes: set[str] = set()
     declared_auto_drivers: set[str] = set()
     for sp in mine_insts.values():
-        if isinstance(sp, dict) and sp.get("usage_scope") != "manual_only":
-            declared_classes.update(sp.get("classes") or [])
-            if sp.get("driver"):
+        if isinstance(sp, dict) and dispatch.is_auto_eligible_scope(sp.get("usage_scope")):
+            valid_sp_cls = dispatch.validated_instance_classes(pol, sp.get("classes"), driver=sp.get("driver"))
+            declared_classes.update(valid_sp_cls)
+            if sp.get("driver") and valid_sp_cls:
                 declared_auto_drivers.add(str(sp["driver"]))
     evidence_notes: list[dict[str, str]] = []
 
@@ -2828,15 +2829,31 @@ def recommend_routing(
         home=home, state=base, data=data_dir, mine=mine, pol=pol,
         environ=environ, now=now_dt, include_agy_cli=include_agy_cli, agy_runner=agy_runner,
     )
-    all_seen_norms: set[str] = set(known_norms)
+    exc_norms: set[str] = {
+        accounts.norm(str(x))
+        for x in ((mine or {}).get("exclude_models") or [])
+        if isinstance(x, str) and x.strip()
+    }
+    usable_inv_norms: set[str] = set()
+    denied_inv_norms: set[str] = set()
     for irec in ((inv.get("instances") or {}).values()):
-        if isinstance(irec, dict):
-            for m in (irec.get("models") or []):
-                mid_s = accounts.norm(str((m or {}).get("id") or ""))
-                if mid_s:
-                    all_seen_norms.add(mid_s)
+        if not isinstance(irec, dict) or not irec.get("primary_driver", True):
+            continue
+        if str(irec.get("driver") or "") not in accounts.PRIMARY_DRIVERS:
+            continue
+        for m in (irec.get("models") or []):
+            if not isinstance(m, dict):
+                continue
+            mid_s = accounts.norm(str(m.get("id") or ""))
+            if not mid_s or mid_s in exc_norms:
+                continue
+            if m.get("probe_status") == "denied":
+                denied_inv_norms.add(mid_s)
+                continue
+            usable_inv_norms.add(mid_s)
+    all_seen_norms: set[str] = set(known_norms) | usable_inv_norms
     for asc_m in _load_autoscan_unknowns(base):
-        if asc_m:
+        if asc_m and asc_m not in exc_norms and (asc_m in usable_inv_norms or asc_m not in denied_inv_norms):
             all_seen_norms.add(asc_m)
 
     excluded_legacy_map: dict[str, list[str]] = {}

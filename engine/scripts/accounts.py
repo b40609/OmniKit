@@ -397,11 +397,12 @@ def infer_t3_instance_classes(iid, driver, pol=None, *, home=None, environ=None,
 
 
 def _opt_in_models(pol, mine):
-    """回傳屬於選配類別（opt_in: true）且個人層未顯式宣告的模型集合（自動發現須排除）。"""
-    declared = set((mine or {}).get("opt_in_classes") or [])
-    for spec in ((mine or {}).get("instances") or {}).values():
-        if isinstance(spec, dict) and isinstance(spec.get("classes"), (list, tuple)):
-            declared.update(c for c in spec["classes"] if isinstance(c, str))
+    """回傳屬於選配類別（opt_in: true）且個人層未顯式宣告（亦無可自動派實例有效宣告）的模型集合（自動發現須排除）。"""
+    declared = set(dispatch.validated_opt_in_classes(pol, (mine or {}).get("opt_in_classes")))
+    insts = ((mine or {}).get("instances") if isinstance((mine or {}).get("instances"), dict) else {}) or {}
+    for spec in insts.values():
+        if isinstance(spec, dict) and dispatch.is_auto_eligible_scope(spec.get("usage_scope")):
+            declared.update(dispatch.validated_instance_classes(pol, spec.get("classes"), driver=spec.get("driver")))
     out = set()
     for cname, cfg in ((pol or {}).get("model_classes") or {}).items():
         if isinstance(cfg, dict) and cfg.get("opt_in") and cname not in declared:
@@ -477,16 +478,7 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
             raw_models = (proj or {}).get("models") or []
             norm_models = [_normalize_model_entry(m, driver=drv) for m in raw_models]
             mids = [m["id"] for m in norm_models]
-            drv_roles = role_models(pol, drv) if pol is not None and drv in PRIMARY_DRIVERS else None
             for m in norm_models:
-                st, why = model_status(m["id"], mids, mine, rates, drv_roles, driver=drv)
-                unopt, opt_parent = is_unopted_opt_in_model(pol, mine, m["id"])
-                if st == "keep" and (norm(m["id"]) in opt_in_hidden or unopt):
-                    st = "filtered"
-                    why = f"選配家族（繼承 {opt_parent} opt_in），個人層未宣告" if (unopt and opt_parent) else "選配類別（opt_in），個人層未宣告"
-                m["filter_status"] = st
-                if why:
-                    m["filter_why"] = why
                 cap_info = ((matrix.get(iid) or {}).get("models") or {}).get(m["id"])
                 if (iid, m["id"]) in passive or (isinstance(cap_info, dict) and cap_info.get("ok") is True):
                     m["probe_status"] = "verified"
@@ -496,6 +488,17 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
                         m["deny_reason"] = cap_info["deny_reason"]
                 else:
                     m["probe_status"] = "listed"
+            usable_mids = [m["id"] for m in norm_models if m.get("probe_status") != "denied"]
+            drv_roles = role_models(pol, drv) if pol is not None and drv in PRIMARY_DRIVERS else None
+            for m in norm_models:
+                st, why = model_status(m["id"], usable_mids, mine, rates, drv_roles, driver=drv)
+                unopt, opt_parent = is_unopted_opt_in_model(pol, mine, m["id"])
+                if st == "keep" and (norm(m["id"]) in opt_in_hidden or unopt):
+                    st = "filtered"
+                    why = f"選配家族（繼承 {opt_parent} opt_in），個人層未宣告" if (unopt and opt_parent) else "選配類別（opt_in），個人層未宣告"
+                m["filter_status"] = st
+                if why:
+                    m["filter_why"] = why
             is_primary = drv in PRIMARY_DRIVERS
             instances_out[iid] = {
                 "id": iid,
@@ -528,9 +531,20 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
                         continue
             norm_models = [_normalize_model_entry(m, driver="codex") for m in ((proj or {}).get("models") or [])]
             mids = [m["id"] for m in norm_models]
+            for m in norm_models:
+                cap_info = ((matrix.get(iid) or {}).get("models") or {}).get(m["id"])
+                if (iid, m["id"]) in passive or (isinstance(cap_info, dict) and cap_info.get("ok") is True):
+                    m["probe_status"] = "verified"
+                elif isinstance(cap_info, dict) and cap_info.get("status") in PROBE_STATUSES:
+                    m["probe_status"] = cap_info["status"]
+                    if cap_info.get("deny_reason"):
+                        m["deny_reason"] = cap_info["deny_reason"]
+                else:
+                    m["probe_status"] = "listed"
+            usable_mids = [m["id"] for m in norm_models if m.get("probe_status") != "denied"]
             drv_roles = role_models(pol, "codex") if pol is not None else None
             for m in norm_models:
-                st, why = model_status(m["id"], mids, mine, rates, drv_roles, driver="codex")
+                st, why = model_status(m["id"], usable_mids, mine, rates, drv_roles, driver="codex")
                 unopt, opt_parent = is_unopted_opt_in_model(pol, mine, m["id"])
                 if st == "keep" and (norm(m["id"]) in opt_in_hidden or unopt):
                     st = "filtered"
@@ -538,7 +552,6 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
                 m["filter_status"] = st
                 if why:
                     m["filter_why"] = why
-                m["probe_status"] = "verified" if (iid, m["id"]) in passive else "listed"
             instances_out[iid] = {
                 "id": iid,
                 "driver": "codex",
@@ -727,26 +740,51 @@ def _claude_dir_problem(iid, cdir, in_t3, home_path_checked, hpath, *, home: Pat
     return None
 
 
-def registry(t3, mine, terms, now=None):
+_DEFAULT_POL_CACHE: dict | None = None
+
+
+def _default_policy() -> dict:
+    global _DEFAULT_POL_CACHE
+    if _DEFAULT_POL_CACHE is None:
+        data_dir = Path(__file__).resolve().parents[2] / "data"
+        try:
+            _DEFAULT_POL_CACHE = dispatch.policy(data_dir)
+        except (OSError, ValueError):
+            _DEFAULT_POL_CACHE = {}
+    return _DEFAULT_POL_CACHE
+
+
+def registry(t3, mine, terms, now=None, pol=None):
     """T3 實例＋profile 登記 → 名冊。兩邊對不上的也列出來，附問題。"""
-    reg = ((mine or {}).get("instances") or {})
+    eff_pol = pol if isinstance(pol, dict) else _default_policy()
+    reg = ((mine or {}).get("instances") or {}) if isinstance((mine or {}).get("instances"), dict) else {}
     ids = list(t3 or {}) + [i for i in reg if i not in (t3 or {})]
     rows = []
     for iid in ids:
         live = (t3 or {}).get(iid)
-        spec = reg.get(iid) or {}
+        spec = reg.get(iid) if isinstance(reg.get(iid), dict) else {}
         driver = (live or {}).get("driver") or spec.get("driver")
         if driver not in ("antigravity", "claudeAgent", "codex"):
             continue  # T3 其他 driver（cursor、grok 等）OmniKit 目前不派
         auth, term = terms_row(terms, driver, spec.get("auth_mode") or (live or {}).get("auth_mode"))
-        raw_cls = spec.get("classes")
-        safe_cls = [c for c in raw_cls if isinstance(c, str)] if isinstance(raw_cls, (list, tuple)) else []
+        has_cls_key = "classes" in spec and spec.get("classes") is not None
+        raw_cls = spec.get("classes") if has_cls_key else None
+        safe_cls = dispatch.validated_instance_classes(eff_pol, raw_cls, driver=driver) if has_cls_key else []
+        invalid_nonempty_cls = bool(
+            has_cls_key
+            and not safe_cls
+            and (not isinstance(raw_cls, (list, tuple)) or len(raw_cls) > 0)
+        )
         raw_ack = spec.get("tos_ack")
         safe_ack = raw_ack.strip() if isinstance(raw_ack, str) and raw_ack.strip() else None
-        if "usage_scope" in spec and spec["usage_scope"] is not None:
+        if invalid_nonempty_cls:
+            scope = "manual_only"
+        elif "usage_scope" in spec and spec["usage_scope"] is not None:
             scope = spec["usage_scope"]
         else:
             scope = "auto_dispatch" if safe_cls else "manual_only"
+        if not dispatch.is_auto_eligible_scope(scope):
+            safe_cls = []
         live_has_hp = isinstance(live, dict) and "home_path" in live
         hpath = live.get("home_path") if live_has_hp and isinstance(live.get("home_path"), str) else None
         r = {"id": iid, "driver": driver, "label": (live or {}).get("label") or spec.get("account") or iid,
@@ -756,6 +794,8 @@ def registry(t3, mine, terms, now=None):
              "in_t3": (live is not None) if t3 is not None else None, "registered": iid in reg, "auth_mode": auth, "owner": spec.get("owner"),
              "usage_scope": scope, "classes": safe_cls, "tos_ack": safe_ack,
              "access_ends": spec.get("access_ends"), "terms": term, "problems": []}
+        if invalid_nonempty_cls:
+            r["problems"].append(f"classes 含無效或未知的模型類別，已降為 manual_only：{raw_cls!r}")
         end_dt = access_end(spec)
         if spec.get("access_ends") is not None and end_dt is None:
             r["problems"].append(f"access_ends 要是 ISO 8601 時刻（例如 2026-11-28T00:00:00+08:00）：{spec.get('access_ends')}")
@@ -835,6 +875,7 @@ def norm(model):
 _DATE_TAIL_RE = re.compile(r"-\d{8}$")
 _LINE_THEN_VER_RE = re.compile(r"^([a-z]+-[a-z][a-z0-9]*)-(\d+(?:[.-]\d+)*)$")
 _VER_THEN_LINE_RE = re.compile(r"^([a-z]+)-(\d+(?:[.-]\d+)*)-([a-z][a-z0-9-]*)$")
+_PREFIX_ONLY_VER_RE = re.compile(r"^([a-z]+)-(\d+(?:[.-]\d+)*)$")
 
 
 def _pad_ver(ver_str: str, width: int = 4) -> tuple[int, ...]:
@@ -844,7 +885,8 @@ def _pad_ver(ver_str: str, width: int = 4) -> tuple[int, ...]:
 
 def parse_model_series_version(model_id: str) -> tuple[str, tuple[int, ...]] | None:
     """解析模型代號之 `(系列鍵, 對齊版本元組)`（如 claude-opus-5 -> ('claude-opus', (5,0,0,0))，
-    gpt-6.2-astra / gpt-6-2-astra -> ('gpt-astra', (6,2,0,0))）；非標準版本結構（如 gpt-oss-120b）回 None。"""
+    gpt-6.2-astra / gpt-6-2-astra -> ('gpt-astra', (6,2,0,0))，無尾綴 gpt-6.2 / gpt-6.10 -> ('gpt', (6,2/10,0,0))）；
+    非標準版本結構（如 gpt-oss-120b）回 None。"""
     m = _DATE_TAIL_RE.sub("", norm(model_id))
     if not m:
         return None
@@ -854,6 +896,9 @@ def parse_model_series_version(model_id: str) -> tuple[str, tuple[int, ...]] | N
     m2 = _VER_THEN_LINE_RE.match(m)
     if m2:
         return f"{m2.group(1)}-{m2.group(3)}", _pad_ver(m2.group(2))
+    m3 = _PREFIX_ONLY_VER_RE.match(m)
+    if m3:
+        return m3.group(1), _pad_ver(m3.group(2))
     return None
 
 
@@ -956,7 +1001,7 @@ def model_status(model, available, mine, rates, role_models=None, driver=None):
             return "filtered", f"同帳號同額度桶（{bucket_name}）已有更強的 {better}，且這個供應商沒有角色使用"
     if not all_succ:
         if roles is not None and m not in roles:
-            ref_pool = roles | (have or set())
+            ref_pool = roles | ((have - exc) if have is not None else set())
             newer_vers = superseded_by_newer_version(m, ref_pool)
             if newer_vers:
                 alive_ver = None if have is None else [

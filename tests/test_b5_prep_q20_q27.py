@@ -833,3 +833,359 @@ def test_r1_b2_pure_cli_legacy_filtering_and_opt_in_family_inheritance(
     assert rec_opted["has_recommendations"] is True
     assert "選配家族：claude-fable" in rec_opted["diff_text"]
     assert rec_opted["apply_command"] is None
+
+
+# ---------- 9. R2-B1：無效／空白／未知／混合 classes 與不可雜湊 opt_in_classes 一致 fail-closed ----------
+
+def test_r2_b1_invalid_blank_unknown_mixed_classes_and_unhashable_opt_in_fail_closed(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    monkeypatch.setattr(homes, "HOME", fake_home)
+    pol = dispatch.policy(DATA_DIR)
+    terms = accounts.load_terms(DATA_DIR)
+
+    cdir_api = fake_home / ".claude-api"
+    cdir_api.mkdir(parents=True)
+    t3_ud = _write_t3_env(
+        fake_home,
+        {
+            "codex": {"driver": "codex", "enabled": True},
+            "cx_api": {"driver": "codex", "enabled": True, "config": {"env": {"OPENAI_API_KEY": "dummy"}}},
+            "claudeAgent": {"driver": "claudeAgent", "enabled": True},
+            "cl_api": {"driver": "claudeAgent", "enabled": True, "config": {"homePath": str(cdir_api), "env": {"ANTHROPIC_API_KEY": "dummy"}}},
+        },
+    )
+
+    live_prof = fake_state / "profiles" / "r2_live"
+    live_prof.mkdir(parents=True)
+    (live_prof / "AGENTS.md").write_text("# r2_live\n", encoding="utf-8")
+    (live_prof / "dispatch.md").write_text("```yaml\ninstances_source: t3_live\n```\n", encoding="utf-8")
+    monkeypatch.setattr(dispatch, "context", lambda **_kw: (DATA_DIR, fake_state, "r2_live", live_prof))
+
+    # 寫入合成已簽核路由含 auto:gpt-6.10-sol，驗證 auto:<slug> 同 driver 兜底絕不落到無效 classes 的 cx_api
+    plan = routing_compiler.import_v3(DATA_DIR, None, pol, None, write=False)
+    placement = {"class": "auto:gpt-6.10-sol", "model": "gpt-6.10-sol", "driver": "codex", "thinking": "high"}
+    plan["duties"] = {"builder": {"candidates": [placement]}}
+    plan["routes_by_level"]["medium"].insert(0, {**placement, "duty": "builder"})
+    cpath = routing_compiler.compiled_plan_path(fake_state)
+    cpath.parent.mkdir(parents=True, exist_ok=True)
+    cpath.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+
+    ov_f = fake_state / "dispatch" / "overrides.yaml"
+    for invalid_ov in (
+        'instance_overrides:\n  cx_api:\n    classes: [""]\n',
+        "instance_overrides:\n  cx_api:\n    classes: [not-a-class]\n",
+        "instance_overrides:\n  cx_api:\n    classes: [codex-sol, 5]\n",
+        "instance_overrides:\n  cx_api:\n    classes: [claude-opus]\n",
+    ):
+        ov_f.write_text(invalid_ov, encoding="utf-8")
+        eff_pol = dispatch.effective_policy(pol, fake_state)
+        mine_bad = dispatch.effective_personal(
+            live_prof, state=fake_state, data=DATA_DIR, pol=eff_pol, home=fake_home, environ=iso_env,
+        )
+        assert mine_bad is not None
+        assert mine_bad["instances"]["cx_api"]["usage_scope"] == "manual_only"
+        assert mine_bad["instances"]["cx_api"]["classes"] == []
+
+        rows_bad = accounts.by_id(accounts.registry(accounts.t3_instances(t3_ud), mine_bad, terms, pol=eff_pol))
+        assert rows_bad["cx_api"]["usage_scope"] == "manual_only"
+        assert rows_bad["cx_api"]["auto"][0] is False
+
+        assert "cx_api" not in dispatch.instances_for(eff_pol, mine_bad, "codex-sol", agent="codex")
+        assert "cx_api" not in dispatch.instances_for(eff_pol, mine_bad, "auto:gpt-6.10-sol", agent="codex")
+
+        rc_b = dispatch.main(["brief", "--task", "code-small", "--agent", "codex", "--project", "example", "--json"])
+        assert rc_b == 0
+        doc_b = json.loads(capsys.readouterr().out)
+        assert doc_b["primary"]["instance"] != "cx_api"
+
+        # 直接將含無效 classes 之手寫 mine 傳入 accounts.registry 亦須一致 fail-closed
+        raw_ov_doc, _ = dispatch.load_overrides_with_errors(live_prof, fake_state)
+        assert raw_ov_doc is not None
+        direct_mine = {"instances": {"cx_api": {"driver": "codex", **raw_ov_doc["instance_overrides"]["cx_api"]}}}
+        direct_rows = accounts.by_id(accounts.registry(accounts.t3_instances(t3_ud), direct_mine, terms, pol=eff_pol))
+        assert direct_rows["cx_api"]["usage_scope"] == "manual_only"
+        assert direct_rows["cx_api"]["auto"][0] is False
+
+        if "claude-opus" not in invalid_ov:
+            rc_chk = dispatch.main(["check"])
+            capsys.readouterr()
+            assert rc_chk == 1
+
+    # 正向控制：填寫合法 classes: [codex-sol] 時 cx_api 正常升為 auto_dispatch 並接手 auto:gpt-6.10-sol
+    ov_f.write_text("instance_overrides:\n  cx_api:\n    classes: [codex-sol]\n", encoding="utf-8")
+    eff_pol = dispatch.effective_policy(pol, fake_state)
+    mine_ok = dispatch.effective_personal(
+        live_prof, state=fake_state, data=DATA_DIR, pol=eff_pol, home=fake_home, environ=iso_env,
+    )
+    assert mine_ok is not None
+    rows_ok = accounts.by_id(accounts.registry(accounts.t3_instances(t3_ud), mine_ok, terms, pol=eff_pol))
+    assert rows_ok["cx_api"]["usage_scope"] == "auto_dispatch" and rows_ok["cx_api"]["auto"][0] is True
+    assert dispatch.main(["check"]) == 0
+    capsys.readouterr()
+    assert dispatch.instances_for(eff_pol, mine_ok, "auto:gpt-6.10-sol", agent="codex") == ["cx_api"]
+
+    # 不可雜湊 opt_in_classes / effort_trials / brief_trials：check 回 1、執行期與探索／推薦皆不拋 TypeError
+    ov_f.write_text(
+        "opt_in_classes:\n  - [claude-fable]\neffort_trials:\n  - [bad]\nbrief_trials:\n  - [bad]\n",
+        encoding="utf-8",
+    )
+    rc_unhash = dispatch.main(["check"])
+    out_unhash = capsys.readouterr().out
+    assert rc_unhash == 1 and "opt_in_classes" in out_unhash
+    mine_unhash = dispatch.effective_personal(
+        live_prof, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env,
+    )
+    assert dispatch.opted_in(pol, mine_unhash, "claude-fable") is False
+    inv_unhash = accounts.discover_env_models(home=fake_home, state=fake_state, data=DATA_DIR, mine=mine_unhash, pol=pol, environ=iso_env)
+    assert isinstance(inv_unhash.get("instances"), dict)
+    rec_unhash = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, mine_unhash, fetch=False, dry_run=True, home=fake_home, environ=iso_env,
+    )
+    assert rec_unhash["has_pending"] is False
+    cpath.unlink(missing_ok=True)
+
+
+# ---------- 10. R2-B2：manual_only 與跨帳號選配標記隔離（不擴散至個人層、recommend、native 或其他帳號） ----------
+
+def test_r2_b2_manual_only_and_cross_account_opt_in_isolation(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    monkeypatch.setattr(homes, "HOME", fake_home)
+    pol = dispatch.policy(DATA_DIR)
+    t0 = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+
+    cc_cat = fake_home / ".claude" / "cache" / "model-catalog"
+    cc_cat.mkdir(parents=True)
+    (cc_cat / "r2-cc.json").write_text(
+        json.dumps({"catalog": {"config": {"models": [{"id": m} for m in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2", "claude-fable-6")]}}}),
+        encoding="utf-8",
+    )
+    cx_dir = fake_home / ".codex"
+    cx_dir.mkdir(parents=True)
+    (cx_dir / "models_cache.json").write_text(
+        json.dumps({"models": [{"slug": "gpt-6.2-sol"}]}),
+        encoding="utf-8",
+    )
+
+    fable_sources = {
+        ax_key: {
+            "checked": "2026-12-09",
+            "axis": ax_name,
+            "entries": [
+                {"model": "claude-fable-6", "score": 99.9},
+                {"model": "claude-fable-5-2", "score": 96.0},
+                {"model": "claude-opus-5-5", "score": 94.0},
+                {"model": "gpt-6-2-sol", "score": 88.0},
+                {"model": "peer-tail", "score": 40.0},
+            ],
+        }
+        for ax_key, ax_name in (("aihot.news/coding", "coding"), ("aihot.news/reasoning", "reasoning"), ("aihot.news/overall", "review"))
+    }
+
+    prof_dir = fake_state / "profiles" / "r2_fable"
+    prof_dir.mkdir(parents=True)
+    (prof_dir / "AGENTS.md").write_text("# r2_fable\n", encoding="utf-8")
+    monkeypatch.setattr(dispatch, "context", lambda **_kw: (DATA_DIR, fake_state, "r2_fable", prof_dir))
+
+    # (a) 手動實例 cl_manual 掛著 claude-fable，自動實例 claudeAgent 僅掛 claude-opus（無 opt_in_classes）
+    (prof_dir / "dispatch.md").write_text(
+        "```yaml\n"
+        "instances:\n"
+        "  claudeAgent:\n"
+        "    driver: claudeAgent\n"
+        "    classes: [claude-opus]\n"
+        "    usage_scope: auto_dispatch\n"
+        "    tos_ack: example\n"
+        "  cl_manual:\n"
+        "    driver: claudeAgent\n"
+        "    classes: [claude-fable]\n"
+        "    usage_scope: manual_only\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    mine_manual = dispatch.effective_personal(prof_dir, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert dispatch.opted_in(pol, mine_manual, "claude-fable") is False
+    assert accounts.is_unopted_opt_in_model(pol, mine_manual, "claude-fable-6") == (True, "claude-fable")
+
+    rec_manual = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, mine_manual, fetcher=lambda: fable_sources, home=fake_home, environ=iso_env, now=t0,
+    )
+    assert "claude-fable-6" not in rec_manual["unknown_models"]
+    assert rec_manual["has_pending"] is False
+    assert any(x["model"] == "claude-fable-6" for x in rec_manual["excluded_opt_in_models"])
+
+    # 即使強制寫入含 auto:claude-fable-6 的已簽核計畫，也不得派給 native 或未授權 Fable 的 claudeAgent
+    forced = routing_compiler.import_v3(DATA_DIR, None, pol, None, now=t0, write=False)
+    pl_f6 = {"class": "auto:claude-fable-6", "model": "claude-fable-6", "driver": "claudeAgent", "thinking": "high"}
+    forced["duties"] = {"builder": {"candidates": [pl_f6]}}
+    forced["routes_by_level"]["medium"].insert(0, {**pl_f6, "duty": "builder"})
+    cpath = routing_compiler.compiled_plan_path(fake_state)
+    cpath.parent.mkdir(parents=True, exist_ok=True)
+    cpath.write_text(json.dumps(forced, ensure_ascii=False), encoding="utf-8")
+
+    ep_manual = dispatch.effective_policy(pol, fake_state)
+    assert dispatch.opted_in(ep_manual, mine_manual, "auto:claude-fable-6") is False
+    assert dispatch.instances_for(ep_manual, mine_manual, "auto:claude-fable-6", agent="claude") == []
+    assert dispatch.instances_for(ep_manual, mine_manual, "auto:claude-fable-6", agent="codex") == []
+    for ag in ("claude", "codex"):
+        assert dispatch.main(["brief", "--task", "code-small", "--agent", ag, "--project", "example", "--json"]) == 0
+        b_doc = json.loads(capsys.readouterr().out)
+        assert b_doc["primary"]["class"] != "auto:claude-fable-6"
+
+    # (b) 跨自動帳號隔離：主 claudeAgent 僅 [claude-opus]，副 cl_max 具 [claude-opus, claude-fable]（無全域 opt_in_classes）
+    alt_cdir = fake_home / ".claude-max"
+    alt_cdir.mkdir(parents=True)
+    mine_two_auto = {
+        "instances": {
+            "claudeAgent": {"driver": "claudeAgent", "classes": ["claude-opus"], "usage_scope": "auto_dispatch", "tos_ack": "example"},
+            "cl_max": {"driver": "claudeAgent", "config_dir": str(alt_cdir), "classes": ["claude-opus", "claude-fable"], "usage_scope": "auto_dispatch", "tos_ack": "example"},
+        }
+    }
+    assert dispatch.instances_for(ep_manual, mine_two_auto, "auto:claude-fable-6", agent="claude") == ["cl_max"]
+    assert dispatch.instances_for(ep_manual, mine_two_auto, "auto:claude-fable-6", agent="codex") == ["cl_max"]
+    cpath.unlink(missing_ok=True)
+
+    # (c) 正向控制：顯式宣告 opt_in_classes: [claude-fable] 時，recommend -> apply -> brief 全鏈路啟用
+    (prof_dir / "dispatch.md").write_text(
+        "```yaml\n"
+        "opt_in_classes: [claude-fable]\n"
+        "instances:\n"
+        "  claudeAgent:\n"
+        "    driver: claudeAgent\n"
+        "    classes: [claude-opus]\n"
+        "    usage_scope: auto_dispatch\n"
+        "    tos_ack: example\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    mine_explicit = dispatch.effective_personal(prof_dir, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    rec_explicit = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, mine_explicit, fetcher=lambda: fable_sources, home=fake_home, environ=iso_env, now=t0,
+    )
+    assert "claude-fable-6" in rec_explicit["unknown_models"]
+    assert rec_explicit["has_pending"] is True
+    routing_compiler.apply(fake_state, now=t0)
+    ep_explicit = dispatch.effective_policy(pol, fake_state)
+    assert dispatch.opted_in(ep_explicit, mine_explicit, "auto:claude-fable-6") is True
+    assert dispatch.instances_for(ep_explicit, mine_explicit, "auto:claude-fable-6", agent="claude") == ["native", "claudeAgent"]
+    assert dispatch.instances_for(ep_explicit, mine_explicit, "auto:claude-fable-6", agent="codex") == ["claudeAgent"]
+
+
+# ---------- 11. R2-B3：純 CLI 無尾綴數字版本過濾與遭拒（denied）後繼排除保護 ----------
+
+def test_r2_b3_pure_cli_unflavored_numeric_versions_and_denied_successor_isolation(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    monkeypatch.setattr(homes, "HOME", fake_home)
+    pol = dispatch.policy(DATA_DIR)
+    t0 = datetime(2026, 12, 9, 12, 30, tzinfo=UTC)
+
+    # (a) 無尾綴版本解析與比較（gpt-6.2 vs gpt-6.10，含日期後綴）
+    assert accounts.parse_model_series_version("gpt-6.2") == ("gpt", (6, 2, 0, 0))
+    assert accounts.parse_model_series_version("gpt-6.10") == ("gpt", (6, 10, 0, 0))
+    assert accounts.parse_model_series_version("gpt-6-2") == ("gpt", (6, 2, 0, 0))
+    assert accounts.parse_model_series_version("gpt-6-10") == ("gpt", (6, 10, 0, 0))
+    assert accounts.parse_model_series_version("gpt-6.2-20261201") == ("gpt", (6, 2, 0, 0))
+    assert accounts.parse_model_series_version("gpt-6.2-sol-20261201") == ("gpt-sol", (6, 2, 0, 0))
+    assert accounts.parse_model_series_version("gpt-oss-120b") is None
+
+    cc_cat = fake_home / ".claude" / "cache" / "model-catalog"
+    cc_cat.mkdir(parents=True)
+    (cc_cat / "ver-cc.json").write_text(
+        json.dumps({"catalog": {"config": {"models": [{"id": m} for m in ("claude-opus-5", "claude-opus-5-5", "claude-sonnet-5-4-20260101")]}}}),
+        encoding="utf-8",
+    )
+    cx_dir = fake_home / ".codex"
+    cx_dir.mkdir(parents=True)
+    (cx_dir / "models_cache.json").write_text(
+        json.dumps({"models": [{"slug": m} for m in ("gpt-6.2", "gpt-6.10", "gpt-6.2-sol", "gpt-6.10-sol", "gpt-6.2-sol-20261201", "gpt-6-sol")]}),
+        encoding="utf-8",
+    )
+
+    ver_sources = {
+        ax_key: {
+            "checked": "2026-12-09",
+            "axis": ax_name,
+            "entries": [
+                {"model": "gpt-6-10-sol", "score": 98.9},
+                {"model": "gpt-6-10", "score": 98.8},
+                {"model": "gpt-6-2", "score": 98.7},
+                {"model": "claude-opus-5-5", "score": 94.0},
+                {"model": "peer-tail", "score": 40.0},
+            ],
+        }
+        for ax_key, ax_name in (("aihot.news/coding", "coding"), ("aihot.news/reasoning", "reasoning"), ("aihot.news/overall", "review"))
+    }
+    rec_ver = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, None, fetcher=lambda: ver_sources, dry_run=True, home=fake_home, environ=iso_env, now=t0,
+    )
+    assert "gpt-6.2" not in rec_ver["unknown_models"], "無尾綴舊版 gpt-6.2 必須被 gpt-6.10 排除"
+    assert "gpt-6.2-sol-20261201" not in rec_ver["unknown_models"]
+    assert "claude-sonnet-5-4-20260101" not in rec_ver["unknown_models"]
+    assert "gpt-6.10" in rec_ver["unknown_models"]
+    assert "gpt-6.10-sol" in rec_ver["unknown_models"]
+    assert all("gpt-6.2:" not in str(a) for d in rec_ver["diffs"] for a in d.get("after", []))
+
+    # (b) 僅可用（非 denied）之後繼型號能觸發舊版排除
+    inv_base = {
+        "instances": {
+            "codex": {
+                "driver": "codex",
+                "primary_driver": True,
+                "models": [{"id": "gpt-6.10-sol", "probe_status": "listed", "filter_status": "keep"}],
+            }
+        }
+    }
+    r_base = routing_compiler.recommend_routing(DATA_DIR, fake_state, pol, None, inventory=inv_base, fetch=False, dry_run=True, now=t0)
+    assert r_base["unknown_models"] == ["gpt-6.10-sol"]
+
+    inv_denied = {
+        "instances": {
+            "codex": {
+                "driver": "codex",
+                "primary_driver": True,
+                "models": [
+                    {"id": "gpt-6.10-sol", "probe_status": "listed", "filter_status": "keep"},
+                    {"id": "gpt-6.11-sol", "probe_status": "denied", "filter_status": "keep"},
+                ],
+            }
+        }
+    }
+    r_denied = routing_compiler.recommend_routing(DATA_DIR, fake_state, pol, None, inventory=inv_denied, fetch=False, dry_run=True, now=t0)
+    assert r_denied["unknown_models"] == r_base["unknown_models"] == ["gpt-6.10-sol"]
+
+    # 同時驗證 capabilities.json 標為 denied 時，discover_env_models 亦不會拿 denied 的 gpt-6.11-sol 誤殺 gpt-6.10-sol
+    (cx_dir / "models_cache.json").write_text(
+        json.dumps({"models": [{"slug": "gpt-6.2-sol"}, {"slug": "gpt-6.10-sol"}, {"slug": "gpt-6.11-sol"}]}),
+        encoding="utf-8",
+    )
+    accounts.record(fake_state, [{"instance": "codex", "model": "gpt-6.11-sol", "ok": False, "note": "403 forbidden"}])
+    inv_disc = accounts.discover_env_models(home=fake_home, state=fake_state, data=DATA_DIR, pol=pol, environ=iso_env, now=t0)
+    by_mid = {m["id"]: m for m in inv_disc["instances"]["codex"]["models"]}
+    assert by_mid["gpt-6.11-sol"]["probe_status"] == "denied"
+    assert by_mid["gpt-6.10-sol"]["filter_status"] == "keep"
+
+    # 正向控制：當後繼 gpt-6.11-sol 為可用（listed）時，gpt-6.10-sol 才會被排除
+    inv_usable_succ = {
+        "instances": {
+            "codex": {
+                "driver": "codex",
+                "primary_driver": True,
+                "models": [
+                    {"id": "gpt-6.10-sol", "probe_status": "listed", "filter_status": "keep"},
+                    {"id": "gpt-6.11-sol", "probe_status": "listed", "filter_status": "keep"},
+                ],
+            }
+        }
+    }
+    r_usable_succ = routing_compiler.recommend_routing(DATA_DIR, fake_state, pol, None, inventory=inv_usable_succ, fetch=False, dry_run=True, now=t0)
+    assert r_usable_succ["unknown_models"] == ["gpt-6.11-sol"]
