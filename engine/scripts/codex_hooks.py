@@ -5,7 +5,8 @@
 """在 Codex 的 ~/.codex/config.toml 註冊 OmniKit 的 hook：Stop 的開新對話提醒（session_nudge.py）、
 說做不到查證（claim_check.py）、完工宣稱檢查（done_check.py）與跨對話記憶增量索引（mem_hook.py），
 SessionStart 的 T3 MCP 斷線防護（t3_watch.py，順帶注入記憶開場），PreCompact 的防壓縮失真錨點（anti_rot.py）
-與記憶壓縮前保底（mem_compact_hook.py）。
+與記憶壓縮前保底（mem_compact_hook.py），以及 PreToolUse 的確定性護欄（harness_hooks.py，matcher 只收 Bash 與
+apply_patch：Q18 兩級護欄，Codex 的 PreToolUse 只認 deny，ask 會被判失敗並照樣執行，所以第二級在 Codex 一律 deny）。
 每支各寫成一段 [[hooks.<事件>]]，可以分開加、分開拿掉。
 
 寫進 config.toml 而不是 hooks.json：同一層兩種都有時 Codex 每次啟動都會警告，
@@ -39,6 +40,7 @@ from claude_allow import (
     ANTIROT,
     CLAIM,
     DONE,
+    HARNESS,
     HOOK_NAMES,
     MEM,
     MEMC,
@@ -53,9 +55,12 @@ from claude_allow import (
 )
 from fsretry import flaky, retry  # 防毒短暫鎖住檔案時等一下再試（FR-34）
 
-SCRIPTS = (NUDGE, CLAIM, T3W, DONE, ANTIROT, MEM, MEMC)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
-EVENTS = {NUDGE: "Stop", CLAIM: "Stop", T3W: "SessionStart", DONE: "Stop", ANTIROT: "PreCompact", MEM: "Stop", MEMC: "PreCompact"}
-TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15, ANTIROT: 10, MEM: 10, MEMC: 10}
+SCRIPTS = (NUDGE, CLAIM, T3W, DONE, ANTIROT, MEM, MEMC, HARNESS)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
+EVENTS = {NUDGE: "Stop", CLAIM: "Stop", T3W: "SessionStart", DONE: "Stop", ANTIROT: "PreCompact", MEM: "Stop", MEMC: "PreCompact",
+          HARNESS: "PreToolUse"}
+TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15, ANTIROT: 10, MEM: 10, MEMC: 10, HARNESS: 10}
+# Codex 的 matcher 是對 tool_name 的 regex：Bash 涵蓋 shell 與 unified exec（exec_command），apply_patch 是改檔／刪檔
+MATCHERS = {HARNESS: "^(?:Bash|apply_patch)$"}
 MARKS = {script: f"# OmniKit：{HOOK_NAMES[script]}（install.ps1 加入、uninstall.ps1 移除）" for script in SCRIPTS}
 MARK = MARKS[NUDGE]
 
@@ -166,9 +171,13 @@ def add(text: str, command: str, script: str = NUDGE) -> str | None:
                 if is_ours(h, script):
                     h["command"] = command
         return checked(command_line(script).sub(lambda _: f"command = {toml_str(command)}", text), expected)
-    expected.setdefault("hooks", {}).setdefault(event, []).append(
-        {"hooks": [{"type": "command", "command": command, "timeout": timeout}]})
-    block = (f'{MARKS[script]}\n[[hooks.{event}]]\n\n[[hooks.{event}.hooks]]\ntype = "command"\n'
+    group: dict = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+    matcher_line = ""
+    if script in MATCHERS:
+        group = {"matcher": MATCHERS[script], **group}
+        matcher_line = f"matcher = {toml_str(MATCHERS[script])}\n"
+    expected.setdefault("hooks", {}).setdefault(event, []).append(group)
+    block = (f'{MARKS[script]}\n[[hooks.{event}]]\n{matcher_line}\n[[hooks.{event}.hooks]]\ntype = "command"\n'
              f'command = {toml_str(command)}\ntimeout = {timeout}\n')
     return checked((text.rstrip("\n") + "\n\n" if text.strip() else "") + block, expected)
 
@@ -190,7 +199,15 @@ def remove(text: str, script: str = NUDGE) -> str | None:
     while end - 1 > cmd and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
         end -= 1  # 後面的空行與下一個表上方的註解留給下一個表
     # 候選：連同最近的 [[hooks.Stop]] 標頭（與上方的 OmniKit 註解）一起拿掉；或只拿掉 hooks 表
-    drops = [set(range(start, end)) | {g} | ({g - 1} if g and lines[g - 1] == MARKS[script] else set())
+    # group 標頭到下一個表頭之間的鍵（matcher 等）是這個 group 自己的，一起拿掉；Codex 信任時寫的 [hooks.state."…"]
+    # 就算插在 matcher 與 [[hooks.PreToolUse.hooks]] 中間也不受影響（R1 D6）
+    def own_keys(g: int) -> set[int]:
+        nxt = next((i for i in range(g + 1, len(lines)) if HEADER.match(lines[i])), len(lines))
+        while nxt - 1 > g and (not lines[nxt - 1].strip() or lines[nxt - 1].lstrip().startswith("#")):
+            nxt -= 1  # 下一個表上方的空行與註解留給它
+        return set(range(g + 1, nxt))
+
+    drops = [set(range(start, end)) | {g} | ({g - 1} if g and lines[g - 1] == MARKS[script] else set()) | own_keys(g)
              for g in range(start - 1, -1, -1) if group.match(lines[g])]
     drops.append(set(range(start, end)))
     for drop in drops:
@@ -283,6 +300,23 @@ def selftest() -> int:
     assert remove(seven, MEMC) == six and remove(six, MEM) == five
     assert [h["command"] for g in event_groups(tomllib.loads(remove(seven, MEM)), "PreCompact") for h in g["hooks"]] == [antirot, memc_cmd]
     assert MEM not in MEMC and MEMC not in MEM and set(SCRIPTS) == set(EVENTS) == set(TIMEOUTS)
+    # PreToolUse 的確定性護欄（Q18）：獨立 [[hooks.PreToolUse]]、matcher 只收 Bash 與 apply_patch、timeout 10，分開加與移除
+    harness = cmd.replace(NUDGE, HARNESS)
+    guarded = add(five, harness, HARNESS)
+    pre = event_groups(tomllib.loads(guarded), "PreToolUse")
+    assert "[[hooks.PreToolUse]]" in guarded and MARKS[HARNESS] in guarded and add(guarded, harness, HARNESS) is None
+    assert [g.get("matcher") for g in pre] == ["^(?:Bash|apply_patch)$"]
+    assert [h["timeout"] for g in pre for h in g["hooks"]] == [10]
+    assert remove(guarded, HARNESS) == five and remove(add(base, harness, HARNESS), HARNESS) == base
+    assert remove(add(seven, harness, HARNESS), HARNESS) == seven and remove(add(seven, harness, HARNESS), MEMC) == add(six, harness, HARNESS)
+    # 信任紀錄插在 matcher 與 [[hooks.PreToolUse.hooks]] 中間：matcher 是 group 自己的鍵，跟著拿掉，信任紀錄留著（R1 D6）
+    matcher_line = f"matcher = {toml_str(MATCHERS[HARNESS])}\n"
+    wedged = add(base, harness, HARNESS).replace(matcher_line, matcher_line + "\n" + trust)
+    assert tomllib.loads(remove(wedged, HARNESS)) == tomllib.loads(base + "\n" + trust)
+    # 使用者自己的 PreToolUse group（帶自己的 matcher）留著：只拿掉我們的
+    theirs = '\n[[hooks.PreToolUse]]\nmatcher = "^Bash$"\n\n[[hooks.PreToolUse.hooks]]\ntype = "command"\ncommand = "their-guard"\n'
+    mixed = add(base + theirs, harness, HARNESS)
+    assert len(event_groups(tomllib.loads(mixed), "PreToolUse")) == 2 and remove(mixed, HARNESS) == base + theirs
     # 防毒短暫鎖住 config.toml（FR-34）：等一下再試，寫進去的內容與換行照原本的
     with tempfile.TemporaryDirectory() as tmp:
         config = Path(tmp) / "config.toml"
@@ -308,7 +342,7 @@ def main() -> int:
     try:
         return apply(args)
     except (ValueError, tomllib.TOMLDecodeError) as e:
-        print(f"沒有改動 {args.config}：{e}。請手動處理 [[hooks.Stop]]、[[hooks.SessionStart]] 裡的 {'、'.join(SCRIPTS)}。", file=sys.stderr)
+        print(f"沒有改動 {args.config}：{e}。請手動處理 [[hooks.Stop]]、[[hooks.SessionStart]]、[[hooks.PreCompact]]、[[hooks.PreToolUse]] 裡的 {'、'.join(SCRIPTS)}。", file=sys.stderr)
         return 1
 
 

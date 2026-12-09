@@ -180,7 +180,7 @@ if ($record['claude_deny']) { $plan += "從 ~/.claude/settings.json 拿掉安全
 if ($record['claude_hooks']) { $plan += '從 ~/.claude/settings.json 拿掉 OmniKit 的 hook（開新對話提醒、說做不到查證、設定目錄檢查）' }
 if ($record['claude_statusline']) { $plan += '從 ~/.claude/settings.json 還原或移除 OmniKit 的狀態列設定（statusLine）' }
 if ($record['claude_extra']) { $plan += "其他 Claude 設定目錄的 settings.json 也拿掉 OmniKit 加的權限規則、hook 與狀態列：$(@($record['claude_extra'][0].PSObject.Properties.Name) -join '、')" }
-if ($record['codex_hooks']) { $plan += '從 ~/.codex/config.toml 拿掉 OmniKit 的 hook（開新對話提醒、說做不到查證、T3 MCP 斷線防護）' }
+if ($record['codex_hooks']) { $plan += '從 ~/.codex/config.toml 拿掉 OmniKit 的 hook（開新對話提醒、說做不到查證、T3 MCP 斷線防護、完工宣稱檢查、防壓縮失真錨點、確定性護欄）' }
 if ($hooksOn) { $plan += '這個 repo 不再使用 .githooks' }
 if (-not $KeepTools) {
   if ($npmPackages) { $plan += "移除 npm 全域套件：$($npmPackages -join ', ')" }
