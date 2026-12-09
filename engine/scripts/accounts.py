@@ -291,11 +291,11 @@ def parse_agy_models_output(raw_text: str) -> list[dict]:
     order: list[str] = []
     for line in str(raw_text or "").splitlines():
         s = line.strip()
-        if not s or s.lower().startswith(("fetching available models", "usage:", "flags:")):
+        if not s or s.lower().startswith(("fetching available models", "available models", "usage:", "flags:")):
             continue
-        parts = s.split("\t", 1) if "\t" in s else s.split(None, 1)
+        parts = re.split(r"\t+|\s{2,}", s, maxsplit=1)
         raw_id = parts[0].strip()
-        if not re.fullmatch(r"[A-Za-z0-9._-]+", raw_id):
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9._-]*-[A-Za-z0-9._-]+", raw_id):
             continue
         raw_label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else raw_id
         m_lv = AGY_CLI_LEVEL_SUFFIX.search(raw_id)
@@ -400,8 +400,8 @@ def _opt_in_models(pol, mine):
     """回傳屬於選配類別（opt_in: true）且個人層未顯式宣告的模型集合（自動發現須排除）。"""
     declared = set((mine or {}).get("opt_in_classes") or [])
     for spec in ((mine or {}).get("instances") or {}).values():
-        if isinstance(spec, dict):
-            declared.update(spec.get("classes") or [])
+        if isinstance(spec, dict) and isinstance(spec.get("classes"), (list, tuple)):
+            declared.update(c for c in spec["classes"] if isinstance(c, str))
     out = set()
     for cname, cfg in ((pol or {}).get("model_classes") or {}).items():
         if isinstance(cfg, dict) and cfg.get("opt_in") and cname not in declared:
@@ -409,6 +409,16 @@ def _opt_in_models(pol, mine):
             if isinstance(m, str) and m.strip():
                 out.add(norm(m))
     return out
+
+
+def is_unopted_opt_in_model(pol, mine, model_id: str) -> tuple[bool, str | None]:
+    """判斷模型是否屬於政策 opt_in 家族（含同家族後繼如 claude-fable-6）且個人層尚未宣告啟用。"""
+    parent = dispatch.opt_in_parent_class(pol, model_id)
+    if not parent:
+        return False, None
+    if dispatch.opted_in(pol, mine, parent) or dispatch.opted_in(pol, mine, f"auto:{norm(model_id)}"):
+        return False, parent
+    return True, parent
 
 
 def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None, pol=None, rates=None,
@@ -470,8 +480,10 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
             drv_roles = role_models(pol, drv) if pol is not None and drv in PRIMARY_DRIVERS else None
             for m in norm_models:
                 st, why = model_status(m["id"], mids, mine, rates, drv_roles, driver=drv)
-                if st == "keep" and norm(m["id"]) in opt_in_hidden:
-                    st, why = "filtered", "選配類別（opt_in），個人層未宣告"
+                unopt, opt_parent = is_unopted_opt_in_model(pol, mine, m["id"])
+                if st == "keep" and (norm(m["id"]) in opt_in_hidden or unopt):
+                    st = "filtered"
+                    why = f"選配家族（繼承 {opt_parent} opt_in），個人層未宣告" if (unopt and opt_parent) else "選配類別（opt_in），個人層未宣告"
                 m["filter_status"] = st
                 if why:
                     m["filter_why"] = why
@@ -519,8 +531,10 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
             drv_roles = role_models(pol, "codex") if pol is not None else None
             for m in norm_models:
                 st, why = model_status(m["id"], mids, mine, rates, drv_roles, driver="codex")
-                if st == "keep" and norm(m["id"]) in opt_in_hidden:
-                    st, why = "filtered", "選配類別（opt_in），個人層未宣告"
+                unopt, opt_parent = is_unopted_opt_in_model(pol, mine, m["id"])
+                if st == "keep" and (norm(m["id"]) in opt_in_hidden or unopt):
+                    st = "filtered"
+                    why = f"選配家族（繼承 {opt_parent} opt_in），個人層未宣告" if (unopt and opt_parent) else "選配類別（opt_in），個人層未宣告"
                 m["filter_status"] = st
                 if why:
                     m["filter_why"] = why
@@ -554,8 +568,10 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
                              "default": default_by_model.get(norm(mid), "high")}]
                     nm = _normalize_model_entry({"id": mid, "label": mid, "options": opts}, driver="claudeAgent")
                     st, why = model_status(mid, cat_ids, mine, rates, drv_roles, driver="claudeAgent")
-                    if st == "keep" and norm(mid) in opt_in_hidden:
-                        st, why = "filtered", "選配類別（opt_in），個人層未宣告"
+                    unopt, opt_parent = is_unopted_opt_in_model(pol, mine, mid)
+                    if st == "keep" and (norm(mid) in opt_in_hidden or unopt):
+                        st = "filtered"
+                        why = f"選配家族（繼承 {opt_parent} opt_in），個人層未宣告" if (unopt and opt_parent) else "選配類別（opt_in），個人層未宣告"
                     nm["filter_status"] = st
                     if why:
                         nm["filter_why"] = why
@@ -601,8 +617,10 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
                 drv_roles = role_models(pol, "antigravity") if pol is not None else None
                 for m in norm_models:
                     st, why = model_status(m["id"], mids, mine, rates, drv_roles, driver="antigravity")
-                    if st == "keep" and norm(m["id"]) in opt_in_hidden:
-                        st, why = "filtered", "選配類別（opt_in），個人層未宣告"
+                    unopt, opt_parent = is_unopted_opt_in_model(pol, mine, m["id"])
+                    if st == "keep" and (norm(m["id"]) in opt_in_hidden or unopt):
+                        st = "filtered"
+                        why = f"選配家族（繼承 {opt_parent} opt_in），個人層未宣告" if (unopt and opt_parent) else "選配類別（opt_in），個人層未宣告"
                     m["filter_status"] = st
                     if why:
                         m["filter_why"] = why
@@ -721,10 +739,14 @@ def registry(t3, mine, terms, now=None):
         if driver not in ("antigravity", "claudeAgent", "codex"):
             continue  # T3 其他 driver（cursor、grok 等）OmniKit 目前不派
         auth, term = terms_row(terms, driver, spec.get("auth_mode") or (live or {}).get("auth_mode"))
+        raw_cls = spec.get("classes")
+        safe_cls = [c for c in raw_cls if isinstance(c, str)] if isinstance(raw_cls, (list, tuple)) else []
+        raw_ack = spec.get("tos_ack")
+        safe_ack = raw_ack.strip() if isinstance(raw_ack, str) and raw_ack.strip() else None
         if "usage_scope" in spec and spec["usage_scope"] is not None:
             scope = spec["usage_scope"]
         else:
-            scope = "auto_dispatch" if spec.get("classes") else "manual_only"
+            scope = "auto_dispatch" if safe_cls else "manual_only"
         live_has_hp = isinstance(live, dict) and "home_path" in live
         hpath = live.get("home_path") if live_has_hp and isinstance(live.get("home_path"), str) else None
         r = {"id": iid, "driver": driver, "label": (live or {}).get("label") or spec.get("account") or iid,
@@ -732,7 +754,7 @@ def registry(t3, mine, terms, now=None):
              "home_path": hpath, "home_path_checked": live_has_hp,
              "enabled": (live or {}).get("enabled", True) if live else None,
              "in_t3": (live is not None) if t3 is not None else None, "registered": iid in reg, "auth_mode": auth, "owner": spec.get("owner"),
-             "usage_scope": scope, "classes": list(spec.get("classes") or []), "tos_ack": spec.get("tos_ack"),
+             "usage_scope": scope, "classes": safe_cls, "tos_ack": safe_ack,
              "access_ends": spec.get("access_ends"), "terms": term, "problems": []}
         end_dt = access_end(spec)
         if spec.get("access_ends") is not None and end_dt is None:
@@ -792,9 +814,11 @@ def can_auto(row, what="auto_dispatch", now=None):
     perm = row["terms"].get(what, "needs_ack")
     if perm == "forbidden":
         return False, f"規約不允許（{row['driver']} {row['auth_mode']}：{what} forbidden）"
-    if perm == "needs_ack" and not row["tos_ack"]:
+    raw_ack = row.get("tos_ack")
+    ack_ok = isinstance(raw_ack, str) and bool(raw_ack.strip())
+    if perm == "needs_ack" and not ack_ok:
         return False, f"規約要知情同意，profile 沒填 tos_ack（{row['driver']} {row['auth_mode']}，verdict {row['terms'].get('verdict')}）"
-    note = f"；已知情同意（{row['tos_ack']}）" if perm == "needs_ack" else ""
+    note = f"；已知情同意（{raw_ack.strip()}）" if perm == "needs_ack" else ""
     return True, f"{row['usage_scope']}，規約 {row['terms'].get('verdict')}{note}"
 
 
@@ -806,6 +830,49 @@ def by_id(rows):
 
 def norm(model):
     return LEVEL_SUFFIX.sub("", (model or "").lower())
+
+
+_DATE_TAIL_RE = re.compile(r"-\d{8}$")
+_LINE_THEN_VER_RE = re.compile(r"^([a-z]+-[a-z][a-z0-9]*)-(\d+(?:[.-]\d+)*)$")
+_VER_THEN_LINE_RE = re.compile(r"^([a-z]+)-(\d+(?:[.-]\d+)*)-([a-z][a-z0-9-]*)$")
+
+
+def _pad_ver(ver_str: str, width: int = 4) -> tuple[int, ...]:
+    nums = [int(p) for p in re.split(r"[.-]", ver_str) if p.isdigit()]
+    return tuple((nums + [0] * width)[:width])
+
+
+def parse_model_series_version(model_id: str) -> tuple[str, tuple[int, ...]] | None:
+    """解析模型代號之 `(系列鍵, 對齊版本元組)`（如 claude-opus-5 -> ('claude-opus', (5,0,0,0))，
+    gpt-6.2-astra / gpt-6-2-astra -> ('gpt-astra', (6,2,0,0))）；非標準版本結構（如 gpt-oss-120b）回 None。"""
+    m = _DATE_TAIL_RE.sub("", norm(model_id))
+    if not m:
+        return None
+    m1 = _LINE_THEN_VER_RE.match(m)
+    if m1:
+        return m1.group(1), _pad_ver(m1.group(2))
+    m2 = _VER_THEN_LINE_RE.match(m)
+    if m2:
+        return f"{m2.group(1)}-{m2.group(3)}", _pad_ver(m2.group(2))
+    return None
+
+
+def superseded_by_newer_version(model_id: str, reference_models) -> list[str]:
+    """在無 T3 單價表（純 CLI）時，檢查 reference_models 內是否已有同系列且版本號嚴格更高的模型。"""
+    parsed = parse_model_series_version(model_id)
+    if not parsed:
+        return []
+    series, ver = parsed
+    cur_norm = norm(model_id)
+    newer: set[str] = set()
+    for ref in reference_models or ():
+        rn = norm(ref)
+        if not rn or rn == cur_norm:
+            continue
+        rp = parse_model_series_version(rn)
+        if rp and rp[0] == series and rp[1] > ver:
+            newer.add(rn)
+    return sorted(newer)
 
 
 FIRST_PARTY = ("", "gemini", "vertex_ai", "anthropic", "openai")  # 原廠自己的條目；其他是轉售平台（Azure、Copilot 等）
@@ -888,6 +955,15 @@ def model_status(model, available, mine, rates, role_models=None, driver=None):
         if have is None or better in have:
             return "filtered", f"同帳號同額度桶（{bucket_name}）已有更強的 {better}，且這個供應商沒有角色使用"
     if not all_succ:
+        if roles is not None and m not in roles:
+            ref_pool = roles | (have or set())
+            newer_vers = superseded_by_newer_version(m, ref_pool)
+            if newer_vers:
+                alive_ver = None if have is None else [
+                    a for a in have if a != m and a not in exc and not superseded_by_newer_version(a, ref_pool)
+                ]
+                if alive_ver is None or alive_ver:
+                    return "filtered", f"同系列已有更新版 {'、'.join(newer_vers)}，舊型號自動跳過"
         return "keep", ""
     if roles is not None:
         took = sorted(s for s in active_succ & roles if have is None or s in have)
@@ -1011,8 +1087,10 @@ def probe_plan(catalog, rows, mine, rates, only=None, roles=None, pol=None, *,
             if st == "filtered":
                 skipped.append({"model": mid, "why": why})
                 continue
-            if norm(mid) in opt_in_hidden:
-                skipped.append({"model": mid, "why": "選配類別（opt_in），個人層未宣告"})
+            unopt_p, opt_p = is_unopted_opt_in_model(pol, mine, mid)
+            if norm(mid) in opt_in_hidden or unopt_p:
+                why_opt = f"選配家族（繼承 {opt_p} opt_in），個人層未宣告" if (unopt_p and opt_p) else "選配類別（opt_in），個人層未宣告"
+                skipped.append({"model": mid, "why": why_opt})
                 continue
             if state is not None:
                 cinfo = inst_cap.get(mid) if isinstance(inst_cap.get(mid), dict) else {}

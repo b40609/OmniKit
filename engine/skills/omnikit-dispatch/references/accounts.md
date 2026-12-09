@@ -12,18 +12,19 @@ uv run scripts/run.py show
 
 ## 帳號清單直讀 T3 即時實例與單帳號零設定（Q20）
 
-- **單一帳號零設定**：沒有個人 `<profile>/dispatch.md` 時，純終端機（Claude Code／Codex／Antigravity CLI）或 T3 單一帳號使用者直接開箱可用（同供應商走 `native` 子代理，Codex OAuth 啟用實例自動就緒），無需手寫帳號表；擁有 2 個以上帳號才建議設定完整分派。
-- **直讀 T3 即時啟用實例＋輕量例外覆寫**：不寫完整 `dispatch.md` 時，分派與帳號池直接讀 T3 `settings.json` 目前啟用（`enabled != false`）的實例，並從 `~/.t3/caches/<實例>.json` 白名單模型清單自動推導可用 `classes`。需要標註本人持有、`tos_ack`、訂閱到期日（`access_ends`）或保留手動（`usage_scope: manual_only`）時，只需在本機 `~/.omnikit/dispatch/overrides.yaml`（或 `<profile>/dispatch-overrides.yaml`）寫例外欄位：
+- **單一帳號零設定**：沒有個人 `<profile>/dispatch.md` 時，純終端機（Claude Code／Codex／Antigravity CLI）或 T3 單一帳號使用者直接開箱可用（三家同供應商皆直接走 `native` 原生子代理；T3 內未經顯式同意之訂閱與 API key 實例預設皆維持 `manual_only`，不會未經同意自動外派或動用按量計費），無需手寫帳號表；擁有 2 個以上帳號才建議設定完整分派。
+- **直讀 T3 即時啟用實例＋輕量例外覆寫**：沒有手寫 `<profile>/dispatch.md`（或顯式寫 `instances_source: t3_live`）時，分派與帳號池直接讀 T3 `settings.json` 目前啟用（`enabled != false`）的實例，並在取得使用者顯式派工同意後從 `~/.t3/caches/<實例>.json` 白名單模型清單自動推導可用 `classes`。訂閱實例需填 `default_tos_ack`（Antigravity 另須 `owner: self`），API key 按量計費實例需顯式設 `default_auto_api_key: true`（或逐實例設 `usage_scope: auto_dispatch`／`auto_api_key: true`），只需在本機 `~/.omnikit/dispatch/overrides.yaml`（或 `<profile>/dispatch-overrides.yaml`）寫例外欄位：
   ```yaml
   default_owner: self
   default_tos_ack: "2026-12-09 已閱讀三家條款並同意自動分派"
+  default_auto_api_key: false  # API key 按量計費實例預設維持 manual_only，顯式設 true 才納入自動派工
   instance_overrides:
     cl_temp:
       access_ends: "2026-12-10T23:59:00+08:00"  # 到期前 48h 自動優先消耗，到期後自動拒用
     cl_backup:
       usage_scope: manual_only
   ```
-- **向下相容**：既有已手寫完整 `instances` 的 `<profile>/dispatch.md` 原樣保留行為，不會把未列 `classes` 的手動備用帳號自動升級為自動派工。
+- **向下相容**：任何既有手寫 `<profile>/dispatch.md`（包含手寫完整 `instances`、僅寫偏好無 `instances` 鍵、或 `instances: {}`）預設一律維持手寫模式（僅於顯式加入 `instances_source: t3_live` 時才切換 T3 直讀），不會把未登記或未列 `classes` 的手動／API key 備用帳號自動升級為自動派工。
 
 ## 帳號與模型：哪些能自動派、哪些被過濾（帳號池第一、二階段）
 

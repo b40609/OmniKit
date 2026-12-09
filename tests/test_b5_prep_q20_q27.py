@@ -138,8 +138,9 @@ def test_q20_single_account_zero_config_pure_cli_and_single_t3(
         assert out_doc["primary"]["driver"] == expected_driver
         assert out_doc["text_bytes"] <= 1500
 
-    # (b) T3 僅啟用單一帳號（cx_main）：未填 tos_ack 時訂閱預設守規約 manual_only（同家單帳號仍走 native 零設定可用）；
-    #     若登入方式為規約 allowed（如 api-key），零設定直接為 auto_dispatch；且單帳號下 pool_setup 建議 zero_config
+    # (b) T3 僅啟用單一帳號（cx_main／cx_api）：未顯式同意時訂閱與 API key 實例預設皆維持 manual_only（B1 計費同意邊界）；
+    #     同家單帳號仍走 native 零設定可用；顯式開啟 default_auto_api_key: true 後 API key 實例才升為 auto_dispatch；
+    #     且單帳號下 pool_setup 建議 zero_config
     _write_t3_env(
         fake_home,
         {"cx_main": {"driver": "codex", "enabled": True, "label": "Codex Primary"}},
@@ -161,14 +162,22 @@ def test_q20_single_account_zero_config_pure_cli_and_single_t3(
         {"cx_api": {"driver": "codex", "enabled": True, "config": {"authMethod": "api-key"}}},
         {"cx_api": ["gpt-6.2-astra", "gpt-6.2-sol"]},
     )
-    mine_api = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
-    assert mine_api["instances"]["cx_api"]["usage_scope"] == "auto_dispatch"
-    assert "codex-sol" in mine_api["instances"]["cx_api"]["classes"]
+    mine_api_unconsented = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert mine_api_unconsented["instances"]["cx_api"]["usage_scope"] == "manual_only", "未經顯式同意之 API key 實例預設必須維持 manual_only"
+    assert mine_api_unconsented["instances"]["cx_api"]["classes"] == []
 
     disc_single = pool_setup.discover_pool(home=fake_home, state=fake_state, data=DATA_DIR, environ=iso_env)
     rec_single = pool_setup.recommend(disc_single)
     assert rec_single["dispatch_mode"]["recommended"] == "zero_config"
     assert rec_single["weekly_benchmark_refresh"]["recommended"] is False
+
+    # 顯式在 overrides.yaml 同意 default_auto_api_key: true 後，API key 實例才升為 auto_dispatch
+    ov_api = fake_state / "dispatch" / "overrides.yaml"
+    ov_api.parent.mkdir(parents=True, exist_ok=True)
+    ov_api.write_text("default_auto_api_key: true\n", encoding="utf-8")
+    mine_api = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert mine_api["instances"]["cx_api"]["usage_scope"] == "auto_dispatch"
+    assert "codex-sol" in mine_api["instances"]["cx_api"]["classes"]
 
 
 # ---------- 2. Q20：T3 即時啟用實例直讀＋到期日標註＋例外覆寫 ----------
@@ -636,3 +645,191 @@ def test_q27_aihot_gzip_etag_and_on_demand_recommend_apply_loop(
     assert brief_after["primary"]["class"] == "auto:gpt-6.5-nova"
     assert brief_after["primary"]["instance"] == "cx_main"
     assert brief_after["text_bytes"] <= 1500
+
+
+# ---------- 7. R1 B1：僅寫偏好或 instances: {} 之手寫 dispatch.md 不切 T3 直讀，且壞覆寫 fail-closed ----------
+
+def test_r1_b1_pref_only_or_empty_instances_dispatch_md_and_malformed_overrides(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    pol = dispatch.policy(DATA_DIR)
+    terms = accounts.load_terms(DATA_DIR)
+
+    cdir_api = fake_home / ".claude-api"
+    cdir_api.mkdir(parents=True)
+    _write_t3_env(
+        fake_home,
+        {
+            "claudeAgent": {"driver": "claudeAgent", "enabled": True},
+            "cl_api": {"driver": "claudeAgent", "enabled": True, "config": {"homePath": str(cdir_api), "env": {"ANTHROPIC_API_KEY": "dummy"}}},
+            "cx_api": {"driver": "codex", "enabled": True, "config": {"env": {"OPENAI_API_KEY": "dummy"}}},
+        },
+    )
+
+    # (a) 只寫偏好、無 instances 鍵的手寫 dispatch.md -> 維持手寫模式，T3 內 API key 實例維持 manual_only
+    pref_prof = fake_state / "profiles" / "pref_only"
+    pref_prof.mkdir(parents=True)
+    (pref_prof / "AGENTS.md").write_text("# pref_only\n", encoding="utf-8")
+    (pref_prof / "dispatch.md").write_text(
+        "```yaml\nthinking_preference: balanced\nvisibility: visible\n```\n",
+        encoding="utf-8",
+    )
+    eff_pref = dispatch.effective_personal(pref_prof, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert eff_pref is not None and not eff_pref.get("_t3_live")
+    by_pref = accounts.by_id(accounts.registry(accounts.t3_instances(homes.t3_userdata_dir(fake_home, iso_env)), eff_pref, terms))
+    assert by_pref["cl_api"]["usage_scope"] == "manual_only" and by_pref["cl_api"]["auto"][0] is False
+    assert by_pref["cx_api"]["usage_scope"] == "manual_only" and by_pref["cx_api"]["auto"][0] is False
+
+    # (b) 寫了 instances: {} 的手寫 dispatch.md -> 同樣維持手寫模式，不偷切 T3 直讀
+    empty_prof = fake_state / "profiles" / "empty_insts"
+    empty_prof.mkdir(parents=True)
+    (empty_prof / "AGENTS.md").write_text("# empty\n", encoding="utf-8")
+    (empty_prof / "dispatch.md").write_text(
+        "```yaml\nthinking_preference: economy\ninstances: {}\n```\n",
+        encoding="utf-8",
+    )
+    eff_empty = dispatch.effective_personal(empty_prof, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert eff_empty is not None and not eff_empty.get("_t3_live")
+
+    # (c) 顯式宣告 instances_source: t3_live 時才切換 T3 直讀
+    optin_live_prof = fake_state / "profiles" / "explicit_live"
+    optin_live_prof.mkdir(parents=True)
+    (optin_live_prof / "AGENTS.md").write_text("# live\n", encoding="utf-8")
+    (optin_live_prof / "dispatch.md").write_text(
+        "```yaml\ninstances_source: t3_live\ndefault_auto_api_key: true\n```\n",
+        encoding="utf-8",
+    )
+    eff_live = dispatch.effective_personal(optin_live_prof, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert eff_live is not None and eff_live.get("_t3_live") is True
+    assert eff_live["instances"]["cx_api"]["usage_scope"] == "auto_dispatch"
+
+    # (d) 壞 overrides.yaml 與非字串 tos_ack／非清單 classes：執行期 fail-closed 不崩潰，check 回報錯誤
+    ov_f = fake_state / "dispatch" / "overrides.yaml"
+    ov_f.parent.mkdir(parents=True, exist_ok=True)
+    for bad_yaml in (
+        "instance_overrides: [unclosed\n",
+        "- a\n- b\n",
+        "default_tos_ack: true\ninstance_overrides:\n  claudeAgent:\n    classes: 5\n",
+        "default_tos_ack: [a]\ninstance_overrides:\n  cx_api:\n    classes: codex-sol\n",
+        "default_tos_ack: ok\ninstance_overrides:\n  claudeAgent:\n    access_ends: garbage\n",
+    ):
+        ov_f.write_text(bad_yaml, encoding="utf-8")
+        m_bad = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+        rows_bad = accounts.by_id(accounts.registry(accounts.t3_instances(homes.t3_userdata_dir(fake_home, iso_env)), m_bad, terms))
+        assert rows_bad["claudeAgent"]["auto"][0] is False
+        assert rows_bad["cl_api"]["auto"][0] is False
+        assert rows_bad["cx_api"]["auto"][0] is False
+        ov_parsed, ov_errs = dispatch.load_overrides_with_errors(None, fake_state)
+        chk_errs = list(ov_errs) + (dispatch.check(pol, ov_parsed) if ov_parsed is not None else [])
+        assert chk_errs, f"壞覆寫必須被 check 攔下：{bad_yaml!r}"
+
+
+# ---------- 8. R1 B2：純 CLI 舊代型號過濾與 opt_in 家族繼承（claude-fable-*） ----------
+
+def test_r1_b2_pure_cli_legacy_filtering_and_opt_in_family_inheritance(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    pol = dispatch.policy(DATA_DIR)
+    t0 = datetime(2026, 12, 9, 8, 0, tzinfo=UTC)
+
+    # 純 CLI 無 T3：Claude 與 Codex 本機快取同時混有舊型號與 Fable 後繼 claude-fable-6
+    cc_cat = fake_home / ".claude" / "cache" / "model-catalog"
+    cc_cat.mkdir(parents=True)
+    (cc_cat / "20261209-cc.json").write_text(
+        json.dumps({
+            "catalog": {
+                "config": {
+                    "models": [
+                        {"id": m} for m in (
+                            "claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2",
+                            "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5-20251001",
+                            "claude-haiku-5-5", "claude-fable-6",
+                        )
+                    ]
+                }
+            }
+        }),
+        encoding="utf-8",
+    )
+    cx_dir = fake_home / ".codex"
+    cx_dir.mkdir(parents=True)
+    (cx_dir / "models_cache.json").write_text(
+        json.dumps({
+            "fetched_at": "2026-12-09T00:00:00Z",
+            "models": [
+                {"slug": m} for m in (
+                    "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna",
+                    "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol",
+                )
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    fake_sources = {
+        ax_key: {
+            "checked": "2026-12-09",
+            "axis": ax_name,
+            "entries": [
+                {"model": "claude-fable-6", "score": 98.0},
+                {"model": "claude-fable-5-2", "score": 96.0},
+                {"model": "claude-opus-5-5", "score": 94.0},
+                {"model": "gpt-6-2-astra", "score": 92.0},
+                {"model": "gpt-6-1-sol", "score": 90.0},
+                {"model": "gpt-6-astra", "score": 89.0},
+                {"model": "claude-haiku-5-5", "score": 80.0},
+                {"model": "claude-opus-5", "score": 78.0},
+                {"model": "gpt-6-sol", "score": 76.0},
+                {"model": "claude-sonnet-5", "score": 65.0},
+                {"model": "gpt-6-luna", "score": 45.0},
+                {"model": "peer-tail", "score": 35.0},
+            ],
+        }
+        for ax_key, ax_name in (("aihot.news/coding", "coding"), ("aihot.news/reasoning", "reasoning"), ("aihot.news/overall", "review"))
+    }
+
+    # (a) 未宣告 opt_in_classes：舊型號與 claude-fable-6 皆不進提案，輸出明確標出「舊型號」與「選配家族」
+    rec_unopted = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, None,
+        fetcher=lambda: fake_sources, home=fake_home, environ=iso_env, now=t0,
+    )
+    for old_m in ("claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5-20251001", "gpt-6-astra", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"):
+        assert old_m not in rec_unopted["unknown_models"], f"舊型號不得進入新模型提案：{old_m}"
+    assert "claude-fable-6" not in rec_unopted["unknown_models"], "未宣告 opt_in_classes 時選配家族後繼不得進入提案"
+    assert rec_unopted["diffs"] == []
+    txt_unopted = routing_compiler.recommend_text(rec_unopted)
+    assert "舊型號已排除" in txt_unopted
+    assert "選配家族未啟用" in txt_unopted and "claude-fable-6" in txt_unopted
+
+    # 即使手動存在含 auto:claude-fable-6 的已簽核計畫，未宣告 opt_in_classes 時 instances_for 絕不給 native
+    forced_plan = routing_compiler.import_v3(DATA_DIR, None, pol, None, now=t0, write=False)
+    forced_plan["duties"] = {
+        "builder": {"candidates": [{"class": "auto:claude-fable-6", "model": "claude-fable-6", "driver": "claudeAgent", "thinking": "high"}]}
+    }
+    forced_plan["routes_by_level"]["medium"].insert(0, {"class": "auto:claude-fable-6", "thinking": "high", "duty": "builder"})
+    cpath = routing_compiler.compiled_plan_path(fake_state)
+    cpath.parent.mkdir(parents=True, exist_ok=True)
+    cpath.write_text(json.dumps(forced_plan, ensure_ascii=False), encoding="utf-8")
+
+    eff_pol = dispatch.effective_policy(pol, fake_state)
+    assert dispatch.opted_in(eff_pol, None, "auto:claude-fable-6") is False
+    assert dispatch.instances_for(eff_pol, None, "auto:claude-fable-6", agent="claude") == []
+    rc_b = dispatch.main(["brief", "--task", "code-small", "--agent", "claude", "--json"])
+    assert rc_b == 0
+    doc_b = json.loads(capsys.readouterr().out)
+    assert doc_b["primary"]["class"] == "claude-opus", f"未宣告 opt_in 絕不可原生派送 auto:claude-fable-6：{doc_b['primary']}"
+    cpath.unlink()
+
+    # (b) 顯式宣告 opt_in_classes: [claude-fable] 後：claude-fable-6 可進入提案，且 diff 明確標出［選配家族：claude-fable］
+    mine_opted = {"opt_in_classes": ["claude-fable"]}
+    rec_opted = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, mine_opted,
+        fetcher=lambda: fake_sources, dry_run=True, home=fake_home, environ=iso_env, now=t0,
+    )
+    assert "claude-fable-6" in rec_opted["unknown_models"]
+    assert rec_opted["has_recommendations"] is True
+    assert "選配家族：claude-fable" in rec_opted["diff_text"]
+    assert rec_opted["apply_command"] is None

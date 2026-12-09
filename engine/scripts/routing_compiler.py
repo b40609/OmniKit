@@ -35,6 +35,7 @@ import argparse
 import copy
 import gzip
 import hashlib
+import io
 import json
 import math
 import os
@@ -43,6 +44,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import zlib
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -308,6 +310,7 @@ def normalize_benchmark_sources(sources: dict[str, dict[str, Any]], *, now: date
 WEEKLY_BENCHMARK_ENV = "OMNIKIT_WEEKLY_BENCHMARKS"
 _TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
 AIHOT_USER_AGENT = "omnikit-routing/1.0 (personal-local-cache; +https://aihot.news/terms)"
+MAX_BENCHMARK_BYTES = 4 * 1024 * 1024
 AIHOT_LEADERBOARD_URLS: dict[str, tuple[str, str]] = {
     "aihot.news/coding": ("coding", "https://aihot.news/leaderboard/category/coding.md"),
     "aihot.news/reasoning": ("reasoning", "https://aihot.news/leaderboard/category/reasoning.md"),
@@ -436,10 +439,18 @@ def fetch_aihot_benchmarks(
         md_text: str | None = None
         try:
             with open_fn(req, timeout=timeout) as resp:
-                raw = resp.read()
+                try:
+                    raw = resp.read(MAX_BENCHMARK_BYTES + 1)
+                except TypeError:
+                    raw = resp.read()
+                if len(raw) > MAX_BENCHMARK_BYTES:
+                    raise ValueError(f"{src_name} 回應超過 4 MiB 安全上限")
                 enc = str(resp.headers.get("Content-Encoding") or "").lower()
                 if enc == "gzip":
-                    raw = gzip.decompress(raw)
+                    with gzip.GzipFile(fileobj=io.BytesIO(raw)) as gz_f:
+                        raw = gz_f.read(MAX_BENCHMARK_BYTES + 1)
+                    if len(raw) > MAX_BENCHMARK_BYTES:
+                        raise ValueError(f"{src_name} 解壓後超過 4 MiB 安全上限")
                 md_text = raw.decode("utf-8", errors="replace")
                 etag = resp.headers.get("ETag")
                 if etag:
@@ -450,11 +461,11 @@ def fetch_aihot_benchmarks(
                 md_text = cached_item["body"]
             else:
                 errors.append(f"{src_name} HTTP {exc.code}")
-        except (urllib.error.URLError, OSError, TimeoutError, EOFError) as exc:
+        except (urllib.error.URLError, OSError, TimeoutError, EOFError, gzip.BadGzipFile, zlib.error, ValueError) as exc:
             if isinstance(cached_item.get("body"), str):
                 md_text = cached_item["body"]
             else:
-                errors.append(f"{src_name} 連線失敗：{exc}")
+                errors.append(f"{src_name} 讀取失敗：{exc}")
         if md_text:
             chk, entries = parse_aihot_leaderboard_md(md_text)
             if entries:
@@ -2803,12 +2814,49 @@ def recommend_routing(
                         nm = accounts.norm(cname.removeprefix("auto:"))
                         known_norms.add(nm)
                         known_canonicals.add(canonical_model(nm, priors))
+    retired_prior_models: set[str] = {
+        accounts.norm(str(pk))
+        for pk, pv in ((priors.get("models") or {}).items())
+        if isinstance(pv, dict)
+        and pv.get("kind") != "citation"
+        and accounts.norm(str(pk)) not in known_norms
+        and canonical_model(str(pk), priors) not in known_canonicals
+    }
 
-    # 2. 環境模型探索＋串接 autoscan unknown_to_routing
+    # 2. 環境模型探索＋串接 autoscan unknown_to_routing（R1 B2：排除舊代型號，並套用 opt_in 家族繼承）
     inv = copy.deepcopy(inventory) if isinstance(inventory, dict) else accounts.discover_env_models(
         home=home, state=base, data=data_dir, mine=mine, pol=pol,
         environ=environ, now=now_dt, include_agy_cli=include_agy_cli, agy_runner=agy_runner,
     )
+    all_seen_norms: set[str] = set(known_norms)
+    for irec in ((inv.get("instances") or {}).values()):
+        if isinstance(irec, dict):
+            for m in (irec.get("models") or []):
+                mid_s = accounts.norm(str((m or {}).get("id") or ""))
+                if mid_s:
+                    all_seen_norms.add(mid_s)
+    for asc_m in _load_autoscan_unknowns(base):
+        if asc_m:
+            all_seen_norms.add(asc_m)
+
+    excluded_legacy_map: dict[str, list[str]] = {}
+    excluded_opt_in_map: dict[str, str] = {}
+    opt_in_family_by_model: dict[str, str] = {}
+
+    def _classify_special_exclusion(mid: str) -> str | None:
+        """檢查是否應因『舊代型號』或『未宣告 opt_in 選配家族』排除出新模型提案；回傳排除類別或 None。"""
+        newer_vers = accounts.superseded_by_newer_version(mid, all_seen_norms)
+        if newer_vers or mid in retired_prior_models:
+            excluded_legacy_map.setdefault(mid, newer_vers or ["現役後繼模型"])
+            return "legacy"
+        unopt, opt_parent = accounts.is_unopted_opt_in_model(pol, mine, mid)
+        if opt_parent:
+            if unopt:
+                excluded_opt_in_map.setdefault(mid, opt_parent)
+                return "opt_in"
+            opt_in_family_by_model[mid] = opt_parent
+        return None
+
     unknown_by_model: dict[str, dict[str, Any]] = {}
     active_drivers_in_inv: set[str] = set()
     for iid, irec in ((inv.get("instances") or {}).items()):
@@ -2819,13 +2867,20 @@ def recommend_routing(
             continue
         active_drivers_in_inv.add(drv)
         for m in (irec.get("models") or []):
-            if m.get("filter_status") == "filtered" or m.get("probe_status") == "denied":
+            if m.get("probe_status") == "denied":
                 continue
             mid = accounts.norm(str(m.get("id") or ""))
             if not mid or mid in known_norms or canonical_model(mid, priors) in known_canonicals:
                 continue
-            st, _ = accounts.model_status(mid, None, mine, None, driver=drv)
+            excl_kind = _classify_special_exclusion(mid)
+            if excl_kind is not None:
+                m["filter_status"] = "filtered"
+                continue
+            if m.get("filter_status") == "filtered":
+                continue
+            st, _ = accounts.model_status(mid, None, mine, None, accounts.role_models(pol, drv), driver=drv)
             if st == "filtered":
+                m["filter_status"] = "filtered"
                 continue
             rec_u = unknown_by_model.setdefault(mid, {"drivers": set(), "instances": set()})
             rec_u["drivers"].add(drv)
@@ -2834,15 +2889,17 @@ def recommend_routing(
     for asc_mid in _load_autoscan_unknowns(base):
         if asc_mid in unknown_by_model or asc_mid in known_norms or canonical_model(asc_mid, priors) in known_canonicals:
             continue
+        if _classify_special_exclusion(asc_mid) is not None:
+            continue
         drv = _infer_driver_from_model(asc_mid)
         if drv not in accounts.PRIMARY_DRIVERS:
-            st, _ = accounts.model_status(asc_mid, None, mine, None)
+            st, _ = accounts.model_status(asc_mid, None, mine, None, accounts.role_models(pol))
             if st != "filtered":
                 unknown_by_model[asc_mid] = {"drivers": set(), "instances": {"autoscan"}}
             continue
         if active_drivers_in_inv and drv not in active_drivers_in_inv:
             continue
-        st, _ = accounts.model_status(asc_mid, None, mine, None, driver=drv)
+        st, _ = accounts.model_status(asc_mid, None, mine, None, accounts.role_models(pol, drv), driver=drv)
         if st == "filtered":
             continue
         unknown_by_model[asc_mid] = {"drivers": {drv}, "instances": {"autoscan"}}
@@ -2865,6 +2922,14 @@ def recommend_routing(
             }
 
     unknown_models = sorted(unknown_by_model.keys())
+    excluded_legacy_list = [
+        {"model": m_id, "replaced_by": repl, "note": f"{m_id}（舊型號：同系列已有 {'、'.join(repl)}，已排除）"}
+        for m_id, repl in sorted(excluded_legacy_map.items())
+    ]
+    excluded_opt_in_list = [
+        {"model": m_id, "opt_in_class": p_cls, "note": f"{m_id}（選配家族：繼承 {p_cls} opt_in，未列於 opt_in_classes，先不改路由）"}
+        for m_id, p_cls in sorted(excluded_opt_in_map.items())
+    ]
 
     # 3. 按需抓榜單（或唯讀既有快取）
     want_refresh = bool(fetch or benchmarks_file is not None or fetcher is not None)
@@ -2899,17 +2964,20 @@ def recommend_routing(
         pr = resolve_model_prior(mid, priors, bm, now=now_dt)
         tiers = pr["tiers"]
         has_score = any(tiers.get(ax) in TIER_RANK for ax in ("coding", "reasoning", "review"))
+        opt_fam = opt_in_family_by_model.get(mid)
+        opt_tag = f"［選配家族：{opt_fam}］" if opt_fam else ""
         if not has_score:
             unscored_unknowns.add(mid)
             assessments.append({
                 "model": mid,
                 "class": f"auto:{mid}",
                 "drivers": sorted(unknown_by_model[mid]["drivers"]),
+                "opt_in_family": opt_fam,
                 "scored": False,
                 "tiers": tiers,
                 "sources": pr["sources"],
                 "action": "hold_no_score",
-                "recommendation": f"{mid}：尚無評分，先不改路由",
+                "recommendation": f"{mid}{opt_tag}：尚無評分，先不改路由",
             })
         else:
             scored_unknowns.add(mid)
@@ -2918,11 +2986,12 @@ def recommend_routing(
                 "model": mid,
                 "class": f"auto:{mid}",
                 "drivers": sorted(unknown_by_model[mid]["drivers"]),
+                "opt_in_family": opt_fam,
                 "scored": True,
                 "tiers": tiers,
                 "sources": pr["sources"],
                 "action": "evaluated",
-                "recommendation": f"{mid}：已取得榜單序位（{t_summary}）",
+                "recommendation": f"{mid}{opt_tag}：已取得榜單序位（{t_summary}）",
             })
 
     current = current_accepted if current_accepted is not None else import_v3(data_dir, None, pol, mine, now=now_dt, write=False)
@@ -2958,21 +3027,23 @@ def recommend_routing(
         proposed["candidates_explained"] = candidate["candidates_explained"]
 
         pol_classes = pol.get("model_classes") or {}
-        opt_in_declared = set((mine or {}).get("opt_in_classes") or [])
-        declared_classes = {
-            c for sp in ((mine or {}).get("instances") or {}).values()
-            if isinstance(sp, dict) and sp.get("usage_scope") != "manual_only"
-            for c in (sp.get("classes") or [])
-        }
 
         def _cls_axis_tier(cls_name: str, axis_name: str) -> str | None:
             cfg = pol_classes.get(cls_name) or {}
             mid_lookup = str(cfg.get("model") or cls_name.removeprefix("auto:"))
             return resolve_model_prior(mid_lookup, priors, bm, now=now_dt)["tiers"].get(axis_name)
 
+        def _cls_driver(cls_name: str) -> str | None:
+            cfg = pol_classes.get(cls_name) or {}
+            if cfg.get("driver"):
+                return str(cfg["driver"])
+            if cls_name.startswith("auto:"):
+                return _infer_driver_from_model(cls_name.removeprefix("auto:"))
+            return None
+
         promoted_classes_levels: dict[str, list[str]] = {}
 
-        # 5a. 執行端路由建議（新模型序位優於現任則建議置頂；同級達標則建議列為同級第一備援）
+        # 5a. 執行端路由建議（新模型序位優於現任則建議置頂；同級達標則建議列為同級第一備援；若劣於同供應商現役主力則不搶位）
         for lv_name, cur_items in list((proposed.get("routes_by_level") or {}).items()):
             lv_tasks = [t for t, ts_spec in (pol.get("tasks") or {}).items() if ts_spec.get("level") == lv_name]
             lv_duties = list(dict.fromkeys(dispatch.duty_for(t) for t in lv_tasks if t in dispatch.TASK_DUTY_MAP))
@@ -2995,16 +3066,23 @@ def recommend_routing(
 
                 inc_idx = None
                 first_match = None
+                best_tier_by_drv: dict[str, str] = {}
                 for idx, it in enumerate(new_items):
                     it_tasks = set(it.get("tasks") or [])
                     if not it_tasks or (it_tasks & duty_tasks):
                         if first_match is None:
                             first_match = idx
                         ic = str(it.get("class") or "")
-                        if (pol_classes.get(ic) or {}).get("opt_in") and ic not in opt_in_declared and ic not in declared_classes:
+                        if not dispatch.opted_in(pol, mine, ic):
                             continue
-                        inc_idx = idx
-                        break
+                        if inc_idx is None:
+                            inc_idx = idx
+                        ic_drv = _cls_driver(ic)
+                        ic_t = _cls_axis_tier(ic, axis)
+                        if ic_drv and ic_t in TIER_RANK and (
+                            ic_drv not in best_tier_by_drv or TIER_RANK[ic_t] < TIER_RANK[best_tier_by_drv[ic_drv]]
+                        ):
+                            best_tier_by_drv[ic_drv] = ic_t
                 if inc_idx is None:
                     inc_idx = first_match
                 inc_cls = str(new_items[inc_idx].get("class") or "") if inc_idx is not None else ""
@@ -3013,13 +3091,19 @@ def recommend_routing(
                 for ac in scored_cands:
                     ac_cls = str(ac["class"])
                     ac_tier = str(ac["tier"])
+                    ac_drv = str(ac.get("driver") or _cls_driver(ac_cls) or "")
+                    same_drv_best = best_tier_by_drv.get(ac_drv)
+                    if same_drv_best in TIER_RANK and TIER_RANK[ac_tier] > TIER_RANK[same_drv_best]:
+                        continue
                     if any(it.get("class") == ac_cls and (not duty_tasks or not it.get("tasks") or (set(it.get("tasks") or []) & duty_tasks)) for it in new_items):
                         continue
+                    opt_fam_ac = opt_in_family_by_model.get(accounts.norm(str(ac.get("model") or "")))
+                    opt_note = f"［選配家族：{opt_fam_ac}］" if opt_fam_ac else ""
                     item_new: dict[str, Any] = {
                         "class": ac_cls,
                         "thinking": ac["thinking"],
                         "duty": duty,
-                        "note": f"按需榜單建議：{ac['why']}",
+                        "note": f"按需榜單建議{opt_note}：{ac['why']}",
                     }
                     if len(lv_duties) > 1:
                         item_new["tasks"] = sorted(duty_tasks)
@@ -3032,7 +3116,7 @@ def recommend_routing(
                         promoted_classes_levels.setdefault(ac_cls, []).append(f"執行路由.{lv_name}（優於現任 {inc_cls or '無'}）")
                         evidence_notes.append({
                             "target": f"routes_by_level.{lv_name}({duty})",
-                            "reason": f"{ac_cls}（{ac_tier}）優於現任 {inc_cls or '空缺'}（{inc_tier or '未知'}）",
+                            "reason": f"{ac_cls}{opt_note}（{ac_tier}）優於現任 {inc_cls or '空缺'}（{inc_tier or '未知'}）",
                         })
                     elif TIER_RANK[ac_tier] == TIER_RANK[inc_tier]:
                         ins_pos = min(len(new_items), (inc_idx or 0) + 1)
@@ -3041,12 +3125,12 @@ def recommend_routing(
                         promoted_classes_levels.setdefault(ac_cls, []).append(f"執行路由.{lv_name}（與現任 {inc_cls} 同級 {ac_tier}，列為備援）")
                         evidence_notes.append({
                             "target": f"routes_by_level.{lv_name}({duty})",
-                            "reason": f"{ac_cls}（{ac_tier}）與現任 {inc_cls} 同級，建議納入備援路由",
+                            "reason": f"{ac_cls}{opt_note}（{ac_tier}）與現任 {inc_cls} 同級，建議納入備援路由",
                         })
             if changed_lv:
                 proposed.setdefault("routes_by_level", {})[lv_name] = new_items
 
-        # 5b. 審查端清單建議（已達 reviewer_code <= T3 或 reviewer_arch <= T2 的新模型建議加入跨家審查候選）
+        # 5b. 審查端清單建議（已達 reviewer_code <= T3 或 reviewer_arch <= T2 的新模型建議加入跨家審查候選，且不劣於同供應商現任審查主力）
         for lv_name, cand_revs in (candidate.get("reviews_by_level") or {}).items():
             auto_revs = [
                 r for r in (cand_revs or [])
@@ -3057,17 +3141,32 @@ def recommend_routing(
             if not auto_revs:
                 continue
             cur_revs = copy.deepcopy((proposed.get("reviews_by_level") or {}).get(lv_name) or [])
+            best_rev_by_drv: dict[str, str] = {}
+            for cur_r in cur_revs:
+                c_cls = str(cur_r.get("class") or "")
+                if not dispatch.opted_in(pol, mine, c_cls):
+                    continue
+                c_drv = _cls_driver(c_cls)
+                c_t = cur_r.get("tier") or _cls_axis_tier(c_cls, "review")
+                if c_drv and c_t in TIER_RANK and (
+                    c_drv not in best_rev_by_drv or TIER_RANK[c_t] < TIER_RANK[best_rev_by_drv[c_drv]]
+                ):
+                    best_rev_by_drv[c_drv] = c_t
             changed_rev = False
             for ra in auto_revs:
                 ra_cls = str(ra["class"])
                 ra_tier = str(ra["tier"])
+                ra_drv = str(ra.get("driver") or _cls_driver(ra_cls) or "")
+                same_rev_best = best_rev_by_drv.get(ra_drv)
+                if same_rev_best in TIER_RANK and TIER_RANK[ra_tier] > TIER_RANK[same_rev_best]:
+                    continue
                 if any(x.get("class") == ra_cls for x in cur_revs):
                     continue
                 ins_pos = None
                 same_tier_after = None
                 for idx, cur_r in enumerate(cur_revs):
                     c_cls = str(cur_r.get("class") or "")
-                    if (pol_classes.get(c_cls) or {}).get("opt_in") and c_cls not in opt_in_declared and c_cls not in declared_classes:
+                    if not dispatch.opted_in(pol, mine, c_cls):
                         continue
                     c_tier = cur_r.get("tier") or _cls_axis_tier(c_cls, "review")
                     if c_tier not in TIER_RANK or TIER_RANK[ra_tier] < TIER_RANK[c_tier]:
@@ -3082,10 +3181,12 @@ def recommend_routing(
                 if ins_pos is not None:
                     cur_revs.insert(ins_pos, copy.deepcopy(ra))
                     changed_rev = True
+                    opt_fam_ra = opt_in_family_by_model.get(accounts.norm(ra_cls.removeprefix("auto:")))
+                    opt_note_ra = f"［選配家族：{opt_fam_ra}］" if opt_fam_ra else ""
                     promoted_classes_levels.setdefault(ra_cls, []).append(f"審查清單.{lv_name}（{ra_tier}）")
                     evidence_notes.append({
                         "target": f"reviews_by_level.{lv_name}",
-                        "reason": f"{ra_cls}（review={ra_tier}）符合跨家審查門檻，建議納入候選",
+                        "reason": f"{ra_cls}{opt_note_ra}（review={ra_tier}）符合跨家審查門檻，建議納入候選",
                     })
             if changed_rev:
                 proposed.setdefault("reviews_by_level", {})[lv_name] = cur_revs
@@ -3095,33 +3196,63 @@ def recommend_routing(
             if not item_a["scored"]:
                 continue
             where = promoted_classes_levels.get(item_a["class"])
+            opt_tag_a = f"［選配家族：{item_a['opt_in_family']}］" if item_a.get("opt_in_family") else ""
+            t_summary = "、".join(f"{ax}={item_a['tiers'][ax]}" for ax in ("coding", "reasoning", "review") if item_a["tiers"].get(ax))
             if where and changes:
-                t_summary = "、".join(f"{ax}={item_a['tiers'][ax]}" for ax in ("coding", "reasoning", "review") if item_a["tiers"].get(ax))
                 item_a["action"] = "propose_update"
-                item_a["recommendation"] = f"{item_a['model']}（{t_summary}）：建議納入 {'；'.join(where[:3])}"
+                item_a["recommendation"] = f"{item_a['model']}{opt_tag_a}（{t_summary}）：建議納入 {'；'.join(where[:3])}"
             else:
-                t_summary = "、".join(f"{ax}={item_a['tiers'][ax]}" for ax in ("coding", "reasoning", "review") if item_a["tiers"].get(ax))
                 item_a["action"] = "no_change_lower_tier"
-                item_a["recommendation"] = f"{item_a['model']}（{t_summary}）：未優於現任主力，先不改路由"
+                item_a["recommendation"] = f"{item_a['model']}{opt_tag_a}（{t_summary}）：未優於現任主力，先不改路由"
 
         if changes and not dry_run:
+            p_file = pending_plan_path(base)
+            if p_file.is_file():
+                try:
+                    prev_pend = json.loads(p_file.read_text(encoding="utf-8-sig"))
+                    prev_src = prev_pend.get("source") if isinstance(prev_pend, dict) else None
+                    if prev_src != "recommend":
+                        bm_res.setdefault("warnings", []).append(
+                            f"已覆寫既有待簽核提案 pending-plan.json（原來源：{prev_src or '未知'}）"
+                        )
+                except (OSError, ValueError):
+                    pass
             pending_doc = {
                 **proposed,
                 "status": "pending",
                 "diffs": changes,
                 "evidence": evidence_notes,
                 "model_assessments": assessments,
+                "excluded_legacy_models": excluded_legacy_list,
+                "excluded_opt_in_models": excluded_opt_in_list,
                 "base_plan_sha256": _file_sha256(compiled_plan_path(base)) or "absent",
             }
             with file_lock.reentrant_file_lock(base / "locks" / "routing-plan.lock"):
-                file_lock.atomic_write_text(pending_plan_path(base), json.dumps(pending_doc, ensure_ascii=False, indent=2))
-            pending_path_str = str(pending_plan_path(base))
+                file_lock.atomic_write_text(p_file, json.dumps(pending_doc, ensure_ascii=False, indent=2))
+            pending_path_str = str(p_file)
+
+    def _annotate_diff_token(token: str) -> str:
+        cls_part = token.rsplit(":", 1)[0] if ":" in token else token
+        if cls_part.startswith("auto:"):
+            fam = opt_in_family_by_model.get(accounts.norm(cls_part.removeprefix("auto:")))
+            if fam:
+                return f"{token}［選配家族：{fam}］"
+        elif dispatch.opt_in_parent_class(pol, cls_part):
+            return f"{token}［選配家族］"
+        return token
 
     diff_lines: list[str] = []
+    if excluded_legacy_list:
+        leg_brief = "、".join(f"{x['model']}（已有 {'/'.join(x['replaced_by'])}）" for x in excluded_legacy_list)
+        diff_lines.append(f"# ［舊型號已排除］{leg_brief}")
+    if excluded_opt_in_list:
+        opt_brief = "、".join(f"{x['model']}（繼承 {x['opt_in_class']} opt_in，未列於 opt_in_classes）" for x in excluded_opt_in_list)
+        diff_lines.append(f"# ［選配家族未啟用］{opt_brief}")
     for d in changes:
         diff_lines.append(f"@@ {d['label']} @@")
         diff_lines.append(f"- 現況：{', '.join(d['before']) or '（空）'}")
-        diff_lines.append(f"+ 建議：{', '.join(d['after']) or '（空）'}")
+        after_annotated = [_annotate_diff_token(str(tok)) for tok in d["after"]]
+        diff_lines.append(f"+ 建議：{', '.join(after_annotated) or '（空）'}")
 
     return {
         "generated_at": now_dt.isoformat(timespec="seconds"),
@@ -3129,6 +3260,8 @@ def recommend_routing(
         "dry_run": dry_run,
         "benchmark_refresh": bm_res,
         "unknown_models": unknown_models,
+        "excluded_legacy_models": excluded_legacy_list,
+        "excluded_opt_in_models": excluded_opt_in_list,
         "model_assessments": assessments,
         "has_pending": bool(changes and not dry_run),
         "has_recommendations": bool(changes),
@@ -3136,13 +3269,13 @@ def recommend_routing(
         "diff_text": "\n".join(diff_lines),
         "evidence": evidence_notes,
         "pending_path": pending_path_str,
-        "apply_command": "uv run engine/scripts/routing_compiler.py apply" if changes else None,
+        "apply_command": "uv run engine/scripts/routing_compiler.py apply" if (changes and not dry_run) else None,
         "inventory_errors": list(inv.get("errors") or []),
     }
 
 
 def recommend_text(res: dict[str, Any]) -> str:
-    """人類可讀之新模型與按需榜單修改建議輸出（Q27：無評分明寫『尚無評分，先不改路由』，有建議必先經使用者點頭套用）。"""
+    """人類可讀之新模型與按需榜單修改建議輸出（Q27：無評分明寫『尚無評分，先不改路由』，標明舊型號／選配家族，有建議必先經點頭套用）。"""
     bm_info = res.get("benchmark_refresh") or {}
     lines = [
         f"按需榜單與新模型路由建議（每週自動抓榜單：{'已選配開啟' if res.get('weekly_auto_enabled') else '預設關閉'}）：",
@@ -3156,6 +3289,10 @@ def recommend_text(res: dict[str, Any]) -> str:
         lines.append(f"  提醒：{w}")
     for ie in res.get("inventory_errors") or []:
         lines.append(f"  CLI 探索提示：{ie}")
+    for leg in res.get("excluded_legacy_models") or []:
+        lines.append(f"  ［舊型號已排除］{leg['note']}")
+    for opt_ex in res.get("excluded_opt_in_models") or []:
+        lines.append(f"  ［選配家族未啟用］{opt_ex['note']}")
 
     assessments = res.get("model_assessments") or []
     if not assessments:
