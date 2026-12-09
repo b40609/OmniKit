@@ -1218,76 +1218,83 @@ def selftest() -> int:
         root = Path(tmp)
         st = root / "state"
         home = root / "home"
+        blank_temp = root / "blank-temp"
         proj_dir = root / "repos" / "DemoApp"
         (proj_dir / ".git").mkdir(parents=True)
+        blank_temp.mkdir(parents=True)
         home.mkdir()
         env: dict[str, str] = {
             "OMNIKIT_DOMAIN_RULES": "workproj=work,subwork=work/dept",
-            "TEMP": str(root / "blank-temp"),
-            "TMP": str(root / "blank-temp"),
-            "TMPDIR": str(root / "blank-temp"),
+            "TEMP": str(blank_temp),
+            "TMP": str(blank_temp),
+            "TMPDIR": str(blank_temp),
         }
-        # 1. 預設全關
-        cfg0 = load_config(st, "DemoApp")
-        assert cfg0["status"] == STATUS and cfg0["extract"]["driver"] == "default"
-        assert cfg0["extract"]["spare_cli"]["enabled"] is False and cfg0["semantic"]["enabled"] is False
+        orig_temp_roots = mem_gate._temp_roots
+        mem_gate._temp_roots = lambda _e: [mem_gate._norm_raw(blank_temp), mem_gate._norm_real(blank_temp)]
+        try:
+            # 1. 預設全關
+            cfg0 = load_config(st, "DemoApp")
+            assert cfg0["status"] == STATUS and cfg0["extract"]["driver"] == "default"
+            assert cfg0["extract"]["spare_cli"]["enabled"] is False and cfg0["semantic"]["enabled"] is False
 
-        # 2. 工作領域硬禁止開啟備用帳號
-        bad_work = configure_project(st, "WorkProj", extract_driver="spare_cli", spare_cli_enabled=True,
-                                     cwd=proj_dir, home=home, env=env)
-        assert bad_work["ok"] is False and bad_work.get("forbidden_domain") is True
-        bad_sub = configure_project(st, "SubWork", spare_cli_enabled=True, cwd=proj_dir, home=home, env=env)
-        assert bad_sub["ok"] is False and bad_sub.get("forbidden_domain") is True
+            # 2. 工作領域硬禁止開啟備用帳號
+            bad_work = configure_project(st, "WorkProj", extract_driver="spare_cli", spare_cli_enabled=True,
+                                         cwd=proj_dir, home=home, env=env)
+            assert bad_work["ok"] is False and bad_work.get("forbidden_domain") is True
+            bad_sub = configure_project(st, "SubWork", spare_cli_enabled=True, cwd=proj_dir, home=home, env=env)
+            assert bad_sub["ok"] is False and bad_sub.get("forbidden_domain") is True
 
-        # 3. 單專案開啟＋備用設定目錄＋送出去敏＋金鑰路徑剔除＋日誌僅六欄
-        ok_cfg = configure_project(
-            st, "DemoApp", extract_driver="spare_cli", spare_cli_enabled=True,
-            spare_cli_command=["spare-cli", "--headless"],
-            spare_cli_home=str(home / "spare-account"),
-            cwd=proj_dir, home=home, env=env,
-        )
-        assert ok_cfg["ok"] is True
-        assert load_config(st, "OtherApp")["extract"]["spare_cli"]["enabled"] is False
+            # 3. 單專案開啟＋備用設定目錄＋送出去敏＋金鑰路徑剔除＋日誌僅六欄
+            ok_cfg = configure_project(
+                st, "DemoApp", extract_driver="spare_cli", spare_cli_enabled=True,
+                spare_cli_command=["spare-cli", "--headless"],
+                spare_cli_home=str(home / "spare-account"),
+                cwd=proj_dir, home=home, env=env,
+            )
+            assert ok_cfg["ok"] is True
+            assert load_config(st, "OtherApp")["extract"]["spare_cli"]["enabled"] is False
 
-        secret_file = root / ".env"
-        fake_env_val = "sk-proj-" + "Q" * 24
-        secret_file.write_text(f"API_KEY={fake_env_val}\n", encoding="utf-8")
-        captured: list[str] = []
+            secret_file = root / ".env"
+            fake_env_val = "sk-proj-" + "Q" * 24
+            secret_file.write_text(f"API_KEY={fake_env_val}\n", encoding="utf-8")
+            captured: list[str] = []
 
-        def fake_runner(cmd: list[str], stdin_txt: str, cenv: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
-            assert cenv.get("OMNIKIT_MEM") == "off"
-            assert "OMNIKIT_DOMAIN_RULES" not in cenv
-            captured.append(stdin_txt)
-            return 0, "完成了選配層介面設計與離線批次測試驗證。", ""
+            def fake_runner(cmd: list[str], stdin_txt: str, cenv: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+                assert cenv.get("OMNIKIT_MEM") == "off"
+                assert "OMNIKIT_DOMAIN_RULES" not in cenv
+                captured.append(stdin_txt)
+                return 0, "完成了選配層介面設計與離線批次測試驗證。", ""
 
-        fake_tok = "ghp_" + "A" * 30
-        res = distill_session(
-            st, "DemoApp", "sess-1",
-            records=[{"role": "user", "text": f"請幫忙檢查 token {fake_tok} 的處理", "domain": "personal"}],
-            source_files=[secret_file],
-            cli_runner=fake_runner,
-            cwd=proj_dir, home=home, env=env,
-        )
-        assert res["ok"] is True and res["written"] is True and res["excluded_sources"] == 1
-        assert fake_tok not in captured[0] and "sk-proj-" not in captured[0]
-        logs = read_outbound_log(st, "DemoApp", cwd=proj_dir, home=home, env=env)
-        assert len(logs) == 1 and tuple(logs[0].keys()) == OUTBOUND_ALLOWED_KEYS
-        assert fake_tok not in json.dumps(logs) and "完成了選配層" not in json.dumps(logs)
+            fake_tok = "ghp_" + "A" * 30
+            res = distill_session(
+                st, "DemoApp", "sess-1",
+                records=[{"role": "user", "text": f"請幫忙檢查 token {fake_tok} 的處理", "domain": "personal"}],
+                source_files=[secret_file],
+                cli_runner=fake_runner,
+                cwd=proj_dir, home=home, env=env,
+            )
+            assert res["ok"] is True and res["written"] is True and res["excluded_sources"] == 1
+            assert fake_tok not in captured[0] and "sk-proj-" not in captured[0]
+            logs = read_outbound_log(st, "DemoApp", cwd=proj_dir, home=home, env=env)
+            assert len(logs) == 1 and tuple(logs[0].keys()) == OUTBOUND_ALLOWED_KEYS
+            assert fake_tok not in json.dumps(logs) and "完成了選配層" not in json.dumps(logs)
 
-        # 4. 選配驅動故障自動退回預設層，既有真相檔完好
-        notes_before = len(mem_notes.list_notes(st, "DemoApp", ("summary",)))
+            # 4. 選配驅動故障自動退回預設層，既有真相檔完好
+            notes_before = len(mem_notes.list_notes(st, "DemoApp", ("summary",)))
 
-        def broken_runner(cmd: list[str], stdin_txt: str, cenv: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
-            raise subprocess.TimeoutExpired(cmd, timeout_s)
+            def broken_runner(cmd: list[str], stdin_txt: str, cenv: dict[str, str], timeout_s: float) -> tuple[int, str, str]:
+                raise subprocess.TimeoutExpired(cmd, timeout_s)
 
-        fb = distill_session(
-            st, "DemoApp", "sess-2",
-            records=[{"role": "user", "text": "測試逾時退回預設層", "domain": "personal"}],
-            cli_runner=broken_runner,
-            cwd=proj_dir, home=home, env=env,
-        )
-        assert fb["ok"] is True and fb["driver"] == "default" and fb["fallback_from"] == "spare_cli"
-        assert len(mem_notes.list_notes(st, "DemoApp", ("summary",))) == notes_before
+            fb = distill_session(
+                st, "DemoApp", "sess-2",
+                records=[{"role": "user", "text": "測試逾時退回預設層", "domain": "personal"}],
+                cli_runner=broken_runner,
+                cwd=proj_dir, home=home, env=env,
+            )
+            assert fb["ok"] is True and fb["driver"] == "default" and fb["fallback_from"] == "spare_cli"
+            assert len(mem_notes.list_notes(st, "DemoApp", ("summary",))) == notes_before
+        finally:
+            mem_gate._temp_roots = orig_temp_roots
     print("mem_optional.py selftest：全部通過")
     return 0
 

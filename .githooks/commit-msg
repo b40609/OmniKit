@@ -10,3 +10,8 @@ uv=$(command -v uv || echo "$LOCALAPPDATA/Programs/uv/uv.exe")
   echo "OmniKit：commit 訊息發現疑似金鑰或個人、私有字串，已擋下 commit（請移除後重試）" >&2
   exit 1
 }
+
+# 2. AST 考卷斷言保護鎖（B9-2 F1）：於 commit-msg 階段讀取 $1 訊息檔中之 tests-removed: 理由（亦支援環境變數 OMNIKIT_TESTS_REMOVED），與 CI 行為一致
+if git -c core.quotepath=off diff --cached --name-only | grep -qE '^(data/|engine/(schema|scripts|skills|cockpit)/|scripts/|tests/|\.github/workflows/)'; then
+  "$uv" run --quiet engine/scripts/wiring_audit.py --staged --check-tests --commit-msg-file "$1" || exit 1
+fi
