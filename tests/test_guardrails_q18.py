@@ -524,11 +524,39 @@ R2_D1_BOTH_TIERS = [
 ]
 
 
+def _codex_host(monkeypatch, os_name):
+    """只在 hook_shell 判定的那一刻把 os.name 換成指定平台：Linux CI 也驗得到 Windows 上 Codex（pwsh -Command、
+    工具名卻是 Bash，shell 不明兩種規則都看）的路徑，Windows 上也驗得到 posix 路徑。不整段換 os.name，免得
+    handle() 裡的 pathlib 跟著變成另一個平台的路徑。"""
+    real = hh.hook_shell
+
+    def hook_shell(tool, platform):
+        with monkeypatch.context() as m:
+            m.setattr(hh.os, "name", os_name)
+            return real(tool, platform)
+
+    monkeypatch.setattr(hh, "hook_shell", hook_shell)
+
+
 @pytest.mark.parametrize(("tool", "cmd"), R2_D1_BOTH_TIERS)
-def test_r2_d1_heredoc_and_quote_desync_hits_both_tiers(tool, cmd):
+def test_r2_d1_heredoc_and_quote_desync_hits_both_tiers(tool, cmd, monkeypatch):
     assert hh.secret_read_reason(tool, {"command": cmd})
     assert hh.destructive_reason(tool, {"command": cmd})
+    _codex_host(monkeypatch, "nt")
     assert decision(codex(cmd, tool)) == "deny"
+
+
+@pytest.mark.parametrize(("tool", "cmd"), R2_D1_BOTH_TIERS)
+def test_r2_d1_desync_on_posix_codex_host(tool, cmd, monkeypatch):
+    # posix 上 Codex 的 Bash 交給 bash／zsh：bash 讀法下真的會跑的錯位照擋。<# … #> 那一案只有 PowerShell 會跑
+    # Get-Content／Remove-Item，bash 讀起來是 heredoc 內文，所以 Bash 工具放行（不誤擋合法 bash），PowerShell 工具照擋。
+    _codex_host(monkeypatch, "posix")
+    assert hh.hook_shell(tool, "codex") == "sh"
+    if "<#" in cmd:
+        assert decision(codex(cmd, tool)) is None
+        assert decision(codex(cmd, "PowerShell")) == "deny"
+    else:
+        assert decision(codex(cmd, tool)) == "deny"
 
 
 @pytest.mark.parametrize(("tool", "cmd"), [
@@ -698,10 +726,12 @@ R2_NORMAL_WORKFLOW = [
 ]
 
 
+@pytest.mark.parametrize("host", ["nt", "posix"])
 @pytest.mark.parametrize(("tool", "cmd"), R2_NORMAL_WORKFLOW)
-def test_r2_normal_workflow_not_blocked(tool, cmd):
+def test_r2_normal_workflow_not_blocked(tool, cmd, host, monkeypatch):
     assert hh.secret_read_reason(tool, {"command": cmd}) is None
     assert hh.destructive_reason(tool, {"command": cmd}) is None
+    _codex_host(monkeypatch, host)
     assert decision(codex(cmd, tool)) is None
 
 
