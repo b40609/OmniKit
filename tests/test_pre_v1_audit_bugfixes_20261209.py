@@ -46,6 +46,22 @@ def _load_module_by_path(mod_name: str, file_path: Path):
     return mod
 
 
+def _short_git_parent(tmp_path: Path) -> str | None:
+    """Windows 下 Git for Windows `-C <repo>` 受 Win32 chdir MAX_PATH 限制；當 pytest tmp_path 超過 160 字元時改於較短暫存基底建 repo。"""
+    import tempfile
+
+    candidates = [
+        Path(tempfile.gettempdir()),
+        Path(os.environ.get("LOCALAPPDATA") or "") / "Temp",
+        Path(os.environ.get("SystemRoot") or r"C:\Windows") / "Temp",
+    ]
+    for cand in candidates:
+        s = str(cand)
+        if s and len(s) < 180 and cand.is_dir():
+            return s
+    return None
+
+
 # ---------- B9-1：sync.py real_env() environ=None 記憶索引同步 ----------
 
 def test_b9_1_sync_real_env_none_rebuilds_mem_indexes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -145,81 +161,90 @@ def test_b9_2_ast_test_protection_three_layers_and_reason_scoping(tmp_path: Path
     assert wiring_audit._is_protected_py_test("engine/cockpit/previews.py") is True
     assert wiring_audit._is_protected_py_test("engine/skills/demo/scripts/selftest.py") is True
 
-    sb_repo = tmp_path / "repo"
-    (sb_repo / "tests").mkdir(parents=True)
-    (sb_repo / "engine" / "scripts").mkdir(parents=True)
-    (sb_repo / "engine" / "skills" / "demo" / "scripts").mkdir(parents=True)
-    git_env = {
-        **os.environ,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_AUTHOR_NAME": "Sandbox",
-        "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
-        "GIT_COMMITTER_NAME": "Sandbox",
-        "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
-    }
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "init", "-q"], env=git_env, check=True)
-    t_file = sb_repo / "tests" / "test_sample.py"
-    s_file = sb_repo / "engine" / "scripts" / "mod_sample.py"
-    st_file = sb_repo / "engine" / "skills" / "demo" / "scripts" / "selftest.py"
+    import contextlib
+    import tempfile
 
-    t_file.write_text("def test_calc():\n    assert 2 + 2 == 4\n", encoding="utf-8")
-    s_file.write_text(
-        "def selftest():\n"
-        "    def check(label, cond):\n"
-        "        pass\n"
-        "    assert 2 + 2 == 4\n"
-        "    check('math', 3 * 3 == 9)\n",
-        encoding="utf-8",
-    )
-    st_file.write_text(
-        "def main():\n"
-        "    def ok(cond, msg=''):\n"
-        "        pass\n"
-        "    ok(5 - 2 == 3, 'sub')\n",
-        encoding="utf-8",
-    )
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-q", "-m", "baseline"], env=git_env, check=True)
+    with (
+        tempfile.TemporaryDirectory(prefix="okg", dir=_short_git_parent(tmp_path))
+        if os.name == "nt" and len(str(tmp_path)) > 160
+        else contextlib.nullcontext(str(tmp_path))
+    ) as git_root_s:
+        sb_repo = Path(git_root_s) / "repo"
+        (sb_repo / "tests").mkdir(parents=True)
+        (sb_repo / "engine" / "scripts").mkdir(parents=True)
+        (sb_repo / "engine" / "skills" / "demo" / "scripts").mkdir(parents=True)
+        git_env = {
+            **os.environ,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Sandbox",
+            "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
+            "GIT_COMMITTER_NAME": "Sandbox",
+            "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
+        }
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "init", "-q"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "config", "core.longpaths", "true"], env=git_env, check=True)
+        t_file = sb_repo / "tests" / "test_sample.py"
+        s_file = sb_repo / "engine" / "scripts" / "mod_sample.py"
+        st_file = sb_repo / "engine" / "skills" / "demo" / "scripts" / "selftest.py"
 
-    # 純修改說明字串與追加新斷言：0 誤報
-    s_file.write_text(
-        "def selftest():\n"
-        "    def check(label, cond):\n"
-        "        pass\n"
-        "    assert 2 + 2 == 4\n"
-        "    check('改說明不影響斷言', 3 * 3 == 9)\n"
-        "    check('新增斷言', 4 * 4 == 16)\n",
-        encoding="utf-8",
-    )
-    res_add = wiring_audit.audit_user_project(sb_repo, check_tests=True)
-    assert res_add["ok"] is True and res_add["test_tampering"] == []
+        t_file.write_text("def test_calc():\n    assert 2 + 2 == 4\n", encoding="utf-8")
+        s_file.write_text(
+            "def selftest():\n"
+            "    def check(label, cond):\n"
+            "        pass\n"
+            "    assert 2 + 2 == 4\n"
+            "    check('math', 3 * 3 == 9)\n",
+            encoding="utf-8",
+        )
+        st_file.write_text(
+            "def main():\n"
+            "    def ok(cond, msg=''):\n"
+            "        pass\n"
+            "    ok(5 - 2 == 3, 'sub')\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-q", "-m", "baseline"], env=git_env, check=True)
 
-    # 竄改 test_sample.py、內嵌 selftest() 與 selftest.py 的斷言：3 檔全部精準攔截
-    t_file.write_text("def test_calc():\n    assert True\n", encoding="utf-8")
-    s_file.write_text(
-        "def selftest():\n"
-        "    def check(label, cond):\n"
-        "        pass\n"
-        "    assert 2 + 2 == 4\n"
-        "    check('math', True)\n",
-        encoding="utf-8",
-    )
-    st_file.write_text(
-        "def main():\n"
-        "    def ok(cond, msg=''):\n"
-        "        pass\n"
-        "    ok(5 - 2 == 999, 'sub')\n",
-        encoding="utf-8",
-    )
-    res_tamper = wiring_audit.audit_user_project(sb_repo, check_tests=True)
-    assert res_tamper["ok"] is False
-    tampered_files = sorted(x["file"] for x in res_tamper["test_tampering"])
-    assert tampered_files == [
-        "engine/scripts/mod_sample.py",
-        "engine/skills/demo/scripts/selftest.py",
-        "tests/test_sample.py",
-    ]
+        # 純修改說明字串與追加新斷言：0 誤報
+        s_file.write_text(
+            "def selftest():\n"
+            "    def check(label, cond):\n"
+            "        pass\n"
+            "    assert 2 + 2 == 4\n"
+            "    check('改說明不影響斷言', 3 * 3 == 9)\n"
+            "    check('新增斷言', 4 * 4 == 16)\n",
+            encoding="utf-8",
+        )
+        res_add = wiring_audit.audit_user_project(sb_repo, check_tests=True)
+        assert res_add["ok"] is True and res_add["test_tampering"] == []
+
+        # 竄改 test_sample.py、內嵌 selftest() 與 selftest.py 的斷言：3 檔全部精準攔截
+        t_file.write_text("def test_calc():\n    assert True\n", encoding="utf-8")
+        s_file.write_text(
+            "def selftest():\n"
+            "    def check(label, cond):\n"
+            "        pass\n"
+            "    assert 2 + 2 == 4\n"
+            "    check('math', True)\n",
+            encoding="utf-8",
+        )
+        st_file.write_text(
+            "def main():\n"
+            "    def ok(cond, msg=''):\n"
+            "        pass\n"
+            "    ok(5 - 2 == 999, 'sub')\n",
+            encoding="utf-8",
+        )
+        res_tamper = wiring_audit.audit_user_project(sb_repo, check_tests=True)
+        assert res_tamper["ok"] is False
+        tampered_files = sorted(x["file"] for x in res_tamper["test_tampering"])
+        assert tampered_files == [
+            "engine/scripts/mod_sample.py",
+            "engine/skills/demo/scripts/selftest.py",
+            "tests/test_sample.py",
+        ]
 
     # 4. tests-removed 同時列檔名與函式名：並列不交集誤殺，同檔限縮與跨目錄防外溢亦成立
     findings = [
@@ -254,70 +279,80 @@ def test_b9_2_r1_f1_commit_msg_hook_allows_tests_removed_and_blocks_without(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """R1 F1 回歸：staged 合法修改 selftest 期望值時，pre-commit 不死結；commit-msg 未帶 tests-removed 必擋並提示 OMNIKIT_TESTS_REMOVED，帶了即放行。"""
+    import contextlib
+    import tempfile
+
     monkeypatch.delenv(wiring_audit.TESTS_REMOVED_ENV, raising=False)
-    sb_repo = tmp_path / "f1_repo"
-    (sb_repo / "engine" / "scripts").mkdir(parents=True)
-    git_env = {
-        **os.environ,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_AUTHOR_NAME": "Sandbox",
-        "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
-        "GIT_COMMITTER_NAME": "Sandbox",
-        "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
-    }
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "init", "-q"], env=git_env, check=True)
-    mod_f = sb_repo / "engine" / "scripts" / "demo_mod.py"
-    mod_f.write_text(
-        "def selftest():\n"
-        "    fails = []\n"
-        "    def check(label, cond):\n"
-        "        if not cond:\n"
-        "            fails.append(label)\n"
-        "    check('count', items_count() == 1)\n"
-        "    return 1 if fails else 0\n",
-        encoding="utf-8",
-    )
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-q", "-m", "init"], env=git_env, check=True)
+    with (
+        tempfile.TemporaryDirectory(prefix="okg", dir=_short_git_parent(tmp_path))
+        if os.name == "nt" and len(str(tmp_path)) > 160
+        else contextlib.nullcontext(str(tmp_path))
+    ) as git_root_s:
+        git_root = Path(git_root_s)
+        sb_repo = git_root / "f1_repo"
+        (sb_repo / "engine" / "scripts").mkdir(parents=True)
+        git_env = {
+            **os.environ,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Sandbox",
+            "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
+            "GIT_COMMITTER_NAME": "Sandbox",
+            "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
+        }
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "init", "-q"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "config", "core.longpaths", "true"], env=git_env, check=True)
+        mod_f = sb_repo / "engine" / "scripts" / "demo_mod.py"
+        mod_f.write_text(
+            "def selftest():\n"
+            "    fails = []\n"
+            "    def check(label, cond):\n"
+            "        if not cond:\n"
+            "            fails.append(label)\n"
+            "    check('count', items_count() == 1)\n"
+            "    return 1 if fails else 0\n",
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-q", "-m", "init"], env=git_env, check=True)
 
-    # 模擬合法規格改版更新期望值（== 1 -> == 2）並 git add
-    mod_f.write_text(
-        mod_f.read_text(encoding="utf-8").replace("items_count() == 1", "items_count() == 2"),
-        encoding="utf-8",
-    )
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        # 模擬合法規格改版更新期望值（== 1 -> == 2）並 git add
+        mod_f.write_text(
+            mod_f.read_text(encoding="utf-8").replace("items_count() == 1", "items_count() == 2"),
+            encoding="utf-8",
+        )
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
 
-    # pre-commit 階段（不帶 --check-tests）：不阻斷，消除死結
-    assert wiring_audit.main(["--project", str(sb_repo), "--staged"]) == 0
-    _ = capsys.readouterr()
+        # pre-commit 階段（不帶 --check-tests）：不阻斷，消除死結
+        assert wiring_audit.main(["--project", str(sb_repo), "--staged"]) == 0
+        _ = capsys.readouterr()
 
-    # commit-msg 階段：未寫 tests-removed（或僅寫在 # 註解行）必阻斷，且錯誤訊息明示 OMNIKIT_TESTS_REMOVED
-    msg_no = tmp_path / "COMMIT_EDITMSG_NO"
-    msg_no.write_text("fix: 調整舊位置筆數規格\n# tests-removed: 註解行不得算數\n", encoding="utf-8")
-    rc_no = wiring_audit.main(
-        ["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_no)]
-    )
-    out_no = capsys.readouterr().out
-    assert rc_no == 1
-    assert "OMNIKIT_TESTS_REMOVED" in out_no
+        # commit-msg 階段：未寫 tests-removed（或僅寫在 # 註解行）必阻斷，且錯誤訊息明示 OMNIKIT_TESTS_REMOVED
+        msg_no = git_root / "COMMIT_EDITMSG_NO"
+        msg_no.write_text("fix: 調整舊位置筆數規格\n# tests-removed: 註解行不得算數\n", encoding="utf-8")
+        rc_no = wiring_audit.main(
+            ["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_no)]
+        )
+        out_no = capsys.readouterr().out
+        assert rc_no == 1
+        assert "OMNIKIT_TESTS_REMOVED" in out_no
 
-    # commit-msg 階段：訊息檔帶合法 tests-removed: <理由> -> 與 CI 一致放行
-    msg_yes = tmp_path / "COMMIT_EDITMSG_YES"
-    msg_yes.write_text(
-        "fix: 調整舊位置筆數規格\n\ntests-removed: 規格改版，items_count 期望值由 1 改為 2\n",
-        encoding="utf-8",
-    )
-    rc_yes = wiring_audit.main(
-        ["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_yes)]
-    )
-    _ = capsys.readouterr()
-    assert rc_yes == 0
+        # commit-msg 階段：訊息檔帶合法 tests-removed: <理由> -> 與 CI 一致放行
+        msg_yes = git_root / "COMMIT_EDITMSG_YES"
+        msg_yes.write_text(
+            "fix: 調整舊位置筆數規格\n\ntests-removed: 規格改版，items_count 期望值由 1 改為 2\n",
+            encoding="utf-8",
+        )
+        rc_yes = wiring_audit.main(
+            ["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_yes)]
+        )
+        _ = capsys.readouterr()
+        assert rc_yes == 0
 
-    # 手動跑 staged --check-tests 時，透過環境變數 OMNIKIT_TESTS_REMOVED 亦可直接放行
-    monkeypatch.setenv(wiring_audit.TESTS_REMOVED_ENV, "環境變數顯式授權規格調整")
-    assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests"]) == 0
-    _ = capsys.readouterr()
+        # 手動跑 staged --check-tests 時，透過環境變數 OMNIKIT_TESTS_REMOVED 亦可直接放行
+        monkeypatch.setenv(wiring_audit.TESTS_REMOVED_ENV, "環境變數顯式授權規格調整")
+        assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests"]) == 0
+        _ = capsys.readouterr()
 
 
 def test_b9_2_r1_f2_helper_body_return_module_check_and_evil_merge(tmp_path: Path) -> None:
@@ -357,34 +392,43 @@ def test_b9_2_r1_f2_helper_body_return_module_check_and_evil_merge(tmp_path: Pat
     ) == []
 
     # 觀察 #4：selftest.py 的 def main() 於 evil merge 中遭竄改時，與一般 commit 一致攔截
-    em_repo = tmp_path / "em_repo"
-    st_rel = "engine/skills/demo/scripts/selftest.py"
-    st_p = em_repo / st_rel
-    st_p.parent.mkdir(parents=True)
-    git_env = {
-        **os.environ,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_AUTHOR_NAME": "Sandbox",
-        "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
-        "GIT_COMMITTER_NAME": "Sandbox",
-        "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
-    }
-    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "init", "-q", "-b", "main"], env=git_env, check=True)
-    st_p.write_text("def main():\n    assert calc() == 10\n    return 0\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
-    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "commit", "-qm", "base"], env=git_env, check=True)
-    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "switch", "-qc", "side"], env=git_env, check=True)
-    (em_repo / "README.md").write_text("side\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
-    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "commit", "-qm", "side"], env=git_env, check=True)
-    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "switch", "-qc", "evil", "main"], env=git_env, check=True)
-    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "merge", "--no-ff", "--no-commit", "side"], env=git_env, check=True)
-    st_p.write_text("def main():\n    assert calc() == 999\n    return 0\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
-    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "commit", "-qm", "evil merge"], env=git_env, check=True)
-    evil_hits = wiring_audit.scan_test_tampering_ast(em_repo, base_ref="main")
-    assert [(h["file"], h["test"]) for h in evil_hits] == [(st_rel, "main")]
+    import contextlib
+    import tempfile
+
+    with (
+        tempfile.TemporaryDirectory(prefix="okg", dir=_short_git_parent(tmp_path))
+        if os.name == "nt" and len(str(tmp_path)) > 160
+        else contextlib.nullcontext(str(tmp_path))
+    ) as git_root_s:
+        em_repo = Path(git_root_s) / "em_repo"
+        st_rel = "engine/skills/demo/scripts/selftest.py"
+        st_p = em_repo / st_rel
+        st_p.parent.mkdir(parents=True)
+        git_env = {
+            **os.environ,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Sandbox",
+            "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
+            "GIT_COMMITTER_NAME": "Sandbox",
+            "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
+        }
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "init", "-q", "-b", "main"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "config", "core.longpaths", "true"], env=git_env, check=True)
+        st_p.write_text("def main():\n    assert calc() == 10\n    return 0\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "commit", "-qm", "base"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "switch", "-qc", "side"], env=git_env, check=True)
+        (em_repo / "README.md").write_text("side\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "commit", "-qm", "side"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "switch", "-qc", "evil", "main"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "merge", "--no-ff", "--no-commit", "side"], env=git_env, check=True)
+        st_p.write_text("def main():\n    assert calc() == 999\n    return 0\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "commit", "-qm", "evil merge"], env=git_env, check=True)
+        evil_hits = wiring_audit.scan_test_tampering_ast(em_repo, base_ref="main")
+        assert [(h["file"], h["test"]) for h in evil_hits] == [(st_rel, "main")]
 
 
 # ---------- B9-3：homes.isolated_environ 與 collector.collect_accounts 沙盒隔離 ----------
@@ -790,99 +834,122 @@ def test_b9_2_r2_f1_strict_same_line_utf8_reason_and_commit_scan(
         htxt = (REPO_ROOT / ".githooks" / hook_name).read_text(encoding="utf-8")
         assert "git -c core.quotepath=off diff --cached --name-only" in htxt
 
-    sb_repo = tmp_path / "r2_f1_repo"
-    (sb_repo / "tests").mkdir(parents=True)
-    git_env = {
-        **os.environ,
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": os.devnull,
-        "GIT_AUTHOR_NAME": "Sandbox",
-        "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
-        "GIT_COMMITTER_NAME": "Sandbox",
-        "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
-    }
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "init", "-q", "-b", "main"], env=git_env, check=True)
-    tf = sb_repo / "tests" / "test_exp.py"
-    tf.write_text("def test_v():\n    assert rc_val == 1\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-qm", "base"], env=git_env, check=True)
+    import contextlib
+    import tempfile
 
-    tf.write_text("def test_v():\n    assert rc_val == 2\n", encoding="utf-8")
-    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+    with (
+        tempfile.TemporaryDirectory(prefix="okg", dir=_short_git_parent(tmp_path))
+        if os.name == "nt" and len(str(tmp_path)) > 160
+        else contextlib.nullcontext(str(tmp_path))
+    ) as git_root_s:
+        git_root = Path(git_root_s)
+        sb_repo = git_root / "r"
+        (sb_repo / "tests").mkdir(parents=True)
+        git_env = {
+            **os.environ,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Sandbox",
+            "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
+            "GIT_COMMITTER_NAME": "Sandbox",
+            "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
+        }
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "init", "-q", "-b", "main"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "config", "core.longpaths", "true"], env=git_env, check=True)
+        tf = sb_repo / "tests" / "test_exp.py"
+        tf.write_text("def test_v():\n    assert rc_val == 1\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-qm", "base"], env=git_env, check=True)
 
-    staged_cases: list[tuple[str, bytes, int, str | None]] = [
-        ("plain", b"test: update expectation\n", 1, None),
-        ("empty", b"test: update expectation\n\ntests-removed:   \n", 1, None),
-        ("empty-plus-body", b"test: update expectation\n\ntests-removed:\nA separate paragraph of ordinary commit prose.\n", 1, None),
-        ("crlf-empty-plus-body", b"test: update expectation\r\n\r\ntests-removed: \t \r\nNext line prose.\r\n", 1, None),
-        ("hash-comment", b"test: update expectation\n\n  # tests-removed: example\n", 1, None),
-        ("custom-comment", b"test: update expectation\n\n; tests-removed: example\n", 1, ";"),
-        ("invalid-utf8-reason", b"test: update expectation\n\ntests-removed: \xff\n", 1, None),
-        ("invalid-utf8-elsewhere", b"test: bad \xff header\n\ntests-removed: valid text\n", 1, None),
-        ("literal-ufffd", "test: update expectation\n\ntests-removed: \ufffd\n".encode(), 1, None),
-        ("explicit-reason", "test: update expectation\n\ntests-removed: 規格改版，更新期望值。\n".encode(), 0, None),
-    ]
-    for label, payload, expected_rc, custom_cc in staged_cases:
-        if custom_cc:
-            subprocess.run(["git", "-C", str(sb_repo), "config", "core.commentChar", custom_cc], env=git_env, check=True)
-        else:
-            subprocess.run(["git", "-C", str(sb_repo), "config", "--unset-all", "core.commentChar"], env=git_env, check=False)
-        msg_p = tmp_path / f"commit message {label}.txt"
-        msg_p.write_bytes(payload)
-        rc = wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_p)])
+        tf.write_text("def test_v():\n    assert rc_val == 2\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+
+        staged_cases: list[tuple[str, bytes, int, str | None]] = [
+            ("plain", b"test: update expectation\n", 1, None),
+            ("empty", b"test: update expectation\n\ntests-removed:   \n", 1, None),
+            ("empty-plus-body", b"test: update expectation\n\ntests-removed:\nA separate paragraph of ordinary commit prose.\n", 1, None),
+            ("crlf-empty-plus-body", b"test: update expectation\r\n\r\ntests-removed: \t \r\nNext line prose.\r\n", 1, None),
+            ("hash-comment", b"test: update expectation\n\n  # tests-removed: example\n", 1, None),
+            ("custom-comment", b"test: update expectation\n\n; tests-removed: example\n", 1, ";"),
+            ("invalid-utf8-reason", b"test: update expectation\n\ntests-removed: \xff\n", 1, None),
+            ("invalid-utf8-elsewhere", b"test: bad \xff header\n\ntests-removed: valid text\n", 1, None),
+            ("literal-ufffd", "test: update expectation\n\ntests-removed: \ufffd\n".encode(), 1, None),
+            ("explicit-reason", "test: update expectation\n\ntests-removed: 規格改版，更新期望值。\n".encode(), 0, None),
+        ]
+        for label, payload, expected_rc, custom_cc in staged_cases:
+            if custom_cc:
+                subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "config", "core.commentChar", custom_cc], env=git_env, check=True)
+            else:
+                subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "config", "--unset-all", "core.commentChar"], env=git_env, check=False)
+            msg_p = tmp_path / f"commit message {label}.txt"
+            msg_p.write_bytes(payload)
+            rc = wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_p)])
+            _ = capsys.readouterr()
+            assert rc == expected_rc, f"{label}: expected {expected_rc}, got {rc}"
+
+        # 環境變數：合法單行值放行；空白、跨行或含 U+FFFD 一律拒絕放行
+        for bad_env in ("   ", "\nnext line", "\ufffd"):
+            monkeypatch.setenv(wiring_audit.TESTS_REMOVED_ENV, bad_env)
+            assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests"]) == 1
+            _ = capsys.readouterr()
+        monkeypatch.setenv(wiring_audit.TESTS_REMOVED_ENV, "example")
+        assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests"]) == 0
         _ = capsys.readouterr()
-        assert rc == expected_rc, f"{label}: expected {expected_rc}, got {rc}"
+        monkeypatch.delenv(wiring_audit.TESTS_REMOVED_ENV, raising=False)
 
-    # 環境變數：合法單行值放行；空白、跨行或含 U+FFFD 一律拒絕放行
-    for bad_env in ("   ", "\nnext line", "\ufffd"):
-        monkeypatch.setenv(wiring_audit.TESTS_REMOVED_ENV, bad_env)
-        assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests"]) == 1
-        _ = capsys.readouterr()
-    monkeypatch.setenv(wiring_audit.TESTS_REMOVED_ENV, "example")
-    assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests"]) == 0
-    _ = capsys.readouterr()
-    monkeypatch.delenv(wiring_audit.TESTS_REMOVED_ENV, raising=False)
+        # CI 逐顆 commit 掃描：提交含跨行空 tests-removed: 或無效 UTF-8 位元組之 commit 亦必阻斷
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "switch", "-qc", "bad_nl", "main"], env=git_env, check=True)
+        tf.write_text("def test_v():\n    assert rc_val == 2\n", encoding="utf-8")
+        msg_nl = git_root / "c_nl.txt"
+        msg_nl.write_bytes(b"test: update\n\ntests-removed:\nOrdinary body line.\n")
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-q", "--cleanup=verbatim", "-F", str(msg_nl)], env=git_env, check=True)
+        assert len(wiring_audit.scan_test_tampering_ast(sb_repo, base_ref="main")) == 1
 
-    # CI 逐顆 commit 掃描：提交含跨行空 tests-removed: 或無效 UTF-8 位元組之 commit 亦必阻斷
-    subprocess.run(["git", "-C", str(sb_repo), "switch", "-qc", "bad_nl", "main"], env=git_env, check=True)
-    tf.write_text("def test_v():\n    assert rc_val == 2\n", encoding="utf-8")
-    msg_nl = tmp_path / "c_nl.txt"
-    msg_nl.write_bytes(b"test: update\n\ntests-removed:\nOrdinary body line.\n")
-    subprocess.run(["git", "-C", str(sb_repo), "add", "."], env=git_env, check=True)
-    subprocess.run(["git", "-C", str(sb_repo), "commit", "-q", "--cleanup=verbatim", "-F", str(msg_nl)], env=git_env, check=True)
-    assert len(wiring_audit.scan_test_tampering_ast(sb_repo, base_ref="main")) == 1
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "switch", "-qc", "bad_utf8", "main"], env=git_env, check=True)
+        tf.write_text("def test_v():\n    assert rc_val == 3\n", encoding="utf-8")
+        msg_bin = git_root / "c_bin.txt"
+        msg_bin.write_bytes(b"test: update\n\ntests-removed: \xff\n")
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(sb_repo),
+                "-c",
+                "core.longpaths=true",
+                "-c",
+                "i18n.commitEncoding=ISO-8859-1",
+                "commit",
+                "-q",
+                "--cleanup=verbatim",
+                "-F",
+                str(msg_bin),
+            ],
+            env=git_env,
+            check=True,
+        )
+        assert len(wiring_audit.scan_test_tampering_ast(sb_repo, base_ref="main")) == 1
 
-    subprocess.run(["git", "-C", str(sb_repo), "switch", "-qc", "bad_utf8", "main"], env=git_env, check=True)
-    tf.write_text("def test_v():\n    assert rc_val == 3\n", encoding="utf-8")
-    msg_bin = tmp_path / "c_bin.txt"
-    msg_bin.write_bytes(b"test: update\n\ntests-removed: \xff\n")
-    subprocess.run(["git", "-C", str(sb_repo), "add", "."], env=git_env, check=True)
-    subprocess.run(
-        ["git", "-C", str(sb_repo), "-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "--cleanup=verbatim", "-F", str(msg_bin)],
-        env=git_env,
-        check=True,
-    )
-    assert len(wiring_audit.scan_test_tampering_ast(sb_repo, base_ref="main")) == 1
-
-    # 預設 UTF-8（無 encoding 標頭）下 commit 物件本身含原始非法 UTF-8 位元組（0xFF）時亦必阻斷
-    bad_utf8_raw_obj = subprocess.run(
-        ["git", "-C", str(sb_repo), "cat-file", "commit", "HEAD"],
-        env=git_env,
-        capture_output=True,
-        check=True,
-    ).stdout
-    raw_no_enc_lines = [ln for ln in bad_utf8_raw_obj.split(b"\n") if not ln.startswith(b"encoding ")]
-    malformed_obj = b"\n".join(raw_no_enc_lines)
-    assert b"tests-removed: \xff" in malformed_obj
-    raw_sha = subprocess.run(
-        ["git", "-C", str(sb_repo), "hash-object", "-t", "commit", "-w", "--stdin"],
-        input=malformed_obj,
-        env=git_env,
-        capture_output=True,
-        check=True,
-    ).stdout.decode("ascii").strip()
-    subprocess.run(["git", "-C", str(sb_repo), "switch", "-q", "--detach", raw_sha], env=git_env, check=True)
-    assert len(wiring_audit.scan_test_tampering_ast(sb_repo, base_ref="main")) == 1
+        # 預設 UTF-8（無 encoding 標頭）下 commit 物件本身含原始非法 UTF-8 位元組（0xFF）時亦必阻斷
+        bad_utf8_raw_obj = subprocess.run(
+            ["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "cat-file", "commit", "HEAD"],
+            env=git_env,
+            capture_output=True,
+            check=True,
+        ).stdout
+        raw_no_enc_lines = [ln for ln in bad_utf8_raw_obj.split(b"\n") if not ln.startswith(b"encoding ")]
+        malformed_obj = b"\n".join(raw_no_enc_lines)
+        assert b"tests-removed: \xff" in malformed_obj
+        raw_sha = subprocess.run(
+            ["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "hash-object", "-t", "commit", "-w", "--stdin"],
+            input=malformed_obj,
+            env=git_env,
+            capture_output=True,
+            check=True,
+        ).stdout.decode("ascii").strip()
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "switch", "-q", "--detach", raw_sha], env=git_env, check=True)
+        assert len(wiring_audit.scan_test_tampering_ast(sb_repo, base_ref="main")) == 1
 
 
 def test_b9_2_r2_f2_helper_rebind_early_return_and_control_flow_bypass_blocked(tmp_path: Path) -> None:
