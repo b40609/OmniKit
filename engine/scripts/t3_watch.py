@@ -331,7 +331,11 @@ def _is_codex_session(payload: dict, e) -> bool:
     codex_home = str(e.get("CODEX_HOME") or "").strip().replace("\\", "/").rstrip("/").lower()
     if codex_home and norm_tpath and (norm_tpath == codex_home or norm_tpath.startswith(codex_home + "/")):
         return True
-    if e.get("CLAUDECODE") or e.get("CLAUDE_CODE_ENTRYPOINT") or e.get("CLAUDE_CONFIG_DIR"):
+    if (
+        e.get("CLAUDECODE")
+        or e.get("CLAUDE_CODE_ENTRYPOINT")
+        or (e.get("CLAUDE_CONFIG_DIR") and not e.get("CODEX_HOME"))
+    ):
         return False
     return not ("hookEventName" in payload and "hook_event_name" not in payload)
 

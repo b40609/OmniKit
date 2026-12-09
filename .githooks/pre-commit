@@ -37,8 +37,8 @@ if git diff --cached --name-only | grep -qE '^(data/|engine/(schema|scripts|skil
   git add .claude-plugin/marketplace.json .agents/plugins/marketplace.json
 fi
 
-# 2b. 程式碼、測試、技能或 workflow 有變動時，執行入口接線、防假綠燈與 AST 考卷保護鎖（B9-2）
+# 2b. 程式碼、測試、技能或 workflow 有變動時，執行入口接線與防假綠燈檢查（AST 考卷保護鎖移至 commit-msg 讀取 tests-removed:，防 F1 本機死結）
 if git diff --cached --name-only | grep -qE '^(data/|engine/(schema|scripts|skills|cockpit)/|scripts/|tests/|\.github/workflows/)'; then
   uv=$(command -v uv || echo "$LOCALAPPDATA/Programs/uv/uv.exe")
-  "$uv" run --quiet engine/scripts/wiring_audit.py --staged --check-tests || exit 1
+  "$uv" run --quiet engine/scripts/wiring_audit.py --staged || exit 1
 fi

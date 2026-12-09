@@ -113,9 +113,14 @@ def test_b9_2_ast_test_protection_three_layers_and_reason_scoping(tmp_path: Path
     wf_text = (REPO_ROOT / ".github" / "workflows" / "validate.yml").read_text(encoding="utf-8")
     assert re.search(r"^\s*-\s*run:\s*uv\s+run\s+engine/scripts/wiring_audit\.py\s+--check-tests\s*$", wf_text, re.MULTILINE)
 
-    # 2. 第二層：.githooks/pre-commit 涵蓋 tests/、engine/cockpit/、scripts/ 且帶 --staged --check-tests
-    hook_text = (REPO_ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
+    # 2. 第二層：.githooks/pre-commit 做接線與假綠燈檢查（不擋需讀訊息之考卷鎖防死結），
+    #    .githooks/commit-msg 結合 $1 訊息檔執行 --staged --check-tests --commit-msg-file "$1"
+    pre_hook_text = (REPO_ROOT / ".githooks" / "pre-commit").read_text(encoding="utf-8")
+    hook_text = (REPO_ROOT / ".githooks" / "commit-msg").read_text(encoding="utf-8")
+    assert "wiring_audit.py --staged" in pre_hook_text
+    assert "--check-tests" not in pre_hook_text
     assert "wiring_audit.py --staged --check-tests" in hook_text
+    assert 'wiring_audit.py --staged --check-tests --commit-msg-file "$1"' in hook_text
     pat_match = re.findall(r"grep\s+-qE\s+'([^']+)'", hook_text)
     assert pat_match, "找不到 pre-commit 的 grep -qE 觸發規則"
     audit_regex = re.compile(pat_match[-1])
@@ -129,6 +134,11 @@ def test_b9_2_ast_test_protection_three_layers_and_reason_scoping(tmp_path: Path
         ".github/workflows/validate.yml",
     ):
         assert audit_regex.search(must_match), f"pre-commit 正則漏涵蓋：{must_match}"
+    pre_pat_match = re.findall(r"grep\s+-qE\s+'([^']+)'", pre_hook_text)
+    assert pre_pat_match
+    pre_regex = re.compile(pre_pat_match[-1])
+    for must_match in ("tests/test_sample.py", "engine/cockpit/server.py", "scripts/cockpit.py"):
+        assert pre_regex.search(must_match)
 
     # 3. 第三層：wiring_audit 對 tests/、內嵌 def selftest/_selftest（含 check/ok）與 selftest.py 全保護
     assert wiring_audit._is_protected_py_test("engine/scripts/mod_sample.py") is True
@@ -238,6 +248,143 @@ def test_b9_2_ast_test_protection_three_layers_and_reason_scoping(tmp_path: Path
         ("tests/unit/test_helpers.py", "test_active_api"),
         ("tests/integration/test_helpers.py", "test_legacy_api"),
     ]
+
+
+def test_b9_2_r1_f1_commit_msg_hook_allows_tests_removed_and_blocks_without(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R1 F1 回歸：staged 合法修改 selftest 期望值時，pre-commit 不死結；commit-msg 未帶 tests-removed 必擋並提示 OMNIKIT_TESTS_REMOVED，帶了即放行。"""
+    monkeypatch.delenv(wiring_audit.TESTS_REMOVED_ENV, raising=False)
+    sb_repo = tmp_path / "f1_repo"
+    (sb_repo / "engine" / "scripts").mkdir(parents=True)
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "Sandbox",
+        "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
+        "GIT_COMMITTER_NAME": "Sandbox",
+        "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
+    }
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "init", "-q"], env=git_env, check=True)
+    mod_f = sb_repo / "engine" / "scripts" / "demo_mod.py"
+    mod_f.write_text(
+        "def selftest():\n"
+        "    fails = []\n"
+        "    def check(label, cond):\n"
+        "        if not cond:\n"
+        "            fails.append(label)\n"
+        "    check('count', items_count() == 1)\n"
+        "    return 1 if fails else 0\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-q", "-m", "init"], env=git_env, check=True)
+
+    # 模擬合法規格改版更新期望值（== 1 -> == 2）並 git add
+    mod_f.write_text(
+        mod_f.read_text(encoding="utf-8").replace("items_count() == 1", "items_count() == 2"),
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+
+    # pre-commit 階段（不帶 --check-tests）：不阻斷，消除死結
+    assert wiring_audit.main(["--project", str(sb_repo), "--staged"]) == 0
+    _ = capsys.readouterr()
+
+    # commit-msg 階段：未寫 tests-removed（或僅寫在 # 註解行）必阻斷，且錯誤訊息明示 OMNIKIT_TESTS_REMOVED
+    msg_no = tmp_path / "COMMIT_EDITMSG_NO"
+    msg_no.write_text("fix: 調整舊位置筆數規格\n# tests-removed: 註解行不得算數\n", encoding="utf-8")
+    rc_no = wiring_audit.main(
+        ["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_no)]
+    )
+    out_no = capsys.readouterr().out
+    assert rc_no == 1
+    assert "OMNIKIT_TESTS_REMOVED" in out_no
+
+    # commit-msg 階段：訊息檔帶合法 tests-removed: <理由> -> 與 CI 一致放行
+    msg_yes = tmp_path / "COMMIT_EDITMSG_YES"
+    msg_yes.write_text(
+        "fix: 調整舊位置筆數規格\n\ntests-removed: 規格改版，items_count 期望值由 1 改為 2\n",
+        encoding="utf-8",
+    )
+    rc_yes = wiring_audit.main(
+        ["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_yes)]
+    )
+    _ = capsys.readouterr()
+    assert rc_yes == 0
+
+    # 手動跑 staged --check-tests 時，透過環境變數 OMNIKIT_TESTS_REMOVED 亦可直接放行
+    monkeypatch.setenv(wiring_audit.TESTS_REMOVED_ENV, "環境變數顯式授權規格調整")
+    assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests"]) == 0
+    _ = capsys.readouterr()
+
+
+def test_b9_2_r1_f2_helper_body_return_module_check_and_evil_merge(tmp_path: Path) -> None:
+    """R1 F2 + 觀察 #3/#4 回歸：攔截掏空 helper 本體、強改 return 0、kwarg 恆真與 selftest.py evil-merge，且不誤判模組級 check()。"""
+    old_st = (
+        "def selftest():\n"
+        "    fails = []\n"
+        "    def check(label, cond):\n"
+        "        if not cond:\n"
+        "            fails.append(label)\n"
+        "    check('math', 2 + 2 == 4)\n"
+        "    check('real', compute() == 42)\n"
+        "    return 1 if fails else 0\n"
+    )
+    neuter_body = old_st.replace("        if not cond:\n            fails.append(label)\n", "        pass\n")
+    force_ret0 = old_st.replace("return 1 if fails else 0", "return 0")
+    kwarg_true = old_st.replace("check('real', compute() == 42)", "check('real', cond=True)")
+
+    h_neuter = wiring_audit.scan_test_tampering_ast(
+        REPO_ROOT, old_sources={"engine/scripts/mod_x.py": old_st}, new_sources={"engine/scripts/mod_x.py": neuter_body}
+    )
+    h_ret0 = wiring_audit.scan_test_tampering_ast(
+        REPO_ROOT, old_sources={"engine/scripts/mod_x.py": old_st}, new_sources={"engine/scripts/mod_x.py": force_ret0}
+    )
+    h_kw = wiring_audit.scan_test_tampering_ast(
+        REPO_ROOT, old_sources={"engine/scripts/mod_x.py": old_st}, new_sources={"engine/scripts/mod_x.py": kwarg_true}
+    )
+    assert len(h_neuter) == 1 and h_neuter[0]["rule"] == "assertion_modified_or_relaxed"
+    assert len(h_ret0) == 1 and h_ret0[0]["rule"] == "assertion_modified_or_relaxed"
+    assert len(h_kw) == 1 and h_kw[0]["rule"] == "assertion_tautology"
+
+    # 觀察 #3：模組級正式業務函式 check(home, env) 在 selftest 內被呼叫並改參數時 0 誤報
+    mod_old = "def check(home, env):\n    return True\n\ndef selftest():\n    res = check('/a', {})\n    assert res is True\n"
+    mod_new = "def check(home, env):\n    return True\n\ndef selftest():\n    res = check('/b', {'K': '1'})\n    assert res is True\n"
+    assert wiring_audit.scan_test_tampering_ast(
+        REPO_ROOT, old_sources={"engine/scripts/mod_prod.py": mod_old}, new_sources={"engine/scripts/mod_prod.py": mod_new}
+    ) == []
+
+    # 觀察 #4：selftest.py 的 def main() 於 evil merge 中遭竄改時，與一般 commit 一致攔截
+    em_repo = tmp_path / "em_repo"
+    st_rel = "engine/skills/demo/scripts/selftest.py"
+    st_p = em_repo / st_rel
+    st_p.parent.mkdir(parents=True)
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "Sandbox",
+        "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
+        "GIT_COMMITTER_NAME": "Sandbox",
+        "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
+    }
+    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "init", "-q", "-b", "main"], env=git_env, check=True)
+    st_p.write_text("def main():\n    assert calc() == 10\n    return 0\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "commit", "-qm", "base"], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "switch", "-qc", "side"], env=git_env, check=True)
+    (em_repo / "README.md").write_text("side\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "commit", "-qm", "side"], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "switch", "-qc", "evil", "main"], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "merge", "--no-ff", "--no-commit", "side"], env=git_env, check=True)
+    st_p.write_text("def main():\n    assert calc() == 999\n    return 0\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(em_repo), "-c", "core.longpaths=true", "commit", "-qm", "evil merge"], env=git_env, check=True)
+    evil_hits = wiring_audit.scan_test_tampering_ast(em_repo, base_ref="main")
+    assert [(h["file"], h["test"]) for h in evil_hits] == [(st_rel, "main")]
 
 
 # ---------- B9-3：homes.isolated_environ 與 collector.collect_accounts 沙盒隔離 ----------
@@ -419,6 +566,63 @@ def test_b9_4_cockpit_remote_tailscale_strictly_read_only(
         srv.shutdown()
         srv.server_close()
 
+    # 觀察 #7 回歸：全新冷啟動（零預熱）CockpitApp 直接承受遠端 Tailscale GET 端點掃描，沙盒磁碟嚴格 0 寫入
+    cold_home = tmp_path / "cold_home"
+    cold_state = tmp_path / "cold_state"
+    (cold_home / "repos").mkdir(parents=True)
+    cold_state.mkdir()
+    cold_app = server.CockpitApp(
+        state_dir=cold_state,
+        home_dir=cold_home,
+        default_repo_root=cold_home / "repos",
+        allowed_hosts={"audit-box.ts.net"},
+        t3_runner=lambda *_a, **_k: [],
+        cache_ttl=60.0,
+    )
+
+    def _disk_snapshot(roots: tuple[Path, ...]) -> dict[str, int]:
+        out: dict[str, int] = {}
+        for rt in roots:
+            for fp in sorted(rt.rglob("*")):
+                if fp.is_file():
+                    out[fp.relative_to(tmp_path).as_posix()] = fp.stat().st_mtime_ns
+        return out
+
+    before_cold = _disk_snapshot((cold_home, cold_state))
+    cold_srv = server.create_server("127.0.0.1", 0, app=cold_app)
+    cold_port = cold_srv.server_address[1]
+    cold_th = threading.Thread(target=cold_srv.serve_forever, daemon=True)
+    cold_th.start()
+    try:
+        cold_conn = http.client.HTTPConnection("127.0.0.1", cold_port, timeout=10)
+        remote_hdr = {"Host": "audit-box.ts.net", "Tailscale-User-Login": "viewer@example.com"}
+        for ep in (
+            "/api/session",
+            "/api/health",
+            "/api/overview",
+            "/api/overview?sync=1",
+            "/api/bootstrap",
+            "/api/bootstrap?refresh=1",
+            "/api/runtime",
+            "/api/tools",
+            "/api/tools?refresh=1",
+            "/api/accounts",
+            "/api/accounts?refresh=1",
+            "/api/snapshot",
+            "/api/reconcile/status",
+            "/api/memory",
+            "/api/kit/bundle",
+        ):
+            cold_conn.request("GET", ep, headers=remote_hdr)
+            r_c = cold_conn.getresponse()
+            _ = r_c.read()
+            assert r_c.status == 200, (ep, r_c.status)
+        cold_conn.close()
+        assert _disk_snapshot((cold_home, cold_state)) == before_cold
+    finally:
+        cold_srv.shutdown()
+        cold_srv.server_close()
+
 
 # ---------- B9-5：t3_watch 全域 CODEX_HOME 防雙重注入與輸出位元組守門 ----------
 
@@ -488,6 +692,19 @@ def test_b9_5_t3_watch_no_double_injection_with_codex_home_and_size_guard(
     )
     out_codex = t3_watch._mem_hot_for_codex(codex_payload, env=claude_env, state_dir=sb_state, home=sb_home)
     assert "採用單一真源規則" in out_codex
+
+    # 觀察 #1：無 transcript_path 且無 CLAUDECODE/CLAUDE_CODE_ENTRYPOINT，僅全域並存 CLAUDE_CONFIG_DIR 與 CODEX_HOME 時仍正常為 Codex 注入
+    both_homes_env = {
+        **homes.isolated_environ(sb_home),
+        "OMNIKIT_STATE_DIR": str(sb_state),
+        "TEMP": str(sb_tmp),
+        "TMP": str(sb_tmp),
+        "CLAUDE_CONFIG_DIR": str(sb_home / ".claude"),
+        "CODEX_HOME": str(sb_home / ".codex-custom"),
+    }
+    assert "採用單一真源規則" in t3_watch._mem_hot_for_codex(
+        claude_no_tp, env=both_homes_env, state_dir=sb_state, home=sb_home
+    )
 
     # 輸出長度守門：超長 notice 被捨棄、同文不重複附加、總 JSON 嚴守 MAX_OUTPUT_BYTES
     huge_notice = "OmniKit 自動盤點：" + ("模" * t3_watch.MAX_NOTICE_BYTES)
