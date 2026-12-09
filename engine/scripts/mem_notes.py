@@ -36,6 +36,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import mem
 import mem_gate
 import status as status_mod
+import transcript_parser
 
 NOTE_KINDS: dict[str, tuple[str, str]] = {"pitfall": ("pitfalls", "P"), "summary": ("summaries", "S")}
 NOTE_FOLDERS = tuple(folder for folder, _ in NOTE_KINDS.values())
@@ -365,41 +366,110 @@ def read_last_session(state_dir: Path, project_id: str) -> dict[str, Any]:
 
 START_INJECTION_MAX_BYTES = 1400   # 記號裡留存的「這一場開場實際注入」上限（與 SessionStart 整份 JSON 上限同）
 START_INJECTION_SCAN_BYTES = 512 * 1024   # 只掃 transcript 開頭這麼多 bytes：開場注入一定在最前面
-_START_BLOCK_RE = re.compile(r"⟦omnikit-mem [^\n⟧]*⟧[\s\S]*?⟦/omnikit-mem⟧")
+START_INJECTION_MAX_NODES = 20000         # 走訪單行 JSON 的節點上限（非遞迴，深層巢狀也不會爆堆疊）
+_START_BLOCK_RE = re.compile(r"⟦omnikit-mem [^\s⟧]+ [^\s⟧]+⟧[\s\S]*?⟦/omnikit-mem⟧")
+_START_HEAD_RE = re.compile(r"⟦omnikit-mem [^\s⟧]+ ([^\s⟧]+)⟧")
+_START_PARTS_RE = re.compile(r"(⟦omnikit-mem [^\s⟧]+ [^\s⟧]+⟧)([\s\S]*?)(⟦/omnikit-mem⟧)?")
+_START_END = "⟦/omnikit-mem⟧"
+START_DOMAIN_RE = re.compile(r"有效決策（([^）\n]+)）：")
 
 
-def _strings_in(obj: Any) -> list[str]:
-    if isinstance(obj, str):
-        return [obj]
-    if isinstance(obj, dict):
-        return [s for v in obj.values() for s in _strings_in(v)]
-    if isinstance(obj, list):
-        return [s for v in obj for s in _strings_in(v)]
-    return []
+def _walk_strings(obj: Any, *, max_nodes: int = START_INJECTION_MAX_NODES) -> list[str]:
+    """依文件順序收集 JSON 裡的字串；用明確的堆疊走訪，節點數有上限，不會 RecursionError。"""
+    out: list[str] = []
+    stack: list[Any] = [obj]
+    seen = 0
+    while stack and seen < max_nodes:
+        cur = stack.pop()
+        seen += 1
+        if isinstance(cur, str):
+            out.append(cur)
+        elif isinstance(cur, dict):
+            stack.extend(reversed(list(cur.values())))
+        elif isinstance(cur, list):
+            stack.extend(reversed(cur))
+    return out
 
 
-def extract_start_injection(transcript_path: str | Path, *, max_scan_bytes: int = START_INJECTION_SCAN_BYTES) -> str:
-    """從這一場的 transcript 開頭找出開場注入的 ⟦omnikit-mem⟧ 區塊（三家格式通用：逐行解 JSON 掃字串，解不開就掃原文）。
+def _is_hook_injection(entry: Any) -> bool:
+    """這一筆是不是三家 Hook／系統注入（不是使用者、工具輸出或 agent 寫的字）。
+
+    先過 transcript_parser.is_injected，再收窄到 Hook 與系統注入的那幾種：使用者貼進來、工具印出來、
+    isMeta 的指令輸出或壓縮摘要裡的 ⟦omnikit-mem⟧ 區塊都不算開場注入。
+    """
+    if not isinstance(entry, dict) or not transcript_parser.is_injected(entry):
+        return False
+    t = entry.get("type")
+    if t == "attachment":
+        att = entry.get("attachment") if isinstance(entry.get("attachment"), dict) else {}
+        return att.get("type") in ("hook_additional_context", "hook_success")
+    if t == "SYSTEM_MESSAGE":
+        return entry.get("source") == "SYSTEM_SDK"
+    if t == "response_item":
+        payload = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
+        return payload.get("role") == "developer"
+    return False
+
+
+def extract_start_injection(transcript_path: str | Path, project_id: str = "", *,
+                            max_scan_bytes: int = START_INJECTION_SCAN_BYTES) -> str:
+    """從這一場的 transcript 開頭找出開場注入的 ⟦omnikit-mem⟧ 區塊。
 
     SessionStart 契約是絕不寫檔，所以「開場實際注入了什麼」改由 Stop 從 transcript 擷取後記進 last-session.json（Q16）。
-    找不到、讀不到一律回空字串，不丟例外。
+    只認 Hook／系統注入的那幾筆（_is_hook_injection），且區塊標頭的專案代號要是 project_id（給了的話）；
+    解不開的行一律略過（認不出身分就不收）。找不到、讀不到、格式怪異一律回空字串，不丟例外。
     """
-    with contextlib.suppress(OSError):
+    want = str(project_id or "").strip().casefold()
+    try:
         with open(transcript_path, "rb") as fh:
             head = fh.read(max(0, int(max_scan_bytes)))
         for line in head.decode("utf-8", errors="ignore").splitlines():
-            if "omnikit-mem" not in line:  # \u6a19\u8a18\u672c\u8eab\u662f ASCII\uff1aJSON \u628a \u27e6 \u8f49\u7fa9\u6642\u4e5f\u7be9\u5f97\u5230
+            if "omnikit-mem" not in line:  # 標記本身是 ASCII：JSON 把左括號轉義時也篩得到
                 continue
             try:
-                texts = _strings_in(json.loads(line))
-            except ValueError:
-                texts = [line]
-            for text in texts:
-                m = _START_BLOCK_RE.search(text)
-                if m:
-                    raw = m.group(0).encode("utf-8")
-                    return m.group(0) if len(raw) <= START_INJECTION_MAX_BYTES else _one_line(m.group(0), START_INJECTION_MAX_BYTES)
+                entry = json.loads(line)
+            except (ValueError, RecursionError):
+                continue
+            if not _is_hook_injection(entry):
+                continue
+            for text in _walk_strings(entry):
+                for m in _START_BLOCK_RE.finditer(text):
+                    hm = _START_HEAD_RE.match(m.group(0))
+                    if want and (hm is None or hm.group(1).casefold() != want):
+                        continue
+                    return m.group(0)  # 這裡不截斷：先去敏再截（redact_start_block），憑證才不會被切半認不出
+    except Exception:  # noqa: BLE001  契約：Stop 不能因為擷取失敗而漏寫記號
+        return ""
     return ""
+
+
+def redact_start_block(text: str, *, state_dir: Path | None = None, env: dict[str, str] | None = None,
+                       max_bytes: int = START_INJECTION_MAX_BYTES) -> str:
+    """開場注入區塊去敏＋截斷，寫入記號與網頁顯示都走這裡。
+
+    mem.redact 會把 ⟦omnikit-mem⟧ 整塊剝掉（防召回回饋環），所以拆成頭、內容、尾，只對內容過 mem.redact 再接回；
+    先去敏再截斷，憑證才不會被切半後認不出來。截斷保留換行與結尾標記。開頭不是區塊標頭（格式不對）就回空字串。
+    """
+    m = _START_PARTS_RE.fullmatch((text or "").strip())
+    if not m:
+        return ""
+    head, body = m.group(1), m.group(2)
+    inner = mem.redact(body, state_dir=state_dir, env=env)
+    if body.startswith("\n") and not inner.startswith("\n"):
+        inner = "\n" + inner
+    if body.endswith("\n") and not inner.endswith("\n"):
+        inner += "\n"
+    budget = max(0, max_bytes - len(head.encode("utf-8")) - len(_START_END.encode("utf-8")))
+    raw = inner.encode("utf-8")
+    if len(raw) > budget:
+        inner = raw[: max(0, budget - 6)].decode("utf-8", errors="ignore").rstrip() + "\n…\n"
+    return head + inner + _START_END
+
+
+def start_block_domain(text: str) -> str:
+    """開場注入區塊自己寫的領域（「有效決策（work）：」那一行）；沒有決策那一行就回空字串。"""
+    m = START_DOMAIN_RE.search(text or "")
+    return m.group(1).strip().lower() if m else ""
 
 
 def note_session_stop(state_dir: Path, project_id: str, provider: str, session_id: str, added: int, *,
@@ -408,8 +478,10 @@ def note_session_stop(state_dir: Path, project_id: str, provider: str, session_i
     """Stop／壓縮時呼叫：記下最後一場，並把這一場寫的、還沒標對話的記憶歸給它。對話代號就是 session id。
 
     只認領這個領域寫下的記憶（same_domain）：專案改過領域後，舊領域留下的筆記不會被新領域的對話改寫。
-    start_injection：這一場開場實際注入的內容（extract_start_injection 擷取）；同一場後續 Stop 沒擷取到就沿用先前那份，
-    並記下寫入時的領域，讀的一方（Cockpit 記憶頁）只在領域完全相同時才顯示。
+    start_injection：這一場開場實際注入的內容（extract_start_injection 擷取）。同一場以第一次記下的為準：
+    之後的 Stop／壓縮不改內容也不改領域（專案中途改領域時，不能把舊領域的開場內容洗成新領域）。
+    寫入前先過 redact_start_block（只對區塊內容去敏）；這一場的領域（start_domain）第一次 Stop 就定錨，
+    優先取區塊自己寫的「有效決策（X）」，沒有才用這一刻專案的領域。
     """
     pid = status_mod.validate_project_id(project_id)
     key = session_id.strip()
@@ -424,10 +496,20 @@ def note_session_stop(state_dir: Path, project_id: str, provider: str, session_i
             "stop_ts": int(time.time()), "docs": (int(prev.get("docs") or 0) if same else 0) + max(0, int(added)),
             "compactions": (int(prev.get("compactions") or 0) if same else 0) + (1 if compacted else 0),
         }
-        injected = start_injection.strip() or (str(prev.get("start_injection") or "") if same else "")
-        if injected:
-            marker["start_injection"] = injected
-            marker["start_domain"] = (str(prev.get("start_domain") or "") if same and not start_injection.strip() else "") or dom
+        # 這一場的領域在第一次 Stop 就定錨；之後同一場的 Stop／壓縮只能沿用，不能改
+        anchor = str(prev.get("start_domain") or "").strip().lower() if same else ""
+        kept = str(prev.get("start_injection") or "") if same else ""
+        if kept:  # 舊記號沒有領域就維持空白（網頁不顯示），不拿這一刻的領域補
+            marker["start_injection"] = kept
+            marker["start_domain"] = anchor
+        else:
+            if start_injection.strip():
+                clean = redact_start_block(start_injection, state_dir=state_dir, env=env)
+                block_dom = start_block_domain(clean)
+                anchor = anchor or block_dom or str(dom or "").strip().lower()
+                if clean and (not block_dom or block_dom == anchor):  # 區塊自己寫的領域跟定錨不同就不收
+                    marker["start_injection"] = clean
+            marker["start_domain"] = anchor or str(dom or "").strip().lower()
         mem._atomic_write_text(_marker_path(state_dir, pid), json.dumps(marker, ensure_ascii=False) + "\n")
         claimed = 0
         for note in list_notes(state_dir, pid):

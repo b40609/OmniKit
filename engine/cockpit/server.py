@@ -1798,13 +1798,14 @@ def _make_handler(app: CockpitApp):
                     parts = [p for p in path.split("/") if p]
                     if len(parts) == 4 and parts[3] in ("forget", "supersede"):
                         pid = unquote(parts[2])
-                        doc_id = str(body.get("doc_id") or "")
+                        doc_id = body.get("doc_id", "")
+                        by = body.get("by", "")
+                        if not isinstance(doc_id, str) or not isinstance(by, str):
+                            raise ValueError("doc_id 與 by 欄位必須是字串")
                         if parts[3] == "forget":
                             res = memory_view.forget(app.state_dir, pid, doc_id, env=app.mem_env(), home=app.home_dir)
                         else:
-                            res = memory_view.supersede(
-                                app.state_dir, pid, doc_id, by=str(body.get("by") or ""), env=app.mem_env(), home=app.home_dir
-                            )
+                            res = memory_view.supersede(app.state_dir, pid, doc_id, by=by, env=app.mem_env(), home=app.home_dir)
                         self._send_json(HTTPStatus.OK, res)
                         return
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "找不到 API 端點"})

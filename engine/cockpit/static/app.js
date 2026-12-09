@@ -5,7 +5,26 @@
 const TABS = ["settings", "health", "memory"];
 const KINDS = [["decision", "決策"], ["pitfall", "踩坑"], ["summary", "收尾摘要"]];
 const STATUS_LABEL = { active: "現役", superseded: "已取代", proposed: "待確認", retracted: "已撤回", forgotten: "已忘掉" };
-const state = { token: null, writable: false, tab: "settings", loaded: {}, memProject: "", memKind: "pitfall", memView: null, armed: "" };
+const state = { token: null, writable: false, tab: "settings", loaded: {}, memProject: "", memKind: "pitfall", memView: null, memSearch: null, armed: "", armedBtn: null };
+
+// 兩段確認：同時間只會有一顆按鈕在等第二下；換按鈕、換分頁或重繪時把上一顆的文字復原
+function disarm() {
+  const b = state.armedBtn;
+  if (b && b.isConnected && b.dataset.label) {
+    b.textContent = b.dataset.label;
+    b.classList.remove("is-armed");
+  }
+  state.armed = "";
+  state.armedBtn = null;
+}
+function arm(btn, key, text) {
+  disarm();
+  btn.dataset.label = btn.textContent;
+  btn.textContent = text;
+  btn.classList.add("is-armed");
+  state.armed = key;
+  state.armedBtn = btn;
+}
 
 function esc(v) {
   return String(v ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -38,6 +57,7 @@ function toast(msg, kind = "ok") {
 
 function setTab(tab) {
   if (!TABS.includes(tab)) tab = "settings";
+  disarm();
   state.tab = tab;
   for (const t of TABS) $(`#tab-${t}`).hidden = t !== tab;
   document.querySelectorAll("[data-tab]").forEach((b) => {
@@ -108,7 +128,8 @@ document.addEventListener("click", async (ev) => {
       toast("已更新啟動方式");
       loadSettings();
     } else if (t.id === "server-stop") {
-      if (state.armed !== "server-stop") { state.armed = "server-stop"; t.textContent = "再按一次確認關閉"; return; }
+      if (state.armed !== "server-stop") { arm(t, "server-stop", "再按一次確認關閉"); return; }
+      disarm();
       await api("/api/server/stop", { method: "POST", body: {} });
       toast("控制台已關閉，可直接關掉這個分頁", "info");
     } else if (t.id === "health-run") {
@@ -120,7 +141,7 @@ document.addEventListener("click", async (ev) => {
     } else if (t.dataset.memSupersede) {
       await memAction(t, "supersede", t.dataset.memSupersede);
     } else if (t.id === "mem-search-clear") {
-      $("#mem-q").value = ""; renderMemory();
+      $("#mem-q").value = ""; state.memSearch = null; renderMemory();
     }
   } catch (e) {
     toast(e.message, "err");
@@ -163,6 +184,11 @@ async function loadMemoryProjects() {
   try {
     const d = await api("/api/memory");
     const sel = $("#mem-project");
+    if (d.registry_corrupt) {
+      sel.innerHTML = ""; sel.disabled = true;
+      root.innerHTML = `<div class="notice notice-err">${esc(d.error || "專案名冊讀不懂")}：不猜領域，記憶頁不讀也不寫。修好名冊後重新整理。</div>`;
+      return;
+    }
     if (d.isolated) {
       sel.innerHTML = ""; sel.disabled = true;
       root.innerHTML = `<div class="notice notice-info">${esc(d.reason || "記憶已隔離")}</div>`;
@@ -230,6 +256,7 @@ function memItem(r, { snippet = false } = {}) {
 }
 
 function renderMemory() {
+  disarm();
   const v = state.memView;
   const root = $("#mem-root");
   if (!v) return;
@@ -242,7 +269,7 @@ function renderMemory() {
       <div class="row-between wrap"><h2>搜尋「${esc(state.memSearch.query)}」：${state.memSearch.results.length} 筆</h2>
         <button type="button" class="btn btn-sm" id="mem-search-clear">清除搜尋</button></div>
       <div class="mem-list" id="mem-search-results">
-        ${state.memSearch.results.map((r) => memItem(r, { snippet: true })).join("") || '<p class="muted">查無符合的記憶（只搜這個專案、這個領域）。</p>'}
+        ${state.memSearch.results.map((r) => memItem(r, { snippet: true })).join("") || (state.memSearch.indexReady ? '<p class="muted">查無符合的記憶（只搜這個專案、這個領域）。</p>' : `<p class="muted">這個專案的搜尋索引還沒建立（網頁查詢不寫檔）。在終端機跑 <code>omnikit-mem reindex -p ${esc(state.memProject)}</code> 後再搜。</p>`)}
       </div>
     </div>` : "";
   root.innerHTML = `
@@ -278,12 +305,10 @@ function renderMemory() {
 async function memAction(btn, action, id) {
   const key = `${action}:${id}`;
   if (state.armed !== key) {
-    state.armed = key;
-    btn.textContent = action === "forget" ? "再按一次確認忘掉" : "再按一次確認取代";
-    btn.classList.add("is-armed");
+    arm(btn, key, action === "forget" ? "再按一次確認忘掉" : "再按一次確認取代");
     return;
   }
-  state.armed = "";
+  disarm();
   const res = await api(`/api/memory/${encodeURIComponent(state.memProject)}/${action}`, { method: "POST", body: { doc_id: id } });
   toast(action === "forget" ? `已忘掉 ${res.doc_id}` : `${res.doc_id} 已標成已取代`);
   const q = state.memSearch ? state.memSearch.query : "";
@@ -293,7 +318,7 @@ async function memAction(btn, action, id) {
 
 async function runSearch(q) {
   const res = await api(`/api/memory/${encodeURIComponent(state.memProject)}/search?q=${encodeURIComponent(q)}`);
-  state.memSearch = { query: res.query, results: res.results || [] };
+  state.memSearch = { query: res.query, results: res.results || [], indexReady: res.index_ready !== false };
   renderMemory();
 }
 

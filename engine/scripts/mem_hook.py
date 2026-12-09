@@ -187,11 +187,13 @@ def handle_stop(
         domain=proj["domain"],
         env=e,
     )
+    injected = ""
+    with contextlib.suppress(Exception):  # 擷取開場注入失敗不能連帶跳過記號與認領
+        injected = mem_notes.extract_start_injection(tpath, proj["project_id"])
     with contextlib.suppress(Exception):
         mem_notes.note_session_stop(sdir, proj["project_id"], str(res.get("provider") or ("agy" if is_agy else "")),
                                     sid or Path(tpath).stem, int(res.get("added") or 0), compacted=compacted,
-                                    domain=proj["domain"], env=e,
-                                    start_injection=mem_notes.extract_start_injection(tpath))
+                                    domain=proj["domain"], env=e, start_injection=injected)
         mem_notes.ensure_index(sdir, proj["project_id"], domain=proj["domain"], env=e)
     if is_agy:
         with contextlib.suppress(Exception):
