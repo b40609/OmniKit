@@ -1762,7 +1762,7 @@ INNER_LITERAL = re.compile(r"[\"']([^\"']+)[\"']")
 
 
 def is_secret_path(path: str, *, require_path_shape: bool = False, allow_text_name: bool = True) -> bool:
-    raw = str(path or "").strip().strip("\"'")
+    raw = str(path or "").strip().strip("\"'‘’‚‛“”„")
     if SECRET_DIR.search(raw):
         return True
     has_sep = "/" in raw or "\\" in raw
@@ -1815,14 +1815,21 @@ _SEARCH_CMDS = frozenset({"grep", "egrep", "fgrep", "rg", "findstr", "select-str
 # GNU grep 家族與 rg 會吃下一個參數（或同一個短旗標串剩下的字，如 -nf.env、-A3）當值的短旗標；e＝樣式、f＝從檔案讀樣式（等於讀那個檔）
 _GREP_SHORT_VALUE = frozenset("efmABCdD")
 _RG_SHORT_VALUE = frozenset("efgmABCjMtTErd")
-_GNU_LONG_VALUE = frozenset({
-    "--regexp", "--file", "--glob", "--iglob", "--include", "--exclude", "--exclude-from", "--exclude-dir", "--include-dir",
-    "--after-context", "--before-context", "--context", "--max-count", "--type", "--type-not", "--type-add", "--type-clear",
-    "--color", "--colour", "--colors", "--encoding", "--engine", "--sort", "--sortr", "--threads", "--max-depth",
-    "--max-filesize", "--max-columns", "--label", "--binary-files", "--devices", "--directories", "--replace",
-    "--path-separator", "--pre", "--pre-glob", "--ignore-file", "--context-separator", "--field-match-separator",
-    "--field-context-separator", "--dfa-size-limit", "--regex-size-limit", "--hostname-bin", "--hyperlink-format",
-    "--group-separator", "--generate", "--sort-files",
+# 只列「一定要吃一個值」的長旗標，而且 grep 與 rg 分開列（R2-D2）：把不吃值的旗標當成吃值，會把搜尋樣式吃掉、
+# 讓後面的檔案被當成樣式放行（grep --color KEY .env）；反過來認不得的長旗標只會讓下一個參數也被檢查，是安全的那一邊。
+# GNU grep（--help 實查）：--color／--colour 的值是選填、只能寫成 --color=WHEN，不吃下一個參數
+_GREP_LONG_VALUE = frozenset({
+    "--regexp", "--file", "--after-context", "--before-context", "--context", "--max-count", "--label", "--binary-files",
+    "--devices", "--directories", "--exclude", "--exclude-from", "--exclude-dir", "--include", "--group-separator",
+})
+# ripgrep（15.1 --help 實查）：--color 在 rg 要值；--sort-files 是開關
+_RG_LONG_VALUE = frozenset({
+    "--regexp", "--file", "--after-context", "--before-context", "--context", "--max-count", "--color", "--colors",
+    "--context-separator", "--dfa-size-limit", "--encoding", "--engine", "--field-context-separator",
+    "--field-match-separator", "--generate", "--glob", "--iglob", "--hostname-bin", "--hyperlink-format", "--ignore-file",
+    "--max-columns", "--max-depth", "--maxdepth", "--max-filesize", "--path-separator", "--pre", "--pre-glob",
+    "--regex-size-limit", "--replace", "--sort", "--sortr", "--threads", "--type", "--type-add", "--type-clear",
+    "--type-not",
 })
 # 常見不吃值的長旗標：認得它們，下一個參數才能放心當搜尋樣式（rg --hidden id_rsa src 不誤擋）
 _GNU_LONG_SWITCH = frozenset({
@@ -1838,6 +1845,8 @@ _GNU_LONG_SWITCH = frozenset({
     "--search-zip", "--crlf", "--glob-case-insensitive", "--initial-tab", "--no-unicode", "--auto-hybrid-regex",
     "--pretty", "--no-pretty", "--files", "--type-list", "--version", "--help", "--max-columns-preview",
     "--include-zero", "--no-column", "--no-follow", "--no-pcre2-unicode",
+    # grep 的 --color／--colour 只吃 --color=WHEN（rg 的 --color 要值，已在 _RG_LONG_VALUE 先處理）；rg --sort-files 是開關（R2-D2 反向誤擋）
+    "--color", "--colour", "--sort-files", "--no-group-separator", "--no-ignore-case",
 })
 # Select-String 參數（不分大小寫、可縮寫）：Pattern 是樣式；Path／LiteralPath 是檔案；Include／Exclude 是檔名樣式
 _SLS_VALUE_PARAMS = ("pattern", "path", "literalpath", "include", "exclude", "encoding", "context", "culture",
@@ -1846,9 +1855,35 @@ _SLS_VALUE_PARAMS = ("pattern", "path", "literalpath", "include", "exclude", "en
                      "progressaction")
 _SLS_SWITCH_PARAMS = ("simplematch", "casesensitive", "quiet", "list", "noemphasis", "notmatch", "allmatches", "raw",
                       "verbose", "debug")
+# 參數與別名照 pwsh 7 的 (Get-Command Select-String).Parameters 實查（R2-D2：-vb／-db 是 Verbose／Debug 開關，不吃值）
 _SLS_ALIASES = {"lp": "literalpath", "pspath": "literalpath", "ea": "erroraction", "wa": "warningaction",
                 "infa": "informationaction", "ev": "errorvariable", "wv": "warningvariable", "iv": "informationvariable",
-                "ov": "outvariable", "ob": "outbuffer", "pv": "pipelinevariable", "proga": "progressaction"}
+                "ov": "outvariable", "ob": "outbuffer", "pv": "pipelinevariable", "proga": "progressaction",
+                "vb": "verbose", "db": "debug"}
+# PowerShell 把這些也當引號與連字號（‘.env’、–Path）；bash 不認，所以只在照 PowerShell 規則看的時候換回 ASCII
+_PS_SQ = frozenset("'‘’‚‛")
+_PS_DQ = frozenset('"“”„')
+_PS_DASHES = "–—―"
+
+
+def _ps_dash(tok: str) -> str:
+    return "-" + tok[1:] if tok[:1] and tok[0] in _PS_DASHES else tok
+
+
+def _unquoted_group(s: str) -> bool:
+    """引號外有沒有 ( ) { }（PowerShell 的 @( … )、( … ) 子運算式與 script block）：有的話參數位置算不準。"""
+    quote = None
+    for ch in s:
+        if quote:
+            if ch in quote:
+                quote = None
+        elif ch in _PS_SQ:
+            quote = _PS_SQ
+        elif ch in _PS_DQ:
+            quote = _PS_DQ
+        elif ch in "(){}":
+            return True
+    return False
 
 
 def _ps_param(flag: str, value_params: tuple[str, ...], switch_params: tuple[str, ...], aliases: dict) -> str | None:
@@ -1878,9 +1913,10 @@ def _take_ps_array(t: list[str], i: int) -> tuple[list[str], int]:
     return [x for x in vals if x], i
 
 
-def _partition_search_tokens(toks: list[str]) -> tuple[list[str], list[str]] | None:
+def _partition_search_tokens(toks: list[str], raw: str = "") -> tuple[list[str], list[str]] | None:
     """若該段指令主命令為搜尋工具（grep/rg/findstr/Select-String 等），回傳（確定是搜尋樣式的參數, 其他所有要檢查的參數）。
-    無法判別為搜尋指令時回傳 None。只有「確定是樣式」的才不檢查；檔案、檔名 glob、其他旗標的值一律進第二個清單。"""
+    無法判別為搜尋指令時回傳 None。只有「確定是樣式」的才不檢查；檔案、檔名 glob、其他旗標的值一律進第二個清單。
+    raw 是這段的原文：Select-String 的參數裡有 @( … )、( … ) 或 { } 時位置算不準，全部檢查（R2-D2）。"""
     t = list(toks)
     while t and (ENV_ASSIGN.fullmatch(t[0]) or t[0].lower() in WRAPPERS):
         t.pop(0)
@@ -1890,10 +1926,11 @@ def _partition_search_tokens(toks: list[str]) -> tuple[list[str], list[str]] | N
     if cmd not in _SEARCH_CMDS:
         return None
     if cmd in ("select-string", "sls"):
-        return _partition_sls(t[1:])
+        return ([], t[1:]) if _unquoted_group(raw) else _partition_sls(t[1:])
     if cmd == "findstr":
         return _partition_findstr(t[1:])
     short_value = _RG_SHORT_VALUE if cmd == "rg" else _GREP_SHORT_VALUE
+    long_value = _RG_LONG_VALUE if cmd == "rg" else _GREP_LONG_VALUE
 
     pat_toks: list[str] = []
     other: list[str] = []
@@ -1924,7 +1961,7 @@ def _partition_search_tokens(toks: list[str]) -> tuple[list[str], list[str]] | N
                 elif i + 1 < len(t):
                     pat_toks.append(t[i + 1])
                     i += 1
-            elif name in _GNU_LONG_VALUE:
+            elif name in long_value:
                 has_file_pat_source |= name == "--file"
                 if eq:
                     other.append(val)
@@ -1964,44 +2001,67 @@ def _partition_search_tokens(toks: list[str]) -> tuple[list[str], list[str]] | N
     return pat_toks, other
 
 
+# findstr 的開關可以連寫（/i/c:KEY、/ic:KEY、-i）：第一個「字母:」之後到 token 結尾都是那個開關的值（實測 /c:KEY/i 的樣式是 KEY/i）
+_FINDSTR_VALUE = re.compile(r"[/-][A-Za-z/]*?([A-Za-z]):(.*)", re.DOTALL)
+_FINDSTR_SWITCHES = re.compile(r"[/-][A-Za-z/]+")
+
+
 def _partition_findstr(args: list[str]) -> tuple[list[str], list[str]]:
-    """findstr：/C:字串 是樣式；/G:檔（從檔案讀樣式）、/F:檔（從檔案讀檔名清單）、/D:目錄 都會讀；其餘 /X 開關不吃值。"""
+    """findstr：/C:字串 是樣式；/G:檔（從檔案讀樣式）、/F:檔（從檔案讀檔名清單）、/D:目錄 都會讀；其餘 /X 開關不吃值。
+    連寫的開關照 findstr 的規則拆（R2-D2：/i/c:KEY .env、/i/f:.env KEY）；看不懂的開關 token 一律檢查。"""
     pat_toks: list[str] = []
     other: list[str] = []
     has_explicit = False
     positional: list[str] = []
     for tok in args:
-        low = tok.lower()
-        if low.startswith(("/c:", "-c:")):
-            has_explicit = True
-            pat_toks.append(tok[3:])
-        elif low.startswith(("/g:", "/f:", "/d:", "-g:", "-f:", "-d:")):
-            has_explicit |= low[1] == "g"
-            other.append(tok[3:])
-        elif re.fullmatch(r"[/-][A-Za-z](?::\S*)?(?:/[A-Za-z](?::\S*)?)*", tok):
+        if len(tok) > 1 and tok[0] in "/-":
+            m = _FINDSTR_VALUE.fullmatch(tok)
+            if m:
+                letter, val = m.group(1).lower(), m.group(2)
+                if letter == "c":
+                    has_explicit = True
+                    pat_toks.append(val)
+                elif letter in "gfd":
+                    has_explicit |= letter == "g"
+                    other.append(val)
+            elif not _FINDSTR_SWITCHES.fullmatch(tok):
+                other.append(tok)
             continue
-        else:
-            positional.append(tok)
+        positional.append(tok)
     for idx, tok in enumerate(positional):
         (pat_toks if idx == 0 and not has_explicit else other).append(tok)
     return pat_toks, other
 
 
 def _partition_sls(args: list[str]) -> tuple[list[str], list[str]]:
-    """Select-String：參數不分大小寫、可縮寫、可寫 -Param:值；值可為逗號陣列。位置 0 是 Pattern、位置 1 起是 Path。"""
+    """Select-String：參數不分大小寫、可縮寫、可寫 -Param:值；值可為逗號陣列。位置 0 是 Pattern、位置 1 起是 Path。
+    `--` 之後全是位置參數；認不出或有歧義的參數（PowerShell 會報錯）不吃值，但下一個位置參數也照樣檢查（R2-D2）。"""
     pat_toks: list[str] = []
     other: list[str] = []
-    positional: list[list[str]] = []
+    positional: list[tuple[list[str], bool]] = []  # (值, 前一個是認不出的參數＝可能其實是它的值)
     has_pattern = False
+    end = prev_unknown = False
     i = 0
     while i < len(args):
-        tok = args[i]
-        if not tok.startswith("-") or tok == "-":
+        tok = _ps_dash(args[i])
+        if end or not tok.startswith("-") or tok == "-":
             vals, i = _take_ps_array(args, i)
-            positional.append(vals)
+            positional.append((vals, prev_unknown))
+            prev_unknown = False
+            continue
+        prev_unknown = False
+        if tok == "--":
+            end = True
+            i += 1
             continue
         flag, colon, inline = tok.partition(":")
         param = _ps_param(flag, _SLS_VALUE_PARAMS, _SLS_SWITCH_PARAMS, _SLS_ALIASES)
+        if param is None:
+            if colon and inline:
+                other.append(inline)
+            prev_unknown = True
+            i += 1
+            continue
         if param in _SLS_SWITCH_PARAMS:
             i += 1
             continue
@@ -2014,9 +2074,9 @@ def _partition_sls(args: list[str]) -> tuple[list[str], list[str]]:
             has_pattern = True
             pat_toks.extend(vals)
         else:
-            other.extend(vals)  # Path／LiteralPath／Include／Exclude，以及認不出或有歧義的參數：一律檢查
-    for idx, vals in enumerate(positional):
-        (pat_toks if idx == 0 and not has_pattern else other).extend(vals)
+            other.extend(vals)  # Path／LiteralPath／Include／Exclude 與其他參數的值：一律檢查
+    for idx, (vals, ambiguous) in enumerate(positional):
+        (pat_toks if idx == 0 and not has_pattern and not ambiguous else other).extend(vals)
     return pat_toks, other
 
 
@@ -2028,7 +2088,39 @@ def _secret_in_token(t: str, *, allow_text_name: bool = True) -> bool:
     )
 
 
-def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
+def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None):
+    for seg in _split_shell_segments(cmd):
+        parsed = _shell_tokens(seg)
+        own_reader = _is_own_reader_command(parsed, cwd=cwd)
+        try:
+            sh_toks = shlex.split(seg, posix=not ps_rules)
+        except ValueError:
+            sh_toks = []
+        toks = [t for t in dict.fromkeys(parsed + sh_toks + seg.split()) if t]
+        if not toks:
+            continue
+        verbs = {re.split(r"[/\\]", t)[-1].lower().removesuffix(".exe") for t in toks}
+        redirect_in = "<" in seg
+        api_read = bool(READ_API.search(seg))
+        # 兩種分詞都分一次再取聯集：posix shlex 會把 Windows 反斜線當跳脫吃掉（C:\Users\u\.ssh\id_rsa → C:Usersu.sshid_rsa），
+        # _shell_tokens 保留反斜線（R1 D2）；Codex／Antigravity 在 Windows 上的 shell 工具名一律是 Bash
+        splits = [] if (redirect_in or api_read) else [
+            s for s in (_partition_search_tokens(parsed, seg), _partition_search_tokens(sh_toks, seg) if sh_toks else None)
+            if s is not None]
+        if splits:
+            # Q18：只看被讀的檔案路徑；搜尋樣式（rg -n id_rsa、grep -rn .env src/）只是關鍵字，不是讀檔
+            hits = [t for _, file_toks in splits for t in file_toks if _secret_in_token(t, allow_text_name=True)]
+        else:
+            hits = [t for t in toks if _secret_in_token(t, allow_text_name=True)]
+        if own_reader:
+            hits = [t for t in hits if not SECRET_DIR.search(t.strip("\"'"))]
+        if hits and (verbs & READ_VERBS or redirect_in or api_read):
+            return f"不用 shell 把機密檔 {Path(hits[0].strip('<>')).name} 的內容讀進對話；要用的話請程式從環境變數讀"
+    return None
+
+
+def secret_read_reason(tool: str, inp: dict, cwd: str | None = None, shell: str | None = None):
+    """第一級：讀寫機密檔一律擋。shell＝"sh"（確定是 bash／zsh）、"ps"（確定是 PowerShell）或 None（不明，兩種規則都看）。"""
     if tool in ("Read", "NotebookRead"):
         p = inp.get("file_path") or inp.get("notebook_path") or ""
         if is_secret_path(p):
@@ -2049,34 +2141,10 @@ def secret_read_reason(tool: str, inp: dict, cwd: str | None = None):
             if is_secret_path(p):
                 return f"不用 apply_patch 讀寫機密檔 {Path(p).name}（安全底線：不讀取、不印出、不寫死金鑰）"
     if tool in ("Bash", "PowerShell"):
-        cmd = _strip_data_heredocs(_command_text(inp), tool)
-        for seg in _split_shell_segments(cmd):
-            parsed = _shell_tokens(seg)
-            own_reader = _is_own_reader_command(parsed, cwd=cwd)
-            try:
-                sh_toks = shlex.split(seg, posix=(tool != "PowerShell"))
-            except ValueError:
-                sh_toks = []
-            toks = [t for t in dict.fromkeys(parsed + sh_toks + seg.split()) if t]
-            if not toks:
-                continue
-            verbs = {re.split(r"[/\\]", t)[-1].lower().removesuffix(".exe") for t in toks}
-            redirect_in = "<" in seg
-            api_read = bool(READ_API.search(seg))
-            # 兩種分詞都分一次再取聯集：posix shlex 會把 Windows 反斜線當跳脫吃掉（C:\Users\u\.ssh\id_rsa → C:Usersu.sshid_rsa），
-            # _shell_tokens 保留反斜線（R1 D2）；Codex／Antigravity 在 Windows 上的 shell 工具名一律是 Bash
-            splits = [] if (redirect_in or api_read) else [
-                s for s in (_partition_search_tokens(parsed), _partition_search_tokens(sh_toks) if sh_toks else None)
-                if s is not None]
-            if splits:
-                # Q18：只看被讀的檔案路徑；搜尋樣式（rg -n id_rsa、grep -rn .env src/）只是關鍵字，不是讀檔
-                hits = [t for _, file_toks in splits for t in file_toks if _secret_in_token(t, allow_text_name=True)]
-            else:
-                hits = [t for t in toks if _secret_in_token(t, allow_text_name=True)]
-            if own_reader:
-                hits = [t for t in hits if not SECRET_DIR.search(t.strip("\"'"))]
-            if hits and (verbs & READ_VERBS or redirect_in or api_read):
-                return f"不用 shell 把機密檔 {Path(hits[0].strip('<>')).name} 的內容讀進對話；要用的話請程式從環境變數讀"
+        for view, is_psview in _command_views(_command_text(inp), tool, shell):
+            why = _shell_secret_reason(view, tool == "PowerShell" or is_psview, cwd)
+            if why:
+                return why
     return None
 
 
@@ -2114,13 +2182,18 @@ _DELETE_EXES = {"rm", "unlink", "shred", "remove-item", "ri", "del", "erase", "r
 _CMD_SWITCH_EXES = {"rd", "rmdir", "del", "erase"}  # cmd.exe 內建：/s /q 是開關不是路徑
 _DB_CLIENTS = {"sqlite3", "sqlite", "psql", "pgcli", "mysql", "mariadb", "mycli", "sqlcmd", "osql", "isql", "duckdb",
                "mongosh", "mongo", "clickhouse", "clickhouse-client", "cockroach", "redis-cli", "bq", "snowsql", "usql",
-               "litecli", "turso", "invoke-sqlcmd", "wrangler", "supabase", "neonctl"}
-_INLINE_INTERP = {"python", "python3", "py", "node", "bun", "deno", "ruby", "perl", "php"}
+               "litecli", "turso", "invoke-sqlcmd", "wrangler", "supabase", "neonctl", "dbshell", "dbconsole"}
+# 帶版本號的也算（python3.12、pypy3、php8.2；R2-D4）
+_INLINE_INTERP_RE = re.compile(r"(?:python|pypy|ruby|perl|php)(?:\d+(?:\.\d+)*)?|py|node(?:js)?|bun|deno")
 _INLINE_FLAGS = {"-c", "-e", "--eval", "-r", "eval", "-p", "--print"}
 # 內嵌程式旗標可合併或黏著程式碼（python -uc、-c"…"、perl -ne）；寬鬆認：多認只是多比對一次 SQL，漏認才是破口（R1 D4）
 _INLINE_SHORT = re.compile(r"-[A-Za-z]*[ceEpr]")
+# 直譯器吃一個值的前置旗標（值不是腳本檔）：python -W／-X、ruby／perl -I、php -d、node --env-file…（R2-D4）
 _INTERP_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs", "--require", "--import", "--loader",
-                                 "--experimental-loader", "-C", "--conditions", "--input-type", "--title"})
+                                 "--experimental-loader", "-C", "--conditions", "--input-type", "--title", "-I", "-d",
+                                 "-x", "-F", "-K", "-T", "-0", "-z", "-t", "--env-file", "--env-file-if-exists",
+                                 "--preload", "--cwd", "--config", "--inspect-port", "--stack-size", "--max-old-space-size"})
+_SCRIPT_LIKE = re.compile(r"(?i).*(?:[/\\]|\.(?:py|pyw|pyz|js|mjs|cjs|ts|mts|cts|tsx|jsx|rb|pl|pm|php|phar)$)")
 _EVAL_EXES = frozenset({"eval", "iex", "invoke-expression"})
 _SQL_RULES = (
     ("sql-drop", re.compile(
@@ -2155,21 +2228,66 @@ _SH_FRAME_RESET = frozenset({"then", "do", "else", "elif", "!"})
 _SH_WORD_END = frozenset(" \t\r\n;&|()<>")
 _SH_BARE_WORD = re.compile(r"[^\s;&|()<>'\"`\\$]+")
 _HEREDOC_WORD = re.compile(r"""(?:[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+""", re.DOTALL)
+_PS_HERE_OPEN = re.compile(r"@([" + "".join(_PS_SQ | _PS_DQ) + r"])[ \t]*\r?\n")
+
+
+def _heredoc_delim(word: str) -> str | None:
+    """heredoc 分隔字照 bash 規則做引號移除（R2-D1）：'…' 裡全是字面字元（含 " 與 \\）、"…" 裡只有 \\ 接 $ ` " \\ 才是跳脫、
+    引號外 \\x 是 x。所以 <<'A"B' 的結束行是 A"B，不是 AB。含 $、` 或換行的分隔字各版 shell 行為不一，回 None（當看不懂）。"""
+    if "$" in word or "`" in word:
+        return None
+    out: list[str] = []
+    i, n = 0, len(word)
+    while i < n:
+        ch = word[i]
+        if ch == "'":
+            j = word.find("'", i + 1)
+            if j < 0:
+                return None
+            out.append(word[i + 1:j])
+            i = j + 1
+        elif ch == '"':
+            i += 1
+            while i < n and word[i] != '"':
+                if word[i] == "\\" and i + 1 < n and word[i + 1] in '"\\$`':
+                    i += 1
+                out.append(word[i])
+                i += 1
+            if i >= n:
+                return None
+            i += 1
+        elif ch == "\\":
+            if i + 1 >= n:
+                return None
+            out.append(word[i + 1])
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    delim = "".join(out)
+    return delim if delim and "\n" not in delim else None
 
 
 def _sh_scan(cmd: str, ps: bool = False) -> dict:
-    """引號、$()／``／<()、{ } ( ) 群組與 if/while/for/case 控制結構感知的 shell 掃描。回傳 dict：
+    """引號、$()／``／${}／<()、{ } ( ) 群組與 if/while/for/case 控制結構感知的 shell 掃描。回傳 dict：
     heredocs：每個 heredoc 的運算子位置 op、分隔字 delim、quoted（分隔字有沒有加引號）、內文範圍 body＝(起, 結束行起點)、
               done（有沒有找到結束行）與所在的簡單指令 frame（frame 記開頭位置、有沒有接 pipe／<()、外層 frame 與連結種類）；
     comments：引號外、heredoc 內文外真正的 # 註解範圍；stmts：最外層以 ; && || & 換行切開的敘述範圍（heredoc 內文算進所屬敘述）；
-    complete：引號、括號或 heredoc 沒收尾時為 False；procsub：出現過 <() 或 >()。
-    ps=True 照 PowerShell 規則：反引號是跳脫字元、反斜線是一般字元、沒有 heredoc、{ } 一律是 script block。"""
+    complete：引號、括號或 heredoc 沒收尾、或碰到跟 bash 對不準的寫法時為 False；procsub：出現過 <() 或 >()。
+    跟 bash 對不準就當看不懂（R2-D1）：heredoc 寫在反引號或 ${…} 裡、外層的 heredoc 還沒讀內文就換行進了 $(…)（bash 5.2 起
+    $(…) 自己讀自己的 heredoc）、群組收尾時裡面的 heredoc 還沒讀。
+    ps=True 照 PowerShell 規則：反引號是跳脫字元、反斜線是一般字元、全形引號也是引號、沒有 heredoc、{ } 一律是 script block、
+    @' … '@ here-string 與 --% 之後到行尾都是字面文字；lt 記下程式位置上的 <（PowerShell 保留給未來用，整段會 ParserError）。"""
     n = len(cmd)
     heredocs: list[dict] = []
     comments: list[tuple[int, int]] = []
     stmts: list[tuple[int, int]] = []
     pending: list[dict] = []
-    res = {"heredocs": heredocs, "comments": comments, "stmts": stmts, "complete": True, "procsub": False}
+    # esc：引號外的 \' \"（字面引號）；ansi：$'…' 的範圍。後面的切段器不懂這兩種，_sh_main_text 會把它們中和掉
+    res = {"heredocs": heredocs, "comments": comments, "stmts": stmts, "complete": True, "procsub": False, "lt": [],
+           "esc": [], "ansi": []}
+    sq_chars = _PS_SQ if ps else frozenset("'")
+    dq_chars = _PS_DQ if ps else frozenset('"')
 
     def frame(start: int, parent=None, link=None, sub_pos: int = -1) -> dict:
         return {"start": start, "words": 0, "piped": False, "procsub": False, "parent": parent, "link": link,
@@ -2205,6 +2323,18 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             stmt_start = at + width
         cont = width == 2 and cmd[at] in "&|"
 
+    def pop() -> bool:
+        """收掉一層；這層裡開的 heredoc 還沒讀到內文就收尾，bash 各版讀法不一，當看不懂。"""
+        top = stack.pop()
+        if any(h["ctx"] is top for h in pending):
+            res["complete"] = False
+            return False
+        return True
+
+    def push_param(c: dict) -> None:
+        word_start(c)
+        stack.append({"kind": "param", "frame": c["frame"], "in_word": True, "depth": 0})
+
     i = 0
     while i < n:
         c = stack[-1]
@@ -2212,14 +2342,52 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
         if c["kind"] == "dq":
             if ch == ("`" if ps else "\\"):
                 i += 2
-            elif ch == '"':
+            elif ch in dq_chars:
                 stack.pop()
                 i += 1
             elif cmd.startswith("$(", i):
                 push("subst", i + 2, "subst", i)
                 i += 2
+            elif not ps and cmd.startswith("${", i):
+                push_param(c)
+                i += 2
             elif ch == "`":
                 push("bt", i + 1, "subst", i)
+                i += 1
+            else:
+                i += 1
+            continue
+        if c["kind"] == "param":  # ${…}：裡面的空白、< 與 # 都是字的一部分，不是運算子
+            if ch == "\\":
+                if cmd[i + 1:i + 2] in ("'", '"'):
+                    res["esc"].append(i)
+                i += 2
+            elif ch == "'":
+                j = cmd.find("'", i + 1)
+                if j < 0:
+                    res["complete"] = False
+                    break
+                i = j + 1
+            elif ch == '"':
+                stack.append({"kind": "dq", "frame": c["frame"], "in_word": True, "depth": 0})
+                i += 1
+            elif cmd.startswith("$((", i):
+                stack.append({"kind": "arith", "frame": c["frame"], "in_word": False, "depth": 2, "open": "("})
+                i += 3
+            elif cmd.startswith("$(", i):
+                push("subst", i + 2, "subst", i)
+                i += 2
+            elif cmd.startswith("${", i):
+                push_param(c)
+                i += 2
+            elif ch == "`":
+                push("bt", i + 1, "subst", i)
+                i += 1
+            elif cmd.startswith("<<", i):  # bash 在 ${…} 裡不開 heredoc，但這裡要是被當成 heredoc 就會漏看，乾脆當看不懂
+                res["complete"] = False
+                break
+            elif ch == "}":
+                stack.pop()
                 i += 1
             else:
                 i += 1
@@ -2229,9 +2397,10 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
                 push("subst", i + 2, "subst", i)
                 i += 2
                 continue
-            if ch == "(":
+            opener = c.get("open", "(")
+            if ch == opener:
                 c["depth"] += 1
-            elif ch == ")":
+            elif ch == {"(": ")", "[": "]"}[opener]:
                 c["depth"] -= 1
                 if c["depth"] <= 0:
                     stack.pop()
@@ -2241,13 +2410,16 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
         if ch not in " \t\r\n":
             cont = False
         if c["kind"] == "bt" and ch == "`":
-            stack.pop()
+            if not pop():
+                break
             i += 1
             continue
         if ch == ("`" if ps else "\\"):
             if cmd.startswith("\n", i + 1) or cmd.startswith("\r\n", i + 1):  # 續行
                 i += 2 if cmd[i + 1] == "\n" else 3
                 continue
+            if not ps and cmd[i + 1:i + 2] in ("'", '"'):
+                res["esc"].append(i)
             word_start(c)
             i += 2
             continue
@@ -2265,21 +2437,38 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             comments.append((i, j + 2))
             i = j + 2
             continue
-        if ch == "'" or (not ps and cmd.startswith("$'", i)):
+        if ps and not c["in_word"]:
+            m = _PS_HERE_OPEN.match(cmd, i)
+            if m:  # here-string：結束行要頂格寫 '@／"@；內文全當字面（@"…"@ 裡的 $(…) 也不記 <，只會少剝不會多剝）
+                closers = _PS_SQ if m.group(1) in _PS_SQ else _PS_DQ
+                e = next((k for k in range(m.end() - 1, n - 1)
+                          if cmd[k] == "\n" and cmd[k + 1] in closers and cmd.startswith("@", k + 2)), -1)
+                if e < 0:
+                    res["complete"] = False
+                    break
+                word_start(c)
+                i = e + 3
+                continue
+            if cmd.startswith("--%", i) and (i + 3 >= n or cmd[i + 3] in " \t\r\n"):  # 停止解析：到行尾都是字面
+                j = cmd.find("\n", i)
+                i = n if j < 0 else j
+                continue
+        if ch in sq_chars or (not ps and cmd.startswith("$'", i)):
             word_start(c)
             if ch == "$":
                 j = i + 2
                 while j < n and cmd[j] != "'":
                     j += 2 if cmd[j] == "\\" else 1
             else:
-                j = cmd.find("'", i + 1)
-                j = n if j < 0 else j
+                j = next((k for k in range(i + 1, n) if cmd[k] in sq_chars), n)
             if j >= n:
                 res["complete"] = False
                 break
+            if ch == "$":
+                res["ansi"].append((i, j + 1))
             i = j + 1
             continue
-        if ch == '"':
+        if ch in dq_chars:
             word_start(c)
             stack.append({"kind": "dq", "frame": f, "in_word": True, "depth": 0})
             i += 1
@@ -2292,6 +2481,15 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             word_start(c)
             stack.append({"kind": "arith", "frame": f, "in_word": False, "depth": 2})
             i += 3
+            continue
+        if not ps and cmd.startswith("$[", i):  # 舊式算術 $[ … ]：裡面的 << 是位移
+            word_start(c)
+            stack.append({"kind": "arith", "frame": f, "in_word": False, "depth": 1, "open": "["})
+            i += 2
+            continue
+        if not ps and cmd.startswith("${", i):
+            push_param(c)
+            i += 2
             continue
         if cmd.startswith("$(", i) or (ps and cmd.startswith("@(", i)):
             push("subst", i + 2, "subst", i)
@@ -2313,7 +2511,8 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             continue
         if ch == ")":
             if c["kind"] in ("paren", "subst", "procsub"):
-                stack.pop()
+                if not pop():
+                    break
                 if c["kind"] == "paren":
                     stack[-1]["in_word"] = False
             i += 1
@@ -2323,7 +2522,8 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             i += 1
             continue
         if ch == "}" and c["kind"] == "brace" and (ps or (not c["in_word"] and f["words"] == 0)):
-            stack.pop()
+            if not pop():
+                break
             stack[-1]["in_word"] = False
             i += 1
             continue
@@ -2332,16 +2532,23 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             i += 3
             continue
         if not ps and cmd.startswith("<<", i):
+            # 反引號裡的跳脫規則跟 $(…) 不同（"`echo \" ; cat <<'EOF' \"`" 在 bash 根本沒有 heredoc），對不準就當看不懂（R2-D1）
+            if any(s["kind"] in ("bt", "param") for s in stack):
+                res["complete"] = False
+                break
             j = i + 2
             strip_tabs = cmd.startswith("-", j)
             j += 1 if strip_tabs else 0
             while j < n and cmd[j] in " \t":
                 j += 1
             m = _HEREDOC_WORD.match(cmd, j)
-            delim = m.group(0).replace("'", "").replace('"', "").replace("\\", "") if m else ""
-            if m and delim:
+            if m:
+                delim = _heredoc_delim(m.group(0))
+                if delim is None:
+                    res["complete"] = False
+                    break
                 h = {"op": i, "frame": f, "quoted": any(q in m.group(0) for q in "'\"\\"), "strip_tabs": strip_tabs,
-                     "delim": delim, "body": None, "done": False}
+                     "delim": delim, "body": None, "done": False, "ctx": c, "word_end": m.end()}
                 heredocs.append(h)
                 pending.append(h)
                 c["in_word"] = False
@@ -2380,6 +2587,8 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             i += width
             continue
         if ch in "<>":
+            if ps and ch == "<" and not c["in_word"]:
+                res["lt"].append(i)
             c["in_word"] = False
             i += 1
             while i < n and cmd[i] in "<>&|" and not cmd.startswith("<<", i) and cmd[i:i + 2] not in ("<(", ">("):
@@ -2387,6 +2596,10 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             continue
         if ch == "\n":
             if pending:
+                if any(h["ctx"] is not c for h in pending):
+                    # 外層的 heredoc 還沒讀內文就換行進了 $(…)：bash 5.2 先讀 $(…) 自己的 heredoc，舊版不一定（R2-D1）
+                    res["complete"] = False
+                    break
                 pos = i + 1
                 last_end = n
                 for h in pending:
@@ -2394,7 +2607,7 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
                     while j <= n:
                         e = cmd.find("\n", j)
                         e = n if e < 0 else e
-                        line = cmd[j:e].rstrip("\r")
+                        line = cmd[j:e]  # 照 bash 逐字比對：EOF\r 不是 EOF（R2-D1）
                         if (line.lstrip("\t") if h["strip_tabs"] else line) == h["delim"]:
                             h["body"], h["done"] = (pos, j), True
                             pos, last_end = e + 1, e
@@ -2431,7 +2644,8 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
                     i = end
                     continue
                 if w in _SH_GROUP_CLOSE and c["kind"] == "kw":
-                    stack.pop()
+                    if not pop():
+                        break
                     stack[-1]["in_word"] = False
                     i = end
                     continue
@@ -2480,14 +2694,28 @@ def _heredoc_is_data(cmd: str, h: dict) -> bool:
     return True
 
 
-def _strip_data_heredocs(cmd: str, tool: str = "Bash") -> str:
+def _ps_parse_fails(cmd: str) -> bool:
+    """PowerShell 先把整段解析完才執行：程式位置有 < 就整段 ParserError、一行都不跑（pwsh 7 -Command 實測）。"""
+    return "<" in cmd and bool(_sh_scan(cmd, ps=True)["lt"])
+
+
+def _maybe_powershell(tool: str, shell: str | None) -> bool:
+    """這個指令可能交給 PowerShell 跑：PowerShell 工具、確定是 PowerShell，或 shell 不明（Codex 在 Windows 上的
+    shell 工具名一律是 Bash，實際用 pwsh 跑；R2-D1）。"""
+    return tool == "PowerShell" or shell in (None, "ps")
+
+
+def _strip_data_heredocs(cmd: str, tool: str = "Bash", shell: str | None = None) -> str:
     """拿掉「只是資料」的 heredoc 內文（`cat > f <<'EOF'`、`git commit -m "$(cat <<'EOF' … EOF)"` 寫提交訊息）：內文是寫進檔案的文字，
     不是要執行的指令。未加引號的分隔字（內文的 $(…) 會被執行）、接 shell／直譯器／資料庫用戶端、接 pipe（含 `\\` 續行到下一行的 pipe）
-    或 <()、>() 的 heredoc 一律保留。PowerShell 沒有 heredoc，原樣回傳。"""
-    if tool == "PowerShell" or "<<" not in cmd:
+    或 <()、>() 的 heredoc 一律保留。PowerShell 沒有 heredoc，原樣回傳。
+    shell 不明時（可能是 pwsh）只有在 PowerShell 會整段 ParserError 時才剝：否則 pwsh 會把「內文」當程式一行一行跑（R2-D1）。"""
+    if tool == "PowerShell" or shell == "ps" or "<<" not in cmd:
         return cmd
     scan = _sh_scan(cmd)
     if not scan["complete"] or scan["procsub"]:
+        return cmd
+    if shell != "sh" and not _ps_parse_fails(cmd):
         return cmd
     out: list[str] = []
     last = 0
@@ -2500,34 +2728,188 @@ def _strip_data_heredocs(cmd: str, tool: str = "Bash") -> str:
     return "".join(out)
 
 
-def user_confirmed(tool: str, inp: dict) -> bool:
-    """`# omnikit:user-confirmed` 只認「引號外、heredoc 內文外、整個指令最後」那一個真註解；apply_patch 等非 shell 工具一律不認
-    （patch 內文的註解不是確認，R1 D5）。"""
-    if tool not in ("Bash", "PowerShell"):
-        return False
-    cmd = _command_text(inp)
-    if "omnikit:user-confirmed" not in cmd:
-        return False
-    scan = _sh_scan(cmd, ps=(tool == "PowerShell"))
+def _ps_view(cmd: str) -> str:
+    """把指令照 PowerShell 規則改寫成「用 bash 規則切段、分詞也得到同樣結構」的字串（R2-D1）：
+    雙引號裡反斜線是一般字元（換成 /，免得 "C:\\x\\" 的 \\" 被當跳脫、把後面的 ; Remove-Item 吞進字串）、反引號才是跳脫；
+    全形引號、連字號換回 ASCII；<# … #> 與 # 註解拿掉；here-string 換成一個雙引號字串（@" … "@ 裡的 $( … ) 照樣是程式）。"""
+    out: list[str] = []
+    stack: list[dict] = [{"kind": "code", "depth": 0, "closer": False}]
+    i, n = 0, len(cmd)
+    while i < n:
+        st = stack[-1]
+        ch = cmd[i]
+        if st["kind"] == "dq":
+            end = st.get("end")
+            if end is not None and i >= end:
+                out.append('"')
+                stack.pop()
+                i = end + 3
+                continue
+            if ch == "`":
+                nxt = cmd[i + 1:i + 2]
+                out.append("'" if nxt in _PS_DQ or nxt == "'" else "_" if nxt in ("`", "\\") else nxt)
+                i += 2
+                continue
+            if end is None and ch in _PS_DQ:
+                if i + 1 < n and cmd[i + 1] in _PS_DQ:  # "" 是跳脫的引號
+                    out.append("'")
+                    i += 2
+                    continue
+                out.append('"')
+                stack.pop()
+                i += 1
+                continue
+            if cmd.startswith("$(", i):
+                out.append("$(")
+                stack.append({"kind": "code", "depth": 0, "closer": True})
+                i += 2
+                continue
+            out.append("/" if ch == "\\" else "'" if ch in _PS_DQ or ch in _PS_SQ else ch)
+            i += 1
+            continue
+        # 程式：跳脫掉的引號、#、括號是字面字元，換成 _，免得被 bash 規則當成開字串或註解；跳脫的 ; | & 照樣留著（多切一段只會多檢查）
+        if ch == "`":
+            nxt = cmd[i + 1:i + 2]
+            out.append(" " if nxt in ("\n", "\r") else "_" if nxt in _PS_SQ or nxt in _PS_DQ or nxt in "#{}()`\\<>$" else nxt)
+            i += 3 if cmd.startswith("\r\n", i + 1) else 2
+            continue
+        if cmd.startswith("<#", i):
+            j = cmd.find("#>", i + 2)
+            out.append(" ")
+            i = n if j < 0 else j + 2
+            continue
+        if ch == "#" and (i == 0 or cmd[i - 1] in " \t\r\n;|&({"):
+            j = cmd.find("\n", i)
+            i = n if j < 0 else j
+            continue
+        m = _PS_HERE_OPEN.match(cmd, i)
+        if m:
+            closers = _PS_SQ if m.group(1) in _PS_SQ else _PS_DQ
+            e = next((k for k in range(m.end() - 1, n - 1)
+                      if cmd[k] == "\n" and cmd[k + 1] in closers and cmd.startswith("@", k + 2)), n)
+            if m.group(1) in _PS_SQ:  # @' … '@ 全是字面
+                body = cmd[m.end():e].replace("\\", "/").replace("`", "_").replace("$", "_")
+                out.append('"' + "".join("'" if c in _PS_DQ else c for c in body) + '"')
+                i = e + 3
+            else:
+                out.append('"')
+                stack.append({"kind": "dq", "end": e})
+                i = m.end()
+            continue
+        if ch in _PS_SQ:
+            j = next((k for k in range(i + 1, n) if cmd[k] in _PS_SQ), n)
+            out.append("'" + cmd[i + 1:j] + ("'" if j < n else ""))
+            i = j + 1
+            continue
+        if ch in _PS_DQ:
+            out.append('"')
+            stack.append({"kind": "dq", "end": None})
+            i += 1
+            continue
+        if cmd.startswith("--%", i) and (i + 3 >= n or cmd[i + 3] in " \t\r\n"):
+            j = cmd.find("\n", i)
+            j = n if j < 0 else j
+            out.append(cmd[i:j])
+            i = j
+            continue
+        if ch == "(":
+            st["depth"] += 1
+        elif ch == ")":
+            if st["depth"] == 0 and st["closer"]:
+                out.append(")")
+                stack.pop()
+                i += 1
+                continue
+            st["depth"] = max(0, st["depth"] - 1)
+        out.append("-" if ch in _PS_DASHES else ch)
+        i += 1
+    return "".join(out)
+
+
+def _sh_main_text(cmd: str, scan: dict) -> str:
+    """bash 真正會當指令解析的部分：heredoc 內文與結束行換成空行、`<<分隔字` 換成 `< /dev/null`（還是從 stdin 讀）、
+    引號外的 \\' \\" 與 $'…' 裡的跳脫換成 _。後面的切段器不懂 heredoc 與這些跳脫，會被結束行 A"B、內文的引號或 echo \\'
+    帶歪、把之後真的會跑的指令當成字串（R2-D1）。scan 要是同一個 cmd 的完整掃描結果。"""
+    n = len(cmd)
+    edits: list[tuple[int, int, str]] = []
+    for h in scan["heredocs"]:
+        edits.append((h["op"], h["word_end"], "< /dev/null"))
+        if h["body"]:
+            s, e = h["body"]
+            line_end = cmd.find("\n", e)
+            edits.append((s, n if line_end < 0 else line_end, ""))
+    edits += [(i, i + 2, "__") for i in scan["esc"]]
+    edits += [(s, e, "'" + re.sub(r"\\.", "__", cmd[s + 2:e - 1]) + "'") for s, e in scan["ansi"]]
+    out: list[str] = []
+    last = 0
+    for s, e, rep in sorted(edits):
+        if s < last:
+            continue
+        out.append(cmd[last:s] + rep)
+        last = e
+    out.append(cmd[last:])
+    return "".join(out)
+
+
+def _command_views(cmd: str, tool: str, shell: str | None) -> list[tuple[str, bool]]:
+    """第一級與第二級要看的版本：(指令, 是不是 _ps_view 改寫版)，任一個版本命中就算命中。
+    一律看原文（bash 規則下剝掉資料 heredoc）；照 bash 規則掃得完整時加看 _sh_main_text（不會被 heredoc 與跳脫帶歪），
+    掃不完整時改成每一行各自當一個指令再看一次；可能交給 PowerShell 跑而且 PowerShell 不會整段 ParserError 時，
+    再加看 PowerShell 規則的改寫版（R2-D1）。"""
+    base = _strip_data_heredocs(cmd, tool, shell)
+    views = [(base, False)]
+    if tool != "PowerShell" and shell != "ps":
+        scan = _sh_scan(base)
+        extra = [_sh_main_text(base, scan)] if scan["complete"] else base.splitlines()
+        views += [(v, False) for v in extra if v.strip() and v != base]
+    if _maybe_powershell(tool, shell) and (tool == "PowerShell" or shell == "ps" or not _ps_parse_fails(cmd)):
+        pv = _ps_view(cmd)
+        if pv != base:
+            views.append((pv, True))
+    return views
+
+
+def _trailing_marker(cmd: str, ps: bool) -> bool:
+    scan = _sh_scan(cmd, ps=ps)
     if not scan["complete"] or not scan["comments"]:
         return False
     s, e = scan["comments"][-1]
     return not cmd[e:].strip() and bool(USER_CONFIRMED_RE.match(cmd, s, e))
 
 
+def user_confirmed(tool: str, inp: dict, shell: str | None = None) -> bool:
+    """`# omnikit:user-confirmed` 只認「引號外、heredoc 內文外、整個指令最後」那一個真註解；apply_patch 等非 shell 工具一律不認
+    （patch 內文的註解不是確認，R1 D5）。shell 不明時 bash 或 PowerShell 規則任一個看得出是尾端註解就算
+    （Codex 在 Windows 用 pwsh 跑 "C:\\old\\" # … 時，bash 規則會把 \\" 當跳脫；R2-D1）。"""
+    if tool not in ("Bash", "PowerShell"):
+        return False
+    cmd = _command_text(inp)
+    if "omnikit:user-confirmed" not in cmd:
+        return False
+    if tool == "PowerShell" or shell == "ps":
+        modes = (True,)
+    elif shell == "sh" or _ps_parse_fails(cmd):
+        # PowerShell 會整段 ParserError（例如 cat <<'EOF'）就只可能是 bash 跑：照 bash 規則，heredoc 內文裡的標記不算
+        modes = (False,)
+    else:
+        modes = (False, True)
+    return any(_trailing_marker(cmd, ps) for ps in modes)
+
+
 def _interp_inline(rest: list[str]) -> bool:
-    """直譯器（python、node…）這次跑的是指令裡看得到的程式：-c／-e 內嵌（不限位置、可合併或黏著）、`-` 或沒給腳本檔改從
-    stdin／heredoc／pipe 讀程式、或 python -m sqlite3 這類資料庫模組（R1 D4）。給了腳本檔就看不到內容，不猜。"""
+    """直譯器（python、node…）這次跑的是指令裡看得到的程式：-c／-e 內嵌（任何位置、可合併或黏著，前面有沒認得的值旗標也算；
+    R2-D4）、`-` 或沒給腳本檔改從 stdin／heredoc／pipe 讀程式、或 python -m sqlite3 這類資料庫模組（R1 D4）。
+    給了腳本檔就看不到內容，不猜；看起來不像腳本檔的位置參數（可能是認不得的旗標值）不算腳本檔，繼續往後看。"""
+    if any(t in _INLINE_FLAGS or t.startswith(("--eval=", "--print=")) or _INLINE_SHORT.match(t) for t in rest):
+        return True
     i = 0
     while i < len(rest):
         t = rest[i]
-        if t in _INLINE_FLAGS or t.startswith(("--eval=", "--print=")) or _INLINE_SHORT.match(t):
-            return True
         if t == "-" or t.startswith("<"):
             return True
         if t == "-m":
             return i + 1 < len(rest) and _strip_exe_suffix(_exe_name(rest[i + 1]))[0] in _DB_CLIENTS
-        if not t.startswith("-"):
+        if not t.startswith("-") and _SCRIPT_LIKE.fullmatch(t):
             return False
         i += 2 if t in _INTERP_VALUE_FLAGS else 1
     return True
@@ -2539,7 +2921,7 @@ def _runs_sql(stmt: str) -> bool:
         toks = [v for v, _, _ in _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))]
         names = [_strip_exe_suffix(_exe_name(t))[0] for t in toks]
         for k, nm in enumerate(names):
-            if nm in _DB_CLIENTS or (nm in _INLINE_INTERP and _interp_inline(toks[k + 1:])):
+            if nm in _DB_CLIENTS or (_INLINE_INTERP_RE.fullmatch(nm) and _interp_inline(toks[k + 1:])):
                 return True
     return False
 
@@ -2583,11 +2965,15 @@ def _rebuildable_target(raw: str) -> bool:
     p = str(raw or "").strip().strip("\"'").replace("\\", "/")
     if not p or any(part == ".." for part in p.split("/")):
         return False
+    # 裡面還有引號或 ; | & < > ` 換行：多半是分詞沒對準（PowerShell 的 "$env:TEMP\x\" ; Remove-Item … 被 bash 規則當成一個字），不豁免
+    if re.search(r"[\"'`;|&<>\r\n‘’‚‛“”„]", p):
+        return False
     low = p.lower()
     for pre in _TEMP_PREFIXES:
         if low.startswith(pre) and low[len(pre):].strip("/*"):
             return True
-    if re.search(r"(?:^|/)appdata/local/temp/[^/]", low):
+    m = re.search(r"(?:^|/)appdata/local/temp/", low)
+    if m and low[m.end():].strip("/*"):  # 跟 /tmp 一樣：Temp/* 是整個暫存目錄，不豁免（R2 觀察 #3）
         return True
     trimmed = re.sub(r"(?:/\*{1,2})+$", "", p.rstrip("/"))
     last = trimmed.rsplit("/", 1)[-1]
@@ -2674,46 +3060,150 @@ def _find_exempt(args: list[str]) -> bool:
     return True
 
 
-def _delete_hit(exe: str, args: list[str], dynamic: bool):
-    """刪檔／刪目錄：rmdir／rd 沒帶遞迴只刪空目錄（baseline 豁免 0-byte 空資料夾）；目標全是可重建產物或暫存就放行。"""
+def _plain_dir_target(raw: str, cwd: str | None) -> bool:
+    """PowerShell 的 rd／rmdir（Remove-Item 別名）沒帶 -Recurse：目標看起來是目錄名（沒有萬用字元、變數、副檔名），
+    而且不是現有的檔案，才當成只刪空目錄（有內容的目錄沒有 -Recurse 時 Remove-Item 不會刪）。"""
+    p = str(raw or "").strip().strip("\"'")
+    if not p or re.search(r"[*?\[\]$`{}]", p):
+        return False
+    name = re.split(r"[/\\]", p.rstrip("/\\"))[-1]
+    if "." in name.lstrip("."):
+        return False
+    try:
+        return not (Path(cwd) if cwd else Path.cwd()).joinpath(p).is_file()
+    except (OSError, ValueError):
+        return False
+
+
+def _delete_hit(exe: str, args: list[str], dynamic: bool, shell: str | None = None, cwd: str | None = None):
+    """刪檔／刪目錄：目標全是可重建產物或暫存就放行。bash 的 rmdir 與 cmd.exe 的 rd 沒帶遞迴只刪空目錄（baseline 豁免
+    0-byte 空資料夾）；PowerShell 的 rd／rmdir 是 Remove-Item 的別名，會直接刪檔（R2-D3），只有目標像目錄名才放行。"""
     recursive = any(_is_recursive_flag(exe, a) for a in args if a != "--")
-    if exe in ("rmdir", "rd") and not recursive:
-        return None
     targets = _delete_targets(exe, args)
+    shown = "、".join(targets[:3]) if targets else "（目標由前一段指令或 $(...) 決定）"
+    if exe in ("rmdir", "rd") and not recursive:
+        if shell in ("sh", "cmd"):
+            return None
+        if not dynamic and all(_plain_dir_target(t, cwd) for t in targets):
+            return None
+        return "delete-file", f"{exe} {shown}（PowerShell 的 {exe} 是 Remove-Item，會直接刪檔）"
     if not targets and not dynamic:
         return None
     if targets and not dynamic and all(_rebuildable_target(t) for t in targets):
         return None
-    shown = "、".join(targets[:3]) if targets else "（目標由前一段指令或 $(...) 決定）"
     return ("delete-dir" if recursive or exe in ("rd", "rmdir") else "delete-file", f"{exe} {shown}")
 
 
+# git 子指令會吃值的短旗標（同一串剩下的字或下一個參數就是值）與長旗標：-e*.png、-ono-ci 裡的 n 是值，不是 --dry-run（R2-D3）
+_GIT_SHORT_VALUE = {"clean": "e", "push": "o", "branch": "u"}
+_GIT_LONG_VALUE = {
+    "clean": frozenset({"--exclude"}),
+    "push": frozenset({"--repo", "--receive-pack", "--exec", "--push-option"}),
+    "branch": frozenset({"--set-upstream-to", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
+                         "--format", "--sort"}),
+    "reset": frozenset({"--pathspec-from-file"}),
+}
+
+
+def _git_opts(sub: str | None, rest: list[str]) -> list[str]:
+    """照 git parse-options 依序拆出旗標：短旗標串拆成一個個 -x（遇到吃值的字母，剩下的字或下一個參數是值）；長旗標去掉 =值。
+    長旗標縮寫只在完全相同時才吃下一個參數：認錯吃值會把後面的 -f 吃掉，認錯不吃值只會多抓。"""
+    opts: list[str] = []
+    sv = _GIT_SHORT_VALUE.get(sub or "", "")
+    lv = _GIT_LONG_VALUE.get(sub or "", frozenset())
+    i = 0
+    while i < len(rest):
+        t = rest[i]
+        if t == "--":
+            break
+        if t.startswith("--"):
+            name = t.split("=", 1)[0]
+            opts.append(name)
+            i += 2 if name in lv and "=" not in t else 1
+            continue
+        if t.startswith("-") and len(t) > 1:
+            for k in range(1, len(t)):
+                opts.append("-" + t[k])
+                if t[k] in sv:
+                    i += 1 if k == len(t) - 1 else 0
+                    break
+        i += 1
+    return opts
+
+
+def _git_long(opt: str, full: str, min_len: int = 3) -> bool:
+    """git 接受沒有歧義的長旗標縮寫（--har＝--hard、--for＝--force；R2-D3）。寧可多認：有歧義的縮寫 git 會直接報錯。"""
+    return len(opt) >= min_len and full.startswith(opt)
+
+
+def _git_dry(opts: list[str]) -> bool:
+    dry = False
+    for o in opts:  # 後寫的蓋前面的：-n --no-dry-run 還是會真的執行
+        if o == "-n" or _git_long(o, "--dry-run", 5):
+            dry = True
+        elif _git_long(o, "--no-dry-run", 6):
+            dry = False
+    return dry
+
+
 def _git_destructive(args: list[str]):
-    sub, rest, _ = _subcommand(args)
-    flags = [t for t in rest if t.startswith("-")]
-    short = "".join(t[1:] for t in flags if not t.startswith("--"))
-    if sub == "reset" and "--hard" in rest:
+    sub, rest, glob = _subcommand(args)
+    opts = _git_opts(sub, rest)
+    force = any(o == "-f" or _git_long(o, "--force") for o in opts)
+    if sub == "reset" and any(_git_long(o, "--hard") for o in opts):
         return "git-reset-hard", "git reset --hard 會丟掉還沒 commit 的修改"
     if sub == "clean":
-        dry = "--dry-run" in rest or "n" in short
-        if not dry and ("--force" in rest or "f" in short):
+        # git -c clean.requireForce=false clean -d 不用 -f 就會刪
+        no_require = any("clean.requireforce" in g.lower().replace(" ", "") for g in glob)
+        if not _git_dry(opts) and (force or no_require):
             return "git-clean", "git clean -f 會刪掉沒追蹤的檔案（可能含未備份的新檔）"
     if sub == "push":
-        if "--dry-run" in rest or "n" in short:
+        if _git_dry(opts):
             return None
-        if "--delete" in rest or "d" in short or any(t.startswith(":") and len(t) > 1 for t in rest):
-            return "branch-delete", "git push --delete 會刪掉遠端分支"
-        if (any(t == "--force" or t.startswith(("--force-with-lease", "--force-if-includes")) or t == "--mirror"
-                for t in flags) or "f" in short or any(t.startswith("+") and len(t) > 1 for t in rest)):
+        if (any(o == "-d" or _git_long(o, "--delete", 4) or _git_long(o, "--prune", 4) for o in opts)
+                or any(t.startswith(":") and len(t) > 1 for t in rest)):
+            return "branch-delete", "git push --delete／--prune 會刪掉遠端分支"
+        if (force or any(_git_long(o, full, 8) for o in opts for full in ("--force-with-lease", "--force-if-includes"))
+                or any(_git_long(o, "--mirror", 4) for o in opts) or any(t.startswith("+") and len(t) > 1 for t in rest)):
             return "git-force-push", "git push -f／--force 會覆寫遠端歷史"
-    if sub == "branch" and ("D" in short or (("--delete" in rest or "d" in short) and ("--force" in rest or "f" in short))):
+    if sub == "branch" and ("-D" in opts or (force and any(o == "-d" or _git_long(o, "--delete", 4) for o in opts))):
         return "branch-delete", "git branch -D 會強制刪掉分支（不檢查有沒有合併）"
-    if sub == "worktree" and rest[:1] == ["remove"] and ("--force" in rest or "f" in short):
+    if sub == "worktree" and rest[:1] == ["remove"] and force:
         return "delete-dir", "git worktree remove --force 會連同未 commit 的修改刪掉 worktree"
     return None
 
 
-def _segment_destructive(toks: list[str], dynamic: bool):
+_NESTED_SHELL = {"bash": ("Bash", "sh"), "powershell": ("PowerShell", "ps"), "cmd": ("Bash", "cmd")}
+
+
+def _exec_destructive(toks: list[str], tool: str, shell: str | None, cwd: str | None, depth: int):
+    """xargs、find -exec 交出去執行的指令：巢狀 shell（sh -c '…'、pwsh -c '…'）看內層，其他照一般指令看（R2 觀察 #2）。"""
+    if not toks or depth >= 3:
+        return None
+    text = shlex.join(toks)
+    nested = _extract_nested_shell(text, text, 0)
+    if nested is not None:
+        n_tool, n_shell = _NESTED_SHELL[nested[0]]
+        return destructive_reason(n_tool, {"command": nested[1]}, depth + 1, shell=n_shell, cwd=cwd)
+    return _segment_destructive(toks, True, tool, shell, cwd, depth + 1)
+
+
+def _find_exec_cmds(args: list[str]) -> list[list[str]]:
+    cmds: list[list[str]] = []
+    k = 0
+    while k < len(args):
+        if args[k] in ("-exec", "-execdir", "-ok", "-okdir"):
+            j = k + 1
+            while j < len(args) and args[j] not in (";", "\\;", "+"):
+                j += 1
+            cmds.append(args[k + 1:j])
+            k = j
+        k += 1
+    return cmds
+
+
+def _segment_destructive(toks: list[str], dynamic: bool, tool: str = "Bash", shell: str | None = None,
+                         cwd: str | None = None, depth: int = 0):
     if not toks:
         return None
     exe = _strip_exe_suffix(_exe_name(toks[0].lstrip("&") or toks[0]))[0]
@@ -2721,19 +3211,20 @@ def _segment_destructive(toks: list[str], dynamic: bool):
     if exe == "git":
         return _git_destructive(args)
     if exe in _DELETE_EXES:
-        return _delete_hit(exe, args, dynamic)
+        return _delete_hit(exe, args, dynamic, shell, cwd)
     if exe == "xargs":
+        # xargs 後面接的整段指令（git branch -D、git worktree remove --force、sh -c '…'）照樣看；選項的值多看一次也無妨
         for k, t in enumerate(args):
-            inner = _strip_exe_suffix(_exe_name(t))[0]
-            if inner in _DELETE_EXES:
-                return _delete_hit(inner, args[k + 1:], True)
+            if not t.startswith("-"):
+                hit = _exec_destructive(args[k:], tool, shell, cwd, depth)
+                if hit:
+                    return hit
         return None
-    if exe == "find" and ("-delete" in args or any(
-            a in ("-exec", "-execdir", "-ok", "-okdir") and k + 1 < len(args)
-            and _strip_exe_suffix(_exe_name(args[k + 1]))[0] in _DELETE_EXES for k, a in enumerate(args))):
+    if exe == "find" and ("-delete" in args or any(_exec_destructive(c, tool, shell, cwd, depth)
+                                                  for c in _find_exec_cmds(args))):
         if _find_exempt(args):
             return None
-        return "delete-dir", "find … -delete／-exec rm 會批次刪檔"
+        return "delete-dir", "find … -delete／-exec 會批次刪檔"
     if exe == "dropdb" or (exe == "mysqladmin" and "drop" in [a.lower() for a in args]):
         return "sql-drop", f"{exe} 會刪掉整個資料庫"
     low = [t.lower() for t in toks]
@@ -2749,10 +3240,11 @@ def _segment_destructive(toks: list[str], dynamic: bool):
     return None
 
 
-def destructive_reason(tool: str, inp: dict, _depth: int = 0):
+def destructive_reason(tool: str, inp: dict, _depth: int = 0, shell: str | None = None, cwd: str | None = None):
     """回傳 (類別 key, 說明) 或 None。Bash／PowerShell 逐段看主指令（含 bash -c、pwsh -Command、eval／iex 巢狀與 { … } 區塊，
     例如 ForEach-Object { … }）；Codex 的 apply_patch 看 `*** Delete File:`。SQL 只在「有資料庫用戶端或跑內嵌程式的直譯器」的那段
-    敘述（連同它的 pipe、$(…) 與 heredoc 內文）裡比對，不拿別段的提交訊息或字串來比（R1 D4、觀察 #5）。"""
+    敘述（連同它的 pipe、$(…) 與 heredoc 內文）裡比對，不拿別段的提交訊息或字串來比（R1 D4、觀察 #5）。
+    shell＝"sh"／"ps"／"cmd"／None（不明）：可能交給 PowerShell 跑時，bash 與 PowerShell 兩種規則的版本都看（R2-D1）。"""
     if tool == "apply_patch":
         for m in _PATCH_FILE_RE.finditer(_command_text(inp)):
             if m.group(1) == "Delete" and not _rebuildable_target(m.group(2)):
@@ -2760,7 +3252,14 @@ def destructive_reason(tool: str, inp: dict, _depth: int = 0):
         return None
     if tool not in ("Bash", "PowerShell"):
         return None
-    cmd = _strip_data_heredocs(_command_text(inp), tool)
+    for view, is_psview in _command_views(_command_text(inp), tool, shell):
+        hit = _destructive_in(view, tool, shell, cwd, _depth, is_psview)
+        if hit:
+            return hit
+    return None
+
+
+def _destructive_in(cmd: str, tool: str, shell: str | None, cwd: str | None, depth: int, is_psview: bool):
     spans = _split_shell_segments_spans(cmd)
     ops = [op for _, op, _, _ in spans]
     idx = 0
@@ -2768,26 +3267,29 @@ def destructive_reason(tool: str, inp: dict, _depth: int = 0):
         seg, op, seg_start, _ = spans[idx]
         meta = _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))
         toks = [v for v, _, _ in meta]
-        if _depth < 3:
+        if depth < 3:
             nested = _extract_nested_shell(cmd, seg, seg_start)
-            inner = [nested[1]] if nested is not None else _iter_brace_bodies(cmd, seg, seg_start)
-            if toks and _strip_exe_suffix(_exe_name(toks[0]))[0] in _EVAL_EXES:  # eval "rm -rf src"、iex 'Remove-Item …'
-                inner.append(" ".join(t for t in toks[1:] if not _PS_CMD_FLAG_RE.fullmatch(t)))
-            for body in inner:
-                hit = destructive_reason(tool, {"command": body}, _depth + 1)
+            inner = ([(nested[1], *_NESTED_SHELL[nested[0]])] if nested is not None
+                     else [(b, tool, shell) for b in _iter_brace_bodies(cmd, seg, seg_start)])
+            head = _strip_exe_suffix(_exe_name(toks[0]))[0] if toks else ""
+            if head in _EVAL_EXES:  # eval "rm -rf src"、iex 'Remove-Item …'
+                body = " ".join(t for t in toks[1:] if not _PS_CMD_FLAG_RE.fullmatch(t))
+                inner.append((body, *(("PowerShell", "ps") if head != "eval" else (tool, shell))))
+            for body, n_tool, n_shell in inner:
+                hit = destructive_reason(n_tool, {"command": body}, depth + 1, shell=n_shell, cwd=cwd)
                 if hit:
                     return hit
         dynamic = op in ("$(", "`") or (idx > 0 and ops[idx - 1] in ("|", "|&"))
-        hit = _segment_destructive(toks, dynamic)
+        hit = _segment_destructive(toks, dynamic, tool, shell, cwd, depth)
         if hit:
             return hit
         idx += 1
-    scan = _sh_scan(cmd, ps=(tool == "PowerShell"))
-    if _depth < 3:
+    scan = _sh_scan(cmd, ps=(tool == "PowerShell" and not is_psview))
+    if depth < 3:
         # 沒被剝掉的 heredoc 內文（會被 shell、eval、直譯器執行）單獨再看一次：包在 "$(…)" 裡時切段不會照換行切開
         for h in scan["heredocs"]:
             s, e = h["body"] or (0, 0)
-            hit = destructive_reason(tool, {"command": cmd[s:e]}, _depth + 1) if e > s else None
+            hit = destructive_reason(tool, {"command": cmd[s:e]}, depth + 1, shell=shell, cwd=cwd) if e > s else None
             if hit:
                 return hit
     for s, e in scan["stmts"]:
@@ -2814,6 +3316,29 @@ def hook_platform(raw: dict, agy: bool, env) -> str:
     if any(k in raw for k in ("prompt_id", "effort", "scratchpad_dir")) or env.get("CLAUDE_PROJECT_DIR"):
         return "claude"
     return "unknown"
+
+
+# 會改變護欄判定的環境變數：doctor 實跑 hook 自測前要拿掉，不然在 Codex 對話裡跑 doctor，Claude 方言會被當成 Codex
+# 改回 deny；設了 OMNIKIT_DESTRUCTIVE_GUARD=off 的人跑 doctor，第二級自測也會全紅（R2-D5）
+HOOK_ROUTING_ENV = frozenset({"OMNIKIT_HARNESS", "OMNIKIT_DESTRUCTIVE_GUARD", "OMNIKIT_PIPE_GUARD", "OMNIKIT_LINT_RELAX",
+                              "CLAUDE_PROJECT_DIR"})
+HOOK_ROUTING_ENV_PREFIXES = ("CODEX_",)
+
+
+def hook_selftest_env(environ) -> dict:
+    """拿掉 HOOK_ROUTING_ENV 與 CODEX_* 的環境變數副本（Windows 的環境變數名稱不分大小寫）。"""
+    return {k: v for k, v in environ.items()
+            if k.upper() not in HOOK_ROUTING_ENV and not k.upper().startswith(HOOK_ROUTING_ENV_PREFIXES)}
+
+
+def hook_shell(tool: str, platform: str) -> str | None:
+    """shell 工具實際交給誰跑：Claude Code 的 Bash 一定是 bash（Windows 上是 Git Bash）；Windows 上的 Antigravity 用
+    PowerShell；Windows 上的 Codex 與認不出的呼叫者不確定（Codex 預設用 pwsh -Command，工具名卻一律是 Bash），回 None 兩種都看。"""
+    if tool == "PowerShell":
+        return "ps"
+    if platform == "claude" or os.name != "nt":
+        return "sh"
+    return "ps" if platform == "antigravity" else None
 
 
 def confirm_decision(kind: str, detail: str, platform: str, agy: bool) -> dict:
@@ -3381,19 +3906,20 @@ def handle(data: dict, runner=None, env=None):
                 return deny(f"{why}（假綠燈）。請改成：Bash 先 `set -o pipefail`（或之後印 ${{PIPESTATUS[0]}}）、"
                             "把輸出寫檔再讀（pytest > out.txt 2>&1; tail out.txt）、或用測試框架原生的精簡旗標"
                             "（pytest -q --tb=short、vitest --reporter=dot）。使用者明確要放行時，請他設 OMNIKIT_PIPE_GUARD=allow。", agy)
-        why = secret_read_reason(tool, inp, cwd=data.get("cwd") if isinstance(data.get("cwd"), str) else None)
+        platform = hook_platform(raw_data, agy, env)
+        shell = hook_shell(tool, platform)
+        why = secret_read_reason(tool, inp, cwd=cwd or None, shell=shell)
         if why:
             record_tripwire("secret-read", sid, agy, env)
             return deny(why + "。範例檔（.env.example 等）可以讀。", agy)
         guard_d = str(env.get("OMNIKIT_DESTRUCTIVE_GUARD", "")).lower()
-        hit = None if guard_d == "allow" or guard_d in OFF else destructive_reason(tool, inp)
+        hit = None if guard_d == "allow" or guard_d in OFF else destructive_reason(tool, inp, shell=shell, cwd=cwd or None)
         if hit:
             kind, detail = hit
-            platform = hook_platform(raw_data, agy, env)
             if platform == "claude":
                 record_tripwire(f"destructive-ask:{kind}", sid, agy, env)
                 return confirm_decision(kind, detail, platform, agy)
-            if user_confirmed(tool, inp):
+            if user_confirmed(tool, inp, shell=shell):
                 record_tripwire(f"destructive-confirmed:{kind}", sid, agy, env)
             else:
                 record_tripwire(f"destructive-deny:{kind}", sid, agy, env)
@@ -3411,7 +3937,7 @@ def handle(data: dict, runner=None, env=None):
                 return deny(f"這次修改在 {name} 一次新增 {n} 個 ignore／disable／skip 類項目，看起來是在關掉門禁規則。"
                             "請改程式碼讓檢查通過；使用者明確要放寬時，請他設 OMNIKIT_LINT_RELAX=allow。", agy)
         # 跟第二級用同一套判定（hook_platform）：Codex 的 PreToolUse 只認 deny 或空輸出，不能注入 additionalContext
-        is_codex_payload = hook_platform(raw_data, agy, env) == "codex"
+        is_codex_payload = platform == "codex"
         has_handoff_meta = bool(
             raw_data.get("providerInstanceId")
             or raw_data.get("provider_instance_id")

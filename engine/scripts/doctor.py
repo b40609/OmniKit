@@ -976,7 +976,9 @@ def check_hook_e2e_and_python(env: sync.Env, repo: Path) -> list[dict]:
          lambda d: d.get("decision") == "deny" and "需使用者點頭確認" in str(d.get("reason"))),
     ]
     t0 = time.monotonic()
-    e2e_env = {**os.environ, "OMNIKIT_TRIPWIRE_LOG": "off"}
+    import harness_hooks  # 同目錄；只拿會改變判定的環境變數清單（R2-D5：在 Codex 對話裡跑 doctor 不能把 Claude 方言當 Codex）
+
+    e2e_env = {**harness_hooks.hook_selftest_env(os.environ), "OMNIKIT_TRIPWIRE_LOG": "off"}
     for dname, payload, verifier in dialects:
         try:
             r = subprocess.run([sys.executable, str(harness)], input=json.dumps(payload).encode("utf-8"),

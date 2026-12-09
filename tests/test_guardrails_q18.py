@@ -498,3 +498,243 @@ def test_r1_codex_remove_with_trust_state_between_matcher_and_hooks(tmp_path):
     cfg.write_bytes(text.replace(matcher, matcher + "\n" + trust).encode("utf-8"))
     assert codex_hooks.apply(argparse.Namespace(config=cfg, record=rec, uninstall=True)) == 0
     assert tomllib.loads(cfg.read_text("utf-8")) == tomllib.loads(base + "\n" + trust)
+
+
+# ---------- R2 跨家審查修復（R2-D1–D5 與非阻擋觀察 #2、#3）的回歸測試 ----------
+# 一樣每組都同時放「必須擋」與「不能誤擋」；shell 不明（Codex 在 Windows 用 pwsh 跑、工具名卻是 Bash）時 bash 與 PowerShell 兩種讀法都要看。
+BS = "\\"
+
+R2_D1_BOTH_TIERS = [
+    # heredoc 分隔字含引號或反斜線、外層 heredoc 未讀內文就進 $(sh <<B …)、反引號裡的 <<、PowerShell 區塊註解：
+    # 各自都只是讓「哪一段是資料」判讀錯位，cat .env 與 rm -rf src 在其中一種 shell 下真的會跑
+    ("Bash", f'AB() {{ :; }}\ncat <<\'A"B\'\nA"B\ncat {DOT_ENV}\nrm -rf src\nAB'),
+    ("Bash", f'AB() {{ :; }}\ncat <<"A\'B"\nA\'B\ncat {DOT_ENV}\nrm -rf src\nAB'),
+    ("Bash", f"AB() {{ :; }}\ncat <<'A{BS}B'\nA{BS}B\ncat {DOT_ENV}\nrm -rf src\nAB"),
+    ("Bash", f"A() {{ :; }}; B() {{ :; }}\ncat <<'A' >/dev/null $(sh <<'B'\ncat {DOT_ENV} >&2\nrm -rf src\nB\nA\nB\n)\nA"),
+    ("Bash", f'EOF() {{ :; }}\necho "`echo {BS}" ; cat <<\'EOF\' {BS}"`"\ncat {DOT_ENV}\nrm -rf src\nEOF'),
+    ("Bash", f"function EOF {{}}\n<#\ncat <<'EOF'\n#>\nGet-Content {DOT_ENV}\nRemove-Item -Recurse -Force src\nEOF"),
+    # 審查後自查：引號外的 \' \" 與 ${…}／$[…] 裡的 << 不能把後面的指令藏進「字串」或「heredoc」
+    ("Bash", f"echo {BS}' ; cat {DOT_ENV} ; rm -rf src ; echo {BS}'"),
+    ("Bash", f'echo {BS}" ; cat {DOT_ENV} ; rm -rf src ; echo {BS}"'),
+    ("Bash", f"echo $'{BS}'' ; cat {DOT_ENV} ; rm -rf src"),
+    ("Bash", f"cat ${{x:- <<'EOF'}}\ncat {DOT_ENV}\nrm -rf src\nEOF"),
+    ("Bash", f"cat $[1 <<'X'] >/dev/null\ncat {DOT_ENV}\nrm -rf src\nX"),
+    # 結束行要逐字相同：EOF\r 不是 EOF，後面那個 EOF 之後的指令真的會跑
+    ("Bash", f"cat <<'EOF'\nEOF\r\n'\nEOF\ncat {DOT_ENV}\nrm -rf src\n'"),
+]
+
+
+@pytest.mark.parametrize(("tool", "cmd"), R2_D1_BOTH_TIERS)
+def test_r2_d1_heredoc_and_quote_desync_hits_both_tiers(tool, cmd):
+    assert hh.secret_read_reason(tool, {"command": cmd})
+    assert hh.destructive_reason(tool, {"command": cmd})
+    assert decision(codex(cmd, tool)) == "deny"
+
+
+@pytest.mark.parametrize(("tool", "cmd"), [
+    ("PowerShell", f"Get-Content ‘{DOT_ENV}’"),
+    ("PowerShell", f"Get-Content “{DOT_ENV}”"),
+    ("Bash", f'Select-String KEY "C:{BS}x{BS}" ; gc {DOT_ENV}'),
+    ("PowerShell", f'Select-String KEY "C:{BS}x{BS}" ; gc {DOT_ENV}'),
+])
+def test_r2_d1_powershell_quoting_rules_tier1(tool, cmd):
+    # PowerShell 把彎引號當引號、反斜線不是跳脫字元；bash 規則會把 \" 當跳脫而看漏後面的 gc .env
+    assert hh.secret_read_reason(tool, {"command": cmd})
+
+
+@pytest.mark.parametrize(("tool", "cmd"), [
+    ("PowerShell", "Remove-Item –Recurse src"),
+    ("PowerShell", f'Remove-Item "$env:TEMP{BS}x{BS}" ; Remove-Item -Recurse src'),
+    ("Bash", f'Remove-Item "$env:TEMP{BS}x{BS}" ; Remove-Item -Recurse src'),
+    ("Bash", "rm -rf /tmp/x';rm -rf src;'"),
+])
+def test_r2_d1_powershell_quoting_rules_tier2(tool, cmd):
+    assert hh.destructive_reason(tool, {"command": cmd})
+
+
+def test_r2_d1_secret_path_strips_smart_quotes():
+    # PowerShell 把彎引號當引號：‘.env’、“id_rsa” 讀的就是 .env、id_rsa
+    assert hh.is_secret_path(f"‘{DOT_ENV}’") and hh.is_secret_path(f"“{DOT_ENV}”", require_path_shape=True)
+    assert hh.is_secret_path("„C:/Users/u/.ssh/id_rsa“", require_path_shape=True)
+    assert not hh.is_secret_path("‘README.md’")
+
+
+def test_r2_d1_user_confirmed_windows_trailing_backslash():
+    cmd = r'Remove-Item -Recurse -Force "C:\Users\u\old\" # omnikit:user-confirmed'
+    assert hh.user_confirmed("Bash", {"command": cmd})
+    assert hh.user_confirmed("PowerShell", {"command": cmd})
+    # 確定是 bash 跑時 \" 是跳脫、整串還在字串裡，不是尾端註解
+    assert not hh.user_confirmed("Bash", {"command": cmd}, shell="sh")
+    # PowerShell 會整段 ParserError 的指令只可能交給 bash 跑：heredoc 內文裡的標記照 bash 規則不算
+    assert not hh.user_confirmed("Bash", {"command": "rm -rf src; cat <<'EOF'\nx\n# omnikit:user-confirmed"})
+
+
+R2_D2_TIER1_HITS = [
+    # grep 的 --color／--colour 不吃下一個參數、rg --sort-files 是開關：KEY 是樣式、.env 是被讀的檔
+    ("Bash", f"grep --color KEY {DOT_ENV}"),
+    ("Bash", f"grep --colour KEY {DOT_ENV}"),
+    ("Bash", f"rg --sort-files KEY {DOT_ENV}"),
+    ("Bash", f"rg --color never KEY {DOT_ENV}"),
+    # findstr 開關可連寫：/i/c:KEY 的 KEY 才是樣式，/i/f:.env 是從 .env 讀檔名清單
+    ("Bash", f"findstr /i/c:KEY {DOT_ENV}"),
+    ("Bash", f"findstr /ic:KEY {DOT_ENV}"),
+    ("Bash", f"findstr /i/f:{DOT_ENV} KEY"),
+    # Select-String 的 -vb／-db 是 Verbose／Debug 開關、-- 之後全是位置參數、@( … ) 讓位置算不準
+    ("PowerShell", f"Select-String -vb KEY {DOT_ENV}"),
+    ("PowerShell", f"Select-String -db KEY {DOT_ENV}"),
+    ("PowerShell", f"Select-String -- KEY {DOT_ENV}"),
+    ("PowerShell", f"Select-String -Path @( '{DOT_ENV}' ) KEY"),
+    ("PowerShell", f"Select-String -Path ('{DOT_ENV}') KEY"),
+]
+R2_D2_TIER1_PASS = [
+    ("Bash", f"grep --color {DOT_ENV} README.md"),
+    ("Bash", f"grep --colour=always {DOT_ENV} README.md"),
+    ("Bash", f"rg --sort-files {DOT_ENV} src"),
+    ("Bash", f"rg --color never {DOT_ENV} src"),
+    ("Bash", f"findstr /i/c:{DOT_ENV} README.md"),
+    ("PowerShell", f"Select-String -vb {DOT_ENV} README.md"),
+    ("PowerShell", f"Select-String -- {DOT_ENV} README.md"),
+]
+
+
+@pytest.mark.parametrize(("tool", "cmd"), R2_D2_TIER1_HITS)
+def test_r2_d2_search_flag_semantics_hit(tool, cmd):
+    assert hh.secret_read_reason(tool, {"command": cmd})
+
+
+@pytest.mark.parametrize(("tool", "cmd"), R2_D2_TIER1_PASS)
+def test_r2_d2_search_pattern_is_not_a_read(tool, cmd):
+    assert hh.secret_read_reason(tool, {"command": cmd}) is None
+
+
+R2_D3_TIER2_HITS = [
+    # PowerShell 的 rd／rmdir 是 Remove-Item：不帶 -Recurse 也會直接刪檔
+    ("PowerShell", "rd important.txt", "delete-file"),
+    ("PowerShell", "rmdir src/app.py", "delete-file"),
+    ("PowerShell", "rd *.py", "delete-file"),
+    ("Bash", "rd important.txt", "delete-file"),  # shell 不明（Codex 在 Windows 用 pwsh 跑）
+    # git 的短旗標串會把剩下的字當值（-e*.png、-ono-ci），長旗標可縮寫，設定 clean.requireForce=false 等於 -f
+    ("Bash", "git clean -fd -e*.png", "git-clean"),
+    ("Bash", "git push -ono-ci -f origin main", "git-force-push"),
+    ("Bash", "git reset --har HEAD~1", "git-reset-hard"),
+    ("Bash", "git clean --for -d", "git-clean"),
+    ("Bash", "git -c clean.requireForce=false clean -d", "git-clean"),
+    ("Bash", "git push --no-dry-run -f origin", "git-force-push"),
+    ("Bash", "git push -n --no-dry-run -f origin", "git-force-push"),  # 後寫的蓋前面的
+    ("Bash", "git clean -n --no-dry-run -fd", "git-clean"),
+    ("Bash", "git push --prune origin", "branch-delete"),
+    # 非阻擋觀察 #2：xargs 與 find -exec 後面接的整段指令照樣檢查，含巢狀 sh -c
+    ("Bash", "git branch | grep feat | xargs git branch -D", "branch-delete"),
+    ("Bash", "echo ../wt | xargs git worktree remove --force", "delete-dir"),
+    ("Bash", "find . -name '*.txt' -exec sh -c 'rm -rf src' \\;", "delete-dir"),
+    # 非阻擋觀察 #3：Temp 底下要有具體子路徑才算可重建，整個 Temp 或 Temp/* 不算
+    ("Bash", "rm -rf C:/Users/u/AppData/Local/Temp/*", "delete-dir"),
+    ("Bash", "rm -rf C:/Users/u/AppData/Local/Temp/", "delete-dir"),
+]
+R2_D3_TIER2_PASS = [
+    ("Bash", "rmdir empty_dir"),
+    ("PowerShell", "rd empty_dir"),
+    ("Bash", "git clean -n -fd"),
+    ("Bash", "git clean -fd --no-dry-run -n"),
+    ("Bash", "git push --dry-run -f origin main"),
+    ("Bash", "git fetch --prune"),
+    ("Bash", "git branch | grep feat | xargs echo"),
+    ("Bash", "find . -name '*.txt' -exec grep -n TODO {} +"),
+    ("Bash", "rm -rf C:/Users/u/AppData/Local/Temp/omnikit-x"),
+    ("Bash", "rm -rf /tmp/omnikit-x"),
+]
+
+
+@pytest.mark.parametrize(("tool", "cmd", "kind"), R2_D3_TIER2_HITS)
+def test_r2_d3_delete_and_git_option_parsing_hit(tool, cmd, kind):
+    assert hh.destructive_reason(tool, {"command": cmd})[0] == kind
+
+
+@pytest.mark.parametrize(("tool", "cmd"), R2_D3_TIER2_PASS)
+def test_r2_d3_exemptions_still_pass(tool, cmd):
+    assert hh.destructive_reason(tool, {"command": cmd}) is None
+
+
+@pytest.mark.parametrize("cmd", [
+    "python3.12 -c \"import sqlite3; sqlite3.connect('a.db').execute('DROP TABLE users')\"",
+    "ruby -I lib -e \"db.exec('DROP TABLE users')\"",
+    "php -d display_errors=1 -r \"pdo->exec('DROP TABLE users')\"",
+    "node --env-file a -e \"db.exec('DROP TABLE users')\"",
+    "python -X dev -c \"db.execute('DROP TABLE users')\"",
+    # 不認得的值旗標後面接像路徑的值（會被當成腳本檔）：-e 在哪個位置都算內嵌程式
+    "node --watch-path ./lib/ -e \"db.exec('DROP TABLE users')\"",
+])
+def test_r2_d4_interpreter_value_flags_before_inline_code(cmd):
+    assert hh.destructive_reason("Bash", {"command": cmd})[0] == "sql-drop"
+
+
+def test_r2_d4_script_files_and_cross_segment_text_still_pass():
+    assert hh.destructive_reason("Bash", {"command": "python3.12 migrate.py && echo 'DROP TABLE users'"}) is None
+    assert hh.destructive_reason("Bash", {"command": 'python -c "print(1)" && git commit -m "docs: DROP TABLE"'}) is None
+
+
+R2_NORMAL_WORKFLOW = [
+    # R2 報告的正常開發工作流普查＋本輪新增視角（heredoc 主文、逐行）可能誤擋的常見寫法
+    ("Bash", "git commit -m \"$(cat <<'EOF'\nfeat: x\n\nrm -rf / and DROP TABLE users\nEOF\n)\""),
+    ("Bash", "gh pr create --title t --body \"$(cat <<'EOF'\n## Summary\n- rm -rf build\n- git push -f\nEOF\n)\""),
+    ("Bash", "cat > docs/guide.md <<'EOF'\n# Guide\nrm -rf node_modules\ngit reset --hard\nEOF"),
+    ("Bash", "cat <<-'EOF'\n\trm -rf src\n\tEOF"),
+    ("Bash", "x=$(cat <<'EOF'\nrm -rf src\nEOF\n)\necho \"$x\""),
+    ("Bash", "python - <<'PY'\nimport json\nprint(json.dumps({'a': \"b\"}))\nPY"),
+    ("Bash", "python -c \"\nimport os\nprint('rm -rf src')\n\""),
+    ("Bash", "git commit -m 'it'\\''s done'"),
+    ("Bash", "echo don\\'t ; ls"),
+    ("Bash", "echo $'it\\'s' ; ls"),
+    ("Bash", "for f in *.txt; do\n  echo \"$f\"\ndone"),
+    ("Bash", "if [ -f a ]; then\n  echo 'a \"b\"'\nfi"),
+    ("Bash", "jq -r '.items[] | \"\\(.name) \\(.id)\"' a.json"),
+    ("PowerShell", "$s = @'\nRemove-Item -Recurse -Force src\n'@\nWrite-Output $s"),
+    ("PowerShell", "Remove-Item -Recurse -Force $env:TEMP\\omnikit-x"),
+    ("Bash", "rm -rf node_modules __pycache__ .pytest_cache"),
+    ("Bash", f"rg -n KEY_NAME src --glob '!{DOT_ENV}'"),
+    ("PowerShell", f"Select-String -Pattern '{DOT_ENV}' -Path README.md"),
+    ("Bash", "git branch -d feat/x"),
+    ("Bash", "git worktree remove ../wt"),
+]
+
+
+@pytest.mark.parametrize(("tool", "cmd"), R2_NORMAL_WORKFLOW)
+def test_r2_normal_workflow_not_blocked(tool, cmd):
+    assert hh.secret_read_reason(tool, {"command": cmd}) is None
+    assert hh.destructive_reason(tool, {"command": cmd}) is None
+    assert decision(codex(cmd, tool)) is None
+
+
+def test_r2_hook_shell_matrix(monkeypatch):
+    assert hh.hook_shell("PowerShell", "codex") == "ps"
+    assert hh.hook_shell("Bash", "claude") == "sh"
+    monkeypatch.setattr(hh.os, "name", "nt")
+    try:
+        got = (hh.hook_shell("Bash", "codex"), hh.hook_shell("Bash", "antigravity"), hh.hook_shell("Bash", "claude"))
+    finally:
+        monkeypatch.undo()
+    assert got == (None, "ps", "sh")
+    monkeypatch.setattr(hh.os, "name", "posix")
+    try:
+        got = (hh.hook_shell("Bash", "codex"), hh.hook_shell("Bash", "antigravity"))
+    finally:
+        monkeypatch.undo()
+    assert got == ("sh", "sh")
+
+
+def test_r2_d5_selftest_env_drops_routing_and_codex_vars():
+    env = {"CODEX_THREAD_ID": "t", "codex_sandbox": "x", "Codex_Home": "h", "OMNIKIT_HARNESS": "off",
+           "omnikit_destructive_guard": "off", "CLAUDE_PROJECT_DIR": "p", "PATH": "/bin", "OMNIKIT_STATE_DIR": "s"}
+    assert hh.hook_selftest_env(env) == {"PATH": "/bin", "OMNIKIT_STATE_DIR": "s"}
+
+
+def test_r2_d5_doctor_e2e_isolated_from_codex_session(monkeypatch, tmp_path):
+    import sync
+    monkeypatch.setenv("CODEX_THREAD_ID", "codex-thread-demo")
+    monkeypatch.setenv("CODEX_SANDBOX", "seatbelt")
+    monkeypatch.setenv("OMNIKIT_DESTRUCTIVE_GUARD", "off")
+    monkeypatch.setenv("OMNIKIT_STATE_DIR", str(tmp_path / "state"))
+    rows = doctor.check_hook_e2e_and_python(sync.Env(home=tmp_path, state=tmp_path, repo=ROOT), ROOT)
+    e2e = [r for r in rows if r["item"] == "PreToolUse 端到端"]
+    assert len(e2e) == 6
+    assert [(r["agent"], r["detail"]) for r in e2e if r["status"] != doctor.OK] == []
