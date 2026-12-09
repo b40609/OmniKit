@@ -214,28 +214,13 @@ def test_api_snapshot_remote_readonly_and_refresh_blocked(short_tmp: Path) -> No
 
 
 def test_w3a_static_assets_include_b2_contract_and_w4_guards() -> None:
-    """驗證前端靜態資產包含 W3-A v2.1 b2 消費與 §5 W4 降版提示，且未違反行動端底線。"""
+    """Q2（2026-12-09）後：b2 戰情首頁已移到 T3 DeskCat，網頁不再消費 /api/snapshot（後端 b2 契約測試保留），且未違反行動端底線。"""
     app_js = (ROOT / "engine" / "cockpit" / "static" / "app.js").read_text(encoding="utf-8")
     style_css = (ROOT / "engine" / "cockpit" / "static" / "style.css").read_text(encoding="utf-8")
     sw_js = (ROOT / "engine" / "cockpit" / "static" / "sw.js").read_text(encoding="utf-8")
 
-    # 必要契約與防偽造 0 筆護欄符號
-    for token in (
-        "未計算（請升級或重啟採集器）",
-        "/api/snapshot",
-        "/api/snapshot/refresh",
-        "parseContractVersion",
-        "resolveB2Contract",
-        "renderB2ProjectSection",
-        "renderB2HomeDeck",
-        "omnikeep_inbox",
-        "accounts_summary",
-        "rules_bridge",
-    ):
-        assert token in app_js, f"app.js 缺少關鍵符號：{token}"
+    assert "/api/snapshot" not in app_js
 
     # 樣式不可出現 100vh（行動端底線禁用）
     assert "100vh" not in style_css
-    assert ".b2-grid" in style_css
-    assert ".b2-downgrade-box" in style_css
-    assert "omnikit-cockpit-v7" in sw_js
+    assert "omnikit-cockpit-v8" in sw_js

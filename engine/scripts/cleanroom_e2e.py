@@ -11,8 +11,10 @@
 - J1：無 Claude／無 T3 的純 Codex（或純 Antigravity）單家環境開箱、額度頁與本機 Git 對帳退路。
 - J2：首次開箱一頁式精靈勾選超過 2 項習慣（含防假完工）與免金鑰精選工作台，一鍵套用真實落盤。
 - J3：零專案新手一鍵建立第一個專案，自動產生本地 Git、免帳號 NOW.md 歷史與 3 句破冰提示詞。
-- J4：五分頁完整巡檢；在支援 Playwright 的環境以真實 Headless 瀏覽器（桌機 1280x800 ＋ 手機 WebKit/Mobile 390x844）
-      驗證 0 console.error、0 pageerror、0 HTTP >= 400、0 橫向捲軸，以及手機輸入框 >= 16px。
+- J4：三頁（環境設定、健康診斷、記憶瀏覽；Q2 收斂）巡檢；在支援 Playwright 的環境以真實 Headless 瀏覽器
+      （桌機 1280x800 ＋ 手機 WebKit/Mobile 390x844）驗證 0 console.error、0 pageerror、0 HTTP >= 400、0 橫向捲軸、
+      手機輸入框 >= 16px、導覽與按鈕觸控高度 >= 44px，且網頁不再有舊戰情／對話抽屜／預覽畫廊入口。
+- J2、J3 的網頁精靈已依 Q2 收斂移除，改以真實 HTTP API（/api/kit/apply、/api/projects/create）驗證落盤。
 - J5：斷開與移除時乾淨撤除受管區塊與連結，同時 100% 保留個人 profiles/ 與 status/。
 
 用法：
@@ -38,14 +40,17 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+from engine.cockpit import collector, server
+
 SCRIPTS_DIR = ROOT / "engine" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
-from engine.cockpit import collector, reconciler, server  # noqa: E402
-import sync  # noqa: E402
+import sync
 
 JOURNEYS_FILE = ROOT / "data" / "harness" / "journeys.json"
+J4 = "J4-three-pages-and-mobile-webkit"
 
 
 def _http_json(
@@ -74,72 +79,57 @@ def _http_json(
             return exc.code, {"raw": body_txt}
 
 
-def run_browser_journey(base_url: str, desktop_dir: Path) -> dict[str, Any]:
-    """使用真實 Playwright Headless 瀏覽器走完開箱套用、建首個專案、五分頁切換與手機 WebKit 390x844 幾何檢查。"""
+def run_browser_journey(base_url: str) -> dict[str, Any]:
+    """真實 Playwright Headless 瀏覽器：桌機 Chromium 1280x800 巡三頁（環境設定、健康診斷、記憶瀏覽），
+    再用手機 WebKit 390x844 檢查導覽與按鈕觸控高度、輸入框字級與逐元素裁切溢位。"""
     from playwright.sync_api import sync_playwright
 
     console_errors: list[str] = []
     page_errors: list[str] = []
     bad_responses: list[str] = []
     metrics: dict[str, Any] = {}
+    waits = {
+        "settings": "#settings-root .card",
+        "health": "#health-root .stat-row, #health-root .notice",
+        "memory": "#mem-root .card, #mem-root .notice, #mem-root p.muted:not(:first-child), #mem-root code",
+    }
+    legacy_js = (
+        "() => ['#btn-apply-wizard', '#btn-home-new-proj', '#thread-command-deck', '#dlg-preview', '#cmd-deferred-box',"
+        " '[data-tab=\"cockpit\"]', '[data-tab=\"tools\"]', '[data-tab=\"accounts\"]', '[data-tab=\"home\"]']"
+        ".reduce((n, sel) => n + document.querySelectorAll(sel).length, 0)"
+    )
+
+    def wait_rendered(page, tab: str) -> None:
+        page.wait_for_function(
+            "(sel) => { const el = document.querySelector(sel.split(',')[0].trim().split(' ')[0]);"
+            " return !!document.querySelector(sel) && !!el && !/載入中|檢查中|切到這頁才會跑/.test(el.textContent); }",
+            arg=waits[tab],
+            timeout=120000,
+        )
 
     with sync_playwright() as pw:
-        # 1. 桌機 Chromium 1280x800：走完開箱一鍵套用 + 建立第一個專案 + 五分頁切換
         browser = pw.chromium.launch(headless=True)
-        context = browser.new_context(viewport={"width": 1280, "height": 800})
-        page = context.new_page()
+        page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
         page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
         page.on("pageerror", lambda err: page_errors.append(str(err)))
         page.on("response", lambda r: bad_responses.append(f"{r.status} {r.url}") if r.status >= 400 and "/favicon" not in r.url else None)
-
         page.goto(base_url, wait_until="networkidle")
-        page.wait_for_selector("#btn-apply-wizard", timeout=10000)
-
-        # 確認開箱精靈可勾選超過 2 項習慣、超過 5 項時顯示稀釋度軟提示，並一鍵套用
-        checked_habits = page.locator("input[data-wizard-habit]:checked").count()
-        unchecked_first = page.locator("input[data-wizard-habit]:not(:checked)").first
-        unchecked_first.check()
-        hint_visible_on_6 = page.locator("#wiz-habit-hint").is_visible()
-        unchecked_first.uncheck()
-        applied_prof = page.input_value("#wiz-prof-name").strip() or "personal"
-        metrics["initial_checked_habits"] = checked_habits
-        metrics["habit_dilution_hint_works"] = bool(hint_visible_on_6)
-        metrics["applied_profile"] = applied_prof
-        page.click("#btn-apply-wizard")
-        page.wait_for_selector("#btn-home-new-proj", timeout=45000)
-
-        # 零專案新手一鍵建立第一個專案
-        page.click("#btn-home-new-proj")
-        page.wait_for_selector("#inp-starter-name", state="visible", timeout=5000)
-        page.fill("#inp-starter-name", "hello-omnikit")
-        page.fill("#inp-starter-parent", str(desktop_dir))
-        page.click("#btn-starter-submit")
-        page.wait_for_selector("[data-copy-starter]", timeout=10000)
-        starter_count = page.locator("[data-copy-starter]").count()
-        metrics["starter_prompts_rendered"] = starter_count
-        page.click("#dlg-starter [data-close]")
-
-        # 巡檢全部五個分頁並等待各頁真實內容渲染完成（修 Fable P1-8）
-        for tab_name in ("cockpit", "tools", "accounts", "settings", "home"):
+        metrics["tabs"] = page.evaluate(
+            "() => Array.from(document.querySelectorAll('.desk-nav [data-tab]')).map(b => b.dataset.tab)"
+        )
+        metrics["legacy_entries"] = page.evaluate(legacy_js)
+        rendered = 0
+        desk_overflow = False
+        for tab_name in ("settings", "health", "memory"):
             page.click(f'.desk-nav [data-tab="{tab_name}"]')
-            if tab_name == "cockpit":
-                page.wait_for_selector("[data-select-project]", timeout=10000)
-            elif tab_name == "tools":
-                page.wait_for_selector("[data-toggle-tool]", timeout=8000)
-            elif tab_name == "accounts":
-                page.wait_for_selector("#doctor-panel .panel-head", timeout=10000)
-            elif tab_name == "settings":
-                page.wait_for_selector("#set-done-check", timeout=8000)
-            else:
-                page.wait_for_selector(".stat-strip", timeout=8000)
-
-        desk_overflow = page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+            wait_rendered(page, tab_name)
+            rendered += 1
+            desk_overflow = desk_overflow or page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+        metrics["pages_rendered"] = rendered
         metrics["desktop_horizontal_overflow"] = bool(desk_overflow)
         browser.close()
 
-        # 2. 手機 WebKit 390x844（iPhone 15 視口）：驗證 WebKit 渲染、逐元素 0 裁切溢位、觸控目標 >= 44px、輸入框 >= 16px
-        wk_engine = pw.webkit
-        wk_browser = wk_engine.launch(headless=True)
+        wk_browser = pw.webkit.launch(headless=True)
         wk_ctx = wk_browser.new_context(
             viewport={"width": 390, "height": 844},
             user_agent="Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1",
@@ -150,43 +140,37 @@ def run_browser_journey(base_url: str, desktop_dir: Path) -> dict[str, Any]:
         wk_page.on("console", lambda m: console_errors.append(f"[webkit] {m.text}") if m.type == "error" else None)
         wk_page.on("pageerror", lambda err: page_errors.append(f"[webkit] {err}"))
         wk_page.on("response", lambda r: bad_responses.append(f"[webkit] {r.status} {r.url}") if r.status >= 400 and "/favicon" not in r.url else None)
-
         wk_page.goto(base_url, wait_until="networkidle")
-        mobile_nav_heights = wk_page.evaluate(
+        nav_heights = wk_page.evaluate(
             "Array.from(document.querySelectorAll('.mobile-nav .mnav-btn')).map(b => b.getBoundingClientRect().height)"
         )
-        metrics["mobile_nav_min_height"] = min(mobile_nav_heights) if mobile_nav_heights else 0
-
-        # 切到工作台頁檢查手機開關觸控高度 >= 44px
-        wk_page.click('.mobile-nav [data-tab="tools"]')
-        wk_page.wait_for_selector("[data-toggle-tool]", timeout=8000)
-        switch_heights = wk_page.evaluate(
-            "Array.from(document.querySelectorAll('#tab-tools .switch-btn')).filter(el => el.offsetParent !== null).map(el => el.getBoundingClientRect().height)"
-        )
-        metrics["mobile_switch_min_height"] = min(switch_heights) if switch_heights else 44.0
-
-        # 切到設定頁與專案頁檢查所有可見輸入框字級 >= 16px，且逐元素檢查無超出視口寬度被 overflow:hidden 裁切（修 Fable P1-8、P2-1）
-        wk_page.click('.mobile-nav [data-tab="settings"]')
-        wk_page.wait_for_selector("#set-done-check", timeout=5000)
-        settings_font_sizes = wk_page.evaluate(
-            """() => Array.from(document.querySelectorAll('#tab-settings input:not([type="checkbox"]), #tab-settings select, #tab-settings textarea'))
-              .filter(el => el.offsetParent !== null)
-              .map(el => parseFloat(getComputedStyle(el).fontSize))"""
-        )
-        settings_clipped = wk_page.evaluate(
-            """() => Array.from(document.querySelectorAll('#tab-settings .field, #tab-settings select, #tab-settings input, #tab-settings .panel-card'))
-              .filter(el => el.offsetParent !== null && el.getBoundingClientRect().right > window.innerWidth + 1.5)
-              .map(el => el.tagName + (el.id ? '#' + el.id : ''))"""
-        )
-        wk_page.click('.mobile-nav [data-tab="cockpit"]')
-        wk_page.wait_for_selector("#project-search", timeout=5000)
-        search_font = wk_page.evaluate("parseFloat(getComputedStyle(document.querySelector('#project-search')).fontSize)")
-        mobile_overflow = wk_page.evaluate("document.documentElement.scrollWidth > window.innerWidth") or bool(settings_clipped)
-
-        all_fonts = [*settings_font_sizes, search_font]
-        metrics["mobile_min_input_font_px"] = min(all_fonts) if all_fonts else 16.0
-        metrics["mobile_horizontal_overflow"] = bool(mobile_overflow)
-        metrics["mobile_clipped_elements"] = settings_clipped
+        metrics["mobile_nav_min_height"] = min(nav_heights) if nav_heights else 0
+        fonts: list[float] = []
+        buttons: list[float] = []
+        clipped: list[str] = []
+        mobile_overflow = False
+        for tab_name in ("settings", "health", "memory"):
+            wk_page.click(f'.mobile-nav [data-tab="{tab_name}"]')
+            wait_rendered(wk_page, tab_name)
+            panel = f"#tab-{tab_name}"
+            fonts += wk_page.evaluate(
+                f"""() => Array.from(document.querySelectorAll('{panel} input:not([type="checkbox"]), {panel} select, {panel} textarea'))
+                  .filter(el => el.offsetParent !== null).map(el => parseFloat(getComputedStyle(el).fontSize))"""
+            )
+            buttons += wk_page.evaluate(
+                f"""() => Array.from(document.querySelectorAll('{panel} .btn, {panel} .seg-btn'))
+                  .filter(el => el.offsetParent !== null).map(el => el.getBoundingClientRect().height)"""
+            )
+            clipped += wk_page.evaluate(
+                f"""() => Array.from(document.querySelectorAll('{panel} *'))
+                  .filter(el => el.offsetParent !== null && !el.closest('pre') && el.getBoundingClientRect().right > window.innerWidth + 1.5)
+                  .map(el => el.tagName + (el.id ? '#' + el.id : ''))"""
+            )
+            mobile_overflow = mobile_overflow or wk_page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+        metrics["mobile_min_input_font_px"] = min(fonts) if fonts else 16.0
+        metrics["mobile_button_min_height"] = min(buttons) if buttons else 44.0
+        metrics["mobile_clipped_elements"] = clipped[:10]
+        metrics["mobile_horizontal_overflow"] = bool(mobile_overflow or clipped)
         wk_browser.close()
 
     return {
@@ -338,7 +322,49 @@ def run_cleanroom(*, require_browser: bool = False) -> tuple[int, dict[str, Any]
                 st_acc == 200 and len(acc.get("codex") or []) >= 1,
             )
 
-            # 嘗試執行真實 Playwright 瀏覽器全旅程（J2 + J3 + J4）
+            # J2 + J3：Q2（2026-12-09）後網頁只剩三頁，開箱套用與建第一個專案一律走真實 HTTP API（後端端點保留）
+            st_ap, ap = _http_json(
+                f"{base_url}/api/kit/apply",
+                method="POST",
+                token=token,
+                payload={
+                    "preset": ["fullstack-app"],
+                    "done_check": "log",
+                    "tools": ["chrome-devtools-mcp", "gitleaks", "frontend-design", "skill-creator"],
+                    "answers": {
+                        "name": "personal",
+                        "language": "zh-TW",
+                        "verbosity": "concise",
+                        "autonomy": "balanced",
+                        "domains": ["software-dev"],
+                        "pains": ["anti-fake-done", "no-verification", "guesses", "scope-creep", "manual-steps"],
+                        "evaluate_tools": False,
+                    },
+                },
+            )
+            check(
+                "J2-first-run-workbench-apply",
+                "HTTP 真實套用精選工作台與 5 項習慣落盤同步成功",
+                st_ap == 200
+                and ap.get("ok") is True
+                and (state_dir / "kit.yaml").is_file()
+                and (fake_home / ".codex" / "AGENTS.md").is_file(),
+            )
+            st_cp, cp = _http_json(
+                f"{base_url}/api/projects/create",
+                method="POST",
+                token=token,
+                payload={"name": "hello-omnikit", "parent_dir": str(desktop_dir)},
+            )
+            check(
+                "J3-zero-project-starter",
+                "HTTP 真實建立 hello-omnikit 專案、本地 Git、NOW.md 與 3 句破冰提示詞",
+                st_cp == 201
+                and len(cp.get("starter_prompts") or []) == 3
+                and (state_dir / "status" / "hello-omnikit" / "NOW.md").is_file(),
+            )
+
+            # 嘗試執行真實 Playwright 瀏覽器旅程（J4：三頁收斂後的環境設定、健康診斷、記憶瀏覽）
             has_playwright = False
             try:
                 import playwright.sync_api  # noqa: F401
@@ -350,7 +376,7 @@ def run_cleanroom(*, require_browser: bool = False) -> tuple[int, dict[str, Any]
             browser_exec_error = ""
             if has_playwright:
                 try:
-                    browser_report = run_browser_journey(base_url, desktop_dir)
+                    browser_report = run_browser_journey(base_url)
                 except Exception as exc:  # noqa: BLE001
                     err_txt = str(exc)
                     is_missing_bin = "Executable doesn't exist" in err_txt or "playwright install" in err_txt.lower()
@@ -361,95 +387,43 @@ def run_cleanroom(*, require_browser: bool = False) -> tuple[int, dict[str, Any]
 
             if browser_exec_error:
                 check(
-                    "J4-five-tabs-and-mobile-webkit",
-                    "真實瀏覽器全旅程執行不得拋出逾時、選擇器缺失或執行期異常",
+                    J4,
+                    "真實瀏覽器旅程執行不得拋出逾時、選擇器缺失或執行期異常",
                     False,
                     browser_exec_error[:240],
                 )
             elif browser_report.get("ran_browser"):
                 m = browser_report["metrics"]
-                prof_name = m.get("applied_profile") or "personal"
                 check(
-                    "J2-first-run-workbench-apply",
-                    "真實瀏覽器一鍵套用精選工作台、超過 5 項稀釋度軟提示連動與落盤成功",
-                    m["initial_checked_habits"] >= 5
-                    and m.get("habit_dilution_hint_works") is True
-                    and (state_dir / "kit.yaml").is_file()
-                    and (state_dir / "profiles" / prof_name / "AGENTS.md").is_file()
-                    and (fake_home / ".codex" / "AGENTS.md").is_file(),
-                    f"profile={prof_name}, 預設勾選 {m['initial_checked_habits']} 項習慣",
+                    J4,
+                    "三頁（環境設定、健康診斷、記憶瀏覽）切換與內容渲染完成，且網頁不再有戰情／對話抽屜／預覽畫廊入口",
+                    m.get("tabs") == ["settings", "health", "memory"] and m.get("legacy_entries") == 0
+                    and m.get("pages_rendered") == 3,
+                    f"tabs={m.get('tabs')}, legacy={m.get('legacy_entries')}, rendered={m.get('pages_rendered')}",
                 )
                 check(
-                    "J3-zero-project-starter",
-                    "真實瀏覽器一鍵建立 hello-omnikit 專案、本地 Git、NOW.md 與 3 句破冰提示詞",
-                    m["starter_prompts_rendered"] == 3
-                    and (desktop_dir / "hello-omnikit" / ".git").is_dir()
-                    and (state_dir / "status" / "hello-omnikit" / "NOW.md").is_file(),
-                )
-                check(
-                    "J4-five-tabs-and-mobile-webkit",
+                    J4,
                     "Chromium 1280x800 與 WebKit Mobile 390x844 全程 0 console.error、0 pageerror、0 HTTP>=400",
                     not browser_report["console_errors"]
                     and not browser_report["page_errors"]
                     and not browser_report["bad_responses"],
-                    str(browser_report["console_errors"] or browser_report["bad_responses"] or "0 errors"),
+                    str(browser_report["console_errors"] or browser_report["page_errors"] or browser_report["bad_responses"] or "0 errors"),
                 )
                 check(
-                    "J4-five-tabs-and-mobile-webkit",
-                    "桌機與手機 WebKit 逐元素 0 裁切溢位，且手機輸入框 >= 16px、底部導覽與開關觸控目標 >= 44px",
+                    J4,
+                    "桌機與手機 WebKit 逐元素 0 裁切溢位，且手機輸入框 >= 16px、底部導覽與按鈕觸控目標 >= 44px",
                     not m["desktop_horizontal_overflow"]
                     and not m["mobile_horizontal_overflow"]
                     and m["mobile_min_input_font_px"] >= 16.0
                     and m["mobile_nav_min_height"] >= 44.0
-                    and m.get("mobile_switch_min_height", 44.0) >= 44.0,
-                    f"minFont={m['mobile_min_input_font_px']}px, navH={m['mobile_nav_min_height']}px, swH={m.get('mobile_switch_min_height')}px, clipped={m.get('mobile_clipped_elements')}",
+                    and m.get("mobile_button_min_height", 0.0) >= 44.0,
+                    f"minFont={m['mobile_min_input_font_px']}px, navH={m['mobile_nav_min_height']}px, "
+                    f"btnH={m.get('mobile_button_min_height')}px, clipped={m.get('mobile_clipped_elements')}",
                 )
+            elif require_browser:
+                check(J4, "需要真實瀏覽器但未安裝 Playwright", False)
             else:
-                if require_browser:
-                    check("J4-five-tabs-and-mobile-webkit", "需要真實瀏覽器但未安裝 Playwright", False)
-                else:
-                    print("[略過] (J4-five-tabs-and-mobile-webkit) 未啟用真瀏覽器（CI 契約模式；交付前必跑 --require-browser）")
-                    # 無瀏覽器二進位檔環境（如輕量 Linux runner）以真實 HTTP API 走完 J2 + J3
-                    st_ap, ap = _http_json(
-                        f"{base_url}/api/kit/apply",
-                        method="POST",
-                        token=token,
-                        payload={
-                            "preset": ["fullstack-app"],
-                            "done_check": "log",
-                            "tools": ["chrome-devtools-mcp", "gitleaks", "frontend-design", "skill-creator"],
-                            "answers": {
-                                "name": "personal",
-                                "language": "zh-TW",
-                                "verbosity": "concise",
-                                "autonomy": "balanced",
-                                "domains": ["software-dev"],
-                                "pains": ["anti-fake-done", "no-verification", "guesses", "scope-creep", "manual-steps"],
-                                "evaluate_tools": False,
-                            },
-                        },
-                    )
-                    check(
-                        "J2-first-run-workbench-apply",
-                        "HTTP 真實套用精選工作台與 5 項習慣落盤同步成功",
-                        st_ap == 200
-                        and ap.get("ok") is True
-                        and (state_dir / "kit.yaml").is_file()
-                        and (fake_home / ".codex" / "AGENTS.md").is_file(),
-                    )
-                    st_cp, cp = _http_json(
-                        f"{base_url}/api/projects/create",
-                        method="POST",
-                        token=token,
-                        payload={"name": "hello-omnikit", "parent_dir": str(desktop_dir)},
-                    )
-                    check(
-                        "J3-zero-project-starter",
-                        "HTTP 真實建立 hello-omnikit 專案、本地 Git、NOW.md 與 3 句破冰提示詞",
-                        st_cp == 201
-                        and len(cp.get("starter_prompts") or []) == 3
-                        and (state_dir / "status" / "hello-omnikit" / "NOW.md").is_file(),
-                    )
+                print(f"[略過] ({J4}) 未啟用真瀏覽器（CI 契約模式；交付前必跑 --require-browser）")
 
             # J1 對帳退路實測：無 T3 時觸發 hello-omnikit 對帳應走本機 Git 成功完成
             st_rc, _ = _http_json(
