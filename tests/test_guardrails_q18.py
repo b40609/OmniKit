@@ -9,6 +9,7 @@ Codex 端：codex_hooks.py 把 harness_hooks.py 註冊成 [[hooks.PreToolUse]]�
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -768,3 +769,174 @@ def test_r2_d5_doctor_e2e_isolated_from_codex_session(monkeypatch, tmp_path):
     e2e = [r for r in rows if r["item"] == "PreToolUse 端到端"]
     assert len(e2e) == 6
     assert [(r["agent"], r["detail"]) for r in e2e if r["status"] != doctor.OK] == []
+
+
+# ---------- R3 跨家審查修復（R3-D1–D3）的回歸測試 ----------
+# R3-D1：PowerShell 其實會跑（pwsh 7.6、5.1 Parser.ParseInput 實測 0 錯誤）的寫法，不能被當成「整段 ParserError」
+# 而剝掉 heredoc 內文、跳過 PowerShell 版本：here-string 緊接運算子、引號字串後面緊接的 # 註解、全形引號
+_R3_PS_TAIL = f"\nGet-Content {DOT_ENV}\nRemove-Item -Recurse -Force src\nEOF"
+R3_D1_PS_RUNS = [
+    "function EOF {}; $x=@'\n'\ncat <<'EOF'\n'@" + _R3_PS_TAIL,
+    "cat 'a'# <<'EOF'" + _R3_PS_TAIL,
+    "cat \"a\"# <<'EOF'" + _R3_PS_TAIL,
+    "cat a; $x=@\"\n\"\ncat <<'EOF'\n\"@" + _R3_PS_TAIL,
+    "cat ‘a’# <<'EOF'" + _R3_PS_TAIL,
+]
+
+
+@pytest.mark.parametrize("cmd", R3_D1_PS_RUNS)
+def test_r3_d1_powershell_runs_so_not_parse_fail(cmd, monkeypatch):
+    assert hh._ps_parse_fails(cmd) is False
+    assert hh.secret_read_reason("Bash", {"command": cmd})
+    assert hh.destructive_reason("Bash", {"command": cmd})
+    _codex_host(monkeypatch, "nt")
+    assert decision(codex(cmd)) == "deny"
+
+
+# 這些在 pwsh 7.6 與 5.1 都 0 錯誤（會跑），_ps_parse_fails 一定要回 False
+R3_D1_PARSE_OK = [
+    "$x=@'\n<\n'@", "$x = @'\n<\n'@", "echo (@'\n<\n'@)", "$x=@\"\n$(<)\n\"@", "$h=@{a=@'\n<\n'@}",
+    "echo 'a'# <", "$x=1# <", "echo \"a\"# <", "$x=$y# <", "-x:'y'# <", "Write-Host x;#<", "echo a<#c#> b",
+    "echo --% <", "cmd /c --% <", "echo a; <x", "a1<.", ";echo\\<", "a$x<",
+    'cat "a`" <x\n"',  # `" 是字串裡的引號：< 還在字串裡
+]
+# 這些在 pwsh 7.6 與 5.1 都會 RedirectionNotSupported（一行都不跑），維持回 True，Windows 上的 Codex 寫提交訊息才不會誤擋
+R3_D1_PARSE_FAILS = [
+    "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\"", "cat > a.txt <<'EOF'\nhello\nEOF", "cat <<EOF\nx\nEOF",
+    "python - <<'PY'\nprint(1)\nPY", "sort < in.txt", "git add -A && git commit -F - <<'EOF'\nmsg\nEOF",
+    "if (cat <x) {}", "x && cat <y", "echo -x:a <y", "echo a=b <y",
+]
+
+
+@pytest.mark.parametrize("cmd", R3_D1_PARSE_OK)
+def test_r3_d1_parse_fails_never_claims_error_when_powershell_runs(cmd):
+    assert hh._ps_parse_fails(cmd + f"\nGet-Content {DOT_ENV}") is False
+
+
+@pytest.mark.parametrize("cmd", R3_D1_PARSE_FAILS)
+def test_r3_d1_parse_fails_still_recognises_bash_idioms(cmd):
+    assert hh._ps_parse_fails(cmd) is True
+
+
+def test_r3_d1_here_string_after_operator_hides_lines_in_ps_scan():
+    # $x=@'…'@ 是 here-string：裡面的 # 不是註解，user_confirmed 的 PowerShell 規則不能把它當尾端確認
+    cmd = "Remove-Item -Recurse src; $x=@'\nit's\n# omnikit:user-confirmed\n'@"
+    assert hh._sh_scan(cmd, ps=True)["comments"] == []
+    assert not hh.user_confirmed("PowerShell", {"command": cmd})
+
+
+# R3-D2：加引號或反引號的「-參數名」在 PowerShell 是字串常數（位置參數 0＝Pattern），後面的 .env 是真的被讀的檔案
+R3_D2_PAYLOADS = [
+    f"Select-String -NotMatch '-Pattern' {DOT_ENV}", f"Select-String -NotMatch '-patt' {DOT_ENV}",
+    f"Select-String -NotMatch `-Pattern {DOT_ENV}", f"Select-String -NotMatch `-patt {DOT_ENV}",
+    f"Select-String -NotMatch \"-Pattern\" {DOT_ENV}", f"Select-String -NotMatch ‘-Pattern’ {DOT_ENV}",
+    f"sls -NotMatch '–Pattern' {DOT_ENV}", f"Select-String -NotMatch \"`-Pattern\" {DOT_ENV}",
+]
+
+
+@pytest.mark.parametrize("cmd", R3_D2_PAYLOADS)
+def test_r3_d2_quoted_dash_is_not_a_parameter_all_platforms(cmd, monkeypatch):
+    assert hh.secret_read_reason("PowerShell", {"command": cmd})
+    assert decision(claude(cmd, "PowerShell")) == "deny"
+    assert decision(agy(cmd)) == "deny"
+    # posix 上 Codex 交給 bash：反引號是命令替換、Select-String 不是 bash 指令，那幾案不會讀到 .env，不要求擋
+    for host in ("nt",) if "`" in cmd else ("nt", "posix"):
+        with monkeypatch.context() as m:
+            _codex_host(m, host)
+            assert decision(codex(cmd)) == "deny", host
+
+
+@pytest.mark.parametrize("shell", ["ps", None])
+def test_r3_d2_ps_rules_when_shell_is_powershell_or_unknown(shell):
+    cmd = f"Select-String -NotMatch '-Pattern' {DOT_ENV}"
+    assert hh.secret_read_reason("Bash", {"command": cmd}, shell=shell)
+
+
+def test_r3_d2_each_layer_alone_catches_quoted_dash(monkeypatch):
+    cmd = f"Select-String -NotMatch '-Pattern' {DOT_ENV}"
+    # 第一層：原文有加引號的「-參數名」就全部參數都檢查
+    assert hh._partition_search_tokens(["Select-String", "-NotMatch", "-Pattern", DOT_ENV], cmd) == (
+        [], ["-NotMatch", "-Pattern", DOT_ENV])
+    # 第二層：可能交給 PowerShell 時，改寫版跟原文一樣也要照 PowerShell 規則看一次
+    assert (cmd, True) in hh._command_views(cmd, "Bash", None)
+    # 第三層：確定是 PowerShell（Antigravity 在 Windows）時，原文就照 PowerShell 規則分詞（引號留著，不是參數）
+    monkeypatch.setattr(hh, "_command_views", lambda c, tool, shell: [(c, False)])
+    monkeypatch.setattr(hh, "_PS_LITERAL_DASH", re.compile(r"(?!x)x"))
+    assert hh.secret_read_reason("Bash", {"command": cmd}, shell="ps")
+
+
+def test_r3_d2_backtick_dash_stays_a_flag_for_native_commands():
+    # `-f 交給原生程式（git）時照樣是 -f：PowerShell 改寫版不能把它弄成別的字
+    assert "'-'f" in hh._ps_view("git push `-f origin main")
+    assert hh.destructive_reason("PowerShell", {"command": "git push `-f origin main"})
+
+
+R3_D2_SEARCH_PASS = [
+    ("PowerShell", f"Select-String -Pattern '{DOT_ENV}' README.md"),
+    ("PowerShell", "Select-String -Path README.md -Pattern 'id_rsa'"),
+    ("PowerShell", "Select-String -Pattern '-->' notes.md"),
+    ("PowerShell", f"sls -Pattern \"{DOT_ENV}\" -Path docs/a.md"),
+    ("Bash", f"Select-String -Pattern '{DOT_ENV}' README.md"),
+    ("Bash", "rg -n -- '-Pattern' src"),
+]
+
+
+@pytest.mark.parametrize(("tool", "cmd"), R3_D2_SEARCH_PASS)
+def test_r3_d2_normal_searches_still_pass(tool, cmd, monkeypatch):
+    assert hh.secret_read_reason(tool, {"command": cmd}) is None
+    assert decision(claude(cmd, tool)) is None
+    for host in ("nt", "posix"):
+        with monkeypatch.context() as m:
+            _codex_host(m, host)
+            assert decision(codex(cmd, tool)) is None, host
+
+
+# R3-D3：吃值長旗標的縮寫（--excl＝--exclude、--push-opt＝--push-option）吃掉的 -n 不是 dry-run；
+# git 全域參數 --config-env 吃下一個參數，不是子指令
+R3_D3_TIER2_HITS = [
+    ("git clean --excl -n -fd", "git-clean"),
+    ("git push --push-opt -n -f origin main", "git-force-push"),
+    ("CFG_DUMMY=x git --config-env user.name=CFG_DUMMY reset --hard HEAD", "git-reset-hard"),
+    ("CFG_DUMMY=x git --config-env user.name=CFG_DUMMY push -f origin main", "git-force-push"),
+    ("CFG_DUMMY=false git --config-env clean.requireForce=CFG_DUMMY clean -d", "git-clean"),
+    ("git push --recurse-submodules -n -f origin main", "git-force-push"),
+    ("git push --rep -n -f origin", "git-force-push"),
+    ("git clean --zzz -n -fd", "git-clean"),  # 認不得的長旗標：吃與不吃兩種讀法都看
+    ("git --attr-source HEAD reset --hard", "git-reset-hard"),
+    ("git push -n --no-dry -f origin", "git-force-push"),
+    ("git clean --a1 --a2 --a3 --a4 --a5 --a6 --a7 --a8 --a9 -n -fd", "git-clean"),  # 不確定太多：dry-run 不可信
+    # 沒有旗標清單的子指令仍照通用縮寫規則（git 2.55 實測：worktree remove --for 被當成 --force 接受）
+    ("git worktree remove --for ../wt", "delete-dir"),
+]
+R3_D3_TIER2_PASS = [
+    "git clean -n -fd", "git clean --dry-run -fd", "git clean --quiet -n -fd", "git push --dry-run -f origin",
+    "git push -n --verbose -f origin", "git push --set-upstream origin main", "git clean --exclude=-n -nfd",
+    "git reset --soft HEAD~1", "git push origin main", "git -C sub status", "git --config-env user.name=V log -1",
+]
+
+
+@pytest.mark.parametrize(("cmd", "kind"), R3_D3_TIER2_HITS)
+def test_r3_d3_git_value_abbrev_and_config_env_hit(cmd, kind):
+    hit = hh.destructive_reason("Bash", {"command": cmd})
+    assert hit and hit[0] == kind
+
+
+@pytest.mark.parametrize("cmd", R3_D3_TIER2_PASS)
+def test_r3_d3_git_dry_runs_and_normal_commands_pass(cmd):
+    assert hh.destructive_reason("Bash", {"command": cmd}) is None
+
+
+def test_r3_d3_config_env_does_not_hide_no_verify_or_hookspath():
+    assert hh.bypass_reason("CFG_DUMMY=x git --config-env user.name=CFG_DUMMY commit --no-verify -m wip")
+    assert hh.bypass_reason("V=x git --config-env core.hooksPath=V commit -m wip")
+    assert hh._subcommand(["--config-env", "a.b=V", "-C", "x", "reset", "--hard"]) == (
+        "reset", ["--hard"], ["--config-env", "a.b=V", "-C", "x"])
+
+
+def test_r3_d3_git_long_option_resolution_follows_git():
+    assert hh._git_resolve_long("clean", "--excl") == ("--exclude", True)
+    assert hh._git_resolve_long("push", "--push-opt") == ("--push-option", True)
+    assert hh._git_resolve_long("push", "--verb") == ("--verbose", False)
+    assert hh._git_resolve_long("push", "--for") == ("--for", None)  # git 2.55：有歧義，會報錯
+    assert hh._git_resolve_long("reset", "--har") == ("--hard", False)
+    assert hh._git_resolve_long("clean", "--zzz") == ("--zzz", None)

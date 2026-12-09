@@ -768,13 +768,18 @@ def _git_segments(cmd: str):
             yield env, toks[1:]
 
 
+# git 全域參數裡吃「下一個獨立參數」當值的（git.c handle_options，只認完全相同、不認縮寫）：--config-env 名稱=環境變數
+# 也是設定（--config-env clean.requireForce=VAR、core.hooksPath=VAR），漏列就會把值當成子指令、整個指令跳過不看（R3-D3）
+_GIT_GLOBAL_VALUE = ("-c", "-C", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source", "--super-prefix")
+
+
 def _subcommand(args):
     """跳過 git 的全域參數，回傳 (子指令, 子指令後面的參數, 全域參數)。"""
     glob = []
     i = 0
     while i < len(args):
         a = args[i]
-        if a in ("-c", "-C", "--git-dir", "--work-tree", "--namespace"):
+        if a in _GIT_GLOBAL_VALUE:
             glob += args[i:i + 2]
             i += 2
             continue
@@ -1886,6 +1891,11 @@ def _unquoted_group(s: str) -> bool:
     return False
 
 
+# 加了引號或反引號跳脫的「-參數名」（'-Pattern'、"-patt"、`-Pattern）在 PowerShell 是字串常數（位置參數），不是參數；
+# 分詞時引號與反引號已經被拿掉，認不出來，會把後面真正要讀的 .env 當成 -Pattern 的值（R3-D2）
+_PS_LITERAL_DASH = re.compile("[`" + "".join(sorted(_PS_SQ | _PS_DQ)) + "][-" + _PS_DASHES + "]")
+
+
 def _ps_param(flag: str, value_params: tuple[str, ...], switch_params: tuple[str, ...], aliases: dict) -> str | None:
     """PowerShell 參數名不分大小寫、可用唯一前綴縮寫：回傳正式名稱；認不出或有歧義回 None。"""
     name = flag.lstrip("-").lower()
@@ -1916,7 +1926,8 @@ def _take_ps_array(t: list[str], i: int) -> tuple[list[str], int]:
 def _partition_search_tokens(toks: list[str], raw: str = "") -> tuple[list[str], list[str]] | None:
     """若該段指令主命令為搜尋工具（grep/rg/findstr/Select-String 等），回傳（確定是搜尋樣式的參數, 其他所有要檢查的參數）。
     無法判別為搜尋指令時回傳 None。只有「確定是樣式」的才不檢查；檔案、檔名 glob、其他旗標的值一律進第二個清單。
-    raw 是這段的原文：Select-String 的參數裡有 @( … )、( … ) 或 { } 時位置算不準，全部檢查（R2-D2）。"""
+    raw 是這段的原文：Select-String 的參數裡有 @( … )、( … ) 或 { } 時位置算不準（R2-D2），有加引號或反引號的「-參數名」時
+    分不出哪個才是真參數（R3-D2），都全部檢查。"""
     t = list(toks)
     while t and (ENV_ASSIGN.fullmatch(t[0]) or t[0].lower() in WRAPPERS):
         t.pop(0)
@@ -1926,7 +1937,7 @@ def _partition_search_tokens(toks: list[str], raw: str = "") -> tuple[list[str],
     if cmd not in _SEARCH_CMDS:
         return None
     if cmd in ("select-string", "sls"):
-        return ([], t[1:]) if _unquoted_group(raw) else _partition_sls(t[1:])
+        return ([], t[1:]) if _unquoted_group(raw) or _PS_LITERAL_DASH.search(raw) else _partition_sls(t[1:])
     if cmd == "findstr":
         return _partition_findstr(t[1:])
     short_value = _RG_SHORT_VALUE if cmd == "rg" else _GREP_SHORT_VALUE
@@ -2142,7 +2153,7 @@ def secret_read_reason(tool: str, inp: dict, cwd: str | None = None, shell: str 
                 return f"不用 apply_patch 讀寫機密檔 {Path(p).name}（安全底線：不讀取、不印出、不寫死金鑰）"
     if tool in ("Bash", "PowerShell"):
         for view, is_psview in _command_views(_command_text(inp), tool, shell):
-            why = _shell_secret_reason(view, tool == "PowerShell" or is_psview, cwd)
+            why = _shell_secret_reason(view, tool == "PowerShell" or shell == "ps" or is_psview, cwd)
             if why:
                 return why
     return None
@@ -2277,14 +2288,14 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
     跟 bash 對不準就當看不懂（R2-D1）：heredoc 寫在反引號或 ${…} 裡、外層的 heredoc 還沒讀內文就換行進了 $(…)（bash 5.2 起
     $(…) 自己讀自己的 heredoc）、群組收尾時裡面的 heredoc 還沒讀。
     ps=True 照 PowerShell 規則：反引號是跳脫字元、反斜線是一般字元、全形引號也是引號、沒有 heredoc、{ } 一律是 script block、
-    @' … '@ here-string 與 --% 之後到行尾都是字面文字；lt 記下程式位置上的 <（PowerShell 保留給未來用，整段會 ParserError）。"""
+    @' … '@ here-string 與 --% 之後到行尾都是字面文字。PowerShell 會不會整段 ParserError 不在這裡判斷，見 _ps_parse_fails。"""
     n = len(cmd)
     heredocs: list[dict] = []
     comments: list[tuple[int, int]] = []
     stmts: list[tuple[int, int]] = []
     pending: list[dict] = []
     # esc：引號外的 \' \"（字面引號）；ansi：$'…' 的範圍。後面的切段器不懂這兩種，_sh_main_text 會把它們中和掉
-    res = {"heredocs": heredocs, "comments": comments, "stmts": stmts, "complete": True, "procsub": False, "lt": [],
+    res = {"heredocs": heredocs, "comments": comments, "stmts": stmts, "complete": True, "procsub": False,
            "esc": [], "ansi": []}
     sq_chars = _PS_SQ if ps else frozenset("'")
     dq_chars = _PS_DQ if ps else frozenset('"')
@@ -2437,22 +2448,23 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             comments.append((i, j + 2))
             i = j + 2
             continue
-        if ps and not c["in_word"]:
-            m = _PS_HERE_OPEN.match(cmd, i)
-            if m:  # here-string：結束行要頂格寫 '@／"@；內文全當字面（@"…"@ 裡的 $(…) 也不記 <，只會少剝不會多剝）
-                closers = _PS_SQ if m.group(1) in _PS_SQ else _PS_DQ
-                e = next((k for k in range(m.end() - 1, n - 1)
-                          if cmd[k] == "\n" and cmd[k + 1] in closers and cmd.startswith("@", k + 2)), -1)
-                if e < 0:
-                    res["complete"] = False
-                    break
-                word_start(c)
-                i = e + 3
-                continue
-            if cmd.startswith("--%", i) and (i + 3 >= n or cmd[i + 3] in " \t\r\n"):  # 停止解析：到行尾都是字面
-                j = cmd.find("\n", i)
-                i = n if j < 0 else j
-                continue
+        # here-string：$x=@'、(@' 這種緊接運算子的也是（R3-D1；這裡的 = ( , 被當成字的一部分，所以不看 in_word，跟 _ps_view 一致）。
+        # 字中間的 a@'… 在 PowerShell 是一個含引號的 generic token，內文一樣是字面。結束行要頂格寫 '@／"@
+        m = _PS_HERE_OPEN.match(cmd, i) if ps else None
+        if m:
+            closers = _PS_SQ if m.group(1) in _PS_SQ else _PS_DQ
+            e = next((k for k in range(m.end() - 1, n - 1)
+                      if cmd[k] == "\n" and cmd[k + 1] in closers and cmd.startswith("@", k + 2)), -1)
+            if e < 0:
+                res["complete"] = False
+                break
+            word_start(c)
+            i = e + 3
+            continue
+        if ps and not c["in_word"] and cmd.startswith("--%", i) and (i + 3 >= n or cmd[i + 3] in " \t\r\n"):
+            j = cmd.find("\n", i)  # 停止解析：到行尾都是字面
+            i = n if j < 0 else j
+            continue
         if ch in sq_chars or (not ps and cmd.startswith("$'", i)):
             word_start(c)
             if ch == "$":
@@ -2587,8 +2599,6 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             i += width
             continue
         if ch in "<>":
-            if ps and ch == "<" and not c["in_word"]:
-                res["lt"].append(i)
             c["in_word"] = False
             i += 1
             while i < n and cmd[i] in "<>&|" and not cmd.startswith("<<", i) and cmd[i:i + 2] not in ("<(", ">("):
@@ -2694,9 +2704,90 @@ def _heredoc_is_data(cmd: str, h: dict) -> bool:
     return True
 
 
+# _ps_parse_fails 只在這些字元組成的寫法裡下結論：PowerShell 對它們的斷詞我們有把握（沒有 ' ` # @ { } [ ] % & 與全形字元，
+# 也就沒有單引號字串、跳脫、註解、here-string、script block、--% 停止解析與呼叫運算子）
+_PS_SURE_WORD = re.compile(r"[A-Za-z0-9_.,/\\:=+~!?*^-]+")
+_PS_SURE_VAR = re.compile(r"\$[A-Za-z0-9_:]+")
+_PS_KEYWORDS = frozenset({
+    "begin", "break", "catch", "class", "clean", "continue", "data", "define", "do", "dynamicparam", "else", "elseif",
+    "end", "enum", "exit", "filter", "finally", "for", "foreach", "from", "function", "hidden", "if", "in",
+    "inlinescript", "parallel", "param", "process", "return", "sequence", "static", "switch", "throw", "trap", "try",
+    "until", "using", "var", "while", "workflow"})
+
+
 def _ps_parse_fails(cmd: str) -> bool:
-    """PowerShell 先把整段解析完才執行：程式位置有 < 就整段 ParserError、一行都不跑（pwsh 7 -Command 實測）。"""
-    return "<" in cmd and bool(_sh_scan(cmd, ps=True)["lt"])
+    """PowerShell 先把整段解析完才執行：指令後面接 < 會 RedirectionNotSupported、整段一行都不跑（pwsh 7.6、5.1 ParseInput 實測）。
+    判斷錯了就會把 PowerShell 其實會跑的「heredoc 內文」剝掉、也不看 PowerShell 版本，所以只認很窄的一組寫法（R3-D1：
+    $x=@'…'@ here-string、'a'# 註解、敘述開頭的 <（PowerShell 不報錯）都曾讓舊的判斷說錯）：從頭到那個 < 只有
+    _PS_SURE_WORD 的字、空白、換行、; | && || > 與 "…"（裡面可有 $(…)），< 所在的敘述已經有指令名稱（英文字母開頭、
+    不是關鍵字），而且 < 前面是空白。其餘一律回 False＝PowerShell 可能會跑，兩種規則都看。
+    （_PS_SURE_WORD 等規則以 pwsh 7.6 與 Windows PowerShell 5.1 的 Parser.ParseInput 隨機差異比對驗證。）"""
+    if "<" not in cmd:
+        return False
+    stack: list[dict] = [{"kind": "code", "cmd": False, "start": True}]  # cmd：這個敘述已經有指令名稱
+    i, n = 0, len(cmd)
+    while i < n:
+        c = stack[-1]
+        ch = cmd[i]
+        if c["kind"] == "dq":
+            if ch == '"':
+                if cmd.startswith('""', i):  # "" 是字串裡的引號
+                    i += 2
+                    continue
+                stack.pop()
+            elif cmd.startswith("$(", i):
+                stack.append({"kind": "code", "cmd": False, "start": True})
+                i += 1
+            elif ch == "`" or not ch.isascii() or cmd.startswith("${", i):
+                return False
+            i += 1
+            continue
+        if ch == "<":  # 緊貼前一個字的 <（a1<.、echo\<）是那個字的一部分，不是重導向
+            return c["cmd"] and i > 0 and cmd[i - 1] in " \t" and not cmd.startswith("<#", i)
+        if ch in " \t":
+            i += 1
+            continue
+        if ch in "\r\n;" or cmd.startswith("&&", i) or cmd.startswith("||", i) or ch == "|":
+            c["cmd"], c["start"] = False, True
+            i += 2 if cmd.startswith(("&&", "||", "\r\n"), i) else 1
+            continue
+        if ch == ">":
+            c["start"] = False
+            i += 1
+            continue
+        if ch == '"':
+            c["start"] = False
+            stack.append({"kind": "dq"})
+            i += 1
+            continue
+        if cmd.startswith("$(", i) or ch == "(":
+            c["start"] = False
+            stack.append({"kind": "code", "cmd": False, "start": True})
+            i += 2 if ch == "$" else 1
+            continue
+        if ch == ")":
+            if len(stack) < 2:
+                return False
+            stack.pop()
+            i += 1
+            continue
+        if ch == "$":  # 變數：在敘述開頭就是運算式，不是指令
+            m = _PS_SURE_VAR.match(cmd, i)
+            if not m:
+                return False
+            c["start"] = False
+            i = m.end()
+            continue
+        m = _PS_SURE_WORD.match(cmd, i)
+        if not m:
+            return False
+        if c["start"]:
+            w = m.group(0)
+            if w[0].isalpha() and w.lower() not in _PS_KEYWORDS:
+                c["cmd"] = True
+            c["start"] = False
+        i = m.end()
+    return False
 
 
 def _maybe_powershell(tool: str, shell: str | None) -> bool:
@@ -2770,7 +2861,10 @@ def _ps_view(cmd: str) -> str:
         # 程式：跳脫掉的引號、#、括號是字面字元，換成 _，免得被 bash 規則當成開字串或註解；跳脫的 ; | & 照樣留著（多切一段只會多檢查）
         if ch == "`":
             nxt = cmd[i + 1:i + 2]
-            out.append(" " if nxt in ("\n", "\r") else "_" if nxt in _PS_SQ or nxt in _PS_DQ or nxt in "#{}()`\\<>$" else nxt)
+            # `-Pattern 是字串常數，不是參數：換成 '-'Pattern（分詞後一樣是 -Pattern，交給原生程式時照樣是旗標），
+            # 但原文留下引號，Select-String 的參數解析才認得出它不是參數（R3-D2）
+            out.append(" " if nxt in ("\n", "\r") else "'-'" if nxt == "-" or nxt in _PS_DASHES
+                       else "_" if nxt in _PS_SQ or nxt in _PS_DQ or nxt in "#{}()`\\<>$" else nxt)
             i += 3 if cmd.startswith("\r\n", i + 1) else 2
             continue
         if cmd.startswith("<#", i):
@@ -2855,7 +2949,8 @@ def _command_views(cmd: str, tool: str, shell: str | None) -> list[tuple[str, bo
     """第一級與第二級要看的版本：(指令, 是不是 _ps_view 改寫版)，任一個版本命中就算命中。
     一律看原文（bash 規則下剝掉資料 heredoc）；照 bash 規則掃得完整時加看 _sh_main_text（不會被 heredoc 與跳脫帶歪），
     掃不完整時改成每一行各自當一個指令再看一次；可能交給 PowerShell 跑而且 PowerShell 不會整段 ParserError 時，
-    再加看 PowerShell 規則的改寫版（R2-D1）。"""
+    再加看 PowerShell 規則的改寫版（R2-D1）。改寫版跟原文一字不差時也要照 PowerShell 規則再看一次：
+    Select-String -NotMatch '-Pattern' .env 照 bash 規則分詞會把引號拿掉（R3-D2）。"""
     base = _strip_data_heredocs(cmd, tool, shell)
     views = [(base, False)]
     if tool != "PowerShell" and shell != "ps":
@@ -2864,7 +2959,7 @@ def _command_views(cmd: str, tool: str, shell: str | None) -> list[tuple[str, bo
         views += [(v, False) for v in extra if v.strip() and v != base]
     if _maybe_powershell(tool, shell) and (tool == "PowerShell" or shell == "ps" or not _ps_parse_fails(cmd)):
         pv = _ps_view(cmd)
-        if pv != base:
+        if (pv, True) not in views:
             views.append((pv, True))
     return views
 
@@ -3098,37 +3193,96 @@ def _delete_hit(exe: str, args: list[str], dynamic: bool, shell: str | None = No
 _GIT_SHORT_VALUE = {"clean": "e", "push": "o", "branch": "u"}
 _GIT_LONG_VALUE = {
     "clean": frozenset({"--exclude"}),
-    "push": frozenset({"--repo", "--receive-pack", "--exec", "--push-option"}),
+    "push": frozenset({"--repo", "--receive-pack", "--exec", "--push-option", "--recurse-submodules"}),
     "branch": frozenset({"--set-upstream-to", "--contains", "--no-contains", "--merged", "--no-merged", "--points-at",
                          "--format", "--sort"}),
-    "reset": frozenset({"--pathspec-from-file"}),
+    "reset": frozenset({"--pathspec-from-file", "--unified", "--inter-hunk-context"}),
 }
+# 這幾個子指令的完整長旗標（git 2.55 `git <子指令> --git-completion-helper-all`）：git 接受沒有歧義的縮寫（--excl＝--exclude、
+# --push-opt＝--push-option），要照同一份清單判斷縮寫指的是誰、吃不吃值（R3-D3）
+def _git_long_set(names: str) -> frozenset[str]:
+    return frozenset("--" + n for n in names.split())
 
 
-def _git_opts(sub: str | None, rest: list[str]) -> list[str]:
-    """照 git parse-options 依序拆出旗標：短旗標串拆成一個個 -x（遇到吃值的字母，剩下的字或下一個參數是值）；長旗標去掉 =值。
-    長旗標縮寫只在完全相同時才吃下一個參數：認錯吃值會把後面的 -f 吃掉，認錯不吃值只會多抓。"""
-    opts: list[str] = []
-    sv = _GIT_SHORT_VALUE.get(sub or "", "")
+_GIT_LONG_OPTS = {
+    "clean": _git_long_set("quiet dry-run force interactive exclude no-quiet no-dry-run no-force no-interactive"),
+    "push": _git_long_set(
+        "verbose quiet repo all branches mirror delete tags dry-run porcelain force force-with-lease force-if-includes "
+        "recurse-submodules thin receive-pack exec set-upstream progress prune no-verify follow-tags signed atomic "
+        "push-option ipv4 ipv6 verify no-verbose no-quiet no-repo no-all no-branches no-mirror no-delete no-tags "
+        "no-dry-run no-porcelain no-force no-force-with-lease no-force-if-includes no-recurse-submodules no-thin "
+        "no-receive-pack no-exec no-set-upstream no-progress no-prune no-follow-tags no-signed no-atomic no-push-option"),
+    "branch": _git_long_set(
+        "verbose quiet track set-upstream set-upstream-to unset-upstream color remotes contains no-contains with without "
+        "abbrev all delete move omit-empty copy list show-current create-reflog edit-description force merged no-merged "
+        "column sort points-at ignore-case recurse-submodules format no-verbose no-quiet no-track no-set-upstream "
+        "no-set-upstream-to no-unset-upstream no-color no-abbrev no-delete no-move no-omit-empty no-copy no-list "
+        "no-show-current no-create-reflog no-edit-description no-force no-column no-sort no-points-at no-ignore-case "
+        "no-recurse-submodules no-format"),
+    "reset": _git_long_set(
+        "quiet no-refresh mixed soft hard merge keep recurse-submodules patch auto-advance unified inter-hunk-context "
+        "intent-to-add pathspec-from-file pathspec-file-nul stdin refresh no-quiet no-recurse-submodules no-patch "
+        "no-auto-advance no-intent-to-add no-pathspec-from-file no-pathspec-file-nul no-stdin"),
+}
+_GIT_MAX_UNSURE = 8  # 吃不吃值不確定的長旗標超過這麼多個就不逐一展開，改成不信任 dry-run
+
+
+def _git_resolve_long(sub: str | None, name: str) -> tuple[str, bool | None]:
+    """長旗標（不含 =值）→ (正式名稱, 吃不吃下一個參數)。完全相同或唯一縮寫照 git 的清單解析；
+    清單裡認不得、有歧義（git 2.55 會報錯，但別的版本選項可能不同）或子指令沒有清單時回 (原樣, None)＝兩種讀法都要看。"""
+    known = _GIT_LONG_OPTS.get(sub or "")
     lv = _GIT_LONG_VALUE.get(sub or "", frozenset())
-    i = 0
-    while i < len(rest):
-        t = rest[i]
-        if t == "--":
-            break
-        if t.startswith("--"):
-            name = t.split("=", 1)[0]
-            opts.append(name)
-            i += 2 if name in lv and "=" not in t else 1
-            continue
-        if t.startswith("-") and len(t) > 1:
-            for k in range(1, len(t)):
-                opts.append("-" + t[k])
-                if t[k] in sv:
-                    i += 1 if k == len(t) - 1 else 0
-                    break
-        i += 1
-    return opts
+    if known is None:
+        return name, (True if name in lv else None)
+    if name in known:
+        return name, name in lv
+    cands = [o for o in known if o.startswith(name)]
+    if len(cands) == 1:
+        return cands[0], cands[0] in lv
+    return name, None
+
+
+def _git_opt_variants(sub: str | None, rest: list[str]) -> tuple[list[list[str]], bool]:
+    """照 git parse-options 依序拆出旗標的所有可能讀法：短旗標串拆成一個個 -x（遇到吃值的字母，剩下的字或下一個參數是值）；
+    長旗標去掉 =值、縮寫換成正式名稱。吃不吃值不確定的長旗標，吃與不吃兩種讀法都列（R3-D3：只照「不吃」讀，
+    git clean --excl -n -fd 的 -n 會被當成 dry-run；只照「吃」讀，後面的 -f 會被吃掉）。
+    回傳 (各讀法的旗標清單, dry-run 可不可信)：不確定的太多不展開時只列「都不吃」一種，dry-run 不可信。"""
+    sv = _GIT_SHORT_VALUE.get(sub or "", "")
+    unsure = sum(1 for t in rest if t.startswith("--") and "=" not in t and t != "--"
+                 and _git_resolve_long(sub, t)[1] is None)
+    expand = unsure <= _GIT_MAX_UNSURE
+    out: list[list[str]] = []
+
+    def walk(i: int, opts: list[str]) -> None:
+        opts = list(opts)
+        while i < len(rest):
+            t = rest[i]
+            if t == "--":
+                break
+            if t.startswith("--"):
+                name, eq, _ = t.partition("=")
+                full, eats = _git_resolve_long(sub, name)
+                opts.append(full)
+                if eq:
+                    i += 1
+                elif eats is None:
+                    if expand and i + 1 < len(rest):
+                        walk(i + 2, opts)  # 另一種讀法：吃掉下一個參數
+                    i += 1
+                else:
+                    i += 2 if eats else 1
+                continue
+            if t.startswith("-") and len(t) > 1:
+                for k in range(1, len(t)):
+                    opts.append("-" + t[k])
+                    if t[k] in sv:
+                        i += 1 if k == len(t) - 1 else 0
+                        break
+            i += 1
+        out.append(opts)
+
+    walk(0, [])
+    return out, expand
 
 
 def _git_long(opt: str, full: str, min_len: int = 3) -> bool:
@@ -3147,8 +3301,17 @@ def _git_dry(opts: list[str]) -> bool:
 
 
 def _git_destructive(args: list[str]):
+    """git 指令的每一種旗標讀法（見 _git_opt_variants）任一種是破壞性的就算。"""
     sub, rest, glob = _subcommand(args)
-    opts = _git_opts(sub, rest)
+    variants, dry_ok = _git_opt_variants(sub, rest)
+    for opts in variants:
+        hit = _git_destructive_opts(sub, rest, glob, opts if dry_ok else [o for o in opts if not _git_dry([o])])
+        if hit:
+            return hit
+    return None
+
+
+def _git_destructive_opts(sub: str | None, rest: list[str], glob: list[str], opts: list[str]):
     force = any(o == "-f" or _git_long(o, "--force") for o in opts)
     if sub == "reset" and any(_git_long(o, "--hard") for o in opts):
         return "git-reset-hard", "git reset --hard 會丟掉還沒 commit 的修改"
@@ -3252,7 +3415,12 @@ def destructive_reason(tool: str, inp: dict, _depth: int = 0, shell: str | None 
         return None
     if tool not in ("Bash", "PowerShell"):
         return None
+    seen: set[tuple[str, bool]] = set()
     for view, is_psview in _command_views(_command_text(inp), tool, shell):
+        key = (view, tool == "PowerShell" and not is_psview)  # 第二級只有這個會影響讀法，一樣的不重看
+        if key in seen:
+            continue
+        seen.add(key)
         hit = _destructive_in(view, tool, shell, cwd, _depth, is_psview)
         if hit:
             return hit
