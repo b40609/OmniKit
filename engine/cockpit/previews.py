@@ -1,3 +1,7 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = []
+# ///
 """OmniKit 控制面板：跨專案待挑選樣品與靜態預覽安全託管引擎。
 
 設計原則（對應 L2 跨家調研定案 1A+2A+3A+4A）：

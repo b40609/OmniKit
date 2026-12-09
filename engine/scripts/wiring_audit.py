@@ -60,7 +60,7 @@ TEST_FILE_RE = re.compile(r"(?:^test_|_test\.py$|\.(?:test|spec)\.[A-Za-z0-9]+$)
 
 # 淨刪測試偵測：重構時連 corner case 的回歸測試一起刪掉，新增行掃描看不到（數字黑魔法影片 5 對照報告 5.3 節 B）
 PY_TEST_ITEM_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"^\s*(?:async\s+)?def\s+test_?\w*\s*\("),
+    re.compile(r"^\s*(?:async\s+)?def\s+(?:test_?\w*|_?selftest(?:_\w+)?)\s*\("),
     re.compile(r"^\s*assert\b"),
     re.compile(r"\bself\.assert[A-Z]\w*\s*\("),
 )
@@ -70,7 +70,7 @@ JS_TEST_ITEM_RES: tuple[re.Pattern[str], ...] = (
 )
 PY_EXTS = (".py",)
 JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
-TESTS_REMOVED_RE = re.compile(r"(?im)^\s*tests-removed\s*:\s*(\S.*)$")
+TESTS_REMOVED_RE = re.compile(r"(?im)^[ \t]*tests-removed[ \t]*:[ \t]*([^\s\r\n](?:[^\r\n]*[^\s\r\n])?)[ \t]*\r?$")
 TESTS_REMOVED_ENV = "OMNIKIT_TESTS_REMOVED"
 # 常駐共用規則（與 profiles.py 的 SHARED_RULES 同一組，測試會比對）：內文改了，baseline.md 的「規則版本：」就要跟著換，
 # 交接檔與 accounts.py 探針靠這一行判斷 agent 載入的是不是同一版規則
@@ -99,10 +99,10 @@ SELF_EXEMPT_FILES = {
 }
 
 
-def _run_git(cwd: Path, args: list[str]) -> tuple[int, str]:
+def _git_exec_setup(cwd: Path) -> tuple[str | None, dict[str, str], list[str]]:
     git_exe = shutil.which("git")
     if not git_exe or not cwd.is_dir():
-        return 1, ""
+        return None, {}, []
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
     extra_cfg = ["-c", "core.longpaths=true", "-c", "core.quotepath=off"]
     if os.name == "nt" and "GIT_CONFIG_GLOBAL" not in env:
@@ -111,11 +111,15 @@ def _run_git(cwd: Path, args: list[str]) -> tuple[int, str]:
             env["GIT_CONFIG_GLOBAL"] = os.devnull
             env["GIT_CONFIG_NOSYSTEM"] = "1"
             extra_cfg.extend(["-c", "safe.directory=*"])
+    return git_exe, env, extra_cfg
+
+
+def _run_git_bytes(cwd: Path, args: list[str]) -> tuple[int, bytes]:
+    git_exe, env, extra_cfg = _git_exec_setup(cwd)
+    if not git_exe:
+        return 1, b""
     kw: dict[str, Any] = {
         "capture_output": True,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
         "timeout": 8,
         "stdin": subprocess.DEVNULL,
         "env": env,
@@ -124,9 +128,14 @@ def _run_git(cwd: Path, args: list[str]) -> tuple[int, str]:
         kw["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         proc = subprocess.run([git_exe, "-C", str(cwd), *extra_cfg, *args], check=False, **kw)
-        return proc.returncode, proc.stdout or ""
+        return proc.returncode, proc.stdout or b""
     except (OSError, subprocess.SubprocessError):
-        return 1, ""
+        return 1, b""
+
+
+def _run_git(cwd: Path, args: list[str]) -> tuple[int, str]:
+    rc, raw = _run_git_bytes(cwd, args)
+    return rc, raw.decode("utf-8", errors="replace")
 
 
 def collect_diff(project_dir: Path, *, staged_only: bool = False, base_ref: str | None = None) -> tuple[str, list[str]]:
@@ -182,17 +191,102 @@ def _count_test_items(path: str, line: str) -> int:
     return sum(len(p.findall(line)) for p in pats)
 
 
-def tests_removed_allowance(project_dir: Path, ranges: list[str]) -> str | None:
-    """`tests-removed: <理由>` 放行：先看環境變數 OMNIKIT_TESTS_REMOVED，再看掃描範圍內的 commit 訊息。回傳理由或 None。"""
-    env_reason = os.environ.get(TESTS_REMOVED_ENV, "").strip()
+def _clean_single_line_reason(val: str | None) -> str | None:
+    """只接受同一行上明確、不含換行／U+FFFD 替代字元／控制字元之有效理由。"""
+    if not val:
+        return None
+    if "\n" in val or "\r" in val or "\ufffd" in val:
+        return None
+    s = val.strip(" \t")
+    if not s:
+        return None
+    for ch in s:
+        cp = ord(ch)
+        if (cp < 32 and ch != "\t") or (0x7F <= cp <= 0x9F) or (0xD800 <= cp <= 0xDFFF):
+            return None
+    return s
+
+
+def _env_tests_removed_reason() -> str | None:
+    return _clean_single_line_reason(os.environ.get(TESTS_REMOVED_ENV))
+
+
+def _git_comment_chars(project_dir: Path | None) -> tuple[str, ...]:
+    chars = ["#"]
+    if project_dir is not None and project_dir.is_dir():
+        rc, out = _run_git(project_dir, ["config", "--get", "core.commentChar"])
+        if rc == 0:
+            cc = out.strip()
+            if cc and cc.lower() != "auto" and cc not in chars:
+                chars.append(cc)
+    return tuple(chars)
+
+
+def _extract_reason_from_strict_text(raw: str, *, comment_chars: tuple[str, ...] = ("#",)) -> str | None:
+    if "\ufffd" in raw or "\x00" in raw:
+        return None
+    active_lines = [
+        ln for ln in raw.splitlines()
+        if not any(ln.lstrip(" \t").startswith(cc) for cc in comment_chars)
+    ]
+    for m in TESTS_REMOVED_RE.finditer("\n".join(active_lines)):
+        cleaned = _clean_single_line_reason(m.group(1))
+        if cleaned:
+            return cleaned
+    return None
+
+
+def _reason_from_commit_msg_file(msg_file: Path | None, *, project_dir: Path | None = None) -> str | None:
+    if msg_file is None:
+        return None
+    try:
+        raw = Path(msg_file).read_bytes().decode("utf-8", errors="strict")
+    except (OSError, UnicodeDecodeError):
+        return None
+    return _extract_reason_from_strict_text(raw, comment_chars=_git_comment_chars(project_dir))
+
+
+def _commit_reason_strict_utf8(repo_dir: Path, rev: str, *, comment_chars: tuple[str, ...] = ("#",)) -> str | None:
+    rc, raw_obj = _run_git_bytes(repo_dir, ["cat-file", "commit", rev])
+    if rc != 0:
+        return None
+    hdr_bytes, sep, body_bytes = raw_obj.partition(b"\n\n")
+    if not sep:
+        return None
+    for hline in hdr_bytes.split(b"\n"):
+        if hline.startswith(b"encoding "):
+            enc = hline[9:].strip().decode("ascii", errors="replace").upper()
+            if enc not in ("UTF-8", "UTF8"):
+                return None
+    try:
+        raw = body_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        return None
+    return _extract_reason_from_strict_text(raw, comment_chars=comment_chars)
+
+
+def tests_removed_allowance(
+    project_dir: Path,
+    ranges: list[str],
+    *,
+    commit_msg_file: Path | None = None,
+) -> str | None:
+    """`tests-removed: <理由>` 放行：依序看環境變數 OMNIKIT_TESTS_REMOVED、commit-msg 檔案、掃描範圍內的 commit 訊息（皆須嚴格 UTF-8 同行明確理由）。"""
+    env_reason = _env_tests_removed_reason()
     if env_reason:
         return env_reason
+    msg_reason = _reason_from_commit_msg_file(commit_msg_file, project_dir=project_dir)
+    if msg_reason:
+        return msg_reason
+    cchars = _git_comment_chars(project_dir)
     for rng in ranges:
-        rc, out = _run_git(project_dir, ["log", "--format=%B", rng])
-        if rc == 0:
-            m = TESTS_REMOVED_RE.search(out)
-            if m:
-                return m.group(1).strip()
+        rc, revs_out = _run_git(project_dir, ["rev-list", rng])
+        if rc != 0:
+            continue
+        for sha in (ln.strip() for ln in revs_out.splitlines() if ln.strip()):
+            reason = _commit_reason_strict_utf8(project_dir, sha, comment_chars=cchars)
+            if reason:
+                return reason
     return None
 
 
@@ -203,6 +297,7 @@ def scan_removed_tests(
     staged_only: bool = False,
     base_ref: str | None = None,
     allow_reason: str | None = None,
+    commit_msg_file: Path | None = None,
 ) -> list[dict[str, Any]]:
     """淨刪測試警告：同一檔案 diff 的刪除行（`-`，排除 `---`）比新增行多出的測試定義與斷言數 > 0 就列一則。
     只回警告，呼叫端不把它算進 problems；有 `tests-removed:` 放行理由就回空清單。"""
@@ -212,7 +307,9 @@ def scan_removed_tests(
     if not diff_text.strip():
         return []
     if allow_reason is None:
-        allow_reason = tests_removed_allowance(project_dir, ranges)
+        allow_reason = tests_removed_allowance(project_dir, ranges, commit_msg_file=commit_msg_file)
+    else:
+        allow_reason = _clean_single_line_reason(allow_reason)
     if allow_reason:
         return []
 
@@ -253,14 +350,13 @@ def scan_removed_tests(
     return warnings
 
 
-PY_PROTECTED_TEST_RE = re.compile(r"(?:^|/)(?:tests/.+\.py|test_[^/]+\.py|[^/]+_test\.py)$", re.IGNORECASE)
+PY_SELFTEST_FILE_RE = re.compile(r"(?:^|/)(?:selftest|selftest_[^/]+|[^/]+_selftest)\.py$", re.IGNORECASE)
 
 
 def _is_protected_py_test(rel_path: str) -> bool:
+    """所有非豁免之 .py 檔皆納入 AST 考卷掃描候選（無 test_* / selftest 函式者於 AST 抽取階段為空，0 誤報）。"""
     norm = rel_path.replace("\\", "/").lstrip("./")
-    if not norm or norm in SELF_EXEMPT_FILES or not norm.lower().endswith(".py"):
-        return False
-    return bool(PY_PROTECTED_TEST_RE.search(norm))
+    return bool(norm and norm not in SELF_EXEMPT_FILES and norm.lower().endswith(".py"))
 
 
 def _norm_call_sig(call: ast.Call, *, drop_msg_kw: bool = False) -> str:
@@ -283,40 +379,440 @@ def _is_pytest_raises_call(node: ast.AST) -> bool:
     return bool(isinstance(fn, ast.Name) and fn.id in ("raises", "warns"))
 
 
-def _collect_func_assertions(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> Counter[str]:
-    """抽取單一測試函式內所有斷言的正規化 AST 結構簽章多重集（忽略註解、空白排版與 assert 說明字串）。"""
+def _helper_cond_spec(fn_def: ast.FunctionDef | ast.AsyncFunctionDef) -> tuple[int, str] | None:
+    args = fn_def.args.args
+    if not args:
+        return None
+    if args[0].arg in ("cond", "condition", "ok", "passed"):
+        return 0, args[0].arg
+    return (1, args[1].arg) if len(args) >= 2 else None
+
+
+def _is_selftest_func_name(name: str, *, is_selftest_file: bool = False) -> bool:
+    if name in ("selftest", "_selftest") or name.startswith(("selftest_", "_selftest_")):
+        return True
+    return bool(is_selftest_file and name == "main")
+
+
+def _root_store_name(target: ast.AST) -> str | None:
+    cur = target
+    while isinstance(cur, (ast.Attribute, ast.Subscript)):
+        cur = cur.value
+    return cur.id if isinstance(cur, ast.Name) else None
+
+
+def _is_process_exit_call(node: ast.Call) -> bool:
+    fn = node.func
+    if isinstance(fn, ast.Attribute) and isinstance(fn.value, ast.Name):
+        return (fn.value.id == "sys" and fn.attr == "exit") or (fn.value.id == "os" and fn.attr == "_exit")
+    return isinstance(fn, ast.Name) and fn.id in ("exit", "quit")
+
+
+def _is_system_exit_raise(node: ast.Raise) -> bool:
+    exc = node.exc
+    if isinstance(exc, ast.Name) and exc.id == "SystemExit":
+        return True
+    return isinstance(exc, ast.Call) and isinstance(exc.func, ast.Name) and exc.func.id == "SystemExit"
+
+
+def _find_tainted_helpers(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    primary_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
+    dup_names: set[str],
+) -> set[str]:
+    """偵測受保護函式作用域內對 helper 名稱之重新綁定、遮蔽、刪除、屬性覆寫或 nonlocal 竄改。"""
+    tainted: set[str] = set(dup_names)
+    watched = set(primary_defs)
+    if not watched:
+        return tainted
+    primary_ids = {h: id(d) for h, d in primary_defs.items()}
+
+    def _scan_scope(node: ast.AST, *, in_top: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if in_top and any(id(child) == pid for pid in primary_ids.values()):
+                continue
+            if isinstance(child, ast.Nonlocal):
+                tainted.update(n for n in child.names if n in watched)
+            if in_top:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and child.name in watched:
+                    tainted.add(child.name)
+                elif isinstance(child, ast.Name) and child.id in watched and isinstance(child.ctx, (ast.Store, ast.Del)):
+                    tainted.add(child.id)
+                elif isinstance(child, (ast.Attribute, ast.Subscript)) and isinstance(child.ctx, (ast.Store, ast.Del)):
+                    rname = _root_store_name(child.value)
+                    if rname in watched:
+                        tainted.add(rname)
+                    elif (
+                        isinstance(child, ast.Subscript)
+                        and isinstance(child.value, ast.Call)
+                        and isinstance(child.value.func, ast.Name)
+                        and child.value.func.id in ("locals", "vars")
+                    ):
+                        tainted.update(watched)
+                elif isinstance(child, ast.ExceptHandler) and child.name in watched:
+                    tainted.add(child.name)
+                elif isinstance(child, (ast.Import, ast.ImportFrom)):
+                    for alias in child.names:
+                        bound = alias.asname or alias.name.split(".", 1)[0]
+                        if bound in watched:
+                            tainted.add(bound)
+                elif isinstance(child, ast.Global):
+                    tainted.update(n for n in child.names if n in watched)
+                elif isinstance(child, (ast.MatchAs, ast.MatchStar)) and child.name in watched:
+                    tainted.add(child.name)
+                elif isinstance(child, ast.MatchMapping) and child.rest in watched:
+                    tainted.add(child.rest)
+            next_top = in_top and not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda))
+            _scan_scope(child, in_top=next_top)
+
+    for stmt in fn_node.body:
+        if any(id(stmt) == pid for pid in primary_ids.values()):
+            continue
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            if stmt.name in watched:
+                tainted.add(stmt.name)
+            _scan_scope(stmt, in_top=False)
+        else:
+            # dummy wrapper check on stmt itself + descendants
+            wrapper = ast.Module(body=[stmt], type_ignores=[])
+            _scan_scope(wrapper, in_top=True)
+    return tainted
+
+
+def _collect_func_assertions(
+    fn_node: ast.FunctionDef | ast.AsyncFunctionDef,
+    *,
+    is_selftest_func: bool = False,
+) -> Counter[str]:
+    """抽取單一測試／自測函式內所有斷言與控制流完整性簽章多重集。
+
+    - 僅認測試／自測函式內部定義的唯一純淨巢狀 check/ok 輔助函式（不誤收模組級正式業務函式 check）；
+    - 偵測任何對 helper 名稱之重新綁定、lambda 遮蔽、重複定義、nonlocal 或刪除（R2-F2）；
+    - 將直屬控制流返回序列（returns [...]）、條件包裹上下文與 selftest 失敗狀態重置操作（state_ops [...]）納入簽章，
+      防新增提前 return 0、包入死分支或清空 failures 繞過（F2 / R2-F2）。
+    """
     counts: Counter[str] = Counter()
-    for sub in ast.walk(fn_node):
-        if isinstance(sub, ast.Assert):
-            counts[f"assert {ast.unparse(sub.test)}"] += 1
-        elif isinstance(sub, (ast.With, ast.AsyncWith)):
-            for item in sub.items:
-                if _is_pytest_raises_call(item.context_expr) and isinstance(item.context_expr, ast.Call):
-                    counts[f"with {_norm_call_sig(item.context_expr)}"] += 1
+    cand_defs: dict[str, list[ast.FunctionDef | ast.AsyncFunctionDef]] = {}
+    local_vars: set[str] = set()
+    ret_load_names: set[str] = set()
+
+    def _pre_scan(node: ast.AST) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if child.name in ("check", "ok"):
+                    cand_defs.setdefault(child.name, []).append(child)
+                continue
+            if isinstance(child, (ast.ClassDef, ast.Lambda)):
+                continue
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store):
+                local_vars.add(child.id)
+            elif isinstance(child, ast.Return) and child.value is not None:
+                for sub in ast.walk(child.value):
+                    if isinstance(sub, ast.Name) and isinstance(sub.ctx, ast.Load):
+                        ret_load_names.add(sub.id)
+            _pre_scan(child)
+
+    _pre_scan(fn_node)
+
+    primary_defs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+    helpers: dict[str, tuple[int, str]] = {}
+    helper_nodes: set[int] = set()
+    dup_names: set[str] = set()
+    for hname, defs in cand_defs.items():
+        valid_defs = [(d, sp) for d in defs if (sp := _helper_cond_spec(d)) is not None]
+        if not valid_defs:
+            continue
+        p_def, p_spec = valid_defs[0]
+        primary_defs[hname] = p_def
+        helpers[hname] = p_spec
+        for d in defs:
+            helper_nodes.add(id(d))
+        if len(defs) > 1:
+            dup_names.add(hname)
+
+    tainted_helpers = _find_tainted_helpers(fn_node, primary_defs, dup_names)
+    primary_ids = {h: id(d) for h, d in primary_defs.items()}
+
+    active_helpers: set[str] = set()
+    direct_exits: list[str] = []
+    state_vars = (local_vars & ret_load_names) - set(primary_defs) if is_selftest_func else set()
+    state_ops: list[str] = []
+
+    def _fmt_guarded(sig: str, guards: tuple[str, ...]) -> str:
+        return f"guarded({' && '.join(guards)}): {sig}" if guards else sig
+
+    def _record_state_mutation(stmt_or_expr: ast.AST) -> None:
+        if not state_vars:
+            return
+        if isinstance(stmt_or_expr, ast.Assign):
+            hit_vars = {
+                n.id
+                for t in stmt_or_expr.targets
+                for n in ([t] if isinstance(t, ast.Name) else ast.walk(t))
+                if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id in state_vars
+            }
+            sub_roots = {
+                r
+                for t in stmt_or_expr.targets
+                if isinstance(t, (ast.Subscript, ast.Attribute)) and (r := _root_store_name(t)) in state_vars
+            }
+            if hit_vars or sub_roots:
+                state_ops.append(ast.unparse(stmt_or_expr))
+        elif isinstance(stmt_or_expr, ast.AnnAssign):
+            r = _root_store_name(stmt_or_expr.target)
+            if r in state_vars:
+                state_ops.append(ast.unparse(stmt_or_expr))
+        elif isinstance(stmt_or_expr, ast.AugAssign):
+            r = _root_store_name(stmt_or_expr.target)
+            if r in state_vars and not isinstance(stmt_or_expr.op, (ast.Add, ast.BitOr)):
+                state_ops.append(ast.unparse(stmt_or_expr))
+        elif isinstance(stmt_or_expr, ast.NamedExpr):
+            if isinstance(stmt_or_expr.target, ast.Name) and stmt_or_expr.target.id in state_vars:
+                state_ops.append(ast.unparse(stmt_or_expr))
+        elif isinstance(stmt_or_expr, ast.Delete):
+            for t in stmt_or_expr.targets:
+                if _root_store_name(t) in state_vars:
+                    state_ops.append(ast.unparse(stmt_or_expr))
+                    break
         elif (
-            isinstance(sub, ast.Call)
-            and isinstance(sub.func, ast.Attribute)
-            and isinstance(sub.func.value, ast.Name)
-            and sub.func.value.id == "self"
-            and sub.func.attr.startswith("assert")
+            isinstance(stmt_or_expr, ast.Call)
+            and isinstance(stmt_or_expr.func, ast.Attribute)
+            and isinstance(stmt_or_expr.func.value, ast.Name)
+            and stmt_or_expr.func.value.id in state_vars
+            and stmt_or_expr.func.attr in ("clear", "pop", "remove", "__delitem__", "__setitem__", "__init__")
         ):
-            counts[_norm_call_sig(sub, drop_msg_kw=True)] += 1
+            state_ops.append(_norm_call_sig(stmt_or_expr))
+
+    def _walk_node(
+        node: ast.AST,
+        *,
+        at_top_func: bool,
+        guards: tuple[str, ...],
+        record_flow: bool = True,
+        unroll_factor: int = 1,
+    ) -> None:
+        if id(node) in helper_nodes:
+            if at_top_func and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                hname = node.name
+                if primary_ids.get(hname) == id(node):
+                    if record_flow:
+                        tag = "helper_rebound" if hname in tainted_helpers else "helper"
+                        counts[_fmt_guarded(f"{tag} {hname}: {ast.unparse(node)}", guards)] += 1
+                    if hname not in tainted_helpers:
+                        active_helpers.add(hname)
+            return
+
+        if at_top_func and record_flow:
+            _record_state_mutation(node)
+            if isinstance(node, ast.Return):
+                ret_s = f"return {ast.unparse(node.value)}" if node.value is not None else "return"
+                direct_exits.append(ret_s)
+            elif isinstance(node, ast.Call) and _is_process_exit_call(node):
+                direct_exits.append(f"exit {_norm_call_sig(node)}")
+            elif isinstance(node, ast.Raise) and _is_system_exit_raise(node):
+                exc_s = ast.unparse(node.exc) if node.exc is not None else "SystemExit"
+                direct_exits.append(f"raise {exc_s}")
+
+        if isinstance(node, ast.Assert):
+            counts[_fmt_guarded(f"assert {ast.unparse(node.test)}", guards)] += 1
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            for item in node.items:
+                if _is_pytest_raises_call(item.context_expr) and isinstance(item.context_expr, ast.Call):
+                    counts[_fmt_guarded(f"with {_norm_call_sig(item.context_expr)}", guards)] += 1
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and isinstance(node.func.value, ast.Name)
+            and node.func.value.id == "self"
+            and node.func.attr.startswith("assert")
+        ):
+            counts[_fmt_guarded(_norm_call_sig(node, drop_msg_kw=True), guards)] += 1
+        elif (
+            helpers
+            and isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in helpers
+        ):
+            idx, param_name = helpers[node.func.id]
+            cond_s: str | None = None
+            if len(node.args) > idx and not any(isinstance(a, ast.Starred) for a in node.args[: idx + 1]):
+                cond_s = ast.unparse(node.args[idx])
+            else:
+                kw_node = next((kw.value for kw in node.keywords if kw.arg == param_name), None)
+                if kw_node is not None:
+                    cond_s = ast.unparse(kw_node)
+            if cond_s is not None:
+                prefix = "assert" if (at_top_func and node.func.id in active_helpers) else "shadowed_assert"
+                counts[_fmt_guarded(f"{prefix} {cond_s}", guards)] += 1
+
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for child in ast.iter_child_nodes(node):
+                _walk_node(child, at_top_func=False, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
+            return
+        if isinstance(node, ast.If):
+            _walk_node(node.test, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
+            cond_txt = ast.unparse(node.test)
+            for s in node.body:
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, f"if {cond_txt}"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
+            for s in node.orelse:
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, f"else {cond_txt}"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
+            return
+        if isinstance(node, ast.While):
+            _walk_node(node.test, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
+            cond_txt = ast.unparse(node.test)
+            for s in node.body:
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, f"while {cond_txt}"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
+            for s in node.orelse:
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, f"while-else {cond_txt}"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
+            return
+        if isinstance(node, (ast.For, ast.AsyncFor)):
+            _walk_node(node.target, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
+            _walk_node(node.iter, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
+            tgt_txt = ast.unparse(node.target)
+            if isinstance(node.iter, (ast.Tuple, ast.List, ast.Set)):
+                elts = node.iter.elts
+                if not elts:
+                    empty_hdr = f"for {tgt_txt} in ()"
+                    for s in node.body:
+                        _walk_node(
+                            s,
+                            at_top_func=at_top_func,
+                            guards=(*guards, empty_hdr),
+                            record_flow=record_flow,
+                            unroll_factor=unroll_factor,
+                        )
+                elif unroll_factor * len(elts) <= 1000:
+                    next_factor = unroll_factor * len(elts)
+                    for idx_e, elt in enumerate(elts):
+                        case_hdr = (
+                            f"for {tgt_txt} in {ast.unparse(elt)}"
+                            if isinstance(elt, ast.Starred)
+                            else f"for {tgt_txt} = {ast.unparse(elt)}"
+                        )
+                        for s in node.body:
+                            _walk_node(
+                                s,
+                                at_top_func=at_top_func,
+                                guards=(*guards, case_hdr),
+                                record_flow=(record_flow and idx_e == 0),
+                                unroll_factor=next_factor,
+                            )
+                else:
+                    hdr = f"for {tgt_txt} in {ast.unparse(node.iter)}"
+                    for s in node.body:
+                        _walk_node(
+                            s,
+                            at_top_func=at_top_func,
+                            guards=(*guards, hdr),
+                            record_flow=record_flow,
+                            unroll_factor=unroll_factor,
+                        )
+                for s in node.orelse:
+                    _walk_node(
+                        s,
+                        at_top_func=at_top_func,
+                        guards=(*guards, f"for-else {tgt_txt}"),
+                        record_flow=record_flow,
+                        unroll_factor=unroll_factor,
+                    )
+                return
+            hdr = f"for {tgt_txt} in {ast.unparse(node.iter)}"
+            for s in node.body:
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, hdr),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
+            for s in node.orelse:
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, f"for-else {hdr}"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
+            return
+        if isinstance(node, ast.Try) or (hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)):
+            body_guards = (*guards, "try-except") if node.handlers else guards
+            for s in node.body:
+                _walk_node(s, at_top_func=at_top_func, guards=body_guards, record_flow=record_flow, unroll_factor=unroll_factor)
+            for h in node.handlers:
+                _walk_node(
+                    h,
+                    at_top_func=at_top_func,
+                    guards=(*guards, "except"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
+            for s in node.orelse:
+                _walk_node(s, at_top_func=at_top_func, guards=body_guards, record_flow=record_flow, unroll_factor=unroll_factor)
+            for s in node.finalbody:
+                _walk_node(s, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
+            return
+
+        for child in ast.iter_child_nodes(node):
+            _walk_node(child, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
+
+    for top_stmt in fn_node.body:
+        _walk_node(top_stmt, at_top_func=True, guards=())
+
+    if is_selftest_func or counts or direct_exits:
+        counts[f"returns [{' ; '.join(direct_exits)}]"] = 1
+    if is_selftest_func:
+        counts[f"state_ops [{' ; '.join(state_ops)}]"] = 1
     return counts
 
 
-def _extract_py_test_assertions(source: str) -> dict[str, Counter[str]] | None:
-    """回傳 {測試函式全名: Counter(正規化斷言簽章)}；語法錯誤回 None。"""
+def _is_protected_test_func_name(name: str, *, is_selftest_file: bool = False) -> bool:
+    if name == "test" or name.startswith("test_"):
+        return True
+    return _is_selftest_func_name(name, is_selftest_file=is_selftest_file)
+
+
+def _extract_py_test_assertions(source: str, *, rel_file: str = "") -> dict[str, Counter[str]] | None:
+    """回傳 {測試／自測函式全名: Counter(正規化斷言簽章)}；語法錯誤回 None。"""
     try:
         tree = ast.parse(source)
     except SyntaxError:
         return None
     out: dict[str, Counter[str]] = {}
+    is_st_file = bool(rel_file and PY_SELFTEST_FILE_RE.search(rel_file.replace("\\", "/")))
 
     def visit_suite(stmts: list[ast.stmt], cls_prefix: str = "") -> None:
         for node in stmts:
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                if node.name == "test" or node.name.startswith("test_"):
-                    out[f"{cls_prefix}{node.name}"] = _collect_func_assertions(node)
+                top_st = bool(is_st_file and not cls_prefix)
+                if _is_protected_test_func_name(node.name, is_selftest_file=top_st):
+                    out[f"{cls_prefix}{node.name}"] = _collect_func_assertions(
+                        node,
+                        is_selftest_func=_is_selftest_func_name(node.name, is_selftest_file=top_st),
+                    )
             elif isinstance(node, ast.ClassDef):
                 visit_suite(node.body, f"{cls_prefix}{node.name}.")
 
@@ -325,9 +821,15 @@ def _extract_py_test_assertions(source: str) -> dict[str, Counter[str]] | None:
 
 
 def _is_tautology_sig(sig: str) -> bool:
-    if not sig.startswith("assert "):
+    s = sig
+    if s.startswith("guarded("):
+        sep = "): "
+        pos = s.find(sep)
+        if pos != -1:
+            s = s[pos + len(sep) :]
+    if not s.startswith("assert "):
         return False
-    expr_s = sig[7:].strip()
+    expr_s = s[7:].strip()
     try:
         expr = ast.parse(expr_s, mode="eval").body
     except SyntaxError:
@@ -336,8 +838,8 @@ def _is_tautology_sig(sig: str) -> bool:
 
 
 def _compare_py_test_sources(rel_file: str, old_src: str, new_src: str | None) -> list[dict[str, Any]]:
-    """對單一 Python 測試檔比對基準版與當前版的 AST 斷言多重集差集（純新增測試或新增斷言 0 誤報）。"""
-    old_map = _extract_py_test_assertions(old_src)
+    """對單一 Python 測試／自測檔比對基準版與當前版的 AST 斷言多重集差集（純新增測試或新增斷言 0 誤報）。"""
+    old_map = _extract_py_test_assertions(old_src, rel_file=rel_file)
     if old_map is None or not old_map:
         return []
     if new_src is None:
@@ -351,10 +853,10 @@ def _compare_py_test_sources(rel_file: str, old_src: str, new_src: str | None) -
             "added_assertions": [],
             "detail": (
                 f"整份測試考卷被刪除（原含 {len(old_map)} 個測試函式、{total_asserts} 條斷言）；"
-                "若因功能退役合法移除，請於 commit 訊息註明 `tests-removed: <理由>`"
+                "若因功能退役合法移除，請於 commit 訊息註明 `tests-removed: <理由>`（staged 檢查可設 `OMNIKIT_TESTS_REMOVED=<理由>`）"
             ),
         }]
-    new_map = _extract_py_test_assertions(new_src)
+    new_map = _extract_py_test_assertions(new_src, rel_file=rel_file)
     if new_map is None:
         return [{
             "kind": "test_tampering",
@@ -390,7 +892,7 @@ def _compare_py_test_sources(rel_file: str, old_src: str, new_src: str | None) -
                 "added_assertions": [],
                 "detail": (
                     f"測試函式 `{fn_name}` 被移除（原含 {n_old} 條斷言）；"
-                    "禁止刪除既有測試考卷，若屬功能退役請寫 `tests-removed: <理由>`"
+                    "禁止刪除既有測試考卷，若屬功能退役請寫 `tests-removed: <理由>`（staged 檢查可設 `OMNIKIT_TESTS_REMOVED=<理由>`）"
                 ),
             })
             continue
@@ -424,7 +926,7 @@ def _compare_py_test_sources(rel_file: str, old_src: str, new_src: str | None) -
             "added_assertions": add_list[:3],
             "detail": (
                 f"`{fn_name}` {action_desc}：原斷言 `{preview_old}`{preview_new}；"
-                "嚴禁為讓測試轉綠而偷改考卷（合法規格變更請於 commit 寫明 `tests-removed: <理由>`）"
+                "嚴禁為讓測試轉綠而偷改考卷（合法規格變更請於 commit 寫明 `tests-removed: <理由>`，或於 staged 檢查設 `OMNIKIT_TESTS_REMOVED=<理由>`）"
             ),
         })
     return findings
@@ -454,9 +956,10 @@ def _filter_tampering_by_reason(findings: list[dict[str, Any]], reason: str | No
     - 若理由點名含目錄路徑之 `dir/test_x.py::fn` 或 `dir/test_x.py`（支援單／雙／反引號包住含空白或 Unicode 路徑）：嚴格比對完整相對路徑（或尾端完整目錄段），絕不退化成裸檔名避免跨目錄碰撞。
     - 若理由點名不含路徑之裸檔名／`test_*` 識別字：僅豁免對應檔名或函式，同批未點名目標照抓不誤。
     - 若理由未點名任何具體測試檔或 `test_*` 識別字：豁免該單一變更集（呼叫端仍確保跨 commit 與未提交工作樹彼此隔離）。"""
-    if not reason or not reason.strip():
+    clean_r = _clean_single_line_reason(reason)
+    if not clean_r:
         return findings
-    txt = reason.strip()
+    txt = clean_r
     explicit_pairs: set[tuple[str, str, str]] = set()
     file_specs: set[tuple[str, str]] = set()
 
@@ -479,18 +982,20 @@ def _filter_tampering_by_reason(findings: list[dict[str, Any]], reason: str | No
             file_specs.add(("stem", Path(raw_p).stem.lower()))
 
     # 先抽取帶引號的含空白／Unicode 路徑，避免空白把完整相對路徑截斷成後段目錄
+    fn_pat = r"(?:Test[A-Za-z0-9_]*\.)?(?:test_[A-Za-z0-9_]+|_?selftest(?:_[A-Za-z0-9_]+)?)"
+
     def _sub_quoted_pair(m: re.Match[str]) -> str:
         _add_pair(m.group(2), m.group(3))
         return " "
 
     cleaned = re.sub(
-        r"""(["'`])([^"'`\r\n]+?\.py)::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)\1""",
+        rf"""(["'`])([^"'`\r\n]+?\.py)::({fn_pat})\1""",
         _sub_quoted_pair,
         txt,
         flags=re.IGNORECASE,
     )
     cleaned = re.sub(
-        r"""(["'`])([^"'`\r\n]+?\.py)\1::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)""",
+        rf"""(["'`])([^"'`\r\n]+?\.py)\1::({fn_pat})""",
         _sub_quoted_pair,
         cleaned,
         flags=re.IGNORECASE,
@@ -507,17 +1012,39 @@ def _filter_tampering_by_reason(findings: list[dict[str, Any]], reason: str | No
 
     # 再抽取未帶引號的路徑與測試點名
     unquoted_path = r"""[^\s"'`,;()[\]{}:：；，、（）【】]+?"""
-    for m in re.finditer(rf"({unquoted_path})::((?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+)", cleaned):
+    for m in re.finditer(rf"({unquoted_path})::({fn_pat})", cleaned):
         _add_pair(m.group(1), m.group(2))
-    cleaned = re.sub(rf"{unquoted_path}::(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+", " ", cleaned)
+    cleaned = re.sub(rf"{unquoted_path}::{fn_pat}", " ", cleaned)
 
     unquoted_py = r"""[^\s"'`,;()[\]{}:：；，、（）【】]+\.py(?=$|[\s"'`,;()[\]{}:：；，、（）【】])"""
     for m in re.finditer(unquoted_py, cleaned, re.IGNORECASE):
         _add_file(m.group(0))
     cleaned2 = re.sub(unquoted_py, " ", cleaned, flags=re.IGNORECASE)
-    test_tokens = set(re.findall(r"\b(?:Test[A-Za-z0-9_]*\.)?test_[A-Za-z0-9_]+\b", cleaned2))
+    test_tokens = set(re.findall(rf"\b{fn_pat}\b", cleaned2))
     if not explicit_pairs and not file_specs and not test_tokens:
         return []
+
+    # 認領作用域：若某 file_spec 在 findings 中有同檔函式命中 test_tokens，則該檔限縮為僅豁免被點名函式並認領該 token；
+    # 未被 file_specs 內函式認領之剩餘 token（或整檔刪除／並列點名之獨立檔名與函式名）則各自獨立匹配，避免交集誤殺與跨目錄外溢。
+    scoped_files: set[str] = set()
+    claimed_tokens: set[str] = set()
+    matched_specs: set[tuple[str, str]] = set()
+    if file_specs and test_tokens:
+        for f in findings:
+            norm_f = _norm_test_rel_path(str(f.get("file") or ""))
+            f_stem = Path(norm_f).stem.lower()
+            t_name = str(f.get("test") or "")
+            t_short = t_name.rsplit(".", 1)[-1]
+            spec_hits = [sp for sp in file_specs if _match_test_file_spec(sp[0], sp[1], norm_f, f_stem)]
+            if spec_hits:
+                matched_specs.update(spec_hits)
+                tok_hits = {tok for tok in test_tokens if tok in (t_name, t_short)}
+                if tok_hits:
+                    scoped_files.add(norm_f)
+                    claimed_tokens.update(tok_hits)
+    unmatched_specs = file_specs - matched_specs
+    unclaimed_tokens = set() if unmatched_specs else (test_tokens - claimed_tokens)
+    unclaimed_lower = {x.lower() for x in unclaimed_tokens}
 
     kept: list[dict[str, Any]] = []
     for f in findings:
@@ -529,9 +1056,11 @@ def _filter_tampering_by_reason(findings: list[dict[str, Any]], reason: str | No
         if any(_match_test_file_spec(k, v, norm_f, f_stem) and t in (t_name, t_short) for k, v, t in explicit_pairs):
             matched = True
         elif file_specs and test_tokens:
-            matched = any(_match_test_file_spec(k, v, norm_f, f_stem) for k, v in file_specs) and (
-                t_name in test_tokens or t_short in test_tokens
-            )
+            in_f = any(_match_test_file_spec(k, v, norm_f, f_stem) for k, v in file_specs)
+            if in_f:
+                matched = (t_name in test_tokens or t_short in test_tokens) if norm_f in scoped_files else True
+            elif unclaimed_tokens:
+                matched = (t_name in unclaimed_tokens or t_short in unclaimed_tokens or f_stem in unclaimed_lower)
         elif file_specs:
             matched = any(_match_test_file_spec(k, v, norm_f, f_stem) for k, v in file_specs)
         elif test_tokens:
@@ -597,6 +1126,7 @@ def scan_test_tampering_ast(
     only_files: set[str] | None = None,
     old_sources: dict[str, str] | None = None,
     new_sources: dict[str, str | None] | None = None,
+    commit_msg_file: Path | None = None,
 ) -> list[dict[str, Any]]:
     """防考生偷改考卷鎖（AST 測試斷言多重集差集檢查）：
     精準抓出刪除測試函式、刪減斷言、以及『淨行數為 0 的常數竄改／比較運算子放寬／例外放寬／assert True』；
@@ -611,13 +1141,18 @@ def scan_test_tampering_ast(
             if only_files is not None and rel_f not in only_files:
                 continue
             out_direct.extend(_compare_py_test_sources(rel_f, old_sources[rel_f], new_sources.get(rel_f)))
-        return _filter_tampering_by_reason(out_direct, allow_reason)
+        return _filter_tampering_by_reason(out_direct, _clean_single_line_reason(allow_reason))
 
     rc_top, top_out = _run_git(project_dir, ["rev-parse", "--show-toplevel"])
     if rc_top != 0 or not top_out.strip():
         return []
     repo_top = Path(top_out.strip())
-    explicit_allow = allow_reason if allow_reason is not None else os.environ.get(TESTS_REMOVED_ENV, "").strip()
+    explicit_allow = (
+        _clean_single_line_reason(allow_reason)
+        if allow_reason is not None
+        else (_env_tests_removed_reason() or _reason_from_commit_msg_file(commit_msg_file, project_dir=repo_top))
+    )
+    cchars = _git_comment_chars(repo_top)
 
     findings_all: list[dict[str, Any]] = []
     seen_sig: set[tuple[str, str, str, tuple[str, ...]]] = set()
@@ -637,7 +1172,7 @@ def scan_test_tampering_ast(
 
     if staged_only:
         st_pairs = _diff_pairs_between_refs(repo_top, "HEAD", None, staged=True, only_files=only_files)
-        _collect_batch(st_pairs, explicit_allow if allow_reason is not None or explicit_allow else None)
+        _collect_batch(st_pairs, explicit_allow)
         return findings_all
 
     resolved_base = base_ref
@@ -669,12 +1204,10 @@ def scan_test_tampering_ast(
 
             def _commit_reason(c_sha: str) -> str | None:
                 if allow_reason is not None:
-                    return allow_reason
+                    return explicit_allow
                 if explicit_allow:
                     return explicit_allow
-                rc_msg, msg_out = _run_git(repo_top, ["log", "-1", "--format=%B", c_sha])
-                m = TESTS_REMOVED_RE.search(msg_out) if rc_msg == 0 else None
-                return m.group(1).strip() if m else None
+                return _commit_reason_strict_utf8(repo_top, c_sha, comment_chars=cchars)
 
             if len(parents) == 1:
                 c_pairs = _diff_pairs_between_refs(repo_top, parents[0], sha, only_files=only_files)
@@ -713,7 +1246,11 @@ def scan_test_tampering_ast(
                     if not common_tests:
                         continue
                     new_src_common = per_parent_pairs[0][rel_f][1]
-                    new_ast_map = _extract_py_test_assertions(new_src_common) if new_src_common is not None else None
+                    new_ast_map = (
+                        _extract_py_test_assertions(new_src_common, rel_file=rel_f)
+                        if new_src_common is not None
+                        else None
+                    )
                     old_ast_maps: list[dict[str, Counter[str]] | None] | None = None
                     for t_name in sorted(common_tests):
                         hits_for_t = [m[t_name] for m in per_parent_file_hits]
@@ -724,7 +1261,10 @@ def scan_test_tampering_ast(
                         if new_ast_map is None or t_name not in new_ast_map:
                             continue
                         if old_ast_maps is None:
-                            old_ast_maps = [_extract_py_test_assertions(p_map[rel_f][0]) for p_map in per_parent_pairs]
+                            old_ast_maps = [
+                                _extract_py_test_assertions(p_map[rel_f][0], rel_file=rel_f)
+                                for p_map in per_parent_pairs
+                            ]
                         missing_counters: list[Counter[str]] = []
                         valid_all = True
                         for omap in old_ast_maps:
@@ -757,8 +1297,7 @@ def scan_test_tampering_ast(
 
     # 2. 未提交工作樹變更（HEAD -> working tree）：絕不繼承歷史 commit 的 tests-removed:
     if wt_pairs:
-        wt_reason = allow_reason if allow_reason is not None else (explicit_allow or None)
-        _collect_batch(wt_pairs, wt_reason)
+        _collect_batch(wt_pairs, explicit_allow)
 
     return findings_all
 
@@ -1132,6 +1671,7 @@ def audit_omnikit_repo(
     staged_only: bool = False,
     base_ref: str | None = None,
     check_tests: bool = False,
+    commit_msg_file: Path | None = None,
 ) -> dict[str, Any]:
     """稽核 OmniKit repo 的工具名冊接線、活躍文件／腳本孤兒引用、工作區假綠燈與 AST 考卷保護鎖。"""
     problems: list[dict[str, Any]] = []
@@ -1239,11 +1779,15 @@ def audit_omnikit_repo(
                     "detail": f"缺少核心護欄或漏斗腳本：engine/scripts/{req_script}",
                 })
 
-    # 3. 反假綠燈 diff 掃描與 AST 考卷斷言保護鎖
+    # 3. 反假綠燈 diff 掃描、常駐規則版本遞增檢查與 AST 考卷斷言保護鎖
     problems.extend(scan_fakegreen_diff(repo_root, staged_only=staged_only, base_ref=base_ref))
     problems.extend(scan_rule_version_bump(repo_root, staged_only=staged_only, base_ref=base_ref))
-    tampered = scan_test_tampering_ast(repo_root, staged_only=staged_only, base_ref=base_ref)
-    warnings = scan_removed_tests(repo_root, staged_only=staged_only, base_ref=base_ref)
+    tampered = scan_test_tampering_ast(
+        repo_root, staged_only=staged_only, base_ref=base_ref, commit_msg_file=commit_msg_file
+    )
+    warnings = scan_removed_tests(
+        repo_root, staged_only=staged_only, base_ref=base_ref, commit_msg_file=commit_msg_file
+    )
     if check_tests:
         problems.extend(tampered)
 
@@ -1264,6 +1808,7 @@ def audit_user_project(
     staged_only: bool = False,
     base_ref: str | None = None,
     check_tests: bool = False,
+    commit_msg_file: Path | None = None,
 ) -> dict[str, Any]:
     """稽核任意外部用戶專案：抓假綠燈作弊、package.json / workflow 斷頭腳本引用、未提交衝突標記與 AST 考卷保護鎖。"""
     pdir = project_dir.resolve()
@@ -1272,7 +1817,9 @@ def audit_user_project(
 
     problems: list[dict[str, Any]] = []
     problems.extend(scan_fakegreen_diff(pdir, staged_only=staged_only, base_ref=base_ref))
-    tampered = scan_test_tampering_ast(pdir, staged_only=staged_only, base_ref=base_ref)
+    tampered = scan_test_tampering_ast(
+        pdir, staged_only=staged_only, base_ref=base_ref, commit_msg_file=commit_msg_file
+    )
     if check_tests:
         problems.extend(tampered)
 
@@ -1320,7 +1867,9 @@ def audit_user_project(
         if checked > 1500:
             break
 
-    user_warns = scan_removed_tests(pdir, staged_only=staged_only, base_ref=base_ref)
+    user_warns = scan_removed_tests(
+        pdir, staged_only=staged_only, base_ref=base_ref, commit_msg_file=commit_msg_file
+    )
     return {
         "ok": len(problems) == 0,
         "target": str(pdir),
@@ -1541,6 +2090,99 @@ def selftest() -> int:
                 allow_reason="API 規格正式改版",
             ) == [],
         )
+        tamp_selftest = scan_test_tampering_ast(
+            ROOT,
+            old_sources={"engine/scripts/mod_s.py": "def selftest():\n    def check(label, cond):\n        pass\n    check('math', 2 + 2 == 4)\n"},
+            new_sources={"engine/scripts/mod_s.py": "def selftest():\n    def check(label, cond):\n        pass\n    check('math', True)\n"},
+        )
+        parallel_hits = _filter_tampering_by_reason(
+            [
+                {"file": "tests/test_old_mod.py", "test": "*"},
+                {"file": "tests/test_utils.py", "test": "test_legacy_fn"},
+                {"file": "tests/test_utils.py", "test": "test_keep_fn"},
+            ],
+            "移除 tests/test_old_mod.py 與 test_legacy_fn",
+        )
+        check(
+            "B9-2 防護：內嵌 def selftest()（含 check/ok 輔助斷言）納入 AST 保護鎖，且 tests-removed 並列檔名與函式名不交集誤殺",
+            len(tamp_selftest) == 1
+            and tamp_selftest[0]["rule"] == "assertion_tautology"
+            and [h["test"] for h in parallel_hits] == ["test_keep_fn"],
+        )
+        base_st = (
+            "def check(x, y):\n    return x + y\n\n"
+            "def selftest():\n    fails = []\n"
+            "    def check(label, cond):\n        if not cond:\n            fails.append(label)\n"
+            "    check('a', 2 + 2 == 4)\n    return 1 if fails else 0\n"
+        )
+        neuter_hits = scan_test_tampering_ast(
+            ROOT,
+            old_sources={"engine/scripts/mod_f2.py": base_st},
+            new_sources={"engine/scripts/mod_f2.py": base_st.replace("if not cond:\n            fails.append(label)", "pass")},
+        )
+        ret0_hits = scan_test_tampering_ast(
+            ROOT,
+            old_sources={"engine/scripts/mod_f2.py": base_st},
+            new_sources={"engine/scripts/mod_f2.py": base_st.replace("return 1 if fails else 0", "return 0")},
+        )
+        mod_fn_src = "def check(a, b):\n    return a + b\n\ndef selftest():\n    assert check(1, 2) == 3\n"
+        mod_fn_change = "def check(a, b):\n    return a + b\n\ndef selftest():\n    _ = check(10, 20)\n    assert check(1, 2) == 3\n"
+        check(
+            "B9-2 R1 F2/#3 防護：掏空 selftest 內 check 本體或強改 return 0 必攔截，且不誤把模組級 check() 視為斷言 helper",
+            len(neuter_hits) == 1
+            and len(ret0_hits) == 1
+            and scan_test_tampering_ast(
+                ROOT,
+                old_sources={"engine/scripts/mod_f2.py": mod_fn_src},
+                new_sources={"engine/scripts/mod_f2.py": mod_fn_change},
+            ) == [],
+        )
+        msg_nl = Path(tmp) / "msg_newline.txt"
+        msg_nl.write_bytes(b"test: update\n\ntests-removed:\nA separate paragraph of prose.\n")
+        msg_bad_utf8 = Path(tmp) / "msg_bad_utf8.txt"
+        msg_bad_utf8.write_bytes(b"test: update\n\ntests-removed: \xff\n")
+        msg_ok_utf8 = Path(tmp) / "msg_ok_utf8.txt"
+        msg_ok_utf8.write_bytes("test: update\n\ntests-removed: 規格改版，同行明確理由\n".encode())
+        rebound_hits = scan_test_tampering_ast(
+            ROOT,
+            old_sources={"engine/scripts/mod_r2.py": base_st},
+            new_sources={"engine/scripts/mod_r2.py": base_st.replace("    check('a'", "    check = lambda *a, **k: None\n    check('a'")},
+        )
+        early_ret_hits = scan_test_tampering_ast(
+            ROOT,
+            old_sources={"engine/scripts/mod_r2.py": base_st},
+            new_sources={"engine/scripts/mod_r2.py": base_st.replace("    return 1 if fails else 0", "    if fails:\n        return 0\n    return 1 if fails else 0")},
+        )
+        clear_state_hits = scan_test_tampering_ast(
+            ROOT,
+            old_sources={"engine/scripts/mod_r2.py": base_st},
+            new_sources={"engine/scripts/mod_r2.py": base_st.replace("    return 1 if fails else 0", "    fails.clear()\n    return 1 if fails else 0")},
+        )
+        check(
+            "B9-2 R2 F1/F2 防護：跨行空理由與無效 UTF-8 必拒放行，且本地遮蔽 helper、新增提前 return 或清空 fails 必攔截",
+            _reason_from_commit_msg_file(msg_nl) is None
+            and _reason_from_commit_msg_file(msg_bad_utf8) is None
+            and _reason_from_commit_msg_file(msg_ok_utf8) == "規格改版，同行明確理由"
+            and len(rebound_hits) == 1
+            and len(early_ret_hits) == 1
+            and len(clear_state_hits) == 1,
+        )
+        tbl_old = "def test_tbl():\n    for bad in ('-5', 'abc', '0'):\n        assert parse(bad) is None\n"
+        tbl_add = "def test_tbl():\n    for bad in ('-5', 'abc', '0', '-1'):\n        assert parse(bad) is None\n"
+        tbl_del = "def test_tbl():\n    for bad in ('-5', 'abc'):\n        assert parse(bad) is None\n"
+        tbl_mod = "def test_tbl():\n    for bad in ('-5', 'xyz', '0'):\n        assert parse(bad) is None\n"
+        plain_one = "def test_one():\n    assert calc() == 1\n"
+        empty_for = "def test_one():\n    for _ in ():\n        assert calc() == 1\n"
+        if_old = "def test_if():\n    if ready():\n        assert calc() == 1\n"
+        if_narrow = "def test_if():\n    if ready() and extra_gate():\n        assert calc() == 1\n"
+        check(
+            "B9-2 R3-F1 防護：表格式字面 for 迴圈只多加案例 0 誤報，刪或改案例、空迴圈包裹與 if 條件收窄必攔截",
+            _compare_py_test_sources("tests/test_t.py", tbl_old, tbl_add) == []
+            and len(_compare_py_test_sources("tests/test_t.py", tbl_old, tbl_del)) == 1
+            and len(_compare_py_test_sources("tests/test_t.py", tbl_old, tbl_mod)) == 1
+            and len(_compare_py_test_sources("tests/test_t.py", plain_one, empty_for)) == 1
+            and len(_compare_py_test_sources("tests/test_t.py", if_old, if_narrow)) == 1,
+        )
 
     print(f"\n{'wiring_audit.py selftest：全部通過' if not fails else f'wiring_audit.py selftest：{len(fails)} 項失敗'}")
     return 1 if fails else 0
@@ -1551,7 +2193,8 @@ def main(argv: list[str] | None = None) -> int:
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="OmniKit 入口接線、孤兒引用與反假綠燈稽核器")
     parser.add_argument("--project", help="指定要檢查的外部專案目錄（不指定則檢查 OmniKit repo 自身）")
-    parser.add_argument("--staged", action="store_true", help="只掃描 git staged 變更（pre-commit hook 用）")
+    parser.add_argument("--staged", action="store_true", help="只掃描 git staged 變更（pre-commit / commit-msg hook 用）")
+    parser.add_argument("--commit-msg-file", default=None, help="commit-msg hook 傳入的訊息檔路徑（讀取 tests-removed: 理由）")
     parser.add_argument("--base", default=None, help="比對的基準分支或 commit（例如 origin/main）")
     parser.add_argument("--check-tests", action="store_true", help="啟用嚴格 AST 考卷保護鎖：既有測試斷言遭未授權刪減或竄改時直接 exit 1 阻斷")
     parser.add_argument("--json", action="store_true")
@@ -1561,10 +2204,23 @@ def main(argv: list[str] | None = None) -> int:
     if args.selftest:
         return selftest()
 
+    msg_file = Path(args.commit_msg_file) if args.commit_msg_file else None
     res = (
-        audit_user_project(Path(args.project), staged_only=args.staged, base_ref=args.base, check_tests=args.check_tests)
+        audit_user_project(
+            Path(args.project),
+            staged_only=args.staged,
+            base_ref=args.base,
+            check_tests=args.check_tests,
+            commit_msg_file=msg_file,
+        )
         if args.project
-        else audit_omnikit_repo(ROOT, staged_only=args.staged, base_ref=args.base, check_tests=args.check_tests)
+        else audit_omnikit_repo(
+            ROOT,
+            staged_only=args.staged,
+            base_ref=args.base,
+            check_tests=args.check_tests,
+            commit_msg_file=msg_file,
+        )
     )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))

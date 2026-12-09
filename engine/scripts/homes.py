@@ -32,8 +32,15 @@ HOME = Path.home()
 AGENTS = ("claude-code", "codex", "antigravity")
 DEFAULTS = {"claude-code": ".claude", "codex": ".codex", "antigravity": ".gemini"}
 ENV_VARS = {"claude-code": "CLAUDE_CONFIG_DIR", "codex": "CODEX_HOME"}
-# 指向使用者真設定資料夾的環境變數：換成隔離家目錄時一律拿掉，免得寫回真設定（2026-11-28 全套 pytest 事故）
-CONFIG_ENV_VARS = ("CLAUDE_CONFIG_DIR", "CODEX_HOME", "T3CODE_HOME")
+# 指向使用者真設定／狀態資料夾的環境變數：換成隔離家目錄時一律拿掉，免得寫回真設定或穿透父狀態目錄
+CONFIG_ENV_VARS = (
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    "T3CODE_HOME",
+    "OMNIKIT_STATE_DIR",
+    "OMNIKIT_STATE",
+    "OMNIKIT_AUTOSCAN_HOME",
+)
 T3_DRIVERS = {"claudeAgent": "claude-code", "codex": "codex", "antigravity": "antigravity"}
 T3_DEFAULT_ANTIGRAVITY = "antigravity"
 # T3 Code CodexHomeLayout.ts 一手實證（2026-12-01/02，server.asar）：
@@ -350,13 +357,74 @@ def is_real_home(home):
     return name in {os.path.normcase(str(canonical(HOME))), os.path.normcase(str(canonical(Path.home())))}
 
 
+def _pick_uv_dir(candidates):
+    existing = []
+    for cand in candidates:
+        if cand.is_dir():
+            existing.append(cand)
+            try:
+                if any(cand.iterdir()):
+                    return cand
+            except OSError:
+                continue
+    return existing[0] if existing else None
+
+
+def _pin_uv_dirs(env):
+    """重導 HOME／LOCALAPPDATA／APPDATA 前先釘住宿主既有的 uv 快取與 Python 安裝路徑，確保隔離環境離線跑 uv 不重抓。"""
+    if not str(env.get("UV_CACHE_DIR") or "").strip():
+        cache_candidates = []
+        if env.get("LOCALAPPDATA"):
+            cache_candidates.append(Path(env["LOCALAPPDATA"]) / "uv" / "cache")
+        if env.get("XDG_CACHE_HOME"):
+            cache_candidates.append(Path(env["XDG_CACHE_HOME"]) / "uv")
+        if env.get("HOME"):
+            orig_h = Path(env["HOME"])
+            cache_candidates.extend([orig_h / ".cache" / "uv", orig_h / "Library" / "Caches" / "uv"])
+        picked_cache = _pick_uv_dir(cache_candidates)
+        if picked_cache is not None:
+            env["UV_CACHE_DIR"] = str(picked_cache)
+    if not str(env.get("UV_PYTHON_INSTALL_DIR") or "").strip():
+        py_candidates = []
+        if env.get("APPDATA"):
+            orig_ra = Path(env["APPDATA"])
+            py_candidates.extend([orig_ra / "uv" / "python", orig_ra / "uv" / "data" / "python"])
+        if env.get("LOCALAPPDATA"):
+            orig_la = Path(env["LOCALAPPDATA"])
+            py_candidates.extend([orig_la / "uv" / "python", orig_la / "uv" / "data" / "python"])
+        if env.get("XDG_DATA_HOME"):
+            py_candidates.append(Path(env["XDG_DATA_HOME"]) / "uv" / "python")
+        if env.get("HOME"):
+            py_candidates.append(Path(env["HOME"]) / ".local" / "share" / "uv" / "python")
+        picked_py = _pick_uv_dir(py_candidates)
+        if picked_py is not None:
+            env["UV_PYTHON_INSTALL_DIR"] = str(picked_py)
+    if not str(env.get("UV_PYTHON") or "").strip():
+        exe = getattr(sys, "executable", "") or ""
+        ver = sys.version_info[:2]
+        exe_low = exe.replace("/", "\\").lower()
+        if (
+            exe
+            and (3, 11) <= ver <= (3, 14)
+            and "\\microsoft\\windowsapps\\" not in exe_low
+            and "\\temp\\" not in exe_low
+            and "/tmp/" not in exe.replace("\\", "/").lower()
+            and Path(exe).is_file()
+        ):
+            env["UV_PYTHON"] = exe
+
+
 def isolated_environ(home, base=None):
-    """給隔離家目錄跑同步或外部 CLI 的環境：家目錄換成 home，拿掉指向真設定資料夾的變數。"""
+    """給隔離家目錄跑同步或外部 CLI 的環境：家目錄與 AppData 換成 home 底下，拿掉指向真設定／狀態資料夾的變數。"""
     env = dict(os.environ if base is None else base)
+    _pin_uv_dirs(env)
     for var in CONFIG_ENV_VARS:
         env.pop(var, None)
-    env["USERPROFILE"] = str(home)
-    env["HOME"] = str(home)
+    home_path = Path(home)
+    env["USERPROFILE"] = str(home_path)
+    env["HOME"] = str(home_path)
+    env["LOCALAPPDATA"] = str(home_path / "AppData" / "Local")
+    env["APPDATA"] = str(home_path / "AppData" / "Roaming")
     return env
 
 
@@ -493,6 +561,42 @@ def selftest():
         (h / ".t3" / "userdata" / "providers" / "antigravity").rmdir()
         _, err = t3_antigravity_profiles(h)
         check("~/.t3 存在但設定損毀導致列舉 0 個實例時明確回傳錯誤不沉默", err is not None)
+
+        # B9-3 防護：isolated_environ 完整隔離 OMNIKIT_STATE_DIR / OMNIKIT_STATE / OMNIKIT_AUTOSCAN_HOME / LOCALAPPDATA / APPDATA
+        import statedir
+        fake_host_la = h / "fake_host_la"
+        (fake_host_la / "omnikit").mkdir(parents=True)
+        (fake_host_la / "omnikit" / "host.json").write_text('{"host": true}\n', encoding="utf-8")
+        (fake_host_la / "uv" / "cache").mkdir(parents=True)
+        fake_host_ra = h / "fake_host_ra"
+        (fake_host_ra / "uv" / "data" / "python").mkdir(parents=True)
+        sb_sub = h / "iso_sb"
+        sb_sub.mkdir()
+        iso = isolated_environ(sb_sub, base={
+            "USERPROFILE": str(h / "real_h"),
+            "HOME": str(h / "real_h"),
+            "CLAUDE_CONFIG_DIR": str(h / "real_c"),
+            "CODEX_HOME": str(h / "real_x"),
+            "T3CODE_HOME": str(h / "real_t3"),
+            "OMNIKIT_STATE_DIR": str(h / "parent_state"),
+            "OMNIKIT_STATE": str(h / "parent_state_legacy"),
+            "OMNIKIT_AUTOSCAN_HOME": str(h / "real_h"),
+            "LOCALAPPDATA": str(fake_host_la),
+            "APPDATA": str(fake_host_ra),
+            "PATH": "/usr/bin",
+            "UV_CUSTOM_FLAG": "keep_me",
+        })
+        statedir.migrate(sb_sub / ".omnikit", environ=iso)
+        check("B9-3 防護：isolated_environ 清除狀態／設定覆寫並隔離 AppData（保留 PATH 與 UV_*），statedir.migrate 不搬走宿主 omnikit",
+              not (set(CONFIG_ENV_VARS) & set(iso))
+              and iso["LOCALAPPDATA"] == str(sb_sub / "AppData" / "Local")
+              and iso["APPDATA"] == str(sb_sub / "AppData" / "Roaming")
+              and iso["PATH"] == "/usr/bin"
+              and iso["UV_CUSTOM_FLAG"] == "keep_me"
+              and iso["UV_CACHE_DIR"] == str(fake_host_la / "uv" / "cache")
+              and iso["UV_PYTHON_INSTALL_DIR"] == str(fake_host_ra / "uv" / "data" / "python")
+              and statedir.state_dir(iso) == sb_sub / ".omnikit"
+              and (fake_host_la / "omnikit" / "host.json").is_file())
     print("homes selftest", "FAIL" if fails else "OK")
     return 1 if fails else 0
 

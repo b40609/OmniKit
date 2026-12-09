@@ -47,7 +47,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fsretry import retry  # noqa: E402  同一個資料夾：防毒短暫鎖住檔案時等一下再試
+from fsretry import retry  # 同一個資料夾：防毒短暫鎖住檔案時等一下再試
 
 ENV = "OMNIKIT_STATE_DIR"
 NAME = "omnikit"
@@ -59,12 +59,22 @@ KEEP_RUNS = 20
 GIT_TIMEOUT = 20
 
 
+def _home_from_environ(environ):
+    keys = ("USERPROFILE", "HOME") if os.name == "nt" else ("HOME", "USERPROFILE")
+    for k in keys:
+        val = str(environ.get(k) or "").strip()
+        if val:
+            return Path(val)
+    return Path.home()
+
+
 def state_dir(environ=None, home=None):
-    """狀態資料夾：OMNIKIT_STATE_DIR，沒設就是 ~/.omnikit。"""
-    environ = os.environ if environ is None else environ
-    if environ.get(ENV):
-        return Path(environ[ENV])
-    return (Path(home) if home is not None else Path.home()) / ".omnikit"
+    """狀態資料夾：OMNIKIT_STATE_DIR，沒設就是 ~/.omnikit（顯式傳入 environ 時優先讀其家目錄變數）。"""
+    eff_env = os.environ if environ is None else environ
+    if eff_env.get(ENV):
+        return Path(eff_env[ENV])
+    resolved_home = Path(home) if home is not None else (_home_from_environ(environ) if environ is not None else Path.home())
+    return resolved_home / ".omnikit"
 
 
 STATE = state_dir()
@@ -535,14 +545,14 @@ def report(state=None, environ=None):
     for label, path, n in waiting:
         kind = f"封裝 app（{label.removeprefix('package-')}）轉存的副本" if label.startswith("package-") else "舊位置"
         rows.append((False, "舊位置還有沒合併的狀態",
-                     f"{path}：{kind}，{n} 個檔跟 {state} 是分開的兩份；"
-                     f"跑 uv run engine/scripts/statedir.py migrate 合併（sync.py sync、install.ps1 也會先合併）"))
+                     (f"{path}：{kind}，{n} 個檔跟 {state} 是分開的兩份；"
+                      f"跑 uv run engine/scripts/statedir.py migrate 合併（sync.py sync、install.ps1 也會先合併）")))
     runs = load_record(state)["runs"]
     if runs and runs[-1].get("conflicts"):
         last = runs[-1]
         rows.append((True, "上次合併的衝突",
-                     f"{last.get('at')} 合併時有 {len(last['conflicts'])} 個地方兩份不一樣，用了較新的；"
-                     f"另一份在 {last.get('backup')}（細節在 {state / RECORD}）"))
+                     (f"{last.get('at')} 合併時有 {len(last['conflicts'])} 個地方兩份不一樣，用了較新的；"
+                      f"另一份在 {last.get('backup')}（細節在 {state / RECORD}）")))
     return rows
 
 
@@ -653,7 +663,7 @@ def selftest():
         put(real / "dispatch" / "log.jsonl", '{"ts": "2026-11-19T00:00:00", "n": 4}\n', 4000)
         rows = report(state, env)
         check("doctor：舊位置又有東西就回報失敗", [r[0] for r in rows].count(False) == 1
-              and "statedir.py migrate" in [r for r in rows if not r[0]][0][2])
+              and "statedir.py migrate" in [r for r in rows if not r[0]][0][2])  # noqa: RUF015
         res2 = migrate(state, env, 6000, run=clean)
         again = json.loads((state / "agents.json").read_text(encoding="utf-8"))
         check("狀態資料夾較新：它為準，舊位置多的鍵補進來", again["agents"] == ["claude-code", "codex"] and again["late"] is True)

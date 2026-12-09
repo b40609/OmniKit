@@ -19,13 +19,12 @@ jobs:
       - run: uv run engine/scripts/validate.py
       # 入口接線、刪舊孤兒與反假綠燈稽核（防假完工閘門 G2+G3）與單一事實來源／本機狀態板自我測試
       - run: uv run engine/scripts/wiring_audit.py --selftest
-      - run: uv run engine/scripts/wiring_audit.py
-      # 考卷保護鎖（AGENTS.md 第 3 節）：PR 對基準分支刪減或放寬既有測試斷言就擋；功能正式退役在 commit 訊息寫 tests-removed: <理由>
-      - if: github.event_name == 'pull_request'
-        run: uv run engine/scripts/wiring_audit.py --check-tests
+      # 考卷保護鎖（AGENTS.md 第 3 節）：對基準分支（PR 自動讀 GITHUB_BASE_REF 對齊 origin/$GITHUB_BASE_REF）刪減或放寬既有測試斷言即阻斷；功能正式退役於 commit 訊息寫 tests-removed: <理由>
+      - run: uv run engine/scripts/wiring_audit.py --check-tests
       - run: uv run engine/scripts/kit.py --selftest
       - run: uv run engine/scripts/status.py --selftest
       - run: uv run scripts/cockpit.py --selftest
+      - run: uv run engine/cockpit/previews.py --selftest
       - run: uv run engine/scripts/cleanroom_e2e.py --selftest
       # marketplace 清單是由名冊產生的，commit 進來的版本要跟名冊一致
       - run: uv run engine/scripts/build.py --check
@@ -48,6 +47,8 @@ jobs:
       # OmniKeep 手機端工具評估閉環對接 CLI（單筆唯讀評估與拍板回寫，離線自我測試）
       - run: uv run scripts/eval_single.py --selftest
       - run: uv run scripts/record_decision.py --selftest
+      - run: uv run engine/skills/omnikit-eval/scripts/eval_single.py --selftest
+      - run: uv run engine/skills/omnikit-eval/scripts/record_decision.py --selftest
       # 工具決定帳（Q4）：五種處置對卡片 status 的對照、套用處置、拖太久的 pending 與到期的改判日
       - run: uv run engine/scripts/dispositions.py --selftest
       # commit 進來的證據卡：格式、引用長度、到期日
@@ -59,8 +60,10 @@ jobs:
       - run: uv run engine/scripts/session_nudge.py --selftest
       - run: uv run engine/scripts/tips.py --selftest
       - run: uv run engine/scripts/codex_hooks.py --selftest
+      - run: uv run engine/scripts/codex_app_paths.py --selftest
       # 防毒短暫鎖住檔案時等一下再試（FR-34）：寫檔、複製、刪除的腳本都用它
       - run: uv run engine/scripts/fsretry.py --selftest
+      - run: uv run engine/scripts/file_lock.py --selftest
       # 安裝模式（standard / -Dev，含 git hook 僅於開發模式自動同步）與免問核准的個人同意
       - run: uv run engine/scripts/edition.py --selftest
       - run: uv run engine/scripts/claude_allow.py --selftest
@@ -86,6 +89,7 @@ jobs:
       - run: uv run engine/scripts/account_pool.py --selftest
       - run: uv run engine/scripts/account_pool.py status > /dev/null
       - run: uv run engine/scripts/account_pool.py failover > /dev/null
+      - run: uv run engine/scripts/cachescan.py --selftest
       - run: uv run engine/scripts/routing_compiler.py --selftest
       - run: uv run engine/scripts/routing_compiler.py digest > /dev/null
       - run: uv run engine/scripts/dispatch.py diff > /dev/null
@@ -93,6 +97,8 @@ jobs:
       - run: uv run engine/scripts/pool_setup.py recommend > /dev/null
       # 飽和式調研：帳本、停止條件、各管道的解析（假的 gh 與網路）
       - run: uv run engine/skills/omnikit-research/scripts/sweep.py --selftest
+      - run: uv run engine/skills/omnikit-research/scripts/recall_bench.py --selftest
+      - run: uv run engine/scripts/competitor_watch.py --selftest
       # /ambitious 深度破局前置查證（omnikeep.db FTS5/LIKE 雙軌 ＋ internalized_ledger.jsonl 內化即焚帳本 ＋ 狀態庫文件檢索）
       - run: uv run engine/skills/ambitious/scripts/prep.py --selftest
       # 說做不到之前的能力清點：各種 shell 的找法（Bash 不補 .cmd）、各 agent 的 MCP 設定不印金鑰、本機端點的判斷
@@ -121,7 +127,11 @@ jobs:
       # 自動盤點開場比對（t3_watch.py 與 mem_hook.py 的 SessionStart 共用）：零干擾閘門、逾時、例外一律 0 輸出
       - run: uv run engine/scripts/autoscan_hook.py --selftest
       - run: uv run engine/scripts/t3_watch.py --selftest
+      - run: uv run engine/scripts/mem.py --selftest
       - run: uv run engine/scripts/mem_hook.py --selftest
+      - run: uv run engine/scripts/mem_optional.py --selftest
+      - run: uv run engine/scripts/mem_semantic.py --selftest
+      - run: uv run engine/scripts/warroom_hook.py --selftest
       - run: uv run engine/scripts/home_watch.py --selftest
       # 狀態資料夾放 ~/.omnikit，舊位置（%LOCALAPPDATA%\omnikit 與封裝的 app 轉存的副本）合併成一份
       - run: uv run engine/scripts/statedir.py --selftest
