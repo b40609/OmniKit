@@ -1267,7 +1267,10 @@ def sync_mem_command_and_indexes(env: Env, target_root: Path, check_only: bool =
     if check_only:
         return diffs
     try:
-        rebuilt = omnikit_mem.reindex_all(env.state, env=dict(env.environ))
+        rebuilt = omnikit_mem.reindex_all(
+            env.state,
+            env=None if env.environ is None else dict(env.environ),
+        )
     except Exception as exc:  # noqa: BLE001  索引可重建；失敗只提醒，不擋同步
         return [*diffs, f"警告：omnikit-mem 索引重建失敗（{exc}）；之後搜尋時會再試"]
     return [*diffs, *([f"已重建 omnikit-mem 索引：{'、'.join(rebuilt)}"] if rebuilt else [])]
@@ -1961,8 +1964,9 @@ def approvals_cmd(env: Env, ask_fn=None, grant=(), revoke=()) -> list[str]:
 
 
 def status_cmd(env: Env, environ: dict | None = None) -> int:
-    found = homes.discover(env.home, environ if environ is not None else env.environ)
-    legacy = [str(p) for _, p, _ in statedir.pending(env.state, environ)]
+    eff_environ = environ if environ is not None else env.environ
+    found = homes.discover(env.home, eff_environ)
+    legacy = [str(p) for _, p, _ in statedir.pending(env.state, eff_environ)]
     out = {
         "state": str(env.state),
         "repo": str(resolve_real_repo(env.repo, env.state)),
@@ -2256,6 +2260,15 @@ def selftest() -> int:
               and inspect_project_agents_bridge(proj_b)["status"] == "diverged_dual"
               and any("ProjB" in d or "proj_dual_diverged" in d for d in b_diffs))
 
+        # B9-1 防護：real_env() 預設 environ=None 時，sync_mem_command_and_indexes 不得觸發 dict(None) TypeError
+        none_env_state = base / "none_env_state"
+        none_env_state.mkdir()
+        none_env = Env(home=home, repo=repo, state=none_env_state, environ=None)
+        mem_sync_lines = sync_mem_command_and_indexes(none_env, repo, check_only=False)
+        check("B9-1 防護：Env(environ=None) 執行 sync_mem_command_and_indexes 不觸發 TypeError 且正常建立啟動檔",
+              not any("警告：omnikit-mem 索引重建失敗" in ln for ln in mem_sync_lines)
+              and (none_env_state / "bin" / ("omnikit-mem.cmd" if os.name == "nt" else "omnikit-mem")).is_file())
+
     print(f"\n{'sync.py selftest：全部通過' if not fails else f'sync.py selftest：{len(fails)} 項失敗'}")
     return 1 if fails else 0
 
@@ -2300,7 +2313,7 @@ def main(argv=None) -> int:
     if args.command == "status":
         return status_cmd(env)
     is_readonly_check = args.command == "sync" and args.check
-    moved = statedir.migrate(env.state) if (args.command and not is_readonly_check) else statedir.Result(env.state)
+    moved = statedir.migrate(env.state, environ=env.environ) if (args.command and not is_readonly_check) else statedir.Result(env.state)
     for line in moved.lines():
         print(line)
     if args.command in ("connect", "sync") and not is_readonly_check:

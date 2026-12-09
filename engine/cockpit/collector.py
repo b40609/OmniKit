@@ -3093,10 +3093,13 @@ def _collect_accounts_summary_b2(
     state_dir: Path,
     *,
     accounts_collector: Callable[..., dict[str, Any]] | None = None,
+    home: Path | None = None,
 ) -> dict[str, Any]:
     """複用 collect_accounts(refresh_agy=False) 產出 B2 accounts_summary（遵守 P2-9 不另開路徑）。"""
-    fn = accounts_collector if accounts_collector is not None else collect_accounts
-    doc = fn(state_dir, refresh_agy=False)
+    if accounts_collector is not None:
+        doc = accounts_collector(state_dir, refresh_agy=False)
+    else:
+        doc = collect_accounts(state_dir, refresh_agy=False, home=home)
     if not isinstance(doc, dict):
         return {"status": "error", "reason": "collect_accounts 回傳非物件", "accounts": []}
     if not doc.get("available"):
@@ -3222,6 +3225,7 @@ def collect_b2_section(
     accounts_collector: Callable[..., dict[str, Any]] | None = None,
     projects_budget_s: float = B2_PROJECTS_BUDGET_S,
     omnikeep_budget_s: float = B2_OMNIKEEP_BUDGET_S,
+    home: Path | None = None,
 ) -> dict[str, Any]:
     """產出 snapshot.json contract_version 2.1 之獨立頂層 b2 命名空間（嚴守盲審 §5 W1–W3）。"""
     import inbox as inbox_mod  # type: ignore
@@ -3270,7 +3274,7 @@ def collect_b2_section(
         omnikeep_inbox = {"status": "error", "reason": sanitize(exc)}
 
     try:
-        accounts_summary = _collect_accounts_summary_b2(state_dir, accounts_collector=accounts_collector)
+        accounts_summary = _collect_accounts_summary_b2(state_dir, accounts_collector=accounts_collector, home=home)
     except Exception as exc:  # noqa: BLE001
         # W3：帳號摘要例外只記 error 與 reason
         accounts_summary = {"status": "error", "reason": sanitize(exc)}
@@ -3296,6 +3300,7 @@ def collect_overview(
     accounts_collector: Callable[..., dict[str, Any]] | None = None,
     omnikeep_db: Path | None = None,
     omnikeep_ledger: Path | None = None,
+    home: Path | None = None,
 ) -> dict[str, Any]:
     """產出跨專案指揮台完整快照（schema v2：v1 全部欄位＋戰情台 attention_queue 等頂層欄位）。
 
@@ -3368,6 +3373,7 @@ def collect_overview(
         omnikeep_db=omnikeep_db,
         omnikeep_ledger=omnikeep_ledger,
         accounts_collector=accounts_collector,
+        home=home,
     )
     code_rev = _git_head_short(default_repo_root if default_repo_root is not None else ROOT)
     return {
@@ -3684,7 +3690,12 @@ def collect_accounts(state_dir: Path | None = None, *, refresh_agy: bool = False
     if not script.is_file():
         return {"available": False, "error": "找不到 account_pool.py", "codex": codex_list}
 
-    env = dict(os.environ)
+    import homes as homes_mod  # type: ignore
+
+    if home is not None and not homes_mod.is_real_home(home):
+        env = homes_mod.isolated_environ(home)
+    else:
+        env = dict(os.environ)
     env["OMNIKIT_STATE_DIR"] = str(sdir)
     env["PYTHONUTF8"] = "1"
     cmd = [sys.executable, str(script), "usage", "--json"]
