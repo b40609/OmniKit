@@ -528,7 +528,7 @@ R2_D1_BOTH_TIERS = [
 def _codex_host(monkeypatch, os_name):
     """只在 hook_shell 判定的那一刻把 os.name 換成指定平台：Linux CI 也驗得到 Windows 上 Codex（pwsh -Command、
     工具名卻是 Bash，shell 不明兩種規則都看）的路徑，Windows 上也驗得到 posix 路徑。不整段換 os.name，免得
-    handle() 裡的 pathlib 跟著變成另一個平台的路徑。"""
+    handle() 裡的 pathlib 跟著變成另一個平台的路徑。Antigravity 的 shell 也由 hook_shell 看主機決定，一樣適用。"""
     real = hh.hook_shell
 
     def hook_shell(tool, platform):
@@ -838,11 +838,12 @@ R3_D2_PAYLOADS = [
 def test_r3_d2_quoted_dash_is_not_a_parameter_all_platforms(cmd, monkeypatch):
     assert hh.secret_read_reason("PowerShell", {"command": cmd})
     assert decision(claude(cmd, "PowerShell")) == "deny"
-    assert decision(agy(cmd)) == "deny"
-    # posix 上 Codex 交給 bash：反引號是命令替換、Select-String 不是 bash 指令，那幾案不會讀到 .env，不要求擋
+    # Antigravity 與 Codex 的 shell 都看主機：Windows 上 Antigravity 用 PowerShell、Codex 不確定（兩種規則都看），
+    # posix 上兩家都交給 bash：反引號是命令替換、Select-String 不是 bash 指令，那幾案不會讀到 .env，不要求擋
     for host in ("nt",) if "`" in cmd else ("nt", "posix"):
         with monkeypatch.context() as m:
             _codex_host(m, host)
+            assert decision(agy(cmd)) == "deny"
             assert decision(codex(cmd)) == "deny", host
 
 
