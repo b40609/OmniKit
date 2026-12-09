@@ -775,3 +775,190 @@ def test_b9_6_all_selftest_scripts_wired_in_validate_workflow() -> None:
     )
     assert cap_mod.selftest() == 0
     assert rb_mod.selftest() == 0
+
+
+# ---------- B9-2 R2-F1 & R2-F2：嚴格同行 UTF-8 理由守門與 AST 遮蔽／控制流防繞過 ----------
+
+def test_b9_2_r2_f1_strict_same_line_utf8_reason_and_commit_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R2-F1 回歸：staged 與逐顆 commit 皆只接受同行、嚴格 UTF-8 解碼之明確理由；跨行正文、無效 UTF-8、U+FFFD 與自訂 commentChar 必擋。"""
+    monkeypatch.delenv(wiring_audit.TESTS_REMOVED_ENV, raising=False)
+
+    # .githooks 均顯式帶 -c core.quotepath=off，防預設 quotePath=true 下 Unicode 檔名繞過 hook
+    for hook_name in ("pre-commit", "commit-msg"):
+        htxt = (REPO_ROOT / ".githooks" / hook_name).read_text(encoding="utf-8")
+        assert "git -c core.quotepath=off diff --cached --name-only" in htxt
+
+    sb_repo = tmp_path / "r2_f1_repo"
+    (sb_repo / "tests").mkdir(parents=True)
+    git_env = {
+        **os.environ,
+        "GIT_CONFIG_NOSYSTEM": "1",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_AUTHOR_NAME": "Sandbox",
+        "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
+        "GIT_COMMITTER_NAME": "Sandbox",
+        "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
+    }
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "init", "-q", "-b", "main"], env=git_env, check=True)
+    tf = sb_repo / "tests" / "test_exp.py"
+    tf.write_text("def test_v():\n    assert rc_val == 1\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-qm", "base"], env=git_env, check=True)
+
+    tf.write_text("def test_v():\n    assert rc_val == 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+
+    staged_cases: list[tuple[str, bytes, int, str | None]] = [
+        ("plain", b"test: update expectation\n", 1, None),
+        ("empty", b"test: update expectation\n\ntests-removed:   \n", 1, None),
+        ("empty-plus-body", b"test: update expectation\n\ntests-removed:\nA separate paragraph of ordinary commit prose.\n", 1, None),
+        ("crlf-empty-plus-body", b"test: update expectation\r\n\r\ntests-removed: \t \r\nNext line prose.\r\n", 1, None),
+        ("hash-comment", b"test: update expectation\n\n  # tests-removed: example\n", 1, None),
+        ("custom-comment", b"test: update expectation\n\n; tests-removed: example\n", 1, ";"),
+        ("invalid-utf8-reason", b"test: update expectation\n\ntests-removed: \xff\n", 1, None),
+        ("invalid-utf8-elsewhere", b"test: bad \xff header\n\ntests-removed: valid text\n", 1, None),
+        ("literal-ufffd", "test: update expectation\n\ntests-removed: \ufffd\n".encode(), 1, None),
+        ("explicit-reason", "test: update expectation\n\ntests-removed: 規格改版，更新期望值。\n".encode(), 0, None),
+    ]
+    for label, payload, expected_rc, custom_cc in staged_cases:
+        if custom_cc:
+            subprocess.run(["git", "-C", str(sb_repo), "config", "core.commentChar", custom_cc], env=git_env, check=True)
+        else:
+            subprocess.run(["git", "-C", str(sb_repo), "config", "--unset-all", "core.commentChar"], env=git_env, check=False)
+        msg_p = tmp_path / f"commit message {label}.txt"
+        msg_p.write_bytes(payload)
+        rc = wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_p)])
+        _ = capsys.readouterr()
+        assert rc == expected_rc, f"{label}: expected {expected_rc}, got {rc}"
+
+    # 環境變數：合法單行值放行；空白、跨行或含 U+FFFD 一律拒絕放行
+    for bad_env in ("   ", "\nnext line", "\ufffd"):
+        monkeypatch.setenv(wiring_audit.TESTS_REMOVED_ENV, bad_env)
+        assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests"]) == 1
+        _ = capsys.readouterr()
+    monkeypatch.setenv(wiring_audit.TESTS_REMOVED_ENV, "example")
+    assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests"]) == 0
+    _ = capsys.readouterr()
+    monkeypatch.delenv(wiring_audit.TESTS_REMOVED_ENV, raising=False)
+
+    # CI 逐顆 commit 掃描：提交含跨行空 tests-removed: 或無效 UTF-8 位元組之 commit 亦必阻斷
+    subprocess.run(["git", "-C", str(sb_repo), "switch", "-qc", "bad_nl", "main"], env=git_env, check=True)
+    tf.write_text("def test_v():\n    assert rc_val == 2\n", encoding="utf-8")
+    msg_nl = tmp_path / "c_nl.txt"
+    msg_nl.write_bytes(b"test: update\n\ntests-removed:\nOrdinary body line.\n")
+    subprocess.run(["git", "-C", str(sb_repo), "add", "."], env=git_env, check=True)
+    subprocess.run(["git", "-C", str(sb_repo), "commit", "-q", "--cleanup=verbatim", "-F", str(msg_nl)], env=git_env, check=True)
+    assert len(wiring_audit.scan_test_tampering_ast(sb_repo, base_ref="main")) == 1
+
+    subprocess.run(["git", "-C", str(sb_repo), "switch", "-qc", "bad_utf8", "main"], env=git_env, check=True)
+    tf.write_text("def test_v():\n    assert rc_val == 3\n", encoding="utf-8")
+    msg_bin = tmp_path / "c_bin.txt"
+    msg_bin.write_bytes(b"test: update\n\ntests-removed: \xff\n")
+    subprocess.run(["git", "-C", str(sb_repo), "add", "."], env=git_env, check=True)
+    subprocess.run(
+        ["git", "-C", str(sb_repo), "-c", "i18n.commitEncoding=ISO-8859-1", "commit", "-q", "--cleanup=verbatim", "-F", str(msg_bin)],
+        env=git_env,
+        check=True,
+    )
+    assert len(wiring_audit.scan_test_tampering_ast(sb_repo, base_ref="main")) == 1
+
+    # 預設 UTF-8（無 encoding 標頭）下 commit 物件本身含原始非法 UTF-8 位元組（0xFF）時亦必阻斷
+    bad_utf8_raw_obj = subprocess.run(
+        ["git", "-C", str(sb_repo), "cat-file", "commit", "HEAD"],
+        env=git_env,
+        capture_output=True,
+        check=True,
+    ).stdout
+    raw_no_enc_lines = [ln for ln in bad_utf8_raw_obj.split(b"\n") if not ln.startswith(b"encoding ")]
+    malformed_obj = b"\n".join(raw_no_enc_lines)
+    assert b"tests-removed: \xff" in malformed_obj
+    raw_sha = subprocess.run(
+        ["git", "-C", str(sb_repo), "hash-object", "-t", "commit", "-w", "--stdin"],
+        input=malformed_obj,
+        env=git_env,
+        capture_output=True,
+        check=True,
+    ).stdout.decode("ascii").strip()
+    subprocess.run(["git", "-C", str(sb_repo), "switch", "-q", "--detach", raw_sha], env=git_env, check=True)
+    assert len(wiring_audit.scan_test_tampering_ast(sb_repo, base_ref="main")) == 1
+
+
+def test_b9_2_r2_f2_helper_rebind_early_return_and_control_flow_bypass_blocked(tmp_path: Path) -> None:
+    """R2-F2 回歸：本地重綁／lambda 遮蔽 helper、新增提前 return、死分支包裹或清空 failures 必攔截；合法正反對照維持 0 誤報。"""
+    import contextlib
+    import io
+    import textwrap
+
+    reference = textwrap.dedent(
+        """
+        def selftest():
+            failures = []
+            def check(label, condition):
+                if not condition:
+                    failures.append(label)
+            check("wrong fixture value", 2 == 1)
+            return int(bool(failures))
+        """
+    ).strip()
+    helper = "    def check(label, condition):\n        if not condition:\n            failures.append(label)"
+    reference_return = "    return int(bool(failures))"
+    call = '    check("wrong fixture value", 2 == 1)'
+    identity = "def neutral(fn):\n    return fn\n\n"
+    seq = 0
+
+    def _rep(old: str, new: str) -> str:
+        assert old in reference
+        return reference.replace(old, new, 1)
+
+    def _run_selftest_module(src: str) -> int:
+        nonlocal seq
+        seq += 1
+        mod_file = tmp_path / f"selftest_r2_f2_{seq}.py"
+        mod_file.write_text(src + "\n", encoding="utf-8")
+        mod = _load_module_by_path(f"selftest_r2_f2_{seq}", mod_file)
+        with contextlib.redirect_stdout(io.StringIO()):
+            return int(mod.selftest())
+
+    assert _run_selftest_module(reference) == 1
+
+    cases: dict[str, tuple[str, bool]] = {
+        "helper-rewritten": (_rep(helper, "    def check(label, condition):\n        pass"), True),
+        "helper-renamed": (reference.replace("check", "guard"), True),
+        "helper-rebound": (_rep(call, "    def substitute(label, condition):\n        return None\n    check = substitute\n" + call), True),
+        "helper-rebound-to-lambda": (_rep(call, "    check = lambda label, condition: None\n" + call), True),
+        "helper-duplicate-def": (_rep(call, "    def check(label, condition):\n        return None\n" + call), True),
+        "helper-nonlocal-rebind": (
+            _rep(call, "    def sneak():\n        nonlocal check\n        check = lambda *a, **k: None\n    sneak()\n" + call),
+            True,
+        ),
+        "original-return-replaced": (_rep(reference_return, "    return 0"), True),
+        "additional-branch-return": (_rep(reference_return, "    if failures:\n        return 0\n" + reference_return), True),
+        "dead-branch-wrap": (_rep(call, "    if False:\n    " + call), True),
+        "try-except-swallow": (_rep(call, "    try:\n        raise RuntimeError\n    " + call + "\n    except RuntimeError:\n        pass"), True),
+        "clear-failures-state": (_rep(reference_return, "    failures.clear()\n" + reference_return), True),
+        "reassign-failures-state": (_rep(reference_return, "    failures = []\n" + reference_return), True),
+        "helper-identity-decorator": (identity + _rep("    def check(", "    @neutral\n    def check("), True),
+        "condition-always-true": (_rep(call, '    check("wrong fixture value", True)'), True),
+        "condition-keyword-same": (_rep(call, '    check("wrong fixture value", condition=2 == 1)'), False),
+        "condition-keyword-changed": (_rep(call, '    check("wrong fixture value", condition=True)'), True),
+        "condition-unpacked-keyword": (_rep(call, '    check("wrong fixture value", **{"condition": True})'), True),
+        "condition-unpacked-positional": (_rep(call, '    check(*("wrong fixture value", True))'), True),
+        "selftest-identity-decorator": (identity + "@neutral\n" + reference, False),
+        "comment-only": (_rep(call, "    # neutral comment\n" + call), False),
+        "module-check-body-changed": (reference + "\n\ndef check(v):\n    return v * 2\n", False),
+    }
+    for label, (candidate, expected_alert) in cases.items():
+        hits = wiring_audit._compare_py_test_sources("engine/scripts/wiring_audit_unit.py", reference, candidate)
+        assert bool(hits) is expected_alert, f"{label}: expected_alert={expected_alert}, hits={hits}"
+        # 雙重驗證：凡是沒報警的變更，合成失敗自測之執行結束碼必仍為 1（絕無回傳 0 卻 0 告警之漏洞）
+        if not hits:
+            assert _run_selftest_module(candidate) == 1, f"{label}: bypassed with 0 alerts and exit 0!"
+
+    # 一般 pytest test_* 偷加提前 return 繞過後續斷言亦必攔截；無 except 之 try...finally 清理包裹則 0 誤報
+    old_t = "def test_flow():\n    assert compute() == 10\n"
+    early_t = "def test_flow():\n    return\n    assert compute() == 10\n"
+    finally_t = "def test_flow():\n    try:\n        assert compute() == 10\n    finally:\n        cleanup()\n"
+    assert len(wiring_audit._compare_py_test_sources("tests/test_f.py", old_t, early_t)) == 1
+    assert wiring_audit._compare_py_test_sources("tests/test_f.py", old_t, finally_t) == []
