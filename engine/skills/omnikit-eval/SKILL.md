@@ -104,7 +104,7 @@ uv run scripts/layer0.py <GitHub 網址或 owner/repo> [--scan]
 
 ## 批次評估漏斗與每週彙整（維護者）
 
-批次名冊漏斗（`batch0.py`、`layer1.py`、`smoke.py`、`data/funnel/`）與每週彙整（`uv run scripts/digest.py [--since YYYY-MM-DD]`）詳見 [references/batch-funnel.md](references/batch-funnel.md)。
+批次名冊漏斗（`batch0.py`、`layer1.py`、`smoke.py`、`data/funnel/`；待評草稿與漏斗放私有庫 omnikit-lab，設 `OMNIKIT_LAB`）、三層處理（`tiers.py`）與每週彙整（`uv run scripts/digest.py [--since YYYY-MM-DD]`）詳見 [references/batch-funnel.md](references/batch-funnel.md)。
 
 ## 錯誤恢復
 

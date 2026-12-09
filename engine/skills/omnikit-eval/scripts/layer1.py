@@ -28,15 +28,17 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 from pathlib import Path
 
-import yaml
-
+# 同目錄的模組另成一段（# isort: split）：在 repo 根目錄與這個目錄跑 ruff 都排得對
 import _cheap
 import _github
 import _omnikit
 import batch0
 import layer0
 
-FUNNEL = _omnikit.ROOT / "data" / "funnel"
+# isort: split
+import yaml
+
+FUNNEL = _omnikit.FUNNEL  # 設了 OMNIKIT_LAB 就是 lab 的 data/funnel
 CONTRACTS = Path(__file__).resolve().parents[1] / "contracts"
 README_LIMIT = 30000
 FRESH_DAYS = 30
@@ -517,7 +519,7 @@ def selftest():
         {"id": "tool-c", "repo": "o/c", "verdict": "pass", "flags": [], "health": {"H1": {"commits_90d": 1}}},
         {"id": "frozen-only", "repo": "o/f", "verdict": "pass", "flags": []},
         {"id": "failed-l0", "repo": "o/x", "verdict": "fail", "flags": []}]}
-    answer = lambda cluster, rec, **kw: {  # noqa: E731
+    answer = lambda cluster, rec, **kw: {
         "slots": kw.get("slots", ["browser"]), "scenarios": kw.get("scenarios", ["U1"]), "summary": "s", "differences": "d",
         "claims": [{"claim": "支援 codex exec", "kind": "compat", "how_to_verify": "跑 codex exec"}],
         "native_coverage": {"level": kw.get("level", "none"), "by": kw.get("by", []), "note": ""},

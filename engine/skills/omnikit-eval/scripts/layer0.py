@@ -228,7 +228,7 @@ def load_rejected_history(history_path=None):
     """讀取 data/funnel/rejected-history.jsonl 中的拒絕歷史（不存在回空陣列）。"""
     if history_path is False:
         return []
-    path = Path(history_path) if history_path is not None else (_omnikit.ROOT / "data" / "funnel" / "rejected-history.jsonl")
+    path = Path(history_path) if history_path is not None else (_omnikit.FUNNEL / "rejected-history.jsonl")
     if not path.is_file():
         return []
     rows = []

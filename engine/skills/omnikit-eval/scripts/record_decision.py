@@ -30,12 +30,14 @@ import tempfile
 from datetime import date
 from pathlib import Path
 
-import yaml
-from jsonschema import Draft202012Validator
-
+# 同目錄的模組另成一段（# isort: split）：在 repo 根目錄與這個目錄跑 ruff 都排得對
 import _omnikit
 import layer0
+
+# isort: split
 import validate
+import yaml
+from jsonschema import Draft202012Validator
 
 SCHEMA_VERSION = "1.0"
 CLI_VERSION = "1.0.0"
@@ -80,6 +82,33 @@ def _write_yaml(path, doc):
     os.replace(tmp, path)
 
 
+def _card_problems(card, path):
+    """照 _write_yaml 的寫法序列化後再用 validate 的 Loader 讀回，跑 tool.schema.json；回傳錯誤字串清單。"""
+    text = yaml.safe_dump(card, allow_unicode=True, sort_keys=False, width=1000)
+    doc = yaml.load(text, Loader=validate.Loader)
+    return validate.schema_errors(validate.validator("tool.schema.json"), doc, path)
+
+
+def _write_card_checked(path, card, data_path, state_dir, *, decision, tool_id):
+    """寫一張卡：先過 tool.schema.json（不合格就不寫）；寫進名冊後整份驗證失敗，就把這個檔還原成寫入前
+    （原本沒有就刪掉），不留壞檔鎖死名冊。成功回 None，失敗回錯誤回應。"""
+    problems = _card_problems(card, path)
+    if problems:
+        return _error_response(f"卡片不符合 tool.schema.json，沒有寫入：{'；'.join(problems[:3])}", decision=decision, tool_id=tool_id)
+    before = path.read_bytes() if path.is_file() else None
+    _write_yaml(path, card)
+    post_errors, _ = validate.check(data_path, state=state_dir)
+    if post_errors:
+        if before is None:
+            path.unlink(missing_ok=True)
+        else:
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            tmp.write_bytes(before)
+            os.replace(tmp, path)
+        return _error_response(f"寫入後名冊驗證失敗，已還原 {path.name}：{'；'.join(post_errors[:3])}", decision=decision, tool_id=tool_id)
+    return None
+
+
 def _write_json(path, doc):
     path.parent.mkdir(parents=True, exist_ok=True)
     text = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
@@ -94,7 +123,11 @@ def _layer2_request_validator():
 
 
 def _resolve_tool_id(payload, repo, roster):
-    """優先命中名冊同 repo 既有卡片 id，否則正規化 payload.tool_id 或 repo 名稱。"""
+    """明確指定的 tool_id 名冊已有就用它（合集 repo 多張卡同一個網址時不會被同 repo 的別張搶走）；
+    否則優先命中名冊同 repo 既有卡片 id，再不然正規化 payload.tool_id 或 repo 名稱。"""
+    raw_explicit = str(payload.get("tool_id") or "").strip()
+    if raw_explicit and _slugify(raw_explicit) in roster["tools"]:
+        return _slugify(raw_explicit)
     if repo:
         matches = layer0.roster_matches(repo, roster)
         if matches:
@@ -110,8 +143,15 @@ def _resolve_tool_id(payload, repo, roster):
     return ""
 
 
+def _str_list(value):
+    """手寫卡的清單欄位（sources、slots）：單一字串當一個元素（不逐字元拆）；不是 list 就當沒有；只留非空字串。"""
+    if isinstance(value, str):
+        value = [value]
+    return [v for v in value if isinstance(v, str) and v] if isinstance(value, list) else []
+
+
 def _merge_sources(existing_sources, source_item_id):
-    sources = list(existing_sources or [])
+    sources = _str_list(existing_sources)
     tag = f"omnikeep:{source_item_id}" if source_item_id else "omnikeep"
     if tag not in sources:
         sources.append(tag)
@@ -131,8 +171,8 @@ def _append_note(existing_notes, addition):
 def _valid_slots(raw_slots, roster):
     known = {s["id"] for s in roster["slots"]}
     out = []
-    for s in raw_slots or []:
-        if isinstance(s, str) and s in known and s not in out:
+    for s in _str_list(raw_slots):
+        if s in known and s not in out:
             out.append(s)
     return out
 
@@ -330,7 +370,9 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
         )
 
     data_path = Path(data_dir) if data_dir else (_omnikit.ROOT / "data")
-    funnel_path = Path(funnel_dir) if funnel_dir else (data_path / "funnel")
+    # 沒指定資料目錄（正式回寫）時，漏斗與待評草稿走 omnikit-lab（設了 OMNIKIT_LAB 才有；Q4：公開名冊不收 pending 卡）
+    funnel_path = Path(funnel_dir) if funnel_dir else (data_path / "funnel" if data_dir else _omnikit.FUNNEL)
+    draft_tools = data_path / "tools" if data_dir else _omnikit.DRAFT_TOOLS
     today = today or date.today()
 
     errors, roster = validate.check(data_path, state=state_dir)
@@ -342,7 +384,13 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
     parsed_repo = layer0.parse_repo(target_repo) or layer0.parse_repo(target_url)
     url = _normalize_url(target_url, parsed_repo)
 
-    tool_id = _resolve_tool_id(payload, parsed_repo, roster)
+    # 查同 repo 的既有卡：正式回寫且設了 lab 時，lab 的草稿也要算（同 id 以公開名冊為準，跟 _omnikit.roster() 一樣），
+    # 不然 id 跟 repo 名稱不同的草稿（例如 stanford-storm ↔ stanford-oval/storm）會被當成新工具另建一張
+    lookup = roster
+    if not data_dir and _omnikit.LAB is not None:
+        lab = _omnikit.lab_tools({s["id"] for s in roster["slots"]})
+        lookup = {**roster, "tools": {**roster["tools"], **{k: v for k, v in lab.items() if k not in roster["tools"]}}}
+    tool_id = _resolve_tool_id(payload, parsed_repo, lookup)
     if not tool_id:
         return _error_response("缺少可辨識的 tool_id、target_repo 或 target_url", decision=decision)
 
@@ -353,7 +401,32 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
     eval_id = str(payload.get("eval_id") or "").strip()
 
     card_path = data_path / "tools" / f"{tool_id}.yaml"
-    existing_card = validate.load_yaml(card_path) if card_path.is_file() else None
+    draft_path = draft_tools / f"{tool_id}.yaml"
+    if decision == "approve_l2" and not card_path.is_file():
+        if not data_dir and _omnikit.LAB is None:
+            # 公開名冊不收 pending 卡（Q4）：沒有 lab 就不寫，免得弄髒公開倉、讓 validate.py 與 CI 紅燈
+            return _error_response(
+                "沒設 OMNIKIT_LAB：approve_l2 的待評草稿不能寫進公開名冊（定案 Q4）。"
+                "請設 OMNIKIT_LAB 指向 omnikit-lab，或用 --data 指定隔離的資料目錄",
+                decision=decision, tool_id=tool_id,
+            )
+        # 待實測的新卡或 lab 裡已有的草稿：寫在 lab
+        card_path = draft_path
+    # 拍板 on_demand／reject 的卡如果還是 lab 草稿：沿用草稿的內容，定案卡寫進公開名冊（lab 那張由維護者刪）
+    source_path = card_path if card_path.is_file() else draft_path
+    existing_card = None
+    if source_path.is_file():
+        try:
+            existing_card = validate.load_yaml(source_path)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError) as e:
+            return _error_response(f"讀不懂既有卡片 {source_path}：{str(e).splitlines()[0][:160]}", decision=decision, tool_id=tool_id)
+        if not isinstance(existing_card, dict):
+            return _error_response(f"既有卡片 {source_path} 不是 YAML 物件，先修好再拍板", decision=decision, tool_id=tool_id)
+        # 清單欄位寫成數字、布林或物件：猜不出原意，不默默丟掉，回錯誤請人修卡（單一字串照一個元素收）
+        bad = [k for k in ("slots", "sources") if existing_card.get(k) is not None and not isinstance(existing_card[k], (list, str))]
+        if bad:
+            return _error_response(f"既有卡片 {source_path} 的 {'、'.join(bad)} 要是清單或單一字串，先修好再拍板",
+                                   decision=decision, tool_id=tool_id)
     tool_name = (
         str(payload.get("tool_name") or "").strip()
         or (existing_card.get("name") if existing_card else "")
@@ -396,7 +469,9 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
                 "notes": f"{decided_date} OmniKeep 核准進第 2 層實測{meta_suffix}：{decision_note or '待桌機隔離驗證'}",
                 "added": decided_date,
             }
-        _write_yaml(card_path, card)
+        failed = _write_card_checked(card_path, card, data_path, state_dir, decision=decision, tool_id=tool_id)
+        if failed:
+            return failed
         written_files.append(str(card_path))
 
         req_path = funnel_path / "layer2-requests" / f"{tool_id}.json"
@@ -407,10 +482,6 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
         req_rel = f"data/funnel/layer2-requests/{tool_id}.json"
         _upsert_layer2_todo(todo_path, tool_id, req_doc, req_rel, note=decision_note)
         written_files.append(str(todo_path))
-
-        post_errors, _ = validate.check(data_path, state=state_dir)
-        if post_errors:
-            return _error_response(f"寫入後名冊驗證失敗：{'；'.join(post_errors[:3])}", decision=decision, tool_id=tool_id)
 
         return {
             "schema_version": SCHEMA_VERSION,
@@ -451,12 +522,10 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
             card.get("notes"),
             f"{decided_date} OmniKeep 收為按需備案{meta_suffix}；觸發條件：{effective_trigger}",
         )
-        _write_yaml(card_path, card)
+        failed = _write_card_checked(card_path, card, data_path, state_dir, decision=decision, tool_id=tool_id)
+        if failed:
+            return failed
         written_files.append(str(card_path))
-
-        post_errors, _ = validate.check(data_path, state=state_dir)
-        if post_errors:
-            return _error_response(f"寫入後名冊驗證失敗：{'；'.join(post_errors[:3])}", decision=decision, tool_id=tool_id)
 
         return {
             "schema_version": SCHEMA_VERSION,
@@ -494,7 +563,9 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
         card.get("notes"),
         f"{decided_date} OmniKeep 拒絕{meta_suffix}：{repo_hint}{effective_reason}",
     )
-    _write_yaml(card_path, card)
+    failed = _write_card_checked(card_path, card, data_path, state_dir, decision=decision, tool_id=tool_id)
+    if failed:
+        return failed
     written_files.append(str(card_path))
 
     history_path = funnel_path / "rejected-history.jsonl"
@@ -512,10 +583,6 @@ def record_decision(payload, *, data_dir=None, funnel_dir=None, state_dir=None, 
     }
     _upsert_rejected_history(history_path, history_entry)
     written_files.append(str(history_path))
-
-    post_errors, _ = validate.check(data_path, state=state_dir)
-    if post_errors:
-        return _error_response(f"寫入後名冊驗證失敗：{'；'.join(post_errors[:3])}", decision=decision, tool_id=tool_id)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -665,7 +732,7 @@ def main(argv=None):
 
     try:
         result = record_decision(payload, data_dir=args.data)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — CLI 一律回 JSON 給手機端，不讓例外中斷
         _log(f"未預期錯誤：{e}")
         result = _error_response(f"執行拍板回寫時發生錯誤：{e}")
 

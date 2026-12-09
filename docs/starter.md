@@ -1,6 +1,6 @@
 # 起手清單：新電腦要設什麼、裝什麼、不用裝什麼
 
-更新：2026-11-18（加第 6 節「出現這些症狀再加」）。規則：**實測過的才進「值得裝」與「不用裝」**；沒測過的放最後一欄，不下結論。所以這份很短，短是故意的。
+更新：2026-12-09（unslop、taste-skill 依 11-27 試用到期的消融改列第 3 節）；2026-11-18（加第 6 節「出現這些症狀再加」）。規則：**實測過的才進「值得裝」與「不用裝」**；沒測過的放最後一欄，不下結論。所以這份很短，短是故意的。
 
 官方對 Claude Code 的說法是「your first plain prompt in a fresh session already does the right thing, without any setup on your part」。外面的「必裝清單」調研看了 6 份，沒有一份附整體成效的實測；交集最大的是三個習慣（短的規則檔、先規劃再動手、讓 agent 自己跑測試驗證），不是工具。
 
@@ -21,7 +21,6 @@
 | 工具 | 什麼情況值得 | 實測 | 狀態 |
 |---|---|---|---|
 | Exa（搜尋） | 做調研、要找齊同類工具時。它找到網頁搜尋與 GitHub 都漏掉的 | `data/evals/2026-11-16-product-research-P2.md` | 試用到 2026-11-30 |
-| unslop（前端設計 skill） | 做工具介面（不是行銷頁）時 | `data/evals/2026-11-14-frontend-design-F1c.md`；判定有弱點，紀錄裡寫了 | 試用中 |
 | 瀏覽器工具（Codex、或 Claude Code 的非互動模式） | Codex 內建的瀏覽器在非互動模式不能用 | `data/evals/2026-11-04-browser-u1.md` | 預設 |
 | T3 Code（多家模型的桌面應用） | 同一介面管理 Claude、Codex、Antigravity 多帳號與跨家子對話 | `data/evals/2026-11-09-session-management-s1.md` | 預設 |
 
@@ -32,6 +31,8 @@
 | 瀏覽器操作（Claude Code 互動使用） | 內建拿滿分 | `data/evals/2026-11-04-browser-u1.md` |
 | 找一手來源、抓網頁 | 裝了 firecrawl，6 次只被叫用 1 次 | `data/evals/2026-11-13-web-sources-WR1.md` |
 | 程式碼理解（找呼叫者、影響範圍） | 內建兩題都不輸；graphify、Floorplan 裝著 6 次都沒被叫用 | `data/evals/2026-11-16-code-understanding-C1C2.md` |
+| 工具介面的前端設計（unslop） | 試用到期的消融：雙評審綜合 7.00，低於裸模型 7.63，不轉正 | `data/evals/2026-11-27-trial-expiry.md` |
+| 行銷頁的設計（taste-skill） | 試用到期的消融：雙評審綜合 5.75，低於裸模型 8.13，不轉正 | `data/evals/2026-11-27-trial-expiry.md` |
 | 精簡回覆（caveman 的回覆風格） | 內建的 Concise 做同一件事。caveman 自己的數字：比一句「Answer concisely.」只再短 3%；回覆文字只佔用量的一小部分 | 用的是 caveman 公開的數字與一台電腦的用量組成，不是 OmniKit 的對照實測 |
 | 情境問法百科（原 `omnikit-ask`） | 三次實測（外部 41 題、多輪 26 段、真實對話 10 題）與沒裝皆打平；需求模糊改用內建 `/plan` 或 `/grill-me` | `docs/reviews/2026-11-25-ask-sota-reeval.md` |
 
@@ -44,7 +45,6 @@
 | 工具 | 現況 |
 |---|---|
 | claude-mem（跨對話記憶） | 維護者在用，hook 自動執行；它帶的二十幾個 skill 從沒被叫用、每回合都佔 context。有沒有幫助沒測過。想先省掉那些 skill 的 context：在設定檔用 `skillOverrides` 讓它們只在點名時載入，不用移除 plugin（官方 features-overview；這台還沒做） |
-| taste-skill（行銷頁的設計） | 試用到 2026-11-28 |
 | caveman 的「先壓縮 log 與測試輸出再給 agent 讀」 | 省的是輸入，作者自測整段對話少 33.2% |
 | superpowers、mattpocock/skills 的 grill-me | 外面的清單最常推薦的兩個（Antigravity 已內建 `/grill-me`） |
 | 型別語言的 code intelligence plugin | 官方推薦：用「跳到定義」取代搜尋加讀檔 |

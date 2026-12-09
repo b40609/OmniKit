@@ -48,10 +48,54 @@ sys.path.insert(0, str(_ENGINE_SCRIPTS))
 import validate  # 共用名冊的讀取與驗證
 
 
+def lab_root():
+    """omnikit-lab：私有實驗庫，放待評草稿（pending 卡）、評估漏斗與歷史評測產物（2026-12-08 定案 Q4、Q7）。
+    環境變數 OMNIKIT_LAB 指到 lab 根目錄（底下要有 data/）才用；沒設或找不到回傳 None，只看公開名冊。"""
+    env = os.environ.get("OMNIKIT_LAB")
+    if env and (Path(env) / "data").is_dir():
+        return Path(env)
+    return None
+
+
+LAB = lab_root()
+# 評估漏斗（data/funnel）：有 lab 就讀寫 lab 的；沒有就是 repo 的（公開倉不 commit，新結果請搬去 lab）
+FUNNEL = (LAB or ROOT) / "data" / "funnel"
+# 待評草稿放哪：有 lab 就是 lab 的 data/tools（公開名冊的 validate.py 擋 pending 卡）
+DRAFT_TOOLS = (LAB or ROOT) / "data" / "tools"
+
+
+def lab_tools(known_slots):
+    """lab 裡的工具卡：{id: 卡片}，每張多一個 lab: True。沒設 lab 就是空的。
+    格式不對、id 跟檔名不同或列了名冊沒有的槽位的卡，印到 stderr 後略過。"""
+    if LAB is None:
+        return {}
+    check_tool = validate.validator("tool.schema.json")
+    out = {}
+    for path in sorted((LAB / "data" / "tools").glob("*.yaml")):
+        try:
+            doc = validate.load_yaml(path)
+        except Exception as e:  # noqa: BLE001 — 一張壞卡不該讓整份彙整停掉
+            sys.stderr.write(f"略過 lab 卡（讀不懂）：{path.name}：{str(e).splitlines()[0]}\n")
+            continue
+        problems = [e.message for e in check_tool.iter_errors(doc)] if isinstance(doc, dict) else ["不是物件"]
+        if not problems and doc["id"] != path.stem:
+            problems.append(f"id「{doc['id']}」跟檔名不同")
+        if not problems and (unknown := [s for s in doc["slots"] if s not in known_slots]):
+            problems.append(f"名冊沒有這些槽位：{'、'.join(unknown)}")
+        if problems:
+            sys.stderr.write(f"略過 lab 卡：{path.name}：{'；'.join(problems)[:200]}\n")
+            continue
+        out[doc["id"]] = {**doc, "lab": True}
+    return out
+
+
 def roster():
+    """公開名冊；設了 OMNIKIT_LAB 時再併入 lab 的卡（同 id 以公開名冊為準）。"""
     errors, data = validate.check(ROOT / "data")
     if errors:
         sys.exit("名冊驗證失敗，先修正：\n" + "\n".join(f"- {e}" for e in errors))
+    for tid, card in lab_tools({s["id"] for s in data["slots"]}).items():
+        data["tools"].setdefault(tid, card)
     return data
 
 

@@ -17,6 +17,9 @@ data/profiles/*
 # 評測的程式 patch 可能是私有專案的原始碼，只留在本機（評測結論留在報告與 result.json）
 data/evals/**/*.patch
 
+# 評估漏斗放私有庫 omnikit-lab（2026-12-09，定案 Q4）：沒設 OMNIKIT_LAB 時評估腳本寫在這裡的結果不進公開倉
+data/funnel/
+
 # 機密檔：.env、金鑰、憑證與 token 檔一律不進版本控制
 .env
 .env.*
