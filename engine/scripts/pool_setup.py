@@ -28,17 +28,17 @@ import os
 import shutil
 import sys
 import tempfile
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import account_pool  # noqa: E402
-import accounts  # noqa: E402
-import dispatch  # noqa: E402
-import homes  # noqa: E402
-import profiles  # noqa: E402
+import account_pool
+import accounts
+import dispatch
+import homes
+import profiles
 
 # 只檢查環境變數是否存在且非空，絕不讀取、不印出、不儲存變數的值
 API_ENV_VARS = {
@@ -57,9 +57,9 @@ def detect_api_env(environ=None):
 
 
 def recent_quota_hits(state, days=7, now=None):
-    now_dt = now or datetime.now(timezone.utc)
+    now_dt = now or datetime.now(UTC)
     if now_dt.tzinfo is None:
-        now_dt = now_dt.replace(tzinfo=timezone.utc)
+        now_dt = now_dt.replace(tzinfo=UTC)
     cutoff = now_dt - timedelta(days=days)
     rows, _ = dispatch.read_log(dispatch.log_path(state))
     hits = 0
@@ -67,9 +67,9 @@ def recent_quota_hits(state, days=7, now=None):
         if r.get("error_kind") != "quota_exhausted":
             continue
         try:
-            dt = datetime.fromisoformat(str(r.get("ts") or "").replace("Z", "+00:00"))
+            dt = datetime.fromisoformat(str(r.get("ts") or ""))
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             if dt >= cutoff:
                 hits += 1
         except ValueError:
@@ -210,13 +210,32 @@ def recommend(discovered):
     mf_val = True
     mf_why = "預設開啟自動淘汰過濾（有後繼或同桶被壓過的舊模型自動跳過；只剩舊模型的帳號照用，可用 include_models 撈回）"
 
+    # 7. dispatch_mode（Q20：單帳號零設定 vs 多帳號直讀 T3 即時實例＋輕量覆寫）
+    total_insts = len(insts)
+    total_families = len(by_drv)
+    if total_insts <= 1 and total_families <= 1:
+        dm_val = "zero_config"
+        dm_why = "只偵測到單一帳號，零設定開箱即用（走原生子代理與 T3 即時實例），無需手寫 dispatch.md；有多帳號時再啟用完整分派"
+    else:
+        dm_val = "t3_live_with_overrides"
+        dm_why = (
+            f"偵測到 {total_families} 家共 {total_insts} 個實例：建議直讀 T3 即時啟用實例，"
+            "僅需在輕量 overrides.yaml 確認本人持有、tos_ack 與選填到期日 access_ends，免手寫複雜類別表"
+        )
+
+    # 8. weekly_benchmark_refresh（Q27：每週自動抓榜單改為選配且預設關閉）
+    wb_val = False
+    wb_why = "Q27 預設關閉每週自動抓榜單；偵測到新模型時由使用者下指令按需抓榜單並產出路由修改建議（diff），點頭才套用"
+
     return {
+        "dispatch_mode": {"recommended": dm_val, "choices": ["zero_config", "t3_live_with_overrides", "dispatch_md"], "why": dm_why},
         "thinking_preference": {"recommended": th_val, "choices": list(account_pool.THINKING_PREFS), "why": th_why},
         "on_exhausted": {"recommended": ex_val, "choices": list(account_pool.ON_EXHAUSTED_MODES), "why": ex_why},
         "account_strategy": {"recommended": st_val, "choices": list(account_pool.ACCOUNT_STRATEGIES), "why": st_why},
         "visibility": {"recommended": vis_val, "choices": list(dispatch.VISIBILITY), "why": vis_why},
         "notify": {"recommended": nt_val, "choices": list(account_pool.NOTIFY_MODES), "why": nt_why},
         "model_filter": {"recommended": mf_val, "choices": [True, False], "why": mf_why},
+        "weekly_benchmark_refresh": {"recommended": wb_val, "choices": [False, True], "why": wb_why},
     }
 
 
@@ -520,7 +539,7 @@ def selftest():
            and len(validate_pool_answers({**good, "opt_in_classes": ["claude-opus", "ghost"]}, profiles.DATA)) == 2
            and validate_pool_answers({**good, "opt_in_classes": "claude-fable"}, profiles.DATA) != [])
         md = render_dispatch_md(good, profiles.DATA, today="2026-11-23")
-        t1, b1 = write_dispatch_md(st, "alice", md)
+        _t1, b1 = write_dispatch_md(st, "alice", md)
         t2, b2 = write_dispatch_md(st, "alice", md + "\n", force=True)
         parsed = dispatch.block(t2)
         ok("寫入與備份正常，產出的 dispatch.md 可被 dispatch.block 與 dispatch.check 解析通過",
