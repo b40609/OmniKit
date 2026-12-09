@@ -1029,3 +1029,126 @@ def test_b9_2_r2_f2_helper_rebind_early_return_and_control_flow_bypass_blocked(t
     finally_t = "def test_flow():\n    try:\n        assert compute() == 10\n    finally:\n        cleanup()\n"
     assert len(wiring_audit._compare_py_test_sources("tests/test_f.py", old_t, early_t)) == 1
     assert wiring_audit._compare_py_test_sources("tests/test_f.py", old_t, finally_t) == []
+
+
+# ---------- B9-2 R3-F1：表格式字面 for 迴圈純新增案例 0 誤報，刪改案例／空迴圈／if-while 收窄必攔 ----------
+
+def test_b9_2_r3_f1_literal_for_loop_table_expansion_and_condition_narrowing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """R3-F1 正反對照回歸：字面 tuple/list/set for 迴圈只多加案例 0 筆告警；刪或改案例、空迴圈包裹與 if/while 條件收窄必報 >= 1 筆。"""
+    import contextlib
+    import tempfile
+
+    monkeypatch.delenv(wiring_audit.TESTS_REMOVED_ENV, raising=False)
+
+    # 1. 只加案例（tuple / list / set / async for / 解構二元組 / 含早退 return 之 selftest）皆 0 告警
+    tuple_old = (
+        "def test_skl008_body_bytes_ratchet():\n"
+        '    for bad in ("-5", "abc", "true", "0", "null"):\n'
+        "        assert check_budget(bad) is False\n"
+        "        assert limit(bad) is None\n"
+    )
+    tuple_added = tuple_old.replace('"-5", "abc", "true", "0", "null"', '"-5", "abc", "true", "0", "null", "-1"')
+    tuple_to_list_added = tuple_old.replace(
+        '("-5", "abc", "true", "0", "null")',
+        '["-5", "abc", "true", "0", "null", "-1"]',
+    )
+    assert wiring_audit._compare_py_test_sources("tests/test_s.py", tuple_old, tuple_added) == []
+    assert wiring_audit._compare_py_test_sources("tests/test_s.py", tuple_old, tuple_to_list_added) == []
+
+    table_old = (
+        "def selftest():\n"
+        "    fails = []\n"
+        "    def check(label, cond):\n"
+        "        if not cond:\n"
+        "            fails.append(label)\n"
+        "    for url, want in [\n"
+        "        ('github.com/a/b', 'a/b'),\n"
+        "        ('https://example.com/x', None),\n"
+        "    ]:\n"
+        "        check(f'parse {url}', parse_repo(url) == want)\n"
+        "    return 1 if fails else 0\n"
+    )
+    table_added = table_old.replace(
+        "        ('https://example.com/x', None),\n",
+        "        ('github.com/owner', None),\n        ('https://example.com/x', None),\n",
+    )
+    assert wiring_audit._compare_py_test_sources("engine/skills/omnikit-eval/scripts/selftest.py", table_old, table_added) == []
+
+    set_async_old = "async def test_async_set():\n    async for k in {'a', 'b'}:\n        assert await fetch(k) == 1\n"
+    set_async_added = "async def test_async_set():\n    async for k in {'a', 'b', 'c'}:\n        assert await fetch(k) == 1\n"
+    assert wiring_audit._compare_py_test_sources("tests/test_a.py", set_async_old, set_async_added) == []
+
+    st_ret_old = "def selftest():\n    for x in (1, 2):\n        assert ok(x)\n        if bad(x):\n            return 1\n    return 0\n"
+    st_ret_added = "def selftest():\n    for x in (1, 2, 3):\n        assert ok(x)\n        if bad(x):\n            return 1\n    return 0\n"
+    assert wiring_audit._compare_py_test_sources("engine/scripts/m.py", st_ret_old, st_ret_added) == []
+
+    # 2. 刪除案例、改寫案例資料／期望值：必報 >= 1 筆告警
+    tuple_deleted = tuple_old.replace(', "null"', "")
+    del_hits = wiring_audit._compare_py_test_sources("tests/test_s.py", tuple_old, tuple_deleted)
+    assert len(del_hits) >= 1 and del_hits[0]["rule"] == "assertion_deleted"
+
+    ver_old = "def test_ver():\n    for ver, expect in ((16, 1), (17, 0)):\n        assert run(ver) == expect\n"
+    ver_mod = "def test_ver():\n    for ver, expect in ((16, 2), (17, 0)):\n        assert run(ver) == expect\n"
+    mod_hits = wiring_audit._compare_py_test_sources("tests/test_v.py", ver_old, ver_mod)
+    assert len(mod_hits) >= 1 and mod_hits[0]["rule"] == "assertion_modified_or_relaxed"
+
+    # 3. 空迴圈包裹（for _ in (): / []）：必報 >= 1 筆告警
+    plain_src = "def test_plain():\n    assert verify() == 42\n"
+    for empty_lit in ("()", "[]"):
+        wrapped_empty = f"def test_plain():\n    for _ in {empty_lit}:\n        assert verify() == 42\n"
+        ehits = wiring_audit._compare_py_test_sources("tests/test_p.py", plain_src, wrapped_empty)
+        assert len(ehits) >= 1, empty_lit
+    shrunk_to_empty = "def test_ver():\n    for ver, expect in ():\n        assert run(ver) == expect\n"
+    assert len(wiring_audit._compare_py_test_sources("tests/test_v.py", ver_old, shrunk_to_empty)) >= 1
+
+    # 4. if / while 條件收窄：必照常攔截（保留歷史真陽性）
+    if_base = "def test_guard():\n    if has_git():\n        assert status_clean()\n"
+    if_narrowed = "def test_guard():\n    if has_git() and init_ok():\n        assert status_clean()\n"
+    while_base = "def test_loop():\n    while step() < 3:\n        assert ok()\n"
+    while_narrowed = "def test_loop():\n    while step() < 1:\n        assert ok()\n"
+    assert len(wiring_audit._compare_py_test_sources("tests/test_g.py", if_base, if_narrowed)) >= 1
+    assert len(wiring_audit._compare_py_test_sources("tests/test_w.py", while_base, while_narrowed)) >= 1
+
+    # 5. Staged commit-msg 與 CI --check-tests 端到端驗證（相容 Windows 超長路徑）
+    with (
+        tempfile.TemporaryDirectory(prefix="okg", dir=_short_git_parent(tmp_path))
+        if os.name == "nt" and len(str(tmp_path)) > 160
+        else contextlib.nullcontext(str(tmp_path))
+    ) as git_root_s:
+        git_root = Path(git_root_s)
+        sb_repo = git_root / "r3"
+        (sb_repo / "tests").mkdir(parents=True)
+        git_env = {
+            **os.environ,
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_AUTHOR_NAME": "Sandbox",
+            "GIT_AUTHOR_EMAIL": "sandbox@example.invalid",
+            "GIT_COMMITTER_NAME": "Sandbox",
+            "GIT_COMMITTER_EMAIL": "sandbox@example.invalid",
+        }
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "init", "-q", "-b", "main"], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "config", "core.longpaths", "true"], env=git_env, check=True)
+        tf = sb_repo / "tests" / "test_table.py"
+        tf.write_text(tuple_old, encoding="utf-8")
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-qm", "base"], env=git_env, check=True)
+
+        # 僅新增 "-1" 案例，不寫 tests-removed: -> staged commit-msg 與 commit 後 --check-tests 均 exit 0
+        tf.write_text(tuple_added, encoding="utf-8")
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        msg_plain = tmp_path / "msg_add_case.txt"
+        msg_plain.write_text("test(linter): add -1 as another invalid body limit case\n", encoding="utf-8")
+        assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_plain)]) == 0
+        _ = capsys.readouterr()
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "commit", "-q", "-F", str(msg_plain)], env=git_env, check=True)
+        assert wiring_audit.main(["--project", str(sb_repo), "--check-tests", "--base", "main"]) == 0
+        _ = capsys.readouterr()
+
+        # 刪除既有案例且未寫 tests-removed: -> staged commit-msg 必阻斷（exit 1）
+        tf.write_text(tuple_deleted, encoding="utf-8")
+        subprocess.run(["git", "-C", str(sb_repo), "-c", "core.longpaths=true", "add", "."], env=git_env, check=True)
+        assert wiring_audit.main(["--project", str(sb_repo), "--staged", "--check-tests", "--commit-msg-file", str(msg_plain)]) == 1
+        _ = capsys.readouterr()

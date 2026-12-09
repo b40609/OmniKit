@@ -572,18 +572,26 @@ def _collect_func_assertions(
         ):
             state_ops.append(_norm_call_sig(stmt_or_expr))
 
-    def _walk_node(node: ast.AST, *, at_top_func: bool, guards: tuple[str, ...]) -> None:
+    def _walk_node(
+        node: ast.AST,
+        *,
+        at_top_func: bool,
+        guards: tuple[str, ...],
+        record_flow: bool = True,
+        unroll_factor: int = 1,
+    ) -> None:
         if id(node) in helper_nodes:
             if at_top_func and isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 hname = node.name
                 if primary_ids.get(hname) == id(node):
-                    tag = "helper_rebound" if hname in tainted_helpers else "helper"
-                    counts[_fmt_guarded(f"{tag} {hname}: {ast.unparse(node)}", guards)] += 1
+                    if record_flow:
+                        tag = "helper_rebound" if hname in tainted_helpers else "helper"
+                        counts[_fmt_guarded(f"{tag} {hname}: {ast.unparse(node)}", guards)] += 1
                     if hname not in tainted_helpers:
                         active_helpers.add(hname)
             return
 
-        if at_top_func:
+        if at_top_func and record_flow:
             _record_state_mutation(node)
             if isinstance(node, ast.Return):
                 ret_s = f"return {ast.unparse(node.value)}" if node.value is not None else "return"
@@ -628,47 +636,137 @@ def _collect_func_assertions(
 
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             for child in ast.iter_child_nodes(node):
-                _walk_node(child, at_top_func=False, guards=guards)
+                _walk_node(child, at_top_func=False, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
             return
         if isinstance(node, ast.If):
-            _walk_node(node.test, at_top_func=at_top_func, guards=guards)
+            _walk_node(node.test, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
             cond_txt = ast.unparse(node.test)
             for s in node.body:
-                _walk_node(s, at_top_func=at_top_func, guards=(*guards, f"if {cond_txt}"))
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, f"if {cond_txt}"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
             for s in node.orelse:
-                _walk_node(s, at_top_func=at_top_func, guards=(*guards, f"else {cond_txt}"))
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, f"else {cond_txt}"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
             return
         if isinstance(node, ast.While):
-            _walk_node(node.test, at_top_func=at_top_func, guards=guards)
+            _walk_node(node.test, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
             cond_txt = ast.unparse(node.test)
             for s in node.body:
-                _walk_node(s, at_top_func=at_top_func, guards=(*guards, f"while {cond_txt}"))
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, f"while {cond_txt}"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
             for s in node.orelse:
-                _walk_node(s, at_top_func=at_top_func, guards=(*guards, f"while-else {cond_txt}"))
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, f"while-else {cond_txt}"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
             return
         if isinstance(node, (ast.For, ast.AsyncFor)):
-            _walk_node(node.target, at_top_func=at_top_func, guards=guards)
-            _walk_node(node.iter, at_top_func=at_top_func, guards=guards)
-            hdr = f"for {ast.unparse(node.target)} in {ast.unparse(node.iter)}"
+            _walk_node(node.target, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
+            _walk_node(node.iter, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
+            tgt_txt = ast.unparse(node.target)
+            if isinstance(node.iter, (ast.Tuple, ast.List, ast.Set)):
+                elts = node.iter.elts
+                if not elts:
+                    empty_hdr = f"for {tgt_txt} in ()"
+                    for s in node.body:
+                        _walk_node(
+                            s,
+                            at_top_func=at_top_func,
+                            guards=(*guards, empty_hdr),
+                            record_flow=record_flow,
+                            unroll_factor=unroll_factor,
+                        )
+                elif unroll_factor * len(elts) <= 1000:
+                    next_factor = unroll_factor * len(elts)
+                    for idx_e, elt in enumerate(elts):
+                        case_hdr = (
+                            f"for {tgt_txt} in {ast.unparse(elt)}"
+                            if isinstance(elt, ast.Starred)
+                            else f"for {tgt_txt} = {ast.unparse(elt)}"
+                        )
+                        for s in node.body:
+                            _walk_node(
+                                s,
+                                at_top_func=at_top_func,
+                                guards=(*guards, case_hdr),
+                                record_flow=(record_flow and idx_e == 0),
+                                unroll_factor=next_factor,
+                            )
+                else:
+                    hdr = f"for {tgt_txt} in {ast.unparse(node.iter)}"
+                    for s in node.body:
+                        _walk_node(
+                            s,
+                            at_top_func=at_top_func,
+                            guards=(*guards, hdr),
+                            record_flow=record_flow,
+                            unroll_factor=unroll_factor,
+                        )
+                for s in node.orelse:
+                    _walk_node(
+                        s,
+                        at_top_func=at_top_func,
+                        guards=(*guards, f"for-else {tgt_txt}"),
+                        record_flow=record_flow,
+                        unroll_factor=unroll_factor,
+                    )
+                return
+            hdr = f"for {tgt_txt} in {ast.unparse(node.iter)}"
             for s in node.body:
-                _walk_node(s, at_top_func=at_top_func, guards=(*guards, hdr))
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, hdr),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
             for s in node.orelse:
-                _walk_node(s, at_top_func=at_top_func, guards=(*guards, f"for-else {hdr}"))
+                _walk_node(
+                    s,
+                    at_top_func=at_top_func,
+                    guards=(*guards, f"for-else {hdr}"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
             return
         if isinstance(node, ast.Try) or (hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)):
             body_guards = (*guards, "try-except") if node.handlers else guards
             for s in node.body:
-                _walk_node(s, at_top_func=at_top_func, guards=body_guards)
+                _walk_node(s, at_top_func=at_top_func, guards=body_guards, record_flow=record_flow, unroll_factor=unroll_factor)
             for h in node.handlers:
-                _walk_node(h, at_top_func=at_top_func, guards=(*guards, "except"))
+                _walk_node(
+                    h,
+                    at_top_func=at_top_func,
+                    guards=(*guards, "except"),
+                    record_flow=record_flow,
+                    unroll_factor=unroll_factor,
+                )
             for s in node.orelse:
-                _walk_node(s, at_top_func=at_top_func, guards=body_guards)
+                _walk_node(s, at_top_func=at_top_func, guards=body_guards, record_flow=record_flow, unroll_factor=unroll_factor)
             for s in node.finalbody:
-                _walk_node(s, at_top_func=at_top_func, guards=guards)
+                _walk_node(s, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
             return
 
         for child in ast.iter_child_nodes(node):
-            _walk_node(child, at_top_func=at_top_func, guards=guards)
+            _walk_node(child, at_top_func=at_top_func, guards=guards, record_flow=record_flow, unroll_factor=unroll_factor)
 
     for top_stmt in fn_node.body:
         _walk_node(top_stmt, at_top_func=True, guards=())
@@ -1813,6 +1911,22 @@ def selftest() -> int:
             and len(rebound_hits) == 1
             and len(early_ret_hits) == 1
             and len(clear_state_hits) == 1,
+        )
+        tbl_old = "def test_tbl():\n    for bad in ('-5', 'abc', '0'):\n        assert parse(bad) is None\n"
+        tbl_add = "def test_tbl():\n    for bad in ('-5', 'abc', '0', '-1'):\n        assert parse(bad) is None\n"
+        tbl_del = "def test_tbl():\n    for bad in ('-5', 'abc'):\n        assert parse(bad) is None\n"
+        tbl_mod = "def test_tbl():\n    for bad in ('-5', 'xyz', '0'):\n        assert parse(bad) is None\n"
+        plain_one = "def test_one():\n    assert calc() == 1\n"
+        empty_for = "def test_one():\n    for _ in ():\n        assert calc() == 1\n"
+        if_old = "def test_if():\n    if ready():\n        assert calc() == 1\n"
+        if_narrow = "def test_if():\n    if ready() and extra_gate():\n        assert calc() == 1\n"
+        check(
+            "B9-2 R3-F1 防護：表格式字面 for 迴圈只多加案例 0 誤報，刪或改案例、空迴圈包裹與 if 條件收窄必攔截",
+            _compare_py_test_sources("tests/test_t.py", tbl_old, tbl_add) == []
+            and len(_compare_py_test_sources("tests/test_t.py", tbl_old, tbl_del)) == 1
+            and len(_compare_py_test_sources("tests/test_t.py", tbl_old, tbl_mod)) == 1
+            and len(_compare_py_test_sources("tests/test_t.py", plain_one, empty_for)) == 1
+            and len(_compare_py_test_sources("tests/test_t.py", if_old, if_narrow)) == 1,
         )
 
     print(f"\n{'wiring_audit.py selftest：全部通過' if not fails else f'wiring_audit.py selftest：{len(fails)} 項失敗'}")
