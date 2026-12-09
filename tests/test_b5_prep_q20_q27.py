@@ -1189,3 +1189,201 @@ def test_r2_b3_pure_cli_unflavored_numeric_versions_and_denied_successor_isolati
     }
     r_usable_succ = routing_compiler.recommend_routing(DATA_DIR, fake_state, pol, None, inventory=inv_usable_succ, fetch=False, dry_run=True, now=t0)
     assert r_usable_succ["unknown_models"] == ["gpt-6.11-sol"]
+
+
+# ---------- 12. R3-B1：未登錄或跨供應商 auto:<slug>／跨供應商已知類別不得授予 API key 自動派工 ----------
+
+def test_r3_b1_unregistered_and_cross_vendor_auto_classes_fail_closed(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    monkeypatch.setattr(homes, "HOME", fake_home)
+    pol = dispatch.policy(DATA_DIR)
+    terms = accounts.load_terms(DATA_DIR)
+
+    t3_ud = _write_t3_env(
+        fake_home,
+        {
+            "cx_api": {"driver": "codex", "enabled": True, "config": {"env": {"OPENAI_API_KEY": "dummy"}}},
+        },
+    )
+    live_prof = fake_state / "profiles" / "r3_live"
+    live_prof.mkdir(parents=True)
+    (live_prof / "AGENTS.md").write_text("# r3_live\n", encoding="utf-8")
+    (live_prof / "dispatch.md").write_text("```yaml\ninstances_source: t3_live\n```\n", encoding="utf-8")
+    monkeypatch.setattr(dispatch, "context", lambda **_kw: (DATA_DIR, fake_state, "r3_live", live_prof))
+
+    plan = routing_compiler.import_v3(DATA_DIR, None, pol, None, write=False)
+    pl_gpt = {"class": "auto:gpt-6.10-sol", "model": "gpt-6.10-sol", "driver": "codex", "thinking": "high"}
+    pl_fab = {"class": "auto:claude-fable-6", "model": "claude-fable-6", "driver": "claudeAgent", "thinking": "high"}
+    plan["duties"] = {"builder": {"candidates": [pl_gpt, pl_fab]}}
+    plan["routes_by_level"]["medium"].insert(0, {**pl_gpt, "duty": "builder"})
+    cpath = routing_compiler.compiled_plan_path(fake_state)
+    cpath.parent.mkdir(parents=True, exist_ok=True)
+    cpath.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+
+    ov_f = fake_state / "dispatch" / "overrides.yaml"
+    for bad_cls in ("auto:example-unregistered", "auto:claude-fable-6", "claude-fable", "auto:"):
+        ov_f.write_text(f"instance_overrides:\n  cx_api:\n    classes: [{bad_cls}]\n", encoding="utf-8")
+        assert dispatch.main(["check"]) == 1, f"{bad_cls} 填在 Codex cx_api 必須被 check 攔下"
+        capsys.readouterr()
+
+        ep = dispatch.effective_policy(pol, fake_state)
+        mine_bad = dispatch.effective_personal(live_prof, state=fake_state, data=DATA_DIR, pol=ep, home=fake_home, environ=iso_env)
+        assert mine_bad is not None
+        row = accounts.by_id(accounts.registry(accounts.t3_instances(t3_ud), mine_bad, terms, pol=ep))["cx_api"]
+        assert row["usage_scope"] == "manual_only" and row["auto"][0] is False
+        assert dispatch.instances_for(ep, mine_bad, "auto:gpt-6.10-sol", agent="claude") == []
+        assert dispatch.main(["brief", "--task", "code-small", "--agent", "claude", "--project", "example", "--json"]) == 0
+        b_doc = json.loads(capsys.readouterr().out)
+        assert b_doc["primary"]["instance"] != "cx_api"
+
+    # 正向對照：已核准登錄於 compiled-plan.json 且同供應商的 auto:gpt-6.10-sol（或 codex-sol）check == 0 且可派工
+    for ok_cls in ("codex-sol", "auto:gpt-6.10-sol"):
+        ov_f.write_text(f"instance_overrides:\n  cx_api:\n    classes: [{ok_cls}]\n", encoding="utf-8")
+        assert dispatch.main(["check"]) == 0, capsys.readouterr().out
+        capsys.readouterr()
+        ep = dispatch.effective_policy(pol, fake_state)
+        mine_ok = dispatch.effective_personal(live_prof, state=fake_state, data=DATA_DIR, pol=ep, home=fake_home, environ=iso_env)
+        row_ok = accounts.by_id(accounts.registry(accounts.t3_instances(t3_ud), mine_ok, terms, pol=ep))["cx_api"]
+        assert row_ok["usage_scope"] == "auto_dispatch" and row_ok["auto"][0] is True
+        assert dispatch.instances_for(ep, mine_ok, "auto:gpt-6.10-sol", agent="claude") == ["cx_api"]
+    cpath.unlink(missing_ok=True)
+
+
+# ---------- 13. R3-B2：自訂實例 ID 之副帳號選配 Fable 不得擴散至 Claude native ----------
+
+def test_r3_b2_custom_id_secondary_account_opt_in_does_not_leak_to_native(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    monkeypatch.setattr(homes, "HOME", fake_home)
+    pol = dispatch.policy(DATA_DIR)
+    t0 = datetime(2026, 12, 9, 13, 0, tzinfo=UTC)
+
+    cc_cat = fake_home / ".claude" / "cache" / "model-catalog"
+    cc_cat.mkdir(parents=True)
+    (cc_cat / "r3-cc.json").write_text(
+        json.dumps({"catalog": {"config": {"models": [{"id": m} for m in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-6")]}}}),
+        encoding="utf-8",
+    )
+    dir_main = fake_home / "cl_main_dir"
+    dir_fable = fake_home / "cl_fable_dir"
+    dir_main.mkdir(parents=True)
+    dir_fable.mkdir(parents=True)
+
+    fable_sources = {
+        ax_key: {
+            "checked": "2026-12-09",
+            "axis": ax_name,
+            "entries": [
+                {"model": "claude-fable-6", "score": 99.9},
+                {"model": "claude-opus-5-5", "score": 94.0},
+                {"model": "peer-tail", "score": 40.0},
+            ],
+        }
+        for ax_key, ax_name in (("aihot.news/coding", "coding"), ("aihot.news/reasoning", "reasoning"), ("aihot.news/overall", "review"))
+    }
+
+    prof_dir = fake_state / "profiles" / "r3_b2"
+    prof_dir.mkdir(parents=True)
+    (prof_dir / "AGENTS.md").write_text("# r3_b2\n", encoding="utf-8")
+    monkeypatch.setattr(dispatch, "context", lambda **_kw: (DATA_DIR, fake_state, "r3_b2", prof_dir))
+
+    # 自訂實例 ID：cl_main 僅 [claude-opus]、cl_fable 具 [claude-fable]，個人層省略 opt_in_classes
+    (prof_dir / "dispatch.md").write_text(
+        "```yaml\n"
+        "instances:\n"
+        f"  cl_main: {{driver: claudeAgent, classes: [claude-opus], usage_scope: auto_dispatch, tos_ack: example, config_dir: '{dir_main.as_posix()}'}}\n"
+        f"  cl_fable: {{driver: claudeAgent, classes: [claude-fable], usage_scope: auto_dispatch, tos_ack: example, config_dir: '{dir_fable.as_posix()}'}}\n"
+        "```\n",
+        encoding="utf-8",
+    )
+    mine_ren = dispatch.effective_personal(prof_dir, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    rec = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, mine_ren, fetcher=lambda: fable_sources, home=fake_home, environ=iso_env, now=t0,
+    )
+    assert rec["has_pending"] is True
+    routing_compiler.apply(fake_state, now=t0)
+
+    ep = dispatch.effective_policy(pol, fake_state)
+    mine_ren = dispatch.effective_personal(prof_dir, state=fake_state, data=DATA_DIR, pol=ep, home=fake_home, environ=iso_env)
+    for cls_k in ("claude-fable", "auto:claude-fable-6"):
+        assert dispatch.opted_in(ep, mine_ren, cls_k) is True
+        assert dispatch.instances_for(ep, mine_ren, cls_k, agent="claude") == ["cl_fable"]
+        assert dispatch.instances_for(ep, mine_ren, cls_k, agent="codex") == ["cl_fable"]
+    assert dispatch.main(["brief", "--task", "code-small", "--agent", "claude", "--project", "example", "--json"]) == 0
+    b_ren = json.loads(capsys.readouterr().out)
+    assert b_ren["primary"]["class"] == "auto:claude-fable-6"
+    assert b_ren["primary"]["instance"] == "cl_fable"
+
+
+# ---------- 14. R3-B3：filtered／excluded 後繼不汰換可用型號、舊 autoscan 不復活遭拒型號與 YYYY-MM-DD 日期尾綴 ----------
+
+def test_r3_b3_filtered_or_excluded_successors_and_stale_autoscan_denied_isolation(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home, fake_state, _iso_env = sandbox_env
+    monkeypatch.setattr(homes, "HOME", fake_home)
+    pol = dispatch.policy(DATA_DIR)
+    t0 = datetime(2026, 12, 9, 13, 30, tzinfo=UTC)
+
+    assert accounts.parse_model_series_version("gpt-6.10-2026-12-01") == ("gpt", (6, 10, 0, 0))
+    assert accounts.parse_model_series_version("gpt-6.10-sol-2026-12-01") == ("gpt-sol", (6, 10, 0, 0))
+
+    stable, succ = "gpt-6.10-sol", "gpt-6.11-sol"
+
+    # (a) filter_status == "filtered" 的後繼不得汰換可用 stable
+    inv_filt = {
+        "instances": {
+            "codex": {
+                "driver": "codex",
+                "primary_driver": True,
+                "models": [
+                    {"id": stable, "probe_status": "listed", "filter_status": "keep"},
+                    {"id": succ, "probe_status": "listed", "filter_status": "filtered"},
+                ],
+            }
+        }
+    }
+    r_filt = routing_compiler.recommend_routing(DATA_DIR, fake_state, pol, {}, inventory=inv_filt, fetch=False, dry_run=True, now=t0)
+    assert r_filt["unknown_models"] == [stable] and r_filt["excluded_legacy_models"] == []
+
+    # (b) 曾納入 compiled-plan.json 但現已列入 exclude_models 的後繼（known_excluded）不得汰換可用 stable
+    plan = routing_compiler.import_v3(DATA_DIR, None, pol, None, now=t0, write=False)
+    pl_succ = {"class": f"auto:{succ}", "model": succ, "driver": "codex", "thinking": "high"}
+    plan["duties"] = {"builder": {"candidates": [pl_succ]}}
+    plan["routes_by_level"]["medium"].insert(0, {**pl_succ, "duty": "builder"})
+    cpath = routing_compiler.compiled_plan_path(fake_state)
+    cpath.parent.mkdir(parents=True, exist_ok=True)
+    cpath.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+
+    r_kexc = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, {"exclude_models": [succ]}, inventory=inv_filt, fetch=False, dry_run=True, now=t0,
+    )
+    assert r_kexc["unknown_models"] == [stable] and r_kexc["excluded_legacy_models"] == []
+    cpath.unlink(missing_ok=True)
+
+    # (c) 舊 autoscan/scan.json 殘留 unknown_to_routing 含遭拒後繼時，不得將 denied 型號復活列回 unknown_models
+    ascan_p = fake_state / "autoscan" / "scan.json"
+    ascan_p.parent.mkdir(parents=True, exist_ok=True)
+    ascan_p.write_text(json.dumps({"models": {"unknown_to_routing": [succ]}}), encoding="utf-8")
+    inv_den = {
+        "instances": {
+            "codex": {
+                "driver": "codex",
+                "primary_driver": True,
+                "models": [
+                    {"id": stable, "probe_status": "listed", "filter_status": "keep"},
+                    {"id": succ, "probe_status": "denied", "filter_status": "keep"},
+                ],
+            }
+        }
+    }
+    r_ascan = routing_compiler.recommend_routing(DATA_DIR, fake_state, pol, {}, inventory=inv_den, fetch=False, dry_run=True, now=t0)
+    assert r_ascan["unknown_models"] == [stable] and r_ascan["excluded_legacy_models"] == []

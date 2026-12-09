@@ -691,7 +691,7 @@ def check_brief_block_trial(name, tr, tasks):
     return errs
 
 
-def check(pol, mine=None):
+def check(pol, mine=None, *, t3=None):
     """兩層政策的跨欄位檢查，回傳問題清單。"""
     errors = []
     classes = pol.get("model_classes") or {}
@@ -962,7 +962,9 @@ def check(pol, mine=None):
                 not isinstance(raw_sp.get("owner"), str) or not raw_sp["owner"].strip()
             ):
                 errors.append(f"個人層 {where_prefix}.{inst_id}.owner 要是非空字串：{raw_sp.get('owner')!r}")
-            is_agy = raw_sp.get("driver") == "antigravity" or str(inst_id) == "antigravity"
+            t3_drv = (((t3 or {}).get(inst_id) or {}).get("driver") if isinstance(t3, dict) else None)
+            eff_drv = raw_sp.get("driver") or t3_drv or (inst_id if inst_id in accounts.PRIMARY_DRIVERS else None)
+            is_agy = eff_drv == "antigravity" or str(inst_id) == "antigravity"
             if is_agy and raw_sp.get("usage_scope") in ("auto_dispatch", "fallback_only"):
                 eff_own = raw_sp.get("owner") if "owner" in raw_sp else def_owner_val
                 if eff_own != "self":
@@ -981,8 +983,8 @@ def check(pol, mine=None):
                     for cls in c_val:
                         if not is_valid_model_class(pol, cls):
                             errors.append(f"個人層 {where_prefix}.{inst_id}：模型類別不存在：{cls}")
-                        elif raw_sp.get("driver") and cls in classes and classes[cls].get("driver") != raw_sp["driver"]:
-                            errors.append(f"個人層 {where_prefix}.{inst_id}：{cls} 要用 {classes[cls]['driver']} 的實例，這個是 {raw_sp['driver']}")
+                        elif eff_drv and cls in classes and classes[cls].get("driver") != eff_drv:
+                            errors.append(f"個人層 {where_prefix}.{inst_id}：{cls} 要用 {classes[cls]['driver']} 的實例，這個是 {eff_drv}")
 
         def_own_chk = mine.get("default_owner") if mine.get("default_owner") is not None else mine.get("owner")
         raw_insts_sec = mine.get("instances")
@@ -1150,16 +1152,16 @@ def is_auto_eligible_scope(scope) -> bool:
 
 
 def is_valid_model_class(pol, cls, *, driver=None) -> bool:
-    """判斷單一模型類別名稱是否合法（非空白字串、存在於 pol.model_classes 或為合法 auto:<slug>，且若已知類別則 driver 須相符）。"""
+    """判斷單一模型類別名稱是否合法（非空白字串、已登錄於有效 pol.model_classes，且若已知實例 driver 則須相符）。"""
     if not isinstance(cls, str) or not cls.strip() or cls != cls.strip():
         return False
     mc = ((pol or {}).get("model_classes") or {}) if isinstance(pol, dict) else {}
-    if cls in mc:
-        spec = mc.get(cls)
-        if not isinstance(spec, dict):
-            return False
-        return not (driver and spec.get("driver") and spec.get("driver") != driver)
-    return bool(is_auto_class_key(cls))
+    if cls not in mc:
+        return False
+    spec = mc.get(cls)
+    if not isinstance(spec, dict):
+        return False
+    return not (driver and spec.get("driver") and spec.get("driver") != driver)
 
 
 def validated_instance_classes(pol, raw_classes, *, driver=None) -> list[str]:
@@ -1214,8 +1216,11 @@ def opted_in(pol, mine, cls):
 
 def _native_opt_in_allowed(pol, mine, cls, ag_drv) -> bool:
     """確認選配類別（或其後繼）是否允許走同供應商 native：
-    除了 opted_in 為 True 外，若個人層未設全域 opt_in_classes 且 mine.instances 明列了預設主實例（如 claudeAgent），
-    該主實例本身必須為可自動派工且其有效 classes 包含該選配家族，避免副實例或手動實例擴散選配權限至 native。"""
+    1. opted_in(pol, mine, cls) 必須為 True；非選配類別或個人層已設全域 opt_in_classes 授權者直接允許；
+    2. 個人層未設全域 opt_in_classes 時：
+       - 若 mine.instances 明列預設主實例 ID（如 claudeAgent），以該主實例是否可自動派工且有效 classes 含該選配家族為準；
+       - 若均使用自訂實例 ID（無預設主實例鍵），則必須該供應商所有具非空有效 classes 之可自動派實例皆已授權該選配家族，
+         防止指定給單一副帳號之選配權限擴散至 native。"""
     if not opted_in(pol, mine, cls):
         return False
     cls_cfg = ((pol or {}).get("model_classes") or {}).get(cls) or {}
@@ -1235,6 +1240,15 @@ def _native_opt_in_allowed(pol, mine, cls, ag_drv) -> bool:
             validated_instance_classes(pol, primary_spec.get("classes"), driver=primary_spec.get("driver") or ag_drv)
         )
         return bool(valid_tags & primary_cls)
+    if ag_drv:
+        drv_auto_cls_sets = []
+        for sp in insts.values():
+            if not isinstance(sp, dict) or sp.get("driver") != ag_drv or not is_auto_eligible_scope(sp.get("usage_scope")):
+                continue
+            vc = set(validated_instance_classes(pol, sp.get("classes"), driver=ag_drv))
+            if vc:
+                drv_auto_cls_sets.append(vc)
+        return bool(drv_auto_cls_sets) and all(bool(valid_tags & vc) for vc in drv_auto_cls_sets)
     return True
 
 
@@ -3192,9 +3206,9 @@ def weekly_usage(state, threshold, now=None, which=None, instance=None, quotas=N
             import account_pool
             import accounts
             data, sdir, _, folder = context()
-            pol_doc = policy(data)
+            pol_doc = effective_policy(policy(data), state or sdir)
             mine = effective_personal(folder, state=state or sdir, data=data, pol=pol_doc)
-            rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data))
+            rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data), pol=pol_doc)
             quotas = account_pool.claude_quotas(state, rows, mine, threshold)
         return instance_usage(next((q for q in quotas if q.get("instance") == instance), None), threshold)
     now = now or time.time()
@@ -4170,6 +4184,9 @@ def effective_policy(pol, state=None):
                     "default_thinking": c.get("thinking") or "high",
                     "max_thinking": "xhigh",
                 }
+                req_opts = REQUIRED_CLASS_OPTIONS.get(c["driver"])
+                if req_opts:
+                    auto_entry["options"] = dict(req_opts)
                 opt_parent = opt_in_parent_class(pol, str(c["model"]))
                 if opt_parent:
                     auto_entry["opt_in"] = True
@@ -4977,13 +4994,26 @@ def main(argv=None):
         raw_personal = None
         personal_parse_errs.append(f"{Path(folder) / 'dispatch.md'}：解析失敗（{exc}）")
     if args.cmd == "check":
+        import accounts
+        is_live_mode = (
+            (isinstance(raw_personal, dict) and raw_personal.get("instances_source") == "t3_live")
+            or (raw_personal is None and not personal_parse_errs)
+        )
+        t3_chk = accounts.t3_instances() if is_live_mode else {}
+        known_drv_map = dict(t3_chk) if isinstance(t3_chk, dict) else {}
+        if isinstance(raw_personal, dict) and isinstance(raw_personal.get("instances"), dict):
+            for k_id, k_sp in raw_personal["instances"].items():
+                if isinstance(k_sp, dict) and k_sp.get("driver"):
+                    known_drv_map.setdefault(str(k_id), {"driver": k_sp["driver"]})
+        pol_for_chk = {**pol, "model_classes": dict(eff_pol.get("model_classes") or {})}
         errors = list(personal_parse_errs)
         if raw_personal is not None or not personal_parse_errs:
-            errors += check(pol, raw_personal)
+            errors += check(pol_for_chk, raw_personal, t3=known_drv_map)
         ov_only, ov_errs = load_overrides_with_errors(folder, state)
         errors += ov_errs
         if ov_only is not None:
-            errors += check(pol, ov_only)
+            base_errs = set(check(pol_for_chk))
+            errors += [e for e in check(pol_for_chk, ov_only, t3=known_drv_map) if e not in base_errs]
         print("\n".join(errors) if errors else f"分派政策沒有問題（profile：{name}）")
         return 1 if errors else 0
     mine = effective_personal(folder, state=state, data=data, pol=eff_pol, base_mine=raw_personal)
@@ -5166,8 +5196,8 @@ def main(argv=None):
         if args.all or args.refresh_agy:
             import account_pool
             import accounts
-            rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data))
-            view = account_pool.quota_view_data(state, pol, mine, rows)
+            rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data), pol=eff_pol)
+            view = account_pool.quota_view_data(state, eff_pol, mine, rows)
             print(json.dumps(view, ensure_ascii=False, indent=2) if args.json else account_pool.usage_view_text(view))
             return 0
         u = weekly_usage(state, pol["usage_signal"]["claude_weekly_threshold_pct"])

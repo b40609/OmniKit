@@ -2798,14 +2798,27 @@ def recommend_routing(
     caps = accounts.load_matrix(base)
     current_accepted = load_compiled_plan(base)
 
-    # 1. 整理已知模型（dispatch-policy.md 的 model_classes ＋ 已簽核 compiled-plan.json 內已納編的 auto:<slug>）
+    exc_norms: set[str] = {
+        accounts.norm(str(x))
+        for x in ((mine or {}).get("exclude_models") or [])
+        if isinstance(x, str) and x.strip()
+    }
+    inc_norms: set[str] = {
+        accounts.norm(str(x))
+        for x in ((mine or {}).get("include_models") or [])
+        if isinstance(x, str) and x.strip()
+    }
+    effective_excluded_norms: set[str] = exc_norms - inc_norms
+
+    # 1. 整理已知模型（dispatch-policy.md 的 model_classes ＋ 已簽核 compiled-plan.json 內未遭 exclude_models 排除的 auto:<slug>）
     known_norms: set[str] = set()
     known_canonicals: set[str] = set()
     for cfg in ((pol.get("model_classes") or {}).values()):
         if isinstance(cfg, dict) and cfg.get("model"):
             nm = accounts.norm(str(cfg["model"]))
-            known_norms.add(nm)
-            known_canonicals.add(canonical_model(nm, priors))
+            if nm not in effective_excluded_norms:
+                known_norms.add(nm)
+                known_canonicals.add(canonical_model(nm, priors))
     if isinstance(current_accepted, dict):
         for sec in ("routes_by_level", "reviews_by_level"):
             for items in ((current_accepted.get(sec) or {}).values()):
@@ -2813,8 +2826,9 @@ def recommend_routing(
                     cname = str((it or {}).get("class") or "")
                     if cname.startswith("auto:"):
                         nm = accounts.norm(cname.removeprefix("auto:"))
-                        known_norms.add(nm)
-                        known_canonicals.add(canonical_model(nm, priors))
+                        if nm not in effective_excluded_norms:
+                            known_norms.add(nm)
+                            known_canonicals.add(canonical_model(nm, priors))
     retired_prior_models: set[str] = {
         accounts.norm(str(pk))
         for pk, pv in ((priors.get("models") or {}).items())
@@ -2824,18 +2838,13 @@ def recommend_routing(
         and canonical_model(str(pk), priors) not in known_canonicals
     }
 
-    # 2. 環境模型探索＋串接 autoscan unknown_to_routing（R1 B2：排除舊代型號，並套用 opt_in 家族繼承）
+    # 2. 環境模型探索＋串接 autoscan unknown_to_routing（R1 B2 + R3 B3：僅可用非 filtered/denied/excluded 型號可作後繼替代參照）
     inv = copy.deepcopy(inventory) if isinstance(inventory, dict) else accounts.discover_env_models(
         home=home, state=base, data=data_dir, mine=mine, pol=pol,
         environ=environ, now=now_dt, include_agy_cli=include_agy_cli, agy_runner=agy_runner,
     )
-    exc_norms: set[str] = {
-        accounts.norm(str(x))
-        for x in ((mine or {}).get("exclude_models") or [])
-        if isinstance(x, str) and x.strip()
-    }
     usable_inv_norms: set[str] = set()
-    denied_inv_norms: set[str] = set()
+    blocked_inv_norms: set[str] = set()
     for irec in ((inv.get("instances") or {}).values()):
         if not isinstance(irec, dict) or not irec.get("primary_driver", True):
             continue
@@ -2845,15 +2854,40 @@ def recommend_routing(
             if not isinstance(m, dict):
                 continue
             mid_s = accounts.norm(str(m.get("id") or ""))
-            if not mid_s or mid_s in exc_norms:
+            if not mid_s:
                 continue
-            if m.get("probe_status") == "denied":
-                denied_inv_norms.add(mid_s)
+            if mid_s in effective_excluded_norms or m.get("probe_status") == "denied" or m.get("filter_status") == "filtered":
+                blocked_inv_norms.add(mid_s)
+                continue
+            if accounts.is_unopted_opt_in_model(pol, mine, mid_s)[0]:
+                blocked_inv_norms.add(mid_s)
                 continue
             usable_inv_norms.add(mid_s)
+
+    cap_denied_norms: set[str] = set()
+    cap_ok_norms: set[str] = set()
+    for crec in ((caps or {}).values()):
+        if not isinstance(crec, dict):
+            continue
+        for mid_k, cinfo in ((crec.get("models") or {}).items()):
+            if not isinstance(cinfo, dict):
+                continue
+            cm = accounts.norm(str(mid_k or ""))
+            if not cm:
+                continue
+            if cinfo.get("ok") is True or cinfo.get("status") in ("verified", "listed"):
+                cap_ok_norms.add(cm)
+            elif cinfo.get("status") == "denied":
+                cap_denied_norms.add(cm)
+
+    unavailable_norms: set[str] = (
+        effective_excluded_norms
+        | (blocked_inv_norms - usable_inv_norms)
+        | (cap_denied_norms - cap_ok_norms - usable_inv_norms)
+    )
     all_seen_norms: set[str] = set(known_norms) | usable_inv_norms
     for asc_m in _load_autoscan_unknowns(base):
-        if asc_m and asc_m not in exc_norms and (asc_m in usable_inv_norms or asc_m not in denied_inv_norms):
+        if asc_m and asc_m not in unavailable_norms and not accounts.is_unopted_opt_in_model(pol, mine, asc_m)[0]:
             all_seen_norms.add(asc_m)
 
     excluded_legacy_map: dict[str, list[str]] = {}
@@ -2887,7 +2921,9 @@ def recommend_routing(
             if m.get("probe_status") == "denied":
                 continue
             mid = accounts.norm(str(m.get("id") or ""))
-            if not mid or mid in known_norms or canonical_model(mid, priors) in known_canonicals:
+            if not mid or mid in effective_excluded_norms or mid in known_norms or canonical_model(mid, priors) in known_canonicals:
+                if mid in effective_excluded_norms:
+                    m["filter_status"] = "filtered"
                 continue
             excl_kind = _classify_special_exclusion(mid)
             if excl_kind is not None:
@@ -2904,7 +2940,12 @@ def recommend_routing(
             rec_u["instances"].add(str(iid))
 
     for asc_mid in _load_autoscan_unknowns(base):
-        if asc_mid in unknown_by_model or asc_mid in known_norms or canonical_model(asc_mid, priors) in known_canonicals:
+        if (
+            asc_mid in unavailable_norms
+            or asc_mid in unknown_by_model
+            or asc_mid in known_norms
+            or canonical_model(asc_mid, priors) in known_canonicals
+        ):
             continue
         if _classify_special_exclusion(asc_mid) is not None:
             continue

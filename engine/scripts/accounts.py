@@ -826,7 +826,7 @@ def can_auto(row, what="auto_dispatch", now=None):
     profile 寫了 access_ends、而且已經過了或格式不合法，或 usage_scope 不在合法列舉內，一律 fail-closed 拒用。"""
     if row["usage_scope"] == "manual_only":
         return False, "只給手動（manual_only）"
-    if row["usage_scope"] not in SCOPES:
+    if not isinstance(row["usage_scope"], str) or row["usage_scope"] not in SCOPES:
         return False, f"usage_scope 不合法（{row['usage_scope']!r}）；須為 {list(SCOPES)} 之一"
     raw_end = row.get("access_ends")
     end = access_end(row)
@@ -872,7 +872,7 @@ def norm(model):
     return LEVEL_SUFFIX.sub("", (model or "").lower())
 
 
-_DATE_TAIL_RE = re.compile(r"-\d{8}$")
+_DATE_TAIL_RE = re.compile(r"-(?:\d{8}|(?:19|20)\d{2}-\d{2}-\d{2})$")
 _LINE_THEN_VER_RE = re.compile(r"^([a-z]+-[a-z][a-z0-9]*)-(\d+(?:[.-]\d+)*)$")
 _VER_THEN_LINE_RE = re.compile(r"^([a-z]+)-(\d+(?:[.-]\d+)*)-([a-z][a-z0-9-]*)$")
 _PREFIX_ONLY_VER_RE = re.compile(r"^([a-z]+)-(\d+(?:[.-]\d+)*)$")
@@ -1315,11 +1315,11 @@ def unverified_probe_hint(state, data, home=None, mine=None, *, now=None, enviro
     t3_base = homes.t3_base_dir(home_p, env)
     t3_raw = t3_instances(t3_base / "userdata") if t3 is None else t3
     terms = load_terms(data)
-    pol = dispatch.policy(data)
+    pol = dispatch.effective_policy(dispatch.policy(data), state)
     rates = rates_index(t3_base / "userdata")
     inv = discover_env_models(home=home_p, state=state, data=data, t3=t3_raw, mine=mine, pol=pol, rates=rates,
                               environ=env, now=now)
-    rows = registry(t3_raw, mine, terms, now=now)
+    rows = registry(t3_raw, mine, terms, now=now, pol=pol)
     plan = probe_plan(_inventory_to_catalog(inv), rows, mine, rates, pol=pol, state=state, auto_only=True, now=now)
     pending_cells = sum(len(p["steps"]) for p in plan)
     reprobe_cnt = sum(len(p.get("reprobe_candidates") or []) for p in plan)
@@ -1356,7 +1356,7 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
     t3_map = t3_instances() if t3 is None else t3
     t3_def_sel = t3_default_selection() if t3 is None else None
     t3_def_id = (t3_def_sel["explicit_id"] or t3_def_sel["provider"]) if t3_def_sel else None
-    rows = registry(t3_map, mine, load_terms(data))
+    rows = registry(t3_map, mine, load_terms(data), pol=pol)
     reg = by_id(rows)
     rates = rates_index() if rates is None else rates
     avail = instance_models(state)
@@ -1524,7 +1524,7 @@ def main(argv=None):
     if args.selftest:
         return selftest()
     data, state, _name, folder = dispatch.context()
-    pol = dispatch.policy(data)
+    pol = dispatch.effective_policy(dispatch.policy(data), state)
     mine = dispatch.effective_personal(folder, state=state, data=data, pol=pol)
     terms = load_terms(data)
     if args.cmd == "check":
@@ -1534,7 +1534,7 @@ def main(argv=None):
     if args.cmd == "probe-record":
         results = json.loads(Path(args.file).read_text(encoding="utf-8"))
         t3_now = t3_instances()
-        pol_now = dispatch.policy(data)
+        pol_now = dispatch.effective_policy(dispatch.policy(data), state)
         inv_now = discover_env_models(state=state, data=data, t3=t3_now, mine=mine, pol=pol_now, rates=rates_index())
         if inv_now.get("instances"):
             save_inventory(state, inv_now)
@@ -1542,7 +1542,7 @@ def main(argv=None):
         print(f"已寫進 {matrix_path(state)}：{len(results)} 筆，{len(m)} 個實例")
         return 0
     t3 = t3_instances()
-    rows = registry(t3, mine, terms)
+    rows = registry(t3, mine, terms, pol=pol)
     rates = rates_index()
     roles = role_models(pol)
     if args.cmd == "scan":
