@@ -65,7 +65,7 @@ OmniKit 規則版本與 profile 是什麼？
 | `omnikit-capabilities` skill | agent 要說「做不到」「沒有工具」「請你手動做」之前，先清點這台能用的 CLI（標出 Git Bash 找不到、只有 PowerShell 找得到的，例如只有 `t3.cmd` 的 T3）、各 agent 登記的 MCP server、本機 MCP 端點（開著沒、要不要登入、哪個 agent 還沒接），列出最省事的做法，再對照 `--help` 與最新官方文件。只看檔案、PATH 與本機連線，不印金鑰。安全底線的「說做不到之前」要求先照這個 skill 查完 | 三邊要說做不到、或使用者問「你能不能…」「有沒有辦法派給…」時觸發；要手動叫，Claude Code 輸入 `/omnikit-capabilities`，Codex 輸入 `$omnikit-capabilities`。也能直接跑 `uv run engine/scripts/capabilities.py` |
 | `omnikit-eval` skill | 貼 GitHub 連結說「幫我評估」，agent 會查 GitHub 現況、對照槽位情境，寫成 `data/tools/` 裡的工具卡；「每週彙整」供維護名冊時整理評估漏斗用 | 三邊說「幫我評估」都會觸發；要手動叫，Claude Code 輸入 `/omnikit-eval` 或 `/ok 評估`，Codex 輸入 `$omnikit-eval` 或 `$ok 評估`。三邊皆透過無複製參照指向 `~/.omnikit/current/engine/skills`（開發模式 `-Dev` commit 時由 git hook 自動更新，標準安裝重跑 `install.ps1`） |
 | `chrome_devtools` MCP | agent 能自己開瀏覽器：開網頁、截圖、看 console 與網路請求。每次用暫時的瀏覽器設定檔，碰不到你的登入狀態 | Claude Code 由薄 plugin 掛載並可加進免問清單，Codex 可設自動核准（統一由本人同意或控制面板開關決定），Antigravity 由薄 plugin 掛載並照它自己的權限設定 |
-| 護欄與提醒 hooks | 包含確定性護欄（`harness_hooks.py`，擋常見繞過捷徑與敏感檔讀取，不是沙箱）、開新對話提醒（`session_nudge.py`，含每日最多一則用法小提示）、說做不到查證（`claim_check.py`，未附查證擋回一次；設 `OMNIKIT_CLAIM_CHECK=off` 可暫關）、完工宣稱檢查（`done_check.py`，【完成待收尾】或寫 `.done` 時檢查完工回執、證據檔與 git 是否已 push；預設只記錄到 `tripwire-hits.jsonl`，設 `OMNIKIT_DONE_CHECK=block` 才擋、`off` 關掉）、設定目錄檢查（`home_watch.py`）與 T3 MCP 斷線防護（`t3_watch.py`） | Claude Code 透過本地薄 plugin `omnikit@omnikit-local` 掛載（所有 Claude 設定目錄皆接）；Codex 只接開新對話提醒、說做不到查證、完工宣稱檢查與 T3 MCP 斷線防護，寫進 `config.toml`（需在 `/hooks` 信任才會跑），確定性護欄目前沒有接 Codex；Antigravity 於薄 plugin `config/plugins/omnikit/hooks.json` 掛載確定性護欄與完工宣稱檢查 |
+| 護欄與提醒 hooks | 包含確定性護欄（`harness_hooks.py`，兩級：讀金鑰檔、繞過 git hook、測試假綠燈直接擋；安全底線「先確認才做」的 9 類破壞性指令（刪檔、清空目錄、`git reset --hard`、`git push -f`、`git clean -f`、資料庫 DROP／TRUNCATE／改 schema、強制刪分支）在 Claude Code 跳原生確認框、在 Codex 與 Antigravity 擋下要求先問，使用者同意後指令尾端加 `# omnikit:user-confirmed` 重送；node_modules、__pycache__ 這類快取與暫存目錄的清理不擋（`dist`、`build` 可能放手寫腳本，照樣要點頭）；設 `OMNIKIT_DESTRUCTIVE_GUARD=off` 可只關第二級。hook 是煞車，不是沙箱）、開新對話提醒（`session_nudge.py`，含每日最多一則用法小提示）、說做不到查證（`claim_check.py`，未附查證擋回一次；設 `OMNIKIT_CLAIM_CHECK=off` 可暫關）、完工宣稱檢查（`done_check.py`，【完成待收尾】或寫 `.done` 時檢查完工回執、證據檔與 git 是否已 push；預設只記錄到 `tripwire-hits.jsonl`，設 `OMNIKIT_DONE_CHECK=block` 才擋、`off` 關掉）、設定目錄檢查（`home_watch.py`）與 T3 MCP 斷線防護（`t3_watch.py`） | Claude Code 透過本地薄 plugin `omnikit@omnikit-local` 掛載（所有 Claude 設定目錄皆接）；Codex 接開新對話提醒、說做不到查證、完工宣稱檢查、T3 MCP 斷線防護、防壓縮失真錨點與確定性護欄（PreToolUse，matcher 只收 `Bash` 與 `apply_patch`），寫進 `config.toml`（需在 `/hooks` 信任才會跑）；Antigravity 於薄 plugin `config/plugins/omnikit/hooks.json` 掛載確定性護欄與完工宣稱檢查 |
 | git hooks（僅開發模式 `-Dev`） | 只作用在 OmniKit repo：commit 前掃金鑰、驗證名冊；commit 或 pull 動到規則、profile、MCP、權限時自動同步。標準安裝不設 | 跟 agent 無關 |
 
 ## 建立自己的 profile
@@ -149,7 +149,9 @@ uv run engine/scripts/profiles.py --migrate       # 舊版存在 repo 裡的 pro
 |---|---|---|
 | 0 | 免費 | GitHub 現況、名冊比對、硬性門檻、安全掃描 |
 | 1 | 便宜 | 讀 README，對照槽位情境寫卡片，狀態是「待評估」 |
-| 2 | 實測 | 拿槽位情境實際跑一遍並評分，點名才跑；紀錄放在 `data/evals/` |
+| 2 | 實測 | 拿槽位情境實際跑一遍並評分，點名才跑；結論報告放在 `data/evals/` |
+
+公開名冊只收實測定案的卡：狀態是「待評估」的草稿、評估漏斗與評測的執行產物放維護者的私有實驗庫 omnikit-lab（設 `OMNIKIT_LAB` 讓評估腳本讀寫它；沒設也能用，只看公開名冊）。
 
 ### 診斷、小提示與已停用項目
 

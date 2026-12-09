@@ -121,7 +121,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
 
 ### 實測工具名冊與自動瘦身
 
-160 多張工具卡分在 26 個槽位，附信任徽章與選用理由，線上可看[槽位看板](https://b40609.github.io/OmniKit/)。常駐規則有位元組預算棘輪，超過即擋 CI，確保開場 Context 永遠精實。
+只收實測定案的工具卡（目前 36 張，分在 26 個槽位；沒定案的草稿與歷史評測產物放私有實驗庫），附信任徽章與選用理由，線上可看[槽位看板](https://b40609.github.io/OmniKit/)。常駐規則有位元組預算棘輪，超過即擋 CI，確保開場 Context 永遠精實。
 
 </td>
 </tr>

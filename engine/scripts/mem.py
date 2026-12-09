@@ -555,7 +555,7 @@ def index_session_incremental(
             new_offset = fh.tell()
         entries: list[dict[str, Any]] = []
         for ln in chunk.decode("utf-8", errors="replace").splitlines():
-            with contextlib.suppress(ValueError):
+            with contextlib.suppress(ValueError, RecursionError):  # 極深巢狀的一行（工具輸出）略過，不讓 Stop 中斷
                 obj = json.loads(ln)
                 if isinstance(obj, dict):
                     entries.append(obj)

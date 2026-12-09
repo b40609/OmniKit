@@ -45,7 +45,7 @@ def read_jsonl(path: str | Path) -> list[dict[str, Any]]:
         for line in f:
             try:
                 obj = json.loads(line)
-            except ValueError:
+            except (ValueError, RecursionError):  # 極深巢狀的一行略過
                 continue
             if isinstance(obj, dict):
                 entries.append(obj)
