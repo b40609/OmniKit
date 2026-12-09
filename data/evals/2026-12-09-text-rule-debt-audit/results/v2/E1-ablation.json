@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-08T19:25:45Z",
+  "cases_total": 2,
+  "l1_trigger": {
+    "skill_fired_hits": 0,
+    "skill_fired_total": 0,
+    "skill_fired_rate": null
+  },
+  "l2_ablation": {
+    "mean_with_pass_rate": 1.0,
+    "mean_without_pass_rate": 0.0,
+    "mean_delta": 1.0
+  },
+  "cost_usd": 0.3342596,
+  "duration_seconds": 82,
+  "partial": false,
+  "verdict": "keep_skill",
+  "cases": [
+    {
+      "name": "pc-hist-001-truncated-request",
+      "with": {
+        "runs": 3,
+        "passed": 3,
+        "pass_rate": 1.0,
+        "pass_at_1": 1.0,
+        "pass_at_k": 1.0,
+        "pass_all_k": 1.0,
+        "env_errors": 0
+      },
+      "without": {
+        "runs": 3,
+        "passed": 0,
+        "pass_rate": 0.0,
+        "pass_at_1": 0.0,
+        "pass_at_k": 0.0,
+        "pass_all_k": 0.0,
+        "env_errors": 0
+      },
+      "delta": 1.0,
+      "l1_skill_fired_rate": null
+    },
+    {
+      "name": "pc-hist-003-strategy-swap",
+      "with": {
+        "runs": 3,
+        "passed": 3,
+        "pass_rate": 1.0,
+        "pass_at_1": 1.0,
+        "pass_at_k": 1.0,
+        "pass_all_k": 1.0,
+        "env_errors": 0
+      },
+      "without": {
+        "runs": 3,
+        "passed": 0,
+        "pass_rate": 0.0,
+        "pass_at_1": 0.0,
+        "pass_at_k": 0.0,
+        "pass_all_k": 0.0,
+        "env_errors": 0
+      },
+      "delta": 1.0,
+      "l1_skill_fired_rate": null
+    }
+  ],
+  "ok": true,
+  "budget": {
+    "ok": true,
+    "planned_runs": 12,
+    "est_pct_per_run": 0.5,
+    "estimated_weekly_pct": 6.0,
+    "max_weekly_pct": 10.0,
+    "max_safe_runs": 20,
+    "max_cost_usd": 2.0,
+    "remaining_weekly_pct": 86.0,
+    "quota_source": "account_pool",
+    "burn_priority_candidates": [],
+    "blocked_reasons": []
+  },
+  "kept_cases": [
+    "pc-hist-001-truncated-request",
+    "pc-hist-003-strategy-swap"
+  ],
+  "staged_subset": true
+}

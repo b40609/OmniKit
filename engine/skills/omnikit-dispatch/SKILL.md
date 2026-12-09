@@ -17,12 +17,11 @@ description: 派子任務、子代理或開子對話時，照 OmniKit 分派政�
 uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別或家族>] [--work <工作包>] [--project <專案>] [--desc "<任務說明>"] [--track]
 ```
 
-每次要派都先跑它，不要每次讀整張 `show`（約 14 KB）。它套上你的實例與即時額度，只印這個任務的**主路由**（類別、模型代號、思考參數與值、推薦實例、建議管道）、最多 1 個備援、一行預填好的 `log` 樣板，輸出不超過 1,500 bytes，預設不寫任何檔。
+每次要派都先跑它，不要每次讀整張 `show`。它套上你的實例與即時額度，只印這個任務的主路由、最多 1 個備援與一行 `log` 樣板。
 
 - `--task`：docs、readonly、ui-small、code-small（中）；synthesis、major-change、accounting、risk、orders、design-decision（高）；hard-bug、acceptance-loop（更高）；verify；architecture。
 - `--author-class <被審物的作者類別>`：也收家族名 `claude`、`gemini`、`gpt`，加印異家審查選項與阻斷級審查模板（只列阻擋合併的真實缺陷，必附 `file:line`、原因與重現證明）。**跨家審查必帶 `--work <ID>`，同一 `work_id` 硬上限 3 輪**（第 4 輪硬攔截停機交使用者拍板；細節見 `references/log.md`）。無可用異家審查者就不自動跨家審，也不自己審自己；手動帳號先問使用者；單一家族印「同家降級」時回報寫明非跨家。
-- `--desc "<一句任務說明>"`：含「重構／重寫／refactor／rewrite」時加印 fix commit 檢核表提示；高級別設計與難題會自動附外部證偽判準段，一律原樣寫進任務說明。
-- `--track`：記 pending 並印 `brief_id`，收尾用 `log --from-brief` 帶入欄位與耗時；搭配 `--author-class` 時追蹤審查路由（無審查者則報錯）。
+- `--desc "<一句任務說明>"`：它加印的檢核表與外部證偽判準段，一律原樣寫進任務說明。
 - 照主路由派；印了「條件」先確認成立，不成立或派不出去才用備援。brief 沒列的模型不要自己派（Fable 5.2 要個人層宣告才出現）。
 - 任務說明必寫級別與思考程度（Claude `effort`、Gemini `thought_level`、GPT `reasoningEffort` 並帶 `serviceTier: default`），不靠預設值；`max`／`ultra` 僅使用者指定時用。
 - 降檔閘與深化試行（個人層啟用才有）：照 brief 印的臂派，同工作包帶同一個 `--work`（跨 repo 加 `--project`），log 照樣板帶 `--effort-trial`、`--trial`、`--review-findings`。不要自己改設定。
@@ -33,9 +32,8 @@ uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別�
 
 - 管道照 brief 順序挑第一個成立的：`native`；`delegate_task`（T3 內）、`t3_thread_launch`（T3 外接 MCP）、`t3_cli`（無 MCP）。`agy_cli` 僅使用者偏好 headless 或 T3 未開時用，回報須寫明「這次走無頭模式，T3 看不到」。
 - 不在 T3 裡也能開 T3 對話、指定實例與模型，**不要回答「這裡沒有 T3 工具，沒辦法派」**。
-- 派 Antigravity 時一律用預設通用 Agent（**禁傳自訂 `--agent`**：官方加價已撤回但防濫用機制未定），原樣寫入 brief 四條收尾規定，驗收看 `.done` 標記不空等 15 分鐘。
+- 派 Antigravity 一律用預設通用 Agent（**禁傳自訂 `--agent`**），原樣寫入 brief 印的四條收尾規定，驗收看 `.done` 標記，不空等 15 分鐘。
 - 第一次接 T3 MCP、`t3 thread` CLI 的寫法、agy 無頭模式、回合卡住怎麼收：讀 `references/channels.md`。
-- 結果一律由主控驗收（讀它改的檔、跑測試），不只看回覆。
 
 ## 收完結果、settle 之前：記一行
 
@@ -45,7 +43,6 @@ uv run scripts/run.py log --task <類型> --class <類別> --thinking <程度> -
 ```
 
 - 一次委派一行。重跑與升級記在同一行：`--retries N`、`--escalations N --final-class <最後過關的類別>`；`--class` 寫一開始派的類別。
-- `--from-brief`：沒顯式給的 `--task`、`--class`、`--thinking`、`--channel`、`--instance` 與 `role` 由 pending 帶入，耗時自動算，寫入後 pending 檔自動刪除；顯式改用 `--channel native` 或切換不同供應商 `--class` 時不殘留舊實例。
 - 審查者（`verify`）抓到被審物的真問題：記 `--verdict pass --subject-pass no`，不要記 fail。
 - 模型自己出錯：`--model-ok no --defect <缺陷類別>`。撞額度、逾時這類環境問題：`--error <種類>` 或 `--error-text <原文>`，不算模型缺陷。調研到組數預算交卷：`--verdict pass --scope-capped`（缺口寫在答案卡）；其他任務跑滿呼叫端給的上限、交付不完整：`--verdict partial --scope-capped`。交付還沒驗：`--unverified`。
 - 評測或探測加 `--origin eval|probe`。`--note` 只寫一句話，不寫專案細節、金鑰或 token；不確定先加 `--dry-run` 預覽。

@@ -13,6 +13,7 @@
    - 掃描活躍文件、SKILL.md、PowerShell/Shell 腳本與 GitHub Actions 引用的腳本與技能路徑是否真實存在。
 2. 反假綠燈作弊（Anti-Fake-Green）：
    - 掃描 git diff 新增行是否偷加 .skip / xit / @pytest.mark.skip / @unittest.skip 或 CI `|| true` 繞過失敗。
+   - 常駐共用規則（baseline.md、dispatch.md）內文改了，baseline.md 的「規則版本：」要跟著換（--staged 不檢查）。
    - 淨刪測試警告（只警告、不擋：不影響 ok 與 exit code，沒有 strict 模式）：同一檔案 diff 裡刪掉的測試定義與斷言
      （Python `def test_`、`assert`；JS／TS `it(`、`test(`、`expect(`）多於新增的就列出檔名與淨減數；
      掃描範圍內的 commit 訊息有 `tests-removed: <理由>`，或環境變數 OMNIKIT_TESTS_REMOVED=<理由> 就放行。
@@ -37,6 +38,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +72,13 @@ PY_EXTS = (".py",)
 JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
 TESTS_REMOVED_RE = re.compile(r"(?im)^[ \t]*tests-removed[ \t]*:[ \t]*([^\s\r\n](?:[^\r\n]*[^\s\r\n])?)[ \t]*\r?$")
 TESTS_REMOVED_ENV = "OMNIKIT_TESTS_REMOVED"
+# 常駐共用規則（與 profiles.py 的 SHARED_RULES 同一組，測試會比對）：內文改了，baseline.md 的「規則版本：」就要跟著換，
+# 交接檔與 accounts.py 探針靠這一行判斷 agent 載入的是不是同一版規則
+RESIDENT_RULE_FILES = ("data/rules/baseline.md", "data/rules/dispatch.md")
+RULE_VERSION_FILE = "data/rules/baseline.md"
+RULE_VERSION_LINE_RE = re.compile(r"^\s*規則版本：")
+# 版本值要非空、不含空白；跟 dispatch.py 的 VERSION（規則版本：\s*(\S+)）同一套
+RULE_VERSION_VALUE_RE = re.compile(r"^\s*規則版本：\s*(\S+)\s*$")
 
 OMNIKIT_PATH_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_./\\-])((?:engine/(?:scripts|skills|schema|cockpit)|scripts|\.githooks)/[A-Za-z0-9_./-]+)"
@@ -80,6 +89,8 @@ DOC_SYMBOL_REF_RE = re.compile(
     r"(?<![A-Za-z0-9_./\\-])((?:engine/(?:scripts|cockpit)|scripts)/[A-Za-z0-9_./-]+\.py)::([A-Za-z_][A-Za-z0-9_.]*)"
 )
 HISTORICAL_DOC_DIRS = {"proposals", "evals", "reports", "reviews", "v2"}
+# 假綠燈 diff 掃描不看的純文字檔：文件與表格只會「引用」skip 字樣（例如規則稽核表抄錄條文原文），不會被執行
+QUOTE_ONLY_EXTS = (".md", ".tsv", ".csv")
 SELF_EXEMPT_FILES = {
     "engine/scripts/wiring_audit.py",
     "engine/scripts/done_check.py",
@@ -1291,6 +1302,186 @@ def scan_test_tampering_ast(
     return findings_all
 
 
+_HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@")
+
+
+def _rule_version_key(value: str) -> tuple[Any, ...]:
+    """版本號照數字段比大小（2026-12-09-10 比 2026-12-09-9 新）；沒有數字就整串比。"""
+    nums = tuple(int(n) for n in re.findall(r"\d+", value))
+    return (1, nums, value) if nums else (0, (), value)
+
+
+def _iter_diff_changes(diff_text: str) -> Iterator[tuple[str, bool, str, str]]:
+    """逐行走 unified diff，產出 (檔名, 是不是新檔, '+' 或 '-', 內容)。
+    hunk 內的行照 @@ 標頭的行數一律當內容：刪掉一行 `-- ...` 產生的 `--- ...` 不會被誤認成檔頭。"""
+    old_file = cur_file = ""
+    old_left = new_left = 0
+    for raw in diff_text.splitlines():
+        tag = raw[:1]
+        if (old_left > 0 or new_left > 0) and tag in ("-", "+", " ", "\\", ""):
+            if tag == "-":
+                old_left -= 1
+                yield cur_file, not old_file, "-", raw[1:]
+            elif tag == "+":
+                new_left -= 1
+                yield cur_file, not old_file, "+", raw[1:]
+            elif tag != "\\":
+                old_left -= 1
+                new_left -= 1
+            continue
+        old_left = new_left = 0
+        m = _HUNK_HEADER_RE.match(raw)
+        if m:
+            old_left = int(m.group(1)) if m.group(1) is not None else 1
+            new_left = int(m.group(2)) if m.group(2) is not None else 1
+        elif raw.startswith("diff --git "):
+            old_file = cur_file = ""
+        elif raw.startswith("--- "):
+            old_file = raw[6:].strip() if raw.startswith("--- a/") else ""
+        elif raw.startswith("+++ "):
+            cur_file = raw[6:].strip() if raw.startswith("+++ b/") else old_file
+
+
+def _rule_body(path: str, text: str | None) -> list[str] | None:
+    """比內文用：去掉空行、行尾空白，baseline.md 再去掉「規則版本：」那一行。"""
+    if text is None:
+        return None
+    return [
+        ln.rstrip() for ln in text.splitlines()
+        if ln.strip() and not (path == RULE_VERSION_FILE and RULE_VERSION_LINE_RE.match(ln))
+    ]
+
+
+def _rule_version_problems(
+    changed: set[str], old_values: list[str], new_values: list[str], bad_lines: list[str], *, line_count_off: bool,
+) -> list[dict[str, Any]]:
+    problems: list[dict[str, Any]] = []
+    if bad_lines or line_count_off:
+        what = f"格式不對（{'、'.join(repr(b.strip()) for b in bad_lines)}）" if bad_lines else "被刪掉或變成不只一行"
+        problems.append({
+            "kind": "rule_version_invalid",
+            "file": RULE_VERSION_FILE,
+            "detail": f"{RULE_VERSION_FILE} 的「規則版本：」{what}；要剛好一行「規則版本：<非空版本號>」，"
+                      "dispatch.py、交接檔與 accounts.py 探針靠它判斷規則版本",
+        })
+    base = max((_rule_version_key(v) for v in old_values), default=None)
+    if base is not None and new_values and any(_rule_version_key(v) < base for v in new_values):
+        problems.append({
+            "kind": "rule_version_invalid",
+            "file": RULE_VERSION_FILE,
+            "detail": f"{RULE_VERSION_FILE} 的「規則版本：」倒退了（{old_values[-1]} → {new_values[-1]}）",
+        })
+    if changed:
+        bumped = (
+            bool(new_values) and not bad_lines and not line_count_off
+            and (base is None or all(_rule_version_key(v) > base for v in new_values))
+        )
+        if not bumped:
+            was = f"（{old_values[-1] if old_values else '?'} → {new_values[-1] if new_values else '?'}）"
+            problems.append({
+                "kind": "rule_version_not_bumped",
+                "file": RULE_VERSION_FILE,
+                "detail": f"常駐規則內文有改（{'、'.join(sorted(changed))}），但 {RULE_VERSION_FILE} 的「規則版本：」沒有遞增{was}",
+            })
+    return problems
+
+
+def _rule_version_problems_from_diff(diff_text: str) -> list[dict[str, Any]]:
+    changed: set[str] = set()
+    old_values: list[str] = []
+    new_values: list[str] = []
+    bad_lines: list[str] = []
+    old_count = new_count = 0
+    version_file_is_new = False
+    for path, is_new, sign, body in _iter_diff_changes(diff_text):
+        if path not in RESIDENT_RULE_FILES:
+            continue
+        if path == RULE_VERSION_FILE and RULE_VERSION_LINE_RE.match(body):
+            m = RULE_VERSION_VALUE_RE.match(body)
+            if sign == "-":
+                old_count += 1
+                if m:
+                    old_values.append(m.group(1))
+            else:
+                new_count += 1
+                version_file_is_new = version_file_is_new or is_new
+                if m:
+                    new_values.append(m.group(1))
+                else:
+                    bad_lines.append(body)
+            continue
+        if body.strip():
+            changed.add(path)
+    # 只看得到 diff 時，判斷「換了版本」要看到舊的那一行被換掉（新檔除外），不然多加一行同版號也會被當成遞增
+    line_count_off = new_count != (1 if version_file_is_new else old_count)
+    if not old_count and not version_file_is_new:
+        new_values = []
+    return _rule_version_problems(changed, old_values, new_values, bad_lines, line_count_off=line_count_off)
+
+
+def _rule_version_base(project_dir: Path, base_ref: str | None) -> str | None:
+    """要拿來比的基準 commit：指定的基準或 CI 的 GITHUB_BASE_REF 取 merge-base；
+    都沒有時，工作區有改常駐規則就比 HEAD，沒改（剛 commit 完、CI push）就比 HEAD~1。"""
+    resolved = base_ref
+    if not resolved:
+        gh_base = os.environ.get("GITHUB_BASE_REF", "").strip()
+        if gh_base:
+            rc_b, _ = _run_git(project_dir, ["rev-parse", "--verify", "-q", f"origin/{gh_base}"])
+            if rc_b == 0:
+                resolved = f"origin/{gh_base}"
+    if resolved:
+        rc, out = _run_git(project_dir, ["merge-base", resolved, "HEAD"])
+        if rc == 0 and out.strip():
+            return out.strip()
+    rc, out = _run_git(project_dir, ["diff", "HEAD", "--name-only", "--", *RESIDENT_RULE_FILES])
+    if rc != 0:
+        return None
+    if out.strip():
+        return "HEAD"
+    rc, out = _run_git(project_dir, ["rev-parse", "--verify", "-q", "HEAD~1"])
+    return out.strip() if rc == 0 and out.strip() else None
+
+
+def scan_rule_version_bump(
+    project_dir: Path,
+    *,
+    diff_text: str | None = None,
+    staged_only: bool = False,
+    base_ref: str | None = None,
+) -> list[dict[str, Any]]:
+    """常駐共用規則改了內文，baseline.md 的「規則版本：」就要換成更大的非空版本號，不然回一項問題；
+    版本行被清空、刪掉或變成好幾行也回一項。
+
+    沒給 diff_text 時直接拿基準 commit 的檔案內容和工作樹比（不拼 diff）：先升版再在工作區改回舊版號、
+    同版號加空白或搬位置，比出來版本都沒變。只看整段變更，不看 --staged：
+    同一個 PR 分幾個 commit 改規則時，版本換一次就夠，不逼每個 commit 都換。"""
+    if staged_only:
+        return []
+    if diff_text is not None:
+        return _rule_version_problems_from_diff(diff_text)
+    base = _rule_version_base(project_dir, base_ref)
+    if not base:
+        return []
+    old_text: dict[str, str | None] = {}
+    new_text: dict[str, str | None] = {}
+    for rel in RESIDENT_RULE_FILES:
+        rc, out = _run_git(project_dir, ["show", f"{base}:{rel}"])
+        old_text[rel] = out if rc == 0 else None
+        p = project_dir / rel
+        new_text[rel] = p.read_text(encoding="utf-8", errors="replace") if p.is_file() else None
+    changed = {rel for rel in RESIDENT_RULE_FILES if _rule_body(rel, old_text[rel]) != _rule_body(rel, new_text[rel])}
+    old_lines = [ln.strip() for ln in (old_text[RULE_VERSION_FILE] or "").splitlines() if RULE_VERSION_LINE_RE.match(ln)]
+    new_lines = [ln.strip() for ln in (new_text[RULE_VERSION_FILE] or "").splitlines() if RULE_VERSION_LINE_RE.match(ln)]
+    old_values = [m.group(1) for m in map(RULE_VERSION_VALUE_RE.match, old_lines) if m]
+    new_values = [m.group(1) for m in map(RULE_VERSION_VALUE_RE.match, new_lines) if m]
+    bad_lines = [ln for ln in new_lines if not RULE_VERSION_VALUE_RE.match(ln)]
+    line_count_off = len(new_lines) != 1
+    if new_lines == old_lines:
+        # 版本行沒動：原本就壞掉的不算這次的帳，內文有改會落到「沒有遞增」
+        bad_lines, line_count_off = [], False
+    return _rule_version_problems(changed, old_values, new_values, bad_lines, line_count_off=line_count_off)
+
+
 def scan_fakegreen_diff(
     project_dir: Path,
     *,
@@ -1312,7 +1503,7 @@ def scan_fakegreen_diff(
                 continue
             if not raw_line.startswith("+") or raw_line.startswith("+++"):
                 continue
-            if cur_file in SELF_EXEMPT_FILES or cur_file.endswith(".md"):
+            if cur_file in SELF_EXEMPT_FILES or cur_file.lower().endswith(QUOTE_ONLY_EXTS):
                 continue
             added = raw_line[1:]
             stripped = added.strip()
@@ -1349,7 +1540,8 @@ def scan_fakegreen_diff(
                 rel = rel.strip()
                 name = rel.rsplit("/", 1)[-1]
                 is_wf = rel.startswith(".github/workflows/") and rel.endswith((".yml", ".yaml"))
-                if not rel or rel in SELF_EXEMPT_FILES or not (TEST_FILE_RE.search(name) or is_wf):
+                if (not rel or rel in SELF_EXEMPT_FILES or rel.lower().endswith(QUOTE_ONLY_EXTS)
+                        or not (TEST_FILE_RE.search(name) or is_wf)):
                     continue
                 fp = (project_dir / rel) if (project_dir / rel).is_file() else (repo_top / rel)
                 if not fp.is_file():
@@ -1587,8 +1779,9 @@ def audit_omnikit_repo(
                     "detail": f"缺少核心護欄或漏斗腳本：engine/scripts/{req_script}",
                 })
 
-    # 3. 反假綠燈 diff 掃描與 AST 考卷斷言保護鎖
+    # 3. 反假綠燈 diff 掃描、常駐規則版本遞增檢查與 AST 考卷斷言保護鎖
     problems.extend(scan_fakegreen_diff(repo_root, staged_only=staged_only, base_ref=base_ref))
+    problems.extend(scan_rule_version_bump(repo_root, staged_only=staged_only, base_ref=base_ref))
     tampered = scan_test_tampering_ast(
         repo_root, staged_only=staged_only, base_ref=base_ref, commit_msg_file=commit_msg_file
     )
@@ -1718,6 +1911,46 @@ def selftest() -> int:
         and {h["rule"] for h in hits} == {"test-skip-js", "test-only-js", "pytest-skip-unconditional", "ci-swallow-error"},
     )
 
+    quoted = (
+        "diff --git a/data/evals/x/table.tsv b/data/evals/x/table.tsv\n+++ b/data/evals/x/table.tsv\n"
+        "+T1\tAGENTS.md:60\t嚴禁新增無條件 @pytest.mark.skip、test.skip('...')\n"
+    )
+    check(
+        "scan_fakegreen_diff：.tsv／.md 只是引用 skip 字樣不算；同樣內容放進 .py 照擋",
+        scan_fakegreen_diff(ROOT, diff_text=quoted) == []
+        and len(scan_fakegreen_diff(ROOT, diff_text=quoted.replace("table.tsv", "test_x.py"))) == 2,
+    )
+
+    # 1a. 常駐規則改了內文要遞增規則版本（只改版本號、或連版本一起改都放行；--staged 不檢查）
+    rule_body = (
+        "--- a/data/rules/dispatch.md\n+++ b/data/rules/dispatch.md\n"
+        "@@ -6 +6 @@\n-- 派 Antigravity 嚴禁自訂 agent。\n+- 派 Antigravity 一律用預設 agent。\n"
+    )
+    rule_bump = "--- a/data/rules/baseline.md\n+++ b/data/rules/baseline.md\n@@ -3 +3 @@\n-規則版本：2026-12-09-1\n+規則版本：2026-12-09-2\n"
+    miss = scan_rule_version_bump(ROOT, diff_text=rule_body)
+    check(
+        "scan_rule_version_bump：改 dispatch.md 內文沒換版本要擋，連版本一起換、只換版本、--staged 都放行",
+        len(miss) == 1 and miss[0]["kind"] == "rule_version_not_bumped"
+        and scan_rule_version_bump(ROOT, diff_text=rule_body + rule_bump) == []
+        and scan_rule_version_bump(ROOT, diff_text=rule_bump) == []
+        and scan_rule_version_bump(ROOT, diff_text=rule_body, staged_only=True) == [],
+    )
+    ver_hdr = "--- a/data/rules/baseline.md\n+++ b/data/rules/baseline.md\n"
+    bypasses = {
+        "同版號加尾隨空白": rule_body + ver_hdr + "@@ -3 +3 @@\n-規則版本：2026-12-09-1\n+規則版本：2026-12-09-1 \n",
+        "同版號搬位置": rule_body + ver_hdr + "@@ -3 +2,0 @@\n-規則版本：2026-12-09-1\n@@ -10,0 +10 @@\n+規則版本：2026-12-09-1\n",
+        "版號清空": rule_body + ver_hdr + "@@ -3 +3 @@\n-規則版本：2026-12-09-1\n+規則版本：\n",
+        "版號變小": rule_body + ver_hdr + "@@ -3 +3 @@\n-規則版本：2026-12-09-10\n+規則版本：2026-12-09-9\n",
+        "多加一行同版號": rule_body + ver_hdr + "@@ -10,0 +11 @@\n+規則版本：2026-12-09-1\n",
+        "刪掉 -- 開頭的內容行": ver_hdr + "@@ -8 +7,0 @@\n--- --force 說明被刪\n",
+    }
+    missed = [k for k, d in bypasses.items() if not scan_rule_version_bump(ROOT, diff_text=d)]
+    check(
+        "scan_rule_version_bump：同版號加空白、搬位置、清空、變小、多加一行，或刪掉 -- 開頭的內容行，都不算遞增",
+        missed == []
+        and scan_rule_version_bump(ROOT, diff_text=rule_body + ver_hdr + "@@ -3 +3 @@\n-規則版本：2026-12-09-9\n+規則版本：2026-12-09-10\n") == [],
+    )
+
     # 1b. 淨刪測試警告（只警告；tests-removed 放行）
     removed_diff = (
         "diff --git a/tests/test_calc.py b/tests/test_calc.py\n"
@@ -1782,6 +2015,28 @@ def selftest() -> int:
                 subprocess.run(["git", "-C", str(git_proj), "-c", "user.name=t", "-c", "user.email=t@x", "commit", "-q", "-m", "c2"], env=env_g, check=True)
                 committed_hits = scan_fakegreen_diff(git_proj)
                 check("commit 後乾淨工作區仍能透過 HEAD~1..HEAD 抓出假綠燈跳過標記", len(committed_hits) == 1)
+
+                def _g(*a: str) -> None:
+                    subprocess.run(["git", "-C", str(git_proj), "-c", "user.name=t", "-c", "user.email=t@x", *a],
+                                   env=env_g, check=True, capture_output=True)
+
+                rules = git_proj / "data" / "rules"
+                rules.mkdir(parents=True)
+                (rules / "baseline.md").write_text("# 底線\n\n規則版本：2026-12-09-1\n\n- 先確認才做。\n", encoding="utf-8")
+                (rules / "dispatch.md").write_text("# 分派\n\n- 寫的與審的不同家。\n", encoding="utf-8")
+                _g("add", ".")
+                _g("commit", "-q", "-m", "rules v1")
+                _g("branch", "base")
+                (rules / "dispatch.md").write_text("# 分派\n\n- 寫的與審的可以同家。\n", encoding="utf-8")
+                (rules / "baseline.md").write_text("# 底線\n\n規則版本：2026-12-09-2\n\n- 先確認才做。\n", encoding="utf-8")
+                _g("commit", "-q", "-am", "rules v2")
+                bumped_ok = scan_rule_version_bump(git_proj, base_ref="base")
+                (rules / "baseline.md").write_text("# 底線\n\n規則版本：2026-12-09-1\n\n- 先確認才做。\n", encoding="utf-8")
+                reverted = scan_rule_version_bump(git_proj, base_ref="base")
+                check(
+                    "scan_rule_version_bump：commit 升版後在工作區改回舊版號，直接比基準與工作樹的內容抓得到（不拼兩段 diff）",
+                    bumped_ok == [] and [h["kind"] for h in reverted] == ["rule_version_not_bumped"],
+                )
 
         # 3. 防考生偷改考卷鎖（AST 測試斷言多重集差集檢查：抓淨行數 0 的常數竄改／放寬／恆真，純新增 0 誤報）
         old_py = (
