@@ -754,9 +754,21 @@ def _default_policy() -> dict:
     return _DEFAULT_POL_CACHE
 
 
+def _effective_pol_or_default(pol, data=None, state=None) -> dict:
+    if isinstance(pol, dict) and isinstance(pol.get("model_classes"), dict) and pol["model_classes"]:
+        return pol
+    if data is not None:
+        try:
+            base_pol = dispatch.policy(data)
+            return dispatch.effective_policy(base_pol, state) if state is not None else base_pol
+        except (OSError, ValueError):
+            pass
+    return _default_policy()
+
+
 def registry(t3, mine, terms, now=None, pol=None):
     """T3 實例＋profile 登記 → 名冊。兩邊對不上的也列出來，附問題。"""
-    eff_pol = pol if isinstance(pol, dict) else _default_policy()
+    eff_pol = _effective_pol_or_default(pol)
     reg = ((mine or {}).get("instances") or {}) if isinstance((mine or {}).get("instances"), dict) else {}
     ids = list(t3 or {}) + [i for i in reg if i not in (t3 or {})]
     rows = []
@@ -1356,7 +1368,8 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
     t3_map = t3_instances() if t3 is None else t3
     t3_def_sel = t3_default_selection() if t3 is None else None
     t3_def_id = (t3_def_sel["explicit_id"] or t3_def_sel["provider"]) if t3_def_sel else None
-    rows = registry(t3_map, mine, load_terms(data), pol=pol)
+    eff_pol = _effective_pol_or_default(pol, data=data, state=state)
+    rows = registry(t3_map, mine, load_terms(data), pol=eff_pol)
     reg = by_id(rows)
     rates = rates_index() if rates is None else rates
     avail = instance_models(state)

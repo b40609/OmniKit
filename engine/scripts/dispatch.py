@@ -1214,13 +1214,29 @@ def opted_in(pol, mine, cls):
     return False
 
 
+def _current_native_config_dir(ag_drv: str) -> Path | None:
+    """回傳當前行程執行 native 子代理時實際綁定之本機設定目錄（供多目錄分帳時識別哪個自訂實例對應 native）。"""
+    import homes
+
+    if ag_drv == "claudeAgent":
+        raw = os.environ.get("CLAUDE_CONFIG_DIR")
+        base = Path(raw).expanduser() if (isinstance(raw, str) and raw.strip()) else (homes.HOME / ".claude")
+        return base.resolve(strict=False)
+    if ag_drv == "codex":
+        raw = os.environ.get("CODEX_HOME")
+        base = Path(raw).expanduser() if (isinstance(raw, str) and raw.strip()) else (homes.HOME / ".codex")
+        return base.resolve(strict=False)
+    return None
+
+
 def _native_opt_in_allowed(pol, mine, cls, ag_drv) -> bool:
     """確認選配類別（或其後繼）是否允許走同供應商 native：
     1. opted_in(pol, mine, cls) 必須為 True；非選配類別或個人層已設全域 opt_in_classes 授權者直接允許；
     2. 個人層未設全域 opt_in_classes 時：
-       - 若 mine.instances 明列預設主實例 ID（如 claudeAgent），以該主實例是否可自動派工且有效 classes 含該選配家族為準；
-       - 若均使用自訂實例 ID（無預設主實例鍵），則必須該供應商所有具非空有效 classes 之可自動派實例皆已授權該選配家族，
-         防止指定給單一副帳號之選配權限擴散至 native。"""
+       - 若 mine.instances 明列預設主實例 ID（如 claudeAgent），以該主實例為準；
+       - 否則若同供應商所有具非空有效 classes 之可自動派實例皆已授權該選配家族，允許 native；
+       - 若同供應商實例間選配授權不一致：有配置獨立 config_dir 時僅在對應當前行程本機目錄（或未填 config_dir）之主實例已授權時放行；
+         均未配置 config_dir 時以第一個同 driver 實例作為本機主實例（避免 YAML 字母排序讓外部 config_dir 副帳號擴散至 native）。"""
     if not opted_in(pol, mine, cls):
         return False
     cls_cfg = ((pol or {}).get("model_classes") or {}).get(cls) or {}
@@ -1232,7 +1248,9 @@ def _native_opt_in_allowed(pol, mine, cls, ag_drv) -> bool:
     if valid_tags & set(validated_opt_in_classes(pol, mine.get("opt_in_classes"))):
         return True
     insts = (mine.get("instances") if isinstance(mine.get("instances"), dict) else {}) or {}
-    if ag_drv and ag_drv in insts:
+    if not ag_drv:
+        return True
+    if ag_drv in insts:
         primary_spec = insts.get(ag_drv)
         if not isinstance(primary_spec, dict) or not is_auto_eligible_scope(primary_spec.get("usage_scope")):
             return False
@@ -1240,16 +1258,43 @@ def _native_opt_in_allowed(pol, mine, cls, ag_drv) -> bool:
             validated_instance_classes(pol, primary_spec.get("classes"), driver=primary_spec.get("driver") or ag_drv)
         )
         return bool(valid_tags & primary_cls)
-    if ag_drv:
-        drv_auto_cls_sets = []
-        for sp in insts.values():
-            if not isinstance(sp, dict) or sp.get("driver") != ag_drv or not is_auto_eligible_scope(sp.get("usage_scope")):
-                continue
-            vc = set(validated_instance_classes(pol, sp.get("classes"), driver=ag_drv))
-            if vc:
-                drv_auto_cls_sets.append(vc)
-        return bool(drv_auto_cls_sets) and all(bool(valid_tags & vc) for vc in drv_auto_cls_sets)
-    return True
+
+    drv_specs = [sp for sp in insts.values() if isinstance(sp, dict) and sp.get("driver") == ag_drv]
+    if not drv_specs:
+        return True
+    auto_cls_sets = [
+        set(validated_instance_classes(pol, sp.get("classes"), driver=ag_drv))
+        for sp in drv_specs
+        if is_auto_eligible_scope(sp.get("usage_scope"))
+    ]
+    nonempty_auto = [vc for vc in auto_cls_sets if vc]
+    if nonempty_auto and all(bool(valid_tags & vc) for vc in nonempty_auto):
+        return True
+
+    any_has_cdir = any(isinstance(sp.get("config_dir"), str) and sp["config_dir"].strip() for sp in drv_specs)
+    if any_has_cdir:
+        native_dir = _current_native_config_dir(ag_drv)
+        native_norm = os.path.normcase(str(native_dir)) if native_dir is not None else None
+        primary_spec = None
+        for sp in drv_specs:
+            raw_cd = sp.get("config_dir")
+            if not (isinstance(raw_cd, str) and raw_cd.strip()):
+                primary_spec = sp
+                break
+            if native_norm is not None:
+                cand_norm = os.path.normcase(str(Path(raw_cd.strip()).expanduser().resolve(strict=False)))
+                if cand_norm == native_norm:
+                    primary_spec = sp
+                    break
+        if primary_spec is None:
+            return False
+    else:
+        primary_spec = drv_specs[0]
+
+    if not is_auto_eligible_scope(primary_spec.get("usage_scope")):
+        return False
+    primary_cls = set(validated_instance_classes(pol, primary_spec.get("classes"), driver=ag_drv))
+    return bool(valid_tags & primary_cls)
 
 
 GEMINI_FAMILY = "gemini"  # 個人層 forbid_thinking 的家族鍵：model 以 gemini- 開頭的類別（含之後新增的）
