@@ -1,5 +1,9 @@
 """OmniKit 本機控制面板（Control Panel / Cockpit）私有 HTTP + PWA 伺服器。
 
+範圍（Q2，2026-12-09 收斂）：網頁只剩三頁——環境設定、健康診斷、記憶瀏覽（Q16：看、搜、忘、標成已取代）。
+跨專案戰情、對話暫緩與預覽畫廊已移到 T3 DeskCat（D-20261207-02）；這裡的後端模組與既有 API 保留給 DeskCat 與 CLI，
+網頁不再呈現入口。serve 預設按需啟動、不開背景巡檢（要開帶 --with-runtime-poller）。
+
 安全邊界：
 - 預設只綁定 127.0.0.1:3780，在 Windows 強制啟用 SO_EXCLUSIVEADDRUSE 防雙進程搶同埠（P0-1），埠被佔用時支援自動順移 3780..3789。
 - 所有 API 回傳 no-store 與安全標頭；日誌自動剝離 URL query 防止任何參數外洩至 server.err.log（P1-1）。
@@ -41,7 +45,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import collector, previews, probes, reconciler, threads_gov
+from . import collector, memory_view, previews, probes, reconciler, threads_gov
 
 SCRIPTS_DIR = collector.ROOT / "engine" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -291,6 +295,7 @@ class CockpitApp:
         token: str | None = None,
         probe_system: probes.System | None = None,
         home_watch_popen: Callable[..., Any] | None = None,
+        mem_env: dict[str, str] | None = None,
     ):
         self.state_dir = state_dir if state_dir is not None else collector.default_state_dir()
         self.data_dir = data_dir if data_dir is not None else (collector.ROOT / "data")
@@ -300,6 +305,7 @@ class CockpitApp:
         self.t3_runner = t3_runner
         self.cli_runner = cli_runner
         self.home_watch_popen = home_watch_popen
+        self._mem_env = dict(mem_env) if mem_env is not None else None
         self._last_home_watch: str | None = None
         self.cache_ttl = cache_ttl
         found = tailnet_hosts() if allowed_hosts is None else allowed_hosts
@@ -326,6 +332,10 @@ class CockpitApp:
             on_done=lambda: self.invalidate("overview", "bootstrap"),
             runner=reconcile_runner,
         )
+
+    def mem_env(self) -> dict[str, str]:
+        """記憶頁用的環境變數（盲審／評測旗標照讀）；測試可注入。"""
+        return dict(self._mem_env) if self._mem_env is not None else dict(os.environ)
 
     def invalidate(self, *keys: str) -> None:
         with self._lock:
@@ -1523,6 +1533,29 @@ def _make_handler(app: CockpitApp):
                     self._send_json(HTTPStatus.OK, app.get_doctor())
                     return
 
+                if path == "/api/memory":
+                    self._send_json(HTTPStatus.OK, memory_view.list_projects(app.state_dir, env=app.mem_env(), home=app.home_dir))
+                    return
+
+                if path.startswith("/api/memory/"):
+                    parts = [p for p in path.split("/") if p]
+                    if len(parts) == 3:
+                        self._send_json(
+                            HTTPStatus.OK,
+                            memory_view.project_view(app.state_dir, unquote(parts[2]), env=app.mem_env(), home=app.home_dir),
+                        )
+                        return
+                    if len(parts) == 4 and parts[3] == "search":
+                        self._send_json(
+                            HTTPStatus.OK,
+                            memory_view.search(
+                                app.state_dir, unquote(parts[2]), qs.get("q", [""])[0], env=app.mem_env(), home=app.home_dir
+                            ),
+                        )
+                        return
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "找不到 API 端點"})
+                    return
+
                 if path == "/api/kit/bundle":
                     import kit as kit_mod  # type: ignore
 
@@ -1563,6 +1596,8 @@ def _make_handler(app: CockpitApp):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "找不到 API 端點"})
             except previews.PreviewSecurityError as exc:
                 self._send_json(exc.status, {"error": collector.sanitize(exc)})
+            except memory_view.MemoryDenied as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": collector.sanitize(exc)})
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": collector.sanitize(exc)})
             except FileNotFoundError as exc:
@@ -1759,6 +1794,23 @@ def _make_handler(app: CockpitApp):
                     self._send_json(HTTPStatus.OK, res)
                     return
 
+                if path.startswith("/api/memory/"):
+                    parts = [p for p in path.split("/") if p]
+                    if len(parts) == 4 and parts[3] in ("forget", "supersede"):
+                        pid = unquote(parts[2])
+                        doc_id = body.get("doc_id", "")
+                        by = body.get("by", "")
+                        if not isinstance(doc_id, str) or not isinstance(by, str):
+                            raise ValueError("doc_id 與 by 欄位必須是字串")
+                        if parts[3] == "forget":
+                            res = memory_view.forget(app.state_dir, pid, doc_id, env=app.mem_env(), home=app.home_dir)
+                        else:
+                            res = memory_view.supersede(app.state_dir, pid, doc_id, by=by, env=app.mem_env(), home=app.home_dir)
+                        self._send_json(HTTPStatus.OK, res)
+                        return
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "找不到 API 端點"})
+                    return
+
                 if path == "/api/threads/defer":
                     if not isinstance(body.get("deferred"), bool):
                         raise ValueError("deferred 欄位必須為布林值")
@@ -1816,6 +1868,8 @@ def _make_handler(app: CockpitApp):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "找不到 API 端點"})
             except previews.PreviewSecurityError as exc:
                 self._send_json(exc.status, {"error": collector.sanitize(exc)})
+            except memory_view.MemoryDenied as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": collector.sanitize(exc)})
             except (ValueError, TypeError) as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": collector.sanitize(exc)})
             except threads_gov.SidecarReadError as exc:

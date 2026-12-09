@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-11-28",
+  "updated_at": "2026-12-09",
   "journeys": [
     {
       "id": "J1-clean-codex-only",
@@ -13,29 +13,30 @@
     },
     {
       "id": "J2-first-run-workbench-apply",
-      "name": "首次開箱網頁一鍵套用精選工作台與無上限習慣複選",
+      "name": "首次開箱一鍵套用精選工作台與無上限習慣複選（Q2 後走 HTTP API）",
       "assertions": [
-        "首次開啟顯示一頁式開箱設定精靈，預設勾選免金鑰精選套件",
-        "自由勾選超過 2 項習慣（含防假完工 anti-fake-done）並點選一鍵套用成功",
-        "~/.omnikit/kit.yaml 與 repo 外 profiles/<name>/AGENTS.md 真實落盤，且規則同步至 Agent 目錄"
+        "POST /api/kit/apply 一鍵套用免金鑰精選套件與超過 2 項習慣（含防假完工 anti-fake-done）回 200",
+        "~/.omnikit/kit.yaml 與 repo 外 profiles/<name>/AGENTS.md 真實落盤，且規則同步至 Agent 目錄",
+        "網頁開箱精靈已依 Q2（2026-12-09）收斂移除，不再是網頁入口"
       ]
     },
     {
       "id": "J3-zero-project-starter",
-      "name": "零專案新手一鍵建立第一個專案與免帳號本機 NOW.md",
+      "name": "零專案新手一鍵建立第一個專案與免帳號本機 NOW.md（Q2 後走 HTTP API）",
       "assertions": [
-        "點擊建立新專案並輸入名稱後，自動在目標目錄建立資料夾與本地 Git",
+        "POST /api/projects/create 建立資料夾與本地 Git，回 201",
         "自動在 ~/.omnikit/status/<id>/NOW.md 建立初始狀態板與首筆本機歷史紀錄",
-        "回傳並渲染 3 句可直接複製貼給 AI 的破冰提示詞"
+        "回傳 3 句可直接複製貼給 AI 的破冰提示詞"
       ]
     },
     {
-      "id": "J4-five-tabs-and-mobile-webkit",
-      "name": "五分頁真實瀏覽器巡檢（桌機 1280x800 ＋ 手機 390x844）",
+      "id": "J4-three-pages-and-mobile-webkit",
+      "name": "三頁真實瀏覽器巡檢（環境設定、健康診斷、記憶瀏覽；桌機 1280x800 ＋ 手機 390x844）",
       "assertions": [
-        "首頁、專案、工作台、Agent 與額度、設定五個分頁切換與互動 0 console.error、0 pageerror、0 HTTP >= 400",
-        "桌機 1280x800 與手機 390x844 視口皆為 0 橫向溢位（scrollWidth <= innerWidth）",
-        "手機 390x844 視口下所有可見輸入框與選單計算字級 >= 16px，底部導覽觸控高度 >= 44px"
+        "環境設定、健康診斷、記憶瀏覽三頁切換與內容渲染 0 console.error、0 pageerror、0 HTTP >= 400",
+        "網頁不再出現跨專案戰情、對話抽屜、預覽畫廊、開箱精靈與舊五分頁入口（Q2）",
+        "桌機 1280x800 與手機 390x844 視口皆為 0 橫向溢位，手機逐元素 0 裁切",
+        "手機 390x844 視口下所有可見輸入框與選單計算字級 >= 16px，底部導覽與按鈕觸控高度 >= 44px"
       ]
     },
     {

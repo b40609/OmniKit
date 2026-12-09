@@ -569,18 +569,13 @@ def test_frontend_static_preview_contracts_and_mobile_guardrails() -> None:
     style_css = (ROOT / "engine" / "cockpit" / "static" / "style.css").read_text(encoding="utf-8")
     sw_js = (ROOT / "engine" / "cockpit" / "static" / "sw.js").read_text(encoding="utf-8")
 
-    # Service Worker 必跳過 /previews/ 且維持既有 v7 快取識別不破壞既有斷言
+    # Service Worker 必跳過 /previews/（後端預覽路由仍在，給 DeskCat 與 CLI）；Q2（2026-12-09）後網頁不再有預覽彈窗入口
     assert 'url.pathname.startsWith("/previews/")' in sw_js
-    assert "omnikit-cockpit-v7" in sw_js
-
-    # 預覽彈窗 iframe 嚴禁 allow-same-origin，且只組沙盒權限
-    assert 'id="dlg-preview"' in index_html
-    assert 'sandbox="allow-scripts allow-forms allow-modals"' in app_js
-    assert "safePreviewUrl" in app_js
-    assert "/api/previews/open-windows" in app_js
+    assert "omnikit-cockpit-v8" in sw_js
+    assert 'id="dlg-preview"' not in index_html
+    assert "/api/previews/open-windows" not in app_js
 
     # 行動端工程底線：嚴禁 100vh，必含 100dvh 與手機 16px 防自動放大
     assert "100vh" not in style_css
     assert "100dvh" in style_css
-    assert ".pv-grid" in style_css
     assert "font-size: 16px" in style_css

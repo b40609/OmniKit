@@ -20,7 +20,8 @@
   uv run scripts/cockpit.py --selftest
 
 監控者自保（控制平面 L1）：
-- serve 會帶起背景巡檢（每 60 秒掃一輪探針，寫 snapshot.json 與 poller-heartbeat.json）。
+- serve 預設按需啟動、不開背景巡檢（Q2：跨專案戰情已移到 T3 DeskCat）；要舊行為帶 --with-runtime-poller
+  （每 60 秒掃一輪探針，寫 snapshot.json 與 poller-heartbeat.json）。沒開巡檢時 server.json 記 poller: false，看門狗不查心跳。
 - watchdog-tick 是「看監控者的人」：面板沒回應就馬上重啟；背景巡檢的心跳連續兩次都過期也重啟；
   每小時最多重啟 3 次，超過就停手（熔斷），紀錄在 ~/.omnikit/cockpit/watchdog-state.json。
 - autostart --install 會順手登記一個使用者層級、不用系統管理員的工作排程（每 10 分鐘跑一次 watchdog-tick，沒有黑窗）；
@@ -149,9 +150,10 @@ def read_server_info(state_dir: Path) -> dict[str, Any] | None:
         return None
 
 
-def write_server_info(state_dir: Path, *, host: str, port: int, app: server.CockpitApp) -> dict[str, Any]:
+def write_server_info(state_dir: Path, *, host: str, port: int, app: server.CockpitApp, poller: bool = True) -> dict[str, Any]:
     url = f"http://{host}:{port}/"
     doc = {
+        "poller": bool(poller),
         "host": host,
         "port": port,
         "pid": os.getpid(),
@@ -984,7 +986,9 @@ def watchdog_tick(
         booting = started is not None and 0 <= (ref - started).total_seconds() < WATCHDOG_BOOT_GRACE_S
         hb_path = cdir / "poller-heartbeat.json"
         verdict = "MISSING"
-        if hb_path.is_file():
+        if info.get("poller") is False:
+            verdict = "PAUSED"  # 按需啟動、沒開背景巡檢（Q2）：本來就不寫心跳，不能拿心跳判它卡死
+        elif hb_path.is_file():
             res = probes.stale_check.check_file(hb_path, ref, {})
             verdict = res["verdict"]
             poller_note = next((msg for lvl, msg in res["reasons"] if lvl == verdict), "")
@@ -1582,6 +1586,8 @@ def main() -> int:
     p_serve.add_argument("--port", type=int, default=3780, help="監聽埠號（預設 3780）")
     p_serve.add_argument("--strict-port", action="store_true", help="禁止連接埠自動順移（供登入自啟／Tailscale 綁定使用）")
     p_serve.add_argument("--open", action="store_true", help="啟動後自動開啟瀏覽器")
+    p_serve.add_argument("--with-runtime-poller", action="store_true",
+                         help="也帶起跨專案背景巡檢（預設不開；Q2 後跨專案戰情由 T3 DeskCat 負責）")
 
     p_snap = sub.add_parser("snapshot", help="輸出跨專案指揮台狀態快照")
     p_snap.add_argument("--json", action="store_true", help="輸出 UTF-8 JSON")
@@ -1727,8 +1733,10 @@ def main() -> int:
     app = server.CockpitApp(state_dir=sdir)
     httpd = server.bind_server(host, port, app=app, strict_port=strict_port)
     actual_port = httpd.server_address[1]
-    write_server_info(sdir, host=host, port=actual_port, app=app)
-    app.start_runtime_poller()   # 背景巡檢：每輪寫 snapshot.json 與自己的心跳，看門狗靠那份心跳知道它還活著
+    with_poller = bool(getattr(args, "with_runtime_poller", False))
+    write_server_info(sdir, host=host, port=actual_port, app=app, poller=with_poller)
+    if with_poller:
+        app.start_runtime_poller()   # 背景巡檢：每輪寫 snapshot.json 與自己的心跳，看門狗靠那份心跳知道它還活著
     url = f"http://{host}:{actual_port}/"
     print(f"OmniKit 控制面板已啟動：{url}")
     print(f"狀態目錄：{sdir}")
