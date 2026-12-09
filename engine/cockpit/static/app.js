@@ -100,11 +100,11 @@ async function loadSettings() {
       </div>
       <div class="card">
         <h2>啟動方式</h2>
-        <p class="muted">預設按需啟動（<code>omnikit 面板</code> 或 <code>uv run scripts/cockpit.py serve</code>），不開機自啟、不做背景巡檢。</p>
+        <p class="muted">預設按需啟動（<code>/ok 面板</code> 或 <code>uv run scripts/cockpit.py serve</code>），不常駐、不開機自啟、不做背景巡檢。</p>
         <div class="row-between wrap">
-          <span>登入時自動啟動：${b.autostart_enabled ? '<span class="badge badge-warn">已開啟</span>' : '<span class="badge">關閉（預設）</span>'}</span>
+          <span>${b.autostart_enabled ? '舊版登入自動啟動：<span class="badge badge-warn">偵測到殘留</span>' : '啟動模式：<span class="badge badge-ok">按需啟動（不開機自啟）</span>'}</span>
           <span class="btn-row" data-write-only>
-            <button type="button" class="btn" id="autostart-toggle" data-enable="${b.autostart_enabled ? "0" : "1"}">${b.autostart_enabled ? "關閉自動啟動" : "開啟自動啟動"}</button>
+            ${b.autostart_enabled ? '<button type="button" class="btn" id="autostart-toggle" data-enable="0">關閉自動啟動</button>' : ""}
             <button type="button" class="btn btn-danger" id="server-stop">關閉控制台</button>
           </span>
         </div>
@@ -124,9 +124,9 @@ document.addEventListener("click", async (ev) => {
       toast("已更新完工回執模式");
       state.loaded.settings = false; loadSettings();
     } else if (t.id === "autostart-toggle") {
-      await api("/api/autostart", { method: "POST", body: { enabled: t.dataset.enable === "1" } });
-      toast("已更新啟動方式");
-      loadSettings();
+      await api("/api/autostart", { method: "POST", body: { enabled: false } });
+      toast("已關閉舊版自動啟動");
+      state.loaded.settings = false; loadSettings();
     } else if (t.id === "server-stop") {
       if (state.armed !== "server-stop") { arm(t, "server-stop", "再按一次確認關閉"); return; }
       disarm();

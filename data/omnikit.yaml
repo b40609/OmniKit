@@ -1,4 +1,5 @@
 # 看板與 marketplace 用的公開設定；fork 之後改成你自己的。
+version: 1.0.0
 title: OmniKit 槽位看板
 tagline: 讓你的 agent 設定自己汰舊換新，每個決定都有理由。
 # GitHub 上的 repo，看板用它連回原始資料

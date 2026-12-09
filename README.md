@@ -20,7 +20,7 @@
 
 同時用 Claude Code、Codex 與 Antigravity，同一套規矩就得寫三遍：哪些事要先問、金鑰不能碰、改完沒真跑實測就說「好了」結果一開就爆。plugin、skill、MCP 每週都有新的，裝到後來也說不清哪個真的有用、吃了多少開場 Context。
 
-OmniKit 把這些收成一套**本機網頁控制面板 ＋ 開箱即用精選工作台 ＋ 防假完工真機驗收護欄**，一次同步到三個 agent。它不蓋掉你原本的規則，免建 GitHub 帳號就能用本機 `NOW.md` 專案狀態板，不想用了一行指令乾淨還原。
+OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定性護欄 ＋ 跨對話記憶與三頁按需控制台**，一次同步到三個 agent。目前專注支援 **Windows 11**：不蓋掉你原本的規則，免建 GitHub 帳號就能用本機 `NOW.md` 專案狀態板與跨對話記憶，不想用了一行指令乾淨還原。
 
 ## 快速開始
 
@@ -32,7 +32,7 @@ OmniKit 把這些收成一套**本機網頁控制面板 ＋ 開箱即用精選�
 幫我安裝 OmniKit：https://github.com/b40609/OmniKit
 ```
 
-> **給 agent：** 照[安裝說明](docs/install.md#直接安裝不用-fork不用-github-帳號)執行 `install.ps1`（若本機已有舊 OmniKit 目錄，先 `git fetch --tags --force` 並 `git checkout <最新 tag>` 再執行，勿沿用過期副本）。裝完會自動啟動本機控制面板（`http://127.0.0.1:3780/`），使用者在網頁勾選即可一鍵完成個人化與精選工作台設定；若在無頭環境也可讀 `engine/skills/omnikit-setup/SKILL.md` 在對話內設定。
+> **給 agent：** 照[安裝說明](docs/install.md#直接安裝不用-fork不用-github-帳號)執行 `install.ps1`（若本機已有舊 OmniKit 目錄，先 `git fetch --tags --force` 並 `git checkout <最新 tag>` 再執行，勿沿用過期副本）。裝完可按需開啟本機控制台（`http://127.0.0.1:3780/`，含環境設定、健康診斷、記憶瀏覽三頁），或讀 `engine/skills/omnikit-setup/SKILL.md` 在對話內完成個人化設定。
 
 想自己來，在 PowerShell 跑（預設鎖定最新穩定發行 tag，不受開發分支變動影響；也可加上 `-Tag <版本>` 指定版本）：
 
@@ -43,13 +43,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -
 powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
 ```
 
-裝完會自動打開**本機控制面板**（`http://127.0.0.1:3780/`）：預先勾好免金鑰精選套件與防假完工習慣（9 項習慣自由複選不設上限），看得到三家 Agent 的開場 Context 預算佔比，按一下「一鍵套用」就全部裝好。就算手邊還沒有任何專案，也能在面板裡一鍵建立第一個專案與破冰提示詞。
+裝完預設只啟用精實核心（常駐規則壓在 ~5 KB 預算棘輪內、跨三家兩級確定性護欄、跨對話記憶預設層與高頻按需 skill），不常駐、不開機自啟。需要檢視狀態或調整模式時，隨時可打開**本機控制台**（`http://127.0.0.1:3780/`：環境設定、健康診斷、記憶瀏覽三頁），或在對話輸入 `/ok 設定` 建立個人 profile。
 
 | 你在意的 | OmniKit 怎麼做 |
 |---|---|
-| 原本的設定會不會被蓋掉 | 規則只加一段受管區塊，第一次接上先備份；若你外部手動改過受管區塊，背景同步自動保留並在面板提示三選一 |
-| 裝了什麼、吃多少額度看得到嗎 | 控制面板即時顯示每個工具佔用的開場 Context token 數；`-WhatIf` 預覽零寫入副作用 |
-| AI 老是只跑假測試就說完工怎麼辦 | 內建防假完工護欄（`done_check` 記錄並可切強制攔截 `.skip` 假綠燈與無實測宣稱）＋ `/ok 驗收` 真機瀏覽器驗收 |
+| 原本的設定會不會被蓋掉 | 規則只加一段受管區塊，第一次接上先備份；若你外部手動改過受管區塊，背景同步自動保留不覆寫 |
+| 裝了什麼、吃多少額度看得到嗎 | 常駐規則與自動觸發 skill 描述受 ~5 KB 位元組預算棘輪與 `doctor.py` 開局審計把關；`-WhatIf` 預覽零寫入副作用 |
+| AI 老是只跑假測試就說完工怎麼辦 | 內建防假完工護欄（`done_check` 預設記錄、可在控制台切換擋下 `.skip` 假綠燈與無實測宣稱）＋ `/ok 驗收` 真機瀏覽器驗收 |
 | 不想用了怎麼辦 | `engine\scripts\uninstall.ps1` 停止面板並只拿掉 OmniKit 加的東西，備份放回原位 |
 
 之後要更新到新發行版：`git fetch --tags --force; git checkout <版本>`，再跑 `install.ps1 -Tag <版本> -WhatIf` 預覽、`install.ps1 -Tag <版本>` 套用。fork 一份自己維護與每一處改動的完整清單，見[安裝說明](docs/install.md)。
@@ -80,16 +80,16 @@ powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
 <tr>
 <td width="50%" valign="top">
 
-### 本機控制面板與精選工作台
+### 按需三頁控制台與跨對話記憶
 
-不用背指令、不用手改 YAML：在瀏覽器一頁勾選目標套餐、個人習慣與精選工具（外掛與內建 MCP 一鍵同步啟停，外部 CLI 記錄偏好並附安裝指令），即時預覽三家 Agent 開場 Context 預算估算。
+預設按需啟動、不常駐、不開機自啟：瀏覽器三頁集中管理「環境設定」（規則版本、完工回執模式）、「健康診斷」（一鍵對帳三家設定與記憶來回測試）與「記憶瀏覽」（看、搜、忘掉與標記取代決策／踩坑／收尾摘要，並顯示上一場實際開場注入）。
 
 </td>
 <td width="50%" valign="top">
 
 ### 防假完工護欄與 `/ok 驗收`
 
-根治「AI 寫一堆 Mock 單測全綠就宣稱完工，真人一打開就白屏報錯」：`done_check` 追蹤偷加 `.skip` 的假綠燈與無實測證據的完工宣稱（預設記錄模式，面板可隨時切換強制攔截）；搭配 `/ok 驗收`（`omnikit-verify`）自動掃描斷頭引用、真開服務與桌機／手機寬度瀏覽器確認 0 錯誤。
+根治「AI 寫一堆 Mock 單測全綠就宣稱完工，真人一打開就白屏報錯」：`done_check` 追蹤偷加 `.skip` 的假綠燈與無實測證據的完工宣稱（預設記錄模式，控制台可隨時切換擋下或關閉）；搭配 `/ok 驗收`（`omnikit-verify`）自動掃描斷頭引用、真開服務與桌機／手機寬度瀏覽器確認 0 錯誤。
 
 </td>
 </tr>
@@ -98,30 +98,30 @@ powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
 
 ### 零帳號本機 `NOW.md` 專案狀態板
 
-不用先去開 GitHub 私人 repo：安裝即自動在 `~/.omnikit/status` 建立本機 Git 狀態庫，記錄每個專案的完工進度、現行結論、三段式不滿意待改與下一步，支援面板一鍵檢視歷史與還原舊版；日後想跨機同步再綁遠端即可。
+不用先去開 GitHub 私人 repo：安裝即自動在 `~/.omnikit/status` 建立本機 Git 狀態庫，以 6 KB 上限的精實 `NOW.md` 記錄每個專案的完工進度、現行結論、不滿意待改與下一步，搭配 `/ok 交接` 跨對話無縫接棒；日後想跨機同步再綁遠端即可。
 
 </td>
 <td valign="top">
 
-### 一份設定，三個 agent（含純單家環境）
+### 一份設定，三個 agent（直讀 T3 實例）
 
-規則、skills、MCP 與護欄寫一次，同步到 Claude Code、Codex 與 Antigravity（只裝其中一家如純 Codex 或純 Antigravity 也完整可用）。`doctor.py` 與面板健康檢查頁隨時對帳並支援一鍵修復。
+規則、skills、MCP 與護欄寫一次，同步到 Claude Code、Codex 與 Antigravity（純單家或單一帳號環境零設定開箱即用；多帳號直讀 T3 Code 目前啟用的實例與快取額度，支援最多 3 輪異家審查與按需模型榜單修改建議）。
 
 </td>
 </tr>
 <tr>
 <td valign="top">
 
-### 安全底線與確定性護欄
+### 安全底線與跨三家確定性護欄
 
-刪檔、`git push -f`、對外發送、付款之前先問你；金鑰不讀、不印、不寫死（需 API Key 的工具只讀環境變數，絕不明文落盤）。Claude Code 與 Antigravity 另有確定性 hook 擋下偷讀 `.env`、`--no-verify` 等繞過捷徑。
+刪檔、`git push -f`、對外發送、付款之前先問你；金鑰不讀、不印、不寫死（需 API Key 的工具只讀環境變數，絕不明文落盤）。Claude Code、Codex 與 Antigravity 三家皆掛載兩級確定性護欄 hook：硬擋偷讀 `.env` 等機密檔與 `--no-verify`，並對 9 類破壞性指令要求使用者確認。
 
 </td>
 <td valign="top">
 
-### 實測工具名冊與自動瘦身
+### 36 張實測工具名冊與 ~5 KB 預算棘輪
 
-只收實測定案的工具卡（目前 36 張，分在 26 個槽位；沒定案的草稿與歷史評測產物放私有實驗庫），附信任徽章與選用理由，線上可看[槽位看板](https://b40609.github.io/OmniKit/)。常駐規則有位元組預算棘輪，超過即擋 CI，確保開場 Context 永遠精實。
+公開名冊只收實測定案的精選工具卡（目前 36 張，分在 26 個槽位；待評草稿與歷史評測產物移至私有實驗庫），附信任徽章與選用理由，線上可看[槽位看板](https://b40609.github.io/OmniKit/)。常駐規則壓在 ~5 KB 位元組預算棘輪內，超過即擋 CI，確保開場 Context 永遠精實。
 
 </td>
 </tr>
@@ -158,14 +158,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
 <details>
 <summary><b>裝好了，要去哪裡調整設定或開關工具？</b></summary>
 
-安裝完成會自動打開本機控制面板（`http://127.0.0.1:3780/`）；平常關閉瀏覽器後，隨時可在對話輸入 `/ok 面板`、從 Windows 開始功能表點「OmniKit 控制面板」，或在任意資料夾執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 重新開啟。改完規則與工具後，新開的 Agent 對話即生效。
+隨時可在對話輸入 `/ok 面板`，或在任意資料夾執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 按需開啟本機控制台（`http://127.0.0.1:3780/`，檢視環境設定、健康診斷與跨對話記憶）；建立或調整個人 profile 可輸入 `/ok 設定`，啟停工具可執行 `uv run engine/scripts/kit.py toggle <工具代號> --tier resident|disabled`。改完後新開的 Agent 對話即生效。
 
 </details>
 
 <details>
 <summary><b>支援 macOS 或 Linux 嗎？</b></summary>
 
-`install.ps1` 與 git hooks 目前只支援 Windows（PowerShell 5.1 或 7）。[只裝預設的 plugin](docs/install.md#只想裝預設的-plugin) 不受作業系統限制。
+OmniKit v1.0 目前專注支援 **Windows 11**（PowerShell 5.1 或 7）。[只裝預設的 plugin](docs/install.md#只想裝預設的-plugin) 不受作業系統限制。
 
 </details>
 

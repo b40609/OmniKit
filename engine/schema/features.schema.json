@@ -1,0 +1,115 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "OmniKit 功能清單與發版門檻（Q21）",
+  "description": "data/features.yaml：倉內單一權威功能清單，標註 stable 或 experimental，並由 validate.py 執行 Q21 防半成品三條確定性檢查。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "updated_at", "platform", "policy", "features"],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "updated_at": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "platform": {
+      "type": "string",
+      "minLength": 1
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "max_experimental",
+        "experimental_requires_default_off",
+        "experimental_excluded_from_readme",
+        "promotion_gates"
+      ],
+      "properties": {
+        "max_experimental": {
+          "description": "Q21 硬上限：實驗中（experimental）功能同時總數最多 2 個。",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 2
+        },
+        "experimental_requires_default_off": {
+          "type": "boolean",
+          "const": true
+        },
+        "experimental_excluded_from_readme": {
+          "type": "boolean",
+          "const": true
+        },
+        "promotion_gates": {
+          "description": "升級為 stable 必過的三關條件。",
+          "type": "array",
+          "minItems": 3,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "summary"],
+            "properties": {
+              "id": {
+                "type": "string",
+                "pattern": "^[a-z0-9]+(_[a-z0-9]+)*$"
+              },
+              "summary": {
+                "type": "string",
+                "minLength": 1
+              }
+            }
+          }
+        }
+      }
+    },
+    "features": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "name", "status", "default_enabled", "summary", "entrypoints"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z0-9]+([_-][a-z0-9]+)*$"
+          },
+          "name": {
+            "type": "string",
+            "minLength": 1
+          },
+          "status": {
+            "type": "string",
+            "enum": ["stable", "experimental"]
+          },
+          "default_enabled": {
+            "type": "boolean"
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1
+          },
+          "entrypoints": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "readme_forbidden_terms": {
+            "description": "status 為 experimental 時必填：禁止混入 README.md 穩定功能段落的名稱、代號或指令。",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "minLength": 2
+            }
+          }
+        }
+      }
+    }
+  }
+}

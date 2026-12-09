@@ -41,10 +41,10 @@ uv run --with ruff ruff check <修改的 .py 檔>
    - `engine/skills/ambitious/scripts/prep.py`：OmniKeep 活卡、已消化帳本與 decisions／specs／reports 檢索。
 6. 調研與競品巡檢：`engine/skills/omnikit-research/scripts/sweep.py`、`engine/scripts/competitor_watch.py`。
 7. 工具評測與決定帳：`engine/scripts/dispositions.py`、`engine/scripts/routing_compiler.py`、`engine/skills/omnikit-eval/`。
-8. 對話生命週期與控制面板：
-   - `engine/scripts/kit.py`。
-   - `engine/cockpit/collector.py`、`engine/cockpit/threads_gov.py`：`snapshot.json`。
-   - `engine/cockpit/previews.py`：`:3780` 預覽畫廊，CLI 是 `scripts/cockpit.py preview`。
+8. 對話生命週期與控制面板（Cockpit）：
+   - `engine/scripts/kit.py`：工作台與個人設定狀態。
+   - `engine/cockpit/server.py`、`engine/cockpit/memory_view.py`、`engine/cockpit/static/`：`:3780` 按需啟動三頁本機控制台（環境設定、健康診斷、記憶瀏覽；不開機自啟），CLI 為 `scripts/cockpit.py`。
+   - `engine/cockpit/collector.py`、`engine/cockpit/threads_gov.py`、`engine/cockpit/previews.py`：後端戰情 `snapshot.json`、對話暫緩與沙盒預覽畫廊 API 相容層（供 `t3-deskcat` `:8765` 與 `scripts/cockpit.py preview` CLI 呼叫）。
 9. 前端與真機驗收：`engine/skills/omnikit-mobile-web/`、`engine/skills/omnikit-verify/`、`engine/scripts/cleanroom_e2e.py`。
 10. 內建技能：`engine/skills/`（純手動技能的開關與 `openai.yaml`、描述長度、`/ok` 與 `/omnikit` 共用選單、`sync.py` 的獨立技能名單都由 validate 與測試把關）。
 

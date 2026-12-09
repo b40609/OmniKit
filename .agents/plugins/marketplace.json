@@ -3,6 +3,9 @@
   "interface": {
     "displayName": "OmniKit · b40609"
   },
+  "metadata": {
+    "version": "1.0.0"
+  },
   "plugins": [
     {
       "name": "frontend-design",

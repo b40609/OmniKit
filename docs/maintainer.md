@@ -23,7 +23,7 @@
     <img alt="OmniKit 槽位看板：試用中的工具、預設 plugin 的安裝指令與最近的決定" src="../.github/assets/board-light.png">
   </picture>
 
-- **每週新模型差異提醒**（規劃中，只提建議、不會靜默換模型）：看板首頁的「新模型」區塊列出每週偵測到的新模型、淘汰與建議對應；專案狀態板 `NOW.md` 的待決事項整理異動清單與建議角色順位，維護者拍板後才寫入政策；T3 排程任務在發現新模型或舊模型消失時開新對話通知。
+- **按需新模型與榜單建議**（Q20／Q27，預設不排程自動抓，只提建議、使用者點頭才套用）：透過 `engine/scripts/routing_compiler.py` 與 `dispatch.py` 直讀 T3 目前啟用的實例清單，按需比對可用模型與公開授權榜單先驗（`data/routing/model-priors.yaml`），產出路由修改建議供使用者確認後套用；新模型尚無評分時標示先不改路由。
 
 ## 新增一種業務
 
@@ -90,7 +90,7 @@ uv 不在 PATH 上的話，把 `uv` 換成 `& "$env:LOCALAPPDATA\Programs\uv\uv.
 1. **開分支與提交**：從最新 `main` 切出工作分支（例如 `fix/...`、`feat/...`），小步 commit 並推送該分支（不要用 `git push --mirror`；維護者本機掃全歷史請用 `--log-opts="--branches --remotes"`）。
 2. **開 PR 等 CI 綠燈**：用 `gh pr create`（或 T3 的 `pull_request_create`）開 PR，等待「檢查」workflow 的必過檢查（`名冊`、`Windows（PowerShell 5.1）`、`Windows（PowerShell 7）`、`金鑰外洩`）全部通過。
 3. **直接合併**：CI 全綠後直接合併（`gh pr merge` 或 `pull_request_merge`）並清理已合併分支；合併回 `main` 後由 `now_tick.py` 查證 `gh run list --commit <sha>` 全綠才在狀態板 `NOW.md` 打勾。
-4. **發布穩定版本（tag）**：確認可發布的 `main` commit 後，建立並推送語意版本 tag（例如 `git tag -a v0.2.1 -m "發行說明"; git push origin v0.2.1`）。一般使用者端執行 `git fetch --tags --force; git checkout v0.2.1` 與 `install.ps1 -Tag v0.2.1` 即可升級，平日 `main` 上的變動不會波及已安裝的穩定版環境。
+4. **發布穩定版本（tag）**：確認可發布的 `main` commit 後，建立並推送語意版本 tag（例如 `git tag -a v1.0.0 -m "發行說明"; git push origin v1.0.0`）。一般使用者端執行 `git fetch --tags --force; git checkout v1.0.0` 與 `install.ps1 -Tag v1.0.0` 即可升級，平日 `main` 上的變動不會波及已安裝的穩定版環境。
 
 ## 更新 README 門面圖
 

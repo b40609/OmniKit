@@ -91,10 +91,12 @@ def slot_label(roster, tool):
 
 def marketplaces(roster):
     cfg = roster["config"]
+    ver_meta = {"metadata": {"version": str(cfg["version"])}} if cfg.get("version") else {}
     claude = {
         "name": cfg["marketplace"],
         "description": cfg["tagline"],
         "owner": {"name": cfg["owner"], "url": f"https://github.com/{cfg['owner']}"},
+        **ver_meta,
         "plugins": [],
     }
     for t in default_plugins(roster, "claude"):
@@ -111,6 +113,7 @@ def marketplaces(roster):
     codex = {
         "name": cfg["marketplace"],
         "interface": {"displayName": f"OmniKit · {cfg['owner']}"},
+        **ver_meta,
         "plugins": [
             {
                 "name": plugin_name(t),

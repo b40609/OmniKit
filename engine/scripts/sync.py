@@ -59,6 +59,7 @@ import codex_hooks
 import edition
 import homes
 import hook_python
+import omnikit_version
 import profiles
 import statedir
 from fsretry import retry
@@ -66,7 +67,7 @@ from fsretry import retry
 ROOT = Path(__file__).resolve().parents[2]
 AGENTS = ("claude-code", "codex", "antigravity")
 SHORT = {"claude-code": "claude", "codex": "codex", "antigravity": "antigravity"}
-PLUGIN_BASE_VERSION = "0.2.0"
+PLUGIN_BASE_VERSION = omnikit_version.OMNIKIT_VERSION
 MARKETPLACE_NAME = "omnikit-local"
 PLUGIN_ID = f"omnikit@{MARKETPLACE_NAME}"
 LEGACY_MARKER = ".omnikit.json"

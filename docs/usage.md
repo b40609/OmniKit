@@ -22,10 +22,10 @@
 
 **背景自動、不用打指令**：安全底線、護欄 hook（擋讀 `.env`、`--no-verify` 等繞過捷徑）、完工宣稱檢查、開新對話提醒、跨對話記憶熱頭，以及你說「驗收」「調研」「派子任務」「做不到」「評估這個工具」「改手機版」時自動觸發的 6 個 skill。手動入口只在你打指令時才動，平常不佔開場 Context。
 
-安裝完成後會自動開啟**本機網頁控制面板**（獨立面板預設在 `http://127.0.0.1:3780/`，包含首頁開箱精靈、專案 `NOW.md` 狀態板、精選工作台商店、Agent 健康檢查與額度、偏好設定五個分頁；若搭配 DeskCat，整合桌面與手機指揮台入口在 `http://127.0.0.1:8765/cockpit.html`），同時為你電腦上的 Agent 接上安全底線與防假完工護欄、13 個內建 skill（6 個高頻／護欄自動觸發 skill：`omnikit-verify`、`omnikit-dispatch`、`omnikit-research`、`omnikit-capabilities`、`omnikit-eval`、`omnikit-mobile-web`，加上 7 個零常駐描述的純手動斜線入口：`/omnikit` 與 `/ok`（同一個總選單）、`/ambitious`、`/omnikit-handoff`、`/omnikit-setup`、`/omnikit-mem`、`/omnikit-watch`），以及免金鑰精選工作台套件。**已經開著的對話不會重讀規則，新開的對話立即生效。**
+安裝完成後可按需開啟**本機網頁控制台**（獨立控制台預設在 `http://127.0.0.1:3780/`，收斂為環境設定、健康診斷、記憶瀏覽三個分頁，預設不常駐、不開機自啟；若搭配 DeskCat，整合指揮台入口在 `http://127.0.0.1:8765/cockpit.html`），同時為你電腦上的 Agent 接上 ~5 KB 精實安全底線與跨三家兩級確定性護欄、13 個內建 skill（6 個高頻／護欄自動觸發 skill：`omnikit-verify`、`omnikit-dispatch`、`omnikit-research`、`omnikit-capabilities`、`omnikit-eval`、`omnikit-mobile-web`，加上 7 個零常駐描述的純手動斜線入口：`/omnikit` 與 `/ok`（同一個總選單）、`/ambitious`、`/omnikit-handoff`、`/omnikit-setup`、`/omnikit-mem`、`/omnikit-watch`），以及免金鑰精選工作台套件。**已經開著的對話不會重讀規則，新開的對話立即生效。**
 
-- **最省事的設定方式**：直接在瀏覽器的控制面板首頁勾選目標套餐、AI 工作習慣（全部 9 項自由複選，預設開啟防假完工）與精選套件，按「一鍵套用」即可寫入單一事實來源 `~/.omnikit/kit.yaml` 並同步到所有已安裝的 Agent。若還沒有任何專案，也能在面板裡一鍵建立第一個專案與 3 句破冰提示詞，完全免建 GitHub 帳號即可使用本機 `NOW.md` 狀態板。
-- **對話內指令**：關閉面板後，隨時可在對話輸入 `/ok 面板`（或在任意目錄執行 `uv run ~/.omnikit/current/scripts/cockpit.py open`）重新打開；功能做完準備收尾前，輸入 `/ok 驗收` 執行防假完工真機與真瀏覽器檢查。
+- **個人化與工作台管理**：在對話輸入 `/ok 設定` 建立個人 profile，或用 `uv run engine/scripts/kit.py` 調整精選工具開關（設定寫入單一事實來源 `~/.omnikit/kit.yaml` 並同步到已安裝的 Agent）；安裝即自動初始化免建 GitHub 帳號的本機 `NOW.md` 狀態板。
+- **對話內指令**：隨時可在對話輸入 `/ok 面板`（或在任意目錄執行 `uv run ~/.omnikit/current/scripts/cockpit.py open`）按需打開本機控制台；功能做完準備收尾前，輸入 `/ok 驗收` 執行防假完工真機與真瀏覽器檢查。
 
 設定完開新的對話試試看：
 
@@ -164,14 +164,14 @@ uv run engine/scripts/profiles.py --migrate       # 舊版存在 repo 裡的 pro
 <details>
 <summary><b>裝好了，要去哪裡調整設定或開關工具？</b></summary>
 
-隨時在對話輸入 `/ok 面板`，或在任意目錄執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 打開本機控制面板，就能在網頁上檢視專案進度、啟停精選外掛與 MCP、調整習慣與防假完工攔截強度。修改後開新的對話即生效。
+隨時在對話輸入 `/ok 面板`，或在任意目錄執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 按需打開本機控制台，就能在網頁上調整完工回執攔截模式、執行健康診斷與瀏覽／搜尋／忘掉跨對話記憶；個人規則訪談可輸入 `/ok 設定`。修改後開新的對話即生效。
 
 </details>
 
 <details>
 <summary><b>不想用某個預設工具怎麼辦？</b></summary>
 
-打開本機控制面板切到「工作台」分頁，把該工具卡片右上角的開關關掉即可（或執行 `uv run engine/scripts/kit.py toggle <工具代號> --tier disabled`），會自動對這台電腦的設定目錄停用。
+執行 `uv run engine/scripts/kit.py toggle <工具代號> --tier disabled`，會自動對這台電腦的設定目錄停用該工具並記錄於 `~/.omnikit/kit.yaml`。
 
 </details>
 

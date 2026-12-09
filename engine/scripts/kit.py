@@ -1137,7 +1137,23 @@ def _cockpit():
     return collector, threads_gov
 
 
-def _quota_hint(state: Path, instance_id: str, *, model: str = "", pool_doc: dict[str, Any] | None = None) -> dict[str, Any]:
+def _home_for_state(state: Path, home: Path | None = None) -> Path | None:
+    """當 state 為非預設之隔離狀態目錄且未顯式指定 home 時，回傳 state.parent 防止穿透讀取宿主 ~/.t3 快取。"""
+    if home is not None:
+        return home
+    if homes.canonical(state) == homes.canonical(statedir.state_dir()):
+        return None
+    return state.parent
+
+
+def _quota_hint(
+    state: Path,
+    instance_id: str,
+    *,
+    model: str = "",
+    pool_doc: dict[str, Any] | None = None,
+    home: Path | None = None,
+) -> dict[str, Any]:
     """對話所在實例與模型對應額度桶的狀態（只顯示、不推薦）。
     正交原則：依對話模型選對應模型桶（如 Opus → 3p、Gemini → gemini），且只有 quota_exhausted 冷卻才算額度 known_exhausted；
     paused／停權／驗證鎖保留該桶真實額度狀態並標記不可自動派。"""
@@ -1147,7 +1163,8 @@ def _quota_hint(state: Path, instance_id: str, *, model: str = "", pool_doc: dic
     try:
         import account_pool
 
-        doc = pool_doc if pool_doc is not None else account_pool.load_dispatch_state(state)
+        eff_home = _home_for_state(state, home)
+        doc = pool_doc if pool_doc is not None else account_pool.load_dispatch_state(state, home=eff_home)
         is_agy = iid.startswith("antigravity")
         bkt = (account_pool.bucket_of("antigravity", model) if model else "gemini") if is_agy else None
         blk, why, code = account_pool.is_blocked(
@@ -1159,7 +1176,7 @@ def _quota_hint(state: Path, instance_id: str, *, model: str = "", pool_doc: dic
         q_state = "unknown"
         q_text = ""
         if is_agy:
-            aq = account_pool.effective_agy_quota((doc.get("accounts") or {}).get(iid) or {}, iid)
+            aq = account_pool.effective_agy_quota((doc.get("accounts") or {}).get(iid) or {}, iid, home=eff_home)
             st = account_pool._agy_bucket_status(aq, bkt, account_pool.utc_now(None)) if aq else None
             if st:
                 q_state = st.get("quota_state") or "unknown"
@@ -1178,7 +1195,7 @@ def _quota_hint(state: Path, instance_id: str, *, model: str = "", pool_doc: dic
         return {"quota_state": "unknown", "text": f"讀不到額度：{type(exc).__name__}"}
 
 
-def next_view(state: Path, *, refresh: bool = False, top: int = 3) -> dict[str, Any]:
+def next_view(state: Path, *, refresh: bool = False, top: int = 3, home: Path | None = None) -> dict[str, Any]:
     """讀（或 --refresh 重產）snapshot.json，排出跨專案前幾名：輪到你 → 可收割 → 在跑。
     讀取既有快照時一律以最新 threads.json sidecar 與 NOW.md 主線聯集重套排除規則；
     sidecar 讀失敗時暫停產出 GC 提案（避免主線清單不明而建議結案）。"""
@@ -1266,17 +1283,18 @@ def next_view(state: Path, *, refresh: bool = False, top: int = 3) -> dict[str, 
     ordered = ([x for x in queue if x.get("kind") == "needs_me"]
                + [x for x in queue if x.get("kind") == "harvestable"]
                + running)
+    eff_home = _home_for_state(state, home)
     pool_doc = None
     try:
         import account_pool
 
-        pool_doc = account_pool.load_dispatch_state(state)
+        pool_doc = account_pool.load_dispatch_state(state, home=eff_home)
     except Exception:  # noqa: BLE001
         pool_doc = None
     items = []
     for x in ordered[:max(1, top)]:
         items.append({**x, "quota": _quota_hint(state, x.get("provider_instance_id") or "",
-                                                model=str(x.get("model") or ""), pool_doc=pool_doc)})
+                                                model=str(x.get("model") or ""), pool_doc=pool_doc, home=eff_home)})
     return {
         "ok": True,
         "schema_version": snap.get("schema_version"),

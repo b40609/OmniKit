@@ -36,12 +36,14 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from collections import Counter
 from datetime import date as dt_date
 from pathlib import Path
 
 import dispatch  # 同目錄的 dispatch.py：子任務分派政策的檢查
 import dispositions  # 同目錄的 dispositions.py：工具決定帳的處置對照
+import omnikit_version  # 同目錄的 omnikit_version.py：單一版本號來源
 import profiles  # 同目錄的 profiles.py：這台選的 profile
 import yaml
 from jsonschema import Draft202012Validator
@@ -1120,8 +1122,335 @@ def check_routing_priors(data: Path) -> list[str]:
     return errors
 
 
+MAX_EXPERIMENTAL_FEATURES = 2
+REQUIRED_PROMOTION_GATES = (
+    "clean_home_install",
+    "non_omnikit_project",
+    "cross_family_no_mock_verify",
+)
+_HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
+_EXP_TAG_RE = re.compile(r"實驗中|\bexperimental\b", re.IGNORECASE)
+_DEFAULT_OFF_TAG_RE = re.compile(r"預設關(?:閉)?|\bdefault[- ]off\b", re.IGNORECASE)
+
+
+def _top_level_status_const(py_path: Path) -> str | None:
+    """靜態讀取 Python 檔頂層 STATUS = '...' 常數（不執行模組）。"""
+    try:
+        tree = ast.parse(py_path.read_text(encoding="utf-8-sig"), filename=str(py_path))
+    except (OSError, SyntaxError):
+        return None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "STATUS"
+                    and isinstance(node.value, ast.Constant)
+                    and isinstance(node.value.value, str)
+                ):
+                    return node.value.value
+        elif (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "STATUS"
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            return node.value.value
+    return None
+
+
+def _term_hits_line(term: str, line: str) -> bool:
+    """乾淨匹配實驗功能禁用詞：純 ASCII 英數代號走識別字邊界防子字串誤殺，含中文／空白／斜線詞組走大小寫無關匹配。"""
+    t = term.strip()
+    if not t:
+        return False
+    if t.isascii() and re.fullmatch(r"[A-Za-z0-9_-]+", t):
+        return bool(re.search(rf"(?<![A-Za-z0-9_-]){re.escape(t)}(?![A-Za-z0-9_-])", line, re.IGNORECASE))
+    return t.lower() in line.lower()
+
+
+def _check_readme_no_experimental(rm_file: Path, exp_features: list[dict]) -> list[str]:
+    """核對 README.md 穩定功能段落未混入 experimental 功能宣稱。
+    僅在章節標題或非標題單行同時明確標註「實驗中」與「預設關閉」時視為合理邊界說明，不誤殺；其餘穩定段落一律阻斷。"""
+    try:
+        raw = rm_file.read_text(encoding="utf-8")
+    except OSError as e:
+        return [f"{show(rm_file)}: 無法讀取 README：{e}"]
+    cleaned = _HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), raw)
+    errors: list[str] = []
+    in_fence = ""
+    heading_allows_exp = False
+    for lineno, line in enumerate(cleaned.splitlines(), 1):
+        m_fence = _FENCE_OPEN_RE.match(line)
+        if m_fence:
+            marker = m_fence.group(1)
+            if not in_fence:
+                in_fence = marker[0] * len(marker)
+            elif line.lstrip().startswith(in_fence):
+                in_fence = ""
+            continue
+        is_heading = False
+        if not in_fence:
+            m_head = _MD_HEADING_RE.match(line)
+            if m_head:
+                is_heading = True
+                htxt = m_head.group(1)
+                heading_allows_exp = bool(_EXP_TAG_RE.search(htxt) and _DEFAULT_OFF_TAG_RE.search(htxt))
+        if heading_allows_exp:
+            continue
+        if not is_heading and not in_fence and _EXP_TAG_RE.search(line) and _DEFAULT_OFF_TAG_RE.search(line):
+            continue
+        for feat in exp_features:
+            fid = str(feat["id"])
+            terms = list(dict.fromkeys([fid, *(str(x).strip() for x in (feat.get("readme_forbidden_terms") or []))]))
+            for term in terms:
+                if _term_hits_line(term, line):
+                    errors.append(
+                        f"{show(rm_file)}:{lineno}: 穩定功能段落不可混入實驗中功能「{fid}」宣稱（命中「{term}」）"
+                    )
+                    break
+    return errors
+
+
+def _verify_experimental_runtime_default_off(path_label: str, repo_root: Path, exp_ids: set[str]) -> list[str]:
+    """於全新隔離暫存目錄實證已知 experimental 功能確實為預設關閉（零觸碰真家目錄）。"""
+    scripts_dir = repo_root / "engine" / "scripts"
+    if not scripts_dir.is_dir():
+        return []
+    errors: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="ok-q21-") as tmp:
+        base = Path(tmp)
+        empty_home = base / "home"
+        empty_state = base / "state"
+        empty_proj = base / "proj"
+        for d in (empty_home, empty_state, empty_proj):
+            d.mkdir(parents=True, exist_ok=True)
+        if "mem_optional" in exp_ids and (scripts_dir / "mem_optional.py").is_file():
+            import mem_optional
+
+            cfg = mem_optional.load_config(empty_state, "Q21DefaultOffProbe")
+            ext = cfg.get("extract") if isinstance(cfg, dict) else {}
+            sem = cfg.get("semantic") if isinstance(cfg, dict) else {}
+            is_off = (
+                isinstance(ext, dict)
+                and ext.get("driver") == "default"
+                and not (ext.get("spare_cli") or {}).get("enabled")
+                and not (ext.get("local_model") or {}).get("enabled")
+                and isinstance(sem, dict)
+                and not sem.get("enabled")
+            )
+            if not is_off:
+                errors.append(f"{path_label}: 實驗功能「mem_optional」在空狀態目錄下未保持預設全關：{cfg!r}")
+        if "autoscan" in exp_ids and (scripts_dir / "autoscan_hook.py").is_file():
+            import autoscan_hook
+
+            iso_env = {
+                "USERPROFILE": str(empty_home),
+                "HOME": str(empty_home),
+                "OMNIKIT_STATE_DIR": str(empty_state),
+                "OMNIKIT_AUTOSCAN_HOME": str(empty_home),
+            }
+            notice = autoscan_hook.hint({"cwd": str(empty_proj)}, env=iso_env, home=empty_home)
+            if notice is not None or (empty_state / "autoscan" / "scan.json").exists():
+                errors.append(f"{path_label}: 實驗功能「autoscan」在全新家目錄下未保持預設關閉（輸出={notice!r}）")
+    return errors
+
+
+def check_features(
+    data: Path,
+    *,
+    readme_path: Path | None = None,
+    verify_runtime_default_off: bool = True,
+) -> tuple[list[str], dict]:
+    """Q21 單一權威功能清單與防半成品三條確定性檢查（data/features.yaml）：
+    1. 每項功能標註 stable 或 experimental，明載升級 stable 三關條件；
+    2. experimental 同時總數硬上限 <= 2（超過直接紅燈）；
+    3. experimental 必為預設關閉（default_enabled: false ＋ 程式碼／空目錄實證），且不混入 README.md 穩定功能段落。"""
+    path = data / "features.yaml"
+    is_canonical_repo = data.resolve() == (ROOT / "data").resolve()
+    if not path.is_file():
+        if is_canonical_repo:
+            return [f"{show(path)}: 找不到單一權威功能清單（Q21）"], {}
+        return [], {}
+    try:
+        doc = load_yaml(path)
+    except (OSError, yaml.YAMLError) as e:
+        return [f"{show(path)}: YAML 語法錯誤：{e}"], {}
+    if not isinstance(doc, dict):
+        return [f"{show(path)}: 頂層必須是 YAML 對應表"], {}
+
+    errors = schema_errors(validator("features.schema.json"), doc, path)
+    upd = doc.get("updated_at")
+    if isinstance(upd, str):
+        try:
+            dt_date.fromisoformat(upd)
+        except ValueError:
+            errors.append(f"{show(path)}: updated_at 日期不合法「{upd}」")
+
+    policy = doc.get("policy") if isinstance(doc.get("policy"), dict) else {}
+    max_exp = policy.get("max_experimental")
+    if not isinstance(max_exp, int) or isinstance(max_exp, bool) or not (0 <= max_exp <= MAX_EXPERIMENTAL_FEATURES):
+        errors.append(
+            f"{show(path)}: policy.max_experimental 必須為 0..{MAX_EXPERIMENTAL_FEATURES} 的整數（Q21 硬上限 <= {MAX_EXPERIMENTAL_FEATURES}）"
+        )
+        eff_cap = MAX_EXPERIMENTAL_FEATURES
+    else:
+        eff_cap = min(MAX_EXPERIMENTAL_FEATURES, max_exp)
+
+    if policy.get("experimental_requires_default_off") is not True:
+        errors.append(f"{show(path)}: policy.experimental_requires_default_off 必須為 true")
+    if policy.get("experimental_excluded_from_readme") is not True:
+        errors.append(f"{show(path)}: policy.experimental_excluded_from_readme 必須為 true")
+
+    gates_raw = policy.get("promotion_gates") if isinstance(policy.get("promotion_gates"), list) else []
+    gate_ids = [
+        str(g.get("id")).strip()
+        for g in gates_raw
+        if isinstance(g, dict) and isinstance(g.get("id"), str) and str(g.get("summary") or "").strip()
+    ]
+    missing_gates = [g for g in REQUIRED_PROMOTION_GATES if g not in gate_ids]
+    if missing_gates:
+        errors.append(f"{show(path)}: policy.promotion_gates 缺少 Q21 必備升級關卡：{', '.join(missing_gates)}")
+
+    features = doc.get("features") if isinstance(doc.get("features"), list) else []
+    if not features:
+        errors.append(f"{show(path)}: features 清單不可為空")
+        return errors, {}
+
+    repo_root = data.parent
+    check_files = is_canonical_repo or (repo_root / "engine").is_dir()
+    seen_ids: set[str] = set()
+    stable_ids: list[str] = []
+    exp_features: list[dict] = []
+
+    for idx, feat in enumerate(features):
+        if not isinstance(feat, dict):
+            errors.append(f"{show(path)}: features[{idx}] 必須為對應表")
+            continue
+        fid = str(feat.get("id") or "").strip()
+        fstatus = str(feat.get("status") or "").strip()
+        if not fid:
+            continue
+        if fid in seen_ids:
+            errors.append(f"{show(path)}: 功能 id 重複：{fid}")
+        seen_ids.add(fid)
+
+        eps = feat.get("entrypoints") if isinstance(feat.get("entrypoints"), list) else []
+        py_statuses: list[tuple[str, str]] = []
+        has_py_ep = False
+        for ep in eps:
+            if not isinstance(ep, str) or not ep.strip():
+                continue
+            ep_file = (repo_root / ep).resolve()
+            if not ep_file.is_relative_to(repo_root.resolve()):
+                errors.append(f"{show(path)}: 功能「{fid}」的 entrypoint「{ep}」穿出專案根目錄")
+                continue
+            if check_files and not ep_file.is_file():
+                errors.append(f"{show(path)}: 功能「{fid}」的 entrypoint「{ep}」不存在")
+                continue
+            if ep_file.is_file() and ep_file.suffix == ".py":
+                has_py_ep = True
+                st_const = _top_level_status_const(ep_file)
+                if st_const is not None:
+                    py_statuses.append((ep, st_const))
+
+        if fstatus == "experimental":
+            exp_features.append(feat)
+            if feat.get("default_enabled") is not False:
+                errors.append(f"{show(path)}: 實驗中功能「{fid}」必須預設關閉（default_enabled: false）")
+            terms = feat.get("readme_forbidden_terms")
+            if (
+                not isinstance(terms, list)
+                or not terms
+                or any(not isinstance(t, str) or len(t.strip()) < 2 for t in terms)
+            ):
+                errors.append(
+                    f"{show(path)}: 實驗中功能「{fid}」必須提供非空 readme_forbidden_terms（每項至少 2 字元）"
+                )
+            for ep, st_const in py_statuses:
+                if st_const != "實驗中":
+                    errors.append(
+                        f"{show(path)}: 實驗中功能「{fid}」的 {ep} 頂層 STATUS 為「{st_const}」，應為「實驗中」"
+                    )
+            if check_files and has_py_ep and not py_statuses:
+                errors.append(
+                    f"{show(path)}: 實驗中功能「{fid}」的 Python entrypoints 至少須有一檔宣告頂層 STATUS = '實驗中'"
+                )
+        elif fstatus == "stable":
+            stable_ids.append(fid)
+            for ep, st_const in py_statuses:
+                if st_const == "實驗中":
+                    errors.append(
+                        f"{show(path)}: 穩定功能「{fid}」的 {ep} 頂層仍殘留 STATUS = '實驗中'，升級時請一併更新"
+                    )
+
+    if len(exp_features) > eff_cap:
+        exp_names = "、".join(str(f.get("id")) for f in exp_features)
+        errors.append(
+            f"{show(path)}: 實驗中（experimental）功能共 {len(exp_features)} 項（{exp_names}），"
+            f"超過 Q21 硬上限 {eff_cap} 項（須先將既有實驗功能過三關升為 stable 或移除，才可新增）"
+        )
+
+    if verify_runtime_default_off and exp_features:
+        errors += _verify_experimental_runtime_default_off(
+            show(path), repo_root, {str(f["id"]) for f in exp_features}
+        )
+
+    rm_file = readme_path if readme_path is not None else (repo_root / "README.md")
+    if is_canonical_repo and not rm_file.is_file():
+        errors.append(f"{show(rm_file)}: 找不到 README.md，無法核對 Q21 實驗功能未混入穩定段落")
+    elif rm_file.is_file() and exp_features:
+        errors += _check_readme_no_experimental(rm_file, exp_features)
+
+    stats = {
+        "stable_count": len(stable_ids),
+        "experimental_count": len(exp_features),
+        "max_experimental": eff_cap,
+        "experimental_ids": [str(f["id"]) for f in exp_features],
+    }
+    return errors, stats
+
+
+def check_version_alignment(data: Path) -> list[str]:
+    """單一版本來源收斂守門：確保 data/omnikit.yaml、omnikit_version.OMNIKIT_VERSION、
+    sync.PLUGIN_BASE_VERSION 與 engine.cockpit.server.SERVER_VERSION 基底版本一致。"""
+    is_canonical_repo = data.resolve() == (ROOT / "data").resolve()
+    cfg_path = data / "omnikit.yaml"
+    yaml_ver = omnikit_version.read_yaml_version(data)
+    errors: list[str] = []
+    if is_canonical_repo and not yaml_ver:
+        errors.append(f"{show(cfg_path)}: 缺少合法語意版本欄位 version（格式 X.Y.Z）")
+        return errors
+    if yaml_ver is not None and yaml_ver != omnikit_version.OMNIKIT_VERSION:
+        errors.append(
+            f"{show(cfg_path)}: version「{yaml_ver}」與 omnikit_version.OMNIKIT_VERSION「{omnikit_version.OMNIKIT_VERSION}」不一致"
+        )
+    if is_canonical_repo:
+        import sync
+
+        if sync.PLUGIN_BASE_VERSION != omnikit_version.OMNIKIT_VERSION:
+            errors.append(
+                f"engine/scripts/sync.py: PLUGIN_BASE_VERSION「{sync.PLUGIN_BASE_VERSION}」"
+                f"與單一來源「{omnikit_version.OMNIKIT_VERSION}」不一致"
+            )
+        if str(ROOT) not in sys.path:
+            sys.path.insert(0, str(ROOT))
+        from engine.cockpit import server as cockpit_server
+
+        srv_base = str(cockpit_server.SERVER_VERSION).split("+", 1)[0]
+        if srv_base != omnikit_version.OMNIKIT_VERSION:
+            errors.append(
+                f"engine/cockpit/server.py: SERVER_VERSION 基底「{srv_base}」"
+                f"與單一來源「{omnikit_version.OMNIKIT_VERSION}」不一致"
+            )
+    return errors
+
+
 def check_governance(data: Path, skills_root: Path | None = None) -> list[str]:
-    """Commit 與 CI 治理檢查（patches.yaml、review_on 標記語法、eval_doc 參照、model-priors 授權白名單、常駐預算棘輪、Skill Linter 硬規則 SKL-001 到 SKL-009），與執行期 check() 解耦。"""
+    """Commit 與 CI 治理檢查（patches.yaml、review_on 標記語法、eval_doc 參照、model-priors 授權白名單、Q21 功能清單、單一版本號對齊、常駐預算棘輪、Skill Linter 硬規則 SKL-001 到 SKL-009），與執行期 check() 解耦。"""
     if skills_root is None:
         skills_root = _skills_root_for(data)
     skill_errors, _ = check_skills(
@@ -1135,6 +1464,8 @@ def check_governance(data: Path, skills_root: Path | None = None) -> list[str]:
         + check_public_roster(data)
         + check_baseline_eval_docs(data)
         + check_routing_priors(data)
+        + check_features(data)[0]
+        + check_version_alignment(data)
         + check_budget(data, skills_root)[0]
         + skill_errors
     )
@@ -1513,6 +1844,13 @@ def main():
                   + (f"/{body_cap:,} B。" if body_cap else " B（沒設 skill_body_max_bytes）。"))
         n_skills = sum(1 for sd in skills_dir.iterdir() if (sd / "SKILL.md").is_file())
         print(f"Skill Linter：{n_skills} 個 Skill、硬錯誤 0、軟警告 {len(skill_warnings)}。")
+    _, f_stats = check_features(data, verify_runtime_default_off=False)
+    if f_stats:
+        exp_list = f"（{'、'.join(f_stats['experimental_ids'])}）" if f_stats["experimental_ids"] else ""
+        print(
+            f"功能清單（Q21）：穩定 {f_stats['stable_count']} 項、"
+            f"實驗中 {f_stats['experimental_count']}/{f_stats['max_experimental']} 項{exp_list}（預設關閉、未混入 README）。"
+        )
     if skill_warnings:
         print(f"提醒（Skill Linter 軟警告，共 {len(skill_warnings)} 則{'；--strict-skills 視為失敗' if opts.strict_skills else ''}）：")
         for w in skill_warnings:
