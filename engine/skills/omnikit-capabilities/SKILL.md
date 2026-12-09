@@ -15,7 +15,7 @@ uv run scripts/run.py --cmd <名稱>    多找特定指令（可重複），例�
 uv run scripts/run.py --versions      加印每個指令的版本
 ```
 
-它會標出容易誤判的情況：Git Bash 只會自動補 `.exe`，所以只有 `.cmd` 的指令（例如 `t3.cmd`）在 Bash 打 `t3` 找不到；在 PowerShell 跑或打完整檔名就好。還有裝好之後才加進 PATH、舊的行程看不到的指令，以及開著但還沒接進某個 agent 的本機 MCP 端點。它只看檔案、PATH 與本機連線，不印金鑰。
+它會標出容易誤判的情況（只有 `.cmd` 的指令、裝好後才加進 PATH 的指令、還沒接進 agent 的本機 MCP 端點），只看檔案、PATH 與本機連線，不印金鑰。
 
 ## 2. 問工具自己
 
@@ -31,8 +31,6 @@ uv run scripts/run.py --versions      加印每個指令的版本
 
 1. 請使用者在這段對話打 `/mcp`，選 t3 按 Reconnect（這是非他不可的一步，一次講清楚）。
 2. 同時改走 `t3 thread` CLI（`t3_cli` 管道；PowerShell 打 `t3`，Git Bash 打 `t3.cmd`）。CLI 每次都重新連線，T3 起來了就能用。不要回答「派不了」。
-
-OmniKit 的 SessionStart hook（`engine/scripts/t3_watch.py`）會在開對話時檢查埠：連不上就把 T3 叫起來，並在 context 留一段同樣的提醒。
 
 ## 4. 回答
 

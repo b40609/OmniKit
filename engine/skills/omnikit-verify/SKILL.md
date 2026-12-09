@@ -5,7 +5,7 @@ description: 防假完工真機驗收：在宣告完成前抓出假綠燈（.ski
 
 # 防假完工真機驗收（omnikit-verify）
 
-為什麼要有這步：AI 寫完程式最常犯的錯是「只跑離線假資料單測全綠就說做好了，使用者一打開畫面或一跑安裝就壞」。本技能把業界頂尖團隊（Anthropic、Stripe、gstack）的防假完工流程變成任何專案都能直接執行的 4 步實證檢查。
+為什麼要有這步：AI 寫完程式最常犯的錯是「只跑離線假資料單測全綠就說做好了，使用者一打開畫面或一跑安裝就壞」。
 
 下面的腳本路徑在 `~/.omnikit/current/engine/scripts`（開發環境可用 repo 的 `engine/scripts`）；`uv` 不在 PATH 時用 `%LOCALAPPDATA%\Programs\uv\uv.exe`。
 

@@ -20,6 +20,9 @@ jobs:
       # 入口接線、刪舊孤兒與反假綠燈稽核（防假完工閘門 G2+G3）與單一事實來源／本機狀態板自我測試
       - run: uv run engine/scripts/wiring_audit.py --selftest
       - run: uv run engine/scripts/wiring_audit.py
+      # 考卷保護鎖（AGENTS.md 第 3 節）：PR 對基準分支刪減或放寬既有測試斷言就擋；功能正式退役在 commit 訊息寫 tests-removed: <理由>
+      - if: github.event_name == 'pull_request'
+        run: uv run engine/scripts/wiring_audit.py --check-tests
       - run: uv run engine/scripts/kit.py --selftest
       - run: uv run engine/scripts/status.py --selftest
       - run: uv run scripts/cockpit.py --selftest

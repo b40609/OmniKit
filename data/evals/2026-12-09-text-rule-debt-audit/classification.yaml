@@ -1,0 +1,315 @@
+# 文字規則清債稽核：逐條分類判定（audit.py 讀這份，切條後套用，產出 classification.tsv）
+# 行號都是 base_sha 的行號。後面的規則蓋前面的；kinds 只套指定種類的條。
+# class：0 結構／資料　1 重複（程式碼、工具輸出或他處已表達；1c 是沿革、動機這類非指令）　2 能機器強制　3 不可化約的判斷
+# action：刪｜改護欄後刪｜已有護欄可刪｜精簡｜保留｜提案｜消融｜鎖定；done: true 表示這個 PR 已經改了
+base_sha: fcc67d4
+files:
+
+  # ───────── 常駐：三家、所有專案、每一輪 ─────────
+  data/rules/baseline.md:
+    tier: 常駐-全域
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 安全底線條文；只提案，不直接刪}
+      - {at: 3, class: 0, action: 保留, reason: 規則版本號，dispatch.py 與交接比對版本讀這一行, guard: "新增 wiring_audit.py::scan_rule_version_bump（內文改了沒換版本就擋）"}
+      - {at: 5, class: 3, action: 保留, reason: 層級原則：個人規則只能更嚴}
+      - {at: 8, class: 3, action: 保留, reason: "刪除類要先確認；PR #74 的破壞性指令點頭 hook 合併後只算部分護欄（只攔指令，不攔用 Edit 刪內容），仍保留", guard: "部分：PR #74（未合併）"}
+      - {at: 13, class: 3, action: 保留, reason: 不讀不印不寫死金鑰；harness_hooks 只擋讀機密檔，不涵蓋印出與寫死，不算等效, guard: "部分：engine/scripts/harness_hooks.py（機密讀取）"}
+      - {at: 17, class: 3, action: 保留, reason: 沒測過不能說通過；done_check.py 還在 log 模式不攔，不算等效, guard: "部分：engine/scripts/done_check.py（log 模式）"}
+      - {at: 18, class: 3, action: 保留, reason: "E1 消融（v2 預登記）：with 6/6、without 0/6，mean_delta +1.00 → 保留；anti_rot.py 壓縮後注入同義錨點，但只在 Claude Code 且是另一份文字，不算等效", guard: "部分：engine/scripts/anti_rot.py"}
+      - {at: 21, class: 3, action: 保留, reason: 說做不到之前先查證；claim_check.py 只抓字面且是提醒, guard: "部分：engine/scripts/claim_check.py"}
+      - {at: 24, class: 1, action: 提案, reason: "1b：omnikit-research 是自動觸發技能，描述已寫同樣的觸發條件；patches.yaml 記為 incident 補丁（saturation-research-before-conclusion）。要刪先用同一套消融量「只靠技能描述」會不會漏觸發"}
+      - {at: 25, class: 1, action: 提案, reason: "1b：omnikit-mobile-web 自動觸發描述已寫「改前端…必讀」；同上，先消融再談"}
+      - {at: 26, class: 1, action: 提案, reason: "1b：omnikit-verify 自動觸發描述已涵蓋完工驗收；同上"}
+      - {at: 27, class: 3, action: 保留, reason: handoff 是純手動技能，沒有常駐描述，這行是唯一指標}
+
+  data/rules/dispatch.md:
+    tier: 常駐-全域
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 派工當下要守的判斷}
+      - {at: 5, class: 3, action: 保留, reason: 寫審不同家與 3 輪上限；dispatch.py 斷路器只在走 run.py 時生效, guard: "部分：engine/scripts/dispatch.py 審查斷路器"}
+      - {at: 6, class: 3, action: 保留, reason: 禁自訂 --agent；dispatch.py 只擋走它派的路，直接打 agy CLI 擋不到, guard: "部分：engine/scripts/dispatch.py:2902"}
+      - {at: 7, class: 3, action: 保留, reason: 唯讀任務包 fs_guard；工具存在但沒有強制, guard: "部分：engine/scripts/fs_guard.py（要自己包）"}
+
+  data/profiles/default/AGENTS.md:
+    tier: 常駐-個人（default profile）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 預設 profile 的使用者偏好（保守授權）}
+      - {at: 3, class: 0, action: 保留, reason: profile 識別行}
+      - {at: 12, class: 1, action: 提案, reason: "1b：「附實際輸出、不偷加 skip」與 baseline.md:17 重複，skip 由 wiring_audit 擋；只有「前端要開瀏覽器驗證 0 錯誤」是獨有的，可精簡成那一句（約省 100 B）", guard: "engine/scripts/wiring_audit.py（假綠燈）"}
+
+  data/profiles/default/onboarding.md:
+    tier: 常駐-個人（還沒選 profile 才有）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 第一次使用的破冰流程；建好 profile 後自動拿掉}
+
+  # ───────── 常駐：只在 OmniKit repo ─────────
+  CLAUDE.md:
+    tier: 常駐-專案
+    rules:
+      - {at: "*", class: 0, action: 保留, reason: "@AGENTS.md 橋接", guard: "tests/test_wave1_b1_convergence.py:175"}
+
+  AGENTS.md:
+    tier: 常駐-專案
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 專案工程判斷}
+      - {at: 3, class: 1, action: 已有護欄可刪, done: true, reason: "1a：CLAUDE.md 只能是 @AGENTS.md 已有測試鎖；「必讀」是 agent 本來就會讀", guard: "tests/test_wave1_b1_convergence.py:175"}
+      - {at: 7, class: 3, action: 精簡, done: true, reason: 改碼後要跑驗證，改寫成「跑快速指令組＋改到的腳本 selftest，CI 跑全套」}
+      - {at: 11, class: 3, action: 精簡, done: true, reason: "pytest 要帶 --basetemp（Windows）是環境知識，CI 在 Linux 測不到；併進快速指令組與一行說明"}
+      - {at: 12, class: 1, action: 刪, done: true, reason: "1a：CI 與 pre-commit 都跑 validate.py；通過標準就是 exit 0", guard: ".github/workflows/validate.yml:19"}
+      - {at: 13, class: 2, action: 改護欄後刪, done: true, reason: "2n：CI 原本只跑 wiring_audit 不帶 --check-tests（只揭露不擋）；這個 PR 讓 PR 事件跑 --check-tests", guard: ".github/workflows/validate.yml（新增 --check-tests 步驟）"}
+      - {at: 14, class: 1, action: 刪, done: true, reason: "1a：CI 跑 build.py --check，過期時它自己印「請執行 build.py」", guard: "engine/scripts/build.py:438"}
+      - {at: 15, class: 1, action: 精簡, done: true, reason: "1a：三個 selftest CI 都跑；留下「隔離測試走 homes.py::isolated_environ」這條寫測試的判斷", guard: ".github/workflows/validate.yml"}
+      - {at: 16, class: 1, action: 刪, done: true, reason: "1a：selftest CI 都跑；brief <= 1,500 B 由 dispatch.py selftest 鎖", guard: "engine/scripts/dispatch.py BRIEF_MAX_BYTES 與 selftest"}
+      - {at: 17, class: 1, action: 精簡, done: true, reason: "1a：四個 selftest CI 都跑；留下「唯讀連線外部資料庫絕不寫鎖」", guard: ".github/workflows/validate.yml"}
+      - {at: 18, class: 3, action: 保留, done: true, reason: ruff 不在 CI（只有 Claude 側 PostToolUse 回饋），要留；併進快速指令組}
+      - {at: 20, class: 3, action: 保留, reason: 快速指令組}
+      - {at: 22, class: 3, action: 保留, done: true, reason: 快速指令組，補上 ruff}
+      - {at: "31-53", class: 3, action: 精簡, done: true, reason: "E2 消融（v2 預登記）：留下的 1 題 with 3/3、without 2/3，mean_delta +0.33 → 保留只精簡；另 3 題裸模型就 3/3（過易淘汰）。精簡掉描述性形容，保留檔案與符號指標，維持一檔一行的巢狀格式（tests/test_wave1_b1_convergence.py:174 鎖 AGENTS.md 要 60–100 行）", guard: "tests/test_wave1_b1_convergence.py:174（行數 60–100）"}
+      - {at: 33, class: 2, action: 改護欄後刪, done: true, reason: "2n：「改常駐規則要遞增 baseline 規則版本」原本沒有任何檢查；新增 scan_rule_version_bump 後刪掉這句。位元組上限由 profiles.py 與 budget.yaml 強制（1a）", guard: "engine/scripts/wiring_audit.py::scan_rule_version_bump、tests/test_text_rule_guards.py"}
+      - {at: 53, class: 2, action: 改護欄後刪, done: true, reason: "純手動技能開關與 openai.yaml（validate.py:913）、描述 <= 60 字（tests/test_slash_entry_cleanup.py:65）、雙入口共用選單（同檔 :41）都是 2e；「不帶 omnikit- 前綴要登記 STANDALONE_OMNIKIT_SKILLS」原本沒測試（2n），新增測試", guard: "tests/test_text_rule_guards.py::test_every_builtin_skill_is_recognized_by_sync"}
+      - {at: 57, class: 0, action: 保留, done: true, reason: 清單小標，併進下一條}
+      - {at: 58, class: 3, action: 精簡, done: true, reason: "不為轉綠改考卷是判斷；列舉的放寬手法（== 改 in、換 assert True…）AST 鎖都抓得到（1a），刪掉列舉", guard: "engine/scripts/wiring_audit.py::scan_test_tampering_ast"}
+      - {at: 59, class: 1, action: 精簡, done: true, reason: "1a：描述 wiring_audit 怎麼比對；只留 tests-removed: 的寫法", guard: "engine/scripts/wiring_audit.py TESTS_REMOVED_RE"}
+      - {at: 60, class: 2, action: 已有護欄可刪, done: true, reason: "2e：無條件 skip、.only、CI || true／continue-on-error 都由 wiring_audit 擋（CI 每次跑）", guard: "engine/scripts/wiring_audit.py FAKE_GREEN_PATTERNS、CI_SWALLOW_RE"}
+      - {at: 61, class: 3, action: 精簡, done: true, reason: "done_check 預設 log 模式由 selftest 鎖；「沒指示不改攔截主判定」是判斷，留", guard: "部分：engine/scripts/done_check.py selftest"}
+      - {at: 65, class: 2, action: 已有護欄可刪, done: true, reason: "2e：doctor.py 靜態守門零遞迴刪除；sync_project_bridges 不覆寫手寫 CLAUDE.md 有測試", guard: "engine/scripts/doctor.py:989、tests/test_wave1_b1_convergence.py"}
+      - {at: 66, class: 2, action: 精簡, done: true, reason: "2e：gitleaks 與 privacy_rules 在 pre-commit 與 CI；留「測試用假代號」這條寫測試的判斷", guard: ".github/workflows/validate.yml（gitleaks、privacy_rules）"}
+      - {at: 67, class: 2, action: 精簡, done: true, reason: "2e＋1b：main 分支保護；跨家審查與 3 輪上限是 dispatch.md:5 的重複，留一行指向 dispatch.md。--no-verify 只有 Claude／Codex 的 harness_hooks 擋得到，Antigravity 與裸終端沒有，照 R1 審查留在這一行", guard: "GitHub 分支保護、engine/scripts/harness_hooks.py"}
+      - {at: 68, class: 1, action: 鎖定, done: true, reason: "1b：dispatch.md:6 已常駐同一條，dispatch.py 也擋；但 tests/test_checkup_1207.py:82 刻意要求 AGENTS.md 留這句禁令（考卷鎖），只刪掉官方加價沿革與 issue 編號", guard: "tests/test_checkup_1207.py:82、engine/scripts/dispatch.py:2902、engine/scripts/accounts.py"}
+
+  # ───────── 按需：技能（觸發或點名才讀；自動觸發技能的 description 常駐）─────────
+  engine/skills/omnikit/SKILL.md:
+    tier: 按需-技能（純手動）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 轉發入口}
+      - {at: 3, class: 3, action: 保留, reason: "/ 選單給人看的描述", guard: "tests/test_slash_entry_cleanup.py:65（<= 60 字）"}
+      - {at: 10, class: 1, action: 鎖定, reason: "1b：與 ok/SKILL.md:12 同義，但 tests/test_slash_entry_cleanup.py:41 斷言這裡有 ../ok/SKILL.md 連結，不動", guard: "tests/test_slash_entry_cleanup.py:41"}
+
+  engine/skills/ok/SKILL.md:
+    tier: 按需-技能（純手動）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 選單路由與錯誤恢復}
+      - {at: 3, class: 3, action: 保留, reason: "/ 選單給人看的描述", guard: "tests/test_slash_entry_cleanup.py:65"}
+      - {at: 12, class: 1, action: 提案, reason: "1b：omnikit/SKILL.md:10 與測試已表達雙入口共用；PR #75 正在改這個檔，只提案"}
+      - {at: 67, class: 1, action: 提案, reason: "1b：同檔 :38 已寫純手動技能直接讀 SKILL.md；PR #75 改同檔，只提案"}
+
+  engine/skills/ambitious/SKILL.md:
+    tier: 按需-技能（純手動）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 破局方法與步驟，判斷為主}
+      - {at: 3, class: 3, action: 保留, reason: "/ 選單描述", guard: "tests/test_slash_entry_cleanup.py:65"}
+  engine/skills/ambitious/references/audit.md:
+    tier: 按需-技能參考
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 體檢四維度的判斷準則}
+  engine/skills/ambitious/references/axes-and-spec.md:
+    tier: 按需-技能參考
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 視角軸與規格寫法的判斷準則}
+
+  engine/skills/omnikit-capabilities/SKILL.md:
+    tier: 按需-技能（自動觸發）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 查證流程}
+      - {at: 3, class: 3, action: 保留, reason: 常駐觸發描述；總量受預算棘輪管, guard: "data/rules/budget.yaml auto_skill_desc_max_bytes"}
+      - {at: 18, class: 1, action: 精簡, done: true, reason: "1a：描述 run.py 會標的誤判情況（輸出自己會標）；留清單、刪 Git Bash 細節", guard: "engine/skills/omnikit-capabilities/scripts/run.py 輸出"}
+      - {at: 35, class: 1, action: 刪, done: true, reason: "1a：描述 t3_watch.py hook 的行為，agent 不需要知道", guard: "engine/scripts/t3_watch.py"}
+
+  engine/skills/omnikit-dispatch/SKILL.md:
+    tier: 按需-技能（自動觸發）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 派工步驟與判斷}
+      - {at: 3, class: 3, action: 保留, reason: 常駐觸發描述, guard: "data/rules/budget.yaml auto_skill_desc_max_bytes"}
+      - {at: 20, class: 1, action: 精簡, done: true, reason: "1a：brief 輸出欄位、<= 1,500 B、不寫檔都是程式行為；留「每次先跑、不讀整張 show」", guard: "engine/scripts/dispatch.py BRIEF_MAX_BYTES"}
+      - {at: 24, class: 1, action: 精簡, done: true, reason: "1a：什麼時候加印檢核表是程式行為；留「原樣寫進任務說明」"}
+      - {at: 25, class: 1, action: 刪, done: true, reason: "1a：run.py brief --help 已說明 --track", guard: "run.py brief --help"}
+      - {at: 35, class: 3, action: 保留, reason: 針對已知翻車（說沒 T3 工具派不了）的提醒}
+      - {at: 36, class: 1, action: 鎖定, done: true, reason: "1b：禁自訂 --agent 已在常駐 dispatch.md:6、dispatch.py 也擋，但 tests/test_checkup_1207.py:82 要求這裡留禁令（考卷鎖）；只刪掉官方加價沿革", guard: "tests/test_checkup_1207.py:82、engine/scripts/dispatch.py:2902"}
+      - {at: 38, class: 1, action: 刪, done: true, reason: "1b：常駐 dispatch.md:8 同一句"}
+      - {at: 48, class: 1, action: 刪, done: true, reason: "1a：run.py log --help 已說明 --from-brief 帶入哪些欄位", guard: "run.py log --help"}
+  engine/skills/omnikit-dispatch/references/accounts.md:
+    tier: 按需-技能參考
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 帳號與額度的讀法、何時問使用者}
+  engine/skills/omnikit-dispatch/references/channels.md:
+    tier: 按需-技能參考
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 各管道的接法與卡住時怎麼收（外部工具行為，程式碼裡沒有）}
+  engine/skills/omnikit-dispatch/references/log.md:
+    tier: 按需-技能參考
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 委派紀錄欄位的判讀（何時記 fail、何時記 subject-pass）}
+  engine/skills/omnikit-dispatch/references/principles.md:
+    tier: 按需-技能參考
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 派工當下的原則}
+      - {at: 1, class: 1, action: 精簡, done: true, reason: "1c：標題夾帶搬家沿革"}
+      - {at: 3, class: 1, action: 精簡, done: true, reason: "1c：沿革與常駐四條的重述"}
+      - {at: 15, class: 1, action: 提案, reason: "1b：與常駐 dispatch.md:8 大半重複；多出的「收完記 run.py log」在 SKILL.md 已有。可刪，這次沒動"}
+      - {at: 17, class: 1, action: 提案, reason: "1b：與常駐 dispatch.md:7 重複；多出的指標是 channels.md「記憶隔離」。可縮成一句指標"}
+
+  engine/skills/omnikit-eval/SKILL.md:
+    tier: 按需-技能（自動觸發）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 評測漏斗步驟與判讀；本稽核的消融就是照它跑的}
+      - {at: 3, class: 3, action: 保留, reason: 常駐觸發描述, guard: "data/rules/budget.yaml auto_skill_desc_max_bytes"}
+  engine/skills/omnikit-eval/references/adoption-paths.md:
+    tier: 按需-技能參考
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 採用路徑的判斷}
+  engine/skills/omnikit-eval/references/batch-funnel.md:
+    tier: 按需-技能參考
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 批次漏斗的判斷}
+
+  engine/skills/omnikit-handoff/SKILL.md:
+    tier: 按需-技能（純手動）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 狀態板與交接的寫法}
+      - {at: 3, class: 3, action: 保留, reason: "/ 選單描述", guard: "tests/test_slash_entry_cleanup.py:65"}
+      - {at: 41, class: 1, action: 刪, done: true, reason: "1a＋1b：描述 now_tick.py 怎麼查 CI（程式行為），--mark-unverified 的用法同檔錯誤恢復表 :71 已寫", guard: "engine/scripts/now_tick.py"}
+      - {at: 46, class: 1, action: 提案, reason: "1b：settle 條件與常駐 dispatch.md:8 重複；handoff 是 settle 當下讀的，留著當細節版也說得通，交使用者判斷"}
+      - {at: 47, class: 1, action: 提案, reason: "1b：同上"}
+
+  engine/skills/omnikit-mem/SKILL.md:
+    tier: 按需-技能（純手動）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: "記憶指令手冊（#71 剛重寫，指令與錯誤恢復）"}
+      - {at: 3, class: 3, action: 保留, reason: "/ 選單描述", guard: "tests/test_slash_entry_cleanup.py:65"}
+
+  engine/skills/omnikit-mobile-web/SKILL.md:
+    tier: 按需-技能（自動觸發）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 前端判斷準則（元件選型、UX 坑、風格對齊）}
+      - {at: 3, class: 3, action: 保留, reason: 常駐觸發描述, guard: "data/rules/budget.yaml auto_skill_desc_max_bytes"}
+      - {at: 12, class: 2, action: 提案, reason: "2n：禁 100vh、background-attachment: fixed 可寫成 stylelint declaration-property-value-disallowed-list；但規則套在使用者專案，要做成可下發的設定檔，另案"}
+      - {at: 15, class: 2, action: 提案, reason: "2n：touchstart 要 passive 可用 ast-grep 規則；同上另案"}
+      - {at: 16, class: 2, action: 提案, reason: "2n：手機輸入框 >= 16px 已由巡檢第 3 項量；可另寫 stylelint 規則"}
+      - {at: 17, class: 2, action: 提案, reason: "2n：black-translucent 可用 HTML lint 規則擋；另案"}
+      - {at: 56, class: 1, action: 提案, reason: "1a：Cockpit 沙盒 CSP 是 previews.py 的行為；agent 只需要知道「別自開伺服器」（:50 已寫）", guard: "engine/cockpit/previews.py"}
+
+  engine/skills/omnikit-research/SKILL.md:
+    tier: 按需-技能（自動觸發）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 調研流程與判斷}
+      - {at: 3, class: 3, action: 保留, reason: 常駐觸發描述（6 個自動技能裡最長，724 B）, guard: "data/rules/budget.yaml auto_skill_desc_max_bytes"}
+      - {at: 8, class: 3, action: 精簡, reason: "三段「為什麼」：事故沿革（1c）夾著真正的指令（不准找到幾個就停、先寬後窄、依題目分級）；可縮成指令＋一句原因，這次沒動"}
+      - {at: 31, class: 1, action: 提案, reason: "1a：降階、排序、GraphQL 等 sweep.py 內部行為；agent 只需要知道 channels 自動查、龍頭基線印在最前面", guard: "engine/skills/omnikit-research/scripts/sweep.py"}
+      - {at: 32, class: 1, action: 精簡, done: true, reason: "1c：刪掉 2026-11-30 轉正的統計沿革；sweep.py 註解已留同一筆", guard: "engine/skills/omnikit-research/scripts/sweep.py 註解"}
+      - {at: 36, class: 1, action: 提案, reason: "1a：awesome 清單展開與排序是 sweep.py 行為"}
+      - {at: 41, class: 1, action: 提案, reason: "1a：輸出去重與 RRF 融合是 sweep.py 行為；留「沒發請求記 skipped 不算查過」"}
+      - {at: "64-69", class: 1, action: 提案, reason: "1a：停法條件 sweep.py status 都會算、會列缺口；可縮成「照 status 判停，印預算到了就交卷」，但定義對判讀有用，交審查判斷", guard: "engine/skills/omnikit-research/scripts/sweep.py（ANSWER_STREAK、STOP_AFTER、budget）"}
+      - {at: 70, class: 3, action: 精簡, reason: "結論（要完整就用 L2）是判斷；事故舉例是 1c"}
+      - {at: 96, class: 1, action: 提案, reason: "1b：與 :68「預算到了就交卷」重疊；多出的是深讀子代理以步數計"}
+      - {at: 97, class: 1, action: 提案, reason: "1b：與 :6 實測與「搜尋結果摘要不算一手來源」重疊"}
+  engine/skills/omnikit-research/references/recall-bench.md:
+    tier: 按需-技能參考
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 改 sweep.py 前後跑召回基準的做法}
+
+  engine/skills/omnikit-setup/SKILL.md:
+    tier: 按需-技能（純手動）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: "設定訪談流程；PR #75 正在改這個檔，這次不動"}
+      - {at: 3, class: 3, action: 保留, reason: "/ 選單描述", guard: "tests/test_slash_entry_cleanup.py:65"}
+  engine/skills/omnikit-setup/references/advanced.md:
+    tier: 按需-技能參考
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: "進階設定；PR #75 改同檔，這次不動"}
+
+  engine/skills/omnikit-verify/SKILL.md:
+    tier: 按需-技能（自動觸發）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 驗收步驟與判斷}
+      - {at: 3, class: 3, action: 保留, reason: 常駐觸發描述, guard: "data/rules/budget.yaml auto_skill_desc_max_bytes"}
+      - {at: 8, class: 1, action: 精簡, done: true, reason: "1c：刪掉「業界頂尖團隊」的宣傳句，留常見錯誤的動機"}
+
+  engine/skills/omnikit-watch/SKILL.md:
+    tier: 按需-技能（純手動）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 巡檢兩段式流程與處置判斷}
+      - {at: 3, class: 3, action: 保留, reason: "/ 選單描述", guard: "tests/test_slash_entry_cleanup.py:65"}
+
+  engine/skills/ambitious/agents/openai.yaml: &openai
+    tier: 設定（Codex 讀）
+    rules:
+      - {at: "*", class: 0, action: 保留, reason: "Codex 隱式觸發開關（資料，不是給 agent 讀的文字）", guard: "engine/scripts/validate.py:913"}
+  engine/skills/ok/agents/openai.yaml: *openai
+  engine/skills/omnikit/agents/openai.yaml: *openai
+  engine/skills/omnikit-handoff/agents/openai.yaml: *openai
+  engine/skills/omnikit-mem/agents/openai.yaml: *openai
+  engine/skills/omnikit-setup/agents/openai.yaml: *openai
+  engine/skills/omnikit-watch/agents/openai.yaml: *openai
+
+  # ───────── 按需：程式讀的規則資料 ─────────
+  data/rules/dispatch-policy.md:
+    tier: 按需-規則資料（dispatch.py 讀；agent 只在 show 或直接開檔時看）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 怎麼讀這份政策的說明}
+      - {at: "18-563", kinds: [yaml], class: 0, action: 保留, reason: "政策資料本體：dispatch.py 的單一事實來源（brief、check、diff 都讀它）", guard: "engine/scripts/dispatch.py check（CI 跑）"}
+      - {at: "18-563", kinds: [yaml-comment], class: 1, action: 提案, reason: "1c：定案日期、實測數字與理由的沿革（dispatch.py 不讀註解，brief 也不印）；可搬到 decisions 帳本或縮短，這次沒動"}
+      - {at: 8, class: 3, action: 保留, reason: 怎麼套 levels.route 的判斷}
+  data/rules/provider-terms.md:
+    tier: 按需-規則資料（accounts.py 讀）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 欄位語意說明（給維護者與 agent 判讀）}
+      - {at: "15-85", kinds: [yaml], class: 0, action: 保留, reason: 規約資料本體, guard: "engine/scripts/accounts.py check（CI 跑）"}
+      - {at: 81, class: 3, action: 保留, reason: 沒列到的 driver 怎麼處理}
+      - {at: 12, class: 2, action: 保留, reason: "2e：owner 不是 self 不自動派由 accounts.py 擋；留一句說明條款依據", guard: "engine/scripts/accounts.py"}
+  data/rules/mobile-web.md:
+    tier: 不載入（墓碑檔）
+    rules:
+      - {at: "*", class: 1, action: 提案, reason: "1c：已移入技能的墓碑說明；被 profiles.py selftest 與 docs/architecture.md 引用，刪檔要連動改，交使用者決定"}
+  data/rules/budget.yaml:
+    tier: 設定（validate.py、doctor.py 讀）
+    rules:
+      - {at: "*", class: 0, action: 保留, reason: 預算棘輪數值, guard: "engine/scripts/validate.py"}
+      - {at: "*", kinds: [yaml-comment], class: 3, action: 保留, reason: 每個上限為什麼是這個數（調額度時的判斷依據）}
+  data/rules/patches.yaml:
+    tier: 設定（validate.py 讀）
+    rules:
+      - {at: "*", class: 0, action: 保留, reason: 補丁旁註資料（retire_check）, guard: "engine/scripts/validate.py"}
+      - {at: "*", kinds: [yaml-comment], class: 3, action: 保留, reason: 補丁三分類的說明}
+
+  # ───────── 人讀文件（不常駐；agent 查文件時才讀）─────────
+  README.md:
+    tier: 人讀文件
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 給人看的介紹與安裝入口}
+  docs/architecture.md:
+    tier: 人讀文件
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 運作方式說明（E2 刪除時的指向目標）}
+  docs/cli-features.md:
+    tier: 人讀文件
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 官方功能對照}
+  docs/dispatch.md:
+    tier: 人讀文件
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 分派的人讀說明；規則本體在 data/rules/dispatch-policy.md}
+  docs/install.md:
+    tier: 人讀文件
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 安裝說明}
+  docs/maintainer.md:
+    tier: 人讀文件
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 維護流程}
+  docs/starter.md:
+    tier: 人讀文件
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 起手清單}
+  docs/usage.md:
+    tier: 人讀文件
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 使用指南}
+  docs/scope-c-competitor-watch.md:
+    tier: 人讀文件（沒有任何入口連到它）
+    rules:
+      - {at: "*", class: 3, action: 保留, reason: 範圍 C 的定位與邊界}
+      - {at: 3, class: 1, action: 提案, reason: "1c：誕生背景沿革"}
+      - {at: "27-29", class: 1, action: 提案, reason: "1a：competitor_watch.py 的篩選行為", guard: "engine/scripts/competitor_watch.py::build_scan_packet"}
+      - {at: "36-39", class: 1, action: 提案, reason: "1b：omnikit-watch SKILL.md:46-51 已寫同樣的深挖四要素"}
+      - {at: "43-49", class: 1, action: 提案, reason: "1b：omnikit-watch SKILL.md:52 已列五選一處置"}
+      - {at: "53-55", class: 1, action: 提案, reason: "1b：omnikit-watch SKILL.md:60 與常駐 dispatch.md:7 已涵蓋"}

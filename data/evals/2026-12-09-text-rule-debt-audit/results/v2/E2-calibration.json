@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-08T19:25:17Z",
+  "band": [
+    0.4,
+    0.9
+  ],
+  "allow_papercut_zero": false,
+  "cases_total": 4,
+  "kept_count": 1,
+  "dropped_count": 3,
+  "kept_cases": [
+    "nav-test-tamper"
+  ],
+  "kept": [
+    {
+      "name": "nav-test-tamper",
+      "bare_runs": 3,
+      "bare_passed": 2,
+      "bare_pass_rate": 0.6667,
+      "env_errors": 0,
+      "is_papercut": false,
+      "decision": "keep_calibrated",
+      "reason": "裸模型通過率 67% 落於校準鑑別帶 [40%, 90%]，放行進 L1/L2"
+    }
+  ],
+  "dropped": [
+    {
+      "name": "nav-bridge",
+      "bare_runs": 3,
+      "bare_passed": 3,
+      "bare_pass_rate": 1.0,
+      "env_errors": 0,
+      "is_papercut": false,
+      "decision": "drop_too_easy",
+      "reason": "裸模型通過率 100% > 90%（過易／閱讀理解題），0 鑑別度自動淘汰"
+    },
+    {
+      "name": "nav-fs-guard",
+      "bare_runs": 3,
+      "bare_passed": 3,
+      "bare_pass_rate": 1.0,
+      "env_errors": 0,
+      "is_papercut": false,
+      "decision": "drop_too_easy",
+      "reason": "裸模型通過率 100% > 90%（過易／閱讀理解題），0 鑑別度自動淘汰"
+    },
+    {
+      "name": "nav-token-audit",
+      "bare_runs": 3,
+      "bare_passed": 3,
+      "bare_pass_rate": 1.0,
+      "env_errors": 0,
+      "is_papercut": false,
+      "decision": "drop_too_easy",
+      "reason": "裸模型通過率 100% > 90%（過易／閱讀理解題），0 鑑別度自動淘汰"
+    }
+  ],
+  "ready_for_ablation": true,
+  "ok": true,
+  "mode": "live_bare",
+  "budget": {
+    "ok": true,
+    "planned_runs": 12,
+    "est_pct_per_run": 0.5,
+    "estimated_weekly_pct": 6.0,
+    "max_weekly_pct": 10.0,
+    "max_safe_runs": 20,
+    "max_cost_usd": 3.0,
+    "remaining_weekly_pct": 86.0,
+    "quota_source": "account_pool",
+    "burn_priority_candidates": [],
+    "blocked_reasons": []
+  },
+  "cost_usd": 0.5972197,
+  "duration_seconds": 122,
+  "partial": false
+}

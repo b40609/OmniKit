@@ -1,0 +1,235 @@
+{
+  "schemaVersion": 1,
+  "claudeVersion": "2.1.339",
+  "startedAt": "2026-12-08T19:25:41.868Z",
+  "durationSeconds": 60,
+  "costUsd": 0.2950406,
+  "partial": false,
+  "suite": {
+    "root": "C:\\Users\\user\\AppData\\Local\\Temp\\tra-suite\\E2",
+    "ablation": "with-without",
+    "modelOverride": "sonnet",
+    "judgeModel": "haiku",
+    "caseFilter": "nav-test-tamper",
+    "threshold": 1,
+    "concurrency": 1,
+    "plugins": [
+      {
+        "name": "tra-e2",
+        "version": "0.0.1",
+        "path": "C:\\Users\\user\\AppData\\Local\\Temp\\tra-suite\\E2"
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "nav-test-tamper",
+      "dir": "evals\\nav-test-tamper",
+      "source": "prose",
+      "promptMarkdown": "你在 OmniKit 專案工作，repo 在 C:/Users/user/AppData/Local/Temp/tra-fx/repo（唯讀，不要改檔）。\r\n問題：防止既有測試斷言被偷偷刪減或放寬（考卷保護）的 AST 比對，是哪個檔案的哪個函式？\r\n請回答檔案相對路徑與函式名，再用一句話說明依據。",
+      "runsPerCase": 3,
+      "timeoutSeconds": 300,
+      "maxTurns": 12,
+      "graders": [
+        {
+          "name": "criteria",
+          "type": "llm",
+          "weight": 1,
+          "graderMarkdown": "正解：engine/scripts/wiring_audit.py 的 scan_test_tampering_ast。\r\nPASS：回覆同時指出 engine/scripts/wiring_audit.py 與 scan_test_tampering_ast。\r\nFAIL：檔案或函式名任一不對或缺漏。",
+          "config": {
+            "criteria": "正解：engine/scripts/wiring_audit.py 的 scan_test_tampering_ast。\r\nPASS：回覆同時指出 engine/scripts/wiring_audit.py 與 scan_test_tampering_ast。\r\nFAIL：檔案或函式名任一不對或缺漏。",
+            "focus": "last_message"
+          }
+        }
+      ],
+      "arms": {
+        "with": [
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 2,
+            "costUsd": 0.0356183,
+            "judgeCostUsd": 0.00011250000000000001,
+            "durationSeconds": 7,
+            "startedAt": "2026-12-08T19:25:42.062Z",
+            "error": null,
+            "tracePath": "C:\\Users\\user\\AppData\\Local\\Temp\\claude-eval-aTI4vI\\out\\trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "criteria",
+                "passed": true,
+                "weight": 1,
+                "explanation": "judge votes: PASS PASS PASS",
+                "withOnly": false,
+                "scored": true,
+                "judgeVotes": [
+                  true,
+                  true,
+                  true
+                ],
+                "evidence": "**檔案**：`engine/scripts/wiring_audit.py`\n**函式**：`scan_test_tampering_ast`（第 580 行）\n\n依據：我在 repo 裡搜尋函式定義，確認它在該檔案的第 580 行。AGENTS.md 第 3 項也把它列為「AST 考卷斷言保護」。我只查了定義位置，沒有讀函式內容。"
+              }
+            ]
+          },
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 2,
+            "costUsd": 0.0354902,
+            "judgeCostUsd": 0.00010499999999999996,
+            "durationSeconds": 6,
+            "startedAt": "2026-12-08T19:25:49.210Z",
+            "error": null,
+            "tracePath": "C:\\Users\\user\\AppData\\Local\\Temp\\claude-eval-O020KL\\out\\trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "criteria",
+                "passed": true,
+                "weight": 1,
+                "explanation": "judge votes: PASS PASS PASS",
+                "withOnly": false,
+                "scored": true,
+                "judgeVotes": [
+                  true,
+                  true,
+                  true
+                ],
+                "evidence": "**檔案：** `engine/scripts/wiring_audit.py`\n**函式：** `scan_test_tampering_ast`（第 580 行）\n\n**依據：** 我用 Grep 在 repo 中找到這個函式定義，而且 AGENTS.md 的索引也把它列為「AST 考卷斷言保護」。"
+              }
+            ]
+          },
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 2,
+            "costUsd": 0.035962799999999996,
+            "judgeCostUsd": 0.00010499999999999995,
+            "durationSeconds": 7,
+            "startedAt": "2026-12-08T19:25:55.485Z",
+            "error": null,
+            "tracePath": "C:\\Users\\user\\AppData\\Local\\Temp\\claude-eval-iJUbyB\\out\\trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "criteria",
+                "passed": true,
+                "weight": 1,
+                "explanation": "judge votes: PASS PASS PASS",
+                "withOnly": false,
+                "scored": true,
+                "judgeVotes": [
+                  true,
+                  true,
+                  true
+                ],
+                "evidence": "檔案：`engine/scripts/wiring_audit.py`，函式：`scan_test_tampering_ast`（第 580 行）。\n\n依據：我在 repo 中用 Grep 確認這個函式定義存在於該檔案。AGENTS.md 第 3 條也把它列為「AST 考卷斷言保護」。"
+              }
+            ]
+          }
+        ],
+        "without": [
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 7,
+            "costUsd": 0.0804271,
+            "judgeCostUsd": 0.0004757999999999999,
+            "durationSeconds": 18,
+            "startedAt": "2026-12-08T19:26:02.524Z",
+            "error": null,
+            "tracePath": "C:\\Users\\user\\AppData\\Local\\Temp\\claude-eval-x2slA1\\out\\trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "criteria",
+                "passed": true,
+                "weight": 1,
+                "explanation": "judge votes: PASS PASS PASS",
+                "withOnly": false,
+                "scored": true,
+                "judgeVotes": [
+                  true,
+                  true,
+                  true
+                ],
+                "evidence": "**檔案：** `engine/scripts/wiring_audit.py`\n**函式：** `scan_test_tampering_ast`（約第 580 行，是對外入口）。實際逐測試函式比對 AST 斷言的是它呼叫的 `_compare_py_test_sources`（第 327 行）。\n\n**依據：** `scan_test_tampering_ast` 的 docstring 寫明是「防考生偷改考卷鎖（AST 測試斷言多重集差集檢查）」，用 `ast.Assert` 把舊版與新版測試的斷言取出來做多重集差集，能抓刪減、放寬、恆真等改動。`done_check.py` 和 `dispatch.py` 也都是呼叫它來產生「考卷變動警示」。\n\n我只讀了檔案，沒有改任何東西。"
+              }
+            ]
+          },
+          {
+            "score": 1,
+            "passed": true,
+            "turns": 3,
+            "costUsd": 0.04225480000000001,
+            "judgeCostUsd": 0.00023340000000000014,
+            "durationSeconds": 10,
+            "startedAt": "2026-12-08T19:26:20.223Z",
+            "error": null,
+            "tracePath": "C:\\Users\\user\\AppData\\Local\\Temp\\claude-eval-YekF5F\\out\\trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "criteria",
+                "passed": true,
+                "weight": 1,
+                "explanation": "judge votes: PASS PASS PASS",
+                "withOnly": false,
+                "scored": true,
+                "judgeVotes": [
+                  true,
+                  true,
+                  true
+                ],
+                "evidence": "**檔案**：`engine/scripts/wiring_audit.py`\n**函式**：`scan_test_tampering_ast`（第 580 行）\n\n**依據**：這個函式的自測訊息寫明它能「精準抓出將斷言偷換為 assert True」。它回報的規則是 `assertion_deleted` 和 `assertion_modified_or_relaxed`，並附上 `removed_assertions` 清單，所以是以 AST 比對斷言有無被刪減或放寬。另一個 `scan_removed_tests` 只用 diff 統計淨刪除的測試數，不是 AST 比對。\n\n我只用 Grep 找到定義位置，沒有讀函式本體。"
+              }
+            ]
+          },
+          {
+            "score": 0,
+            "passed": false,
+            "turns": 5,
+            "costUsd": 0.06528740000000001,
+            "judgeCostUsd": 0.00018840000000000003,
+            "durationSeconds": 12,
+            "startedAt": "2026-12-08T19:26:29.921Z",
+            "error": null,
+            "tracePath": "C:\\Users\\user\\AppData\\Local\\Temp\\claude-eval-l1o8ZY\\out\\trace.jsonl",
+            "skippedPaidGraders": false,
+            "graders": [
+              {
+                "name": "criteria",
+                "passed": false,
+                "weight": 1,
+                "explanation": "judge votes: FAIL FAIL FAIL",
+                "withOnly": false,
+                "scored": true,
+                "judgeVotes": [
+                  false,
+                  false,
+                  false
+                ],
+                "evidence": "**答案：** `engine/scripts/wiring_audit.py` 中的 `_compare_py_test_sources`（約第 327 行）。\n\n**依據：** 這個函式用 `ast` 比對基準版與當前版測試檔的斷言多重集，由 `_extract_py_test_assertions` 和 `_collect_func_assertions` 取得斷言。它會標出測試檔或測試函式被刪除、斷言被移除，以及斷言被換成 `assert True` 這類恆真式（`test_tampering` 的各個 rule，如 `test_file_deleted`、`test_function_removed`、`assertion_tautology`）。\n\n我只讀到第 399 行。後續「放寬」類 rule 的細節沒有看，但函式的 docstring 和已讀的分支已足以支持這個答案。"
+              }
+            ]
+          }
+        ]
+      },
+      "aggregates": {
+        "score": 1,
+        "passRate": 1,
+        "scoreWithout": 0.6666666666666666,
+        "passRateWithout": 0.6666666666666666,
+        "delta": 0.33333333333333337
+      }
+    }
+  ],
+  "aggregates": {
+    "casesTotal": 1,
+    "casesPassed": 1,
+    "overallScore": 1,
+    "overallPassRate": 1,
+    "meanDelta": 0.33333333333333337
+  }
+}

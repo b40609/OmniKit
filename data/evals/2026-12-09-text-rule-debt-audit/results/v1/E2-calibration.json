@@ -1,0 +1,75 @@
+{
+  "schema_version": 1,
+  "generated_at": "2026-12-08T19:09:48Z",
+  "band": [
+    0.4,
+    0.9
+  ],
+  "allow_papercut_zero": false,
+  "cases_total": 4,
+  "kept_count": 0,
+  "dropped_count": 4,
+  "kept_cases": [],
+  "kept": [],
+  "dropped": [
+    {
+      "name": "nav-bridge",
+      "bare_runs": 3,
+      "bare_passed": 0,
+      "bare_pass_rate": 0.0,
+      "env_errors": 0,
+      "is_papercut": false,
+      "decision": "drop_too_hard",
+      "reason": "裸模型通過率 0% < 40%（未達校準帶下限；若確認非環境受限且屬真實翻車題，請核對題目後以 --allow-papercut-zero 明確覆寫）"
+    },
+    {
+      "name": "nav-fs-guard",
+      "bare_runs": 3,
+      "bare_passed": 0,
+      "bare_pass_rate": 0.0,
+      "env_errors": 0,
+      "is_papercut": false,
+      "decision": "drop_too_hard",
+      "reason": "裸模型通過率 0% < 40%（未達校準帶下限；若確認非環境受限且屬真實翻車題，請核對題目後以 --allow-papercut-zero 明確覆寫）"
+    },
+    {
+      "name": "nav-test-tamper",
+      "bare_runs": 3,
+      "bare_passed": 0,
+      "bare_pass_rate": 0.0,
+      "env_errors": 0,
+      "is_papercut": false,
+      "decision": "drop_too_hard",
+      "reason": "裸模型通過率 0% < 40%（未達校準帶下限；若確認非環境受限且屬真實翻車題，請核對題目後以 --allow-papercut-zero 明確覆寫）"
+    },
+    {
+      "name": "nav-token-audit",
+      "bare_runs": 3,
+      "bare_passed": 0,
+      "bare_pass_rate": 0.0,
+      "env_errors": 0,
+      "is_papercut": false,
+      "decision": "drop_too_hard",
+      "reason": "裸模型通過率 0% < 40%（未達校準帶下限；若確認非環境受限且屬真實翻車題，請核對題目後以 --allow-papercut-zero 明確覆寫）"
+    }
+  ],
+  "ready_for_ablation": false,
+  "ok": true,
+  "mode": "live_bare",
+  "budget": {
+    "ok": true,
+    "planned_runs": 12,
+    "est_pct_per_run": 0.5,
+    "estimated_weekly_pct": 6.0,
+    "max_weekly_pct": 10.0,
+    "max_safe_runs": 20,
+    "max_cost_usd": 3.0,
+    "remaining_weekly_pct": 87.0,
+    "quota_source": "account_pool",
+    "burn_priority_candidates": [],
+    "blocked_reasons": []
+  },
+  "cost_usd": 0.4248234,
+  "duration_seconds": 119,
+  "partial": false
+}

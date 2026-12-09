@@ -38,7 +38,6 @@ disable-model-invocation: true
    ```
    uv run ~/.omnikit/current/engine/scripts/now_tick.py tick --now <NOW.md 路徑> --match "<步驟關鍵字>" --commit <sha> --project-dir <專案路徑>
    ```
-   腳本會查 `gh run list --commit <sha>`，全部最新 workflow 皆為 `success` 才會打勾並重算「還有 N 步，完成 M 步」；CI 失敗、進行中、查無紀錄或離線時會拒絕打勾（exit 1）。需要暫記現況時可加 `--mark-unverified`，維持 `- [ ]` 並標註「（CI 未綠：…）」。
 
 ## 什麼時候該交接、什麼時候能 settle
 
