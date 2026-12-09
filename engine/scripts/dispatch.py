@@ -47,6 +47,7 @@ T3 透過 Agent SDK 跑 Claude 時狀態列會不會執行，還沒實測（待�
 """
 import argparse
 import contextlib
+import copy
 import hashlib
 import json
 import math
@@ -60,14 +61,14 @@ import sys
 import tempfile
 import threading
 import time
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import file_lock
-import profiles  # noqa: E402  同一個資料夾：這台選的 profile 與它的資料夾
+import profiles  # 同一個資料夾：這台選的 profile 與它的資料夾
 from fsretry import retry
 
 # ultra（2026-11-30）：GPT（codex）的最高檔，含自動拆子代理；max、ultra 都不當任何路由預設，只在使用者明確指定時用
@@ -143,7 +144,7 @@ CHANNELS = ("native", "agy_cli", "t3_cli", "delegate_task", "t3_thread_launch")
 VISIBILITY = ("visible", "headless")
 AGY_MAX_BRIEF = 30000  # Windows 命令列上限約 32k 字元，任務說明走參數，留一點餘裕
 AGENT_DRIVER = {"claude": "claudeAgent", "codex": "codex", "antigravity": "antigravity"}
-FENCE = re.compile(r"```ya?ml\s*\n(.*?)\n```", re.S)
+FENCE = re.compile(r"```ya?ml\s*\n(.*?)\n```", re.DOTALL)
 VERSION = re.compile(r"規則版本：\s*(\S+)")
 STALE_HOURS = 12  # 快照超過這麼久，用量可能偏低（週用量只會往上加）
 # 自我測試用的假個人層（2026-11-27）：個人 profile 不進公開 repo，自測與 tests/ 改讀這份，實例名與帳號名都是假的
@@ -240,8 +241,9 @@ def block(path):
     m = FENCE.search(Path(path).read_bytes().decode("utf-8-sig").replace("\r\n", "\n"))
     if not m:
         raise ValueError(f"{path}：找不到 ```yaml 區塊")
-    doc = yaml.load(m.group(1), NoDupLoader)  # noqa: S506  SafeLoader 的子類別
-    if not isinstance(doc, dict):
+    raw_doc = yaml.load(m.group(1), NoDupLoader)  # SafeLoader 的子類別
+    doc = raw_doc if isinstance(raw_doc, dict) else None
+    if doc is None:
         raise ValueError(f"{path}：yaml 區塊不是對照表")
     return doc
 
@@ -261,6 +263,361 @@ def policy(data):
 
 def personal(profile_dir):
     return block(Path(profile_dir) / "dispatch.md") if profile_dir else None
+
+
+INSTANCES_SOURCES = ("dispatch_md", "t3_live")
+
+
+def yaml_or_block(path):
+    """讀取純 YAML 檔（.yaml/.yml）或 Markdown 內第一個 ```yaml 區塊；檔案不存在回 None。"""
+    p = Path(path)
+    if not p.is_file():
+        return None
+    if p.suffix.lower() in (".yaml", ".yml"):
+        raw = p.read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
+        if not raw.strip():
+            return {}
+        raw_doc = yaml.load(raw, NoDupLoader)  # SafeLoader 子類別，防重複鍵
+        doc = raw_doc if isinstance(raw_doc, dict) else None
+        if doc is None:
+            raise ValueError(f"{p}：YAML 頂層不是對照表")
+        return doc
+    return block(p)
+
+
+def overrides_paths(profile_dir=None, state=None):
+    """例外覆寫檔候選路徑（Q20：由本機 state 層到個人 profile 層依序疊加，皆為選填）。"""
+    cands = []
+    if state is not None:
+        sbase = Path(state) / "dispatch"
+        for name in ("overrides.yaml", "overrides.yml", "dispatch-overrides.yaml"):
+            p = sbase / name
+            if p.is_file():
+                cands.append(p)
+                break
+    if profile_dir is not None:
+        pbase = Path(profile_dir)
+        for name in ("dispatch-overrides.yaml", "dispatch-overrides.yml", "dispatch-overrides.md"):
+            p = pbase / name
+            if p.is_file():
+                cands.append(p)
+                break
+    return cands
+
+
+def _merge_override_layers(base_doc, ov_doc):
+    """合併兩層個人設定／例外覆寫：頂層欄位後者蓋前者，instances 與 instance_overrides 逐實例淺層合併。"""
+    out = copy.deepcopy(base_doc) if isinstance(base_doc, dict) else {}
+    if not isinstance(ov_doc, dict):
+        return out
+    for k, v in ov_doc.items():
+        if k in ("instances", "instance_overrides") and isinstance(v, dict):
+            dst = out.setdefault(k, {})
+            if not isinstance(dst, dict):
+                dst = {}
+                out[k] = dst
+            for iid, spec in v.items():
+                if isinstance(spec, dict):
+                    cur = dst.get(iid) if isinstance(dst.get(iid), dict) else {}
+                    dst[iid] = {**cur, **copy.deepcopy(spec)}
+                else:
+                    dst[iid] = copy.deepcopy(spec)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def load_overrides_with_errors(profile_dir=None, state=None):
+    """載入並合併本機與 profile 例外覆寫檔；回傳 `(merged_or_none, errors)`，壞檔 fail-closed 略過不崩潰。"""
+    paths = overrides_paths(profile_dir, state)
+    if not paths:
+        return None, []
+    merged = {}
+    errors = []
+    valid_any = False
+    for p in paths:
+        try:
+            doc = yaml_or_block(p)
+        except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
+            errors.append(f"{p}：覆寫檔解析失敗（{exc}）")
+            continue
+        if isinstance(doc, dict):
+            merged = _merge_override_layers(merged, doc)
+            valid_any = True
+    return (merged if valid_any else None), errors
+
+
+def load_overrides(profile_dir=None, state=None):
+    """載入並合併本機與 profile 例外覆寫檔；無任何有效覆寫檔時回傳 None（壞檔 fail-closed 略過）。"""
+    merged, _ = load_overrides_with_errors(profile_dir, state)
+    return merged
+
+
+def _clean_ack_str(val):
+    return val.strip() if isinstance(val, str) and val.strip() else None
+
+
+def effective_personal(
+    profile_dir=None,
+    *,
+    state=None,
+    data=None,
+    pol=None,
+    home=None,
+    t3=None,
+    environ=None,
+    base_mine=None,
+):
+    """解析生效的個人分派設定（Q20 ＋ R1 B1 計費同意與手寫模式保護）：
+    1. 任何既有手寫 `<profile>/dispatch.md`（包含完整 `instances`、`instances: {}`、或僅寫偏好無 `instances` 鍵），
+       除非顯式寫 `instances_source: t3_live`，一律維持手寫模式（僅疊加明確寫在例外覆寫檔裡的欄位，絕不切 T3 直讀）。
+    2. 無個人 `dispatch.md`（或顯式設 `instances_source: t3_live`）時，直讀 T3 目前啟用實例：
+       - 訂閱實例預設 `manual_only`，須填非空字串 `tos_ack`／`default_tos_ack`（Antigravity 另須 `owner: self`）才升 `auto_dispatch`；
+       - API key／規約 `allowed` 按量計費實例預設亦維持 `manual_only`（防未經同意自動扣費），須顯式設 `default_auto_api_key: true`、
+         `auto_api_key: true`、或逐實例設 `usage_scope: auto_dispatch`／非空 `classes` 才升 `auto_dispatch`。
+    3. 無 T3 且無個人設定時回傳 None（純終端機單帳號零設定走 native）。
+    """
+    import accounts
+    import homes
+
+    if base_mine is not None:
+        raw_mine = copy.deepcopy(base_mine)
+    else:
+        try:
+            raw_mine = personal(profile_dir)
+        except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
+            raw_mine = None
+    ov, ov_errs = load_overrides_with_errors(profile_dir, state)
+
+    has_legacy_dispatch_md = (
+        isinstance(raw_mine, dict)
+        and raw_mine.get("instances_source") != "t3_live"
+    )
+    if has_legacy_dispatch_md:
+        if not ov:
+            return raw_mine
+        merged_legacy = copy.deepcopy(raw_mine)
+        for k, v in ov.items():
+            if k not in ("instances", "instance_overrides"):
+                merged_legacy[k] = copy.deepcopy(v)
+        ov_map = {}
+        for key_name in ("instances", "instance_overrides"):
+            if isinstance(ov.get(key_name), dict):
+                for iid, sp in ov[key_name].items():
+                    if isinstance(sp, dict):
+                        ov_map.setdefault(iid, {}).update(copy.deepcopy(sp))
+        if ov_map:
+            dst_insts = merged_legacy.get("instances")
+            if not isinstance(dst_insts, dict):
+                dst_insts = {}
+                merged_legacy["instances"] = dst_insts
+            for iid, sp in ov_map.items():
+                if iid in dst_insts and isinstance(dst_insts[iid], dict):
+                    dst_insts[iid] = {**dst_insts[iid], **sp}
+                elif sp.get("driver") in accounts.PRIMARY_DRIVERS:
+                    dst_insts[iid] = sp
+        if ov_errs:
+            merged_legacy["_override_errors"] = ov_errs
+        return merged_legacy
+
+    eff_home = Path(home) if home is not None else Path.home()
+    if t3 is None:
+        t3_ud = homes.t3_userdata_dir(eff_home, environ)
+        t3_map = accounts.t3_instances(t3_ud)
+    else:
+        t3_map = t3
+
+    merged = {}
+    if isinstance(raw_mine, dict):
+        merged = _merge_override_layers(merged, raw_mine)
+    if isinstance(ov, dict):
+        merged = _merge_override_layers(merged, ov)
+
+    ov_insts: dict[str, dict] = {}
+    for src_doc in (raw_mine, ov):
+        if not isinstance(src_doc, dict):
+            continue
+        for key_name in ("instances", "instance_overrides"):
+            sec = src_doc.get(key_name)
+            if isinstance(sec, dict):
+                for iid, sp in sec.items():
+                    if isinstance(sp, dict):
+                        ov_insts.setdefault(str(iid), {}).update(copy.deepcopy(sp))
+
+    if t3_map is None:
+        if raw_mine is None and ov is None:
+            return None
+        if ov_insts and not merged.get("instances"):
+            merged["instances"] = {
+                iid: sp for iid, sp in ov_insts.items()
+                if sp.get("driver") in accounts.PRIMARY_DRIVERS or iid in accounts.PRIMARY_DRIVERS
+            }
+            for iid, sp in merged["instances"].items():
+                sp.setdefault("driver", iid if iid in accounts.PRIMARY_DRIVERS else sp.get("driver"))
+        if ov_errs:
+            merged["_override_errors"] = ov_errs
+        return merged
+
+    data_dir = Path(data) if data is not None else profiles.DATA
+    pol_doc = pol
+    if pol_doc is None and data_dir.is_dir():
+        with contextlib.suppress(OSError, ValueError):
+            pol_doc = policy(data_dir)
+    terms_doc = accounts.load_terms(data_dir) if data_dir.is_dir() else {"terms": {}, "default_auth": {}}
+
+    raw_def_owner = merged.get("default_owner") if merged.get("default_owner") is not None else merged.get("owner")
+    def_owner = raw_def_owner.strip() if isinstance(raw_def_owner, str) and raw_def_owner.strip() else None
+    raw_def_ack = merged.get("default_tos_ack") if merged.get("default_tos_ack") is not None else merged.get("tos_ack")
+    def_ack = _clean_ack_str(raw_def_ack)
+    def_auto_api = merged.get("default_auto_api_key") is True
+    raw_opt_in = merged.get("opt_in_classes")
+    opt_in = validated_opt_in_classes(pol_doc, raw_opt_in)
+
+    synth_insts: dict[str, dict] = {}
+    enabled_primary: list[str] = []
+    enabled_drivers: set[str] = set()
+
+    for iid, live_spec in t3_map.items():
+        if not isinstance(live_spec, dict):
+            continue
+        drv = live_spec.get("driver")
+        if drv not in accounts.PRIMARY_DRIVERS:
+            continue
+        enabled = live_spec.get("enabled", True) is not False
+        ov_sp = dict(ov_insts.get(iid) or {})
+        has_ov_cls = "classes" in ov_sp and ov_sp.get("classes") is not None
+        raw_ov_cls = ov_sp.get("classes") if has_ov_cls else None
+        valid_ov_cls = (
+            validated_instance_classes(pol_doc, raw_ov_cls, driver=drv)
+            if has_ov_cls
+            else None
+        )
+        invalid_nonempty_ov_cls = bool(
+            has_ov_cls
+            and not valid_ov_cls
+            and (not isinstance(raw_ov_cls, (list, tuple)) or len(raw_ov_cls) > 0)
+        )
+        if not enabled:
+            if iid in ov_insts:
+                entry_off = {"driver": drv, **ov_sp}
+                if invalid_nonempty_ov_cls:
+                    entry_off["usage_scope"] = "manual_only"
+                entry_off["classes"] = (
+                    list(valid_ov_cls or [])
+                    if is_auto_eligible_scope(entry_off.get("usage_scope"))
+                    else []
+                )
+                synth_insts[iid] = entry_off
+            continue
+
+        enabled_primary.append(iid)
+        enabled_drivers.add(drv)
+        raw_owner = ov_sp.get("owner") if "owner" in ov_sp else def_owner
+        owner = raw_owner.strip() if isinstance(raw_owner, str) and raw_owner.strip() else None
+        tos_ack = _clean_ack_str(ov_sp.get("tos_ack")) if "tos_ack" in ov_sp else def_ack
+        inst_auto_api = (ov_sp.get("auto_api_key") is True) if "auto_api_key" in ov_sp else def_auto_api
+        auth_mode = ov_sp.get("auth_mode") or live_spec.get("auth_mode")
+        _, term = accounts.terms_row(terms_doc, drv, auth_mode)
+        perm = term.get("auto_dispatch", "needs_ack")
+        explicit_inst_auto = (
+            not invalid_nonempty_ov_cls
+            and (
+                ov_sp.get("usage_scope") in ("auto_dispatch", "fallback_only")
+                or bool(valid_ov_cls)
+            )
+        )
+        if perm == "needs_ack":
+            consent_ok = bool(tos_ack)
+        elif perm == "allowed":
+            # B1：API key／規約 allowed 實例不因規約單獨升為自動派工，必須有顯式且合法的計費派工同意
+            consent_ok = bool(inst_auto_api or explicit_inst_auto)
+        else:
+            consent_ok = False
+        owner_ok = (owner == "self") if drv == "antigravity" else (owner in (None, "self"))
+
+        if invalid_nonempty_ov_cls:
+            scope = "manual_only"
+        elif "usage_scope" in ov_sp and ov_sp["usage_scope"] is not None:
+            scope = ov_sp["usage_scope"]
+        elif has_ov_cls and not valid_ov_cls:
+            scope = "manual_only"
+        elif consent_ok and owner_ok:
+            scope = "auto_dispatch"
+        else:
+            scope = "manual_only"
+
+        if has_ov_cls:
+            cls_list = list(valid_ov_cls or []) if is_auto_eligible_scope(scope) else []
+        elif not is_auto_eligible_scope(scope):
+            cls_list = []
+        else:
+            cls_list = accounts.infer_t3_instance_classes(
+                iid, drv, pol_doc, home=eff_home, environ=environ, opt_in=opt_in,
+            )
+
+        entry = {
+            "driver": drv,
+            "account": ov_sp.get("account") or live_spec.get("label") or iid,
+            "usage_scope": scope,
+            "classes": cls_list,
+        }
+        if owner is not None:
+            entry["owner"] = owner
+        elif "owner" in ov_sp and ov_sp["owner"] is not None:
+            entry["owner"] = ov_sp["owner"]
+        if tos_ack is not None:
+            entry["tos_ack"] = tos_ack
+        if auth_mode:
+            entry["auth_mode"] = auth_mode
+        cfg_dir = ov_sp.get("config_dir") or live_spec.get("home_path")
+        if cfg_dir:
+            entry["config_dir"] = cfg_dir
+        if "access_ends" in ov_sp and ov_sp["access_ends"] is not None:
+            entry["access_ends"] = ov_sp["access_ends"]
+        if "agy_cli" in ov_sp:
+            entry["agy_cli"] = ov_sp["agy_cli"]
+        synth_insts[iid] = entry
+
+    for iid, ov_sp in ov_insts.items():
+        if iid in synth_insts:
+            continue
+        drv = ov_sp.get("driver") or (iid if iid in accounts.PRIMARY_DRIVERS else None)
+        if drv not in accounts.PRIMARY_DRIVERS:
+            continue
+        orphan = {"driver": drv, **ov_sp}
+        if "owner" not in orphan and def_owner is not None:
+            orphan["owner"] = def_owner
+        if "tos_ack" in orphan:
+            c_ack = _clean_ack_str(orphan.get("tos_ack"))
+            if c_ack is not None:
+                orphan["tos_ack"] = c_ack
+            else:
+                orphan.pop("tos_ack", None)
+        elif def_ack is not None:
+            orphan["tos_ack"] = def_ack
+        has_orc_cls = "classes" in orphan and orphan.get("classes") is not None
+        raw_orc = orphan.get("classes") if has_orc_cls else None
+        if has_orc_cls:
+            valid_orc = validated_instance_classes(pol_doc, raw_orc, driver=drv)
+            if not valid_orc and (not isinstance(raw_orc, (list, tuple)) or len(raw_orc) > 0):
+                orphan["usage_scope"] = "manual_only"
+            orphan["classes"] = valid_orc if is_auto_eligible_scope(orphan.get("usage_scope")) else []
+        else:
+            orphan["classes"] = (
+                list(accounts.DEFAULT_CLASSES_BY_DRIVER.get(drv, ()))
+                if is_auto_eligible_scope(orphan.get("usage_scope"))
+                else []
+            )
+        synth_insts[iid] = orphan
+
+    merged["instances"] = synth_insts
+    merged["_t3_live"] = True
+    merged["_has_overrides"] = bool(raw_mine is not None or ov is not None)
+    merged["_t3_enabled_count"] = len(enabled_primary)
+    merged["_t3_enabled_drivers"] = sorted(enabled_drivers)
+    if ov_errs:
+        merged["_override_errors"] = ov_errs
+    return merged
 
 
 def rules_version(data):
@@ -334,7 +691,7 @@ def check_brief_block_trial(name, tr, tasks):
     return errs
 
 
-def check(pol, mine=None):
+def check(pol, mine=None, *, t3=None):
     """兩層政策的跨欄位檢查，回傳問題清單。"""
     errors = []
     classes = pol.get("model_classes") or {}
@@ -389,7 +746,7 @@ def check(pol, mine=None):
                             final_class=None, channel="native", instance=None,
                             level=None, project="p", control=False, note=None,
                         ),
-                        "v", "default", "p", datetime(2026, 11, 29, tzinfo=timezone.utc),
+                        "v", "default", "p", datetime(2026, 11, 29, tzinfo=UTC),
                     )
                     expected_fields = set(sample_rec.keys())
                 except SystemExit:
@@ -582,24 +939,72 @@ def check(pol, mine=None):
     if any(_has_cycle(n) for n in list(esc_edges)):
         errors.append("escalation 升級鏈出現無 once 限制的循環")
     if mine is not None:
-        for inst, spec in (mine.get("instances") or {}).items():
-            spec = spec or {}
-            for cls in spec.get("classes") or []:
-                if cls not in classes:
-                    errors.append(f"個人層 instances.{inst}：模型類別不存在：{cls}")
-                elif spec.get("driver") and classes[cls].get("driver") != spec["driver"]:
-                    errors.append(f"個人層 instances.{inst}：{cls} 要用 {classes[cls]['driver']} 的實例，這個是 {spec['driver']}")
+        if not isinstance(mine, dict):
+            errors.append("個人層設定頂層要是對照表")
+            return errors
+        import accounts
+
+        def _validate_inst_spec(where_prefix: str, inst_id: str, raw_sp, def_owner_val):
+            if not isinstance(raw_sp, dict):
+                errors.append(f"個人層 {where_prefix}.{inst_id} 要是對照表")
+                return
+            if "usage_scope" in raw_sp and raw_sp.get("usage_scope") is not None and (
+                not isinstance(raw_sp.get("usage_scope"), str) or raw_sp.get("usage_scope") not in accounts.SCOPES
+            ):
+                errors.append(f"個人層 {where_prefix}.{inst_id}.usage_scope 要是 {list(accounts.SCOPES)} 之一：{raw_sp.get('usage_scope')}")
+            if "tos_ack" in raw_sp and raw_sp.get("tos_ack") is not None and (
+                not isinstance(raw_sp.get("tos_ack"), str) or not raw_sp["tos_ack"].strip()
+            ):
+                errors.append(f"個人層 {where_prefix}.{inst_id}.tos_ack 要是非空字串：{raw_sp.get('tos_ack')!r}")
+            if "auto_api_key" in raw_sp and raw_sp.get("auto_api_key") is not None and not isinstance(raw_sp.get("auto_api_key"), bool):
+                errors.append(f"個人層 {where_prefix}.{inst_id}.auto_api_key 要是 true 或 false：{raw_sp.get('auto_api_key')!r}")
+            if "owner" in raw_sp and raw_sp.get("owner") is not None and (
+                not isinstance(raw_sp.get("owner"), str) or not raw_sp["owner"].strip()
+            ):
+                errors.append(f"個人層 {where_prefix}.{inst_id}.owner 要是非空字串：{raw_sp.get('owner')!r}")
+            t3_drv = (((t3 or {}).get(inst_id) or {}).get("driver") if isinstance(t3, dict) else None)
+            eff_drv = raw_sp.get("driver") or t3_drv or (inst_id if inst_id in accounts.PRIMARY_DRIVERS else None)
+            is_agy = eff_drv == "antigravity" or str(inst_id) == "antigravity"
+            if is_agy and raw_sp.get("usage_scope") in ("auto_dispatch", "fallback_only"):
+                eff_own = raw_sp.get("owner") if "owner" in raw_sp else def_owner_val
+                if eff_own != "self":
+                    errors.append(f"個人層 {where_prefix}.{inst_id}：Antigravity 設為自動派工時必須登記 owner: self")
+            if "access_ends" in raw_sp and raw_sp.get("access_ends") is not None and (
+                not isinstance(raw_sp.get("access_ends"), str)
+                or not raw_sp["access_ends"].strip()
+                or accounts.access_end(raw_sp) is None
+            ):
+                errors.append(f"個人層 {where_prefix}.{inst_id}.access_ends 要是含時區的 ISO 8601 時刻：{raw_sp.get('access_ends')!r}")
+            if "classes" in raw_sp and raw_sp.get("classes") is not None:
+                c_val = raw_sp.get("classes")
+                if not isinstance(c_val, list):
+                    errors.append(f"個人層 {where_prefix}.{inst_id}.classes 要是模型類別清單：{c_val!r}")
+                else:
+                    for cls in c_val:
+                        if not is_valid_model_class(pol, cls):
+                            errors.append(f"個人層 {where_prefix}.{inst_id}：模型類別不存在：{cls}")
+                        elif eff_drv and cls in classes and classes[cls].get("driver") != eff_drv:
+                            errors.append(f"個人層 {where_prefix}.{inst_id}：{cls} 要用 {classes[cls]['driver']} 的實例，這個是 {eff_drv}")
+
+        def_own_chk = mine.get("default_owner") if mine.get("default_owner") is not None else mine.get("owner")
+        raw_insts_sec = mine.get("instances")
+        if raw_insts_sec is not None:
+            if not isinstance(raw_insts_sec, dict):
+                errors.append("個人層 instances 要是對照表")
+            else:
+                for inst, spec in raw_insts_sec.items():
+                    _validate_inst_spec("instances", str(inst), {} if spec is None else spec, def_own_chk)
         opt = mine.get("opt_in_classes")
         if opt is not None:
             if not isinstance(opt, list):
                 errors.append("個人層 opt_in_classes 要是模型類別清單，例如 [claude-fable]")
             else:
                 for cls in opt:
-                    if cls not in classes:
+                    if not isinstance(cls, str) or cls not in classes:
                         errors.append(f"個人層 opt_in_classes：模型類別不存在：{cls}")
                     elif not classes[cls].get("opt_in"):
                         errors.append(f"個人層 opt_in_classes：{cls} 不是選配類別，不用宣告")
-        if "visibility" in mine and mine.get("visibility") not in VISIBILITY:
+        if "visibility" in mine and (not isinstance(mine.get("visibility"), str) or mine.get("visibility") not in VISIBILITY):
             errors.append(f"個人層 visibility 要是 {list(VISIBILITY)} 之一：{mine.get('visibility')}")
         per_forbid = mine.get("forbid_thinking")
         if per_forbid is not None:
@@ -607,9 +1012,9 @@ def check(pol, mine=None):
                 errors.append("個人層 forbid_thinking 要是對照表（{模型類別或 gemini: [思考程度…]}），例如 {gemini: [low, medium]}")
             else:
                 for k, ths in per_forbid.items():
-                    if k not in classes and k not in FORBID_FAMILY_KEYS and not is_auto_class_key(k):
+                    if not isinstance(k, str) or (k not in classes and k not in FORBID_FAMILY_KEYS and not is_auto_class_key(k)):
                         errors.append(f"個人層 forbid_thinking 的鍵要是模型類別、auto:<模型> 或家族鍵 {'、'.join(FORBID_FAMILY_KEYS)}：{k}")
-                    elif not isinstance(ths, list) or any(t not in THINKING for t in ths):
+                    elif not isinstance(ths, list) or any(not isinstance(t, str) or t not in THINKING for t in ths):
                         errors.append(f"個人層 forbid_thinking.{k} 要是 {THINKING} 組成的清單：{ths}")
         et = mine.get("effort_trials")
         if et is not None:
@@ -618,7 +1023,7 @@ def check(pol, mine=None):
                 errors.append("個人層 effort_trials 要是降檔閘名稱清單，例如 [effort-opus-high-vs-xhigh]")
             else:
                 for tname in et:
-                    tr = trials.get(tname)
+                    tr = trials.get(tname) if isinstance(tname, str) else None
                     if not isinstance(tr, dict) or tr.get("kind") != "effort":
                         errors.append(f"個人層 effort_trials：共用層 trials 沒有這個降檔閘（kind: effort）：{tname}")
                         continue
@@ -633,7 +1038,7 @@ def check(pol, mine=None):
                 errors.append("個人層 brief_trials 要是深化區塊試行名稱清單，例如 [ambitious-brief]")
             else:
                 for tname in bt_list:
-                    tr = trials.get(tname)
+                    tr = trials.get(tname) if isinstance(tname, str) else None
                     if not isinstance(tr, dict) or tr.get("kind") != "brief_block":
                         errors.append(f"個人層 brief_trials：共用層 trials 沒有這個深化區塊試行（kind: brief_block）：{tname}")
         if mine.get("pins") is not None:
@@ -651,11 +1056,13 @@ def check(pol, mine=None):
                 for k, th in overrides.items():
                     # 鍵可以是「模型類別」「級別」或「級別.模型類別」（effective_thinking 依序查 級別.類別 → 級別 → 類別）
                     lvl, cname = str(k).split(".", 1) if "." in str(k) else (None, k)
-                    if lvl is not None and (lvl not in levels or cname not in classes):
+                    if not isinstance(k, str):
+                        errors.append(f"個人層 effort_overrides 的鍵不是模型類別也不是級別：{k}")
+                    elif lvl is not None and (lvl not in levels or cname not in classes):
                         errors.append(f"個人層 effort_overrides 的鍵要是「級別.模型類別」：{k}")
                     elif lvl is None and k not in classes and k not in levels:
                         errors.append(f"個人層 effort_overrides 的鍵不是模型類別也不是級別：{k}")
-                    elif th not in THINKING:
+                    elif not isinstance(th, str) or th not in THINKING:
                         errors.append(f"個人層 effort_overrides.{k} 要是 {THINKING} 之一：{th}")
                     elif cname in classes:
                         if THINKING.index(th) > THINKING.index(classes[cname].get("max_thinking", "max")):
@@ -667,8 +1074,26 @@ def check(pol, mine=None):
                              ("on_exhausted", account_pool.ON_EXHAUSTED_MODES),
                              ("account_strategy", account_pool.ACCOUNT_STRATEGIES),
                              ("notify", account_pool.NOTIFY_MODES)):
-            if key in mine and mine.get(key) not in allowed:
+            if key in mine and (not isinstance(mine.get(key), str) or mine.get(key) not in allowed):
                 errors.append(f"個人層 {key} 要是 {list(allowed)} 之一：{mine.get(key)}")
+        if "instances_source" in mine and (
+            not isinstance(mine.get("instances_source"), str) or mine.get("instances_source") not in INSTANCES_SOURCES
+        ):
+            errors.append(f"個人層 instances_source 要是 {list(INSTANCES_SOURCES)} 之一：{mine.get('instances_source')}")
+        if "weekly_benchmark_refresh" in mine and not isinstance(mine.get("weekly_benchmark_refresh"), bool):
+            errors.append(f"個人層 weekly_benchmark_refresh 要是 true 或 false：{mine.get('weekly_benchmark_refresh')}")
+        if "default_auto_api_key" in mine and not isinstance(mine.get("default_auto_api_key"), bool):
+            errors.append(f"個人層 default_auto_api_key 要是 true 或 false：{mine.get('default_auto_api_key')}")
+        for dkey in ("default_owner", "default_tos_ack"):
+            if dkey in mine and mine.get(dkey) is not None and (not isinstance(mine.get(dkey), str) or not mine[dkey].strip()):
+                errors.append(f"個人層 {dkey} 要是非空字串：{mine.get(dkey)!r}")
+        iov = mine.get("instance_overrides")
+        if iov is not None:
+            if not isinstance(iov, dict):
+                errors.append("個人層 instance_overrides 要是對照表")
+            else:
+                for inst, spec in iov.items():
+                    _validate_inst_spec("instance_overrides", str(inst), spec, def_own_chk)
     return errors
 
 
@@ -682,15 +1107,194 @@ def visibility(pol, mine=None):
             "fallback": re.sub(r"(?<=[，。；：、（）])\s+", "", " ".join(str(spec.get("fallback", "")).split()))}
 
 
+def opt_in_parent_class(pol, cls_or_model: str | None) -> str | None:
+    """回傳指定類別或模型代號所屬之政策 opt_in 基礎類別名（如 claude-fable-6 / auto:claude-fable-6 -> 'claude-fable'）；
+    不屬於任何 opt_in 家族時回傳 None（R1 B2：選配家族繼承）。"""
+    if not isinstance(cls_or_model, str) or not cls_or_model.strip() or not isinstance(pol, dict):
+        return None
+    mc = pol.get("model_classes") or {}
+    key = cls_or_model.strip()
+    if key in mc and isinstance(mc[key], dict):
+        if mc[key].get("opt_in"):
+            return str(mc[key].get("opt_in_family") or key)
+        target_model = str(mc[key].get("model") or "")
+    elif key.startswith("auto:"):
+        target_model = key.removeprefix("auto:")
+    else:
+        target_model = key
+    if not target_model:
+        return None
+    import accounts
+
+    t_norm = accounts.norm(target_model)
+    t_parsed = accounts.parse_model_series_version(t_norm)
+    t_series = t_parsed[0] if t_parsed else None
+    for base_cls, cfg in mc.items():
+        if not isinstance(cfg, dict) or not cfg.get("opt_in") or base_cls.startswith("auto:"):
+            continue
+        base_m = accounts.norm(str(cfg.get("model") or ""))
+        if not base_m:
+            continue
+        if t_norm == base_m or t_norm == base_cls.lower() or t_norm.startswith(f"{base_cls.lower()}-"):
+            return str(base_cls)
+        b_parsed = accounts.parse_model_series_version(base_m)
+        if t_series and b_parsed and t_series == b_parsed[0]:
+            return str(base_cls)
+    return None
+
+
+AUTO_ELIGIBLE_INSTANCE_SCOPES = ("auto_dispatch", "fallback_only")
+
+
+def is_auto_eligible_scope(scope) -> bool:
+    """判斷實例 usage_scope 是否允許參與自動派工（None 代表未顯式限制，排除 manual_only 與任何非法值）。"""
+    return scope is None or (isinstance(scope, str) and scope in AUTO_ELIGIBLE_INSTANCE_SCOPES)
+
+
+def is_valid_model_class(pol, cls, *, driver=None) -> bool:
+    """判斷單一模型類別名稱是否合法（非空白字串、已登錄於有效 pol.model_classes，且若已知實例 driver 則須相符）。"""
+    if not isinstance(cls, str) or not cls.strip() or cls != cls.strip():
+        return False
+    mc = ((pol or {}).get("model_classes") or {}) if isinstance(pol, dict) else {}
+    if cls not in mc:
+        return False
+    spec = mc.get(cls)
+    if not isinstance(spec, dict):
+        return False
+    return not (driver and spec.get("driver") and spec.get("driver") != driver)
+
+
+def validated_instance_classes(pol, raw_classes, *, driver=None) -> list[str]:
+    """驗證實例 classes 清單：須為非空 list/tuple 且『所有元素』皆通過 is_valid_model_class；
+    含任何空白、未知、非字串／不可雜湊或跨 driver 錯配元素時，整組 fail-closed 回傳 []。"""
+    if not isinstance(raw_classes, (list, tuple)) or not raw_classes:
+        return []
+    out: list[str] = []
+    for c in raw_classes:
+        if not is_valid_model_class(pol, c, driver=driver):
+            return []
+        out.append(c)
+    return out
+
+
+def validated_opt_in_classes(pol, raw_opt) -> tuple[str, ...]:
+    """驗證個人層 opt_in_classes 清單：須為非空 list/tuple 且全部元素皆為 pol.model_classes 中 opt_in: true 之合法字串類別；
+    含任何非字串／不可雜湊、不存在或非選配元素時，整組 fail-closed 回傳 ()。"""
+    if not isinstance(raw_opt, (list, tuple)) or not raw_opt:
+        return ()
+    mc = ((pol or {}).get("model_classes") or {}) if isinstance(pol, dict) else {}
+    out: list[str] = []
+    for c in raw_opt:
+        if not isinstance(c, str) or not c.strip() or c != c.strip():
+            return ()
+        if mc and (c not in mc or not isinstance(mc[c], dict) or not mc[c].get("opt_in")):
+            return ()
+        out.append(c)
+    return tuple(out)
+
+
 def opted_in(pol, mine, cls):
-    """選配類別（opt_in: true，例如多數訂閱方案沒有的 Fable）：個人層 opt_in_classes 有列、
-    或有實例的 classes 宣告它，才算這個人有；一般類別一律算有。"""
-    if not pol["model_classes"][cls].get("opt_in"):
+    """選配類別（opt_in: true，含同家族後繼如 auto:claude-fable-6）：個人層 opt_in_classes 有列、
+    或非 manual_only 可自動派實例的有效 classes 宣告它（或其選配家族基礎類別），才算這個人有；一般類別一律算有。"""
+    cls_cfg = ((pol or {}).get("model_classes") or {}).get(cls) or {}
+    parent = opt_in_parent_class(pol, cls)
+    if not cls_cfg.get("opt_in") and parent is None:
         return True
     mine = mine or {}
-    if cls in (mine.get("opt_in_classes") or []):
+    valid_tags = {cls} | ({parent} if parent else set())
+    if valid_tags & set(validated_opt_in_classes(pol, mine.get("opt_in_classes"))):
         return True
-    return any(cls in ((spec or {}).get("classes") or []) for spec in (mine.get("instances") or {}).values())
+    insts = (mine.get("instances") if isinstance(mine.get("instances"), dict) else {}) or {}
+    for spec in insts.values():
+        if not isinstance(spec, dict) or not is_auto_eligible_scope(spec.get("usage_scope")):
+            continue
+        valid_c = set(validated_instance_classes(pol, spec.get("classes"), driver=spec.get("driver")))
+        if valid_tags & valid_c:
+            return True
+    return False
+
+
+def _current_native_config_dir(ag_drv: str) -> Path | None:
+    """回傳當前行程執行 native 子代理時實際綁定之本機設定目錄（供多目錄分帳時識別哪個自訂實例對應 native）。"""
+    import homes
+
+    if ag_drv == "claudeAgent":
+        raw = os.environ.get("CLAUDE_CONFIG_DIR")
+        base = Path(raw).expanduser() if (isinstance(raw, str) and raw.strip()) else (homes.HOME / ".claude")
+        return base.resolve(strict=False)
+    if ag_drv == "codex":
+        raw = os.environ.get("CODEX_HOME")
+        base = Path(raw).expanduser() if (isinstance(raw, str) and raw.strip()) else (homes.HOME / ".codex")
+        return base.resolve(strict=False)
+    return None
+
+
+def _native_opt_in_allowed(pol, mine, cls, ag_drv) -> bool:
+    """確認選配類別（或其後繼）是否允許走同供應商 native：
+    1. opted_in(pol, mine, cls) 必須為 True；非選配類別或個人層已設全域 opt_in_classes 授權者直接允許；
+    2. 個人層未設全域 opt_in_classes 時：
+       - 若 mine.instances 明列預設主實例 ID（如 claudeAgent），以該主實例為準；
+       - 否則若同供應商所有具非空有效 classes 之可自動派實例皆已授權該選配家族，允許 native；
+       - 若同供應商實例間選配授權不一致：有配置獨立 config_dir 時僅在對應當前行程本機目錄（或未填 config_dir）之主實例已授權時放行；
+         均未配置 config_dir 時以第一個同 driver 實例作為本機主實例（避免 YAML 字母排序讓外部 config_dir 副帳號擴散至 native）。"""
+    if not opted_in(pol, mine, cls):
+        return False
+    cls_cfg = ((pol or {}).get("model_classes") or {}).get(cls) or {}
+    parent = opt_in_parent_class(pol, cls)
+    if not cls_cfg.get("opt_in") and parent is None:
+        return True
+    mine = mine or {}
+    valid_tags = {cls} | ({parent} if parent else set())
+    if valid_tags & set(validated_opt_in_classes(pol, mine.get("opt_in_classes"))):
+        return True
+    insts = (mine.get("instances") if isinstance(mine.get("instances"), dict) else {}) or {}
+    if not ag_drv:
+        return True
+    if ag_drv in insts:
+        primary_spec = insts.get(ag_drv)
+        if not isinstance(primary_spec, dict) or not is_auto_eligible_scope(primary_spec.get("usage_scope")):
+            return False
+        primary_cls = set(
+            validated_instance_classes(pol, primary_spec.get("classes"), driver=primary_spec.get("driver") or ag_drv)
+        )
+        return bool(valid_tags & primary_cls)
+
+    drv_specs = [sp for sp in insts.values() if isinstance(sp, dict) and sp.get("driver") == ag_drv]
+    if not drv_specs:
+        return True
+    auto_cls_sets = [
+        set(validated_instance_classes(pol, sp.get("classes"), driver=ag_drv))
+        for sp in drv_specs
+        if is_auto_eligible_scope(sp.get("usage_scope"))
+    ]
+    nonempty_auto = [vc for vc in auto_cls_sets if vc]
+    if nonempty_auto and all(bool(valid_tags & vc) for vc in nonempty_auto):
+        return True
+
+    any_has_cdir = any(isinstance(sp.get("config_dir"), str) and sp["config_dir"].strip() for sp in drv_specs)
+    if any_has_cdir:
+        native_dir = _current_native_config_dir(ag_drv)
+        native_norm = os.path.normcase(str(native_dir)) if native_dir is not None else None
+        primary_spec = None
+        for sp in drv_specs:
+            raw_cd = sp.get("config_dir")
+            if not (isinstance(raw_cd, str) and raw_cd.strip()):
+                primary_spec = sp
+                break
+            if native_norm is not None:
+                cand_norm = os.path.normcase(str(Path(raw_cd.strip()).expanduser().resolve(strict=False)))
+                if cand_norm == native_norm:
+                    primary_spec = sp
+                    break
+        if primary_spec is None:
+            return False
+    else:
+        primary_spec = drv_specs[0]
+
+    if not is_auto_eligible_scope(primary_spec.get("usage_scope")):
+        return False
+    primary_cls = set(validated_instance_classes(pol, primary_spec.get("classes"), driver=ag_drv))
+    return bool(valid_tags & primary_cls)
 
 
 GEMINI_FAMILY = "gemini"  # 個人層 forbid_thinking 的家族鍵：model 以 gemini- 開頭的類別（含之後新增的）
@@ -747,14 +1351,83 @@ def forbidden_thinking(pol, cls_name, mine=None, *, driver=None):
 
 def instances_for(pol, mine, cls, agent="claude"):
     """這個模型類別可以用的實例，依序。目前的 agent 跟類別同一個供應商時，原生子代理（native）排第一；
-    選配類別沒宣告的不算原生子代理（避免派給方案裡沒有的模型）。"""
+    選配類別沒宣告的不算原生子代理（避免派給方案裡沒有的模型）。
+    Q20 單帳號零設定：尚未宣告該供應商外部自動派實例之 Codex／Antigravity 單帳號使用者亦自動走同供應商 native。"""
     found = []
-    if (pol["model_classes"][cls].get("driver") == AGENT_DRIVER.get(agent) and cls.startswith(("claude-",))
-            and opted_in(pol, mine, cls)):
-        found.append("native")
-    for inst, spec in ((mine or {}).get("instances") or {}).items():
-        if cls in ((spec or {}).get("classes") or []):
+    cls_spec = pol["model_classes"][cls]
+    ag_drv = AGENT_DRIVER.get(agent)
+    if cls_spec.get("driver") == ag_drv and _native_opt_in_allowed(pol, mine, cls, ag_drv):
+        if cls.startswith(("claude-",)) or (ag_drv == "claudeAgent" and class_family(cls_spec) == "claude"):
+            found.append("native")
+        elif ag_drv in ("codex", "antigravity"):
+            is_legacy_manual_dispatch = bool(
+                isinstance(mine, dict) and not mine.get("_t3_live")
+            )
+            insts_map = (mine.get("instances") if isinstance(mine, dict) and isinstance(mine.get("instances"), dict) else {}) or {}
+            explicitly_manual_drv = False
+            if isinstance(mine, dict):
+                for ov_sec_key in ("instance_overrides", "instances"):
+                    sec = mine.get(ov_sec_key)
+                    if not isinstance(sec, dict):
+                        continue
+                    # 在 _t3_live 下 synth_insts 的預設 manual_only 不算顯式禁止，只看使用者覆寫區或非 _t3_live 的顯式設定
+                    if ov_sec_key == "instances" and mine.get("_t3_live"):
+                        continue
+                    if any(
+                        isinstance(ov_s, dict)
+                        and ov_s.get("usage_scope") == "manual_only"
+                        and (ov_s.get("driver") == ag_drv or (insts_map.get(iid) or {}).get("driver") == ag_drv or iid == ag_drv)
+                        for iid, ov_s in sec.items()
+                    ):
+                        explicitly_manual_drv = True
+                        break
+            same_family_native = (
+                (ag_drv == "codex" and class_family(cls_spec) == "codex")
+                or (ag_drv == "antigravity" and class_family(cls_spec) == "gemini")
+            )
+            has_configured_drv_inst = any(
+                isinstance(sp, dict)
+                and sp.get("driver") == ag_drv
+                and is_auto_eligible_scope(sp.get("usage_scope"))
+                and bool(validated_instance_classes(pol, sp.get("classes"), driver=ag_drv))
+                for sp in insts_map.values()
+            )
+            if (
+                not is_legacy_manual_dispatch
+                and not explicitly_manual_drv
+                and same_family_native
+                and not has_configured_drv_inst
+            ):
+                found.append("native")
+    insts_iter = ((mine or {}).get("instances") or {}) if isinstance((mine or {}).get("instances"), dict) else {}
+    for inst, spec in insts_iter.items():
+        if not isinstance(spec, dict) or not is_auto_eligible_scope(spec.get("usage_scope")):
+            continue
+        valid_c = validated_instance_classes(pol, spec.get("classes"), driver=spec.get("driver"))
+        if cls in valid_c:
             found.append(inst)
+    if is_auto_class_key(cls) and opted_in(pol, mine, cls) and not [x for x in found if x != "native"]:
+        target_drv = cls_spec.get("driver")
+        opt_parent = opt_in_parent_class(pol, cls)
+        req_opt_tags: set[str] = set()
+        global_opt_ok = True
+        if cls_spec.get("opt_in") or opt_parent is not None:
+            req_opt_tags = {cls} | ({opt_parent} if opt_parent else set())
+            global_opt_ok = bool(
+                req_opt_tags & set(validated_opt_in_classes(pol, (mine or {}).get("opt_in_classes")))
+            )
+        for inst, spec in insts_iter.items():
+            if not isinstance(spec, dict) or spec.get("driver") != target_drv:
+                continue
+            if not is_auto_eligible_scope(spec.get("usage_scope")):
+                continue
+            valid_c = validated_instance_classes(pol, spec.get("classes"), driver=target_drv)
+            if not valid_c:
+                continue
+            if req_opt_tags and not global_opt_ok and not (req_opt_tags & set(valid_c)):
+                continue
+            if inst not in found:
+                found.append(inst)
     return found
 
 
@@ -784,18 +1457,22 @@ def effective_thinking(pol, cls_name, base_thinking, level, kind, mine=None):
     if pref == "max_available":
         # 限定對 Antigravity 的 Gemini 模型拉到該模型能開的最高檔（Neon/Hydrogen xhigh；Carbon high）；
         # Claude 類別維持政策分級，絕不強制把 Opus / Fable 子任務拉到 max
-        if cls.get("driver") == "antigravity" and str(cls.get("model", "")).startswith("gemini-") and top in THINKING and top not in forbid:
-            if THINKING.index(top) > THINKING.index(base_thinking):
-                return top, "thinking_preference: max_available"
+        if (
+            cls.get("driver") == "antigravity"
+            and str(cls.get("model", "")).startswith("gemini-")
+            and top in THINKING
+            and top not in forbid
+            and THINKING.index(top) > THINKING.index(base_thinking)
+        ):
+            return top, "thinking_preference: max_available"
         return base_thinking, ""
-    if pref == "economy":
+    if pref == "economy" and (level == "medium" or kind == "prework"):
         # 只有定案（high/higher/verify/architecture 的 route）與第二意見維持高檔；其餘降一檔且絕不碰 forbid_thinking
-        if level == "medium" or kind == "prework":
-            idx = THINKING.index(base_thinking)
-            while idx > 0 and THINKING[idx - 1] in forbid:
-                idx -= 1
-            if idx > 0 and THINKING[idx - 1] not in forbid:
-                return THINKING[idx - 1], "thinking_preference: economy"
+        idx = THINKING.index(base_thinking)
+        while idx > 0 and THINKING[idx - 1] in forbid:
+            idx -= 1
+        if idx > 0 and THINKING[idx - 1] not in forbid:
+            return THINKING[idx - 1], "thinking_preference: economy"
     return base_thinking, ""
 
 
@@ -831,8 +1508,14 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
     if claude_order:
         orders["claudeAgent"] = claude_order
     # 第二家：只算真的能派的實例（有 classes、不是只給手動）；登記了但只給手動的帳號不算有第二家
-    configured_drivers = {(spec or {}).get("driver") for spec in ((mine or {}).get("instances") or {}).values()
-                          if (spec or {}).get("driver") and (spec or {}).get("classes") and (spec or {}).get("usage_scope") != "manual_only"}
+    configured_drivers = {
+        (spec or {}).get("driver")
+        for spec in (((mine or {}).get("instances") if isinstance((mine or {}).get("instances"), dict) else {}) or {}).values()
+        if isinstance(spec, dict)
+        and spec.get("driver")
+        and is_auto_eligible_scope(spec.get("usage_scope"))
+        and bool(validated_instance_classes(pol, spec.get("classes"), driver=spec.get("driver")))
+    }
     if AGENT_DRIVER.get(agent):
         configured_drivers.add(AGENT_DRIVER[agent])
 
@@ -950,8 +1633,14 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
     if not cfg:
         return {"triggered": False, "reason": "政策沒有 second_opinion_burn", "swaps": []}
     hrs, pct = cfg.get("within_hours", 48), cfg.get("min_weekly_remaining_pct", 20)
-    configured = {(spec or {}).get("driver") for spec in ((mine or {}).get("instances") or {}).values()
-                  if (spec or {}).get("driver") and (spec or {}).get("classes") and (spec or {}).get("usage_scope") != "manual_only"}
+    configured = {
+        (spec or {}).get("driver")
+        for spec in (((mine or {}).get("instances") if isinstance((mine or {}).get("instances"), dict) else {}) or {}).values()
+        if isinstance(spec, dict)
+        and spec.get("driver")
+        and is_auto_eligible_scope(spec.get("usage_scope"))
+        and bool(validated_instance_classes(pol, spec.get("classes"), driver=spec.get("driver")))
+    }
     if AGENT_DRIVER.get(agent):
         configured.add(AGENT_DRIVER[agent])
     expiring = {d: lst for d, lst in (cands or {}).items() if lst and d in configured}
@@ -1230,7 +1919,7 @@ def project_name(cwd=None):
     try:
         r = subprocess.run(
             ["git", "-C", str(cwd), "-c", "core.quotepath=false", "rev-parse", "--git-common-dir"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False,
         )
         if r.returncode == 0 and r.stdout.strip():
             raw = Path(r.stdout.strip())
@@ -1244,7 +1933,7 @@ def project_name(cwd=None):
     try:
         r = subprocess.run(
             ["git", "-C", str(cwd), "-c", "core.quotepath=false", "rev-parse", "--show-toplevel"],
-            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10, check=False,
         )
         if r.returncode == 0 and r.stdout.strip():
             return Path(r.stdout.strip()).name
@@ -1439,9 +2128,9 @@ def make_record(pol, args, version, profile, project, now=None, *, mine=None):
             model_ok = False
         elif infra_issue is not None and not first:
             model_ok = None
-        elif role in ("reviewer", "judge") and subject_pass is False:
-            model_ok = True
-        elif scope == "capped_by_caller" and args.verdict == "partial":
+        elif (role in ("reviewer", "judge") and subject_pass is False) or (
+            scope == "capped_by_caller" and args.verdict == "partial"
+        ):
             model_ok = True
         else:
             model_ok = bool(first)
@@ -1518,7 +2207,7 @@ def make_record(pol, args, version, profile, project, now=None, *, mine=None):
             raise SystemExit(f"--review-findings 要是非負整數（跨家審查確認的 P0／P1 數）：{rf_raw}")
 
     return {
-        "ts": (now or datetime.now(timezone.utc)).isoformat(timespec="seconds"),
+        "ts": (now or datetime.now(UTC)).isoformat(timespec="seconds"),
         "project": getattr(args, "project", None) or project,
         "task": args.task,
         "level": level,
@@ -1601,21 +2290,21 @@ DEFECT_EVIDENCE_RE = re.compile(
 )
 _INFRA_NOTE_PATTERNS = (
     ("cancelled", re.compile(r"提前取消|使用者取消|手動取消")),
-    ("model_unavailable", re.compile(r"無此模型|未開通.*credits|無\s*Fable|model_forbidden", re.I)),
-    ("rate_limit", re.compile(r"\b429\b|rate[-_ ]?limit", re.I)),
+    ("model_unavailable", re.compile(r"無此模型|未開通.*credits|無\s*Fable|model_forbidden", re.IGNORECASE)),
+    ("rate_limit", re.compile(r"\b429\b|rate[-_ ]?limit", re.IGNORECASE)),
     ("quota", re.compile(
         r"額度|配額|限額|quota|5h\s*(?:上限|限額|中斷|桶)|"
         r"撞\s*(?:02:00|2am|上限|個人|Gemini|週|[A-Za-z][A-Za-z0-9_-]{1,15}\s*5h)|週上限|冷卻至|"
         r"前半\s*[A-Za-z0-9_-]{2,20}.*收尾\s*(?:antigravity|claude)",
-        re.I,
+        re.IGNORECASE,
     )),
-    ("harness_timeout", re.compile(r"15\s*分鐘無輸出|sent nothing for 15 minutes", re.I)),
+    ("harness_timeout", re.compile(r"15\s*分鐘無輸出|sent nothing for 15 minutes", re.IGNORECASE)),
     ("harness_permission", re.compile(r"無頭權限擋|權限核准|守工作目錄邊界|觸發審批")),
-    ("harness_tooling", re.compile(r"靜默結束|Git Bash\s*路徑|provider\s*錯誤|斷線|ECONNREFUSED|被中斷.*換手", re.I)),
+    ("harness_tooling", re.compile(r"靜默結束|Git Bash\s*路徑|provider\s*錯誤|斷線|ECONNREFUSED|被中斷.*換手", re.IGNORECASE)),
 )
 _SCOPE_CAP_RE = re.compile(
     r"(?:跑滿|查滿|到|第)?\s*\d+\s*組(?:上限|未飽和|未收斂|完整|到頂)|\d+-group\s+cap|照\s*★\s*停法停|長尾未飽和",
-    re.I,
+    re.IGNORECASE,
 )
 _UNVERIFIED_RE = re.compile(r"內容待主控查證|待主控查證")
 _VERIFY_CATCH_RE = re.compile(
@@ -1623,7 +2312,7 @@ _VERIFY_CATCH_RE = re.compile(
 )
 _NOTE_THINKING_RE = re.compile(
     r"(?:Opus(?:\s*5\.5)?|Fable(?:\s*5\.2)?|Carbon|Neon|Hydrogen)\s+(low|medium|high|xhigh|max)(?![A-Za-z])",
-    re.I,
+    re.IGNORECASE,
 )
 
 
@@ -2502,9 +3191,12 @@ def _find_snap(doc, target):
     norm_t = os.path.normcase(str(Path(target)))
     best = None
     for k, v in doc.items():
-        if isinstance(v, dict) and os.path.normcase(str(Path(k))) == norm_t:
-            if best is None or (v.get("recorded_at") or 0) > (best.get("recorded_at") or 0):
-                best = v
+        if (
+            isinstance(v, dict)
+            and os.path.normcase(str(Path(k))) == norm_t
+            and (best is None or (v.get("recorded_at") or 0) > (best.get("recorded_at") or 0))
+        ):
+            best = v
     return best
 
 
@@ -2558,9 +3250,10 @@ def weekly_usage(state, threshold, now=None, which=None, instance=None, quotas=N
         if quotas is None:
             import account_pool
             import accounts
-            data, _, _, folder = context()
-            mine = personal(folder)
-            rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data))
+            data, sdir, _, folder = context()
+            pol_doc = effective_policy(policy(data), state or sdir)
+            mine = effective_personal(folder, state=state or sdir, data=data, pol=pol_doc)
+            rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data), pol=pol_doc)
             quotas = account_pool.claude_quotas(state, rows, mine, threshold)
         return instance_usage(next((q for q in quotas if q.get("instance") == instance), None), threshold)
     now = now or time.time()
@@ -2655,7 +3348,20 @@ def show_text(table, profile, has_personal, usage=None, pol=None, mine=None, acc
         if mine.get("on_exhausted"):
             prefs.append(f"on_exhausted: {mine['on_exhausted']}")
     pref_str = f"；{'，'.join(prefs)}" if prefs else ""
-    lines = [f"profile：{profile}；{'個人實例：有' if has_personal else '沒有個人分派設定，只用原生子代理'}{pref_str}"]
+    if isinstance(mine, dict) and mine.get("_t3_live"):
+        en_cnt = int(mine.get("_t3_enabled_count") or 0)
+        if mine.get("_has_overrides"):
+            mode_label = "個人實例：直讀 T3 即時實例（含例外覆寫）"
+        elif en_cnt <= 1:
+            mode_label = "單一帳號零設定（直讀 T3 即時實例，同供應商走 native，未同意實例預設 manual_only）"
+        else:
+            mode_label = (
+                f"直讀 T3 即時實例（啟用 {en_cnt} 個帳號，預設皆 manual_only；"
+                "訂閱填 default_tos_ack、API key 設 default_auto_api_key: true 或逐實例設 usage_scope 才啟用自動外派）"
+            )
+    else:
+        mode_label = "個人實例：有" if has_personal else "沒有個人分派設定，只用原生子代理"
+    lines = [f"profile：{profile}；{mode_label}{pref_str}"]
     if usage:
         lines.append(usage if isinstance(usage, str) else usage_text(usage))
     lines += burn_lines(burn)
@@ -3075,13 +3781,13 @@ def _file_breaker_lock(state: Path, timeout_sec: float = 30.0, *, create: bool =
     try:
         if create:
             pdir.mkdir(parents=True, exist_ok=True)
-            fh = open(lock_file, "a+b")
+            fh = open(lock_file, "a+b")  # noqa: SIM115  yield 期間維持檔案鎖開啟，finally 解鎖並關閉
             fh.seek(0, os.SEEK_END)
             if fh.tell() == 0:
                 fh.write(b"0")
                 fh.flush()
         else:
-            fh = open(lock_file, "r+b")
+            fh = open(lock_file, "r+b")  # noqa: SIM115  同上
     except FileNotFoundError:
         if not create:
             missing_ok = True
@@ -3283,7 +3989,7 @@ def brief_block_assignments(pol, mine, rows=(), pendings=(), work_id=None, *, pr
     同工作包沿用同一臂；無紀錄從注入臂（control=False）開始。"""
     out = {}
     work_key = sample_work_key({"project": project, "work_id": work_id})
-    for name, _tr in active_brief_trials(pol, mine).items():
+    for name in active_brief_trials(pol, mine):
         tagged = [r for r in list(rows) + list(pendings)
                   if isinstance(r, dict) and (r.get("trial") == name or r.get("brief_trial") == name)]
         tagged.sort(key=_trial_ts_sort_key)
@@ -3317,6 +4023,8 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     """show 與 brief 共用的即時分派資料：帳號名冊、額度、依策略排好的實例、分派表與第二意見改判。只讀不寫。"""
     import account_pool
     import accounts  # 帳號名冊與模型過濾；accounts 也 import 這支，所以在這裡才載入
+    if mine is None:
+        mine = effective_personal(None, state=state, data=data, pol=pol)
     pdoc = account_pool.load_dispatch_state(state)
     rows, judge, model_note = accounts.annotate(pol, mine, data, state, pool_doc=pdoc)
     filtered, hints = accounts.filtered_summary(pol, mine, state, accounts.rates_index())
@@ -3515,12 +4223,20 @@ def effective_policy(pol, state=None):
         for c in duty_info.get("candidates") or []:
             cname = c.get("class")
             if isinstance(cname, str) and cname.startswith("auto:") and cname not in eff_classes and c.get("driver") and c.get("model"):
-                eff_classes[cname] = {
+                auto_entry = {
                     "driver": c["driver"],
                     "model": c["model"],
                     "default_thinking": c.get("thinking") or "high",
                     "max_thinking": "xhigh",
                 }
+                req_opts = REQUIRED_CLASS_OPTIONS.get(c["driver"])
+                if req_opts:
+                    auto_entry["options"] = dict(req_opts)
+                opt_parent = opt_in_parent_class(pol, str(c["model"]))
+                if opt_parent:
+                    auto_entry["opt_in"] = True
+                    auto_entry["opt_in_family"] = opt_parent
+                eff_classes[cname] = auto_entry
     eff["model_classes"] = eff_classes
     if isinstance(plan_doc.get("model_tiers"), dict):
         eff["_model_tiers"] = dict(plan_doc["model_tiers"])
@@ -4256,10 +4972,21 @@ def main(argv=None):
     p_df = sub.add_parser("diff", help="每週差異提醒（薄轉呼叫 routing_compiler digest）")
     p_df.add_argument("--days", type=int, default=7)
     p_df.add_argument("--json", action="store_true")
+    p_rec = sub.add_parser("recommend", help="按需抓榜單並針對新模型產出路由修改建議 diff（點頭才套用，薄轉呼叫 routing_compiler）")
+    p_rec.add_argument("--fetch", action="store_true", help="按需連線抓取最新榜單寫入本機私有快取 benchmarks.json")
+    p_rec.add_argument("--no-fetch", action="store_true", help="只用本機既有快取與先驗表，不連網")
+    p_rec.add_argument("--benchmarks-file", help="指定離線外部基準 JSON 檔匯入")
+    p_rec.add_argument("--agy-cli", action="store_true", help="一併按需執行 agy models 檢查純 CLI Antigravity 模型")
+    p_rec.add_argument("--dry-run", action="store_true", help="僅預覽建議與 diff，不寫入 pending-plan.json")
+    p_rec.add_argument("--json", action="store_true")
+    p_rf = sub.add_parser("refresh-benchmarks", help="按需更新本機私有基準快取 benchmarks.json（每週自動排程預設關閉）")
+    p_rf.add_argument("--scheduled", action="store_true", help="排程自動觸發模式（預設關閉，未顯式啟用 weekly_benchmark_refresh 即跳過）")
+    p_rf.add_argument("--benchmarks-file", help="指定離線外部基準 JSON 檔匯入")
+    p_rf.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         return selftest()
-    if args.cmd in ("import-v3", "plan", "apply", "rollback", "diff"):
+    if args.cmd in ("import-v3", "plan", "apply", "rollback", "diff", "recommend", "refresh-benchmarks"):
         import routing_compiler
         rc_argv = ["digest" if args.cmd == "diff" else args.cmd]
         if getattr(args, "version", None):
@@ -4268,6 +4995,18 @@ def main(argv=None):
             rc_argv += ["--days", str(args.days)]
         if getattr(args, "force", False):
             rc_argv.append("--force")
+        if getattr(args, "fetch", False):
+            rc_argv.append("--fetch")
+        if getattr(args, "no_fetch", False):
+            rc_argv.append("--no-fetch")
+        if getattr(args, "benchmarks_file", None):
+            rc_argv += ["--benchmarks-file", args.benchmarks_file]
+        if getattr(args, "agy_cli", False):
+            rc_argv.append("--agy-cli")
+        if getattr(args, "dry_run", False):
+            rc_argv.append("--dry-run")
+        if getattr(args, "scheduled", False):
+            rc_argv.append("--scheduled")
         if getattr(args, "json", False):
             rc_argv.append("--json")
         return routing_compiler.main(rc_argv)
@@ -4276,7 +5015,7 @@ def main(argv=None):
         snap = None
         try:
             snap = capture(profiles.STATE, json.loads(raw.decode("utf-8") or "{}"), target_dir=args.dir)
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001, S110  狀態列任何錯誤都安靜結束
             pass
         if args.then:
             try:
@@ -4292,13 +5031,40 @@ def main(argv=None):
         return 0
     data, state, name, folder = context(allow_default_fallback=args.cmd in ("stats", "backfill-audit"))
     pol = policy(data)
-    mine = personal(folder)
+    eff_pol = effective_policy(pol, state)
+    personal_parse_errs = []
+    try:
+        raw_personal = personal(folder)
+    except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError) as exc:
+        raw_personal = None
+        personal_parse_errs.append(f"{Path(folder) / 'dispatch.md'}：解析失敗（{exc}）")
     if args.cmd == "check":
-        errors = check(pol, mine)
+        import accounts
+        is_live_mode = (
+            (isinstance(raw_personal, dict) and raw_personal.get("instances_source") == "t3_live")
+            or (raw_personal is None and not personal_parse_errs)
+        )
+        t3_chk = accounts.t3_instances() if is_live_mode else {}
+        known_drv_map = dict(t3_chk) if isinstance(t3_chk, dict) else {}
+        if isinstance(raw_personal, dict) and isinstance(raw_personal.get("instances"), dict):
+            for k_id, k_sp in raw_personal["instances"].items():
+                if isinstance(k_sp, dict) and k_sp.get("driver"):
+                    known_drv_map.setdefault(str(k_id), {"driver": k_sp["driver"]})
+        pol_for_chk = {**pol, "model_classes": dict(eff_pol.get("model_classes") or {})}
+        errors = list(personal_parse_errs)
+        if raw_personal is not None or not personal_parse_errs:
+            errors += check(pol_for_chk, raw_personal, t3=known_drv_map)
+        ov_only, ov_errs = load_overrides_with_errors(folder, state)
+        errors += ov_errs
+        if ov_only is not None:
+            base_errs = set(check(pol_for_chk))
+            errors += [e for e in check(pol_for_chk, ov_only, t3=known_drv_map) if e not in base_errs]
         print("\n".join(errors) if errors else f"分派政策沒有問題（profile：{name}）")
         return 1 if errors else 0
+    mine = effective_personal(folder, state=state, data=data, pol=eff_pol, base_mine=raw_personal)
+    for w_err in (mine or {}).get("_override_errors") or ():
+        print(f"提醒：{w_err}（已 fail-closed 略過壞覆寫檔）", file=sys.stderr)
     if args.cmd == "brief":
-        eff_pol = effective_policy(pol, state)
         live = live_view(eff_pol, mine, data, state, args.agent, args.burn)
         project = args.project or project_name()
         is_rev_req = bool(args.author_class) or args.task == "verify"
@@ -4385,7 +5151,7 @@ def main(argv=None):
         return 0
     if args.cmd == "show":
         import account_pool
-        live = live_view(pol, mine, data, state, args.agent, args.burn)
+        live = live_view(eff_pol, mine, data, state, args.agent, args.burn)
         rows, filtered, hints, th = live["rows"], live["filtered"], live["hints"], live["threshold"]
         c_quotas, c_sel, plan, alerts = live["claude_quotas"], live["claude_selection"], live["failover"], live["alerts"]
         u, per_inst, table, burn = live["usage"], live["usage_by_instance"], live["table"], live["burn"]
@@ -4443,7 +5209,7 @@ def main(argv=None):
             elif rec.get("verdict") == "pass":
                 _, pool_msg = account_pool.record_ok(state, rec["instance"], driver=drv, model=rec["model"])
         print(json.dumps(rec, ensure_ascii=False))
-        print(("（預覽，沒有寫入）" if args.dry_run else f"已記到 {log_path(state)}"))
+        print("（預覽，沒有寫入）" if args.dry_run else f"已記到 {log_path(state)}")
         if looks_like_noise_project(rec.get("project")):
             print(
                 f"提醒：project 名稱「{rec['project']}」看起來像日期、hash 或 skill 子目錄，請確認是否應帶 --project <專案名>",
@@ -4475,8 +5241,8 @@ def main(argv=None):
         if args.all or args.refresh_agy:
             import account_pool
             import accounts
-            rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data))
-            view = account_pool.quota_view_data(state, pol, mine, rows)
+            rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data), pol=eff_pol)
+            view = account_pool.quota_view_data(state, eff_pol, mine, rows)
             print(json.dumps(view, ensure_ascii=False, indent=2) if args.json else account_pool.usage_view_text(view))
             return 0
         u = weekly_usage(state, pol["usage_signal"]["claude_weekly_threshold_pct"])
@@ -4582,8 +5348,8 @@ def selftest():
        and all(o["skip"] and not o["instances"] for o in med if model_family(pol, o["class"]) == "codex"))
     ov_t = resolved(pol, {**sample, "effort_overrides": {"claude-opus": "medium"}}, "claude")
     ok("個人層 effort_overrides 可覆寫特定類別／級別的思考程度，不合法覆寫會被 check 擋下",
-       [o for o in ov_t["verify"]["options"] if o["class"] == "claude-opus"][0]["thinking"] == "medium"
-       and [o for o in ov_t["verify"]["options"] if o["class"] == "claude-opus"][0]["thinking_why"] == "effort_overrides: claude-opus"
+       [o for o in ov_t["verify"]["options"] if o["class"] == "claude-opus"][0]["thinking"] == "medium"  # noqa: RUF015
+       and [o for o in ov_t["verify"]["options"] if o["class"] == "claude-opus"][0]["thinking_why"] == "effort_overrides: claude-opus"  # noqa: RUF015
        and any("effort_overrides" in e for e in check(pol, {"effort_overrides": {"gemini-pro": "low"}, "forbid_thinking": {"gemini": ["low"]}})))
     lv_t = resolved(pol, {**sample, "effort_overrides": {"high.claude-opus": "xhigh"}}, "claude")
     ok("effort_overrides 的「級別.模型類別」鍵只覆寫該級別，check 接受合法鍵、擋下不存在的級別與越過上限",
@@ -4594,26 +5360,26 @@ def selftest():
        and any("effort_overrides" in e for e in check(pol, {"effort_overrides": {"high.gemini-carbon": "xhigh"}})))
     econ = resolved(pol, {**sample, "thinking_preference": "economy"}, "claude")
     ok("thinking_preference: economy 降一般任務一檔（Neon/Hydrogen xhigh→high、Sonnet medium→low），但絕不把 Gemini 降到禁用的 medium／low",
-       [o for o in econ["medium"]["options"] if o["class"] == "gemini-pro"][0]["thinking"] == "high"
-       and [o for o in econ["medium"]["options"] if o["class"] == "gemini-fast"][0]["thinking"] == "high"
-       and [o for o in econ["medium"]["options"] if o["class"] == "claude-sonnet"][0]["thinking"] == "low")
+       [o for o in econ["medium"]["options"] if o["class"] == "gemini-pro"][0]["thinking"] == "high"  # noqa: RUF015
+       and [o for o in econ["medium"]["options"] if o["class"] == "gemini-fast"][0]["thinking"] == "high"  # noqa: RUF015
+       and [o for o in econ["medium"]["options"] if o["class"] == "claude-sonnet"][0]["thinking"] == "low")  # noqa: RUF015
     ok("個人層 thinking_preference、on_exhausted、account_strategy、notify 寫錯會報錯",
        len(check(pol, {"thinking_preference": "ultra", "on_exhausted": "spin", "account_strategy": "rng", "notify": "sms"})) == 4)
     ord_t = resolved(pol, sample, "claude", claude_order=["claudeAgent_2", "claudeAgent_claude_b", "claudeAgent"])
     ok("claude_order 依額度策略排實例順序，native 仍排第一",
-       [o for o in ord_t["high"]["options"] if o["class"] == "claude-opus"][0]["instances"]
+       [o for o in ord_t["high"]["options"] if o["class"] == "claude-opus"][0]["instances"]  # noqa: RUF015
        == ["native", "claudeAgent_2", "claudeAgent_claude_b", "claudeAgent"])
     tj = resolved(pol, sample, "claude", lambda i, m: (i != "claudeAgent_2", "測試：停用"),
                   lambda m: "測試：過濾" if m == "gemini-4-hydrogen" else "")
-    son = [o for o in tj["medium"]["options"] if o["class"] == "claude-sonnet"][0]
-    fl = [o for o in tj["medium"]["options"] if o["class"] == "gemini-fast"][0]
+    son = [o for o in tj["medium"]["options"] if o["class"] == "claude-sonnet"][0]  # noqa: RUF015
+    fl = [o for o in tj["medium"]["options"] if o["class"] == "gemini-fast"][0]  # noqa: RUF015
     ok("judge 不能派的實例移到 blocked 附原因；被過濾的模型整個選項跳過",
        "claudeAgent_2" not in son["instances"] and son["blocked"] == [{"instance": "claudeAgent_2", "why": "測試：停用"}]
        and fl["skip"] and fl["filtered"] == "測試：過濾"
        and "已過濾，跳過（測試：過濾）" in show_text(tj, "sample", True) and "不派 claudeAgent_2：測試：停用" in show_text(tj, "sample", True))
     ok("Claude 類別在 Claude 底下原生子代理排第一",
-       [o for o in t["high"]["options"] if o["class"] == "claude-fable"][0]["instances"][0] == "native"
-       and [o for o in t["high"]["options"] if o["class"] == "claude-opus"][0]["instances"][0] == "native")
+       [o for o in t["high"]["options"] if o["class"] == "claude-fable"][0]["instances"][0] == "native"  # noqa: RUF015
+       and [o for o in t["high"]["options"] if o["class"] == "claude-opus"][0]["instances"][0] == "native")  # noqa: RUF015
     high_routes = [o["class"] for o in t["high"]["options"] if o["kind"] == "route"]
     ok("sample：high 含 synthesis／major-change 且首選 Fable 5.2 high 與 Carbon high；verify／higher 維持 Opus xhigh；雙向對等跨家審查齊備",
        "synthesis" in t["high"]["tasks"] and "major-change" in t["high"]["tasks"]
@@ -4624,8 +5390,8 @@ def selftest():
            and any(o["kind"] == "second_opinion" and o["class"] == "claude-fable" and o["thinking"] == "high" for o in t[lv]["options"])
            for lv in ("high", "higher", "verify", "architecture")
        )
-       and [o for o in t["higher"]["options"] if o["kind"] == "route"][0]["class"] == "claude-opus"
-       and [o for o in t["higher"]["options"] if o["kind"] == "route"][0]["thinking"] == "xhigh"
+       and [o for o in t["higher"]["options"] if o["kind"] == "route"][0]["class"] == "claude-opus"  # noqa: RUF015
+       and [o for o in t["higher"]["options"] if o["kind"] == "route"][0]["thinking"] == "xhigh"  # noqa: RUF015
        and t["verify"]["options"][0]["class"] == "claude-opus" and t["verify"]["options"][0]["thinking"] == "xhigh"
        and t["architecture"]["options"][0]["class"] == "claude-fable" and t["architecture"]["options"][0]["thinking"] == "high")
     bare = resolved(pol, None, "claude")
@@ -4769,9 +5535,13 @@ def selftest():
        and not agy_result("jetski: crashed")["ok"])
 
     ns = argparse.Namespace
-    base = dict(task="docs", cls="claude-sonnet", thinking="medium", verdict="pass", first_pass=None, retries=0, escalations=0,
-                final_class=None, channel="native", instance=None, level=None, project=None, control=False, note=None)
-    now = datetime(2026, 11, 14, 12, 0, tzinfo=timezone.utc)
+    base = {
+        "task": "docs", "cls": "claude-sonnet", "thinking": "medium", "verdict": "pass",
+        "first_pass": None, "retries": 0, "escalations": 0, "final_class": None,
+        "channel": "native", "instance": None, "level": None, "project": None,
+        "control": False, "note": None,
+    }
+    now = datetime(2026, 11, 14, 12, 0, tzinfo=UTC)
     rec = make_record(pol, ns(**base), "2026-11-14-1", "sample", "OmniKit", now)
     need = ["ts", "project", "task", "level", "instance", "model", "thinking", "first_pass", "retries", "escalations", "verdict", "rules_version"]
     ok("紀錄有必填欄位；級別從任務類型推；沒寫 first-pass 時，一次就過才算",
