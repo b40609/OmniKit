@@ -93,8 +93,8 @@ UNVERIFIED = [
      "官方設定文件只有 availableModels 白名單，預設不設＝全部可用，沒有公開的本機清單）。"),
     ("Codex 純 CLI 的可用模型清單：讀 <CODEX_HOME>/models_cache.json。檔名與 300 秒 TTL 已對官方原始碼 "
      "openai/codex 的 codex-rs/models-manager 核對，是 Codex 上次開啟時抓的清單；欄位格式沒有公開文件。"),
-    ("Antigravity 純 CLI 的預設模型與可用模型清單：本機沒找到非憑證的來源；agy models 會先連網抓清單，"
-     "開場比對不連網所以不用，標待驗證、不納入指紋。"),
+    ("Antigravity 純 CLI 的預設模型與可用模型清單：本機沒找到非憑證的離線來源；agy models 會先連網抓清單（2026-12-09 實測可讀，供按需 recommend --agy-cli 使用），"
+     "開場比對不連網所以不用，不納入開場指紋。"),
     ("T3 排程任務綁哪個實例：只存在 statev2.sqlite（含 auth_sessions、webhook_secret），依規不開；"
      "T3 MCP list_scheduled_tasks 的回應目前不含模型欄位。"),
 ]

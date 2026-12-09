@@ -1318,7 +1318,7 @@ def select_claude_instance(rows, mine, quotas, state_doc, *, strategy=None, now=
             why = blk_why
         elif depleted:
             why = depleted_why
-        elif q.get("status") == "ok":
+        elif q.get("status") == "ok" and w_rem is not None:
             reset_part = f"，週重置 {fmt_local(w_reset)}" if w_reset else ""
             why = f"週剩 {w_rem:.0f}%" + (f"、5h 剩 {h_rem:.0f}%" if h_rem is not None else "") + reset_part
         elif q.get("status") == "stale":
@@ -2293,7 +2293,7 @@ def main(argv=None):
     import dispatch
     data, state, _, folder = dispatch.context()
     pol = dispatch.policy(data)
-    mine = dispatch.personal(folder)
+    mine = dispatch.effective_personal(folder, state=state, data=data, pol=pol)
     rows = accounts.registry(accounts.t3_instances(), mine, accounts.load_terms(data))
 
     if args.cmd == "status":

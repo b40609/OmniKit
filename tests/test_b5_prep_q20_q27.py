@@ -1,0 +1,638 @@
+"""階段 B #5 前置（Q20／Q27）隔離自動化測試：
+1. 無個人 dispatch.md 單帳號零設定（純 CLI 與 T3 單一帳號開箱即用，多帳號才建議完整分派）；
+2. 直讀 T3 即時啟用實例＋輕量例外覆寫（overrides.yaml / dispatch-overrides.yaml）＋到期日標註（access_ends）；
+3. 對既有手寫完整 dispatch.md（多席位含手動備用帳號與 SAMPLE_PROFILE）零回歸；
+4. 每週自動抓榜單預設關閉（refresh-benchmarks --scheduled 零連網零寫檔）；
+5. 三家純 CLI 本機模型清單探索（Claude *-cc.json、Codex models_cache.json、按需 agy models）；
+6. 按需抓榜單（AIHOT gzip + ETag 304 + 過濾「评测数量还不够」）與新模型建議閉環：
+   - 無評分新模型明寫「尚無評分，先不改路由」且不產 pending、不改設定；
+   - 有評分新模型產出 diff 至 pending-plan.json，使用者點頭 apply 前絕不自動修改現行路由檔。
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import io
+import json
+import sys
+import urllib.error
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any, Self
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS_DIR = ROOT / "engine" / "scripts"
+DATA_DIR = ROOT / "data"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import account_pool
+import accounts
+import dispatch
+import homes
+import pool_setup
+import profiles
+import routing_compiler
+
+
+def _dir_digest(target: Path) -> tuple[bool, list[tuple[str, int, int]]]:
+    """記錄真家目錄關鍵頂層檔案（不含進行中對話隨時變動的歷史目錄）狀態供測試前後比對。"""
+    if not target.exists():
+        return False, []
+    snap: list[tuple[str, int, int]] = []
+    for name in ("config.json", "kit.yaml", "settings.json"):
+        p = target / name
+        if p.is_file():
+            st = p.stat()
+            snap.append((name, st.st_size, st.st_mtime_ns))
+    disp = target / "dispatch"
+    if disp.is_dir():
+        for name in ("compiled-plan.json", "pending-plan.json", "benchmarks.json", "overrides.yaml"):
+            p = disp / name
+            if p.is_file():
+                st = p.stat()
+                snap.append((f"dispatch/{name}", st.st_size, st.st_mtime_ns))
+    return True, snap
+
+
+@pytest.fixture
+def sandbox_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path, dict[str, str]]:
+    """以 homes.isolated_environ 建立完全隔離之假家目錄與 state，並驗證真家目錄設定檔零變動。"""
+    real_omnikit = homes.HOME / ".omnikit"
+    real_t3_ud = homes.HOME / ".t3" / "userdata"
+    before_ok = _dir_digest(real_omnikit)
+    before_t3 = _dir_digest(real_t3_ud)
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir(parents=True, exist_ok=True)
+    fake_state = fake_home / ".omnikit"
+    fake_state.mkdir(parents=True, exist_ok=True)
+
+    iso_env = homes.isolated_environ(fake_home, base={})
+    iso_env["OMNIKIT_STATE_DIR"] = str(fake_state)
+    iso_env["OMNIKIT_HOME"] = str(ROOT)
+
+    for key in list(homes.CONFIG_ENV_VARS) + ["USERPROFILE", "HOME", "OMNIKIT_WEEKLY_BENCHMARKS", "ARTIFICIAL_ANALYSIS_API_KEY"]:
+        monkeypatch.delenv(key, raising=False)
+    for k, v in iso_env.items():
+        monkeypatch.setenv(k, v)
+
+    monkeypatch.setattr(profiles, "STATE", fake_state)
+    monkeypatch.setattr(profiles, "DATA", DATA_DIR)
+
+    yield fake_home, fake_state, iso_env
+
+    assert _dir_digest(real_omnikit) == before_ok, "真家目錄 ~/.omnikit 分派設定檔不得有任何變動"
+    assert _dir_digest(real_t3_ud) == before_t3, "真家目錄 ~/.t3/userdata 設定檔不得有任何變動"
+
+
+def _write_t3_env(
+    fake_home: Path,
+    instances: dict[str, dict[str, Any]],
+    caches: dict[str, list[str]] | None = None,
+) -> Path:
+    ud = fake_home / ".t3" / "userdata"
+    ud.mkdir(parents=True, exist_ok=True)
+    (ud / "settings.json").write_text(
+        json.dumps({"providerInstances": instances}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    if caches:
+        cdir = fake_home / ".t3" / "caches"
+        cdir.mkdir(parents=True, exist_ok=True)
+        for iid, model_ids in caches.items():
+            (cdir / f"{iid}.json").write_text(
+                json.dumps(
+                    {
+                        "checkedAt": "2026-12-09T00:00:00Z",
+                        "models": [{"id": mid, "label": mid, "options": []} for mid in model_ids],
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+    return ud
+
+
+# ---------- 1. Q20：無個人 dispatch.md 單帳號零設定 ----------
+
+def test_q20_single_account_zero_config_pure_cli_and_single_t3(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    pol = dispatch.policy(DATA_DIR)
+
+    # (a) 純終端機無 T3、無 dispatch.md：三家 agent 單帳號皆走 native 開箱可用，且 brief <= 1,500 bytes
+    mine_none = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert mine_none is None
+
+    for agent_name, expected_driver in (("claude", "claudeAgent"), ("codex", "codex"), ("antigravity", "antigravity")):
+        rc = dispatch.main(["brief", "--task", "code-small", "--agent", agent_name, "--json"])
+        assert rc == 0
+        out_doc = json.loads(capsys.readouterr().out)
+        assert out_doc["primary"] is not None, f"{agent_name} 單帳號零設定必須有可用主路由"
+        assert out_doc["primary"]["instance"] == "native"
+        assert out_doc["primary"]["driver"] == expected_driver
+        assert out_doc["text_bytes"] <= 1500
+
+    # (b) T3 僅啟用單一帳號（cx_main）：未填 tos_ack 時訂閱預設守規約 manual_only（同家單帳號仍走 native 零設定可用）；
+    #     若登入方式為規約 allowed（如 api-key），零設定直接為 auto_dispatch；且單帳號下 pool_setup 建議 zero_config
+    _write_t3_env(
+        fake_home,
+        {"cx_main": {"driver": "codex", "enabled": True, "label": "Codex Primary"}},
+        {"cx_main": ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.1-terra"]},
+    )
+    mine_single = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert mine_single is not None
+    assert mine_single["_t3_live"] is True
+    assert mine_single["_t3_enabled_count"] == 1
+    assert mine_single["instances"]["cx_main"]["usage_scope"] == "manual_only"
+
+    rc_cx = dispatch.main(["brief", "--task", "code-small", "--agent", "codex", "--json"])
+    assert rc_cx == 0
+    out_cx = json.loads(capsys.readouterr().out)
+    assert out_cx["primary"]["instance"] == "native"
+
+    _write_t3_env(
+        fake_home,
+        {"cx_api": {"driver": "codex", "enabled": True, "config": {"authMethod": "api-key"}}},
+        {"cx_api": ["gpt-6.2-astra", "gpt-6.2-sol"]},
+    )
+    mine_api = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert mine_api["instances"]["cx_api"]["usage_scope"] == "auto_dispatch"
+    assert "codex-sol" in mine_api["instances"]["cx_api"]["classes"]
+
+    disc_single = pool_setup.discover_pool(home=fake_home, state=fake_state, data=DATA_DIR, environ=iso_env)
+    rec_single = pool_setup.recommend(disc_single)
+    assert rec_single["dispatch_mode"]["recommended"] == "zero_config"
+    assert rec_single["weekly_benchmark_refresh"]["recommended"] is False
+
+
+# ---------- 2. Q20：T3 即時啟用實例直讀＋到期日標註＋例外覆寫 ----------
+
+def test_q20_t3_live_instances_overrides_and_access_ends(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    pol = dispatch.policy(DATA_DIR)
+    terms = accounts.load_terms(DATA_DIR)
+
+    cdir_temp = fake_home / ".claude-temp"
+    cdir_manual = fake_home / ".claude-manual"
+    cdir_temp.mkdir(parents=True)
+    cdir_manual.mkdir(parents=True)
+
+    _write_t3_env(
+        fake_home,
+        {
+            "claudeAgent": {"driver": "claudeAgent", "enabled": True},
+            "cl_temp": {"driver": "claudeAgent", "enabled": True, "config": {"homePath": str(cdir_temp)}},
+            "cl_manual": {"driver": "claudeAgent", "enabled": True, "config": {"homePath": str(cdir_manual)}},
+            "ag_main": {"driver": "antigravity", "enabled": True},
+            "ag_off": {"driver": "antigravity", "enabled": False},
+            "cx_main": {"driver": "codex", "enabled": True},
+        },
+        {
+            "claudeAgent": ["claude-opus-5-5", "claude-sonnet-5-5"],
+            "cl_temp": ["claude-opus-5-5", "claude-sonnet-5-5"],
+            "cl_manual": ["claude-opus-5-5"],
+            "ag_main": ["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"],
+            "cx_main": ["gpt-6.2-astra", "gpt-6.2-sol"],
+        },
+    )
+
+    # 多帳號環境下，pool_setup 建議啟用 t3_live_with_overrides
+    rec_multi = pool_setup.recommend(pool_setup.discover_pool(home=fake_home, state=fake_state, data=DATA_DIR, environ=iso_env))
+    assert rec_multi["dispatch_mode"]["recommended"] == "t3_live_with_overrides"
+
+    # 僅寫輕量例外覆寫檔 overrides.yaml（無 dispatch.md）
+    ov_path = fake_state / "dispatch" / "overrides.yaml"
+    ov_path.parent.mkdir(parents=True, exist_ok=True)
+    ov_path.write_text(
+        "default_owner: self\n"
+        'default_tos_ack: "2026-12-09 已閱三家規約並同意自動分派"\n'
+        "instance_overrides:\n"
+        "  cl_temp:\n"
+        '    access_ends: "2026-12-10T00:00:00+00:00"\n'
+        "  cl_manual:\n"
+        "    usage_scope: manual_only\n",
+        encoding="utf-8",
+    )
+    assert dispatch.check(pol, dispatch.load_overrides(None, fake_state)) == []
+
+    mine = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert mine is not None and mine["_t3_live"] is True
+    assert "ag_off" not in mine["instances"], "T3 停用且未寫覆寫的實例不應進入自動派工名冊"
+    assert mine["instances"]["cl_manual"]["usage_scope"] == "manual_only"
+    assert mine["instances"]["ag_main"]["usage_scope"] == "auto_dispatch"
+    assert "gemini-carbon" in mine["instances"]["ag_main"]["classes"]
+
+    # (a) 到期前 12 小時（< 48h）：cl_temp 自動可派，且 weekly-first 優先燒快到期席位
+    t_before = datetime(2026, 12, 9, 12, 0, tzinfo=UTC)
+    t3_map = accounts.t3_instances(homes.t3_userdata_dir(fake_home, iso_env))
+    rows_before = accounts.registry(t3_map, mine, terms, now=t_before)
+    by_before = accounts.by_id(rows_before)
+    assert by_before["cl_temp"]["auto"][0] is True
+    assert by_before["claudeAgent"]["auto"][0] is True
+    assert by_before["cl_manual"]["auto"][0] is False
+
+    quotas = [
+        {
+            "instance": "claudeAgent",
+            "status": "ok",
+            "weekly_used_pct": 10.0,
+            "weekly_remaining_pct": 90.0,
+            "weekly_resets_at": "2026-12-14T00:00:00+00:00",
+        },
+        {
+            "instance": "cl_temp",
+            "status": "ok",
+            "weekly_used_pct": 30.0,
+            "weekly_remaining_pct": 70.0,
+            "weekly_resets_at": "2026-12-14T00:00:00+00:00",
+        },
+    ]
+    sel = account_pool.select_claude_instance(rows_before, mine, quotas, {}, now=t_before)
+    assert sel["chosen"] == "cl_temp", f"距 access_ends 不到 48h 的席位應最優先消耗：{sel}"
+
+    # (b) 超過 access_ends 後：自動 fail-closed 拒用 cl_temp，切回 claudeAgent
+    t_after = datetime(2026, 12, 10, 0, 1, tzinfo=UTC)
+    rows_after = accounts.registry(t3_map, mine, terms, now=t_after)
+    by_after = accounts.by_id(rows_after)
+    assert by_after["cl_temp"]["auto"][0] is False
+    assert "訂閱已到期" in by_after["cl_temp"]["auto"][1]
+    sel_after = account_pool.select_claude_instance(rows_after, mine, quotas, {}, now=t_after)
+    assert sel_after["chosen"] == "claudeAgent"
+
+    # (c) T3 settings.json 動態停用 cx_main，無需手改設定檔即刻生效
+    _write_t3_env(
+        fake_home,
+        {
+            "claudeAgent": {"driver": "claudeAgent", "enabled": True},
+            "cx_main": {"driver": "codex", "enabled": False},
+        },
+    )
+    mine_updated = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert "cx_main" not in mine_updated["instances"]
+
+
+# ---------- 3. Q20 相容性：對既有手寫完整 dispatch.md（多席位個人 profile）零回歸 ----------
+
+def test_q20_legacy_full_dispatch_md_zero_regression(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    pol = dispatch.policy(DATA_DIR)
+    terms = accounts.load_terms(DATA_DIR)
+
+    # SAMPLE_PROFILE 完全不變
+    sample_raw = dispatch.personal(dispatch.SAMPLE_PROFILE)
+    sample_eff = dispatch.effective_personal(dispatch.SAMPLE_PROFILE, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert sample_eff == sample_raw
+
+    # 模擬既有個人 profile 手寫 dispatch.md（含 Fable opt_in、到期副席位、以及未列 classes 的純手動備用帳號）
+    cdir_sub = fake_home / ".claude-seat2"
+    cdir_sub.mkdir(parents=True)
+    _write_t3_env(
+        fake_home,
+        {
+            "claudeAgent": {"driver": "claudeAgent", "enabled": True},
+            "cl_seat2": {"driver": "claudeAgent", "enabled": True, "config": {"homePath": str(cdir_sub)}},
+            "ag_main": {"driver": "antigravity", "enabled": True},
+            "ag_unlisted_extra": {"driver": "antigravity", "enabled": True},
+            "cx_shared_manual": {"driver": "codex", "enabled": True},
+        },
+    )
+    prof_dir = fake_state / "profiles" / "legacy_sim"
+    prof_dir.mkdir(parents=True)
+    (prof_dir / "AGENTS.md").write_text("# legacy\n", encoding="utf-8")
+    (prof_dir / "dispatch.md").write_text(
+        "```yaml\n"
+        "visibility: visible\n"
+        "thinking_preference: max_available\n"
+        "opt_in_classes: [claude-fable]\n"
+        "forbid_thinking:\n"
+        "  gemini: [low, medium]\n"
+        "instances:\n"
+        "  claudeAgent:\n"
+        "    driver: claudeAgent\n"
+        "    owner: self\n"
+        '    tos_ack: "2026-12-01 ok"\n'
+        "    classes: [claude-fable, claude-opus, claude-sonnet]\n"
+        "  cl_seat2:\n"
+        "    driver: claudeAgent\n"
+        "    owner: self\n"
+        f'    config_dir: "{cdir_sub.as_posix()}"\n'
+        '    tos_ack: "2026-12-01 ok"\n'
+        '    access_ends: "2026-12-09T23:59:00+08:00"\n'
+        "    classes: [claude-opus, claude-sonnet]\n"
+        "  ag_main:\n"
+        "    driver: antigravity\n"
+        "    owner: self\n"
+        '    tos_ack: "2026-12-01 ok"\n'
+        "    classes: [gemini-carbon, gemini-pro, gemini-fast, gemini-orchestrator]\n"
+        "  cx_shared_manual:\n"
+        "    driver: codex\n"
+        "    usage_scope: manual_only\n"
+        "```\n",
+        encoding="utf-8",
+    )
+
+    eff = dispatch.effective_personal(prof_dir, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    assert eff is not None and not eff.get("_t3_live")
+    assert "ag_unlisted_extra" not in eff["instances"], "手寫 dispatch.md 模式下，未登記的 T3 實例絕不可被擅自升為自動派工"
+    rows = accounts.registry(
+        accounts.t3_instances(homes.t3_userdata_dir(fake_home, iso_env)),
+        eff,
+        terms,
+        now=datetime(2026, 12, 9, 8, 0, tzinfo=UTC),
+    )
+    by_map = accounts.by_id(rows)
+    assert by_map["ag_unlisted_extra"]["auto"][0] is False
+    assert by_map["cx_shared_manual"]["auto"][0] is False
+    assert by_map["claudeAgent"]["auto"][0] is True
+    assert by_map["cl_seat2"]["auto"][0] is True
+    assert by_map["ag_main"]["auto"][0] is True
+
+
+# ---------- 4. Q27：每週自動抓榜單預設關閉 ----------
+
+def test_q27_weekly_scheduled_benchmark_refresh_disabled_by_default(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+) -> None:
+    _fake_home, fake_state, iso_env = sandbox_env
+    t0 = datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
+    called = 0
+
+    def _boom_fetcher() -> dict[str, Any]:
+        nonlocal called
+        called += 1
+        raise AssertionError("預設關閉時排程絕不可觸發連網 fetcher")
+
+    assert routing_compiler.is_weekly_benchmark_enabled({}, fake_state, environ=iso_env) is False
+    res_default = routing_compiler.refresh_benchmarks_on_demand(
+        fake_state, mine={}, scheduled=True, fetcher=_boom_fetcher, environ=iso_env, now=t0,
+    )
+    assert res_default["skipped_scheduled"] is True
+    assert res_default["refreshed"] is False
+    assert called == 0
+    assert not routing_compiler.benchmarks_path(fake_state).exists()
+
+    # 使用者顯式開啟 weekly_benchmark_refresh: true 後，排程才允許執行
+    def _ok_fetcher() -> dict[str, Any]:
+        nonlocal called
+        called += 1
+        return {
+            "aihot.news/coding": {
+                "checked": "2026-12-09",
+                "axis": "coding",
+                "entries": [{"model": "gpt-6-2-astra", "score": 96.0}, {"model": "gpt-6-luna", "score": 60.0}],
+            }
+        }
+
+    res_opt_in = routing_compiler.refresh_benchmarks_on_demand(
+        fake_state,
+        mine={"weekly_benchmark_refresh": True},
+        scheduled=True,
+        fetcher=_ok_fetcher,
+        environ=iso_env,
+        now=t0,
+    )
+    assert res_opt_in["skipped_scheduled"] is False
+    assert res_opt_in["refreshed"] is True
+    assert called == 1
+    assert routing_compiler.benchmarks_path(fake_state).is_file()
+
+
+# ---------- 5. Q27：三家純 CLI 本機模型清單探索 ----------
+
+def test_q27_three_cli_local_model_discovery(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    pol = dispatch.policy(DATA_DIR)
+
+    # 1. Claude Code CLI 離線快取：<home>/.claude/cache/model-catalog/*-cc.json
+    cc_cat = fake_home / ".claude" / "cache" / "model-catalog"
+    cc_cat.mkdir(parents=True)
+    (cc_cat / "20261209-cc.json").write_text(
+        json.dumps({
+            "catalog": {
+                "config": {
+                    "models": [
+                        {"id": "claude-opus-5-5"},
+                        {"id": "claude-sonnet-5-5"},
+                        {"id": "claude-nextgen-6-0"},
+                    ]
+                },
+                "state": {"model": "claude-opus-5-5"},
+            }
+        }),
+        encoding="utf-8",
+    )
+
+    # 2. Codex CLI 離線快取：<home>/.codex/models_cache.json
+    cx_dir = fake_home / ".codex"
+    cx_dir.mkdir(parents=True)
+    (cx_dir / "models_cache.json").write_text(
+        json.dumps({
+            "fetched_at": "2026-12-09T00:00:00Z",
+            "models": [
+                {"slug": "gpt-6.2-sol", "display_name": "GPT 6.2 Sol", "supported_reasoning_levels": [{"effort": "high"}]},
+                {"slug": "gpt-6.5-nova", "display_name": "GPT 6.5 Nova", "supported_reasoning_levels": [{"effort": "high"}, {"effort": "xhigh"}]},
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+    # 預設 include_agy_cli=False：零外部行程讀出 Claude 與 Codex 純 CLI 模型清單
+    inv_offline = accounts.discover_env_models(home=fake_home, state=fake_state, data=DATA_DIR, pol=pol, environ=iso_env)
+    assert inv_offline["has_t3"] is False
+    claude_mids = {m["id"] for m in inv_offline["instances"]["claudeAgent"]["models"]}
+    codex_mids = {m["id"] for m in inv_offline["instances"]["codex"]["models"]}
+    assert "claude-nextgen-6-0" in claude_mids
+    assert "gpt-6.5-nova" in codex_mids
+    assert "antigravity" not in inv_offline["instances"]
+
+    # 3. Antigravity CLI 按需 `agy models` 解析與失敗降級
+    sample_agy_stdout = (
+        "Available models:\n"
+        "  gemini-4-neon-high            Gemini 4 Neon (High)\n"
+        "  gemini-4-neon-xhigh           Gemini 4 Neon (Extra High)\n"
+        "  gemini-4.5-hyper-high         Gemini 4.5 Hyper (High)\n"
+        "  gemini-4.5-hyper-xhigh        Gemini 4.5 Hyper (Extra High)"
+    )
+    inv_with_agy = accounts.discover_env_models(
+        home=fake_home, state=fake_state, data=DATA_DIR, pol=pol, environ=iso_env,
+        include_agy_cli=True, agy_runner=lambda: sample_agy_stdout,
+    )
+    agy_models = {m["id"]: m for m in inv_with_agy["instances"]["antigravity"]["models"]}
+    assert "gemini-4.5-hyper" in agy_models
+    hyper_opts = agy_models["gemini-4.5-hyper"]["options"]
+    assert hyper_opts and set(hyper_opts[0]["values"]) == {"high", "xhigh"}
+
+    # 離線或執行失敗時優雅降級記入 errors，不拋例外中斷
+    inv_agy_err = accounts.discover_env_models(
+        home=fake_home, state=fake_state, data=DATA_DIR, pol=pol, environ=iso_env,
+        include_agy_cli=True, agy_runner=lambda: (_ for _ in ()).throw(OSError("offline")),
+    )
+    assert any("antigravity_cli" in e for e in inv_agy_err["errors"])
+
+
+# ---------- 6. Q27：AIHOT gzip + ETag 304 + 新模型建議與點頭才套用閉環 ----------
+
+class _FakeGzipResp:
+    def __init__(self, body_text: str, etag: str = '"etag-v1"') -> None:
+        self._gz = gzip.compress(body_text.encode("utf-8"))
+        self.headers = {"Content-Encoding": "gzip", "ETag": etag}
+
+    def read(self) -> bytes:
+        return self._gz
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+def test_q27_aihot_gzip_etag_and_on_demand_recommend_apply_loop(
+    sandbox_env: tuple[Path, Path, dict[str, str]],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    fake_home, fake_state, iso_env = sandbox_env
+    pol = dispatch.policy(DATA_DIR)
+    t0 = datetime(2026, 12, 9, 6, 0, tzinfo=UTC)
+
+    _write_t3_env(
+        fake_home,
+        {
+            "claudeAgent": {"driver": "claudeAgent", "enabled": True},
+            "cx_main": {"driver": "codex", "enabled": True},
+        },
+        {
+            "claudeAgent": ["claude-opus-5-5", "claude-sonnet-5-5"],
+            "cx_main": ["gpt-6.2-sol", "gpt-6.5-nova", "claude-unrated-preview"],
+        },
+    )
+    ov_path = fake_state / "dispatch" / "overrides.yaml"
+    ov_path.parent.mkdir(parents=True, exist_ok=True)
+    ov_path.write_text(
+        'default_owner: self\ndefault_tos_ack: "2026-12-09 ok"\n',
+        encoding="utf-8",
+    )
+    ov_sha_before = hashlib.sha256(ov_path.read_bytes()).hexdigest()
+    policy_sha_before = hashlib.sha256(dispatch.policy_path(DATA_DIR).read_bytes()).hexdigest()
+
+    md_body = (
+        "# AIHOT 模型榜\n"
+        "更新：2026-12-09\n"
+        "| 排名 | 模型 | 厂商 | 综合评分 | 发布时间 |\n"
+        "| --- | --- | --- | --- | --- |\n"
+        "| 1 | [GPT 6.5 Nova](https://aihot.news/leaderboard/gpt-6-5-nova) | OpenAI | 99.1 | 2026-12 |\n"
+        "| 2 | [Peer B](https://aihot.news/leaderboard/peer-b) | Lab | 86.0 | 2026-11 |\n"
+        "| 3 | [Peer C](https://aihot.news/leaderboard/peer-c) | Lab | 78.0 | 2026-10 |\n"
+        "| 4 | [Peer D](https://aihot.news/leaderboard/peer-d) | Lab | 70.0 | 2026-09 |\n"
+        "| 5 | [Peer E](https://aihot.news/leaderboard/peer-e) | Lab | 62.0 | 2026-08 |\n"
+        "| 6 | [Peer F](https://aihot.news/leaderboard/peer-f) | Lab | 52.0 | 2026-07 |\n"
+        "| 7 | [Peer G](https://aihot.news/leaderboard/peer-g) | Lab | 41.0 | 2026-06 |\n"
+        "| - | [Claude Unrated](https://aihot.news/leaderboard/claude-unrated-preview) | Anthropic | 93.0 | 2026-12 · 评测数量还不够 |"
+    )
+
+    seen_headers: list[dict[str, str]] = []
+    call_round = 0
+
+    def _fake_opener(req: urllib.request.Request, timeout: float = 10.0) -> _FakeGzipResp:
+        hdrs = {k.lower(): v for k, v in req.header_items()}
+        seen_headers.append(hdrs)
+        assert hdrs.get("accept-encoding") == "gzip", "AIHOT 強制要求 Accept-Encoding: gzip"
+        if call_round >= 1 and hdrs.get("if-none-match") == '"etag-v1"':
+            raise urllib.error.HTTPError(req.full_url, 304, "Not Modified", {}, io.BytesIO(b""))
+        return _FakeGzipResp(md_body, etag='"etag-v1"')
+
+    # 驗證 gzip 解壓與第二輪 If-None-Match -> HTTP 304 快取命中
+    src_r1 = routing_compiler.fetch_aihot_benchmarks(state=fake_state, opener=_fake_opener, now=t0)
+    assert len(src_r1) == 3
+    call_round = 1
+    src_r2 = routing_compiler.fetch_aihot_benchmarks(state=fake_state, opener=_fake_opener, now=t0)
+    assert src_r2 == src_r1
+    assert any(h.get("if-none-match") == '"etag-v1"' for h in seen_headers[3:])
+
+    # 情境 A：僅有無評分新模型（含 AIHOT 標註「评测数量还不够」）-> 明寫「尚無評分，先不改路由」且零提案、零改檔
+    _write_t3_env(
+        fake_home,
+        {"cx_main": {"driver": "codex", "enabled": True}},
+        {"cx_main": ["gpt-6.2-sol", "claude-unrated-preview", "totally-unknown-x1"]},
+    )
+    mine_a = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+    rec_no_score = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, mine_a,
+        fetcher=lambda: src_r1, home=fake_home, environ=iso_env, now=t0,
+    )
+    txt_no_score = routing_compiler.recommend_text(rec_no_score)
+    assert "claude-unrated-preview：尚無評分，先不改路由" in txt_no_score
+    assert "totally-unknown-x1：尚無評分，先不改路由" in txt_no_score
+    assert rec_no_score["has_pending"] is False
+    assert rec_no_score["diffs"] == []
+    assert not routing_compiler.pending_plan_path(fake_state).exists()
+    assert not routing_compiler.compiled_plan_path(fake_state).exists()
+
+    # 情境 B：有高分新模型（gpt-6.5-nova）＋無評分新模型並存，同時串接 autoscan unknown_to_routing
+    autoscan_file = fake_state / "autoscan" / "scan.json"
+    autoscan_file.parent.mkdir(parents=True, exist_ok=True)
+    autoscan_file.write_text(
+        json.dumps({"models": {"unknown_to_routing": ["gpt-6.5-nova", "totally-unknown-x1"]}}),
+        encoding="utf-8",
+    )
+    _write_t3_env(
+        fake_home,
+        {
+            "claudeAgent": {"driver": "claudeAgent", "enabled": True},
+            "cx_main": {"driver": "codex", "enabled": True},
+        },
+        {
+            "claudeAgent": ["claude-opus-5-5", "claude-sonnet-5-5"],
+            "cx_main": ["gpt-6.2-sol", "gpt-6.5-nova"],
+        },
+    )
+    mine_b = dispatch.effective_personal(None, state=fake_state, data=DATA_DIR, pol=pol, home=fake_home, environ=iso_env)
+
+    # 先測 --dry-run：不寫 pending-plan.json、不改 compiled-plan.json
+    rec_dry = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, mine_b,
+        fetcher=lambda: src_r1, dry_run=True, home=fake_home, environ=iso_env, now=t0,
+    )
+    assert rec_dry["has_recommendations"] is True
+    assert rec_dry["has_pending"] is False
+    assert not routing_compiler.pending_plan_path(fake_state).exists()
+    assert not routing_compiler.compiled_plan_path(fake_state).exists()
+
+    # 正式跑 recommend：寫入待簽核 pending-plan.json，但在使用者點頭 apply 前絕不修改現行路由與設定檔
+    rec_live = routing_compiler.recommend_routing(
+        DATA_DIR, fake_state, pol, mine_b,
+        fetcher=lambda: src_r1, dry_run=False, home=fake_home, environ=iso_env, now=t0,
+    )
+    txt_live = routing_compiler.recommend_text(rec_live)
+    assert "totally-unknown-x1：尚無評分，先不改路由" in txt_live
+    assert "auto:gpt-6.5-nova" in txt_live
+    assert rec_live["has_pending"] is True
+    assert routing_compiler.pending_plan_path(fake_state).is_file()
+    assert not routing_compiler.compiled_plan_path(fake_state).exists(), "點頭 apply 前絕不自動寫入 compiled-plan.json"
+    assert hashlib.sha256(ov_path.read_bytes()).hexdigest() == ov_sha_before
+    assert hashlib.sha256(dispatch.policy_path(DATA_DIR).read_bytes()).hexdigest() == policy_sha_before
+
+    # 使用者點頭執行 apply 後：compiled-plan.json 生效，且無評分模型絕不混入，dispatch.py brief 可直接使用新計畫
+    ap_res = routing_compiler.apply(fake_state, now=t0 + timedelta(seconds=10))
+    assert ap_res["applied"] is True
+    assert routing_compiler.compiled_plan_path(fake_state).is_file()
+    assert not routing_compiler.pending_plan_path(fake_state).exists()
+
+    rc_brief = dispatch.main(["brief", "--task", "code-small", "--agent", "codex", "--json"])
+    assert rc_brief == 0
+    brief_after = json.loads(capsys.readouterr().out)
+    assert brief_after["primary"]["class"] == "auto:gpt-6.5-nova"
+    assert brief_after["primary"]["instance"] == "cx_main"
+    assert brief_after["text_bytes"] <= 1500

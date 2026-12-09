@@ -51,11 +51,18 @@ PERMS = ("allowed", "needs_ack", "forbidden")
 VERDICTS = ("ok", "caution", "avoid", "unknown")
 SCOPES = ("auto_dispatch", "fallback_only", "manual_only")
 PRIMARY_DRIVERS = ("antigravity", "claudeAgent", "codex")
+DEFAULT_CLASSES_BY_DRIVER = {
+    "claudeAgent": ("claude-opus", "claude-sonnet"),
+    "antigravity": ("gemini-pro", "gemini-fast", "gemini-carbon", "gemini-orchestrator", "antigravity-opus"),
+    "codex": ("codex-sol", "codex-astra", "codex-terra", "codex-luna"),
+}
 THINKING_OPTION_IDS = ("thought_level", "effort", "reasoningEffort", "reasoning_effort", "variant")
 PROBE_STATUSES = ("listed", "verified", "denied", "transient_error", "stale")
 DENIED_REPROBE_DAYS = 30
 TERMS_STALE_DAYS = 90
 LEVEL_SUFFIX = re.compile(r"-(low|medium|high|xhigh)$")
+AGY_CLI_LEVEL_SUFFIX = re.compile(r"-(low|medium|high|xhigh|max)$", re.IGNORECASE)
+_SENSITIVE_NAME_TOKENS = ("credential", "token", "secret", "oauth", "auth", "cookie", "key")
 
 
 # ---------- 來源 ----------
@@ -248,6 +255,147 @@ def _normalize_model_entry(raw_m, driver=None):
     return entry
 
 
+def _claude_local_catalog_ids(cdir: Path) -> list[str]:
+    """離線讀取 Claude Code 本機非憑證模型目錄快取 <CLAUDE_CONFIG_DIR>/cache/model-catalog/*-cc.json（Q27 實證）。
+    讀不到或格式不符時回空串列，由呼叫端退回政策預設非選配清單。"""
+    cat_dir = Path(cdir) / "cache" / "model-catalog"
+    try:
+        files = [
+            p for p in sorted(cat_dir.glob("*-cc.json"))
+            if p.is_file() and not any(tok in p.name.lower() for tok in _SENSITIVE_NAME_TOKENS)
+        ]
+    except OSError:
+        return []
+    if not files:
+        return []
+    try:
+        newest = max(files, key=lambda p: p.stat().st_mtime)
+        doc = json.loads(newest.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return []
+    catalog = doc.get("catalog") if isinstance(doc, dict) else None
+    cfg = catalog.get("config") if isinstance(catalog, dict) else None
+    models = cfg.get("models") if isinstance(cfg, dict) and isinstance(cfg.get("models"), list) else []
+    out: list[str] = []
+    for m in models:
+        if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip():
+            mid = m["id"].strip()
+            if mid not in out:
+                out.append(mid)
+    return out
+
+
+def parse_agy_models_output(raw_text: str) -> list[dict]:
+    """解析 `agy models` 標準輸出（Q27 一手實證格式：`<model-or-model-level>\\t<Label>`）為正規化模型清單。"""
+    grouped: dict[str, dict] = {}
+    order: list[str] = []
+    for line in str(raw_text or "").splitlines():
+        s = line.strip()
+        if not s or s.lower().startswith(("fetching available models", "usage:", "flags:")):
+            continue
+        parts = s.split("\t", 1) if "\t" in s else s.split(None, 1)
+        raw_id = parts[0].strip()
+        if not re.fullmatch(r"[A-Za-z0-9._-]+", raw_id):
+            continue
+        raw_label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else raw_id
+        m_lv = AGY_CLI_LEVEL_SUFFIX.search(raw_id)
+        if m_lv:
+            lv = m_lv.group(1).lower()
+            base_id = raw_id[: m_lv.start()]
+            clean_label = re.sub(r"\s*\([^)]*\)\s*$", "", raw_label).strip() or base_id
+        else:
+            lv = None
+            base_id = raw_id
+            clean_label = raw_label
+        if base_id not in grouped:
+            grouped[base_id] = {"id": base_id, "label": clean_label, "levels": []}
+            order.append(base_id)
+        if lv and lv in THINKING and lv not in grouped[base_id]["levels"]:
+            grouped[base_id]["levels"].append(lv)
+    out: list[dict] = []
+    for bid in order:
+        rec = grouped[bid]
+        lvs = sorted(rec["levels"], key=lambda x: THINKING.index(x))
+        opts = []
+        if lvs:
+            non_manual = [x for x in lvs if x not in dispatch.MANUAL_ONLY_THINKING]
+            dflt = "high" if "high" in lvs else (non_manual[-1] if non_manual else lvs[-1])
+            opts.append({"id": "thought_level", "values": lvs, "default": dflt})
+        out.append({"id": bid, "label": rec["label"], "options": opts})
+    return out
+
+
+def probe_agy_cli_models(*, which_fn=None, runner=None, timeout: int = 15, environ=None) -> tuple[list[dict], str | None]:
+    """按需執行 `agy models` 取得純 CLI Antigravity 可用模型清單（需連網，僅在使用者下指令要求時呼叫，開場不呼叫）。"""
+    import shutil
+    import subprocess
+
+    if runner is not None:
+        try:
+            raw = runner()
+        except Exception as exc:  # noqa: BLE001
+            return [], f"agy models 執行失敗：{exc}"
+        parsed = parse_agy_models_output(raw)
+        return (parsed, None) if parsed else ([], "agy models 未回傳可解析的模型清單")
+
+    env = dict(os.environ if environ is None else environ)
+    wf = which_fn or (lambda cmd: shutil.which(cmd, path=env.get("PATH")))
+    exe = wf("agy")
+    if not exe:
+        return [], "找不到 agy CLI（未安裝或不在 PATH）"
+    run_env = {**env, "AGY_CLI_DISABLE_AUTO_UPDATE": "true", "BROWSER": ""}
+    try:
+        r = subprocess.run(
+            [exe, "models"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            stdin=subprocess.DEVNULL, env=run_env, timeout=timeout, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [], f"agy models 無法取得清單（離線或逾時：{exc}）"
+    if r.returncode != 0:
+        err_line = " ".join(((r.stderr or "") or (r.stdout or "")).split())[:160]
+        return [], f"agy models 回傳非 0（exit {r.returncode}）：{err_line or '未知錯誤'}"
+    parsed = parse_agy_models_output((r.stdout or "") + "\n" + (r.stderr or ""))
+    if not parsed:
+        return [], "agy models 輸出為空或格式無法解析"
+    return parsed, None
+
+
+def infer_t3_instance_classes(iid, driver, pol=None, *, home=None, environ=None, opt_in=()) -> list[str]:
+    """依 T3 實例本機模型快取（白名單投影，不讀 auth）推導可用模型類別；無快取或無交集時退回 driver 預設類別（Q20）。"""
+    import homes
+
+    defaults = list(DEFAULT_CLASSES_BY_DRIVER.get(driver, ()))
+    if driver not in DEFAULT_CLASSES_BY_DRIVER:
+        return []
+    home_p = Path(home) if home is not None else Path.home()
+    env = os.environ if environ is None else environ
+    t3_base = homes.t3_base_dir(home_p, env)
+    vis_norm: set[str] = set()
+    if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
+        cache_file = t3_base / "caches" / f"{iid}.json"
+        if cache_file.is_file():
+            try:
+                proj = cachescan.project_t3_cache_models(cache_file)
+                vis_norm = {norm(m.get("id")) for m in ((proj or {}).get("models") or []) if m.get("id")}
+            except (OSError, UnicodeDecodeError, cachescan.CacheFormatError):
+                vis_norm = set()
+    if not vis_norm or not isinstance(pol, dict):
+        return defaults
+    mc = pol.get("model_classes") or {}
+    opt_set = set(opt_in or ())
+    matched = []
+    for cname, cfg in mc.items():
+        if not isinstance(cfg, dict) or cfg.get("driver") != driver:
+            continue
+        if cfg.get("opt_in") and cname not in opt_set:
+            continue
+        m = cfg.get("model")
+        if isinstance(m, str) and norm(m) in vis_norm:
+            matched.append(cname)
+    return matched or defaults
+
+
 def _opt_in_models(pol, mine):
     """回傳屬於選配類別（opt_in: true）且個人層未顯式宣告的模型集合（自動發現須排除）。"""
     declared = set((mine or {}).get("opt_in_classes") or [])
@@ -264,7 +412,7 @@ def _opt_in_models(pol, mine):
 
 
 def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None, pol=None, rates=None,
-                        environ=None, now=None):
+                        environ=None, now=None, include_agy_cli=False, agy_runner=None):
     """零耗額四來源環境發現（Routing v4 PR-1）：
     1. t3_cache：經 cachescan.project_t3_cache_models 白名單讀 ~/.t3/caches/<實例>.json（絕不讀 auth/token）；
        非三大 driver（如 opencode）同步辨識列出但標 manual_only。格式損毀時保留上一份有效 inventory.json 並記 errors。
@@ -392,27 +540,50 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
         claude_dirs = ([home_p / ".claude"] if (home_p / ".claude").is_dir() else []) + homes.extra("claude-code", home_p, env, found_homes)
         for idx, cdir in enumerate(claude_dirs):
             iid = "claudeAgent" if idx == 0 else f"claude_{cdir.name.lstrip('.')}"
+            cat_ids = _claude_local_catalog_ids(cdir)
             norm_models = []
-            for cfg in ((pol or {}).get("model_classes") or {}).values():
-                if not isinstance(cfg, dict) or cfg.get("driver") != "claudeAgent":
-                    continue
-                if cfg.get("opt_in") and norm(cfg.get("model") or "") in opt_in_hidden:
-                    continue
-                mid = cfg.get("model")
-                if not mid:
-                    continue
-                opts = [{"id": "effort", "values": ["low", "medium", "high", "xhigh", "max"],
-                         "default": cfg.get("default_thinking") or "medium"}]
-                nm = _normalize_model_entry({"id": mid, "label": mid, "options": opts}, driver="claudeAgent")
-                nm["filter_status"] = "keep"
-                nm["probe_status"] = "verified" if (iid, mid) in passive else "listed"
-                norm_models.append(nm)
+            drv_roles = role_models(pol, "claudeAgent") if pol is not None else None
+            if cat_ids:
+                default_by_model = {
+                    norm(cfg.get("model") or ""): (cfg.get("default_thinking") or "medium")
+                    for cfg in ((pol or {}).get("model_classes") or {}).values()
+                    if isinstance(cfg, dict) and cfg.get("driver") == "claudeAgent"
+                }
+                for mid in cat_ids:
+                    opts = [{"id": "effort", "values": ["low", "medium", "high", "xhigh", "max"],
+                             "default": default_by_model.get(norm(mid), "high")}]
+                    nm = _normalize_model_entry({"id": mid, "label": mid, "options": opts}, driver="claudeAgent")
+                    st, why = model_status(mid, cat_ids, mine, rates, drv_roles, driver="claudeAgent")
+                    if st == "keep" and norm(mid) in opt_in_hidden:
+                        st, why = "filtered", "選配類別（opt_in），個人層未宣告"
+                    nm["filter_status"] = st
+                    if why:
+                        nm["filter_why"] = why
+                    nm["probe_status"] = "verified" if (iid, mid) in passive else "listed"
+                    norm_models.append(nm)
+                src_label = "claude_local_catalog"
+            else:
+                for cfg in ((pol or {}).get("model_classes") or {}).values():
+                    if not isinstance(cfg, dict) or cfg.get("driver") != "claudeAgent":
+                        continue
+                    if cfg.get("opt_in") and norm(cfg.get("model") or "") in opt_in_hidden:
+                        continue
+                    mid = cfg.get("model")
+                    if not mid:
+                        continue
+                    opts = [{"id": "effort", "values": ["low", "medium", "high", "xhigh", "max"],
+                             "default": cfg.get("default_thinking") or "medium"}]
+                    nm = _normalize_model_entry({"id": mid, "label": mid, "options": opts}, driver="claudeAgent")
+                    nm["filter_status"] = "keep"
+                    nm["probe_status"] = "verified" if (iid, mid) in passive else "listed"
+                    norm_models.append(nm)
+                src_label = "claude_local"
             mids = [m["id"] for m in norm_models]
             instances_out[iid] = {
                 "id": iid,
                 "driver": "claudeAgent",
                 "label": cdir.name,
-                "source": "claude_local",
+                "source": src_label,
                 "checked_at": ts,
                 "primary_driver": True,
                 "default_usage_scope": "auto_dispatch",
@@ -420,6 +591,34 @@ def discover_env_models(home=None, state=None, data=None, *, t3=None, mine=None,
                 "models_fingerprint": models_fingerprint(mids),
                 "models": norm_models,
             }
+        if include_agy_cli:
+            agy_raw, agy_err = probe_agy_cli_models(runner=agy_runner, environ=env)
+            if agy_err:
+                errors.append(f"antigravity_cli: {agy_err}")
+            elif agy_raw:
+                norm_models = [_normalize_model_entry(m, driver="antigravity") for m in agy_raw]
+                mids = [m["id"] for m in norm_models]
+                drv_roles = role_models(pol, "antigravity") if pol is not None else None
+                for m in norm_models:
+                    st, why = model_status(m["id"], mids, mine, rates, drv_roles, driver="antigravity")
+                    if st == "keep" and norm(m["id"]) in opt_in_hidden:
+                        st, why = "filtered", "選配類別（opt_in），個人層未宣告"
+                    m["filter_status"] = st
+                    if why:
+                        m["filter_why"] = why
+                    m["probe_status"] = "verified" if ("antigravity", m["id"]) in passive else "listed"
+                instances_out["antigravity"] = {
+                    "id": "antigravity",
+                    "driver": "antigravity",
+                    "label": "agy-cli",
+                    "source": "agy_cli",
+                    "checked_at": ts,
+                    "primary_driver": True,
+                    "default_usage_scope": "manual_only",
+                    "tos_status": "managed",
+                    "models_fingerprint": models_fingerprint(mids),
+                    "models": norm_models,
+                }
 
     return {
         "schema_version": 1,
@@ -1185,6 +1384,7 @@ def main(argv=None):
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("discover")
     p.add_argument("--save", action="store_true", help="將零耗額發現結果寫入 ~/.omnikit/dispatch/inventory.json")
+    p.add_argument("--agy-cli", action="store_true", help="按需執行 agy models 補齊純 CLI Antigravity 可用模型清單（需連網）")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("models")
     p.add_argument("--catalog")
@@ -1201,7 +1401,8 @@ def main(argv=None):
     if args.selftest:
         return selftest()
     data, state, _name, folder = dispatch.context()
-    mine = dispatch.personal(folder)
+    pol = dispatch.policy(data)
+    mine = dispatch.effective_personal(folder, state=state, data=data, pol=pol)
     terms = load_terms(data)
     if args.cmd == "check":
         errs = check_terms(terms)
@@ -1220,7 +1421,6 @@ def main(argv=None):
     t3 = t3_instances()
     rows = registry(t3, mine, terms)
     rates = rates_index()
-    pol = dispatch.policy(data)
     roles = role_models(pol)
     if args.cmd == "scan":
         if t3 is None:
@@ -1228,7 +1428,8 @@ def main(argv=None):
         print(json.dumps(rows, ensure_ascii=False, indent=2) if args.json else scan_text(rows))
         return 0
     if args.cmd == "discover":
-        inv = discover_env_models(state=state, data=data, t3=t3, mine=mine, pol=pol, rates=rates)
+        inv = discover_env_models(state=state, data=data, t3=t3, mine=mine, pol=pol, rates=rates,
+                                  include_agy_cli=bool(getattr(args, "agy_cli", False)))
         if args.save:
             save_inventory(state, inv)
         if args.json:

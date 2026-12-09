@@ -135,3 +135,10 @@ models:
     url: https://artificialanalysis.ai/
     checked: "2026-12-06"
     note: 僅供本機使用者選配透過 ARTIFICIAL_ANALYSIS_API_KEY 抓入私有快取，嚴禁將其分數提交至公開倉庫
+  external-reference-aihot:
+    kind: citation
+    source: aihot.news
+    license: personal-noncommercial-no-redistribution
+    url: https://aihot.news/leaderboard
+    checked: "2026-12-09"
+    note: 僅供使用者主動下指令時按需抓入本機私有快取並遵守公開使用規則，嚴禁將抓回分數提交至公開倉庫

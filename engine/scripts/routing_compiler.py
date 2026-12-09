@@ -26,16 +26,23 @@
   uv run engine/scripts/routing_compiler.py rollback [--version <檔名>] [--json]
   uv run engine/scripts/routing_compiler.py digest [--days 7] [--json]
   uv run engine/scripts/routing_compiler.py escalate --task <類型> --class <類別> --thinking <檔位> [--json]
+  uv run engine/scripts/routing_compiler.py refresh-benchmarks [--scheduled] [--benchmarks-file <檔>] [--json]
+  uv run engine/scripts/routing_compiler.py recommend [--fetch|--no-fetch] [--benchmarks-file <檔>] [--agy-cli] [--dry-run] [--json]
 """
 from __future__ import annotations
 
 import argparse
 import copy
+import gzip
 import hashlib
 import json
 import math
+import os
+import re
 import sys
 import tempfile
+import urllib.error
+import urllib.request
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -112,6 +119,10 @@ def priors_path(data: Path | str) -> Path:
 
 def benchmarks_path(state: Path | str) -> Path:
     return Path(state) / "dispatch" / "benchmarks.json"
+
+
+def benchmarks_http_cache_path(state: Path | str) -> Path:
+    return Path(state) / "dispatch" / "benchmarks-http-cache.json"
 
 
 def compiled_plan_path(state: Path | str) -> Path:
@@ -294,6 +305,313 @@ def normalize_benchmark_sources(sources: dict[str, dict[str, Any]], *, now: date
     return {"schema_version": SCHEMA_VERSION, "updated_at": ts, "models": merged}
 
 
+WEEKLY_BENCHMARK_ENV = "OMNIKIT_WEEKLY_BENCHMARKS"
+_TRUTHY_ENV_VALUES = frozenset({"1", "true", "yes", "on"})
+AIHOT_USER_AGENT = "omnikit-routing/1.0 (personal-local-cache; +https://aihot.news/terms)"
+AIHOT_LEADERBOARD_URLS: dict[str, tuple[str, str]] = {
+    "aihot.news/coding": ("coding", "https://aihot.news/leaderboard/category/coding.md"),
+    "aihot.news/reasoning": ("reasoning", "https://aihot.news/leaderboard/category/reasoning.md"),
+    "aihot.news/overall": ("review", "https://aihot.news/leaderboard.md"),
+}
+AA_API_URL = "https://artificialanalysis.ai/api/v2/language/models"
+_AIHOT_ROW_RE = re.compile(
+    r"^\|\s*(?:\d+|-|—)?\s*\|\s*\[([^\]]+)\]\(https?://aihot\.news/leaderboard/([A-Za-z0-9._-]+)\)\s*\|"
+    r"\s*([^|]*)\|\s*([0-9]+(?:\.[0-9]+)?)\s*\|\s*([^|]*)\|"
+)
+_AIHOT_UPDATED_RE = re.compile(r"更新[：:]\s*(\d{4}-\d{2}-\d{2})")
+
+
+def _dash_digits(model_id: str) -> str:
+    """將版號數字間的小數點轉為連字號（如 gpt-6.2-astra -> gpt-6-2-astra），對齊 AIHOT URL slug 與本機代號。"""
+    return re.sub(r"(?<=\d)\.(?=\d)", "-", accounts.norm(model_id))
+
+
+def is_weekly_benchmark_enabled(
+    mine: dict[str, Any] | None = None,
+    state: Path | str | None = None,
+    *,
+    environ: dict[str, str] | None = None,
+) -> bool:
+    """Q27：每週自動抓榜單改為選配且預設關閉（False）。
+    僅於個人設定／覆寫檔顯式設 weekly_benchmark_refresh: true、
+    或 ~/.omnikit/config.json 設 weekly_benchmark_refresh: true、
+    或環境變數 OMNIKIT_WEEKLY_BENCHMARKS 為真值時才啟用。"""
+    if isinstance(mine, dict) and isinstance(mine.get("weekly_benchmark_refresh"), bool):
+        return bool(mine["weekly_benchmark_refresh"])
+    env = os.environ if environ is None else environ
+    raw_env = str(env.get(WEEKLY_BENCHMARK_ENV) or "").strip().lower()
+    if raw_env:
+        return raw_env in _TRUTHY_ENV_VALUES
+    if state is not None:
+        cfg_p = Path(state) / "config.json"
+        if cfg_p.is_file():
+            try:
+                doc = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+                if isinstance(doc, dict) and isinstance(doc.get("weekly_benchmark_refresh"), bool):
+                    return bool(doc["weekly_benchmark_refresh"])
+            except (OSError, ValueError):
+                pass
+    return False
+
+
+def parse_aihot_leaderboard_md(markdown_text: str) -> tuple[str | None, list[dict[str, Any]]]:
+    """解析 AIHOT 模型榜 Markdown 版（https://aihot.news/leaderboard*.md）：
+    - 回傳 (checked_date, entries)；
+    - 嚴格過濾標註「评测数量还不够」之樣本不足模型（當作尚無正式評分）；
+    - 每模型僅保留一筆 canonical slug，確保同源百分位分母精準不重複。"""
+    text = str(markdown_text or "")
+    m_dt = _AIHOT_UPDATED_RE.search(text)
+    checked = m_dt.group(1) if m_dt else None
+    seen: set[str] = set()
+    entries: list[dict[str, Any]] = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            continue
+        m = _AIHOT_ROW_RE.match(s)
+        if not m:
+            continue
+        _disp, slug, _vendor, score_s, date_col = m.groups()
+        if "评测数量还不够" in date_col or "評測數量還不夠" in date_col:
+            continue
+        try:
+            score = float(score_s)
+        except ValueError:
+            continue
+        mid = accounts.norm(slug)
+        if not mid or mid in seen:
+            continue
+        seen.add(mid)
+        entries.append({"model": mid, "score": score})
+    return checked, entries
+
+
+def _load_http_cache(state: Path | str | None) -> dict[str, Any]:
+    if state is None:
+        return {}
+    p = benchmarks_http_cache_path(state)
+    if not p.is_file():
+        return {}
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8-sig"))
+        return doc if isinstance(doc, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_http_cache(state: Path | str | None, doc: dict[str, Any]) -> None:
+    if state is None:
+        return
+    base = Path(state)
+    with file_lock.reentrant_file_lock(base / "locks" / "benchmarks.lock"):
+        file_lock.atomic_write_text(benchmarks_http_cache_path(base), json.dumps(doc, ensure_ascii=False, indent=2))
+
+
+def fetch_aihot_benchmarks(
+    *,
+    state: Path | str | None = None,
+    timeout: float = 10.0,
+    opener: Any = None,
+    now: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """按需從 AIHOT 公開 Markdown 榜單抓取最新評分（遵守 AIHOT 公開使用規則 v1.1：
+    個人非商業／本機必要快取、必帶 Accept-Encoding: gzip 與 If-None-Match 條件請求，絕不提交進公開倉庫）。"""
+    today_s = (now or datetime.now(UTC)).date().isoformat()
+    http_cache = _load_http_cache(state)
+    cache_changed = False
+    out: dict[str, dict[str, Any]] = {}
+    errors: list[str] = []
+    open_fn = opener or urllib.request.urlopen
+
+    for src_name, (axis, url) in AIHOT_LEADERBOARD_URLS.items():
+        cached_item = http_cache.get(url) if isinstance(http_cache.get(url), dict) else {}
+        headers = {
+            "User-Agent": AIHOT_USER_AGENT,
+            "Accept-Encoding": "gzip",
+            "Accept": "text/markdown, text/plain;q=0.9, */*;q=0.1",
+        }
+        if isinstance(cached_item.get("etag"), str) and cached_item.get("body"):
+            headers["If-None-Match"] = cached_item["etag"]
+        req = urllib.request.Request(url, headers=headers)
+        md_text: str | None = None
+        try:
+            with open_fn(req, timeout=timeout) as resp:
+                raw = resp.read()
+                enc = str(resp.headers.get("Content-Encoding") or "").lower()
+                if enc == "gzip":
+                    raw = gzip.decompress(raw)
+                md_text = raw.decode("utf-8", errors="replace")
+                etag = resp.headers.get("ETag")
+                if etag:
+                    http_cache[url] = {"etag": str(etag), "body": md_text, "fetched_at": today_s}
+                    cache_changed = True
+        except urllib.error.HTTPError as exc:
+            if exc.code == 304 and isinstance(cached_item.get("body"), str):
+                md_text = cached_item["body"]
+            else:
+                errors.append(f"{src_name} HTTP {exc.code}")
+        except (urllib.error.URLError, OSError, TimeoutError, EOFError) as exc:
+            if isinstance(cached_item.get("body"), str):
+                md_text = cached_item["body"]
+            else:
+                errors.append(f"{src_name} 連線失敗：{exc}")
+        if md_text:
+            chk, entries = parse_aihot_leaderboard_md(md_text)
+            if entries:
+                out[src_name] = {
+                    "checked": chk or today_s,
+                    "axis": axis,
+                    "canonical_url": url.removesuffix(".md"),
+                    "entries": entries,
+                }
+    if cache_changed:
+        _save_http_cache(state, http_cache)
+    if not out:
+        detail = "；".join(errors) if errors else "無有效榜單條目"
+        raise ValueError(f"AIHOT 榜單抓取失敗（{detail}）")
+    return out
+
+
+def fetch_artificial_analysis_benchmarks(
+    *,
+    api_key: str,
+    timeout: float = 10.0,
+    opener: Any = None,
+    now: datetime | None = None,
+) -> dict[str, dict[str, Any]]:
+    """選配透過使用者自備 ARTIFICIAL_ANALYSIS_API_KEY 抓取 Artificial Analysis API v2（絕不落盤或印出金鑰值）。"""
+    today_s = (now or datetime.now(UTC)).date().isoformat()
+    open_fn = opener or urllib.request.urlopen
+    req = urllib.request.Request(
+        AA_API_URL,
+        headers={
+            "User-Agent": "omnikit-routing/1.0",
+            "Accept": "application/json",
+            "Accept-Encoding": "gzip",
+            "x-api-key": api_key,
+        },
+    )
+    with open_fn(req, timeout=timeout) as resp:
+        raw = resp.read()
+        if str(resp.headers.get("Content-Encoding") or "").lower() == "gzip":
+            raw = gzip.decompress(raw)
+        payload = json.loads(raw.decode("utf-8", errors="replace"))
+    raw_rows = payload.get("data") if isinstance(payload, dict) else payload
+    rows: list[Any] | None = raw_rows if isinstance(raw_rows, list) else None
+    if rows is None:
+        raise ValueError("Artificial Analysis API v2 回應缺少 data 陣列")
+    by_axis: dict[str, list[dict[str, Any]]] = {"coding": [], "reasoning": [], "review": []}
+    for item in rows:
+        if not isinstance(item, dict):
+            continue
+        slug = str(item.get("slug") or item.get("id") or item.get("name") or "").strip()
+        if not slug:
+            continue
+        evals = item.get("evaluations") if isinstance(item.get("evaluations"), dict) else item
+        c_sc = evals.get("artificial_analysis_coding_index") or evals.get("livecodebench")
+        r_sc = evals.get("artificial_analysis_math_index") or evals.get("gpqa")
+        o_sc = evals.get("artificial_analysis_intelligence_index")
+        for axis, val in (("coding", c_sc), ("reasoning", r_sc), ("review", o_sc)):
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                by_axis[axis].append({"model": accounts.norm(slug), "score": float(val)})
+    out = {
+        f"artificialanalysis.ai/{ax}": {"checked": today_s, "axis": ax, "entries": ents}
+        for ax, ents in by_axis.items() if ents
+    }
+    if not out:
+        raise ValueError("Artificial Analysis API v2 未解析到有效指標")
+    return out
+
+
+def refresh_benchmarks_on_demand(
+    state: Path | str,
+    *,
+    mine: dict[str, Any] | None = None,
+    scheduled: bool = False,
+    benchmarks_file: Path | str | None = None,
+    fetcher: Any = None,
+    environ: dict[str, str] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Q27 按需更新本機私有基準快取 ~/.omnikit/dispatch/benchmarks.json：
+    - scheduled=True（每週排程模式）：預設關閉（is_weekly_benchmark_enabled 為 False 時零連網、零寫檔直接跳過）；
+    - 使用者主動下指令（scheduled=False）：抓取 AIHOT（及選配 ARTIFICIAL_ANALYSIS_API_KEY）或匯入指定檔案；
+    - 失敗時保留上一份有效快取並誠實回報降級原因。"""
+    base = Path(state)
+    env = os.environ if environ is None else environ
+    if scheduled and not is_weekly_benchmark_enabled(mine, base, environ=env):
+        return {
+            "refreshed": False,
+            "skipped_scheduled": True,
+            "weekly_auto_enabled": False,
+            "reason": "每週自動抓榜單預設關閉（Q27）；請在使用者需要時執行按需指令，或顯式設 weekly_benchmark_refresh: true",
+            "benchmarks_path": str(benchmarks_path(base)),
+            "models_count": len(load_benchmarks(base).get("models") or {}),
+            "warnings": [],
+        }
+
+    warnings: list[str] = []
+    if benchmarks_file is not None:
+        p = Path(benchmarks_file)
+        def _file_fetcher() -> dict[str, Any]:
+            doc = json.loads(p.read_text(encoding="utf-8-sig"))
+            if isinstance(doc, dict) and isinstance(doc.get("models"), dict) and "schema_version" in doc:
+                # 已正規化過的 benchmarks.json 結構也允許直接驗證載入
+                return {"__pre_normalized__": doc}
+            return doc
+
+        try:
+            loaded = _file_fetcher()
+            if "__pre_normalized__" in loaded:
+                norm_doc = loaded["__pre_normalized__"]
+                with file_lock.reentrant_file_lock(base / "locks" / "benchmarks.lock"):
+                    file_lock.atomic_write_text(benchmarks_path(base), json.dumps(norm_doc, ensure_ascii=False, indent=2))
+                return {
+                    "refreshed": True,
+                    "skipped_scheduled": False,
+                    "weekly_auto_enabled": is_weekly_benchmark_enabled(mine, base, environ=env),
+                    "reason": None,
+                    "benchmarks_path": str(benchmarks_path(base)),
+                    "models_count": len(norm_doc.get("models") or {}),
+                    "warnings": warnings,
+                }
+            doc, err = refresh_benchmarks(base, lambda: loaded, now=now)
+        except (OSError, ValueError) as exc:
+            doc, err = load_benchmarks(base), f"讀取本地基準檔失敗（{exc}），已保留上一份有效快取"
+    elif fetcher is not None:
+        doc, err = refresh_benchmarks(base, fetcher, now=now)
+    else:
+        def _live_fetcher() -> dict[str, dict[str, Any]]:
+            combined: dict[str, dict[str, Any]] = {}
+            try:
+                combined.update(fetch_aihot_benchmarks(state=base, now=now))
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"AIHOT 抓取降級：{exc}")
+            aa_key = str(env.get("ARTIFICIAL_ANALYSIS_API_KEY") or "").strip()
+            if aa_key:
+                try:
+                    combined.update(fetch_artificial_analysis_benchmarks(api_key=aa_key, now=now))
+                except Exception:  # noqa: BLE001
+                    warnings.append("Artificial Analysis API v2 抓取失敗（已略過，不影響本機既有快取）")
+            else:
+                warnings.append("未設定 ARTIFICIAL_ANALYSIS_API_KEY，已略過選配來源 artificialanalysis.ai")
+            if not combined:
+                raise ValueError("所有線上榜單來源皆無法取得（離線或限流）")
+            return combined
+
+        doc, err = refresh_benchmarks(base, _live_fetcher, now=now)
+
+    return {
+        "refreshed": err is None,
+        "skipped_scheduled": False,
+        "weekly_auto_enabled": is_weekly_benchmark_enabled(mine, base, environ=env),
+        "reason": err,
+        "benchmarks_path": str(benchmarks_path(base)),
+        "models_count": len(doc.get("models") or {}),
+        "warnings": warnings,
+    }
+
+
 def refresh_benchmarks(
     state: Path | str,
     fetcher: Any,
@@ -358,9 +676,19 @@ def resolve_model_prior(
             if entry.get("source"):
                 sources.append(str(entry["source"]))
 
-    # 結合本機私有基準快取（同一能力軸取更保守／較差 tier；過期忽略）
+    # 結合本機私有基準快取（同一能力軸取更保守／較差 tier；過期忽略；支援版號小數點與連字號等價對齊）
     bm_models = (benchmarks or {}).get("models") if isinstance(benchmarks, dict) else None
-    bm = bm_models.get(cm) if isinstance(bm_models, dict) else None
+    bm = None
+    if isinstance(bm_models, dict):
+        bm = bm_models.get(cm)
+        if bm is None:
+            cm_dashed = _dash_digits(cm)
+            bm = bm_models.get(cm_dashed)
+            if bm is None:
+                for bk, bv in bm_models.items():
+                    if _dash_digits(str(bk)) == cm_dashed:
+                        bm = bv
+                        break
     if isinstance(bm, dict):
         bchk = _parse_date(bm.get("checked"))
         if bchk is None or (today - bchk).days <= stale_days:
@@ -2326,6 +2654,532 @@ def digest(
     }
 
 
+def _infer_driver_from_model(model_id: str) -> str | None:
+    m = accounts.norm(model_id)
+    if m.startswith("claude-"):
+        return "claudeAgent"
+    if m.startswith("gemini-"):
+        return "antigravity"
+    if m.startswith("gpt-") or "codex" in m:
+        return "codex"
+    return None
+
+
+def _load_autoscan_unknowns(state: Path | str | None) -> list[str]:
+    """若本機已有 B2 autoscan.py 產出的 scan.json，一併讀取 models.unknown_to_routing 串接 Q27 新模型偵測。"""
+    if state is None:
+        return []
+    p = Path(state) / "autoscan" / "scan.json"
+    if not p.is_file():
+        return []
+    try:
+        doc = json.loads(p.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return []
+    models_sec = doc.get("models") if isinstance(doc, dict) else None
+    unk = models_sec.get("unknown_to_routing") if isinstance(models_sec, dict) else None
+    if not isinstance(unk, list):
+        return []
+    return [accounts.norm(str(x)) for x in unk if isinstance(x, str) and accounts.norm(str(x))]
+
+
+def _dry_run_benchmarks(
+    state: Path | str,
+    *,
+    mine: dict[str, Any] | None = None,
+    benchmarks_file: Path | str | None = None,
+    fetcher: Any = None,
+    environ: dict[str, str] | None = None,
+    now: datetime | None = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """dry_run=True 時僅於記憶體計算基準正規化，對磁碟零寫入。"""
+    base = Path(state)
+    env = os.environ if environ is None else environ
+    warnings: list[str] = []
+    prev = load_benchmarks(base)
+    try:
+        if benchmarks_file is not None:
+            loaded = json.loads(Path(benchmarks_file).read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict) and isinstance(loaded.get("models"), dict) and "schema_version" in loaded:
+                doc = loaded
+            else:
+                doc = normalize_benchmark_sources(loaded, now=now)
+        elif fetcher is not None:
+            raw_sources = fetcher()
+            doc = normalize_benchmark_sources(raw_sources, now=now)
+        else:
+            combined: dict[str, dict[str, Any]] = {}
+            try:
+                combined.update(fetch_aihot_benchmarks(state=None, now=now))
+            except Exception as exc:  # noqa: BLE001
+                warnings.append(f"AIHOT 抓取降級：{exc}")
+            aa_key = str(env.get("ARTIFICIAL_ANALYSIS_API_KEY") or "").strip()
+            if aa_key:
+                try:
+                    combined.update(fetch_artificial_analysis_benchmarks(api_key=aa_key, now=now))
+                except Exception:  # noqa: BLE001
+                    warnings.append("Artificial Analysis API v2 抓取失敗（已略過）")
+            else:
+                warnings.append("未設定 ARTIFICIAL_ANALYSIS_API_KEY，已略過選配來源 artificialanalysis.ai")
+            if not combined:
+                raise ValueError("所有線上榜單來源皆無法取得（離線或限流）")
+            doc = normalize_benchmark_sources(combined, now=now)
+        return doc, {
+            "refreshed": True,
+            "dry_run": True,
+            "skipped_scheduled": False,
+            "weekly_auto_enabled": is_weekly_benchmark_enabled(mine, base, environ=env),
+            "reason": None,
+            "benchmarks_path": str(benchmarks_path(base)),
+            "models_count": len(doc.get("models") or {}),
+            "warnings": warnings,
+        }
+    except Exception as exc:  # noqa: BLE001
+        return prev, {
+            "refreshed": False,
+            "dry_run": True,
+            "skipped_scheduled": False,
+            "weekly_auto_enabled": is_weekly_benchmark_enabled(mine, base, environ=env),
+            "reason": f"外部基準更新失敗（{exc}），已沿用本機既有快取",
+            "benchmarks_path": str(benchmarks_path(base)),
+            "models_count": len(prev.get("models") or {}),
+            "warnings": warnings,
+        }
+
+
+def recommend_routing(
+    data: Path | str,
+    state: Path | str,
+    pol: dict[str, Any] | None = None,
+    mine: dict[str, Any] | None = None,
+    *,
+    fetch: bool = True,
+    benchmarks_file: Path | str | None = None,
+    fetcher: Any = None,
+    inventory: dict[str, Any] | None = None,
+    include_agy_cli: bool = False,
+    agy_runner: Any = None,
+    dry_run: bool = False,
+    home: Path | str | None = None,
+    environ: dict[str, str] | None = None,
+    now: datetime | None = None,
+) -> dict[str, Any]:
+    """Q27 新模型與按需榜單建議閉環：
+    1. 結合環境模型探索（T3 快取、Claude *-cc.json、Codex models_cache.json、選配 agy models）與 autoscan 掃描結果，
+       找出路由表尚未收錄之新模型（unknown_models）；
+    2. 按需抓榜單（預設不排程自動抓；使用者下指令才抓，或用 --no-fetch 僅讀既有快取）；
+    3. 尚無榜單評分（或樣本不足）的新模型明確標示「尚無評分，先不改路由」，絕不混入路由變更候選；
+    4. 已有評分且達門檻／優於或平手現任的新模型，結合 compile_plan 與 diff_plans 產出結構化修改建議（diff）；
+    5. 嚴守「使用者點頭才套用、不自動改設定」：絕不修改 compiled-plan.json、dispatch-policy.md、dispatch.md 或 overrides.yaml；
+       僅在有實質 diff 且 dry_run=False 時寫入待簽核提案 pending-plan.json，待使用者確認後執行 apply 才生效。
+    """
+    now_dt = now or datetime.now(UTC)
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.replace(tzinfo=UTC)
+    base = Path(state)
+    data_dir = Path(data)
+    pol = pol or dispatch.policy(data_dir)
+    if mine is None:
+        mine = dispatch.effective_personal(None, state=base, data=data_dir, pol=pol, home=home, environ=environ)
+    priors = load_priors(data_dir)
+    terms = accounts.load_terms(data_dir)
+    caps = accounts.load_matrix(base)
+    current_accepted = load_compiled_plan(base)
+
+    # 1. 整理已知模型（dispatch-policy.md 的 model_classes ＋ 已簽核 compiled-plan.json 內已納編的 auto:<slug>）
+    known_norms: set[str] = set()
+    known_canonicals: set[str] = set()
+    for cfg in ((pol.get("model_classes") or {}).values()):
+        if isinstance(cfg, dict) and cfg.get("model"):
+            nm = accounts.norm(str(cfg["model"]))
+            known_norms.add(nm)
+            known_canonicals.add(canonical_model(nm, priors))
+    if isinstance(current_accepted, dict):
+        for sec in ("routes_by_level", "reviews_by_level"):
+            for items in ((current_accepted.get(sec) or {}).values()):
+                for it in (items or []):
+                    cname = str((it or {}).get("class") or "")
+                    if cname.startswith("auto:"):
+                        nm = accounts.norm(cname.removeprefix("auto:"))
+                        known_norms.add(nm)
+                        known_canonicals.add(canonical_model(nm, priors))
+
+    # 2. 環境模型探索＋串接 autoscan unknown_to_routing
+    inv = copy.deepcopy(inventory) if isinstance(inventory, dict) else accounts.discover_env_models(
+        home=home, state=base, data=data_dir, mine=mine, pol=pol,
+        environ=environ, now=now_dt, include_agy_cli=include_agy_cli, agy_runner=agy_runner,
+    )
+    unknown_by_model: dict[str, dict[str, Any]] = {}
+    active_drivers_in_inv: set[str] = set()
+    for iid, irec in ((inv.get("instances") or {}).items()):
+        if not isinstance(irec, dict) or not irec.get("primary_driver", True):
+            continue
+        drv = str(irec.get("driver") or "")
+        if drv not in accounts.PRIMARY_DRIVERS:
+            continue
+        active_drivers_in_inv.add(drv)
+        for m in (irec.get("models") or []):
+            if m.get("filter_status") == "filtered" or m.get("probe_status") == "denied":
+                continue
+            mid = accounts.norm(str(m.get("id") or ""))
+            if not mid or mid in known_norms or canonical_model(mid, priors) in known_canonicals:
+                continue
+            st, _ = accounts.model_status(mid, None, mine, None, driver=drv)
+            if st == "filtered":
+                continue
+            rec_u = unknown_by_model.setdefault(mid, {"drivers": set(), "instances": set()})
+            rec_u["drivers"].add(drv)
+            rec_u["instances"].add(str(iid))
+
+    for asc_mid in _load_autoscan_unknowns(base):
+        if asc_mid in unknown_by_model or asc_mid in known_norms or canonical_model(asc_mid, priors) in known_canonicals:
+            continue
+        drv = _infer_driver_from_model(asc_mid)
+        if drv not in accounts.PRIMARY_DRIVERS:
+            st, _ = accounts.model_status(asc_mid, None, mine, None)
+            if st != "filtered":
+                unknown_by_model[asc_mid] = {"drivers": set(), "instances": {"autoscan"}}
+            continue
+        if active_drivers_in_inv and drv not in active_drivers_in_inv:
+            continue
+        st, _ = accounts.model_status(asc_mid, None, mine, None, driver=drv)
+        if st == "filtered":
+            continue
+        unknown_by_model[asc_mid] = {"drivers": {drv}, "instances": {"autoscan"}}
+        # 補入記憶體 inventory 供後續已評分編譯使用
+        insts_map = inv.setdefault("instances", {})
+        target_irec = next(
+            (r for r in insts_map.values() if isinstance(r, dict) and r.get("driver") == drv and r.get("primary_driver", True)),
+            None,
+        )
+        if target_irec is not None:
+            target_irec.setdefault("models", []).append({
+                "id": asc_mid, "label": asc_mid, "options": [], "filter_status": "keep", "probe_status": "listed",
+            })
+        else:
+            insts_map[f"autoscan_{drv}"] = {
+                "id": f"autoscan_{drv}", "driver": drv, "label": f"autoscan-{drv}",
+                "source": "autoscan", "checked_at": now_dt.isoformat(timespec="seconds"),
+                "primary_driver": True, "default_usage_scope": "auto_dispatch", "tos_status": "managed",
+                "models": [{"id": asc_mid, "label": asc_mid, "options": [], "filter_status": "keep", "probe_status": "listed"}],
+            }
+
+    unknown_models = sorted(unknown_by_model.keys())
+
+    # 3. 按需抓榜單（或唯讀既有快取）
+    want_refresh = bool(fetch or benchmarks_file is not None or fetcher is not None)
+    if want_refresh:
+        if dry_run:
+            bm, bm_res = _dry_run_benchmarks(
+                base, mine=mine, benchmarks_file=benchmarks_file, fetcher=fetcher, environ=environ, now=now_dt,
+            )
+        else:
+            bm_res = refresh_benchmarks_on_demand(
+                base, mine=mine, scheduled=False, benchmarks_file=benchmarks_file,
+                fetcher=fetcher, environ=environ, now=now_dt,
+            )
+            bm = load_benchmarks(base)
+    else:
+        bm = load_benchmarks(base)
+        bm_res = {
+            "refreshed": False,
+            "skipped_scheduled": False,
+            "weekly_auto_enabled": is_weekly_benchmark_enabled(mine, base, environ=environ),
+            "reason": "已指定 --no-fetch，僅使用本機既有快取與公開先驗表",
+            "benchmarks_path": str(benchmarks_path(base)),
+            "models_count": len(bm.get("models") or {}),
+            "warnings": [],
+        }
+
+    # 4. 逐一判定新模型評分狀態（無分數者明寫「尚無評分，先不改路由」）
+    assessments: list[dict[str, Any]] = []
+    scored_unknowns: set[str] = set()
+    unscored_unknowns: set[str] = set()
+    for mid in unknown_models:
+        pr = resolve_model_prior(mid, priors, bm, now=now_dt)
+        tiers = pr["tiers"]
+        has_score = any(tiers.get(ax) in TIER_RANK for ax in ("coding", "reasoning", "review"))
+        if not has_score:
+            unscored_unknowns.add(mid)
+            assessments.append({
+                "model": mid,
+                "class": f"auto:{mid}",
+                "drivers": sorted(unknown_by_model[mid]["drivers"]),
+                "scored": False,
+                "tiers": tiers,
+                "sources": pr["sources"],
+                "action": "hold_no_score",
+                "recommendation": f"{mid}：尚無評分，先不改路由",
+            })
+        else:
+            scored_unknowns.add(mid)
+            t_summary = "、".join(f"{ax}={tiers[ax]}" for ax in ("coding", "reasoning", "review") if tiers.get(ax))
+            assessments.append({
+                "model": mid,
+                "class": f"auto:{mid}",
+                "drivers": sorted(unknown_by_model[mid]["drivers"]),
+                "scored": True,
+                "tiers": tiers,
+                "sources": pr["sources"],
+                "action": "evaluated",
+                "recommendation": f"{mid}：已取得榜單序位（{t_summary}）",
+            })
+
+    current = current_accepted if current_accepted is not None else import_v3(data_dir, None, pol, mine, now=now_dt, write=False)
+    changes: list[dict[str, Any]] = []
+    evidence_notes: list[dict[str, str]] = []
+    pending_path_str: str | None = None
+
+    # 5. 僅針對「已有評分」的新模型結合 compile_plan 評估路由修改建議（無評分新模型嚴格排除，絕不混入提案）
+    if scored_unknowns:
+        scored_inv = copy.deepcopy(inv)
+        for irec in ((scored_inv.get("instances") or {}).values()):
+            if isinstance(irec, dict) and isinstance(irec.get("models"), list):
+                irec["models"] = [
+                    m for m in irec["models"]
+                    if accounts.norm(str(m.get("id") or "")) not in unscored_unknowns
+                ]
+        log_rows = dispatch.read_log(dispatch.log_path(base))[0]
+        ann = dispatch.read_annotations(base)
+        posts = compute_posteriors(log_rows, pol, priors, benchmarks=bm, annotations=ann, now=now_dt)
+        candidate = compile_plan(
+            pol, mine, priors,
+            benchmarks=bm, posteriors=posts, inventory=scored_inv, capabilities=caps, terms=terms,
+            now=now_dt, status="pending",
+        )
+
+        proposed = copy.deepcopy(current)
+        proposed.pop("rolled_back_from", None)
+        proposed.pop("rolled_back_at", None)
+        proposed["source"] = "recommend"
+        proposed["duties"] = candidate["duties"]
+        proposed["model_tiers"] = {**(current.get("model_tiers") or {}), **candidate["model_tiers"]}
+        proposed["review_floor_audit"] = candidate["review_floor_audit"]
+        proposed["candidates_explained"] = candidate["candidates_explained"]
+
+        pol_classes = pol.get("model_classes") or {}
+        opt_in_declared = set((mine or {}).get("opt_in_classes") or [])
+        declared_classes = {
+            c for sp in ((mine or {}).get("instances") or {}).values()
+            if isinstance(sp, dict) and sp.get("usage_scope") != "manual_only"
+            for c in (sp.get("classes") or [])
+        }
+
+        def _cls_axis_tier(cls_name: str, axis_name: str) -> str | None:
+            cfg = pol_classes.get(cls_name) or {}
+            mid_lookup = str(cfg.get("model") or cls_name.removeprefix("auto:"))
+            return resolve_model_prior(mid_lookup, priors, bm, now=now_dt)["tiers"].get(axis_name)
+
+        promoted_classes_levels: dict[str, list[str]] = {}
+
+        # 5a. 執行端路由建議（新模型序位優於現任則建議置頂；同級達標則建議列為同級第一備援）
+        for lv_name, cur_items in list((proposed.get("routes_by_level") or {}).items()):
+            lv_tasks = [t for t, ts_spec in (pol.get("tasks") or {}).items() if ts_spec.get("level") == lv_name]
+            lv_duties = list(dict.fromkeys(dispatch.duty_for(t) for t in lv_tasks if t in dispatch.TASK_DUTY_MAP))
+            new_items = copy.deepcopy(cur_items or [])
+            changed_lv = False
+            for duty in lv_duties:
+                if not duty:
+                    continue
+                axis = DUTY_AXIS.get(duty, "coding")
+                duty_tasks = {t for t in lv_tasks if dispatch.duty_for(t) == duty}
+                cand_list = (candidate["duties"].get(duty) or {}).get("candidates") or []
+                scored_cands = [
+                    c for c in cand_list
+                    if str(c.get("class") or "").startswith("auto:")
+                    and accounts.norm(str(c.get("model") or "")) in scored_unknowns
+                    and c.get("tier") in TIER_RANK
+                ]
+                if not scored_cands:
+                    continue
+
+                inc_idx = None
+                first_match = None
+                for idx, it in enumerate(new_items):
+                    it_tasks = set(it.get("tasks") or [])
+                    if not it_tasks or (it_tasks & duty_tasks):
+                        if first_match is None:
+                            first_match = idx
+                        ic = str(it.get("class") or "")
+                        if (pol_classes.get(ic) or {}).get("opt_in") and ic not in opt_in_declared and ic not in declared_classes:
+                            continue
+                        inc_idx = idx
+                        break
+                if inc_idx is None:
+                    inc_idx = first_match
+                inc_cls = str(new_items[inc_idx].get("class") or "") if inc_idx is not None else ""
+                inc_tier = _cls_axis_tier(inc_cls, axis) if inc_cls else None
+
+                for ac in scored_cands:
+                    ac_cls = str(ac["class"])
+                    ac_tier = str(ac["tier"])
+                    if any(it.get("class") == ac_cls and (not duty_tasks or not it.get("tasks") or (set(it.get("tasks") or []) & duty_tasks)) for it in new_items):
+                        continue
+                    item_new: dict[str, Any] = {
+                        "class": ac_cls,
+                        "thinking": ac["thinking"],
+                        "duty": duty,
+                        "note": f"按需榜單建議：{ac['why']}",
+                    }
+                    if len(lv_duties) > 1:
+                        item_new["tasks"] = sorted(duty_tasks)
+                    if inc_idx is None or inc_tier not in TIER_RANK or TIER_RANK[ac_tier] < TIER_RANK[inc_tier]:
+                        ins_pos = inc_idx if inc_idx is not None else len(new_items)
+                        new_items.insert(ins_pos, item_new)
+                        if inc_idx is not None:
+                            inc_idx += 1
+                        changed_lv = True
+                        promoted_classes_levels.setdefault(ac_cls, []).append(f"執行路由.{lv_name}（優於現任 {inc_cls or '無'}）")
+                        evidence_notes.append({
+                            "target": f"routes_by_level.{lv_name}({duty})",
+                            "reason": f"{ac_cls}（{ac_tier}）優於現任 {inc_cls or '空缺'}（{inc_tier or '未知'}）",
+                        })
+                    elif TIER_RANK[ac_tier] == TIER_RANK[inc_tier]:
+                        ins_pos = min(len(new_items), (inc_idx or 0) + 1)
+                        new_items.insert(ins_pos, item_new)
+                        changed_lv = True
+                        promoted_classes_levels.setdefault(ac_cls, []).append(f"執行路由.{lv_name}（與現任 {inc_cls} 同級 {ac_tier}，列為備援）")
+                        evidence_notes.append({
+                            "target": f"routes_by_level.{lv_name}({duty})",
+                            "reason": f"{ac_cls}（{ac_tier}）與現任 {inc_cls} 同級，建議納入備援路由",
+                        })
+            if changed_lv:
+                proposed.setdefault("routes_by_level", {})[lv_name] = new_items
+
+        # 5b. 審查端清單建議（已達 reviewer_code <= T3 或 reviewer_arch <= T2 的新模型建議加入跨家審查候選）
+        for lv_name, cand_revs in (candidate.get("reviews_by_level") or {}).items():
+            auto_revs = [
+                r for r in (cand_revs or [])
+                if str(r.get("class") or "").startswith("auto:")
+                and accounts.norm(str(r.get("class") or "").removeprefix("auto:")) in scored_unknowns
+                and r.get("tier") in TIER_RANK
+            ]
+            if not auto_revs:
+                continue
+            cur_revs = copy.deepcopy((proposed.get("reviews_by_level") or {}).get(lv_name) or [])
+            changed_rev = False
+            for ra in auto_revs:
+                ra_cls = str(ra["class"])
+                ra_tier = str(ra["tier"])
+                if any(x.get("class") == ra_cls for x in cur_revs):
+                    continue
+                ins_pos = None
+                same_tier_after = None
+                for idx, cur_r in enumerate(cur_revs):
+                    c_cls = str(cur_r.get("class") or "")
+                    if (pol_classes.get(c_cls) or {}).get("opt_in") and c_cls not in opt_in_declared and c_cls not in declared_classes:
+                        continue
+                    c_tier = cur_r.get("tier") or _cls_axis_tier(c_cls, "review")
+                    if c_tier not in TIER_RANK or TIER_RANK[ra_tier] < TIER_RANK[c_tier]:
+                        ins_pos = idx
+                        break
+                    if TIER_RANK[ra_tier] == TIER_RANK[c_tier] and same_tier_after is None:
+                        same_tier_after = idx + 1
+                if ins_pos is None and same_tier_after is not None:
+                    ins_pos = same_tier_after
+                elif ins_pos is None and not cur_revs:
+                    ins_pos = 0
+                if ins_pos is not None:
+                    cur_revs.insert(ins_pos, copy.deepcopy(ra))
+                    changed_rev = True
+                    promoted_classes_levels.setdefault(ra_cls, []).append(f"審查清單.{lv_name}（{ra_tier}）")
+                    evidence_notes.append({
+                        "target": f"reviews_by_level.{lv_name}",
+                        "reason": f"{ra_cls}（review={ra_tier}）符合跨家審查門檻，建議納入候選",
+                    })
+            if changed_rev:
+                proposed.setdefault("reviews_by_level", {})[lv_name] = cur_revs
+
+        changes = diff_plans(current, proposed)
+        for item_a in assessments:
+            if not item_a["scored"]:
+                continue
+            where = promoted_classes_levels.get(item_a["class"])
+            if where and changes:
+                t_summary = "、".join(f"{ax}={item_a['tiers'][ax]}" for ax in ("coding", "reasoning", "review") if item_a["tiers"].get(ax))
+                item_a["action"] = "propose_update"
+                item_a["recommendation"] = f"{item_a['model']}（{t_summary}）：建議納入 {'；'.join(where[:3])}"
+            else:
+                t_summary = "、".join(f"{ax}={item_a['tiers'][ax]}" for ax in ("coding", "reasoning", "review") if item_a["tiers"].get(ax))
+                item_a["action"] = "no_change_lower_tier"
+                item_a["recommendation"] = f"{item_a['model']}（{t_summary}）：未優於現任主力，先不改路由"
+
+        if changes and not dry_run:
+            pending_doc = {
+                **proposed,
+                "status": "pending",
+                "diffs": changes,
+                "evidence": evidence_notes,
+                "model_assessments": assessments,
+                "base_plan_sha256": _file_sha256(compiled_plan_path(base)) or "absent",
+            }
+            with file_lock.reentrant_file_lock(base / "locks" / "routing-plan.lock"):
+                file_lock.atomic_write_text(pending_plan_path(base), json.dumps(pending_doc, ensure_ascii=False, indent=2))
+            pending_path_str = str(pending_plan_path(base))
+
+    diff_lines: list[str] = []
+    for d in changes:
+        diff_lines.append(f"@@ {d['label']} @@")
+        diff_lines.append(f"- 現況：{', '.join(d['before']) or '（空）'}")
+        diff_lines.append(f"+ 建議：{', '.join(d['after']) or '（空）'}")
+
+    return {
+        "generated_at": now_dt.isoformat(timespec="seconds"),
+        "weekly_auto_enabled": is_weekly_benchmark_enabled(mine, base, environ=environ),
+        "dry_run": dry_run,
+        "benchmark_refresh": bm_res,
+        "unknown_models": unknown_models,
+        "model_assessments": assessments,
+        "has_pending": bool(changes and not dry_run),
+        "has_recommendations": bool(changes),
+        "diffs": changes,
+        "diff_text": "\n".join(diff_lines),
+        "evidence": evidence_notes,
+        "pending_path": pending_path_str,
+        "apply_command": "uv run engine/scripts/routing_compiler.py apply" if changes else None,
+        "inventory_errors": list(inv.get("errors") or []),
+    }
+
+
+def recommend_text(res: dict[str, Any]) -> str:
+    """人類可讀之新模型與按需榜單修改建議輸出（Q27：無評分明寫『尚無評分，先不改路由』，有建議必先經使用者點頭套用）。"""
+    bm_info = res.get("benchmark_refresh") or {}
+    lines = [
+        f"按需榜單與新模型路由建議（每週自動抓榜單：{'已選配開啟' if res.get('weekly_auto_enabled') else '預設關閉'}）：",
+    ]
+    if bm_info.get("refreshed"):
+        tag = "（預覽未落盤）" if bm_info.get("dry_run") else ""
+        lines.append(f"  榜單快取：已更新（共 {bm_info.get('models_count', 0)} 筆模型評分）{tag}")
+    elif bm_info.get("reason"):
+        lines.append(f"  榜單快取：{bm_info['reason']}（目前本機快取 {bm_info.get('models_count', 0)} 筆）")
+    for w in bm_info.get("warnings") or []:
+        lines.append(f"  提醒：{w}")
+    for ie in res.get("inventory_errors") or []:
+        lines.append(f"  CLI 探索提示：{ie}")
+
+    assessments = res.get("model_assessments") or []
+    if not assessments:
+        lines.append("  新模型偵測：目前環境沒有路由表以外的新模型，無須變更路由。")
+        return "\n".join(lines)
+
+    lines.append("  新模型評估結果：")
+    for a in assessments:
+        lines.append(f"    - {a['recommendation']}")
+
+    if res.get("diffs"):
+        lines.append("\n  建議路由變更（diff）：")
+        for dl in (res.get("diff_text") or "").splitlines():
+            lines.append(f"    {dl}")
+        if res.get("dry_run"):
+            lines.append("\n  ［預覽模式 --dry-run］未寫入任何檔案；正式產出待簽核提案請去掉 --dry-run，點頭後再執行 apply。")
+        else:
+            lines.append(f"\n  以上僅為修改建議（已暫存至待簽核提案 {res.get('pending_path')}，現行路由設定尚未改動）。")
+            lines.append(f"  若你同意套用，請執行：{res.get('apply_command')}")
+    else:
+        lines.append("  結論：目前無須調整現行路由設定（未修改任何路由檔）。")
+    return "\n".join(lines)
+
+
 # ---------- CLI 與自我測試 ----------
 
 def selftest() -> int:
@@ -2417,12 +3271,100 @@ def selftest() -> int:
         assert {"unverified_models", "trial_promote", "thinking_downgrade_hint"} <= kinds, kinds
         assert dig["recent_quota_hits"] == 3
 
+        # 8. Q27：每週自動抓榜單預設關閉、AIHOT 解析過濾「评测数量还不够」、無評分新模型「尚無評分，先不改路由」、點頭才套用
+        st_q27 = Path(td) / "q27"
+        assert is_weekly_benchmark_enabled({}, st_q27, environ={}) is False
+        sched_skip = refresh_benchmarks_on_demand(st_q27, mine={}, scheduled=True, environ={}, now=t0)
+        assert sched_skip["skipped_scheduled"] is True and not benchmarks_path(st_q27).exists()
+
+        sample_md = (
+            "# AIHOT 模型榜 · 编程\n"
+            "更新：2026-12-09\n"
+            "| 排名 | 模型 | 厂商 | 综合评分 | 发布时间 |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| 1 | [GPT 6.5 Nova](https://aihot.news/leaderboard/gpt-6-5-nova) | OpenAI | 98.5 | 2026-12 |\n"
+            "| 2 | [Model B](https://aihot.news/leaderboard/model-b) | Lab | 85.0 | 2026-11 |\n"
+            "| 3 | [Model C](https://aihot.news/leaderboard/model-c) | Lab | 75.0 | 2026-10 |\n"
+            "| 4 | [Model D](https://aihot.news/leaderboard/model-d) | Lab | 65.0 | 2026-09 |\n"
+            "| 5 | [Model E](https://aihot.news/leaderboard/model-e) | Lab | 55.0 | 2026-08 |\n"
+            "| 6 | [Model F](https://aihot.news/leaderboard/model-f) | Lab | 45.0 | 2026-07 |\n"
+            "| 7 | [Model G](https://aihot.news/leaderboard/model-g) | Lab | 35.0 | 2026-06 |\n"
+            "| - | [BrandNew Unrated](https://aihot.news/leaderboard/brandnew-unrated) | Lab | 91.0 | 2026-12 · 评测数量还不够 |"
+        )
+        chk_dt, parsed_rows = parse_aihot_leaderboard_md(sample_md)
+        assert chk_dt == "2026-12-09"
+        parsed_ids = {r["model"] for r in parsed_rows}
+        assert "gpt-6-5-nova" in parsed_ids and "brandnew-unrated" not in parsed_ids
+
+        # 8a. 僅有無評分新模型：必須輸出「尚無評分，先不改路由」，且不產生 pending-plan.json、不改 compiled-plan.json
+        fake_inv_unrated = {
+            "schema_version": 1,
+            "scanned_at": t0.isoformat(),
+            "has_t3": True,
+            "instances": {
+                "codex": {
+                    "id": "codex", "driver": "codex", "primary_driver": True,
+                    "models": [{"id": "brandnew-unrated", "options": [], "filter_status": "keep", "probe_status": "listed"}],
+                },
+            },
+            "errors": [],
+        }
+        fake_sources = {
+            "aihot.news/coding": {"checked": "2026-12-09", "axis": "coding", "entries": parsed_rows},
+            "aihot.news/reasoning": {"checked": "2026-12-09", "axis": "reasoning", "entries": parsed_rows},
+            "aihot.news/overall": {"checked": "2026-12-09", "axis": "review", "entries": parsed_rows},
+        }
+        rec_unrated = recommend_routing(
+            data, st_q27, pol, mine,
+            fetcher=lambda: fake_sources, inventory=fake_inv_unrated, now=t0,
+        )
+        txt_unrated = recommend_text(rec_unrated)
+        assert "brandnew-unrated：尚無評分，先不改路由" in txt_unrated, txt_unrated
+        assert rec_unrated["has_pending"] is False and not pending_plan_path(st_q27).exists()
+        assert not compiled_plan_path(st_q27).exists()
+
+        # 8b. 有高分新模型（gpt-6.5-nova 對齊 AIHOT slug gpt-6-5-nova 拿 T1）：產出 diff 至 pending，apply 前不改現行計畫
+        fake_inv_scored = {
+            "schema_version": 1,
+            "scanned_at": t0.isoformat(),
+            "has_t3": True,
+            "instances": {
+                "codex": {
+                    "id": "codex", "driver": "codex", "primary_driver": True,
+                    "models": [
+                        {"id": "gpt-6.5-nova", "options": [], "filter_status": "keep", "probe_status": "listed"},
+                        {"id": "brandnew-unrated", "options": [], "filter_status": "keep", "probe_status": "listed"},
+                    ],
+                },
+            },
+            "errors": [],
+        }
+        rec_scored = recommend_routing(
+            data, st_q27, pol, mine,
+            fetcher=lambda: fake_sources, inventory=fake_inv_scored, now=t0,
+        )
+        txt_scored = recommend_text(rec_scored)
+        assert "brandnew-unrated：尚無評分，先不改路由" in txt_scored
+        assert rec_scored["has_pending"] is True and len(rec_scored["diffs"]) > 0
+        assert not compiled_plan_path(st_q27).exists(), "使用者點頭 apply 前絕不可自動建立或覆寫 compiled-plan.json"
+        ap_q27 = apply(st_q27, now=t0 + timedelta(seconds=5))
+        assert ap_q27["applied"] is True and compiled_plan_path(st_q27).is_file()
+        accepted_q27 = load_compiled_plan(st_q27)
+        flat_classes = [
+            o.get("class")
+            for sec in ("routes_by_level", "reviews_by_level")
+            for items in ((accepted_q27 or {}).get(sec) or {}).values()
+            for o in (items or [])
+        ]
+        assert "auto:gpt-6.5-nova" in flat_classes
+        assert "auto:brandnew-unrated" not in flat_classes
+
     print("routing_compiler.py selftest：全部通過")
     return 0
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="OmniKit Routing v4 分工編譯器、簽核流、升級鏈與每週差異")
+    ap = argparse.ArgumentParser(description="OmniKit Routing v4 分工編譯器、簽核流、升級鏈與按需榜單建議")
     ap.add_argument("--selftest", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("import-v3").add_argument("--json", action="store_true")
@@ -2442,12 +3384,23 @@ def main(argv: list[str] | None = None) -> int:
     p_es.add_argument("--class", dest="cls", required=True, help="起始類別（可含 auto:<slug>）")
     p_es.add_argument("--thinking", default="high", help="起始思考檔位")
     p_es.add_argument("--json", action="store_true")
+    p_rf = sub.add_parser("refresh-benchmarks", help="按需更新本機私有基準快取 benchmarks.json（每週自動排程預設關閉）")
+    p_rf.add_argument("--scheduled", action="store_true", help="排程自動觸發模式（預設關閉，未顯式啟用 weekly_benchmark_refresh 即跳過）")
+    p_rf.add_argument("--benchmarks-file", help="指定離線外部基準 JSON 檔匯入")
+    p_rf.add_argument("--json", action="store_true")
+    p_rec = sub.add_parser("recommend", help="按需抓榜單並針對環境新模型產出路由修改建議（點頭 apply 才套用）")
+    p_rec.add_argument("--fetch", action="store_true", help="強制線上抓取最新榜單（預設開啟，除非帶 --no-fetch）")
+    p_rec.add_argument("--no-fetch", action="store_true", help="只用本機既有快取與先驗表，不連網")
+    p_rec.add_argument("--benchmarks-file", help="指定離線外部基準 JSON 檔匯入")
+    p_rec.add_argument("--agy-cli", action="store_true", help="一併按需執行 agy models 檢查純 CLI Antigravity 模型")
+    p_rec.add_argument("--dry-run", action="store_true", help="僅預覽建議與 diff，不寫入任何檔案")
+    p_rec.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
     if args.selftest:
         return selftest()
     data, state, _name, folder = dispatch.context()
     pol = dispatch.policy(data)
-    mine = dispatch.personal(folder)
+    mine = dispatch.effective_personal(folder, state=state, data=data, pol=pol)
     try:
         if args.cmd == "import-v3":
             doc = import_v3(data, state, pol, mine)
@@ -2500,6 +3453,42 @@ def main(argv: list[str] | None = None) -> int:
                 for stp in res["steps"]:
                     dst = "stop" if stp["to"] == "stop" else f"{stp['to']['class']}({stp['to']['thinking']})"
                     print(f"  {stp['step']}. -> {dst}：{stp['why']}")
+            return 0
+        if args.cmd == "refresh-benchmarks":
+            res = refresh_benchmarks_on_demand(
+                state,
+                mine=mine,
+                scheduled=bool(args.scheduled),
+                benchmarks_file=args.benchmarks_file,
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            elif res.get("skipped_scheduled"):
+                print(res["reason"])
+            elif res.get("refreshed"):
+                print(f"已更新本機私有基準快取：{res['benchmarks_path']}（共 {res['models_count']} 筆模型）")
+                for w in res.get("warnings") or []:
+                    print(f"  提醒：{w}")
+            else:
+                print(f"榜單快取未更新：{res.get('reason')}")
+                return 1
+            return 0
+        if args.cmd == "recommend":
+            do_fetch = (not bool(args.no_fetch)) or bool(args.fetch)
+            res = recommend_routing(
+                data,
+                state,
+                pol,
+                mine,
+                fetch=do_fetch,
+                benchmarks_file=args.benchmarks_file,
+                include_agy_cli=bool(args.agy_cli),
+                dry_run=bool(args.dry_run),
+            )
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(recommend_text(res))
             return 0
     except (ValueError, FileNotFoundError) as exc:
         print(f"錯誤：{exc}", file=sys.stderr)
