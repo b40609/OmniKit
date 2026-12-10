@@ -1,0 +1,207 @@
+# 共用常駐規則「對執行者表」（rule → enforcer map；pstack P1／C2，WP-G 2026-12-09）
+#
+# 用途：共用常駐規則（profiles.SHARED_RULES：baseline.md、dispatch.md）的每一條都要在這裡有一列，
+# 標註實際由誰執行：hook（harness 註冊的確定性護欄）／script（要呼叫才生效的腳本）／test（鎖住執行者行為的測試）／
+# none（不可化約的判斷，只能靠文字）。已有規則再犯而這裡寫 none，就是「沒人執行」的訊號。
+#
+# 本檔不是常駐規則：profiles.py 只編譯 SHARED_RULES，本檔 0 B 常駐增量；由 engine/scripts/validate.py
+# check_enforcement() 確定性檢查：
+#   1. scope 必須涵蓋 profiles.SHARED_RULES 的每個檔；
+#   2. 每個 scope 檔的每一條（非標題、非空行）恰好被一列的 match 命中，每列的 match 也恰好命中一條；
+#   3. hook／script／test 宣告的檔案必須存在，帶 ::符號 時該函式／常數必須存在；hook 必須出現在 hook_registries 的註冊來源；
+#   4. coverage: none 只能配單一 kind: none 並寫 reason；full／partial 至少要有一個 hook 或 script；
+#   5. patch_id 必須存在於 patches.yaml，且該補丁的 has_hook 必須列在 enforced_by。
+# 判定依據：data/evals/2026-12-09-text-rule-debt-audit/classification.yaml（逐條 guard 欄）與現行程式碼。
+
+schema_version: 1
+updated_at: '2026-12-09'
+
+scope:
+  - data/rules/baseline.md
+  - data/rules/dispatch.md
+
+hook_registries:
+  - engine/scripts/claude_allow.py
+  - engine/scripts/codex_hooks.py
+  - engine/scripts/sync.py
+
+clauses:
+  # ───────── data/rules/baseline.md ─────────
+  - id: baseline-rule-version
+    file: data/rules/baseline.md
+    match: 規則版本：
+    coverage: full
+    enforced_by:
+      - {kind: script, path: engine/scripts/wiring_audit.py::scan_rule_version_bump}
+      - {kind: test, path: tests/test_text_rule_guards.py::test_rule_body_change_without_version_bump_is_a_problem}
+    reason: 內文改了沒換版本就擋（pre-commit 與 CI 的 wiring_audit）。
+
+  - id: baseline-personal-stricter-only
+    file: data/rules/baseline.md
+    match: 個人規則可以更嚴，不能放寬
+    coverage: partial
+    enforced_by:
+      - {kind: script, path: engine/scripts/profiles.py::SHARED_RULES}
+      - {kind: test, path: tests/test_text_rule_guards.py::test_resident_rule_files_match_profiles_shared_rules}
+    reason: 編譯時共用規則一律先於個人規則寫入、個人檔無法拿掉；但個人文字是否「放寬」屬判斷，無法機械判定。
+
+  - id: baseline-confirm-destructive
+    file: data/rules/baseline.md
+    match: 刪除類：刪檔、清空目錄
+    coverage: partial
+    enforced_by:
+      - {kind: hook, path: engine/scripts/harness_hooks.py}
+      - {kind: script, path: engine/scripts/codex_hooks.py}
+      - {kind: test, path: tests/test_guardrails_q18.py::test_tier2_covers_all_nine_kinds}
+    reason: Q18 第二級攔 9 類破壞性指令要使用者點頭（codex_hooks.py 把同一支 hook 寫進 Codex）；不攔用 Edit／Write 刪內容。
+
+  - id: baseline-confirm-outbound
+    file: data/rules/baseline.md
+    match: 對外發送：寄信、發訊息、發文、留言
+    coverage: none
+    enforced_by:
+      - {kind: none}
+    reason: 外發管道（MCP、CLI、瀏覽器）太多且語意判斷，現無 hook；靠文字與工具權限模式。
+
+  - id: baseline-confirm-payment-system
+    file: data/rules/baseline.md
+    match: 付款、購買，修改系統或安全設定
+    coverage: none
+    enforced_by:
+      - {kind: none}
+    reason: 付款與系統設定變更無統一攔截點；靠文字與 harness 權限確認。
+
+  - id: baseline-secrets
+    file: data/rules/baseline.md
+    match: 不讀取、不印出、不寫死 API key
+    coverage: partial
+    enforced_by:
+      - {kind: hook, path: engine/scripts/harness_hooks.py}
+      - {kind: script, path: engine/scripts/privacy_rules.py}
+      - {kind: test, path: tests/test_harness_hooks.py::test_secret_read}
+    reason: hook 硬擋讀機密檔；寫死由 pre-commit／CI 的 gitleaks 與 privacy_rules 掃；「印出」仍無確定性攔截。
+
+  - id: baseline-no-unknown-downloads
+    file: data/rules/baseline.md
+    match: 不執行來路不明的下載檔
+    coverage: none
+    enforced_by:
+      - {kind: none}
+    reason: 來源可信度屬判斷，無 hook。
+
+  - id: baseline-no-untested-pass
+    file: data/rules/baseline.md
+    match: 沒測過不能說通過
+    coverage: partial
+    enforced_by:
+      - {kind: hook, path: engine/scripts/done_check.py}
+      - {kind: test, path: tests/test_done_check.py::test_no_receipt_is_flagged}
+    reason: done_check.py 為 Stop hook，結算日前維持 log 模式（只記不攔）。
+
+  - id: baseline-post-compaction-reread
+    file: data/rules/baseline.md
+    match: 壓縮後原件必讀
+    coverage: partial
+    patch_id: post-compaction-source-reverify
+    enforced_by:
+      - {kind: hook, path: engine/scripts/anti_rot.py}
+      - {kind: test, path: tests/test_anti_rot_harness.py::test_defense1_anchors_extraction_secrets_redaction_and_zero_repo_pollution}
+    reason: 壓縮時注入同義錨點；是否真的重讀原檔仍靠模型。
+
+  - id: baseline-verify-before-denial
+    file: data/rules/baseline.md
+    match: 「做不到、沒有工具、要你手動做、還不能」是要查證的主張
+    coverage: partial
+    patch_id: capability-verify-before-denial
+    enforced_by:
+      - {kind: hook, path: engine/scripts/claim_check.py}
+      - {kind: test, path: tests/test_lens3_p0_guardrails.py::test_cc01_arrow_in_prose_still_blocks_unverified_claims}
+    reason: claim_check 只抓字面宣稱並提醒。
+
+  - id: baseline-route-research
+    file: data/rules/baseline.md
+    match: 查業界做法、找同類工具、比較方案
+    coverage: none
+    patch_id: saturation-research-before-conclusion
+    enforced_by:
+      - {kind: none}
+    reason: 技能路由指標；是否該調研屬判斷。
+
+  - id: baseline-route-mobile-web
+    file: data/rules/baseline.md
+    match: 改前端、手機版、PWA 或桌面 WebApp
+    coverage: none
+    enforced_by:
+      - {kind: none}
+    reason: 技能路由指標，無 hook。
+
+  - id: baseline-route-verify
+    file: data/rules/baseline.md
+    match: 完工回執格式
+    coverage: partial
+    enforced_by:
+      - {kind: hook, path: engine/scripts/done_check.py}
+    reason: done_check 檢查完工回執（log 模式）；格式細節在 omnikit-verify 技能。
+
+  - id: baseline-route-handoff
+    file: data/rules/baseline.md
+    match: 交接、跨對話 settle 或紅燈
+    coverage: partial
+    enforced_by:
+      - {kind: script, path: engine/scripts/thread_triage.py::HIGH_ITEMS}
+    reason: thread_triage 依步數與壓縮次數標紅燈；讀 handoff 技能仍靠文字。
+
+  # ───────── data/rules/dispatch.md ─────────
+  - id: dispatch-brief-first
+    file: data/rules/dispatch.md
+    match: 派子任務、子代理或開子對話前
+    coverage: partial
+    enforced_by:
+      - {kind: script, path: engine/scripts/dispatch.py::brief_pick}
+    reason: brief 選路只在走 run.py brief 時生效；是否先跑 brief 靠文字。
+
+  - id: dispatch-cross-family-3-rounds
+    file: data/rules/dispatch.md
+    match: 寫的與審的不同家，同一工作包審查硬上限 3 輪
+    coverage: partial
+    enforced_by:
+      - {kind: script, path: engine/scripts/dispatch.py::enforce_review_circuit_breaker}
+      - {kind: test, path: tests/test_dispatch_gpt_effort.py::test_gpt_author_reviewed_by_opus_xhigh_or_carbon_high}
+    reason: 斷路器只在走 dispatch.py 派審時生效；拍板條件屬判斷。
+
+  - id: dispatch-no-custom-agy-agent
+    file: data/rules/dispatch.md
+    match: 派 Antigravity 嚴禁建立或傳入自訂
+    coverage: partial
+    enforced_by:
+      - {kind: script, path: engine/scripts/dispatch.py::agy_command}
+      - {kind: test, path: tests/test_checkup_1207.py::test_custom_agent_still_rejected_at_runtime}
+    reason: dispatch.py 派的路硬擋；直接打 agy CLI 擋不到。
+
+  - id: dispatch-readonly-fs-guard
+    file: data/rules/dispatch.md
+    match: 唯讀任務跑指令必包
+    coverage: partial
+    enforced_by:
+      - {kind: script, path: engine/scripts/fs_guard.py}
+      - {kind: script, path: engine/scripts/mem_gate.py}
+      - {kind: test, path: tests/test_fs_guard.py}
+      - {kind: test, path: tests/test_mem.py::test_blind_isolation_g1_to_g7_matrix}
+    reason: fs_guard 要自己包才生效；盲審記憶隔離由 mem_gate G1–G7 確定性執行。
+
+  - id: dispatch-mainline-acceptance-settle
+    file: data/rules/dispatch.md
+    match: 結果由主控驗收
+    coverage: partial
+    enforced_by:
+      - {kind: script, path: engine/cockpit/threads_gov.py::IN_PROGRESS_TAG}
+      - {kind: test, path: tests/test_cockpit_thread_defer.py::test_gc_and_sick_and_warroom_protect_deferred_threads}
+    reason: GC 封存不碰最後回覆標【等你決定】【進行中】【卡住】的對話；主控是否真的讀檔跑測試屬判斷。
+
+  - id: dispatch-project-rules-override
+    file: data/rules/dispatch.md
+    match: 專案規則另有規定時照專案規則
+    coverage: none
+    enforced_by:
+      - {kind: none}
+    reason: 規則優先序屬判斷。
