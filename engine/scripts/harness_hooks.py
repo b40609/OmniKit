@@ -52,19 +52,86 @@ stop_hook_active，第二次放行）；PreToolUse 放行回傳官方必填的 {
 用法：uv run engine/scripts/harness_hooks.py             從 stdin 讀 hook 輸入（hook 用）
       uv run engine/scripts/harness_hooks.py --selftest
 """
-import fnmatch
+# 型別註記延後求值：定義函式時不碰 Path／鎖型別，才能延遲匯入（WP-C）
+from __future__ import annotations
+
+import _thread
 import json
 import os
 import re
-import shlex
 import sys
-import threading
 import time
 from collections import Counter
-from contextlib import contextmanager
-from datetime import UTC, datetime
 from itertools import pairwise
-from pathlib import Path
+
+# ---------- WP-C：依事件延遲匯入 ----------
+# hook 每次都是新行程，模組匯入成本每次都付。常用放行路徑（PreToolUse 的 Bash、Read、Grep）用不到的
+# 標準庫（pathlib 連帶 fnmatch、glob、contextlib；threading、datetime、shlex）改成第一次用到才載入，
+# 模組層正規式改成第一次用到才編譯。對外名稱（Path、各正規式常數、函式）與判定行為完全不變。
+
+
+class _LazyPath:
+    """pathlib.Path 的延遲替身：第一次被呼叫或取屬性（Path.home()、Path.cwd()）時才 import pathlib，
+    並把本模組全域的 Path 換成真正的類別，之後的呼叫不再經過替身。"""
+
+    __slots__ = ()
+
+    def __call__(self, *args, **kwargs):
+        return _load_pathlib()(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(_load_pathlib(), name)
+
+
+def _load_pathlib():
+    global Path
+    from pathlib import Path as _RealPath
+    Path = _RealPath
+    return _RealPath
+
+
+Path = _LazyPath()
+
+
+class _LazyPattern:
+    """模組層正規式的延遲編譯替身：第一次用到 .search／.match… 才 re.compile，之後把編譯好的方法直接掛在實例上。"""
+
+    _ATTRS = ("search", "match", "fullmatch", "sub", "subn", "split", "findall", "finditer",
+              "pattern", "flags", "groups", "groupindex", "scanner")
+
+    def __init__(self, pattern, flags=0):
+        self._lazy_args = (pattern, flags)
+
+    def __getattr__(self, name):
+        if name.startswith("__") or name == "_lazy_args":
+            raise AttributeError(name)
+        compiled = re.compile(*self._lazy_args)
+        for attr in self._ATTRS:
+            setattr(self, attr, getattr(compiled, attr))
+        return getattr(compiled, name)
+
+
+def _lazy_re(pattern, flags=0) -> _LazyPattern:
+    return _LazyPattern(pattern, flags)
+
+
+def _lazy_contextmanager(func):
+    """contextlib.contextmanager 的延遲版：第一次呼叫才載入 contextlib，用法與回傳的 context manager 完全相同。"""
+    wrapped = None
+
+    def wrapper(*args, **kwargs):
+        nonlocal wrapped
+        if wrapped is None:
+            from contextlib import contextmanager
+            wrapped = contextmanager(func)
+        return wrapped(*args, **kwargs)
+
+    wrapper.__name__ = func.__name__
+    wrapper.__qualname__ = func.__qualname__
+    wrapper.__doc__ = func.__doc__
+    wrapper.__wrapped__ = func
+    return wrapper
+
 
 OFF = ("0", "off", "false", "no")
 RUFF_TIMEOUT = 10
@@ -83,6 +150,7 @@ def record_tripwire(rule: str, session_id: str, agy: bool = False, env=None) -> 
     if not session_id or str(env.get("OMNIKIT_TRIPWIRE_LOG", "")).lower() in OFF:
         return
     try:
+        from datetime import UTC, datetime
         raw = env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")
         base = Path(raw) if raw else state_dir()
         p = base / "harness" / "tripwire-hits.jsonl"
@@ -101,8 +169,8 @@ def record_tripwire(rule: str, session_id: str, agy: bool = False, env=None) -> 
 
 # ---------- 1. 防繞過 ----------
 
-SEGMENT_SPLIT = re.compile(r"&&|\|\||;|\||\n|`|\$\(")
-ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
+SEGMENT_SPLIT = _lazy_re(r"&&|\|\||;|\||\n|`|\$\(")
+ENV_ASSIGN = _lazy_re(r"[A-Za-z_][A-Za-z0-9_]*=.*", re.DOTALL)
 # 包在別的指令後面的 wrapper：env、timeout、command、sudo、time、nice、nohup、exec、stdbuf、PowerShell 的 &、call、start
 WRAPPERS = {"env", "timeout", "gtimeout", "command", "sudo", "time", "nice", "nohup", "exec", "stdbuf", "&", "call", "start"}
 _ENV_VALUE_FLAGS = {"-u", "--unset", "-C", "--chdir", "-S", "--split-string", "--block-signal", "--default-signal", "--ignore-signal"}
@@ -111,22 +179,22 @@ _NICE_VALUE_FLAGS = {"-n", "--adjustment"}
 _SUDO_VALUE_FLAGS = {"-u", "--user", "-g", "--group", "-C", "--close-from", "-h", "--host", "-p", "--prompt", "-r", "--role", "-t", "--type", "-U", "--other-user", "-T", "--command-timeout"}
 _EXEC_VALUE_FLAGS = {"-a"}
 _STDBUF_VALUE_FLAGS = {"-i", "--input", "-o", "--output", "-e", "--error"}
-_BASH_EXE_RE = re.compile(r"(?i)(?:ba|z|da|k)?sh(?:\.exe)?")
-_PS_EXE_RE = re.compile(r"(?i)(?:pwsh|powershell)(?:\.exe)?")
-_CMD_EXE_RE = re.compile(r"(?i)cmd(?:\.exe)?")
+_BASH_EXE_RE = _lazy_re(r"(?i)(?:ba|z|da|k)?sh(?:\.exe)?")
+_PS_EXE_RE = _lazy_re(r"(?i)(?:pwsh|powershell)(?:\.exe)?")
+_CMD_EXE_RE = _lazy_re(r"(?i)cmd(?:\.exe)?")
 _BASH_VALUE_LONG_FLAGS = {"--rcfile", "--init-file"}
 _PS_VALUE_FLAGS = {
     "-executionpolicy", "-ep", "-windowstyle", "-w", "-inputformat", "-if",
     "-outputformat", "-of", "-workingdirectory", "-wd", "-configurationname",
     "-config", "-settingsfile", "-custompipename", "-version", "-v",
 }
-_PS_CMD_FLAG_RE = re.compile(r"(?i)^-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$")
+_PS_CMD_FLAG_RE = _lazy_re(r"(?i)^-c(?:o(?:m(?:m(?:a(?:n(?:d)?)?)?)?)?)?$")
 _PS_SKIP_FLAGS = {"-file", "-f", "-encodedcommand", "-ec", "-e", "-enc"}
 _CTRL_BLOCK_KEYWORDS = {"if", "elseif", "elif", "else", "try", "catch", "finally", "while", "until", "for", "foreach", "switch"}
 _CTRL_PREFIX_KEYWORDS = {"then", "else", "do", "if", "elif", "!"}
 # 在同一串指令裡先設好跳過變數：export HUSKY=0、$env:HUSKY="0"、set SKIP=ruff、GIT_CONFIG_KEY_0=core.hooksPath
-SKIP_VAR = re.compile(r"(?i)(?:\bexport\s+|\$env:|\bset\s+)(HUSKY|SKIP|PREK_SKIP|PRE_COMMIT_ALLOW_NO_CONFIG)\s*=\s*[\"']?([^\s\"';]*)")
-GIT_CONFIG_ENV = re.compile(r"(?i)\bGIT_CONFIG_(?:KEY_\d+|PARAMETERS)\s*=\s*[\"']?[^\"'\s]*core\.hookspath")
+SKIP_VAR = _lazy_re(r"(?i)(?:\bexport\s+|\$env:|\bset\s+)(HUSKY|SKIP|PREK_SKIP|PRE_COMMIT_ALLOW_NO_CONFIG)\s*=\s*[\"']?([^\s\"';]*)")
+GIT_CONFIG_ENV = _lazy_re(r"(?i)\bGIT_CONFIG_(?:KEY_\d+|PARAMETERS)\s*=\s*[\"']?[^\"'\s]*core\.hookspath")
 OWN_HOOK_DIRS = (".githooks", ".husky")  # repo 自己的 hook 目錄（install.ps1 設的就是 .githooks），不算繞過
 # 僅列必填下一個獨立參數值的 git commit 旗標（含 git 唯一長選項縮寫）；選填旗標如 -u/--untracked-files/-S 絕不可列入以免吃掉下一個旗標
 COMMIT_VALUE_FLAGS = {"-m", "-F", "-C", "-c", "-t", "-U"}
@@ -948,8 +1016,8 @@ _TOOL_VALUE_FLAGS: dict[str, set[str]] = {
     "bunx": {"-p", "--package"},
     "uvx": {"--from", "--with", "--with-editable", "--with-requirements", "-w", "-p", "--python", "--index-url"},
 }
-PIPESTATUS_RE = re.compile(r"\$\{?(?:PIPESTATUS|pipestatus)\b")
-_ABS_PATH_PREFIX_RE = re.compile(r"^(?:[A-Za-z]:[/\\]|[/\\])")
+PIPESTATUS_RE = _lazy_re(r"\$\{?(?:PIPESTATUS|pipestatus)\b")
+_ABS_PATH_PREFIX_RE = _lazy_re(r"^(?:[A-Za-z]:[/\\]|[/\\])")
 
 
 def _exe_name(tok: str) -> str:
@@ -1201,13 +1269,13 @@ def _expandable_shell_text(seg: str) -> str:
     return "".join(out)
 
 
-_PIPESTATUS_REF_RE = re.compile(
+_PIPESTATUS_REF_RE = _lazy_re(
     r"\$\{(PIPESTATUS|pipestatus)(?:\[([^\]]+)\])?\}"
     r"|\$(PIPESTATUS|pipestatus)(?:\[([^\]]+)\])?(?![\w])"
 )
-_ARITH_EXPR_RE = re.compile(r"^\s*\(\((.+)\)\)\s*$")
-_ARITH_PIPESTATUS_RE = re.compile(r"^(PIPESTATUS|pipestatus)\[([^\]]+)\]$")
-_VAR_ASSIGN_RE = re.compile(
+_ARITH_EXPR_RE = _lazy_re(r"^\s*\(\((.+)\)\)\s*$")
+_ARITH_PIPESTATUS_RE = _lazy_re(r"^(PIPESTATUS|pipestatus)\[([^\]]+)\]$")
+_VAR_ASSIGN_RE = _lazy_re(
     r"^\s*(?:(?:local|declare|typeset|export|readonly)(?:\s+-[A-Za-z]+)*\s+)?([A-Za-z_][A-Za-z0-9_]*)="
 )
 _EXIT_CONSUME_CMDS = {"exit", "return"}
@@ -1622,35 +1690,50 @@ def pipe_mask_reason(cmd: str, shell: str = "bash", _depth: int = 0, _init_pipef
 
 # ---------- 2. 機密檔 ----------
 
-SAMPLE = re.compile(r"(?i)(?:^|[._-])(?:example|sample|template|dist|tmpl|defaults?|schema)(?:[._-]|$)")
-SECRET_NAME = re.compile(
+SAMPLE = _lazy_re(r"(?i)(?:^|[._-])(?:example|sample|template|dist|tmpl|defaults?|schema)(?:[._-]|$)")
+SECRET_NAME = _lazy_re(
     r"(?i)^(?:[\w.-]*\.env(?:\.[\w-]+)*|[\w.-]+\.pem|[\w.-]+\.key|[\w.-]*\.secret(?:\.[\w-]+)*|[\w.-]*secrets?\.(?:json|ya?ml|toml)"
     r"|cookies?[\w.-]*\.txt|id_(?:rsa|ed25519|ecdsa|dsa)|[\w.-]+\.p12|[\w.-]+\.pfx|\.netrc|\.pgpass|credentials(?:\.json)?"
     r"|\.credentials\.json|auth\.json|(?:oauth[-_]?)?tokens?\.json|\.npmrc|\.pypirc|service[-_]account[\w.-]*\.json)$")
 # TAX-06 / F-04 / PC-HIST-025：非程式碼檔之明文敏感檔名（桌面密碼檔、帳密清單、API 金鑰檔等）
-SENSITIVE_TEXT_NAME = re.compile(
+SENSITIVE_TEXT_NAME = _lazy_re(
     r"(?i)(?:^|[._\s-])(?:passwords?|passwd|secrets?|credentials?|api[_-]?keys?|private[_-]?keys?|access[_-]?keys?)(?:[._\s-]|$)"
     r"|(?:密碼|帳密|帳號清單|金鑰|密鑰|私鑰|憑證|機密)"
 )
 # 在 shell token 掃描（require_path_shape=True）下，僅接受明確的非程式碼文件／設定副檔名白名單，
 # 防止 `secrets.token_hex`、`password.length`、`api_key.strip()`、`credential.helper` 等帶點程式識別字遭誤判為檔名。
-SENSITIVE_DOC_EXT = re.compile(
+SENSITIVE_DOC_EXT = _lazy_re(
     r"(?i)\.(?:txt|csv|tsv|xlsx?|docx?|pdf|json|ya?ml|toml|ini|cfg|conf|log|rtf|kdbx|key|bak|env|pem|p12|pfx|xml|plist|properties)$"
 )
 # Stop 輸出明文金鑰偵測（只回報類別，絕不回印金鑰明文）
 _STOP_SECRET_OUTPUT_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("AWS Access Key (AKIA...)", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
-    ("OpenAI/Anthropic API Key (sk-...)", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})")),
-    ("GitHub Token (ghp_/github_pat_...)", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
-    ("Google API Key (AIza...)", re.compile(r"AIza[A-Za-z0-9_-]{30,}")),
-    ("Google OAuth Token (ya29....)", re.compile(r"ya29\.[A-Za-z0-9._-]{20,}")),
-    ("Private Key Block", re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")),
+    ("AWS Access Key (AKIA...)", _lazy_re(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
+    ("OpenAI/Anthropic API Key (sk-...)", _lazy_re(r"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})")),
+    ("GitHub Token (ghp_/github_pat_...)", _lazy_re(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
+    ("Google API Key (AIza...)", _lazy_re(r"AIza[A-Za-z0-9_-]{30,}")),
+    ("Google OAuth Token (ya29....)", _lazy_re(r"ya29\.[A-Za-z0-9._-]{20,}")),
+    ("Private Key Block", _lazy_re(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")),
 )
-_STOP_SECRET_PLACEHOLDER_RE = re.compile(r"(?i)(?:redacted|placeholder|example|dummy|sample|your[_-]|xxx+|00000000|<[^>]+>)")
+_STOP_SECRET_PLACEHOLDER_RE = _lazy_re(r"(?i)(?:redacted|placeholder|example|dummy|sample|your[_-]|xxx+|00000000|<[^>]+>)")
 # 依位置判斷的機密：T3 的帳號快取（OmniKit 自己的 account_pool 要讀它取 usageLimits，見 OWN_READERS）
-SECRET_DIR = re.compile(r"(?i)(?:^|[/\\])\.t3[/\\]caches[/\\][^/\\]+\.json$")
+SECRET_DIR = _lazy_re(r"(?i)(?:^|[/\\])\.t3[/\\]caches[/\\][^/\\]+\.json$")
 # 這些 OmniKit 程式自己會讀 ~/.t3/caches，僅以本倉 account_pool.py 的正規實體路徑為唯一信任依據（不接受倉外同名或同尾路徑）
-_OWN_ACCOUNT_POOL_PATH = (Path(__file__).resolve().parent / "account_pool.py").resolve()
+_OWN_ACCOUNT_POOL_PATH_CACHE: list[str] = []
+# Python 3.13 起 Path.is_absolute()／Path.resolve() 就是 os.path.isabs()／os.path.realpath()（路徑接法同 os.path.join），
+# 改用 os.path 算出同一個字串，Bash 每段指令都會走的 account_pool 比對就不必為此載入 pathlib（WP-C）；3.11／3.12 照舊用 Path。
+_PATH_IS_OS_PATH = sys.version_info >= (3, 13)
+
+
+def _own_account_pool_path() -> str:
+    """OmniKit 自己的 account_pool.py 實體路徑字串（第一次用到才 resolve 並快取，WP-C）。"""
+    if not _OWN_ACCOUNT_POOL_PATH_CACHE:
+        if _PATH_IS_OS_PATH:
+            here = os.path.dirname(os.path.realpath(__file__))
+            own = os.path.realpath(os.path.join(here, "account_pool.py"))
+        else:
+            own = str((Path(__file__).resolve().parent / "account_pool.py").resolve())
+        _OWN_ACCOUNT_POOL_PATH_CACHE.append(own)
+    return _OWN_ACCOUNT_POOL_PATH_CACHE[0]
 _UV_RUN_VALUE_FLAGS = {"-w", "--with", "--with-editable", "--with-requirements", "--with-path",
                        "--group", "--no-group", "--only-group", "--extra", "--no-extra",
                        "--no-editable-package", "--package", "--python", "-p", "--python-platform",
@@ -1671,11 +1754,16 @@ def _is_trusted_account_pool(target: str, cwd: str | None = None) -> bool:
     if not raw:
         return False
     try:
-        p = Path(raw)
-        if not p.is_absolute():
-            base = Path(cwd) if cwd else Path.cwd()
-            p = base / p
-        return os.path.normcase(str(p.resolve())) == os.path.normcase(str(_OWN_ACCOUNT_POOL_PATH))
+        if _PATH_IS_OS_PATH:
+            joined = raw if os.path.isabs(raw) else os.path.join(cwd if cwd else os.getcwd(), raw)
+            resolved = os.path.realpath(joined)
+        else:
+            p = Path(raw)
+            if not p.is_absolute():
+                base = Path(cwd) if cwd else Path.cwd()
+                p = base / p
+            resolved = str(p.resolve())
+        return os.path.normcase(resolved) == os.path.normcase(_own_account_pool_path())
     except OSError:
         return False
 
@@ -1761,9 +1849,9 @@ READ_VERBS = {"cat", "type", "get-content", "gc", "head", "tail", "less", "more"
               "openssl", "jq", "yq", "python", "python3", "py", "node", "iconv", "tac", "cut", "sort", "uniq", "diff",
               "scp", "curl", "wget", "source", "export", "dotenv"}
 # 不靠指令名、直接在程式碼裡讀檔：[IO.File]::ReadAllText、open(…)、readFileSync、read_text
-READ_API = re.compile(r"(?i)ReadAll(?:Text|Lines|Bytes)|OpenText|OpenRead|\bopen\(|readFileSync|read_text|read_bytes|Get-Content")
-CODE_EXT = re.compile(r"(?i)\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|svelte|go|rs|java|cs|rb|php|md|mdx|html|css|scss|sh|ps1)$")
-INNER_LITERAL = re.compile(r"[\"']([^\"']+)[\"']")
+READ_API = _lazy_re(r"(?i)ReadAll(?:Text|Lines|Bytes)|OpenText|OpenRead|\bopen\(|readFileSync|read_text|read_bytes|Get-Content")
+CODE_EXT = _lazy_re(r"(?i)\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|svelte|go|rs|java|cs|rb|php|md|mdx|html|css|scss|sh|ps1)$")
+INNER_LITERAL = _lazy_re(r"[\"']([^\"']+)[\"']")
 
 
 def is_secret_path(path: str, *, require_path_shape: bool = False, allow_text_name: bool = True) -> bool:
@@ -1776,6 +1864,7 @@ def is_secret_path(path: str, *, require_path_shape: bool = False, allow_text_na
         return False
     if any(c in name for c in "*?["):
         literal = re.sub(r"\[[^\]]*\]|[*?]", "", name)
+        import fnmatch
         return len(literal) >= 2 and any(fnmatch.fnmatchcase(p.lower(), name.lower()) for p in GLOB_PROBES)
     if SAMPLE.search(name):
         return False
@@ -1893,7 +1982,7 @@ def _unquoted_group(s: str) -> bool:
 
 # 加了引號或反引號跳脫的「-參數名」（'-Pattern'、"-patt"、`-Pattern）在 PowerShell 是字串常數（位置參數），不是參數；
 # 分詞時引號與反引號已經被拿掉，認不出來，會把後面真正要讀的 .env 當成 -Pattern 的值（R3-D2）
-_PS_LITERAL_DASH = re.compile("[`" + "".join(sorted(_PS_SQ | _PS_DQ)) + "][-" + _PS_DASHES + "]")
+_PS_LITERAL_DASH = _lazy_re("[`" + "".join(sorted(_PS_SQ | _PS_DQ)) + "][-" + _PS_DASHES + "]")
 
 
 def _ps_param(flag: str, value_params: tuple[str, ...], switch_params: tuple[str, ...], aliases: dict) -> str | None:
@@ -2013,8 +2102,8 @@ def _partition_search_tokens(toks: list[str], raw: str = "") -> tuple[list[str],
 
 
 # findstr 的開關可以連寫（/i/c:KEY、/ic:KEY、-i）：第一個「字母:」之後到 token 結尾都是那個開關的值（實測 /c:KEY/i 的樣式是 KEY/i）
-_FINDSTR_VALUE = re.compile(r"[/-][A-Za-z/]*?([A-Za-z]):(.*)", re.DOTALL)
-_FINDSTR_SWITCHES = re.compile(r"[/-][A-Za-z/]+")
+_FINDSTR_VALUE = _lazy_re(r"[/-][A-Za-z/]*?([A-Za-z]):(.*)", re.DOTALL)
+_FINDSTR_SWITCHES = _lazy_re(r"[/-][A-Za-z/]+")
 
 
 def _partition_findstr(args: list[str]) -> tuple[list[str], list[str]]:
@@ -2103,6 +2192,7 @@ def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None):
     for seg in _split_shell_segments(cmd):
         parsed = _shell_tokens(seg)
         own_reader = _is_own_reader_command(parsed, cwd=cwd)
+        import shlex
         try:
             sh_toks = shlex.split(seg, posix=not ps_rules)
         except ValueError:
@@ -2175,7 +2265,7 @@ DESTRUCTIVE_KINDS = {
     "branch-delete": (9, "刪除可能未合併的分支"),
 }
 # 只認「引號外、heredoc 內文外、整個指令最後」那一個真註解的開頭（見 user_confirmed）
-USER_CONFIRMED_RE = re.compile(r"#\s*omnikit:user-confirmed\b")
+USER_CONFIRMED_RE = _lazy_re(r"#\s*omnikit:user-confirmed\b")
 # baseline 豁免「零資料損失可重建」：目標的最後一層是這些明確的快取／自動產物，或整個落在暫存目錄裡。
 # 不收 dist、build：不少專案的 build/ 放手寫的建置腳本，不是可重建產物（R1 觀察 #2）
 REBUILDABLE_NAMES = frozenset({
@@ -2184,8 +2274,8 @@ REBUILDABLE_NAMES = frozenset({
 })
 _TEMP_PREFIXES = ("/tmp/", "/var/tmp/", "$tmpdir/", "${tmpdir}/", "$tmp/", "${tmp}/", "$temp/", "${temp}/",
                   "$env:temp/", "$env:tmp/", "%temp%/", "%tmp%/")
-_RM_SHORT = re.compile(r"^-[fiIrRdv]+$")
-_PS_RECURSE = re.compile(r"(?i)^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?$")
+_RM_SHORT = _lazy_re(r"^-[fiIrRdv]+$")
+_PS_RECURSE = _lazy_re(r"(?i)^-r(?:e(?:c(?:u(?:r(?:s(?:e)?)?)?)?)?)?$")
 _PS_RM_VALUE_FLAGS = {"-filter", "-include", "-exclude", "-erroraction", "-ea", "-warningaction", "-wa", "-credential",
                       "-stream", "-errorvariable", "-ev", "-outvariable", "-ov", "-informationaction", "-infa",
                       "-progressaction", "-proga", "-pipelinevariable", "-pv"}
@@ -2195,33 +2285,34 @@ _DB_CLIENTS = {"sqlite3", "sqlite", "psql", "pgcli", "mysql", "mariadb", "mycli"
                "mongosh", "mongo", "clickhouse", "clickhouse-client", "cockroach", "redis-cli", "bq", "snowsql", "usql",
                "litecli", "turso", "invoke-sqlcmd", "wrangler", "supabase", "neonctl", "dbshell", "dbconsole"}
 # 帶版本號的也算（python3.12、pypy3、php8.2；R2-D4）
-_INLINE_INTERP_RE = re.compile(r"(?:python|pypy|ruby|perl|php)(?:\d+(?:\.\d+)*)?|py|node(?:js)?|bun|deno")
+_INLINE_INTERP_RE = _lazy_re(r"(?:python|pypy|ruby|perl|php)(?:\d+(?:\.\d+)*)?|py|node(?:js)?|bun|deno")
 _INLINE_FLAGS = {"-c", "-e", "--eval", "-r", "eval", "-p", "--print"}
 # 內嵌程式旗標可合併或黏著程式碼（python -uc、-c"…"、perl -ne）；寬鬆認：多認只是多比對一次 SQL，漏認才是破口（R1 D4）
-_INLINE_SHORT = re.compile(r"-[A-Za-z]*[ceEpr]")
+_INLINE_SHORT = _lazy_re(r"-[A-Za-z]*[ceEpr]")
 # 直譯器吃一個值的前置旗標（值不是腳本檔）：python -W／-X、ruby／perl -I、php -d、node --env-file…（R2-D4）
 _INTERP_VALUE_FLAGS = frozenset({"-W", "-X", "--check-hash-based-pycs", "--require", "--import", "--loader",
                                  "--experimental-loader", "-C", "--conditions", "--input-type", "--title", "-I", "-d",
                                  "-x", "-F", "-K", "-T", "-0", "-z", "-t", "--env-file", "--env-file-if-exists",
                                  "--preload", "--cwd", "--config", "--inspect-port", "--stack-size", "--max-old-space-size"})
-_SCRIPT_LIKE = re.compile(r"(?i).*(?:[/\\]|\.(?:py|pyw|pyz|js|mjs|cjs|ts|mts|cts|tsx|jsx|rb|pl|pm|php|phar)$)")
+_SCRIPT_LIKE = _lazy_re(r"(?i).*(?:[/\\]|\.(?:py|pyw|pyz|js|mjs|cjs|ts|mts|cts|tsx|jsx|rb|pl|pm|php|phar)$)")
 _EVAL_EXES = frozenset({"eval", "iex", "invoke-expression"})
 _SQL_RULES = (
-    ("sql-drop", re.compile(
+    ("sql-drop", _lazy_re(
         r"(?i)\bDROP\s+(?:TEMPORARY\s+)?(?:TABLE|DATABASE|SCHEMA|VIEW|MATERIALIZED\s+VIEW|INDEX|SEQUENCE|COLLECTION"
         r"|TRIGGER|FUNCTION|PROCEDURE|TYPE|EXTENSION|USER|ROLE|KEYSPACE)\b|\.drop(?:Database)?\(\s*\)")),
-    ("sql-truncate", re.compile(
+    ("sql-truncate", _lazy_re(
         r"(?im)\bTRUNCATE\s+(?:TABLE\s+)?[`\"\[\w]|\bFLUSH(?:ALL|DB)\b|\bDELETE\s+FROM\s+[\w.`\"\[\]]+\s*(?:;|$|[\"'`)])")),
-    ("sql-schema", re.compile(
+    ("sql-schema", _lazy_re(
         r"(?i)\bALTER\s+(?:TABLE|DATABASE|SCHEMA|VIEW|INDEX|SEQUENCE|TYPE|COLUMN)\b|\bRENAME\s+TABLE\b")),
 )
-_PATCH_FILE_RE = re.compile(r"(?m)^\*\*\* (Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$")
+_PATCH_FILE_RE = _lazy_re(r"(?m)^\*\*\* (Add|Update|Delete) File: (.+?)\s*$|^\*\*\* Move to: (.+?)\s*$")
 
 
 def _command_text(inp: dict) -> str:
     """Bash／PowerShell／Codex apply_patch 的 tool_input.command；Codex 舊版若給陣列就照 shell 規則接回字串。"""
     cmd = inp.get("command") if isinstance(inp, dict) else None
     if isinstance(cmd, list) and all(isinstance(x, str) for x in cmd):
+        import shlex
         return shlex.join(cmd)
     return cmd if isinstance(cmd, str) else ""
 
@@ -2237,9 +2328,9 @@ _SH_GROUP_OPEN = frozenset({"if", "while", "until", "for", "case", "select"})
 _SH_GROUP_CLOSE = frozenset({"fi", "done", "esac"})
 _SH_FRAME_RESET = frozenset({"then", "do", "else", "elif", "!"})
 _SH_WORD_END = frozenset(" \t\r\n;&|()<>")
-_SH_BARE_WORD = re.compile(r"[^\s;&|()<>'\"`\\$]+")
-_HEREDOC_WORD = re.compile(r"""(?:[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+""", re.DOTALL)
-_PS_HERE_OPEN = re.compile(r"@([" + "".join(_PS_SQ | _PS_DQ) + r"])[ \t]*\r?\n")
+_SH_BARE_WORD = _lazy_re(r"[^\s;&|()<>'\"`\\$]+")
+_HEREDOC_WORD = _lazy_re(r"""(?:[^\s;&|()<>'"\\]|\\.|'[^']*'|"(?:[^"\\]|\\.)*")+""", re.DOTALL)
+_PS_HERE_OPEN = _lazy_re(r"@([" + "".join(_PS_SQ | _PS_DQ) + r"])[ \t]*\r?\n")
 
 
 def _heredoc_delim(word: str) -> str | None:
@@ -2706,8 +2797,8 @@ def _heredoc_is_data(cmd: str, h: dict) -> bool:
 
 # _ps_parse_fails 只在這些字元組成的寫法裡下結論：PowerShell 對它們的斷詞我們有把握（沒有 ' ` # @ { } [ ] % & 與全形字元，
 # 也就沒有單引號字串、跳脫、註解、here-string、script block、--% 停止解析與呼叫運算子）
-_PS_SURE_WORD = re.compile(r"[A-Za-z0-9_.,/\\:=+~!?*^-]+")
-_PS_SURE_VAR = re.compile(r"\$[A-Za-z0-9_:]+")
+_PS_SURE_WORD = _lazy_re(r"[A-Za-z0-9_.,/\\:=+~!?*^-]+")
+_PS_SURE_VAR = _lazy_re(r"\$[A-Za-z0-9_:]+")
 _PS_KEYWORDS = frozenset({
     "begin", "break", "catch", "class", "clean", "continue", "data", "define", "do", "dynamicparam", "else", "elseif",
     "end", "enum", "exit", "filter", "finally", "for", "foreach", "from", "function", "hidden", "if", "in",
@@ -3118,7 +3209,7 @@ def _delete_targets(exe: str, args: list[str]) -> list[str]:
     return targets
 
 
-_CMD_SWITCHES = re.compile(r"(?:/[A-Za-z](?::[^/\s]*)?)+")  # cmd.exe 開關可連寫：/s /q、/s/q、/f/q/a:h
+_CMD_SWITCHES = _lazy_re(r"(?:/[A-Za-z](?::[^/\s]*)?)+")  # cmd.exe 開關可連寫：/s /q、/s/q、/f/q/a:h
 
 
 def _is_recursive_flag(exe: str, tok: str) -> bool:
@@ -3343,6 +3434,7 @@ def _exec_destructive(toks: list[str], tool: str, shell: str | None, cwd: str | 
     """xargs、find -exec 交出去執行的指令：巢狀 shell（sh -c '…'、pwsh -c '…'）看內層，其他照一般指令看（R2 觀察 #2）。"""
     if not toks or depth >= 3:
         return None
+    import shlex
     text = shlex.join(toks)
     nested = _extract_nested_shell(text, text, 0)
     if nested is not None:
@@ -3523,15 +3615,15 @@ def confirm_decision(kind: str, detail: str, platform: str, agy: bool) -> dict:
 
 # ---------- 3. 門禁設定不准偷關 ----------
 
-LINT_CONFIG = re.compile(
+LINT_CONFIG = _lazy_re(
     r"(?i)(?:^|[/\\])(?:pyproject\.toml|ruff\.toml|\.ruff\.toml|setup\.cfg|tox\.ini|\.flake8|mypy\.ini|\.mypy\.ini|pyrightconfig\.json"
     r"|\.eslintrc(?:\.\w+)?|eslint\.config\.\w+|\.stylelintrc(?:\.\w+)?|stylelint\.config\.\w+|biome\.jsonc?|\.oxlintrc\.json"
     r"|\.pre-commit-config\.ya?ml|prek\.toml|lefthook\.ya?ml|\.importlinter|knip\.jsonc?|\.knip\.jsonc?)$")
-RELAX_TOKENS = re.compile(
+RELAX_TOKENS = _lazy_re(
     r"(?i)\b(?:ignore|extend-ignore|per-file-ignores|ignorePatterns|ignores|disable|disabled|skip|exclude|extend-exclude|off|"
     r"reportGeneralTypeIssues|typeCheckingMode)\b|[\"']off[\"']|=\s*[\"']?off|# *noqa|eslint-disable|stylelint-disable|"
     r"\bstages:\s*\[\s*manual\s*\]")
-RULE_CODE = re.compile(r"\b[A-Z]{1,4}\d{2,4}\b|[\"'][@\w/-]+[\"']\s*:\s*(?:[\"']off[\"']|0)")
+RULE_CODE = _lazy_re(r"\b[A-Z]{1,4}\d{2,4}\b|[\"'][@\w/-]+[\"']\s*:\s*(?:[\"']off[\"']|0)")
 
 
 def _relax_count(old: str, new: str) -> int:
@@ -3734,8 +3826,8 @@ def _should_track_py(
     return False
 
 
-_STOP_LOCK_GUARD = threading.Lock()
-_STOP_SESSION_LOCKS: dict[str, threading.Lock] = {}
+_STOP_LOCK_GUARD = _thread.allocate_lock()  # 與 threading.Lock() 同一種鎖，省掉 import threading
+_STOP_SESSION_LOCKS: dict[str, _thread.LockType] = {}
 
 
 def _stop_guard_file(sid: str, env=None) -> Path:
@@ -3746,12 +3838,12 @@ def _stop_guard_file(sid: str, env=None) -> Path:
     return base / "harness" / f"stop-guard-{h}.json"
 
 
-@contextmanager
+@_lazy_contextmanager
 def _stop_guard_lock(f: Path):
     """保護同 session Stop once-guard 的讀改寫臨界區（同時防同行程多執行緒與跨行程並發）。"""
     key = os.path.normcase(os.path.abspath(str(f)))
     with _STOP_LOCK_GUARD:
-        tlock = _STOP_SESSION_LOCKS.setdefault(key, threading.Lock())
+        tlock = _STOP_SESSION_LOCKS.setdefault(key, _thread.allocate_lock())
     lock_file = f.with_suffix(".lock")
     with tlock:
         can_fs_lock = True
@@ -3833,7 +3925,7 @@ def _write_stop_gates_unlocked(f: Path, gates: dict[str, dict]) -> None:
         return
     try:
         f.parent.mkdir(parents=True, exist_ok=True)
-        tmp = f.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
+        tmp = f.with_suffix(f".tmp.{os.getpid()}.{_thread.get_ident()}")
         tmp.write_text(json.dumps({"gates": gates}, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, f)
     except OSError:
@@ -4236,7 +4328,7 @@ def handle(data: dict, runner=None, env=None):
 HOOK_ERRORS_FILE = "hook-errors.jsonl"
 HOOK_ERRORS_MAX_BYTES = 512 * 1024  # 記錄檔超過就不再追加（doctor 照樣讀得到），避免壞掉時無限長大
 HOOK_ERROR_MSG_MAX = 160
-_LONG_TOKEN = re.compile(r"[A-Za-z0-9_\-+/=.]{24,}")
+_LONG_TOKEN = _lazy_re(r"[A-Za-z0-9_\-+/=.]{24,}")
 
 
 def hook_errors_path(env=None) -> Path:
@@ -4253,6 +4345,7 @@ def record_hook_error(hook: str, exc: BaseException, env=None) -> None:
         p.parent.mkdir(parents=True, exist_ok=True)
         if p.is_file() and p.stat().st_size > HOOK_ERRORS_MAX_BYTES:
             return
+        from datetime import UTC, datetime
         msg = _LONG_TOKEN.sub("<redacted>", " ".join(str(exc).split()))[:HOOK_ERROR_MSG_MAX]
         row = {"ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), "hook": hook,
                "exc_type": type(exc).__name__, "msg": msg}
