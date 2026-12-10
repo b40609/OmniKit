@@ -107,3 +107,28 @@ def test_verify_cross_family_review_guard_still_enforced():
     assert (r_gem["source"], r_gem["class"], r_gem["thinking"]) == ("cross_vendor", "codex-sol", "high")
     r_gpt = dispatch.brief_pick(POL, gem_gpt, t_both, None, "verify", "codex-sol")["review"]
     assert (r_gpt["source"], r_gpt["class"], r_gpt["thinking"]) == ("cross_vendor", "gemini-carbon", "high")
+
+
+def test_verify_plain_brief_emits_no_self_review_log_command_when_only_gemini_is_available():
+    """單家 Gemini 下指定 --author-class gemini-carbon 時，純文字 brief_text 不得退回主路由印出同模型自審 log 指令。"""
+    gem_only = {"instances": {"ag_main": {"driver": "antigravity", "classes": GEM_CLASSES}}}
+    t_only = dispatch.resolved(POL, gem_only, "antigravity")
+    b_self = dispatch.brief_pick(POL, gem_only, t_only, None, "verify", "gemini-carbon")
+    b_self["work_id"] = "probe-self"
+    rendered = dispatch.brief_text(b_self)
+    assert "審查（作者 gemini-carbon）：" in rendered
+    assert not any(line.startswith(("log：", "改用備援時 log：")) for line in rendered.splitlines()), rendered
+
+    # 對照：未帶 --author-class 的一般 verify 主路由與有跨家審查者時，仍正常輸出 log 指令
+    b_primary = dispatch.brief_pick(POL, gem_only, t_only, None, "verify", None)
+    assert any(line.startswith("log：") and "--class gemini-carbon" in line for line in dispatch.brief_text(b_primary).splitlines())
+
+    gem_gpt = {
+        "instances": {
+            "ag_main": {"driver": "antigravity", "classes": GEM_CLASSES},
+            "cx_a": {"driver": "codex", "classes": GPT_CLASSES},
+        }
+    }
+    t_both = dispatch.resolved(POL, gem_gpt, "antigravity")
+    b_cross = dispatch.brief_pick(POL, gem_gpt, t_both, None, "verify", "gemini-carbon")
+    assert any(line.startswith("log：") and "--class codex-sol" in line for line in dispatch.brief_text(b_cross).splitlines())
