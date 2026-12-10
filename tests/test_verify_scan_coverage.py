@@ -3,6 +3,8 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+from contextlib import nullcontext
 from pathlib import Path
 
 import pytest
@@ -27,6 +29,22 @@ def project(tmp_path, monkeypatch):
     repo = tmp_path / "project"
     repo.mkdir()
     return repo
+
+
+@pytest.fixture
+def git_project(project):
+    location = nullcontext(project)
+    if os.name == "nt" and len(str(project)) > 160:
+        # Git for Windows 在讀取 core.longpaths 前就會解析 .git 的絕對路徑。
+        parents = [os.environ.get("RUNNER_TEMP"), tempfile.gettempdir(),
+                   os.path.join(os.environ["SystemRoot"], "Temp")]
+        parent = next(p for p in parents if p and len(p) < 160 and Path(p).is_dir())
+        location = tempfile.TemporaryDirectory(prefix="okverify-", dir=parent)
+    with location as root:
+        repo = Path(root)
+        subprocess.run(["git", "-c", "core.longpaths=true", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "core.longpaths", "true"], check=True)
+        yield repo
 
 
 CONFLICT = "<" * 7 + " HEAD\r\nleft\r\n=======\r\nright\r\n" + ">" * 7 + " topic\r\n"
@@ -108,16 +126,16 @@ def test_invalid_package_shape_is_json_problem(project, manifest):
     assert [p["kind"] for p in audit.audit_user_project(project)["problems"]] == ["invalid_json"]
 
 
-def test_git_base_requires_actual_comparison(project):
-    subprocess.run(["git", "init", "-q", str(project)], check=True)
+def test_git_base_requires_actual_comparison(git_project):
+    project = git_project
     (project / "app.js").touch()
     result = audit.audit_user_project(project, base_ref="missing-baseline")
     assert not result["ok"]
     assert "git_error" in {p["kind"] for p in result["problems"]}
 
 
-def test_untracked_test_directory_and_noarg_skip(project):
-    subprocess.run(["git", "init", "-q", str(project)], check=True)
+def test_untracked_test_directory_and_noarg_skip(git_project):
+    project = git_project
     (project / "tests").mkdir()
     (project / "tests" / "integration.mjs").write_text(
         "test." + "skip();\ntest." + "skip(process.platform === 'win32', 'Windows');\n", encoding="utf-8")
@@ -131,10 +149,10 @@ def test_bom_in_protected_python_source():
     assert [hit["rule"] for hit in findings] == ["assertion_modified_or_relaxed"]
 
 
-def test_empty_skip_is_advisory_in_completion_hook(project):
+def test_empty_skip_is_advisory_in_completion_hook(git_project):
     import done_check
 
-    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    project = git_project
     subprocess.run(["git", "-C", str(project), "-c", "user.name=example", "-c", "user.email=example@example.org",
                     "commit", "--allow-empty", "-qm", "example"], check=True)
     source = project / "check.test.mjs"
@@ -172,8 +190,8 @@ def test_skill_linter_covers_js_family(project):
                for ext in audit.JS_EXTS)
 
 
-def test_git_index_restores_only_project_sources(project):
-    subprocess.run(["git", "init", "-q", str(project)], check=True)
+def test_git_index_restores_only_project_sources(git_project):
+    project = git_project
     for rel in ("dist/test.js", "dist/untracked.js", "node_modules/lib/build/test.js", ".pytest_cache/tmp.js"):
         path = project / rel
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -212,8 +230,8 @@ def test_conflict_examples_require_matching_order_and_width(project):
     assert result["ok"] and result["scanned_files"] == 1
 
 
-def test_first_commit_skip_is_checked(project):
-    subprocess.run(["git", "init", "-q", str(project)], check=True)
+def test_first_commit_skip_is_checked(git_project):
+    project = git_project
     (project / "example.test.mjs").write_text("test." + "skip('example');\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(project), "add", "."], check=True)
     subprocess.run(["git", "-C", str(project), "-c", "user.name=example", "-c", "user.email=example@example.org",
@@ -221,9 +239,9 @@ def test_first_commit_skip_is_checked(project):
     assert [p["rule"] for p in audit.scan_fakegreen_diff(project)] == ["test-skip-js"]
 
 
-def test_git_diff_failure_is_visible(project, monkeypatch):
+def test_git_diff_failure_is_visible(git_project, monkeypatch):
     run_git = audit._run_git
-    subprocess.run(["git", "init", "-q", str(project)], check=True)
+    project = git_project
 
     def fail_diff(repo, command):
         if command[0] == "diff":
@@ -234,8 +252,8 @@ def test_git_diff_failure_is_visible(project, monkeypatch):
     assert [p["kind"] for p in audit.scan_fakegreen_diff(project, staged_only=True)] == ["git_error"]
 
 
-def test_utf16_untracked_test_skip(project):
-    subprocess.run(["git", "init", "-q", str(project)], check=True)
+def test_utf16_untracked_test_skip(git_project):
+    project = git_project
     (project / "integration.test.mjs").write_bytes(("test." + "skip('x');").encode("utf-16"))
     assert [p["rule"] for p in audit.scan_fakegreen_diff(project)] == ["test-skip-js"]
 
@@ -256,8 +274,8 @@ def test_module_writes_recorded_for_handoff(project):
     assert {Path(path).suffix for path in state["hook_state"]["turn_writes"]} == {".mts", ".cts", ".psm1", ".bash"}
 
 
-def test_legacy_test_finding_is_valid_utf8_json(project):
-    subprocess.run(["git", "init", "-q", str(project)], check=True)
+def test_legacy_test_finding_is_valid_utf8_json(git_project):
+    project = git_project
     (project / "legacy.test.mjs").write_bytes(b"test." + b"skip('\xff');\n")
     proc = subprocess.run([sys.executable, str(SCRIPTS / "wiring_audit.py"), "--project", str(project),
                            "--json"], capture_output=True, check=False)
