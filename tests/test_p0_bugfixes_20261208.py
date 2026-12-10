@@ -305,15 +305,18 @@ def test_p0_3_all_claude_disabled_in_t3_never_routes_ghost_native(tmp_path: Path
     mine = _sample_multi_vendor_mine()
     live = dispatch.live_view(pol, mine, ROOT / "data", state_dir, agent="claude")
 
-    # 1. verify（作者 gemini-pro）：不可派給 native 或停用的 claudeAgent*，應自動改派健康跨家 codex-sol (codex_main)
+    # 1. verify（作者 gemini-pro）：不可派給 native 或停用的 claudeAgent*；主路由走 gemini-carbon (ag_main)，備援與跨家審查為 codex-sol (codex_main)
     b_ver = dispatch.brief_pick(
         pol, mine, live["table"], live["burn"], "verify", author_class="gemini-pro",
         manual=live.get("manual"), data=ROOT / "data", state=state_dir,
     )
     assert b_ver["primary"] is not None
     assert b_ver["primary"]["instance"] not in ("native", "claudeAgent", "claudeAgent_2")
-    assert b_ver["primary"]["class"] == "codex-sol"
-    assert b_ver["primary"]["instance"] == "codex_main"
+    assert b_ver["primary"]["class"] == "gemini-carbon"
+    assert b_ver["primary"]["instance"] == "ag_main"
+    assert b_ver["backup"] is not None
+    assert b_ver["backup"]["class"] == "codex-sol"
+    assert b_ver["backup"]["instance"] == "codex_main"
     assert b_ver["review"] is not None
     assert b_ver["review"].get("instance") not in ("native", "claudeAgent", "claudeAgent_2")
     assert b_ver["review"].get("class") == "codex-sol"
@@ -693,7 +696,8 @@ def test_p0_8_and_p0_3_cli_subprocess_end_to_end(tmp_path: Path):
     )
     assert r_disp.returncode == 0, r_disp.stderr or r_disp.stdout
     b_json = json.loads(r_disp.stdout)
-    assert b_json["primary"]["instance"] == "codex_main"
+    assert b_json["primary"]["instance"] == "ag_main"
+    assert b_json["backup"]["instance"] == "codex_main"
     assert b_json["review"]["instance"] == "codex_main"
     assert b_json["primary"]["instance"] not in ("native", "claudeAgent", "claudeAgent_2")
 
