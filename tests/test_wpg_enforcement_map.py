@@ -191,3 +191,29 @@ def test_ast_symbol_hook_boundary_and_bidirectional_patch_sync(tmp_path: Path) -
     assert any("post-compaction-source-reverify" in e and "kind: hook" in e for e in errors), errors
     assert any("saturation-research-before-conclusion" in e and "未在任何條款列登記" in e for e in errors), errors
     assert any("engine/scripts/hooks.py" in e and "未出現在任何 hook_registries" in e for e in errors), errors
+
+
+def test_r1_patch_file_mismatch_and_comment_only_hook_registries_are_blocked(tmp_path: Path) -> None:
+    # 1. 把 baseline.md 的補丁錯綁到 dispatch.md 條款：必須報錯阻斷
+    doc = _canonical_doc()
+    pid = _row(doc, "baseline-route-research").pop("patch_id")
+    _row(doc, "dispatch-project-rules-override")["patch_id"] = pid
+    errs_patch, _ = validate.check_enforcement(_mini_repo(tmp_path / "m1", doc))
+    assert any(pid in e and "屬於「data/rules/baseline.md」" in e for e in errs_patch), errs_patch
+
+    # 2. 註冊來源只剩註解或空 JSON（未在 HOOKS/EVENTS/command 實際掛載）：所有 hook 必須報未註冊
+    data = _mini_repo(tmp_path / "m2")
+    names = {
+        Path(e["path"].partition("::")[0]).name
+        for row in _canonical_doc()["clauses"]
+        for e in row["enforced_by"]
+        if e["kind"] == "hook"
+    }
+    for reg in _canonical_doc()["hook_registries"]:
+        target = data.parent / reg
+        if target.suffix == ".json":
+            target.write_text("{}\n", encoding="utf-8")
+        else:
+            target.write_text("\n".join("# " + name for name in sorted(names)) + "\n", encoding="utf-8")
+    errs_reg, _ = validate.check_enforcement(data)
+    assert any("未出現在任何 hook_registries" in e for e in errs_reg), errs_reg

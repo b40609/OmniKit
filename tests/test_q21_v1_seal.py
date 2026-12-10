@@ -542,3 +542,81 @@ def test_wpg_obs7_commonmark_fence_closing(tmp_path: Path, monkeypatch: pytest.M
     # 突變：換回 B9 只看前綴的關閉判斷 -> 夾帶漏網，證明是新規則在把關
     monkeypatch.setattr(validate, "_fence_transition", _legacy_fence_transition)
     assert not any(":9:" in e for e in _readme_errs(tmp_path, "README_fence.md", smuggle))
+
+
+def test_wpg_r1_regressions_fence_indent_bold_negation_concat_status_concurrent_and_direct_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, current_thread
+
+    import mem_gate
+
+    # 1. 四格縮排的反引號在 CommonMark §4.5 為圍欄內容而非關閉圍欄
+    indented_fence = (
+        "## Stable\n````\n    ````\n## Experimental (default-off)\n`autoscan_hook.py`\n````\n"
+    )
+    errs_f = _readme_errs(tmp_path, "README_indent4.md", indented_fence)
+    assert any(":5:" in e and "autoscan" in e for e in errs_f), errs_f
+
+    # 2. Markdown 粗體／行內標記不可讓否定詞繞過（如 not **default-off**）
+    bold_neg = "## Experimental, but not **default-off**\n`autoscan_hook.py`\n"
+    errs_b = _readme_errs(tmp_path, "README_bold_neg.md", bold_neg)
+    assert any(":2:" in e and "autoscan" in e for e in errs_b), errs_b
+
+    # 3. Python 相鄰字串合併 STATUS = "實驗" "中" 仍由 AST 反向掃描抓出
+    repo, data = _reverse_scan_repo(tmp_path / "concat_case")
+    split_py = repo / "engine" / "scripts" / "split_stray.py"
+    split_py.write_text('STATUS = "實驗" "中"\n', encoding="utf-8")
+    assert split_py in validate._scan_experimental_status_files(repo)
+    errs_s, _ = validate.check_features(data, readme_path=repo / "README.md", verify_runtime_default_off=False)
+    assert any("split_stray.py" in e and "漏登" in e for e in errs_s), errs_s
+
+    # 4. 並行執行 Q21 runtime 探針完全不替換或污染 mem_gate._temp_roots
+    original_temp_roots = mem_gate._temp_roots
+    original_hint = autoscan_hook.hint
+    entered = [Event(), Event()]
+    proceed = [Event(), Event()]
+
+    def pause_first_call(*args, **kwargs):
+        idx = int(current_thread().name.rsplit("_", 1)[-1])
+        if not entered[idx].is_set():
+            entered[idx].set()
+            assert proceed[idx].wait(8)
+        return original_hint(*args, **kwargs)
+
+    probe_tmp = tmp_path / "g3_check"
+    probe_tmp.mkdir()
+    before_reason = mem_gate.isolation_reason(
+        probe_tmp, env=dict(os.environ), state_dir=Path.home() / ".omnikit", home=Path.home()
+    )
+    assert before_reason.startswith("G3:"), before_reason
+    monkeypatch.setattr(autoscan_hook, "hint", pause_first_call)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            fa = pool.submit(validate._verify_experimental_runtime_default_off, "A", ROOT, {"autoscan"})
+            assert entered[0].wait(8)
+            fb = pool.submit(validate._verify_experimental_runtime_default_off, "B", ROOT, {"autoscan"})
+            assert entered[1].wait(8)
+            proceed[0].set()
+            assert fa.result(8) == []
+            proceed[1].set()
+            assert fb.result(8) == []
+        finally:
+            for g in proceed:
+                g.set()
+    monkeypatch.setattr(autoscan_hook, "hint", original_hint)
+    after_reason = mem_gate.isolation_reason(
+        probe_tmp, env=dict(os.environ), state_dir=Path.home() / ".omnikit", home=Path.home()
+    )
+    assert mem_gate._temp_roots is original_temp_roots and after_reason == before_reason
+
+    # 5. 非預設狀態目錄若為宿主真實家目錄的直接子目錄（如 ~/custom-state），_home_for_state 不得回傳真家目錄
+    fake_real_home = tmp_path / "fake_host_home"
+    direct_child_state = fake_real_home / "custom-state"
+    direct_child_state.mkdir(parents=True)
+    monkeypatch.setattr(kit.homes, "is_real_home", lambda p: kit.homes.canonical(p) == kit.homes.canonical(fake_real_home))
+    monkeypatch.setattr(kit.statedir, "state_dir", lambda: fake_real_home / ".omnikit")
+    eff = kit._home_for_state(direct_child_state)
+    assert eff is not None and not kit.homes.is_real_home(eff), eff

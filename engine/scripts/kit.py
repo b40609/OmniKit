@@ -1138,13 +1138,19 @@ def _cockpit():
 
 
 def _home_for_state(state: Path, home: Path | None = None) -> Path | None:
-    """當 state 為非預設之隔離狀態目錄且未顯式指定 home 時，回傳 state.parent 防止穿透讀取宿主 ~/.t3 快取。
-    隔離優先：非預設 state 一律不回宿主家目錄（None）；真家目錄要看額度請顯式傳 home（CLI：--home）。"""
+    """當 state 為非預設之隔離狀態目錄且未顯式指定 home 時，回傳隔離家目錄防止穿透讀取宿主 ~/.t3 或 T3CODE_HOME 快取。
+    隔離優先：非預設 state 一律不回宿主家目錄（即使 state 是宿主家目錄的直接子目錄如 ~/custom-state 亦退回 state 本身）；
+    真家目錄要看額度請顯式傳 home（CLI：--home）。"""
     if home is not None:
         return home
     if homes.canonical(state) == homes.canonical(statedir.state_dir()):
         return None
-    return state.parent
+    candidate = state.parent
+    if homes.is_real_home(candidate):
+        candidate = state
+    if homes.is_real_home(candidate):
+        candidate = state / ".isolated-home"
+    return candidate
 
 
 def _isolated_home_note(state: Path, home: Path | None = None) -> str:
