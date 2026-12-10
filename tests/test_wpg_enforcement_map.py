@@ -164,3 +164,30 @@ def test_canonical_repo_requires_enforcement_map(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(validate, "ROOT", tmp_path)
     errors, _ = validate.check_enforcement(empty)
     assert any("找不到共用常駐規則對執行者表" in e for e in errors), errors
+
+
+def test_ast_symbol_hook_boundary_and_bidirectional_patch_sync(tmp_path: Path) -> None:
+    # 1. AST 符號解析：多行字串與註解裡的假定義不可瞞過 _symbol_defined
+    fake_src = '"""\ndef fake_in_doc():\n    pass\nFAKE_CONST = 1\n"""\n# def fake_in_comment(): pass\nclass T:\n    def test_real_method(self):\n        pass\n'
+    assert not validate._symbol_defined(fake_src, "fake_in_doc")
+    assert not validate._symbol_defined(fake_src, "FAKE_CONST")
+    assert not validate._symbol_defined(fake_src, "fake_in_comment")
+    assert validate._symbol_defined(fake_src, "test_real_method")
+    assert validate._symbol_defined(fake_src, "T.test_real_method")
+
+    # 2. hook 檔名邊界（hooks.py 不可子字串誤配 codex_hooks.py）、has_hook 必須為 kind: hook、共用補丁漏登 patch_id 必擋
+    doc = _canonical_doc()
+    _row(doc, "baseline-post-compaction-reread")["enforced_by"][0]["kind"] = "script"  # 降格成 script
+    del _row(doc, "baseline-route-research")["patch_id"]  # 共用規則補丁漏登 patch_id
+    data = _mini_repo(tmp_path, doc)
+    short_hook = data.parent / "engine" / "scripts" / "hooks.py"
+    short_hook.write_text("# dummy\n", encoding="utf-8")
+    doc2 = yaml.safe_load((data / "rules" / "enforcement.yaml").read_text(encoding="utf-8"))
+    _row(doc2, "dispatch-brief-first")["enforced_by"].append({"kind": "hook", "path": "engine/scripts/hooks.py"})
+    (data / "rules" / "enforcement.yaml").write_text(
+        yaml.safe_dump(doc2, allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+    errors, _ = validate.check_enforcement(data)
+    assert any("post-compaction-source-reverify" in e and "kind: hook" in e for e in errors), errors
+    assert any("saturation-research-before-conclusion" in e and "未在任何條款列登記" in e for e in errors), errors
+    assert any("engine/scripts/hooks.py" in e and "未出現在任何 hook_registries" in e for e in errors), errors

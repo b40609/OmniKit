@@ -466,6 +466,11 @@ def test_wpg_obs4_autoscan_enabled_state_contrast_probe(tmp_path: Path, monkeypa
     errs2 = validate._verify_experimental_runtime_default_off("probe", ROOT, {"autoscan"})
     assert any("仍呼叫比對器" in e for e in errs2), errs2
 
+    # 突變 3：hint 恆回 None（例如探針環境被靜默攔截空跑）-> 基線對照組抓出探針空跑紅燈
+    monkeypatch.setattr(autoscan_hook, "hint", lambda *a, **kw: None)
+    errs3 = validate._verify_experimental_runtime_default_off("probe", ROOT, {"autoscan"})
+    assert any("探針空跑" in e for e in errs3), errs3
+
 
 def test_wpg_obs6_kit_nondefault_state_explains_unknown_quota(tmp_path: Path) -> None:
     custom_state = tmp_path / "custom_place" / "omnikit-state"
@@ -488,10 +493,11 @@ def test_wpg_obs6_kit_nondefault_state_explains_unknown_quota(tmp_path: Path) ->
     assert kit._isolated_home_note(sb_state) == ""
     assert kit._isolated_home_note(kit.statedir.state_dir()) == ""
 
-    # CLI 接受 --home（argparse 不報錯）
+    # CLI 接受頂層 --home 與 next 子指令後置 --home（argparse 不報錯）
     with pytest.raises(SystemExit) as exc:
         kit.main(["--home", str(explicit), "--help"])
     assert exc.value.code == 0
+    assert kit.main(["--state-dir", str(custom_state), "next", "--home", str(explicit), "--json"]) == 1
 
 
 def _legacy_fence_transition(line: str, fence):

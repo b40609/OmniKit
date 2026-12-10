@@ -1595,6 +1595,7 @@ def main(argv: list[str] | None = None) -> int:
     p_nx.add_argument("--gc-dry-run", action="store_true", help="列出 GC 預演結案提案（不執行 settle）")
     p_nx.add_argument("--register-mainline", nargs=2, metavar=("PROJECT", "THREAD_ID"), help="登記專案主線到 threads.json")
     p_nx.add_argument("--top", type=int, default=3)
+    p_nx.add_argument("--home", dest="next_home", help="額度提示讀哪個家目錄的 T3 快取（同頂層 --home）")
 
     args = parser.parse_args(argv)
     if args.selftest:
@@ -1680,7 +1681,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(ent, ensure_ascii=False) if args.json else
                   f"已登記 {args.register_mainline[0]} 的主線：{ent['thread_id']}（{_col.cockpit_dir(state) / 'threads.json'}）")
             return 0
-        view = next_view(state, refresh=args.refresh, top=args.top, home=Path(args.home) if args.home else None)
+        cli_home = getattr(args, "next_home", None) or args.home
+        view = next_view(state, refresh=args.refresh, top=args.top, home=Path(cli_home) if cli_home else None)
         if args.json:
             print(json.dumps(view, ensure_ascii=False, indent=2))
         else:

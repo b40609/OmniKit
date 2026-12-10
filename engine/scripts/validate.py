@@ -335,11 +335,34 @@ def _rule_clauses(md_path: Path) -> list[tuple[int, str]]:
 
 
 def _symbol_defined(py_text: str, symbol: str) -> bool:
-    """靜態確認 Python 原始碼有定義該函式、類別或頂層常數（不執行模組）。"""
-    sym = re.escape(symbol)
-    return bool(
-        re.search(rf"^\s*(?:async\s+)?def\s+{sym}\b|^\s*class\s+{sym}\b|^{sym}\s*(?::[^=\n]*)?=", py_text, re.MULTILINE)
-    )
+    """以 AST 靜態確認 Python 原始碼有定義該頂層函式、類別（含類別方法）或頂層常數（不被字串／註解誤導、不執行模組）。"""
+    try:
+        tree = ast.parse(py_text)
+    except SyntaxError:
+        return False
+    cls_name, _, meth_name = symbol.partition(".")
+    for node in tree.body:
+        if not meth_name:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == symbol:
+                return True
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == symbol for t in node.targets
+            ):
+                return True
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == symbol:
+                return True
+            if isinstance(node, ast.ClassDef) and any(
+                isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name == symbol
+                for sub in node.body
+            ):
+                return True
+        elif (
+            isinstance(node, ast.ClassDef)
+            and node.name == cls_name
+            and any(isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name == meth_name for sub in node.body)
+        ):
+            return True
+    return False
 
 
 def check_enforcement(data: Path) -> tuple[list[str], dict]:
@@ -400,6 +423,7 @@ def check_enforcement(data: Path) -> tuple[list[str], dict]:
 
     hits: dict[tuple[str, int], list[str]] = {}
     seen_ids: set[str] = set()
+    seen_patch_ids: set[str] = set()
     kind_counts = Counter()
     coverage_counts = Counter()
     for row in doc["clauses"]:
@@ -433,7 +457,7 @@ def check_enforcement(data: Path) -> tuple[list[str], dict]:
             if not any(k in ("hook", "script") for k in kinds):
                 errors.append(f"{show(path)}: {cid}: coverage {coverage} 至少要有一個 hook 或 script 執行者（test 只能佐證）")
 
-        declared_files: set[str] = set()
+        declared_hooks: set[str] = set()
         for ent in enforcers:
             kind, raw = ent["kind"], str(ent.get("path") or "").strip()
             if kind == "none":
@@ -444,7 +468,8 @@ def check_enforcement(data: Path) -> tuple[list[str], dict]:
                 errors.append(f"{show(path)}: {cid}: kind {kind} 必須帶 path")
                 continue
             rel_file, _, symbol = raw.partition("::")
-            declared_files.add(rel_file)
+            if kind == "hook":
+                declared_hooks.add(rel_file)
             target = (repo_root / rel_file).resolve()
             if not target.is_relative_to(repo_root.resolve()):
                 errors.append(f"{show(path)}: {cid}: {kind} 路徑「{rel_file}」穿出專案根目錄")
@@ -458,18 +483,26 @@ def check_enforcement(data: Path) -> tuple[list[str], dict]:
                 target.suffix != ".py" or not _symbol_defined(target.read_text(encoding="utf-8-sig"), symbol)
             ):
                 errors.append(f"{show(path)}: {cid}: {rel_file} 找不到符號「{symbol}」")
-            if kind == "hook" and not any(target.name in t for t in registry_texts):
-                errors.append(f"{show(path)}: {cid}: hook「{rel_file}」未出現在任何 hook_registries 註冊來源（沒註冊就不是 hook）")
+            if kind == "hook":
+                hook_pat = re.compile(rf"(?<![A-Za-z0-9_.-]){re.escape(target.name)}(?![A-Za-z0-9_.-])")
+                if not any(hook_pat.search(t) for t in registry_texts):
+                    errors.append(f"{show(path)}: {cid}: hook「{rel_file}」未出現在任何 hook_registries 註冊來源（沒註冊就不是 hook）")
 
         pid = row.get("patch_id")
         if pid is not None:
+            seen_patch_ids.add(pid)
             patch = patches_by_id.get(pid)
             if patch is None:
                 errors.append(f"{show(path)}: {cid}: patch_id「{pid}」不在 data/rules/patches.yaml")
             else:
                 hk = patch.get("has_hook")
-                if isinstance(hk, str) and hk.strip() and hk.strip() not in declared_files:
-                    errors.append(f"{show(path)}: {cid}: 補丁「{pid}」has_hook 為 {hk}，但 enforced_by 未列出")
+                if isinstance(hk, str) and hk.strip() and hk.strip() not in declared_hooks:
+                    errors.append(f"{show(path)}: {cid}: 補丁「{pid}」has_hook 為 {hk}，但 enforced_by 未以 kind: hook 列出")
+
+    for pid, patch in patches_by_id.items():
+        pfile = str(patch.get("file") or "").strip()
+        if pfile in scope and pid not in seen_patch_ids:
+            errors.append(f"{show(path)}: data/rules/patches.yaml 的共用常駐規則補丁「{pid}」（{pfile}）未在任何條款列登記 patch_id")
 
     total_clauses = 0
     for rel, clauses in clauses_by_file.items():
@@ -1358,7 +1391,7 @@ def _term_hits_line(term: str, line: str) -> bool:
 def _has_affirmative_tag(tag_re: re.Pattern, text: str) -> bool:
     """text 內至少有一處 tag_re 命中且前面沒有緊貼否定前綴（「非預設關閉」「not experimental」不算）。"""
     for m in tag_re.finditer(text):
-        if not _NEGATION_PREFIX_RE.search(text[max(0, m.start() - 12):m.start()]):
+        if not _NEGATION_PREFIX_RE.search(text[max(0, m.start() - 24):m.start()]):
             return True
     return False
 
@@ -1451,7 +1484,7 @@ def _verify_experimental_runtime_default_off(path_label: str, repo_root: Path, e
     with tempfile.TemporaryDirectory(prefix="ok-q21-") as tmp:
         base = Path(tmp)
         empty_home = base / "home"
-        empty_state = base / "state"
+        empty_state = empty_home / ".omnikit"
         empty_proj = base / "proj"
         for d in (empty_home, empty_state, empty_proj):
             d.mkdir(parents=True, exist_ok=True)
@@ -1473,8 +1506,10 @@ def _verify_experimental_runtime_default_off(path_label: str, repo_root: Path, e
                 errors.append(f"{path_label}: 實驗功能「mem_optional」在空狀態目錄下未保持預設全關：{cfg!r}")
         if "autoscan" in exp_ids and (scripts_dir / "autoscan_hook.py").is_file():
             import autoscan_hook
+            import mem_gate
 
             iso_env = {
+                "PATH": "",
                 "USERPROFILE": str(empty_home),
                 "HOME": str(empty_home),
                 "OMNIKIT_STATE_DIR": str(empty_state),
@@ -1484,13 +1519,33 @@ def _verify_experimental_runtime_default_off(path_label: str, repo_root: Path, e
 
             def _spy_checker(*args):
                 checker_calls.append(args)
-                return "Q21 探針：預設關閉狀態下不應走到比對", "probe"
+                return "Q21 探針：基線存在時應走到比對", "probe"
 
-            notice = autoscan_hook.hint({"cwd": str(empty_proj)}, env=iso_env, home=empty_home, checker=_spy_checker)
-            if notice is not None or (empty_state / "autoscan" / "scan.json").exists():
-                errors.append(f"{path_label}: 實驗功能「autoscan」在全新家目錄下未保持預設關閉（輸出={notice!r}）")
-            if checker_calls:
-                errors.append(f"{path_label}: 實驗功能「autoscan」在全新家目錄下仍呼叫比對器（未掃描過應 0 工作）")
+            # Linux 暫存目錄（/tmp）預設屬 mem_gate G3 隔離區；探針期間暫關 _temp_roots 並跑「無基線 vs 有基線」雙向對照，杜絕空跑假綠燈
+            real_temp_roots = mem_gate._temp_roots
+            mem_gate._temp_roots = lambda _env: []
+            try:
+                notice = autoscan_hook.hint({"cwd": str(empty_proj)}, env=iso_env, home=empty_home, checker=_spy_checker)
+                has_default_off_err = False
+                if notice is not None or (empty_state / "autoscan" / "scan.json").exists():
+                    errors.append(f"{path_label}: 實驗功能「autoscan」在全新家目錄下未保持預設關閉（輸出={notice!r}）")
+                    has_default_off_err = True
+                if checker_calls:
+                    errors.append(f"{path_label}: 實驗功能「autoscan」在全新家目錄下仍呼叫比對器（未掃描過應 0 工作）")
+                    has_default_off_err = True
+                if not has_default_off_err:
+                    probe_base = empty_state / "autoscan" / "scan.json"
+                    probe_base.parent.mkdir(parents=True, exist_ok=True)
+                    probe_base.write_text('{"fingerprint":{}}', encoding="utf-8")
+                    contrast = autoscan_hook.hint(
+                        {"cwd": str(empty_proj)}, env=iso_env, home=empty_home, checker=_spy_checker
+                    )
+                    if contrast is None or len(checker_calls) != 1:
+                        errors.append(
+                            f"{path_label}: 實驗功能「autoscan」預設關閉探針空跑（寫入基線對照組後仍未觸發比對：輸出={contrast!r}、呼叫={len(checker_calls)}）"
+                        )
+            finally:
+                mem_gate._temp_roots = real_temp_roots
     return errors
 
 
