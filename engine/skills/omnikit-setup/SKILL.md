@@ -8,7 +8,7 @@ disable-model-invocation: true
 
 目標：依這台電腦與使用者的使用習慣產生他自己的 profile，接上這台的 agent（Claude Code、Codex、Antigravity）。profile 存在 repo 外的 `~/.omnikit/profiles/<名稱>/`（掃描結果的 `omnikit.profiles_dir`），不會被 commit。下面的指令路徑都相對於這個 skill 的資料夾；`uv` 不在 PATH 時用 `%LOCALAPPDATA%\Programs\uv\uv.exe`。
 
-這次的參數：$ARGUMENTS（是 `盤點`、`scan` 或 `重新盤點` 時只做第 1、2 步，重新盤點並列出建議配置；使用者點頭要套用才做第 3 步）
+這次的參數：$ARGUMENTS（開頭是 `盤點`、`scan` 或 `重新盤點` 時只做第 1、2 步，重新盤點並列出建議配置；使用者點頭要套用才做第 3 步）
 
 原則：
 
@@ -21,15 +21,15 @@ disable-model-invocation: true
 
 ## 1. 盤點（自動，不提問）
 
-先用一行告知（是告知不是提問，不用等回覆）：「接下來在本機統計這台的 agent 設定與近 60 天對話的統計：只在本機、不上傳、不呼叫模型、不開金鑰檔；不想掃對話紀錄就說一聲。」接著直接跑：
+先用一行說明本次盤點範圍（是告知不是提問）。預設僅在本機盤點設定，不掃對話紀錄。只有使用者明確要求分析對話紀錄時才移除第一行的 `--no-history`，並在執行前告知會統計近 60 天對話。
 
 ```
-uv run scripts/setup.py autoscan scan
+uv run scripts/setup.py autoscan scan --no-history
 uv run scripts/setup.py autoscan report
 uv run scripts/setup.py scan --project <使用者現在的專案資料夾>
 ```
 
-- 使用者說不要掃對話紀錄，第一行加 `--no-history`。統計寫在 `~/.omnikit/autoscan/scan.json`，也是開場比對的基準：之後帳號或模型設定變了，開對話時會多一行提示請他跑 `/ok 盤點`（`OMNIKIT_AUTOSCAN_CHECK=off` 可關）。
+- 統計寫在 `~/.omnikit/autoscan/scan.json`，也是開場比對的基準：之後帳號或模型設定變了，開對話時會多一行提示請他跑 `/ok 盤點`（`OMNIKIT_AUTOSCAN_CHECK=off` 可關）。
 - 第二行印出一頁「建議配置」：`## 建議` 表每行有編號與依據；`問題：N 題` 是推不出來、要問的事。
 - 第三行是 profile 用的掃描（`--project` 只看檔名預選領域，沒開專案就不加）。看這幾項：
   - 裝了、但不在 `omnikit.connected_agents` 的 agent（OmniKit 只接 `omnikit_supported` 三家）：提醒在 repo 根目錄重跑 `install.ps1`。
@@ -84,7 +84,7 @@ uv run scripts/setup.py profile --answers <answers_file> --write --apply
 | 失敗情境 | 處理方式 |
 |---|---|
 | `setup.py` 回「答案有問題」 | 照欄位提示修正暫存 JSON 後重跑預覽，禁止手改規則檔 |
-| `autoscan scan` 失敗或讀不到統計 | 照實回報錯誤，改加 `--no-history` 重跑一次；還是失敗就退回下面各行的預設建議，照常預覽 |
+| `autoscan scan` 失敗或讀不到統計 | 停止後續統計報告，避免讀到上次的資料。若原本有掃對話，改用 `--no-history` 重試一次。仍失敗就說明缺口並用預設值預覽 |
 | 偵測不到 `uv` | 改用 `%LOCALAPPDATA%\Programs\uv\uv.exe` 或先安裝 `uv` |
 | 某 agent 規則「沒有覆蓋」 | 保留使用者手改檔，提示於 repo 根目錄重跑 `install.ps1` |
 

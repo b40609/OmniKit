@@ -1,6 +1,6 @@
 ---
 name: omnikit-verify
-description: 防假完工真機驗收：在宣告完成前抓出假綠燈（.skip、吞錯）、斷頭引用，並用無 Mock 真實執行與真瀏覽器（桌機＋手機寬度、0 console/network 錯誤）走完使用者旅程。使用者說「驗收」「真機測試」「防假完工」「檢查有沒有壞」或打 /ok 驗收 時使用；純討論或未實作不觸發。Verifies real end-to-end user journeys and blocks fake-green completion.
+description: 防假完工真機驗收：在宣告完成前抓出假綠燈（.skip、吞錯）、斷頭引用，並用無 Mock 真實執行與真瀏覽器（桌機＋手機寬度、0 console/network 錯誤）走完使用者旅程。使用者說「驗收」「真機測試」「防假完工」「檢查有沒有壞」或打 /ok 驗收 時使用；純討論不觸發，單獨驗收不修改專案。Verifies real end-to-end user journeys and blocks fake-green completion.
 ---
 
 # 防假完工真機驗收（omnikit-verify）
@@ -8,6 +8,8 @@ description: 防假完工真機驗收：在宣告完成前抓出假綠燈（.ski
 為什麼要有這步：AI 寫完程式最常犯的錯是「只跑離線假資料單測全綠就說做好了，使用者一打開畫面或一跑安裝就壞」。
 
 下面的腳本路徑在 `~/.omnikit/current/engine/scripts`（開發環境可用 repo 的 `engine/scripts`）；`uv` 不在 PATH 時用 `%LOCALAPPDATA%\Programs\uv\uv.exe`。
+
+使用者只要求驗收時，唯讀檢查並回報結果，不改程式或測試。執行專案指令用 `fs_guard run`，有寫入風險的流程在隔離副本執行。出現未允許的變動立即停止並回報。
 
 ## 驗收四步（依序執行，不能跳步）
 
@@ -18,7 +20,7 @@ uv run ~/.omnikit/current/engine/scripts/wiring_audit.py --project "<目前專�
 ```
 - `--selftest` 單獨執行掃描器自測。和專案稽核參數併用時會回傳 2。
 - 用 `--project <路徑> --json` 核對 `scanned_files` 與 `scanned_by_extension`。衝突檢查掃工作樹中的 JS／TS（含模組與 JSX／TSX）、Python、PowerShell、Shell、Vue、Svelte、HTML、CSS、JSON 與 YAML。零檔、讀取失敗、缺目標或查到異常回傳 1。警告另列於 `warnings`。連結只列警告。`build`、`dist`、`target` 與 `.pytest_cache` 只掃 Git 已追蹤的檔案。
-- Git 模式檢查差異新增行及未追蹤的測試檔和 GitHub workflow，辨識無條件 skip、獨佔測試及 CI 吞錯。非 Git 目錄仍能查衝突與根目錄 package.json 直接引用的腳本。`--staged` 只縮限 Git 差異；要強制檢查 Python 考卷斷言，加 `--check-tests`。發現異常時，修好程式碼與測試。
+- Git 模式檢查差異新增行及未追蹤的測試檔和 GitHub workflow，辨識無條件 skip、獨佔測試及 CI 吞錯。非 Git 目錄仍能查衝突與根目錄 package.json 直接引用的腳本。`--staged` 只縮限 Git 差異；要強制檢查 Python 考卷斷言，加 `--check-tests`。發現異常時附重現方式與證據。任務包含修復時才動手，修後重新驗證，不放寬測試。
 - 印出「淨刪 N 個測試定義或斷言」警告（不影響結束碼）時，逐檔確認是不是重構誤刪；確定是正當退役，就在 commit 訊息寫 `tests-removed: <理由>`（還沒 commit 時設環境變數 `OMNIKIT_TESTS_REMOVED=<理由>`）。
 
 ### 2. 真實無 Mock 啟動（Walking Skeleton）
