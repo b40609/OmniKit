@@ -25,6 +25,9 @@ policy_version: 1
 # 選配類別（opt_in: true，2026-11-26 定案）：多數訂閱方案沒有 Fable 5.2，所以 claude-fable 不再自動算進原生子代理。
 #   個人層 dispatch.md 寫 opt_in_classes: [claude-fable]，或在某個實例的 classes 列出它，才會出現；
 #   沒宣告的人，含 Fable 的選項自動跳過，改走標了 fallback_for: claude-fable 的 Opus 備援（不會出現派不出去的級別）。
+probe_classes:
+  # 2026-12-12 T3 目錄。先用 high 探測，與 6.2 的歷史紀錄分開。persistent 是需點名的長任務模式，不進固定檔位升級鏈。
+  codex-astra63:       {model: gpt-6.3-astra, driver: codex, default_thinking: high, max_thinking: ultra, options: {serviceTier: default}, manual_modes: [persistent]}
 model_classes:
   claude-fable:        {model: claude-fable-5-2,            driver: claudeAgent, default_thinking: high,   max_thinking: max,  opt_in: true}
   claude-opus:         {model: claude-opus-5-5,             driver: claudeAgent, default_thinking: medium, max_thinking: max}
@@ -35,10 +38,10 @@ model_classes:
   gemini-orchestrator: {model: gemini-pro-orchestrator-neon, driver: antigravity, default_thinking: xhigh, max_thinking: xhigh}
   antigravity-opus:    {model: claude-opus-5-5,             driver: antigravity, default_thinking: high,   max_thinking: high}
 # GPT（Codex）類別（2026-11-30 Q5 選 1；依 2026-11-29 實測 40/40 格與 T3 實查）：driver codex，思考參數叫 reasoningEffort。
-#   T3 的 serviceTier 預設是 priority（會加倍耗額），Astra 與 Terra 的 reasoningEffort 預設是 low，所以派 GPT 一律顯式帶
+#   T3 預設依實例與型號而異（2026-12-12 兩個 6.3 Astra 均列 low、default），所以派 GPT 一律顯式帶
 #   reasoningEffort 與 options 的 serviceTier: default（show、brief 都會印；check 會擋少了 serviceTier: default 的 codex 類別）。
 #   實際傳參以 orchestrator_capabilities 查到「該實例」支援的選項為準（2026-12-01 Astra 實測）：有 serviceTier 選項的實例
-#   （例如 Kai 的 codex）必帶 serviceTier: default；沒有這個選項的實例（例如 Anne）就省略不傳，只帶 reasoningEffort。
+#   必帶 serviceTier: default；沒有這個選項的實例就省略不傳，只帶 reasoningEffort。
 #   類別裡的 options 照樣保留（check 與測試靠它守住「有選項就一定帶 default」），省略只發生在派送那一步。
 #   max、ultra 不當任何路由預設（check 會擋），只在使用者明確指定時用；ultra 會自動拆子代理，耗額與耗時未實測。
 #   舊代（gpt-6.1-sol、gpt-6-astra、gpt-6-sol、gpt-5.6-*）不進類別。GPT 先當可選備援與審查者，不搶現有第一順位（見 trials.gpt-shadow）。
@@ -93,6 +96,8 @@ tasks:
 #   GPT 審查選項掛 usage_gate（本週用量 >= 80% 自動跳過，同 Fable）。沒有 GPT 實例的人，GPT 選項全部跳過，行為跟以前一樣。
 # second_opinion 選項可寫 author_families（只審這些家族的產出），例如 Neon 只當審 Claude 的備援。
 levels:
+  # 共享目錄保留有訂閱者的 Claude 類別。停用實例不派，即使目錄仍列出模型。
+  # 無 Claude 的 profile 以 classes: [] 及 exclude_models 排除 Fable、Opus、Sonnet，勿自動借用第三方桶。
   medium:
     name: 中
     route:

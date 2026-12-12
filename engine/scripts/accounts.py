@@ -388,7 +388,7 @@ def infer_t3_instance_classes(iid, driver, pol=None, *, home=None, environ=None,
     for cname, cfg in mc.items():
         if not isinstance(cfg, dict) or cfg.get("driver") != driver:
             continue
-        if cfg.get("opt_in") and cname not in opt_set:
+        if dispatch.probe_only(pol, driver, cfg.get("model")) or (cfg.get("opt_in") and cname not in opt_set):
             continue
         m = cfg.get("model")
         if isinstance(m, str) and norm(m) in vis_norm:
@@ -1140,6 +1140,9 @@ def probe_plan(catalog, rows, mine, rates, only=None, roles=None, pol=None, *,
         steps, skipped, reprobe_cands = [], [], []
         for m in models:
             mid = m["id"]
+            if pol and dispatch.probe_only(pol, drv, mid):
+                skipped.append({"model": mid, "why": "僅限 roster 流程，以 brief --probe 指定實例與類別"})
+                continue
             st, why = model_status(mid, avail, mine, rates, drv_roles, driver=drv)
             if st == "filtered":
                 skipped.append({"model": mid, "why": why})

@@ -1122,6 +1122,8 @@ def _extract_candidates(
     for cname, cfg in classes.items():
         if not isinstance(cfg, dict):
             continue
+        if dispatch.probe_only(pol, cfg.get("driver"), cfg.get("model")):
+            continue
         if cfg.get("opt_in") and cname not in opt_in_declared and cname not in declared_classes:
             continue
         drv = str(cfg.get("driver") or "")
@@ -1158,7 +1160,7 @@ def _extract_candidates(
     # 納入環境發現但尚未登記在 model_classes 的新模型（auto:<slug>）
     for drv, mdict in inv_models_by_drv.items():
         for mid, sup in mdict.items():
-            if (drv, mid) in seen_models:
+            if (drv, mid) in seen_models or dispatch.probe_only(pol, drv, mid):
                 continue
             st, _ = accounts.model_status(mid, None, mine, rates, driver=drv)
             if st == "filtered":

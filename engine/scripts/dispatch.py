@@ -815,7 +815,15 @@ def check(pol, mine=None, *, t3=None):
     missing_duties = sorted(set(pol.get("tasks") or {}) - set(TASK_DUTY_MAP))
     if missing_duties:
         errors.append(f"tasks 缺少 28 格職務映射（TASK_DUTY_MAP）：{'、'.join(missing_duties)}")
+    probes = pol.get("probe_classes") or {}
+    if not isinstance(probes, dict) or not all(isinstance(v, dict) for v in probes.values()):
+        errors.append("probe_classes 要是模型類別對照表")
+        probes = {}
     for name, c in classes.items():
+        if name in probes or probe_only(pol, c.get("driver"), c.get("model")):
+            errors.append(f"{name} 只開放探測，不得同時列入 model_classes")
+    all_classes = classes | probes
+    for name, c in all_classes.items():
         for k in ("model", "driver", "default_thinking", "max_thinking"):
             if k not in c:
                 errors.append(f"model_classes.{name} 少了 {k}")
@@ -841,6 +849,9 @@ def check(pol, mine=None, *, t3=None):
             where = f"levels.{level} 第 {i + 1} 個選項"
             c = classes.get(o.get("class"))
             if c is None:
+                if o.get("class") in probes:
+                    errors.append(f"{where}：{o['class']} 只開放探測")
+                    continue
                 errors.append(f"{where}：模型類別不存在：{o.get('class')}")
                 continue
             th = o.get("thinking")
@@ -975,13 +986,21 @@ def check(pol, mine=None, *, t3=None):
                 or accounts.access_end(raw_sp) is None
             ):
                 errors.append(f"個人層 {where_prefix}.{inst_id}.access_ends 要是含時區的 ISO 8601 時刻：{raw_sp.get('access_ends')!r}")
+            allowed_probes = raw_sp.get("probe_classes", [])
+            if not isinstance(allowed_probes, list) or any(
+                not isinstance(k, str) or k not in all_classes or all_classes[k].get("driver") != eff_drv
+                for k in allowed_probes
+            ):
+                errors.append(f"個人層 {where_prefix}.{inst_id}.probe_classes 需列出同供應商的有效類別")
             if "classes" in raw_sp and raw_sp.get("classes") is not None:
                 c_val = raw_sp.get("classes")
                 if not isinstance(c_val, list):
                     errors.append(f"個人層 {where_prefix}.{inst_id}.classes 要是模型類別清單：{c_val!r}")
                 else:
                     for cls in c_val:
-                        if not is_valid_model_class(pol, cls):
+                        if isinstance(cls, str) and cls in probes:
+                            errors.append(f"個人層 {where_prefix}.{inst_id}：{cls} 只能登記在 probe_classes")
+                        elif not is_valid_model_class(pol, cls):
                             errors.append(f"個人層 {where_prefix}.{inst_id}：模型類別不存在：{cls}")
                         elif eff_drv and cls in classes and classes[cls].get("driver") != eff_drv:
                             errors.append(f"個人層 {where_prefix}.{inst_id}：{cls} 要用 {classes[cls]['driver']} 的實例，這個是 {eff_drv}")
@@ -1349,12 +1368,27 @@ def forbidden_thinking(pol, cls_name, mine=None, *, driver=None):
     return out
 
 
+def probe_only(pol, driver, model):
+    """舊計畫或 auto: 別名也不能把探測中的模型升格。"""
+    import accounts
+    probes = (pol or {}).get("probe_classes") or {}
+    return isinstance(probes, dict) and any(
+        isinstance(c, dict) and c.get("driver") == driver
+        and accounts.norm(c.get("model")) == accounts.norm(model)
+        for c in probes.values()
+    )
+
+
 def instances_for(pol, mine, cls, agent="claude"):
     """這個模型類別可以用的實例，依序。目前的 agent 跟類別同一個供應商時，原生子代理（native）排第一；
     選配類別沒宣告的不算原生子代理（避免派給方案裡沒有的模型）。
     Q20 單帳號零設定：尚未宣告該供應商外部自動派實例之 Codex／Antigravity 單帳號使用者亦自動走同供應商 native。"""
     found = []
+    if cls in (pol.get("probe_classes") or {}):
+        return []
     cls_spec = pol["model_classes"][cls]
+    if probe_only(pol, cls_spec.get("driver"), cls_spec.get("model")):
+        return []
     ag_drv = AGENT_DRIVER.get(agent)
     if cls_spec.get("driver") == ag_drv and _native_opt_in_allowed(pol, mine, cls, ag_drv):
         if cls.startswith(("claude-",)) or (ag_drv == "claudeAgent" and class_family(cls_spec) == "claude"):
@@ -1957,6 +1991,8 @@ def _clamp_thinking_for_class(cls_spec, thinking):
 def make_record(pol, args, version, profile, project, now=None, *, mine=None):
     """命令列參數 → 一筆 Schema v2 紀錄；不合政策或違反源頭防呆的直接失敗（SystemExit），不寫半筆。"""
     tasks, classes = pol["tasks"], pol["model_classes"]
+    if getattr(args, "origin", None) in ("probe", "eval"):
+        classes = classes | (pol.get("probe_classes") or {})
     lacking = [flag for flag, key in (("--task", "task"), ("--class", "cls"), ("--thinking", "thinking"))
                if not getattr(args, key, None)]
     if lacking:  # 命令列那層已改成選填（--from-brief 可以補），這裡守住不寫半筆
@@ -4668,6 +4704,8 @@ def write_pending(state, b, now=None):
     doc = {"brief_id": brief_id, "ts": now.isoformat(timespec="seconds"), "task": b["task"], "level": b["level"],
            "target": route_target, "class": picked["class"], "model": picked["model"], "thinking": picked["thinking"],
            "channel": picked["channel"], "instance": picked["instance"]}
+    if b.get("origin") == "probe":
+        doc["origin"] = "probe"
     if role:
         doc["role"] = role
     if picked.get("effort_trial"):
@@ -4759,6 +4797,8 @@ def apply_pending(args, pending, pol=None, now=None, *, mine=None):
         if has_brief_trial and not has_bk_trial:
             merged["trial"] = pending["brief_trial"]
         pending = merged
+    if pending.get("origin") == "probe":
+        args.origin = "probe"
     pending_cls = pending.get("class")
     driver_changed = False
     classes = (pol or {}).get("model_classes") or {}
@@ -4876,6 +4916,8 @@ def main(argv=None):
     p.add_argument("--burn", action="append", default=[], metavar="實例",
                    help="使用者明說要燒的實例（可重複）：當成快到期，第二意見照 second_opinion_burn 改判")
     p = sub.add_parser("brief", help="單步選路：只印這個任務類型該用的主路由、最多 1 個備援與 log 樣板（<= 1,500 bytes）")
+    p.add_argument("--probe", nargs=2, metavar=("實例", "類別"), help="僅探測已登記的模型，須附 --catalog")
+    p.add_argument("--catalog", help="T3 orchestrator_capabilities 的 JSON 檔")
     p.add_argument("--task", required=True, help="任務類型（共用層 tasks 的 key）")
     p.add_argument("--agent", choices=list(AGENT_DRIVER), default="claude")
     p.add_argument("--author-class", help="被審物的作者類別或家族名（claude、gemini、codex／gpt）：加印對應的跨家審查選項（審查者一律跟作者不同家）")
@@ -4892,6 +4934,9 @@ def main(argv=None):
     p.add_argument("--override-floor", action="store_true",
                    help="高風險職務未達能力下限時，經使用者明確拍板覆寫放行")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("roster", help="比對 T3 目錄、個人登記、探測與路由")
+    p.add_argument("--catalog", required=True, help="T3 orchestrator_capabilities 的 JSON 檔")
+    p.add_argument("--check", action="store_true", help="登記失效或目錄不完整時回傳 1")
     sub.add_parser("check")
     p = p_log = sub.add_parser("log")
     # --task、--class、--thinking 沒有 --from-brief 時必填；改在載入 pending 之後檢查（見下面 log 分支）
@@ -5064,6 +5109,11 @@ def main(argv=None):
     mine = effective_personal(folder, state=state, data=data, pol=eff_pol, base_mine=raw_personal)
     for w_err in (mine or {}).get("_override_errors") or ():
         print(f"提醒：{w_err}（已 fail-closed 略過壞覆寫檔）", file=sys.stderr)
+    if args.cmd == "roster" or (args.cmd == "brief" and (args.probe or args.catalog)):
+        import model_roster
+        if personal_parse_errs or (mine or {}).get("_override_errors"):
+            ap.error("個人設定有誤，請先執行 check")
+        return model_roster.run(args, eff_pol, mine or {}, data, state)
     if args.cmd == "brief":
         live = live_view(eff_pol, mine, data, state, args.agent, args.burn)
         project = args.project or project_name()

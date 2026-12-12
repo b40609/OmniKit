@@ -5,7 +5,7 @@
 # 2. tier 依序號比較，數字越小越強（T1 < T2 < T3 < T4；<= T2 表示 {T1, T2}，<= T3 表示 {T1, T2, T3}）。
 # 3. 每一筆條目必填 source、license、checked；非開放白名單來源只允許 kind: citation 且不得攜帶分數或 tiers。
 schema_version: 1
-checked: "2026-12-06"
+checked: "2026-12-12"
 stale_days: 90
 tier_order: [T1, T2, T3, T4]
 allowed_licenses:
@@ -25,6 +25,7 @@ aliases:
   gemini-orchestrator: gemini-pro-orchestrator-neon
   antigravity-opus: claude-opus-5-5
   codex-astra: gpt-6.2-astra
+  codex-astra63: gpt-6.3-astra
   codex-sol: gpt-6.2-sol
   codex-terra: gpt-6.1-terra
   codex-luna: gpt-6-luna
@@ -95,6 +96,14 @@ models:
     source: models.dev
     license: MIT
     checked: "2026-12-06"
+  gpt-6.3-astra:
+    family: codex
+    tiers: {coding: null, reasoning: null, review: null}
+    at: high
+    source: omnikit-baseline
+    license: MIT
+    checked: "2026-12-12"
+    note: T3 目錄與 high 連通性探測。能力、訂閱耗額待測，不沿用 6.2 分級。
   gpt-6.2-astra:
     family: codex
     tiers: {coding: T1, reasoning: T1, review: T1}

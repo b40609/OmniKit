@@ -62,6 +62,8 @@ uv run scripts/run.py log --task <類型> --class <類別> --thinking <程度> -
 
 ## 統計、用量與帳號池
 
+模型上線、下線或帳號增減，讀 `references/accounts.md` 的「模型與帳號異動」。由代理執行 `uv run scripts/run.py roster --catalog <檔> --check`，不把廣告清單直接變成自動派工權限。
+
 ```
 uv run scripts/run.py stats [--mode both|raw|clean] [--json]
 uv run scripts/run.py backfill-audit [--limit 30] [--json]

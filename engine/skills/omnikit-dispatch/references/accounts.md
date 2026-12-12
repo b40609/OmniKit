@@ -41,7 +41,7 @@ uv run scripts/run.py show
   - `failover [--purpose cross_review_claude|cross_review_gemini]`：依 `on_exhausted` 與即時狀態印出接手順序（跨家審查時自動跳過換回與作者同一家的步驟）。
   - `select-claude [--persist]`：依策略（預設 `weekly-first`＋5 分鐘冷卻＋5 個百分點防震盪）在工作包邊界挑 Claude 實例。
   - `record-error`／`record-ok`／`pause`／`unpause`／`clear`／`alerts`：記錯誤或成功、手動暫停、清除狀態、檢視或發送通知（`validation_required`、`auth_expired`、`tos_banned` 也會由 `session_nudge.py` 在主線第一回合顯示一行提醒）。
-- 新帳號或新模型要探測時：用 T3 MCP 的 `orchestrator_capabilities`（`search` 帶實例 id）存成 JSON，跑 `uv run engine/scripts/accounts.py probe-plan --catalog <檔>` 照印出的步驟做（一個實例一條對話、輪流換模型、最後 settle），結果寫成 JSON 交給 `accounts.py probe-record --file <檔>`。
+- 帳號或模型異動一律走下節。舊 `probe-plan` 仍可盤點既有模型，會略過政策的 `probe_classes`，不要照整批清單逐一試跑。
 - `accounts.py scan` 看每個實例的完整原因；`accounts.py check` 檢查規約表欄位與是否超過 90 天沒重查。
 - 分工編譯、簽核、動態升級鏈與每週差異（Routing v4，`engine/scripts/routing_compiler.py`）：
   - `import-v3`／`bootstrap`：既有使用者原樣轉存現行路由與各級審查清單至 `~/.omnikit/dispatch/compiled-plan.json`（升版當天零變化）；全新無設定使用者用 `bootstrap`。
@@ -49,6 +49,18 @@ uv run scripts/run.py show
   - `escalate --task <類型> --class <類別> --thinking <檔位>`：依職務動態產生單調升級鏈（同模型升一檔不碰 `max`/`ultra` → 同職務候選下一名 → 換家一次 → `stop`），適用含自動發現新模型（`auto:<slug>`）。
   - `digest [--days 7]`（或 `run.py diff`）：每週差異提醒（未驗證新模型、待簽核提案、舊試用檔相容判定、實地良率觸頂提醒、近 7 天撞額度與 `thinking_preference` 體檢、規約表時效與 `papercut` 回歸）。
   - `recommend [--no-fetch] [--agy-cli] [--dry-run]`（或 `run.py recommend`，Q27 按需榜單與新模型建議閉環）：每週自動抓榜單預設關閉（`refresh-benchmarks --scheduled` 未顯式設 `weekly_benchmark_refresh: true` 時零連網跳過）。當開場提示出現路由表不認得的新模型、或使用者主動下指令時，按需抓取 AIHOT 公開 Markdown 榜單（本機快取於 `~/.omnikit/dispatch/benchmarks.json`，嚴禁提交進公開倉）並結合環境清單（T3 快取、Claude `*-cc.json`、Codex `models_cache.json`、選配 `--agy-cli` 的 `agy models`）產出 diff 建議至 `pending-plan.json`；尚無評分（或樣本不足）的新模型明寫「尚無評分，先不改路由」，所有建議均須使用者點頭執行 `apply` 才會套用。
+
+## 模型與帳號異動
+
+口語入口「更新模型名冊，先盤點」預設不發請求做推論。「評估某模型上線」在已有授權時才多做一個小探測。使用者不用終端機。下列指令由代理在 repo 根目錄代跑，`run.py` 代表 `engine/skills/omnikit-dispatch/scripts/run.py`。
+
+1. **取證**。從本回合 T3 `orchestrator_capabilities` 取得完整目錄。只把 `providers[]` 的 `providerInstanceId, driverKind, canRunChildTask, omittedModels, models[].id, models[].options[].{id,values}` 投影到本機暫存 JSON。不得收集憑證、完整設定、對話或上傳個人清單。截斷先補齊，勿把搜尋子集當全量。
+2. **比對**。執行 `uv run run.py roster --catalog <目錄> --check`。0 表示登記無衝突，1 表示欠缺實例、類別、必要選項或清單不完整，2 表示格式或參數錯誤。讀取每個實例的 `status`、`advertised_only`、`unsupported_options`、`affected` 與各模型的分級和實測檔。新增、手動帳號及僅廣告的模型要列出供選擇，不自動加入。停用、消失或換 driver 先停派，核對完整目錄後才縮減該帳號登記。保留歷史紀錄，不探測停用帳號，不把暫時限流當下線。需要排除跨桶同型號時同查 `include_models` 與 `exclude_models`。
+3. **隔離上線**。在分支為新型號建立政策層 `probe_classes` 及 `model-priors.yaml` 別名，三軸未知填 null。只在已授權、本人、自動實例的 `probe_classes` 列候選，手動、備援、未登記或還沒授權的帳號停在盤點。禁止代填 `tos_ack`。跑 `uv run run.py check` 與第 2 步。若清單不完整或該目標失效，停止探測。
+4. **驗證**。先看 `usage --all`，遇冷卻、停權或短窗吃緊先延後。跑 `uv run run.py brief --task readonly --probe <實例> <類別> --catalog <目錄> --track`。只照 JSON 的 primary 由 T3 `delegate_task` 指定 providerInstanceId、driverKind、model、options，送 prompt，限制一回合、60 秒、禁工具與再派工。只測明列的 high，Codex 有 serviceTier 才顯式選 default。不得猜測缺失選項或測高耗額模式。實際模型、回傳選項及規則版本逐一核對，缺證據列未確認。高檔通過與已拒絕的同一目標不重打。
+5. **記帳**。將結果寫入本機 UTF-8 JSON 陣列，每筆有 `instance, model, ok, level, rules_version`，有量測再加 `seconds`。失敗附去識別的 `error_kind`，額度和服務錯誤分開。跑 `uv run engine/scripts/accounts.py probe-record --file <結果>` 與 `uv run run.py log --from-brief <id> --origin probe --verdict pass`（失敗改 fail 並加適當 `--infra`）。重跑第 2 步確認矩陣。探測只證實連通，不列為實務良率。
+6. **分級與預演**。依授權可用且有日期、同檔的 coding、reasoning、review 證據，沿用編譯器同源百分位 85／60／30 分界，多來源取保守值。缺資料保留 null。先以隔離、同題、固定驗收的非生產樣本評估，另記 `origin=eval`。對每個受影響任務預演 `brief --task <類型> --work <原工作包> --json`，再帶 `--author-class <作者>` 檢查跨家和高風險下限。不要加 `--track`。缺獨立審查者就標阻斷，不能自審。
+7. **落盤與回退**。對照前後差異，保留被排除的原因。只有分級、授權與風險下限已滿足且使用者選定試行範圍，才在分支移除探測限制並限定試行類別。正式替換走上節的計畫簽核，勿以探測結果覆蓋既有計畫。跑 check、roster、修改腳本 selftest、validate、build --check、wiring_audit、pytest、ruff，另驗停用、未知與耗盡案例。失敗還原原登記、恢復隔離，已套用計畫走 rollback。交付去識別摘要，分列已驗與待驗。
 
 ## 本週 Claude／Codex 用量與多帳號額度視圖
 
