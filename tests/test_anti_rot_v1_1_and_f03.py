@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -352,6 +352,8 @@ def test_tax05_settle_guard_and_settled_on_failure_triage(tmp_path: Path) -> Non
     th_f = tmp_path / "th.json"
     sc_f = tmp_path / "sc.json"
     th_f.write_text(json.dumps({"threadId": "t-main-02", "status": "completed"}), encoding="utf-8")
+    # CLI 使用系統時間，與上方固定時鐘的單元測試分開。
+    future_sched = {**future_sched, "nextRunAt": (datetime.now(UTC) + timedelta(days=1)).isoformat()}
     sc_f.write_text(json.dumps([future_sched]), encoding="utf-8")
     r_deny = subprocess.run(
         [sys.executable, str(SCRIPTS / "thread_triage.py"), "settle-guard", "--thread-json", str(th_f), "--schedules-json", str(sc_f)],
