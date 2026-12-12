@@ -176,9 +176,9 @@ _GENERIC_CONTAINER_NAMES = frozenset({
     "scratch", "harness", "current", "omnikit-tmp", "userdata", "providers", "brain",
 })
 _CODE_OR_REPORT_EXTS = frozenset({
-    ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte",
+    ".py", ".pyi", ".js", ".mjs", ".cjs", ".ts", ".mts", ".cts", ".tsx", ".jsx", ".vue", ".svelte",
     ".go", ".rs", ".java", ".cs", ".rb", ".php", ".html", ".css", ".scss", ".ps1",
-    ".sh", ".yaml", ".yml", ".toml", ".json", ".sql", ".md", ".mdx",
+    ".psm1", ".sh", ".bash", ".yaml", ".yml", ".toml", ".json", ".sql", ".md", ".mdx",
 })
 
 

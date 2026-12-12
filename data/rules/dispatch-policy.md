@@ -79,7 +79,7 @@ tasks:
 # - 重要統整、設計決策與核心／高風險改動（synthesis、major-change、design-decision、accounting、risk、orders）：
 #   前置 Neon xhigh，定案首選 Claude Fable 5.2 effort high 或 Gemini 4 Carbon thought_level high（依主線供應商互補）；
 #   沒有 Fable（選配沒宣告）或額度受限時由 Opus 5.5 high 接手。
-# - 高風險獨立驗收（verify）與難題（higher）：Claude Opus effort xhigh（失敗或遇高風險架構／重要統整，有 Fable 才升 Fable 5.2 high；不預設 max）。
+# - 高風險獨立驗收（verify）與難題（higher）：Claude Opus effort xhigh（失敗或遇高風險架構／重要統整，有 Fable 才升 Fable 5.2 high；不預設 max）；verify 在無 Claude 時由 Gemini 4 Carbon high 接手備援，Codex Sol xhigh 為 GPT 可選備援。
 # - 重大架構兩階段盲審（architecture）：Claude Fable 5.2 effort high（死結才升 xhigh）與 Gemini 4 Carbon high 對決；沒有 Fable 用 Opus 5.5 xhigh；
 #   強制隔離跨對話記憶注入。
 # - 雙向對等跨家審查（審查者不比作者弱）：Claude 產出 → Gemini 4 Carbon high 審；Gemini（Carbon／Neon）重要產出 → Claude Fable 5.2 high 審
@@ -183,6 +183,7 @@ levels:
     name: 獨立驗收
     route:
       - {class: claude-opus, thinking: xhigh, role: 高風險主驗收（維持 Opus 5.5 xhigh；失敗或審 Gemini Carbon／Neon 重要產出時，有 Fable 才升 Fable 5.2 high）}
+      - {class: gemini-carbon, thinking: high, role: Gemini 備援主驗收（無 Claude 或 Claude 額度見底時用 Carbon high 獨立驗收，省 Codex 額度供跨家審查；只訂 Gemini 的人用它）}
       - {class: codex-sol, thinking: xhigh, trial: gpt-shadow, role: GPT 可選備援（影子試行）：獨立驗收用 GPT-6.2-Sol xhigh；只訂 GPT 的人用它}
     second_opinion:
       - {class: gemini-carbon, thinking: high, role: 跨家唯讀第二意見（作者是 Claude 時用 Carbon high）}

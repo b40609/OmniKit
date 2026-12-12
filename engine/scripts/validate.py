@@ -804,7 +804,8 @@ SKILL_ALLOWED_FIELDS = frozenset({
     "argument-hint",
 })
 SKILL_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
-SKILL_SCAN_SUFFIXES = (".md", ".py", ".ps1", ".sh")
+SKILL_SCAN_SUFFIXES = (".md", ".py", ".ps1", ".psm1", ".sh", ".bash",
+                      ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
 _SKILL_STOPWORDS = frozenset({
     "the", "a", "an", "and", "or", "of", "to", "for", "in", "on", "with", "use",
     "uses", "using", "used", "when", "this", "that", "is", "are", "be", "by",
@@ -1162,7 +1163,7 @@ def check_skills(
 
     回傳 (hard_errors, soft_warnings)。硬規則（進 check_governance 阻斷 CI）：
     - SKL-001：frontmatter YAML 合法且為對應表、欄位在白名單內、無 UTF-8 BOM；
-      技能目錄下 .md／.py／.ps1／.sh 不得有 Unicode Tag 或 BiDi 覆寫字元。
+      SKILL_SCAN_SUFFIXES 涵蓋的技能文字和腳本不得有 Unicode Tag 或 BiDi 覆寫字元。
     - SKL-002：name 等於資料夾名、<= 64 字元、符合 ^[a-z0-9]+(-[a-z0-9]+)*$。
     - SKL-003：description 非空且 <= 1,024 字元；SKILL.md <= 500 行。
     - SKL-004：.md 引用的本地相對連結與 scripts/、references/、contracts/ 檔案真實存在、非空、不穿出 skills 根目錄；
