@@ -151,7 +151,8 @@ def _snapshot_lines(project: Path, rel: str, oid: str, local: bool = False) -> l
     if local:
         path = project / rel
         if not stat.S_ISREG(path.lstat().st_mode):
-            return []
+            # 連結或非一般檔案不能靜默當成空檔，否則新增的行會被漏掃。
+            raise ValueError("工作樹路徑不是一般檔案（可能是連結），無法比對內容")
         data = path.read_bytes()
     elif not oid.strip("0"):
         return []
@@ -163,21 +164,91 @@ def _snapshot_lines(project: Path, rel: str, oid: str, local: bool = False) -> l
         return stream.read().splitlines()
 
 
+_GIT_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _git_quoted_end(text: str) -> int:
+    """回傳以 `"` 開頭的 Git 引號路徑結尾引號的位置。"""
+    i = 1
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == '"':
+            return i
+        else:
+            i += 1
+    raise ValueError(f"Git 路徑引號未結束：{text}")
+
+
+def _git_unquote(text: str) -> str:
+    """解開 Git C 風格引號路徑。八進位逸出是 UTF-8 位元組；core.quotepath=off 時未逸出的中文直接編回 UTF-8。"""
+    if not text.startswith('"'):
+        return text
+    if _git_quoted_end(text) != len(text) - 1:
+        raise ValueError(f"無法解析 Git 路徑：{text}")
+    out = bytearray()
+    i, end = 1, len(text) - 1
+    while i < end:
+        ch = text[i]
+        if ch != "\\":
+            out += ch.encode("utf-8")
+            i += 1
+        elif text[i + 1] in _GIT_C_ESCAPES:
+            out.append(_GIT_C_ESCAPES[text[i + 1]])
+            i += 2
+        elif re.fullmatch(r"[0-3][0-7]{2}", text[i + 1:i + 4]):
+            out.append(int(text[i + 1:i + 4], 8))
+            i += 4
+        else:
+            raise ValueError(f"無法解析 Git 路徑逸出：{text}")
+    return out.decode("utf-8")
+
+
+def _binary_new_path(block: str, files: str) -> str | None:
+    """從 `Binary files <a> and <b> differ` 取出新版路徑；刪除檔回 None。
+    路徑本身可能含 ` and b/`，不能用正規表示式在第一個分隔處切開。"""
+    for key in ("rename to ", "copy to "):
+        moved = re.search(rf"(?m)^{key}(.+)$", block)
+        if moved:
+            return _git_unquote(moved[1])
+    if files.endswith(" and /dev/null"):
+        return None
+    if files.startswith("/dev/null and "):
+        new = files[len("/dev/null and "):]
+    elif files.startswith('"'):
+        cut = _git_quoted_end(files) + 1
+        if files[cut:cut + 5] != " and ":
+            raise ValueError(f"無法解析 Git 二進位差異路徑：{files}")
+        new = files[cut + 5:]
+    else:
+        # 沒有改名時兩側是同一路徑，`a/P and b/P` 的切點固定在正中央。
+        half = (len(files) - 5) // 2
+        old, sep, new = files[:half], files[half:half + 5], files[half + 5:]
+        if sep != " and " or not old.startswith("a/") or old[2:] != new[2:]:
+            raise ValueError(f"無法解析 Git 二進位差異路徑：{files}")
+    new = _git_unquote(new)
+    if not new.startswith("b/"):
+        raise ValueError(f"無法解析 Git 二進位差異路徑：{files}")
+    return new[2:]
+
+
 def _binary_text_patch(project: Path, patch: str, worktree: bool, errors: list | None) -> str:
     """Git 將含 NUL 的文字視為二進位。比對兩版內容，只補入新增行。"""
     if "Binary files " not in patch:
         return patch
     extra = []
     for block in re.split(r"(?m)^diff --git ", patch):
-        match = re.search(r'(?m)^Binary files .*? and ("?b/.+) differ$', block)
+        match = re.search(r"(?m)^Binary files (.+) differ$", block)
         ids = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)", block)
         if not match or not ids:
             continue
-        name = match[1]
-        if name.startswith('"'):
-            name = ast.literal_eval(name).encode("latin1").decode("utf-8", "replace")
-        rel = name[2:]
-        if Path(rel).suffix.lower() not in PROJECT_EXTS:
+        try:
+            rel = _binary_new_path(block, match[1])
+        except ValueError as exc:
+            if errors is not None:
+                errors.append({"kind": "scan_error", "file": match[1], "detail": str(exc)})
+            continue
+        if rel is None or Path(rel).suffix.lower() not in PROJECT_EXTS:
             continue
 
         try:
@@ -202,7 +273,8 @@ def collect_diff(project_dir: Path, *, staged_only: bool = False, base_ref: str 
             errors.append({"kind": "git_error", "file": "", "detail": f"無法完成 Git 比對：{operation}"})
 
     def read_patch(args: list[str], *, worktree: bool = False) -> tuple[int, str]:
-        rc, patch = _run_git(project_dir, [args[0], "--full-index", "--relative", *args[1:]])
+        rc, patch = _run_git(project_dir, [args[0], "--full-index", "--relative", "--src-prefix=a/",
+                                           "--dst-prefix=b/", *args[1:]])
         return rc, _binary_text_patch(project_dir, patch, worktree, errors)
 
     if staged_only:
@@ -1985,6 +2057,15 @@ def _has_conflict(path: Path) -> bool:
     return False
 
 
+def _is_link_stat(info: Any) -> bool:
+    """只有符號連結與 Junction 算連結。OneDrive 佔位、重複資料刪除等其他 reparse point 是真實目錄，必須照常掃描。"""
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    return getattr(info, "st_reparse_tag", 0) in (stat.IO_REPARSE_TAG_SYMLINK, stat.IO_REPARSE_TAG_MOUNT_POINT)
+
+
 def _scan_project_files(project: Path, problems: list, warnings: list) -> Counter[str]:
     counts: Counter[str] = Counter()
 
@@ -2010,9 +2091,8 @@ def _scan_project_files(project: Path, problems: list, warnings: list) -> Counte
                 continue
             path = folder / name
             try:
-                info = path.lstat()
-                if (stat.S_ISLNK(info.st_mode)
-                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+                if _is_link_stat(path.lstat()):
+                    # 符號連結與 Junction 可能指向專案外或形成迴圈，不跟進但一定留下警告。
                     dirs.remove(name)
                     warnings.append({"kind": "skipped_link", "file": rel.as_posix(), "detail": "略過連結目錄"})
             except (OSError, RuntimeError) as exc:

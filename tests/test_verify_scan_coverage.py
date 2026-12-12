@@ -328,3 +328,105 @@ def test_dangling_junction(git_project):
     result = audit.audit_user_project(git_project)
     assert result["ok"]
     assert [(w["kind"], w["file"]) for w in result["warnings"]] == [("skipped_link", "linked")]
+
+
+def _git_env(project):
+    return ["git", "-C", str(project), "-c", "user.name=example", "-c", "user.email=example@example.org"]
+
+
+def test_binary_path_containing_and_b(git_project):
+    # 路徑本身含「 and b/」時，不能在第一個分隔處切開。
+    folder = git_project / "x and b"
+    folder.mkdir()
+    path = folder / "y.test.mjs"
+    path.write_bytes("// safe\n".encode("utf-16"))
+    subprocess.run([*_git_env(git_project), "add", "."], check=True)
+    subprocess.run([*_git_env(git_project), "commit", "-qm", "first"], check=True)
+    path.write_bytes(("// safe\n" + "test." + "skip('x');\n").encode("utf-16"))
+    found = audit.scan_fakegreen_diff(git_project)
+    assert [(p["rule"], p["file"]) for p in found] == [("test-skip-js", "x and b/y.test.mjs")]
+
+
+@pytest.mark.parametrize(("files", "expected"), [
+    ("a/x and b/y.mjs and b/x and b/y.mjs", "x and b/y.mjs"),
+    ("/dev/null and b/x and b/y.mjs", "x and b/y.mjs"),
+    ("a/x and b/y.mjs and /dev/null", None),
+    ('"a/\\344\\270\\255\\"q.mjs" and "b/\\344\\270\\255\\"q.mjs"', '中"q.mjs'),
+    ('"a/中\\"q.mjs" and "b/中\\"q.mjs"', '中"q.mjs'),
+    ('/dev/null and "b/中\\tq.mjs"', "中\tq.mjs"),
+])
+def test_binary_new_path_parsing(files, expected):
+    assert audit._binary_new_path("", files) == expected
+
+
+def test_binary_new_path_prefers_rename_target():
+    block = 'a/old.mjs b/中 and b/new.mjs\nrename from old.mjs\nrename to "中 and b/new\\".mjs"\n'
+    assert audit._binary_new_path(block, "a/old.mjs and b/x") == '中 and b/new".mjs'
+
+
+def test_binary_new_path_rejects_ambiguous_names():
+    with pytest.raises(ValueError):
+        audit._binary_new_path("", "a/x and b/y.mjs and b/z.mjs")
+
+
+def test_quoted_chinese_path_with_quotepath_off(git_project):
+    # core.quotepath=off 時中文不逸出，但含引號的路徑仍會加引號；不能因 latin1 編碼失敗而中斷稽核。
+    blob = subprocess.run([*_git_env(git_project), "hash-object", "-w", "--stdin"],
+                          input=("test." + "skip('x');\n").encode("utf-16"), capture_output=True, check=True)
+    name = '中文"q.test.mjs'
+    # Windows 的 core.protectNTFS 預設拒收含引號的路徑；只在建索引時關閉，模擬 Linux／macOS 端提交的檔名。
+    subprocess.run([*_git_env(git_project), "-c", "core.protectNTFS=false", "update-index", "--add", "--cacheinfo",
+                    f"100644,{blob.stdout.decode().strip()},{name}"], check=True)
+    errors = []
+    diff, _ = audit.collect_diff(git_project, staged_only=True, errors=errors)
+    assert errors == []
+    assert f"+++ b/{name}" in diff and "test." + "skip('x');" in diff
+
+
+def test_binary_worktree_link_is_reported_not_empty(git_project):
+    # 工作樹裡不是一般檔案時要報錯，不能靜默當成空檔而漏掃新增行。
+    (git_project / "linked.test.mjs").mkdir()
+    patch = ("diff --git a/linked.test.mjs b/linked.test.mjs\n"
+             f"index {'0' * 40}..{'0' * 40}\n"
+             "Binary files a/linked.test.mjs and b/linked.test.mjs differ\n")
+    errors = []
+    audit._binary_text_patch(git_project, patch, True, errors)
+    assert [(e["kind"], e["file"]) for e in errors] == [("scan_error", "linked.test.mjs")]
+
+
+def test_only_real_links_are_link_reparse_points():
+    import stat
+    from types import SimpleNamespace
+
+    reparse = stat.FILE_ATTRIBUTE_REPARSE_POINT
+    dirmode = stat.S_IFDIR
+    assert audit._is_link_stat(SimpleNamespace(st_mode=stat.S_IFLNK))
+    assert audit._is_link_stat(SimpleNamespace(st_mode=dirmode, st_file_attributes=reparse,
+                                               st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT))
+    assert audit._is_link_stat(SimpleNamespace(st_mode=dirmode, st_file_attributes=reparse,
+                                               st_reparse_tag=stat.IO_REPARSE_TAG_SYMLINK))
+    # OneDrive 雲端檔（IO_REPARSE_TAG_CLOUD_6）與重複資料刪除（IO_REPARSE_TAG_DEDUP）是真實目錄。
+    for tag in (0x9000601A, 0x80000013):
+        assert not audit._is_link_stat(SimpleNamespace(st_mode=dirmode, st_file_attributes=reparse, st_reparse_tag=tag))
+    assert not audit._is_link_stat(SimpleNamespace(st_mode=dirmode, st_file_attributes=0))
+
+
+def test_non_link_reparse_directory_is_scanned(project, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    cloud = project / "cloud"
+    cloud.mkdir()
+    (cloud / "app.js").write_bytes(CONFLICT.encode())
+    real_lstat = Path.lstat
+
+    def fake_lstat(self, *args, **kwargs):
+        if self == cloud:
+            return SimpleNamespace(st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+                                   st_reparse_tag=0x9000601A)
+        return real_lstat(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "lstat", fake_lstat)
+    result = audit.audit_user_project(project)
+    assert result["warnings"] == []
+    assert [(p["kind"], p["file"]) for p in result["problems"]] == [("merge_conflict", "cloud/app.js")]
