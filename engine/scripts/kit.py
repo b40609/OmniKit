@@ -1138,12 +1138,30 @@ def _cockpit():
 
 
 def _home_for_state(state: Path, home: Path | None = None) -> Path | None:
-    """當 state 為非預設之隔離狀態目錄且未顯式指定 home 時，回傳 state.parent 防止穿透讀取宿主 ~/.t3 快取。"""
+    """當 state 為非預設之隔離狀態目錄且未顯式指定 home 時，回傳隔離家目錄防止穿透讀取宿主 ~/.t3 或 T3CODE_HOME 快取。
+    隔離優先：非預設 state 一律不回宿主家目錄（即使 state 是宿主家目錄的直接子目錄如 ~/custom-state 亦退回 state 本身）；
+    真家目錄要看額度請顯式傳 home（CLI：--home）。"""
     if home is not None:
         return home
     if homes.canonical(state) == homes.canonical(statedir.state_dir()):
         return None
-    return state.parent
+    candidate = state.parent
+    if homes.is_real_home(candidate):
+        candidate = state
+    if homes.is_real_home(candidate):
+        candidate = state / ".isolated-home"
+    return candidate
+
+
+def _isolated_home_note(state: Path, home: Path | None = None) -> str:
+    """非預設 state 推得的隔離家目錄底下沒有 T3 額度快取（.t3）時，回一句原因與指引（只影響顯示）；其餘回空字串。
+    WP-G 觀察 6：自訂 --state-dir 且未設 OMNIKIT_STATE_DIR 時額度原本只默默顯示 unknown，現改為講明原因。"""
+    if home is not None:
+        return ""
+    eff = _home_for_state(state)
+    if eff is None or (eff / ".t3").is_dir():
+        return ""
+    return f"非預設狀態目錄，額度只讀 {eff} 底下的 .t3、未讀宿主快取；要看真實額度請加 --home <家目錄>"
 
 
 def _quota_hint(
@@ -1153,6 +1171,7 @@ def _quota_hint(
     model: str = "",
     pool_doc: dict[str, Any] | None = None,
     home: Path | None = None,
+    note: str | None = None,
 ) -> dict[str, Any]:
     """對話所在實例與模型對應額度桶的狀態（只顯示、不推薦）。
     正交原則：依對話模型選對應模型桶（如 Opus → 3p、Gemini → gemini），且只有 quota_exhausted 冷卻才算額度 known_exhausted；
@@ -1164,6 +1183,7 @@ def _quota_hint(
         import account_pool
 
         eff_home = _home_for_state(state, home)
+        iso_note = _isolated_home_note(state, home) if note is None else note
         doc = pool_doc if pool_doc is not None else account_pool.load_dispatch_state(state, home=eff_home)
         is_agy = iid.startswith("antigravity")
         bkt = (account_pool.bucket_of("antigravity", model) if model else "gemini") if is_agy else None
@@ -1190,6 +1210,8 @@ def _quota_hint(
             full_text = f"{q_text}；{block_note}" if q_text else block_note
             return {"quota_state": q_state, "dispatch_allowed": False, "blocked": True,
                     "blocked_code": code, "text": full_text}
+        if q_state == "unknown" and iso_note:
+            q_text = f"{q_text}；{iso_note}" if q_text else iso_note
         return {"quota_state": q_state, "blocked": False, "blocked_code": None, "text": q_text}
     except Exception as exc:  # noqa: BLE001  額度讀不到不能讓戰情台掛掉
         return {"quota_state": "unknown", "text": f"讀不到額度：{type(exc).__name__}"}
@@ -1284,6 +1306,7 @@ def next_view(state: Path, *, refresh: bool = False, top: int = 3, home: Path | 
                + [x for x in queue if x.get("kind") == "harvestable"]
                + running)
     eff_home = _home_for_state(state, home)
+    iso_note = _isolated_home_note(state, home)
     pool_doc = None
     try:
         import account_pool
@@ -1294,7 +1317,8 @@ def next_view(state: Path, *, refresh: bool = False, top: int = 3, home: Path | 
     items = []
     for x in ordered[:max(1, top)]:
         items.append({**x, "quota": _quota_hint(state, x.get("provider_instance_id") or "",
-                                                model=str(x.get("model") or ""), pool_doc=pool_doc, home=eff_home)})
+                                                model=str(x.get("model") or ""), pool_doc=pool_doc, home=eff_home,
+                                                note=iso_note)})
     return {
         "ok": True,
         "schema_version": snap.get("schema_version"),
@@ -1544,6 +1568,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--state-dir", help="覆寫狀態資料夾路徑")
     parser.add_argument("--repo-root", help="覆寫 repo 根目錄路徑")
+    parser.add_argument("--home", help="額度提示讀哪個家目錄的 T3 快取（搭配非預設 --state-dir 時用；預設隔離不讀宿主）")
     sub = parser.add_subparsers(dest="cmd")
 
     p_show = sub.add_parser("show")
@@ -1576,6 +1601,7 @@ def main(argv: list[str] | None = None) -> int:
     p_nx.add_argument("--gc-dry-run", action="store_true", help="列出 GC 預演結案提案（不執行 settle）")
     p_nx.add_argument("--register-mainline", nargs=2, metavar=("PROJECT", "THREAD_ID"), help="登記專案主線到 threads.json")
     p_nx.add_argument("--top", type=int, default=3)
+    p_nx.add_argument("--home", dest="next_home", help="額度提示讀哪個家目錄的 T3 快取（同頂層 --home）")
 
     args = parser.parse_args(argv)
     if args.selftest:
@@ -1661,7 +1687,8 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(ent, ensure_ascii=False) if args.json else
                   f"已登記 {args.register_mainline[0]} 的主線：{ent['thread_id']}（{_col.cockpit_dir(state) / 'threads.json'}）")
             return 0
-        view = next_view(state, refresh=args.refresh, top=args.top)
+        cli_home = getattr(args, "next_home", None) or args.home
+        view = next_view(state, refresh=args.refresh, top=args.top, home=Path(cli_home) if cli_home else None)
         if args.json:
             print(json.dumps(view, ensure_ascii=False, indent=2))
         else:

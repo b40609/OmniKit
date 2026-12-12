@@ -282,3 +282,341 @@ def test_kit_home_for_state_isolates_sandbox_from_host_home(tmp_path: Path) -> N
     explicit = tmp_path / "explicit_home"
     assert kit._home_for_state(sb_state, explicit) == explicit
 
+
+
+# ---------- (4) v1.1 WP-G：B9 跨家審查非阻擋觀察 1、2、3、4、6、7 收斂（正反例＋突變） ----------
+
+def _write_canonical_features(data: Path) -> None:
+    data.mkdir(parents=True, exist_ok=True)
+    (data / "features.yaml").write_text(
+        yaml.safe_dump(_base_features_doc(), allow_unicode=True, sort_keys=False), encoding="utf-8"
+    )
+
+
+def _readme_errs(tmp_path: Path, name: str, body: str) -> list[str]:
+    data = tmp_path / "data"
+    if not (data / "features.yaml").is_file():
+        _write_canonical_features(data)
+    rm = tmp_path / name
+    rm.write_text(body, encoding="utf-8")
+    errs, _ = validate.check_features(data, readme_path=rm, verify_runtime_default_off=False)
+    return errs
+
+
+def test_wpg_obs1_experimental_entrypoint_filenames_are_auto_forbidden(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    body = (
+        "# OmniKit\n\n## 功能\n\n"
+        "- 開場由 `autoscan_hook.py` 提示設定變動。\n"
+        "- 語意檢索模組 mem_semantic 支援向量搜尋。\n"
+        "- 由 autoscan_hook 讀取基線。\n"
+    )
+    errs = _readme_errs(tmp_path, "README_ep.md", body)
+    assert any(":5:" in e and "autoscan" in e and "autoscan_hook.py" in e for e in errs), errs
+    assert any(":6:" in e and "mem_optional" in e for e in errs), errs
+    assert any(":7:" in e and "autoscan" in e and "autoscan_hook" in e for e in errs), errs
+
+    # 通用檔名不自動成為禁用詞（避免 SKILL.md、server.py 誤殺）；真實檔名同時收副檔名與主檔名
+    terms = validate._entrypoint_terms(
+        {"entrypoints": ["engine/skills/x/SKILL.md", "engine/cockpit/server.py", "engine/scripts/autoscan_hook.py", 7]}
+    )
+    assert terms == ["autoscan_hook.py", "autoscan_hook"], terms
+    assert "autoscan_hook.py" in validate._readme_forbidden_terms(_base_features_doc()["features"][-1])
+
+    # 突變：拿掉 entrypoint 檔名自動入列 -> 第 5、7 行（只出現 autoscan_hook）不再被抓，證明是新規則在把關
+    monkeypatch.setattr(validate, "_entrypoint_terms", lambda feat: [])
+    mutated = _readme_errs(tmp_path, "README_ep.md", body)
+    assert not any(":5:" in e for e in mutated) and not any(":7:" in e for e in mutated), mutated
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "> 註：`autoscan` 非預設關閉，屬實驗中功能。",
+        "> 註：`autoscan` 不是預設關閉的實驗中功能。",
+        "> 註：`autoscan` 已不再是實驗中，預設關閉。",
+        "> Note: autoscan is not experimental and default-off.",
+        "> Note: autoscan is experimental but non-default-off.",
+        "> 註：`autoscan` 並非「實驗中」，預設關閉。",
+    ],
+)
+def test_wpg_obs2_negated_disclaimer_is_not_exempt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, line: str
+) -> None:
+    body = f"# OmniKit\n\n## 功能\n\n{line}\n"
+    errs = _readme_errs(tmp_path, "README_neg.md", body)
+    assert any(":5:" in e and "autoscan" in e for e in errs), errs
+
+    # 突變：否定前綴偵測失效 -> 反義句又被當成免責豁免放行，證明是新規則在把關
+    monkeypatch.setattr(validate, "_NEGATION_PREFIX_RE", validate.re.compile(r"(?!x)x"))
+    assert not any(":5:" in e for e in _readme_errs(tmp_path, "README_neg.md", body))
+
+
+def test_wpg_obs2_negated_heading_not_exempt_and_affirmative_still_exempt(tmp_path: Path) -> None:
+    neg = "# OmniKit\n\n## 實驗中功能（非預設關閉）\n\n- autoscan 盤點\n"
+    neg_errs = _readme_errs(tmp_path, "README_neg_head.md", neg)
+    assert any(":5:" in e and "autoscan" in e for e in neg_errs), neg_errs
+
+    pos = (
+        "# OmniKit\n\n## 實驗中功能（預設關閉）\n\n- autoscan 盤點\n- `autoscan_hook.py` 開場提示\n\n"
+        "## 功能\n\n> 註：`mem_optional` 目前為實驗中功能，預設關閉，非穩定功能。\n"
+    )
+    assert _readme_errs(tmp_path, "README_pos_head.md", pos) == []
+    assert validate._is_experimental_disclaimer("autoscan 為 experimental，default-off")
+    assert not validate._is_experimental_disclaimer("autoscan 為 experimental，預設開啟")
+
+
+def _reverse_scan_repo(tmp_path: Path) -> tuple[Path, Path]:
+    repo = tmp_path / "repo"
+    data = repo / "data"
+    scripts = repo / "engine" / "scripts"
+    data.mkdir(parents=True)
+    scripts.mkdir(parents=True)
+    (repo / "engine" / "cockpit").mkdir(parents=True)
+    (repo / "README.md").write_text("# OmniKit\n", encoding="utf-8")
+    (scripts / "exp_listed.py").write_text('STATUS = "實驗中"\n', encoding="utf-8")
+    (scripts / "plain.py").write_text('# STATUS = "實驗中" 只是註解\nX = "實驗中"\n', encoding="utf-8")
+    (repo / "engine" / "cockpit" / "stray_exp.py").write_text('STATUS: str = "實驗中"\n', encoding="utf-8")
+    cache = scripts / "__pycache__"
+    cache.mkdir()
+    (cache / "ghost.py").write_text('STATUS = "實驗中"\n', encoding="utf-8")
+    doc = {
+        "schema_version": 1,
+        "updated_at": "2026-12-09",
+        "platform": "Windows 11",
+        "policy": copy.deepcopy(_base_features_doc()["policy"]),
+        "features": [
+            {
+                "id": "exp-listed",
+                "name": "已登記的實驗功能",
+                "status": "experimental",
+                "default_enabled": False,
+                "summary": "反向掃描正例",
+                "entrypoints": ["engine/scripts/exp_listed.py"],
+                "readme_forbidden_terms": ["exp-listed"],
+            }
+        ],
+    }
+    (data / "features.yaml").write_text(yaml.safe_dump(doc, allow_unicode=True, sort_keys=False), encoding="utf-8")
+    return repo, data
+
+
+def test_wpg_obs3_reverse_scan_blocks_unregistered_experimental_status(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, data = _reverse_scan_repo(tmp_path)
+    errs, _ = validate.check_features(data, readme_path=repo / "README.md", verify_runtime_default_off=False)
+    leaks = [e for e in errs if "漏登" in e]
+    assert len(leaks) == 1 and "engine/cockpit/stray_exp.py" in leaks[0], errs
+    assert not any("exp_listed.py" in e or "plain.py" in e or "ghost.py" in e for e in leaks), leaks
+
+    # 正式 repo：所有頂層 STATUS = '實驗中' 的檔都已登記
+    found = {p.relative_to(ROOT).as_posix() for p in validate._scan_experimental_status_files(ROOT)}
+    assert found == {"engine/scripts/autoscan.py", "engine/scripts/mem_optional.py"}, found
+
+    # 突變：反向掃描失效 -> 漏登不再被抓，證明是新規則在把關
+    monkeypatch.setattr(validate, "_scan_experimental_status_files", lambda *_a, **_kw: [])
+    errs_m, _ = validate.check_features(data, readme_path=repo / "README.md", verify_runtime_default_off=False)
+    assert not any("漏登" in e for e in errs_m), errs_m
+
+
+def test_wpg_obs4_autoscan_enabled_state_contrast_probe(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import mem_gate
+
+    # 跟 autoscan_hook --selftest 同手法：暫存目錄本身算隔離區，對照組要關掉才看得到啟用態
+    monkeypatch.setattr(mem_gate, "_temp_roots", lambda env: [])
+    sb_home = tmp_path / "contrast_home"
+    sb_state = sb_home / ".omnikit"
+    proj = sb_home / "repos" / "Proj"
+    proj.mkdir(parents=True)
+    env = {"PATH": "", "USERPROFILE": str(sb_home), "HOME": str(sb_home), "OMNIKIT_STATE_DIR": str(sb_state)}
+    calls: list[tuple] = []
+
+    def diff_checker(*args):
+        calls.append(args)
+        return "OmniKit 自動盤點：預設模型跟上次掃描不同，請跑 autoscan.py scan。", "不同"
+
+    payload = {"hook_event_name": "SessionStart", "cwd": str(proj)}
+    # 預設關閉組：沒有基線 -> 0 輸出且完全不呼叫比對器
+    assert autoscan_hook.hint(payload, env=env, home=sb_home, checker=diff_checker) is None
+    assert calls == []
+    # 啟用組：跑過 scan（基線存在）-> 同一環境同一輸入就會走到比對並回一行
+    base = autoscan_hook.baseline_path(sb_home, env)
+    assert base == sb_state / "autoscan" / "scan.json"
+    base.parent.mkdir(parents=True)
+    base.write_text(json.dumps({"fingerprint": {}}), encoding="utf-8")
+    line = autoscan_hook.hint(payload, env=env, home=sb_home, checker=diff_checker)
+    assert line and "autoscan.py scan" in line and len(calls) == 1
+
+    # validate 探針正例：正式 autoscan_hook 預設關閉
+    assert validate._verify_experimental_runtime_default_off("probe", ROOT, {"autoscan"}) == []
+
+    # 突變 1：hint 變成預設就輸出 -> 探針紅燈
+    monkeypatch.setattr(autoscan_hook, "hint", lambda *a, **kw: "always on")
+    errs1 = validate._verify_experimental_runtime_default_off("probe", ROOT, {"autoscan"})
+    assert any("autoscan" in e and "未保持預設關閉" in e for e in errs1), errs1
+
+    # 突變 2：hint 雖回 None 但未掃描過就跑比對（偷做工）-> 探針也紅燈
+    def sneaky_hint(payload=None, *, env=None, home=None, checker=None, **kw):
+        if checker is not None:
+            checker(home, env, None)
+
+    monkeypatch.setattr(autoscan_hook, "hint", sneaky_hint)
+    errs2 = validate._verify_experimental_runtime_default_off("probe", ROOT, {"autoscan"})
+    assert any("仍呼叫比對器" in e for e in errs2), errs2
+
+    # 突變 3：hint 恆回 None（例如探針環境被靜默攔截空跑）-> 基線對照組抓出探針空跑紅燈
+    monkeypatch.setattr(autoscan_hook, "hint", lambda *a, **kw: None)
+    errs3 = validate._verify_experimental_runtime_default_off("probe", ROOT, {"autoscan"})
+    assert any("探針空跑" in e for e in errs3), errs3
+
+
+def test_wpg_obs6_kit_nondefault_state_explains_unknown_quota(tmp_path: Path) -> None:
+    custom_state = tmp_path / "custom_place" / "omnikit-state"
+    custom_state.mkdir(parents=True)
+    # 隔離不變：非預設 state 仍不穿透宿主家目錄
+    assert kit._home_for_state(custom_state) == custom_state.parent
+    note = kit._isolated_home_note(custom_state)
+    assert "--home" in note and "未讀宿主快取" in note
+    hint = kit._quota_hint(custom_state, "claudeAgent")
+    assert hint["quota_state"] == "unknown" and "--home" in hint["text"], hint
+
+    # 顯式 --home、或推得的家目錄確有 .t3 快取、或預設 state：都不加說明
+    explicit = tmp_path / "explicit_home"
+    explicit.mkdir()
+    assert kit._isolated_home_note(custom_state, explicit) == ""
+    assert "--home" not in kit._quota_hint(custom_state, "claudeAgent", home=explicit)["text"]
+    sb_state = tmp_path / "sandbox_home" / ".omnikit"
+    (sb_state.parent / ".t3").mkdir(parents=True)
+    sb_state.mkdir()
+    assert kit._isolated_home_note(sb_state) == ""
+    assert kit._isolated_home_note(kit.statedir.state_dir()) == ""
+
+    # CLI 接受頂層 --home 與 next 子指令後置 --home（argparse 不報錯）
+    with pytest.raises(SystemExit) as exc:
+        kit.main(["--home", str(explicit), "--help"])
+    assert exc.value.code == 0
+    assert kit.main(["--state-dir", str(custom_state), "next", "--home", str(explicit), "--json"]) == 1
+
+
+def _legacy_fence_transition(line: str, fence):
+    """B9 版本的圍欄判斷（只看前綴），供突變對照。"""
+    m = validate._FENCE_LINE_RE.match(line)
+    if not m:
+        return False, fence
+    marker = m.group(1)
+    if fence is None:
+        return True, (marker[0], len(marker))
+    if line.lstrip().startswith(fence[0] * fence[1]):
+        return True, None
+    return True, fence
+
+
+def test_wpg_obs7_commonmark_fence_closing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # 圍欄內「```python」不是關閉圍欄（關閉不可帶 info string），其後的假標題不得充當免責豁免
+    smuggle = (
+        "# OmniKit\n\n## 快速開始\n\n```bash\necho hi\n```python\n"
+        "## 實驗中功能（預設關閉）\nuv run engine/scripts/autoscan.py scan\n```\n"
+    )
+    errs = _readme_errs(tmp_path, "README_fence.md", smuggle)
+    assert any(":9:" in e and "autoscan" in e for e in errs), errs
+
+    # 長度不足與異字元不關閉；同字元、長度 >= 且只接空白才關閉
+    ft = validate._fence_transition
+    assert ft("````md", None) == (True, ("`", 4))
+    assert ft("```", ("`", 4)) == (False, ("`", 4))
+    assert ft("~~~~", ("`", 4)) == (False, ("`", 4))
+    assert ft("`````  \t", ("`", 4)) == (True, None)
+    assert ft("```` trailing", ("`", 4)) == (False, ("`", 4))
+    assert ft("~~~", ("~", 3)) == (True, None)
+    assert ft("``` x ` y", None) == (False, None)  # 反引號 info string 含反引號：不是圍欄
+
+    # 正確關閉後的免責標題照常生效（不誤殺）
+    ok_body = (
+        "# OmniKit\n\n## 快速開始\n\n```bash\necho hi\n```   \n\n"
+        "## 實驗中功能（預設關閉）\n\n- autoscan 盤點\n"
+    )
+    assert _readme_errs(tmp_path, "README_fence_ok.md", ok_body) == []
+
+    # 突變：換回 B9 只看前綴的關閉判斷 -> 夾帶漏網，證明是新規則在把關
+    monkeypatch.setattr(validate, "_fence_transition", _legacy_fence_transition)
+    assert not any(":9:" in e for e in _readme_errs(tmp_path, "README_fence.md", smuggle))
+
+
+def test_wpg_r1_regressions_fence_indent_bold_negation_concat_status_concurrent_and_direct_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event, current_thread
+
+    import mem_gate
+
+    # 1. 四格縮排的反引號在 CommonMark §4.5 為圍欄內容而非關閉圍欄
+    indented_fence = (
+        "## Stable\n````\n    ````\n## Experimental (default-off)\n`autoscan_hook.py`\n````\n"
+    )
+    errs_f = _readme_errs(tmp_path, "README_indent4.md", indented_fence)
+    assert any(":5:" in e and "autoscan" in e for e in errs_f), errs_f
+
+    # 2. Markdown 粗體／行內標記不可讓否定詞繞過（如 not **default-off**）
+    bold_neg = "## Experimental, but not **default-off**\n`autoscan_hook.py`\n"
+    errs_b = _readme_errs(tmp_path, "README_bold_neg.md", bold_neg)
+    assert any(":2:" in e and "autoscan" in e for e in errs_b), errs_b
+
+    # 3. Python 相鄰字串合併 STATUS = "實驗" "中" 仍由 AST 反向掃描抓出
+    repo, data = _reverse_scan_repo(tmp_path / "concat_case")
+    split_py = repo / "engine" / "scripts" / "split_stray.py"
+    split_py.write_text('STATUS = "實驗" "中"\n', encoding="utf-8")
+    assert split_py in validate._scan_experimental_status_files(repo)
+    errs_s, _ = validate.check_features(data, readme_path=repo / "README.md", verify_runtime_default_off=False)
+    assert any("split_stray.py" in e and "漏登" in e for e in errs_s), errs_s
+
+    # 4. 並行執行 Q21 runtime 探針完全不替換或污染 mem_gate._temp_roots
+    original_temp_roots = mem_gate._temp_roots
+    original_hint = autoscan_hook.hint
+    entered = [Event(), Event()]
+    proceed = [Event(), Event()]
+
+    def pause_first_call(*args, **kwargs):
+        idx = int(current_thread().name.rsplit("_", 1)[-1])
+        if not entered[idx].is_set():
+            entered[idx].set()
+            assert proceed[idx].wait(8)
+        return original_hint(*args, **kwargs)
+
+    probe_tmp = tmp_path / "g3_check"
+    probe_tmp.mkdir()
+    before_reason = mem_gate.isolation_reason(
+        probe_tmp, env=dict(os.environ), state_dir=Path.home() / ".omnikit", home=Path.home()
+    )
+    assert before_reason.startswith("G3:"), before_reason
+    monkeypatch.setattr(autoscan_hook, "hint", pause_first_call)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        try:
+            fa = pool.submit(validate._verify_experimental_runtime_default_off, "A", ROOT, {"autoscan"})
+            assert entered[0].wait(8)
+            fb = pool.submit(validate._verify_experimental_runtime_default_off, "B", ROOT, {"autoscan"})
+            assert entered[1].wait(8)
+            proceed[0].set()
+            assert fa.result(8) == []
+            proceed[1].set()
+            assert fb.result(8) == []
+        finally:
+            for g in proceed:
+                g.set()
+    monkeypatch.setattr(autoscan_hook, "hint", original_hint)
+    after_reason = mem_gate.isolation_reason(
+        probe_tmp, env=dict(os.environ), state_dir=Path.home() / ".omnikit", home=Path.home()
+    )
+    assert mem_gate._temp_roots is original_temp_roots and after_reason == before_reason
+
+    # 5. 非預設狀態目錄若為宿主真實家目錄的直接子目錄（如 ~/custom-state），_home_for_state 不得回傳真家目錄
+    fake_real_home = tmp_path / "fake_host_home"
+    direct_child_state = fake_real_home / "custom-state"
+    direct_child_state.mkdir(parents=True)
+    monkeypatch.setattr(kit.homes, "is_real_home", lambda p: kit.homes.canonical(p) == kit.homes.canonical(fake_real_home))
+    monkeypatch.setattr(kit.statedir, "state_dir", lambda: fake_real_home / ".omnikit")
+    eff = kit._home_for_state(direct_child_state)
+    assert eff is not None and not kit.homes.is_real_home(eff), eff
