@@ -47,21 +47,23 @@ def impact(pol, classes):
     return sorted({f"{level}.{role}"
                    for level, spec in pol["levels"].items()
                    for role in ("prework", "route", "second_opinion")
-                   for opt in spec.get(role, [])
+                   for opt in dispatch.upgrade_options(pol, spec.get(role, []))
                    if opt["class"] in classes})
 
 
-def option_gaps(pol, cls, model, probe):
+def option_gaps(pol, cls, model, probe, service_tier="default"):
     cfg = pol["model_classes"].get(cls) or pol["probe_classes"][cls]
     opts = {o["id"]: o["values"] for o in model.get("options") or []}
     required = {"high"} if probe else {
         opt["thinking"] for level in pol["levels"].values()
         for role in ("prework", "route", "second_opinion")
-        for opt in level.get(role, []) if opt["class"] == cls
+        for opt in dispatch.upgrade_options(pol, level.get(role, [])) if opt["class"] == cls
     }
     gaps = required.difference(opts.get(dispatch.thinking_option(cfg["driver"]), []))
     if cfg["driver"] == "codex" and "default" not in opts.get("serviceTier", ["default"]):
         gaps.add("serviceTier=default")
+    if cfg["driver"] == "codex" and service_tier == "priority" and "priority" not in opts.get("serviceTier", []):
+        gaps.add("serviceTier=priority")
     return sorted(gaps)
 
 
@@ -94,8 +96,9 @@ def compare(pol, mine, catalog, priors, matrix):
                     if c in classes and classes[c]["driver"] == driver}
         invalid = (configured | probes) - expected.keys()
         missing = sorted(c for c, mid in expected.items() if mid not in models)
+        tier = dispatch.codex_service_tier(mine, iid)
         gaps = {c: diff for c, mid in expected.items() if mid in models
-                and (diff := option_gaps(pol, c, models[mid], c in probes and c not in configured))}
+                and (diff := option_gaps(pol, c, models[mid], c in probes and c not in configured, tier))}
         if (invalid or partial or missing or gaps or status in ("absent", "driver_changed")
                 or (status == "disabled" and (configured or probes))):
             issues.append(iid)
@@ -120,7 +123,11 @@ def compare(pol, mine, catalog, priors, matrix):
             "advertised_only": sorted(set(models) - set(expected.values())),
             "affected": impact(pol, lost), "models": observed,
         }
-    return {"instances": result, "issues": issues}
+    decisions = {old: {**rule, "decision": dispatch.upgrade_decision(rule)}
+                 for old, rule in (pol.get("model_upgrades") or {}).items()}
+    # 主控由工作包紀錄判定有無參與，T3 目錄不能證明它的可用性、能力或用量。
+    return {"instances": result, "issues": issues, "upgrades": decisions,
+            "controller_evaluation": pol.get("external_controllers") or {}}
 
 
 def probe_target(pol, mine, catalog, matrix, iid, cls):
@@ -153,7 +160,8 @@ def probe_target(pol, mine, catalog, matrix, iid, cls):
     if driver == "codex" and "serviceTier" in opts:
         if "default" not in opts["serviceTier"]:
             raise ValueError("未提供標準服務檔")
-        options["serviceTier"] = "default"
+        tier = dispatch.codex_service_tier(mine, iid)
+        options["serviceTier"] = tier if tier in opts["serviceTier"] else "default"
     return {"instance": iid, "class": cls, "model": mid, "driver": driver,
             "channel": "delegate_task", "thinking": "high", "options": options}
 

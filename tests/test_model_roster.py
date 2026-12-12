@@ -2,6 +2,7 @@
 import json
 import sys
 from copy import deepcopy
+from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -19,8 +20,10 @@ import routing_compiler
 DATA = ROOT / "data"
 POL = dispatch.policy(DATA)
 PRIORS = routing_compiler.load_priors(DATA)
-MID = "gpt-6.3-astra"
-CLS = "codex-astra63"
+# 新型號轉正後仍用虛構、未分級的後繼型號測試完整探測隔離。
+MID = "gpt-9.9-example"
+CLS = "codex-example"
+POL["probe_classes"][CLS] = {**POL["model_classes"]["codex-astra63"], "model": MID}
 IID = "example"
 
 
@@ -160,3 +163,80 @@ def test_probe_blocks_depleted_account(tmp_path, monkeypatch):
     monkeypatch.setattr(roster.account_pool, "depleted_instances", lambda sel: {IID})
     with pytest.raises(ValueError, match="額度耗盡"):
         roster.check_live(POL, profile(), DATA, state, target)
+
+
+def test_upgrade_decisions_apply_keep_collect_and_ask_only_on_material_tradeoffs():
+    rule = POL["model_upgrades"]["codex-astra"]
+    assert dispatch.upgrade_decision({**rule, "high_impact": True}) == "apply"
+    assert dispatch.upgrade_decision({**rule, "evidence": ""}) == "collect_evidence"
+    assert dispatch.upgrade_decision({**rule, "comparison": {"price": "better"}}) == "collect_evidence"
+    equal = dict.fromkeys(rule["comparison"], "equal")
+    assert dispatch.upgrade_decision({**rule, "comparison": equal, "irreversible": True}) == "keep"
+    assert dispatch.upgrade_decision({**rule, "comparison": {**equal, "price": "worse"}}) == "keep"
+    trade = {**rule, "comparison": {**rule["comparison"], "new_limit": "worse"}}
+    assert dispatch.upgrade_decision(trade) == "keep"
+    for key in ["high_impact", "irreversible"]:
+        assert dispatch.upgrade_decision({**trade, key: True}) == "ask"
+    assert dispatch.preferred_classes({**POL, "model_upgrades": {"codex-astra": trade}}, "codex-astra") == ["codex-astra"]
+
+
+def test_fast_deadline_is_per_instance_and_exclusive():
+    deadline = "2026-12-31T00:00:00+08:00"
+    mine = profile()
+    account = mine["instances"][IID]
+    account["codex_priority_until"] = deadline
+    before = datetime.fromisoformat("2026-12-30T15:59:59.999999+00:00")
+    assert dispatch.codex_service_tier(mine, IID, before) == "priority"
+    assert dispatch.codex_service_tier(mine, IID, datetime.fromisoformat(deadline)) == "default"
+    assert dispatch.codex_service_tier(mine, IID, datetime.fromisoformat("2027-01-01T00:00:00Z")) == "default"
+    assert dispatch.codex_service_tier(mine, "other", before) == "default"
+    for raw in ["2026-12-31T00:00:00", "invalid", None]:
+        account["codex_priority_until"] = raw
+        assert dispatch.codex_service_tier(mine, IID, before) == "default"
+        assert any("codex_priority_until" in e for e in dispatch.check(POL, mine, t3={}))
+
+
+def test_astra_promotion_and_fallback_across_formal_routes():
+    pol = dispatch.policy(DATA)
+    mine = {"instances": {IID: {"driver": "codex", "classes": ["codex-sol", "codex-astra63", "codex-astra"],
+                                "codex_priority_until": "2099-01-01T00:00:00+08:00"}}}
+    assert routing_compiler.resolve_model_prior("gpt-6.3-astra", PRIORS)["tiers"] == dict.fromkeys(
+        ("coding", "reasoning", "review"), "T1")
+    assert "codex-astra63" not in pol["probe_classes"]
+    assert pol["model_classes"]["codex-astra63"]["manual_modes"] == ["persistent"]
+    compiled = routing_compiler.compile_plan(pol, mine, PRIORS)
+    groups = [d["candidates"] for d in compiled["duties"].values()] + list(compiled["reviews_by_level"].values())
+    pairs = [[o["class"] for o in group if o["class"] in ("codex-astra", "codex-astra63")] for group in groups]
+    assert any(len(pair) == 2 for pair in pairs)
+    assert all(pair == ["codex-astra63", "codex-astra"] for pair in pairs if len(pair) == 2)
+    table = dispatch.resolved(pol, mine, "codex")
+    blocked = dispatch.resolved(pol, mine, "codex", judge=lambda i, mid: (mid != "gpt-6.3-astra", "unavailable"))
+    high = {"synthesis", "major-change", "accounting", "risk", "orders", "design-decision"}
+    xhigh = {"hard-bug", "acceptance-loop", "architecture"}
+    for task in high | xhigh:
+        p = dispatch.brief_pick(pol, mine, table, None, task)["primary"]
+        assert (p["model"], p["thinking"], p["trial"]) == ("gpt-6.3-astra", "high" if task in high else "xhigh", None)
+        assert p["options"] == {"serviceTier": "priority"}
+        assert dispatch.brief_pick(pol, mine, blocked, None, task)["primary"]["model"] == "gpt-6.2-astra"
+    for level in table.values():
+        for opt in level["options"]:
+            if opt["class"] == "codex-astra":
+                assert opt["fallback_for"] == "codex-astra63" and opt["skip"]
+    # 既有計畫即使只引用舊類別也要自動升級，保留角色限制。
+    old = {"class": "codex-astra", "thinking": "high", "tasks": ["risk"], "trial": "gpt-shadow"}
+    assert dispatch.upgrade_options(pol, [old]) == [
+        {"class": "codex-astra63", "thinking": "high", "tasks": ["risk"]}, {**old, "fallback_for": "codex-astra63"}]
+
+
+def test_external_controller_never_becomes_a_provider_or_model():
+    doc = catalog()
+    doc["providers"].append({"providerInstanceId": "external_example", "driverKind": "muse",
+                             "canRunChildTask": False, "models": []})
+    report = roster.compare(POL, profile(), roster.providers(doc), PRIORS, {})
+    assert set(report["instances"]) == {IID}
+    assert report["upgrades"]["codex-astra"]["decision"] == "apply"
+    ctrl = report["controller_evaluation"]["omi"]
+    assert ctrl["scope"] == "outside_t3" and ctrl["cost_bucket"] == "controller_subscription"
+    assert "quota_delta" in ctrl["metrics"] and "independent_review" in ctrl["delegate"]
+    assert not {"omi", "muse"} & (POL["model_classes"].keys() | POL["probe_classes"].keys())
+    assert "model" not in ctrl and "tiers" not in ctrl

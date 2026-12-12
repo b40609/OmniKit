@@ -76,7 +76,7 @@ THINKING = ["low", "medium", "high", "xhigh", "max", "ultra"]
 MANUAL_ONLY_THINKING = ("max", "ultra")
 # 思考參數在各 driver 的名字：Claude 叫 effort、GPT（codex）叫 reasoningEffort，其他（Antigravity）叫 thought_level
 THINKING_OPTION = {"claudeAgent": "effort", "codex": "reasoningEffort"}
-# 某些 driver 的類別必須帶的派送選項：T3 對 codex 的 serviceTier 預設是 priority（加倍耗額），一律顯式帶 default
+# 類別固定保留安全的 default，限時優惠僅於選定實例後計算。
 REQUIRED_CLASS_OPTIONS = {"codex": {"serviceTier": "default"}}
 VERDICTS = ("pass", "fail", "partial", "skipped")
 SCHEMA_VERSION = 2
@@ -252,6 +252,75 @@ def policy_path(data):
     """完整政策在 dispatch-policy.md（不載入每段對話）；舊版放在 dispatch.md 的 yaml 區塊，還讀得到。"""
     rules = Path(data) / "rules"
     return rules / "dispatch-policy.md" if (rules / "dispatch-policy.md").is_file() else rules / "dispatch.md"
+
+
+UPGRADE_AXES = {"price", "allowance", "speed", "coding", "reasoning", "review", "compatibility", "risk"}
+
+
+def upgrade_decision(rule):
+    """逐項相對現況。未知先補證據，只有重大或不可逆的真取捨才提問。"""
+    axes = rule.get("comparison")
+    if (not isinstance(axes, dict) or not UPGRADE_AXES.issubset(axes)
+            or not isinstance(rule.get("evidence"), str) or not rule["evidence"].strip()
+            or any(v not in ("better", "equal", "worse") for v in axes.values())):
+        return "collect_evidence"
+    values = set(axes.values())
+    if "better" not in values:
+        return "keep"
+    if "worse" not in values:
+        return "apply"
+    return "ask" if rule.get("high_impact") or rule.get("irreversible") else "keep"
+
+
+def preferred_classes(pol, cls):
+    """同職務新舊版順序，授權、額度和模型可用性仍由原有閘門檢查。"""
+    rule = (pol.get("model_upgrades") or {}).get(cls)
+    if rule and upgrade_decision(rule) == "apply":
+        return [rule["successor"], cls]
+    return [cls]
+
+
+def upgrade_options(pol, items):
+    """舊計畫也在派送時展開，沿用原職務限制，不繼承舊版試行標籤。"""
+    result = []
+    for opt in items:
+        order = preferred_classes(pol, opt["class"])
+        if len(order) == 2:
+            new = order[0]
+            if not any(o["class"] == new and o.get("tasks") == opt.get("tasks") for o in items):
+                promoted = {**opt, "class": new}
+                promoted.pop("trial", None)
+                result.append(promoted)
+            opt = {**opt, "fallback_for": new}
+        result.append(opt)
+    return result
+
+
+def priority_deadline(spec):
+    raw = spec.get("codex_priority_until")
+    if isinstance(raw, str):
+        with contextlib.suppress(ValueError):
+            end = datetime.fromisoformat(raw)
+            if end.tzinfo:
+                return end
+    return None
+
+
+def codex_service_tier(mine, iid, now=None):
+    """截止點不含。無明確實例、無時區或未確認優惠，一律顯式 default。"""
+    spec = ((mine or {}).get("instances") or {}).get(iid) or {}
+    end = priority_deadline(spec)
+    current = now or datetime.now(UTC)
+    if spec.get("driver") == "codex" and end and current.tzinfo and current < end:
+        return "priority"
+    return "default"
+
+
+def dispatch_options(cls, mine, instances):
+    opts = dict(cls.get("options") or {})
+    if cls.get("driver") == "codex" and "serviceTier" in opts:
+        opts["serviceTier"] = codex_service_tier(mine, instances[0] if instances else None)
+    return opts
 
 
 def policy(data):
@@ -572,6 +641,8 @@ def effective_personal(
         cfg_dir = ov_sp.get("config_dir") or live_spec.get("home_path")
         if cfg_dir:
             entry["config_dir"] = cfg_dir
+        if drv == "codex" and "codex_priority_until" in ov_sp:
+            entry["codex_priority_until"] = ov_sp["codex_priority_until"]
         if "access_ends" in ov_sp and ov_sp["access_ends"] is not None:
             entry["access_ends"] = ov_sp["access_ends"]
         if "agy_cli" in ov_sp:
@@ -699,6 +770,11 @@ def check(pol, mine=None, *, t3=None):
     for key in ("model_classes", "tasks", "levels", "escalation", "channels", "visibility", "antigravity_turns", "usage_signal", "trials", "log"):
         if key not in pol:
             errors.append(f"共用層少了 {key}")
+    for old, rule in (pol.get("model_upgrades") or {}).items():
+        new = rule.get("successor") if isinstance(rule, dict) else None
+        if (old not in classes or not isinstance(new, str) or new not in classes or old == new
+                or classes[old]["driver"] != classes[new]["driver"]):
+            errors.append(f"model_upgrades.{old} 需指定同供應商的另一個有效類別")
     susp = pol.get("account_suspension")
     if susp is not None and (not isinstance(susp, dict) or susp.get("infra_issue") not in INFRA_ISSUES):
         errors.append(f"account_suspension.infra_issue 要是 --infra 可選的值 {INFRA_ISSUES} 之一")
@@ -986,6 +1062,8 @@ def check(pol, mine=None, *, t3=None):
                 or accounts.access_end(raw_sp) is None
             ):
                 errors.append(f"個人層 {where_prefix}.{inst_id}.access_ends 要是含時區的 ISO 8601 時刻：{raw_sp.get('access_ends')!r}")
+            if "codex_priority_until" in raw_sp and (eff_drv != "codex" or not priority_deadline(raw_sp)):
+                errors.append(f"個人層 {where_prefix}.{inst_id}.codex_priority_until 僅限 Codex，需含時區")
             allowed_probes = raw_sp.get("probe_classes", [])
             if not isinstance(allowed_probes, list) or any(
                 not isinstance(k, str) or k not in all_classes or all_classes[k].get("driver") != eff_drv
@@ -1596,6 +1674,7 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
         rows = []
         for kind, items in (("prework", lv.get("prework") or []), ("route", lv.get("route") or []),
                             ("second_opinion", lv.get("second_opinion") or [])):
+            items = upgrade_options(pol, items)
             for o in items:
                 cls = pol["model_classes"][o["class"]]
                 single_vendor_skip = kind == "second_opinion" and not (configured_drivers - {cls["driver"]})
@@ -1603,6 +1682,9 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                 # 主選項寫了 author_families（例如 Fable 只審 Gemini 產出）時，只在審那幾家產出時不用；
                 # 審其他家（例如 GPT）產出仍用這個備援，實例放 standby 給 brief 依作者家族取用。
                 superseded = o.get("fallback_for") if o.get("fallback_for") and usable(o["fallback_for"]) else None
+                if (superseded and o.get("usage_gate") == "below_threshold" and usage
+                        and all((usage.get(i) or {}).get("over") for i in usable(superseded))):
+                    superseded = None
                 superseded_for, standby = None, None
                 if superseded:
                     prim = [x for x in items if x.get("class") == superseded]
@@ -1622,7 +1704,7 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                 th, th_why = effective_thinking(pol, o["class"], o["thinking"], level, kind, mine)
                 rows.append({"kind": kind, "class": o["class"], "model": cls["model"], "thinking": th,
                              "policy_thinking": o["thinking"], "thinking_name": thinking_option(cls["driver"]),
-                             "options": dict(cls.get("options") or {}), "author_families": o.get("author_families"),
+                             "options": dispatch_options(cls, mine, inst), "author_families": o.get("author_families"),
                              "thinking_why": th_why, "when": o.get("when"), "tasks": o.get("tasks"),
                              "instances": [] if filtered else inst, "blocked": blocked, "filtered": filtered,
                              "single_vendor_skip": single_vendor_skip, "superseded": superseded,
@@ -1692,17 +1774,19 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
     swaps = []
     for author_cls, rv in (cfg.get("same_vendor") or {}).items():
         a = pol["model_classes"].get(author_cls) or {}
-        rc = (rv or {}).get("class")
-        rcls = pol["model_classes"].get(rc) or {}
-        if a.get("driver") != drv or rcls.get("driver") != drv or rc == author_cls:
+        for rc in preferred_classes(pol, (rv or {}).get("class")):
+            rcls = pol["model_classes"].get(rc) or {}
+            if a.get("driver") != drv or rcls.get("driver") != drv or rc == author_cls:
+                continue
+            model = rcls["model"]
+            if model_note and model_note(model):
+                continue
+            inst = [i for i in instances_for(pol, mine, rc, agent)
+                    if i not in (depleted or {}) and (not judge or judge(i, model)[0])]
+            if inst:
+                break
+        else:
             continue
-        model = rcls["model"]
-        if model_note and model_note(model):
-            continue
-        inst = instances_for(pol, mine, rc, agent)
-        if judge:
-            inst = [i for i in inst if judge(i, model)[0]]
-        inst = [i for i in inst if i not in (depleted or {})]
         orig = list(inst)
         inst.sort(key=lambda i: (0, burn_ids.index(i)) if i in burn_ids else (1, orig.index(i)))
         unverified = ([i for i in inst if i != "native" and (i, model) not in verified]
@@ -1711,7 +1795,7 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
             inst = [i for i in inst if i not in unverified] + unverified
         if inst:
             swaps.append({"author_class": author_cls, "class": rc, "model": model, "thinking": rv.get("thinking"),
-                          "thinking_name": thinking_option(drv), "options": dict(rcls.get("options") or {}),
+                          "thinking_name": thinking_option(drv), "options": dispatch_options(rcls, mine, inst),
                           "instances": inst, "unverified": unverified})
     vendor = VENDOR_NAMES.get(drv, drv)
     other_names = "、".join(VENDOR_NAMES.get(d, d) for d in sorted(others))
@@ -4128,7 +4212,8 @@ def _brief_option(pol, mine, o):
     insts = list(o.get("instances") or [])
     chans = brief_channels(pol, mine, drv, insts[0] if insts else None)
     return {"kind": o.get("kind"), "class": o["class"], "model": o["model"], "driver": drv,
-            "thinking_name": o["thinking_name"], "thinking": o["thinking"], "options": dict(o.get("options") or {}),
+            "thinking_name": o["thinking_name"], "thinking": o["thinking"],
+            "options": dispatch_options(pol["model_classes"][o["class"]], mine, insts),
             "instance": insts[0] if insts else None, "instances": insts, "unverified": list(o.get("unverified") or []),
             "channel": chans[0], "channels": chans, "when": o.get("when"), "note": o.get("role") or o.get("note"),
             "trial": o.get("trial") if o.get("kind") == "route" else None}
@@ -4390,7 +4475,7 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                 if swap:
                     review["burn_extra"] = {
                         "class": swap["class"], "model": swap["model"], "thinking_name": swap["thinking_name"],
-                        "thinking": swap["thinking"], "options": dict(swap.get("options") or {}),
+                        "thinking": swap["thinking"], "options": dispatch_options(classes[swap["class"]], mine, swap["instances"]),
                         "instances": list(swap["instances"]), "unverified": list(swap.get("unverified") or []),
                         "why": BURN_EXTRA_WHY}
             else:
@@ -4404,7 +4489,7 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                     insts = [m["instance"] for m in (manual or []) if m.get("driver") == drv]
                     if _family_ok(o) and insts:
                         review["manual"] = {"class": o["class"], "model": o["model"], "thinking_name": o["thinking_name"],
-                                            "thinking": o["thinking"], "options": dict(o.get("options") or {}),
+                                            "thinking": o["thinking"], "options": dispatch_options(classes[o["class"]], mine, insts),
                                             "instances": insts}
                         break
                 # 同家降級（照 second_opinion_burn.same_vendor）：只在沒有其他家可自動派時提示，標明不是跨家審查
@@ -4412,13 +4497,13 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                               if (sp or {}).get("classes") and (sp or {}).get("usage_scope") != "manual_only"}
                 configured |= {classes[o["class"]]["driver"] for o in lv["options"] if "native" in (o.get("instances") or [])}
                 sv = ((pol.get("second_opinion_burn") or {}).get("same_vendor") or {}).get(author_class) or {}
-                rc = sv.get("class")
-                rinst = next((list(o["instances"]) for lvx in table.values() for o in lvx["options"]
-                              if o["class"] == rc and o.get("instances")), []) if rc in classes else []
+                rc, rinst = next(((key, list(o["instances"])) for key in preferred_classes(pol, sv.get("class"))
+                                   for lvx in table.values() for o in lvx["options"]
+                                   if o["class"] == key and o.get("instances")), (None, []))
                 if rinst and len(configured) <= 1:  # 對照的審查者這個人沒有就不提示（不出現沒有的家族或模型）
                     review["same_vendor"] = {"class": rc, "model": classes[rc]["model"],
                                              "thinking_name": thinking_option(classes[rc]["driver"]),
-                                             "thinking": sv.get("thinking"), "options": dict(classes[rc].get("options") or {}),
+                                             "thinking": sv.get("thinking"), "options": dispatch_options(classes[rc], mine, rinst),
                                              "instances": rinst}
     review = cross_family_review_guard(pol, author_class, review)
     active_duty = duty_for(task, author_class=author_class) if task in TASK_DUTY_MAP else None

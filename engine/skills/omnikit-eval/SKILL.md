@@ -5,7 +5,7 @@ description: 評估模型異動或內外部工具（skill、MCP、plugin、CLI�
 
 # OmniKit 工具與模型評估
 
-新模型上線、下線或帳號增減，改走 `omnikit-dispatch` 的 `roster` 流程。
+模型或帳號異動、外部主控 Omi 評估走 `omnikit-dispatch` 的 `roster` 流程。支配方案自動套用並存證，僅重大或不可逆的真取捨才問。
 
 名冊在 OmniKit repo 的 `data/`：`modules/<層>/<id>.yaml` 是模組，一個檔裡有幾個槽位與情境範本（層分基礎 `foundation`、能力 `capability`、領域 `domain`）；`tools/*.yaml` 一個工具一張卡。使用者自己的真實情境在 profile 資料夾的 `scenarios.yaml`：訪談產生的在 repo 外（`~/.omnikit/profiles/<名稱>/`），維護者的在 `data/profiles/<名稱>/`。下面的指令路徑都相對於這個 skill 的資料夾；腳本輸出的 `omnikit_root` 就是 repo 根目錄。`uv` 不在 PATH 時，用 `%LOCALAPPDATA%\Programs\uv\uv.exe`。
 

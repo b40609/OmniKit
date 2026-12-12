@@ -11,6 +11,8 @@ description: 派子任務、子代理或開子對話時，照 OmniKit 分派政�
 
 範圍清楚的小修改留主線。派工原則（什麼時候派、誰來派、沒有個人設定時怎麼辦、重大架構兩階段盲審、唯讀任務與 `fs_guard`、子線自 settle）在 `references/principles.md`；第一次派工、任務標唯讀或要盲審時先讀。
 
+若由 T3 外的 Omi（Muse）主控，先自行查證、整合既有資料與追蹤。需要專業執行、異家審查或隔離驗收才派工。工作包另記主控用量，依 `references/accounts.md` 評估。禁止把主控當 T3 實例或獨立審查者。
+
 ## 派之前：跑 brief
 
 ```
@@ -23,7 +25,7 @@ uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別�
 - `--author-class <被審物的作者類別>`：也收家族名 `claude`、`gemini`、`gpt`，加印異家審查選項與阻斷級審查模板（只列阻擋合併的真實缺陷，必附 `file:line`、原因與重現證明）。**跨家審查必帶 `--work <ID>`，同一 `work_id` 硬上限 3 輪**（第 4 輪硬攔截停機交使用者拍板；細節見 `references/log.md`）。無可用異家審查者就不自動跨家審，也不自己審自己；手動帳號先問使用者；單一家族印「同家降級」時回報寫明非跨家。
 - `--desc "<一句任務說明>"`：它加印的檢核表與外部證偽判準段，一律原樣寫進任務說明。
 - 照主路由派；印了「條件」先確認成立，不成立或派不出去才用備援。brief 沒列的模型不要自己派（Fable 5.2 要個人層宣告才出現）。
-- 任務說明必寫級別與思考程度（Claude `effort`、Gemini `thought_level`、GPT `reasoningEffort` 並帶 `serviceTier: default`），不靠預設值；`max`／`ultra` 僅使用者指定時用。
+- 任務說明必寫級別與思考程度（Claude `effort`、Gemini `thought_level`、GPT `reasoningEffort` 並顯式帶本次 brief 的 `serviceTier`，換實例、排隊或重試先重算），不靠預設值；`max`／`ultra`／`persistent` 僅使用者指定時用。
 - 降檔閘與深化試行（個人層啟用才有）：照 brief 印的臂派，同工作包帶同一個 `--work`（跨 repo 加 `--project`），log 照樣板帶 `--effort-trial`、`--trial`、`--review-findings`。不要自己改設定。
 - 新開 L1+ 調研、新閘門或新規則：說明另寫「這會改變哪個可量的結果、怎麼量」（調研另寫級別與組數預算）；寫不出來就不派，請使用者決定是否記進 NOW.md「定了不做」。
 - 看整張表、跳過原因與額度才跑 `uv run scripts/run.py show`（讀法見 `references/accounts.md`）；盲審與評測必隔離記憶注入（見 `references/channels.md`「記憶隔離」）。
@@ -70,7 +72,7 @@ uv run scripts/run.py backfill-audit [--limit 30] [--json]
 uv run scripts/run.py usage [--all]
 ```
 
-- `stats`：去噪模型良率（Wilson 95% 信賴區間）、基礎設施損耗率、審查抓蟲率與試行判定（含 `gpt-shadow` 與降檔閘）。照輸出回報，不要自己改規則；要退回、轉正或降檔先問使用者。
+- `stats`：去噪模型良率（Wilson 95% 信賴區間）、基礎設施損耗率、審查抓蟲率與試行判定（含 `gpt-shadow` 與降檔閘）。統計建議先過 `references/accounts.md` 的支配性檢查。舊試行的「等你拍板」不是提問指令。
 - `backfill-audit`：唯讀對帳舊紀錄，絕不改寫 `log.jsonl`。
 - `usage` 顯示本週 Claude 用量。`--all` 加列其他 Claude、Codex 與 Antigravity 帳號。用量未知時不要假設已達 80%。
 - 帳號哪些能自動派、模型過濾、額度來源、接手順序、新模型探測與評測：`references/accounts.md`。沒列在「可自動派」或冷卻中的帳號不要派，也不要自己填 `tos_ack`。

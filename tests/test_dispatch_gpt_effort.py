@@ -68,7 +68,12 @@ def strip_gpt(pol):
 # ---------- 1. 政策與 check ----------
 
 def test_gpt_classes_explicit_options_and_check_passes():
-    classes = POL["model_classes"]
+    current = POL["model_classes"]
+    assert current["codex-astra63"]["model"] == "gpt-6.3-astra"
+    assert current["codex-astra63"]["driver"] == "codex"
+    assert current["codex-astra63"]["options"] == {"serviceTier": "default"}
+    # 既有四個類別與舊帳號登記的相容性
+    classes = {c: spec for c, spec in current.items() if c != "codex-astra63"}
     assert [c for c, s in classes.items() if s["driver"] == "codex"] == GPT_CLASSES
     assert {classes[c]["model"] for c in GPT_CLASSES} == {"gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"}
     assert all(classes[c]["options"] == {"serviceTier": "default"} for c in GPT_CLASSES)

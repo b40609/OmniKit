@@ -98,12 +98,16 @@ models:
     checked: "2026-12-06"
   gpt-6.3-astra:
     family: codex
-    tiers: {coding: null, reasoning: null, review: null}
-    at: high
+    tiers: {coding: T1, reasoning: T1, review: T1}
+    at: xhigh
+    cost_band: high
     source: omnikit-baseline
     license: MIT
     checked: "2026-12-12"
-    note: T3 目錄與 high 連通性探測。能力、訂閱耗額待測，不沿用 6.2 分級。
+    note: >-
+      OmniKit 路由先驗，非實測分數。沿用 6.2 Astra 同檔定位。coding 參考 Terminal-Bench 與程式遷移，
+      reasoning 參考綜合推理及多步任務，review 沿用前代 T1，信心較低，待獨立缺陷召回樣本。
+      依據與限制見 docs/proposals/2026-12-12-quota-dispatch.md 第 2 節。
   gpt-6.2-astra:
     family: codex
     tiers: {coding: T1, reasoning: T1, review: T1}
