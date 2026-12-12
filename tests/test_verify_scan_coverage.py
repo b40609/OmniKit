@@ -400,11 +400,13 @@ def test_only_real_links_are_link_reparse_points():
 
     reparse = stat.FILE_ATTRIBUTE_REPARSE_POINT
     dirmode = stat.S_IFDIR
+    mount_tag = getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
+    symlink_tag = getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C)
     assert audit._is_link_stat(SimpleNamespace(st_mode=stat.S_IFLNK))
     assert audit._is_link_stat(SimpleNamespace(st_mode=dirmode, st_file_attributes=reparse,
-                                               st_reparse_tag=stat.IO_REPARSE_TAG_MOUNT_POINT))
+                                               st_reparse_tag=mount_tag))
     assert audit._is_link_stat(SimpleNamespace(st_mode=dirmode, st_file_attributes=reparse,
-                                               st_reparse_tag=stat.IO_REPARSE_TAG_SYMLINK))
+                                               st_reparse_tag=symlink_tag))
     # OneDrive 雲端檔（IO_REPARSE_TAG_CLOUD_6）與重複資料刪除（IO_REPARSE_TAG_DEDUP）是真實目錄。
     for tag in (0x9000601A, 0x80000013):
         assert not audit._is_link_stat(SimpleNamespace(st_mode=dirmode, st_file_attributes=reparse, st_reparse_tag=tag))
