@@ -381,7 +381,11 @@ def _eval_hook_expr(node: ast.AST | None, env: dict[str, str]) -> str | None:
         if not right:
             return None
         left = _eval_hook_expr(node.left, env)
-        return f"{left.rstrip('/\\')}/{right.lstrip('/\\')}" if left else right
+        if not left:
+            return right
+        left_part = left.rstrip("/\\")
+        right_part = right.lstrip("/\\")
+        return f"{left_part}/{right_part}"
     if isinstance(node, ast.Call):
         fn_name = node.func.id if isinstance(node.func, ast.Name) else (
             node.func.attr if isinstance(node.func, ast.Attribute) else ""
