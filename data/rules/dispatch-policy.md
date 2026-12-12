@@ -25,6 +25,24 @@ policy_version: 1
 # 選配類別（opt_in: true，2026-11-26 定案）：多數訂閱方案沒有 Fable 5.2，所以 claude-fable 不再自動算進原生子代理。
 #   個人層 dispatch.md 寫 opt_in_classes: [claude-fable]，或在某個實例的 classes 列出它，才會出現；
 #   沒宣告的人，含 Fable 的選項自動跳過，改走標了 fallback_for: claude-fable 的 Opus 備援（不會出現派不出去的級別）。
+# 主控評估與派工名冊分開。下列是外部主控的評估範本，只有實際參與工作包才記帳。
+# 不從 T3 Muse Code 的啟停判定 Omi 是否存在，也不在 model_classes、priors 或實例表虛設模型。
+external_controllers:
+  omi:
+    name: Omi (Muse)
+    scope: outside_t3
+    direct: [clarify_scope, verify_sources, reuse_memory, schedule, coordinate_devices, dispatch, accept, follow_up]
+    delegate: [bounded_implementation, independent_review, isolated_verification]
+    cost_bucket: controller_subscription
+    metrics: [accepted, rework, unnecessary_dispatches, elapsed_seconds, quota_delta]
+probe_classes: {}
+# 同一職務逐軸比較。apply 會展開所有 codex-astra 主路由及審查位為 codex-astra63 優先、原版 fallback_for。
+# 不改用戶授權，不讓舊代試行標記進入新版。任何額外劣勢都須列入 comparison。
+model_upgrades:
+  codex-astra:
+    successor: codex-astra63
+    comparison: {price: equal, allowance: better, speed: better, coding: better, reasoning: equal, review: equal, compatibility: equal, risk: equal}
+    evidence: "2026-12-12 使用者裁決與 OmniKit 先驗。review 為推估。docs/proposals/2026-12-12-quota-dispatch.md 第 2 節"
 model_classes:
   claude-fable:        {model: claude-fable-5-2,            driver: claudeAgent, default_thinking: high,   max_thinking: max,  opt_in: true}
   claude-opus:         {model: claude-opus-5-5,             driver: claudeAgent, default_thinking: medium, max_thinking: max}
@@ -35,14 +53,14 @@ model_classes:
   gemini-orchestrator: {model: gemini-pro-orchestrator-neon, driver: antigravity, default_thinking: xhigh, max_thinking: xhigh}
   antigravity-opus:    {model: claude-opus-5-5,             driver: antigravity, default_thinking: high,   max_thinking: high}
 # GPT（Codex）類別（2026-11-30 Q5 選 1；依 2026-11-29 實測 40/40 格與 T3 實查）：driver codex，思考參數叫 reasoningEffort。
-#   T3 的 serviceTier 預設是 priority（會加倍耗額），Astra 與 Terra 的 reasoningEffort 預設是 low，所以派 GPT 一律顯式帶
-#   reasoningEffort 與 options 的 serviceTier: default（show、brief 都會印；check 會擋少了 serviceTier: default 的 codex 類別）。
-#   實際傳參以 orchestrator_capabilities 查到「該實例」支援的選項為準（2026-12-01 Astra 實測）：有 serviceTier 選項的實例
-#   （例如 Kai 的 codex）必帶 serviceTier: default；沒有這個選項的實例（例如 Anne）就省略不傳，只帶 reasoningEffort。
-#   類別裡的 options 照樣保留（check 與測試靠它守住「有選項就一定帶 default」），省略只發生在派送那一步。
+#   T3 預設依實例與型號而異（2026-12-12 兩個 6.3 Astra 均列 low、default），所以派 GPT 一律顯式帶
+#   reasoningEffort 與 brief 算出的 serviceTier。類別預設 default。個人實例的 codex_priority_until 須含時區，截止點不含。
+#   已確認 Business 優惠的實例到 2026-12-30 23:59 台北時間用 priority，次日 00:00 起自動 default。
+#   僅在實例廣告對應選項時傳送，換實例或跨期限須重取 brief。persistent 僅接受點名，獨立於固定檔位。
 #   max、ultra 不當任何路由預設（check 會擋），只在使用者明確指定時用；ultra 會自動拆子代理，耗額與耗時未實測。
-#   舊代（gpt-6.1-sol、gpt-6-astra、gpt-6-sol、gpt-5.6-*）不進類別。GPT 先當可選備援與審查者，不搶現有第一順位（見 trials.gpt-shadow）。
+#   舊代（gpt-6.1-sol、gpt-6-astra、gpt-6-sol、gpt-5.6-*）不進類別。6.3 Astra 是原 Astra 職務的正式主力，6.2 Astra 僅備援。Sol 保留原試行。
   codex-sol:           {model: gpt-6.2-sol,                 driver: codex,       default_thinking: medium, max_thinking: ultra, options: {serviceTier: default}}
+  codex-astra63:       {model: gpt-6.3-astra, driver: codex, default_thinking: high, max_thinking: ultra, options: {serviceTier: default}, manual_modes: [persistent]}
   codex-astra:         {model: gpt-6.2-astra,               driver: codex,       default_thinking: low,    max_thinking: ultra, options: {serviceTier: default}}
   codex-terra:         {model: gpt-6.1-terra,               driver: codex,       default_thinking: low,    max_thinking: ultra, options: {serviceTier: default}}
   codex-luna:          {model: gpt-6-luna,                  driver: codex,       default_thinking: medium, max_thinking: max,   options: {serviceTier: default}}
@@ -85,7 +103,7 @@ tasks:
 # - 雙向對等跨家審查（審查者不比作者弱）：Claude 產出 → Gemini 4 Carbon high 審；Gemini（Carbon／Neon）重要產出 → Claude Fable 5.2 high 審
 #   （有 Fable 時不用 Opus 審 Carbon；沒有 Fable 才退回 Opus xhigh，回報註明審查者是備援）。
 # - 只有一家模型（例如只有 Claude）：跨家第二意見全部跳過，不會出現同模型自己審自己。
-# GPT（2026-11-30 Q5 選 1，暫行，照 2026-11-29 實測報告「七種工作流」）：路由選項排在現有選項之後當可選備援（標 trial: gpt-shadow），
+# GPT：依 model_upgrades 展開主選與備援。6.3 Astra 不套 gpt-shadow，保留原有跨家順序。
 #   輪到它代表前面都派不出去；只訂 GPT 的人照它派。審查：Claude 或 Gemini 產出 → GPT-6.2-Sol high（排在 Carbon 與 Claude 審查者之後、
 #   Neon 備援之前；帳務、風控、下單與 architecture 用 Sol xhigh 或 Astra high）；GPT 產出 → Carbon high 或 Opus xhigh（現有項目，依作者家族自動排除同家）。
 #   Fable 的第二意見寫 author_families: [gemini]，只審 Gemini 產出；GPT 產出不派 Fable，有 Fable 的人審 GPT 產出也照樣用
@@ -93,6 +111,8 @@ tasks:
 #   GPT 審查選項掛 usage_gate（本週用量 >= 80% 自動跳過，同 Fable）。沒有 GPT 實例的人，GPT 選項全部跳過，行為跟以前一樣。
 # second_opinion 選項可寫 author_families（只審這些家族的產出），例如 Neon 只當審 Claude 的備援。
 levels:
+  # 共享目錄保留有訂閱者的 Claude 類別。停用實例不派，即使目錄仍列出模型。
+  # 無 Claude 的 profile 以 classes: [] 及 exclude_models 排除 Fable、Opus、Sonnet，勿自動借用第三方桶。
   medium:
     name: 中
     route:
@@ -158,14 +178,14 @@ levels:
       - class: codex-astra
         thinking: high
         trial: gpt-shadow
-        note: GPT 可選備援（影子試行）：GPT-6.2-Astra high；只訂 GPT 的人高級用它
+        note: Astra high，依 model_upgrades 先派 6.3，無可用實例再用 6.2
     second_opinion:
       - {class: gemini-carbon, thinking: high, role: 跨家唯讀審查 Claude（Fable／Opus）的產出（Carbon high，審查者不比作者弱）}
       - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家唯讀審查 Gemini（Carbon／Neon）的重要產出（有 Fable 時用 Fable 5.2 high，不降級用 Opus 審 Carbon）}
       - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 審 GPT 產出（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 重要產出的備援（回報註明審查者是備援）}
       - {class: codex-sol, thinking: high, tasks: [synthesis, major-change, design-decision], usage_gate: below_threshold, role: GPT 可選審查者：審 Claude 或 Gemini 產出（Sol high；Carbon 或 Claude 審查者不可用時接手）}
       - {class: codex-sol, thinking: xhigh, tasks: [accounting, risk, orders], usage_gate: below_threshold, role: GPT 可選審查者：帳務、風控、下單用 Sol xhigh}
-      - {class: codex-astra, thinking: high, tasks: [accounting, risk, orders], usage_gate: below_threshold, role: GPT 高風險審查備援（Astra high）}
+      - {class: codex-astra, thinking: high, tasks: [accounting, risk, orders], usage_gate: below_threshold, role: GPT 高風險審查備援（Astra high，依 model_upgrades 選版）}
       - {class: gemini-pro, thinking: xhigh, author_families: [claude], role: Carbon 不可用時審 Claude Opus 產出的備援（Neon xhigh）}
   higher:
     name: 更高
@@ -173,7 +193,7 @@ levels:
       - {class: gemini-pro, thinking: xhigh, role: 前置苦工：讀程式、重現錯誤、縮小範圍、列假設與證據，不改檔；交由主路由定案}
     route:
       - {class: claude-opus, thinking: xhigh, note: 維持 Opus 5.5 xhigh（不預設 max）；仍無法收斂或遇高風險架構／重要統整時，有 Fable 才升 Fable 5.2 high}
-      - {class: codex-astra, thinking: xhigh, trial: gpt-shadow, note: GPT 可選備援（影子試行）：難題用 GPT-6.2-Astra xhigh；只訂 GPT 的人用它}
+      - {class: codex-astra, thinking: xhigh, trial: gpt-shadow, note: 難題用 Astra xhigh，依 model_upgrades 選版}
     second_opinion:
       - {class: gemini-carbon, thinking: high, role: 跨家唯讀審查 Claude Opus 的修法（Carbon high）}
       - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家唯讀審查 Gemini 的修法（Fable 5.2 high）}
@@ -195,7 +215,7 @@ levels:
     route:
       - {class: claude-fable, thinking: high, role: 兩階段防迎合盲審（Stage 1 零錨定獨立設計寫盤 → Stage 2 讀提案對決；強制隔離記憶注入；死結才 xhigh）}
       - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 沒有 Fable 時的兩階段盲審（Opus 5.5 xhigh；協定與記憶隔離照 blind_review）}
-      - {class: codex-astra, thinking: xhigh, trial: gpt-shadow, role: GPT 可選備援（影子試行）：兩階段盲審用 GPT-6.2-Astra xhigh（協定與記憶隔離照 blind_review）}
+      - {class: codex-astra, thinking: xhigh, trial: gpt-shadow, role: 兩階段盲審用 Astra xhigh（協定與記憶隔離照 blind_review）}
     second_opinion:
       - {class: gemini-carbon, thinking: high, role: 跨家架構盲審（作者或主審是 Claude 時用 Carbon high；強制隔離記憶注入）}
       - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家架構盲審（作者或主審是 Gemini 時用 Fable 5.2 high；強制隔離記憶注入）}
@@ -233,10 +253,15 @@ escalation:
   - {from: codex-luna, to: codex-sol, thinking: high, why: Luna 驗收不過，升 Sol high 重跑}
   - {from: codex-terra, to: codex-sol, thinking: high, why: Terra 驗收不過（瀏覽器操作以外的題），升 Sol high 重跑}
   - {from: {class: codex-sol, thinking: medium}, to: {class: codex-sol, thinking: high}, why: Sol medium 驗收不過，升 Sol high 重跑}
-  - {from: {class: codex-sol, thinking: high}, to: {class: codex-astra, thinking: high}, why: Sol high 驗收不過，改由 Astra high 定案重跑}
-  - {from: {class: codex-sol, thinking: xhigh}, to: {class: codex-astra, thinking: xhigh}, why: Sol xhigh（驗收）不過，改由 Astra xhigh 重跑}
+  - {from: {class: codex-sol, thinking: high}, to: {class: codex-astra63, thinking: high}, why: Sol high 驗收不過，改由 Astra high 定案重跑}
+  - {from: {class: codex-sol, thinking: high}, to: {class: codex-astra, thinking: high}, when: 6.3 不可用, why: Sol high 驗收不過，改由 Astra high 定案重跑}
+  - {from: {class: codex-sol, thinking: xhigh}, to: {class: codex-astra63, thinking: xhigh}, why: Sol xhigh（驗收）不過，改由 Astra xhigh 重跑}
+  - {from: {class: codex-sol, thinking: xhigh}, to: {class: codex-astra, thinking: xhigh}, when: 6.3 不可用, why: Sol xhigh（驗收）不過，改由 Astra xhigh 重跑}
+  - {from: {class: codex-astra63, thinking: high}, to: {class: codex-astra63, thinking: xhigh}, why: Astra high 驗收不過，升 Astra xhigh}
   - {from: {class: codex-astra, thinking: high}, to: {class: codex-astra, thinking: xhigh}, why: Astra high 驗收不過，升 Astra xhigh}
+  - {from: {class: codex-astra63, thinking: xhigh}, to: {class: claude-opus, thinking: xhigh}, once: true, when: 有 Claude 實例（原生子代理或 T3）, why: Astra xhigh 仍不過時換家改由 Opus xhigh 定案（僅一次；仍不過照 Opus xhigh 的終點停下）}
   - {from: {class: codex-astra, thinking: xhigh}, to: {class: claude-opus, thinking: xhigh}, once: true, when: 有 Claude 實例（原生子代理或 T3）, why: Astra xhigh 仍不過時換家改由 Opus xhigh 定案（僅一次；仍不過照 Opus xhigh 的終點停下）}
+  - {from: {class: codex-astra63, thinking: xhigh}, to: stop, when: 沒有 Claude 實例, why: 只有 GPT 的人以 Astra xhigh 為升級終點，仍不過就停下來回報【等你決定】（max、ultra 只在使用者明確指定時開）}
   - {from: {class: codex-astra, thinking: xhigh}, to: stop, when: 沒有 Claude 實例, why: 只有 GPT 的人以 Astra xhigh 為升級終點，仍不過就停下來回報【等你決定】（max、ultra 只在使用者明確指定時開）}
 
 # 管道。
@@ -261,7 +286,7 @@ channels:
     thinking: >-
       t3 v0.1.12（2026-11-25 查 --help 確認）已支援 --option id=value（Claude 用 --option effort=high；Antigravity 用 --option thought_level=xhigh）。
       Antigravity 的模型也可把程度寫進模型代號（gemini-4-hydrogen-xhigh）；Gemini 一定要明確帶程度（路由選項都是 high 以上；Carbon 最高 high；Neon、Hydrogen 最高 xhigh），
-      不帶就不知道後端用哪一級。GPT（codex 實例）帶 --option reasoningEffort=high --option serviceTier=default，兩個都要寫（T3 預設 priority 會加倍耗額）
+      不帶就不知道後端用哪一級。GPT（codex 實例）帶 --option reasoningEffort=high --option serviceTier=<brief 給的值>，兩個都要寫
       【待驗證：t3 CLI 對 codex 的 --option 寫法還沒實測；delegate_task 帶 options 已於 2026-11-29 實測通過】。
     settle: >-
       t3 CLI 目前沒有 settle 子指令。主控有 T3 MCP 就用 t3_thread_organize 結案（見 t3_thread_launch）；沒有就在回報裡
@@ -277,7 +302,7 @@ channels:
   delegate_task:
     use: 在 T3 裡跨供應商（Gemini／Antigravity）、要獨立 worktree、要指定別的帳號實例（providerInstanceId）
     thinking: >-
-      思考程度：在 target.options 傳 {thought_level: "xhigh"}（Claude 傳 {effort: "high"}；GPT 傳 {reasoningEffort: "high", serviceTier: "default"}，
+      思考程度：在 target.options 傳 {thought_level: "xhigh"}（Claude 傳 {effort: "high"}；GPT 傳 {reasoningEffort: "high", serviceTier: "<brief 給的值>"}，
       2026-11-29 實測 gpt-6.2-sol 帶這兩個選項回傳 OK），或直接寫帶程度的代號（gemini-4-hydrogen-xhigh）。
       T3 介面若對目錄外的代號（如 gemini-pro-orchestrator-neon、antigravity 的 claude-opus-5-5）標示未列出，後端仍正常轉送執行（2026-11-25 實測通過）。
     note: >-
@@ -303,7 +328,7 @@ channels:
       t3_thread_launch 的 modelSelection.options 是陣列，例如 [{id: "thought_level", value: "xhigh"}]。id 依 provider 不同：
       claudeAgent 系列用 effort（low、medium、high、xhigh、max、ultrathink），antigravity 用 thought_level（low、medium、high、xhigh；
       Carbon 最高 high；個人層 forbid_thinking 禁用的檔位不要用），codex 用 reasoningEffort（low 到 ultra；Luna 沒有 ultra）並另加
-      {id: "serviceTier", value: "default"}；實際可用的值以 orchestrator_capabilities 查到的為準（2026-11-25 實查 7 個 Antigravity 實例皆列出 Neon、Hydrogen、Carbon）。
+      {id: "serviceTier", value: "<brief 給的值>"}；實際可用的值以 orchestrator_capabilities 查到的為準（2026-11-25 實查 7 個 Antigravity 實例皆列出 Neon、Hydrogen、Carbon）。
     settle: >-
       t3_thread_organize 帶 action settle 與 threadId，再用 t3_thread_read 回讀確認 settled 是 true（2026-11-18 實測）。
       獨立開出的審查／調研子線產出報告落盤後，自動將結論同步回對應專案 NOW.md 並自 settle（不留在側邊欄製造噪音），
@@ -409,6 +434,7 @@ second_opinion_burn:
     gemini-pro:    {class: gemini-carbon, thinking: high}
     gemini-fast:   {class: gemini-carbon, thinking: high}
     codex-sol:     {class: codex-astra,   thinking: high}
+    codex-astra63: {class: codex-sol,     thinking: xhigh}
     codex-astra:   {class: codex-sol,     thinking: xhigh}
 
 usage_signal:
@@ -478,7 +504,7 @@ trials:
     note: >-
       2026-11-27 拍板 3A：到期直接結案並保留為 medium 第 5 順位低優先退路，維持統計門檻監控。
     control_every: 0
-  # GPT 影子試行（2026-11-30 Q5 選 1）：GPT 選項先當可選備援與審查者；照 2026-11-29 實測報告第三層，
+  # 舊版 GPT 影子試行（僅 Sol、6.2 Astra）：照 2026-11-29 實測報告第三層，
   # 每個準備轉正的角色（級別 × 角色 × 類別）累積 >= 20 筆實地可評樣本、附 Wilson 95% 區間才判定。stats 只印建議，不自動改路由。
   # require_tag（2026-12-01 PR #30 審查修正）：只算帶試行標記的紀錄（brief 選到標 trial: gpt-shadow 的路由時，log 樣板印 --trial，
   # brief --track 的 pending 也會帶到 log --from-brief），而且級別、類別、檔位、任務要對得上那個路由選項，角色要是路由角色

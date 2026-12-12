@@ -388,7 +388,7 @@ def infer_t3_instance_classes(iid, driver, pol=None, *, home=None, environ=None,
     for cname, cfg in mc.items():
         if not isinstance(cfg, dict) or cfg.get("driver") != driver:
             continue
-        if cfg.get("opt_in") and cname not in opt_set:
+        if dispatch.probe_only(pol, driver, cfg.get("model")) or (cfg.get("opt_in") and cname not in opt_set):
             continue
         m = cfg.get("model")
         if isinstance(m, str) and norm(m) in vis_norm:
@@ -1140,6 +1140,9 @@ def probe_plan(catalog, rows, mine, rates, only=None, roles=None, pol=None, *,
         steps, skipped, reprobe_cands = [], [], []
         for m in models:
             mid = m["id"]
+            if pol and dispatch.probe_only(pol, drv, mid):
+                skipped.append({"model": mid, "why": "僅限 roster 流程，以 brief --probe 指定實例與類別"})
+                continue
             st, why = model_status(mid, avail, mine, rates, drv_roles, driver=drv)
             if st == "filtered":
                 skipped.append({"model": mid, "why": why})
@@ -1184,6 +1187,11 @@ def probe_plan(catalog, rows, mine, rates, only=None, roles=None, pol=None, *,
                     if o.get("id") == "serviceTier" and "default" in (o.get("values") or []):
                         step["inject_options"] = {"serviceTier": "default"}
                         break
+            if drv == "codex" and "serviceTier" in step.get("inject_options", {}):
+                tier = dispatch.codex_service_tier(mine, iid)
+                supported = next((o.get("values") for o in m.get("options") or []
+                                  if o.get("id") == "serviceTier"), None) or []
+                step["inject_options"]["serviceTier"] = tier if tier in supported else "default"
             steps.append(step)
         entry = {
             "instance": iid,
@@ -1207,7 +1215,7 @@ PROBE_PROMPT = ("探測：只回一行「OK <模型> <你目前讀到的 OmniKit
 
 def probe_steps_text(plan):
     lines = ["探測步驟（T3 MCP；同供應商嚴格序列 1 條 1 條跑，絕不並發；一個實例一條對話）：",
-             "  1. t3_thread_launch 開對話（providerInstanceId＝實例、第一個模型、程度照下表；Codex 有 serviceTier 必帶 default），送：" + PROBE_PROMPT,
+             "  1. t3_thread_launch 開對話（providerInstanceId＝實例、第一個模型、程度照下表；Codex 有 serviceTier 照本次計畫，跨期限重算），送：" + PROBE_PROMPT,
              "  2. 其餘模型：t3_thread_configure 換模型與程度 → t3_thread_send（mode queue）同一句 → t3_thread_wait",
              "  3. 記每個模型：能不能用、回覆的規則版本、耗時（失敗附 error_text，建議保留該實例之 models_fingerprint；未填時 probe-record 會自動從本機環境快照補齊）；寫成 JSON 交給 probe-record",
              "  4. t3_thread_organize 帶 action settle 結案，回讀確認 settled: true"]
@@ -1372,7 +1380,8 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
     rows = registry(t3_map, mine, load_terms(data), pol=eff_pol)
     reg = by_id(rows)
     rates = rates_index() if rates is None else rates
-    avail = instance_models(state)
+    matrix = load_matrix(state)
+    avail = {iid: list(rec.get("models") or {}) for iid, rec in matrix.items()}
     roles_all = role_models(pol)
     pdoc = account_pool.load_dispatch_state(state) if pool_doc is None else pool_doc
     shared_agy = account_pool.deskcat_agy_snapshot() if any(r["driver"] == "antigravity" for r in rows) else {}
@@ -1429,6 +1438,9 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
         ok, why = can_auto(r, "auto_dispatch")
         if not ok:
             return False, why
+        record = (matrix.get(iid, {}).get("models") or {}).get(model) or {}
+        if record.get("status") == "denied":
+            return False, "該實例已拒絕此模型，待重新驗證"
         blk, bwhy, _ = account_pool.is_blocked(pdoc, iid, driver=r["driver"], model=model)
         if blk:
             return False, bwhy

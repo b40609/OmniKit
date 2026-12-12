@@ -1122,6 +1122,8 @@ def _extract_candidates(
     for cname, cfg in classes.items():
         if not isinstance(cfg, dict):
             continue
+        if dispatch.probe_only(pol, cfg.get("driver"), cfg.get("model")):
+            continue
         if cfg.get("opt_in") and cname not in opt_in_declared and cname not in declared_classes:
             continue
         drv = str(cfg.get("driver") or "")
@@ -1158,7 +1160,7 @@ def _extract_candidates(
     # 納入環境發現但尚未登記在 model_classes 的新模型（auto:<slug>）
     for drv, mdict in inv_models_by_drv.items():
         for mid, sup in mdict.items():
-            if (drv, mid) in seen_models:
+            if (drv, mid) in seen_models or dispatch.probe_only(pol, drv, mid):
                 continue
             st, _ = accounts.model_status(mid, None, mine, rates, driver=drv)
             if st == "filtered":
@@ -1223,6 +1225,16 @@ def compile_plan(
         benchmarks=benchmarks, inventory=inventory, capabilities=capabilities,
         terms=terms, rates=rates, now=now_dt,
     )
+
+    def prefer_upgrades(options):
+        # 只重排已過職務下限的候選，不新增被排除的模型，也不提升其他家族。
+        by_class = {o["class"]: o for o in options}
+        for old in pol.get("model_upgrades") or {}:
+            new = dispatch.preferred_classes(pol, old)[0]
+            if new != old and old in by_class and new in by_class and not by_class[old].get("pinned"):
+                i, j = options.index(by_class[old]), options.index(by_class[new])
+                if i < j:
+                    options.insert(i, options.pop(j))
 
     duties_out: dict[str, Any] = {}
     explained: dict[str, list[dict[str, Any]]] = {}
@@ -1315,6 +1327,7 @@ def compile_plan(
             return (0 if e["pinned"] else 1, 0 if e["has_evidence"] else 1, c_rank, t_rank, -qual, -lo90, e["class"])
 
         pool.sort(key=_sort_key)
+        prefer_upgrades(pool)
         blocked_floor = (on_miss == "hard_stop" and not pool)
         duties_out[duty] = {
             "duty": duty,
@@ -1405,6 +1418,7 @@ def compile_plan(
                     audit_rows.append({"class": c["class"], "tier": t, "eligible": False, "why": f"未達 reviewer_arch 基礎門檻 <= T2（目前 {t or '未知 null'}）"})
             rev_cands.sort(key=lambda x: (x[0], x[1], x[2]))
             lv_opts = [x[3] for x in rev_cands]
+        prefer_upgrades(lv_opts)
         reviews_by_level[lv_name] = lv_opts
         review_floor_audit[lv_name] = audit_rows
 

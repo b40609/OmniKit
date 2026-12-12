@@ -84,6 +84,7 @@ jobs:
       - run: uv run engine/skills/omnikit-dispatch/scripts/run.py brief --task synthesis > /dev/null
       # 帳號池第一、二、三階段：名冊與規約表、模型淘汰過濾、探測計畫、狀態機與接手順序、煙霧題組／試用／每週差異、多使用者建議器
       - run: uv run engine/scripts/accounts.py --selftest
+      - run: uv run engine/scripts/model_roster.py --selftest
       - run: uv run engine/scripts/accounts.py check
       - run: uv run engine/scripts/accounts.py scan > /dev/null
       - run: uv run engine/scripts/account_pool.py --selftest
