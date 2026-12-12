@@ -16,10 +16,13 @@ description: 防假完工真機驗收：在宣告完成前抓出假綠燈（.ski
 ```powershell
 uv run ~/.omnikit/current/engine/scripts/wiring_audit.py --project "<目前專案絕對路徑>"
 ```
-- 發現偷加 `.skip`／`xit`／`@pytest.mark.skip`、CI `|| true`、斷頭腳本或未解衝突標記時，**當場修好程式碼與測試**，嚴禁刪除測試混過去。
+- `--selftest` 單獨執行掃描器自測。和專案稽核參數併用時會回傳 2。
+- 用 `--project <路徑> --json` 核對 `scanned_files` 與 `scanned_by_extension`。衝突檢查掃工作樹中的 JS／TS（含模組與 JSX／TSX）、Python、PowerShell、Shell、Vue、Svelte、HTML、CSS、JSON 與 YAML。零檔、讀取失敗、缺目標或查到異常回傳 1。警告另列於 `warnings`。連結只列警告。`build`、`dist`、`target` 與 `.pytest_cache` 只掃 Git 已追蹤的檔案。
+- Git 模式檢查差異新增行及未追蹤的測試檔和 GitHub workflow，辨識無條件 skip、獨佔測試及 CI 吞錯。非 Git 目錄仍能查衝突與根目錄 package.json 直接引用的腳本。`--staged` 只縮限 Git 差異；要強制檢查 Python 考卷斷言，加 `--check-tests`。發現異常時，修好程式碼與測試。
 - 印出「淨刪 N 個測試定義或斷言」警告（不影響結束碼）時，逐檔確認是不是重構誤刪；確定是正當退役，就在 commit 訊息寫 `tests-removed: <理由>`（還沒 commit 時設環境變數 `OMNIKIT_TESTS_REMOVED=<理由>`）。
 
 ### 2. 真實無 Mock 啟動（Walking Skeleton）
+- 空 catch／except、動態腳本路徑與 Mock 回應須透過失敗情境和實際執行核對。OmniKit 無塵室要驗證瀏覽器時單獨使用 `--require-browser`，並確認 JSON 的 `browser_verified` 為 true。
 - **後端／API／CLI／安裝腳本**：在真實環境（或乾淨暫存目錄，不用 `-WhatIf` 乾跑代替）實際啟動服務或執行完整指令，確認結束碼為 0、健康檢查回應正常、無未捕獲例外。
 - **刪舊功能時**：搜尋全專案文件、設定檔與 UI 是否還殘留舊名稱、舊參數或舊連結。
 

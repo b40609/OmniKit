@@ -19,7 +19,7 @@
 
 用法：
   uv run engine/scripts/cleanroom_e2e.py --selftest          # 跨平台離線無塵室契約驗收（CI 必跑）
-  uv run --with playwright engine/scripts/cleanroom_e2e.py   # 含真實 Chromium + WebKit 雙視口瀏覽器實測
+  uv run --with playwright engine/scripts/cleanroom_e2e.py --require-browser  # 真實 Chromium + WebKit 雙視口瀏覽器實測
 """
 from __future__ import annotations
 
@@ -482,12 +482,13 @@ def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="OmniKit 無塵室真實全旅程端對端與真瀏覽器驗收閘門")
-    parser.add_argument("--selftest", action="store_true", help="執行離線無塵室契約測試")
-    parser.add_argument("--require-browser", action="store_true", help="強制要求執行真實 Playwright Chromium + WebKit 檢查")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--selftest", action="store_true", help="執行離線無塵室契約測試")
+    mode.add_argument("--require-browser", action="store_true", help="強制要求執行真實 Playwright Chromium + WebKit 檢查")
     parser.add_argument("--out", type=Path, default=None, help="輸出 JSON 驗證證據檔路徑")
     args = parser.parse_args(argv)
 
-    rc, report = run_cleanroom(require_browser=args.require_browser and not args.selftest)
+    rc, report = run_cleanroom(require_browser=args.require_browser)
     if args.out:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

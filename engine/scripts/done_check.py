@@ -51,6 +51,7 @@ codex_hooks.py（Stop）、sync.py 的 Antigravity 薄 plugin（Stop）。
                                             回放 ~/.claude*/projects 與 CLAUDE_CONFIG_DIR 的對話紀錄，算擋下模式的攔截率
 """
 import json
+import logging
 import os
 import re
 import subprocess
@@ -62,7 +63,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from claim_check import last_message, read_jsonl
-from transcript_parser import _agy_arg, _epoch, _parse_ts, normalize  # noqa: F401
+from transcript_parser import _agy_arg, _epoch, _parse_ts, normalize
 
 OFF = ("0", "off", "false", "no")
 GIT_TIMEOUT = 4  # 每個 git 指令的逾時（秒）；hook 本身的逾時在註冊時設 15 秒
@@ -93,7 +94,7 @@ CODE_EXTS = {".py", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svel
 DOC_EXTS = {".md", ".markdown", ".mdx", ".txt", ".rst", ".log", ".done"}
 DONE_CLAIM_TEXT = re.compile(r"(?:已完成|已經完成|修好了|已經幫你.*修好|全部通過|測試全過|改好了|done\b|all tests pass)", re.IGNORECASE)
 FAKE_GREEN_LINE_RE = re.compile(
-    r"(?:\b(?:it|test|describe)\.skip\s*\(\s*['\"`]|\b(?:xit|xdescribe|xtest)\s*\("
+    r"(?:\b(?:it|test|describe)\.skip\s*\(\s*(?:['\"`]|(?P<empty_skip>\)))|\b(?:xit|xdescribe|xtest)\s*\("
     r"|\b(?:it|test|describe)\.only\s*\(|\b(?:it|test)\.todo\s*\("
     r"|@pytest\.mark\.skip\b(?!if)|@unittest\.skip\s*\()"
 )
@@ -447,7 +448,20 @@ def _is_test_or_ci_rel(rel_path: str) -> bool:
     return bool(TEST_FILE_NAME_RE.search(name)) or (norm.startswith(".github/workflows/") and norm.endswith((".yml", ".yaml")))
 
 
-def _scan_diff_for_fakegreen(diff_out: str, exempt: set[str], only_files: set[str] | None) -> list:
+def _blocking_skip(line: str, file: str, hints: list | None) -> bool:
+    # 空參數跳過只提醒；保留結算前既有的阻擋條件，且同一行的其他違規仍要檢查。
+    for match in FAKE_GREEN_LINE_RE.finditer(line):
+        if match.lastgroup != "empty_skip":
+            return True
+        if hints is not None:
+            hint = ("skip-no-args", f"{file} 有無條件跳過測試的空參數呼叫")
+            if hint not in hints:
+                hints.append(hint)
+    return False
+
+
+def _scan_diff_for_fakegreen(diff_out: str, exempt: set[str], only_files: set[str] | None,
+                             hints: list | None = None) -> list:
     cur_file = ""
     for line in diff_out.splitlines():
         if line.startswith("+++ b/"):
@@ -463,11 +477,11 @@ def _scan_diff_for_fakegreen(diff_out: str, exempt: set[str], only_files: set[st
         stripped = added.strip()
         if not stripped or stripped.startswith(("#", "//", "/*", "*")):
             continue
-        if FAKE_GREEN_LINE_RE.search(added):
+        if _blocking_skip(added, cur_file, hints):
             return [("fake-green", f"偵測到新增假綠燈跳過標記（{cur_file}：{stripped[:90]}），請修好測試而非跳過")]
-        if cur_file.startswith(".github/workflows/") and cur_file.endswith((".yml", ".yaml")):
-            if CI_SWALLOW_LINE_RE.search(added) and "fakegreen-allow" not in added:
-                return [("fake-green", f"偵測到 CI workflow 吞錯設定（{cur_file}：{stripped[:90]}）")]
+        if (cur_file.startswith(".github/workflows/") and cur_file.endswith((".yml", ".yaml"))
+                and CI_SWALLOW_LINE_RE.search(added) and "fakegreen-allow" not in added):
+            return [("fake-green", f"偵測到 CI workflow 吞錯設定（{cur_file}：{stripped[:90]}）")]
     return []
 
 
@@ -478,6 +492,7 @@ def fakegreen_problems(
     *,
     session_start: float | None = None,
     include_committed: bool = False,
+    hints: list | None = None,
 ) -> list:
     """掃描工作區變更、本對話新提交與新建未追蹤測試檔是否偷加無條件假綠燈跳過標記（修根因 E 與 F）。"""
     if only_files is not None and len(only_files) == 0 and not include_committed:
@@ -486,7 +501,7 @@ def fakegreen_problems(
     exempt = {"engine/scripts/wiring_audit.py", "engine/scripts/done_check.py", "engine/scripts/cleanroom_e2e.py", "engine/scripts/harness_hooks.py"}
     rc, out = run(["diff", "HEAD", "--unified=0"])
     if rc == 0 and out.strip():
-        hits = _scan_diff_for_fakegreen(out, exempt, only_files)
+        hits = _scan_diff_for_fakegreen(out, exempt, only_files, hints)
         if hits:
             return hits
 
@@ -494,7 +509,7 @@ def fakegreen_problems(
         since_epoch = max(0, int(session_start) - 2)
         rc_c, out_c = run(["log", f"--since=@{since_epoch}", "-p", "--unified=0"])
         if rc_c == 0 and out_c.strip():
-            hits_c = _scan_diff_for_fakegreen(out_c, exempt, only_files if only_files else None)
+            hits_c = _scan_diff_for_fakegreen(out_c, exempt, only_files if only_files else None, hints)
             if hits_c:
                 return hits_c
 
@@ -520,7 +535,7 @@ def fakegreen_problems(
                 s = raw_ln.strip()
                 if not s or s.startswith(("#", "//", "/*", "*")):
                     continue
-                if FAKE_GREEN_LINE_RE.search(raw_ln):
+                if _blocking_skip(raw_ln, rel, hints):
                     return [("fake-green", f"新建測試檔含有假綠燈跳過標記（{rel}：{s[:90]}），請修好測試而非跳過")]
                 if is_wf and CI_SWALLOW_LINE_RE.search(raw_ln) and "fakegreen-allow" not in raw_ln:
                     return [("fake-green", f"新建 CI workflow 含吞錯設定（{rel}：{s[:90]}）")]
@@ -687,15 +702,17 @@ def _test_tamper_hints(cwd: str, only_files: set[str] | None) -> list[tuple[str,
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         import wiring_audit
         hits = wiring_audit.scan_test_tampering_ast(Path(cwd), only_files=only_files)
-    except Exception:
-        return []
+    except Exception as exc:
+        # 輔助查核壞掉時仍回傳本回合原有判定，詳細錯誤留給開啟除錯紀錄的呼叫端。
+        logging.getLogger(__name__).debug("考卷斷言查核無法完成", exc_info=True)
+        return [("test-protection-unavailable", f"無法檢查考卷斷言（{type(exc).__name__}）")]
     if not hits:
         return []
     first = hits[0]
     return [(
         "test-protection",
-        f"偵測到既有測試考卷斷言變動 {len(hits)} 處（首處 {first['file']}::{first['test']}）："
-        "請確認未為湊綠燈刪減或放寬斷言；若屬合法規格退役請於 commit 寫明 `tests-removed: <理由>`",
+        (f"偵測到既有測試考卷斷言變動 {len(hits)} 處（首處 {first['file']}::{first['test']}）："
+         "請確認未為湊綠燈刪減或放寬斷言；若屬合法規格退役請於 commit 寫明 `tests-removed: <理由>`"),
     )]
 
 
@@ -730,6 +747,7 @@ def check(
             only_files=scope_files,
             session_start=session_start,
             include_committed=session_committed,
+            hints=r.hints,
         )
     r.triggered = r.label or bool(r.done_paths) or (bool(fg_hits) and bool((message or "").strip()))
     if not r.triggered:

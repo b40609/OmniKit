@@ -28,12 +28,17 @@ from __future__ import annotations
 
 import argparse
 import ast
+import codecs
+import difflib
 import functools
+import io
 import json
 import operator
 import os
 import re
+import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -48,7 +53,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # 假綠燈作弊特徵（只比對無條件跳過與獨佔標記，排除 Playwright `test.skip(cond, reason)` 與 `@pytest.mark.skipif` 條件式跳過）
 FAKE_GREEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("test-skip-js", re.compile(r"\b(?:it|test|describe)\.skip\s*\(\s*['\"`]")),
+    ("test-skip-js", re.compile(r"\b(?:it|test|describe)\.skip\s*\(\s*(?:['\"`]|(?P<empty_skip>\)))")),
     ("xit-js", re.compile(r"\b(?:xit|xdescribe|xtest)\s*\(")),
     ("test-only-js", re.compile(r"\b(?:it|test|describe)\.only\s*\(")),
     ("test-todo-js", re.compile(r"\b(?:it|test)\.todo\s*\(")),
@@ -70,6 +75,10 @@ JS_TEST_ITEM_RES: tuple[re.Pattern[str], ...] = (
 )
 PY_EXTS = (".py",)
 JS_EXTS = (".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts")
+SCRIPT_EXTS = frozenset((*PY_EXTS, *JS_EXTS, ".ps1", ".psm1", ".sh", ".bash"))
+PROJECT_EXTS = SCRIPT_EXTS | {".vue", ".svelte", ".html", ".css", ".json", ".yaml", ".yml"}
+EXCLUDED_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".next"}
+CONFLICT_LINE = re.compile(r"^(<{7,}|>{7,})(?=[ \t\r\n]|$)")
 TESTS_REMOVED_RE = re.compile(r"(?im)^[ \t]*tests-removed[ \t]*:[ \t]*([^\s\r\n](?:[^\r\n]*[^\s\r\n])?)[ \t]*\r?$")
 TESTS_REMOVED_ENV = "OMNIKIT_TESTS_REMOVED"
 # 常駐共用規則（與 profiles.py 的 SHARED_RULES 同一組，測試會比對）：內文改了，baseline.md 的「規則版本：」就要跟著換，
@@ -138,20 +147,160 @@ def _run_git(cwd: Path, args: list[str]) -> tuple[int, str]:
     return rc, raw.decode("utf-8", errors="replace")
 
 
-def collect_diff(project_dir: Path, *, staged_only: bool = False, base_ref: str | None = None) -> tuple[str, list[str]]:
+def _snapshot_lines(project: Path, rel: str, oid: str, local: bool = False) -> list[str]:
+    if local:
+        path = project / rel
+        if not stat.S_ISREG(path.lstat().st_mode):
+            # 連結或非一般檔案不能靜默當成空檔，否則新增的行會被漏掃。
+            raise ValueError("工作樹路徑不是一般檔案（可能是連結），無法比對內容")
+        data = path.read_bytes()
+    elif not oid.strip("0"):
+        return []
+    else:
+        rc, data = _run_git_bytes(project, ["cat-file", "blob", oid])
+        if rc:
+            raise ValueError("無法讀取 Git blob")
+    with _project_text(io.BytesIO(data)) as stream:
+        return stream.read().splitlines()
+
+
+_GIT_C_ESCAPES = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
+
+
+def _git_quoted_end(text: str) -> int:
+    """回傳以 `"` 開頭的 Git 引號路徑結尾引號的位置。"""
+    i = 1
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+        elif text[i] == '"':
+            return i
+        else:
+            i += 1
+    raise ValueError(f"Git 路徑引號未結束：{text}")
+
+
+def _git_unquote(text: str) -> str:
+    """解開 Git C 風格引號路徑。八進位逸出是 UTF-8 位元組；core.quotepath=off 時未逸出的中文直接編回 UTF-8。"""
+    if not text.startswith('"'):
+        return text
+    if _git_quoted_end(text) != len(text) - 1:
+        raise ValueError(f"無法解析 Git 路徑：{text}")
+    out = bytearray()
+    i, end = 1, len(text) - 1
+    while i < end:
+        ch = text[i]
+        if ch != "\\":
+            out += ch.encode("utf-8")
+            i += 1
+        elif text[i + 1] in _GIT_C_ESCAPES:
+            out.append(_GIT_C_ESCAPES[text[i + 1]])
+            i += 2
+        elif re.fullmatch(r"[0-3][0-7]{2}", text[i + 1:i + 4]):
+            out.append(int(text[i + 1:i + 4], 8))
+            i += 4
+        else:
+            raise ValueError(f"無法解析 Git 路徑逸出：{text}")
+    return out.decode("utf-8")
+
+
+def _binary_new_path(block: str, files: str) -> str | None:
+    """從 `Binary files <a> and <b> differ` 取出新版路徑；刪除檔回 None。
+    路徑本身可能含 ` and b/`，不能用正規表示式在第一個分隔處切開。"""
+    for key in ("rename to ", "copy to "):
+        moved = re.search(rf"(?m)^{key}(.+)$", block)
+        if moved:
+            return _git_unquote(moved[1])
+    if files.endswith(" and /dev/null"):
+        return None
+    if files.startswith("/dev/null and "):
+        new = files[len("/dev/null and "):]
+    elif files.startswith('"'):
+        cut = _git_quoted_end(files) + 1
+        if files[cut:cut + 5] != " and ":
+            raise ValueError(f"無法解析 Git 二進位差異路徑：{files}")
+        new = files[cut + 5:]
+    else:
+        # 沒有改名時兩側是同一路徑，`a/P and b/P` 的切點固定在正中央。
+        half = (len(files) - 5) // 2
+        old, sep, new = files[:half], files[half:half + 5], files[half + 5:]
+        if sep != " and " or not old.startswith("a/") or old[2:] != new[2:]:
+            raise ValueError(f"無法解析 Git 二進位差異路徑：{files}")
+    new = _git_unquote(new)
+    if not new.startswith("b/"):
+        raise ValueError(f"無法解析 Git 二進位差異路徑：{files}")
+    return new[2:]
+
+
+def _binary_text_patch(project: Path, patch: str, worktree: bool, errors: list | None) -> str:
+    """Git 將含 NUL 的文字視為二進位。比對兩版內容，只補入新增行。"""
+    if "Binary files " not in patch:
+        return patch
+    extra = []
+    for block in re.split(r"(?m)^diff --git ", patch):
+        match = re.search(r"(?m)^Binary files (.+) differ$", block)
+        ids = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)", block)
+        if not match or not ids:
+            continue
+        try:
+            rel = _binary_new_path(block, match[1])
+        except ValueError as exc:
+            if errors is not None:
+                errors.append({"kind": "scan_error", "file": match[1], "detail": str(exc)})
+            continue
+        if rel is None or Path(rel).suffix.lower() not in PROJECT_EXTS:
+            continue
+
+        try:
+            extra.extend(difflib.unified_diff(_snapshot_lines(project, rel, ids[1]),
+                                             _snapshot_lines(project, rel, ids[2], worktree),
+                                             "a/" + rel, "b/" + rel, n=0, lineterm=""))
+        except (OSError, ValueError) as exc:
+            if errors is not None:
+                errors.append({"kind": "scan_error", "file": rel, "detail": str(exc)})
+    return "\n".join([patch, *extra])
+
+
+def collect_diff(project_dir: Path, *, staged_only: bool = False, base_ref: str | None = None,
+                 errors: list[dict[str, Any]] | None = None) -> tuple[str, list[str]]:
     """收集要稽核的 git diff（--unified=0）：staged、工作區對 HEAD、基準分支提交差異，或 commit 後的 HEAD~1..HEAD。
     回傳 (diff 文字, 涵蓋的 commit 範圍)；commit 範圍給 `tests-removed:` 放行讀 commit 訊息用。"""
     chunks: list[str] = []
     ranges: list[str] = []
+
+    def report_git_error(operation: str) -> None:
+        if errors is not None:
+            errors.append({"kind": "git_error", "file": "", "detail": f"無法完成 Git 比對：{operation}"})
+
+    def read_patch(args: list[str], *, worktree: bool = False) -> tuple[int, str]:
+        rc, patch = _run_git(project_dir, [args[0], "--full-index", "--relative", "--src-prefix=a/",
+                                           "--dst-prefix=b/", *args[1:]])
+        return rc, _binary_text_patch(project_dir, patch, worktree, errors)
+
     if staged_only:
-        rc, out = _run_git(project_dir, ["diff", "--cached", "--unified=0", "--", "."])
+        rc, out = read_patch(["diff", "--cached", "--unified=0", "--", "."])
+        if rc:
+            report_git_error("暫存區")
         if rc == 0 and out.strip():
             chunks.append(out)
         return "\n".join(chunks), ranges
 
-    rc, out = _run_git(project_dir, ["diff", "HEAD", "--unified=0", "--", "."])
+    rc, out = read_patch(["diff", "HEAD", "--unified=0", "--", "."], worktree=True)
     if rc != 0:
-        rc, out = _run_git(project_dir, ["diff", "--cached", "--unified=0", "--", "."])
+        if _run_git(project_dir, ["rev-parse", "--is-inside-work-tree"])[0]:
+            if (project_dir / ".git").exists():
+                report_git_error("工作樹")
+            return "", []
+        if not _run_git(project_dir, ["rev-parse", "--verify", "HEAD"])[0]:
+            report_git_error("工作樹對 HEAD")
+        rc, out = read_patch(["diff", "--cached", "--unified=0", "--", "."])
+        if rc:
+            report_git_error("暫存區")
+        elif out.strip():
+            chunks.append(out)
+        rc, out = read_patch(["diff", "--unified=0", "--", "."], worktree=True)
+        if rc:
+            report_git_error("工作樹對暫存區")
     if rc == 0 and out.strip():
         chunks.append(out)
 
@@ -164,12 +313,21 @@ def collect_diff(project_dir: Path, *, staged_only: bool = False, base_ref: str 
             if rc_b == 0:
                 resolved_base = f"origin/{gh_base}"
     if resolved_base:
-        rc_r, out_r = _run_git(project_dir, ["diff", f"{resolved_base}...HEAD", "--unified=0", "--", "."])
+        rc_r, out_r = read_patch(["diff", f"{resolved_base}...HEAD", "--unified=0", "--", "."])
+        if rc_r:
+            report_git_error(f"{resolved_base}...HEAD")
         if rc_r == 0 and out_r.strip():
             chunks.append(out_r)
             ranges.append(f"{resolved_base}..HEAD")
     elif not chunks:
-        rc_h, out_h = _run_git(project_dir, ["diff", "HEAD~1..HEAD", "--unified=0", "--", "."])
+        rc_h, out_h = read_patch(["diff", "HEAD~1..HEAD", "--unified=0", "--", "."])
+        if rc_h and not _run_git(project_dir, ["rev-parse", "--verify", "-q", "HEAD"])[0]:
+            # 首次提交沒有父節點，仍須檢查新增的測試和 workflow。
+            rc_h, out_h = read_patch(["diff-tree", "--root", "-p", "--no-commit-id", "--unified=0", "HEAD", "--", "."])
+            if rc_h:
+                report_git_error("HEAD")
+            elif out_h.strip():
+                return out_h, ["HEAD"]
         if rc_h == 0 and out_h.strip():
             chunks.append(out_h)
             ranges.append("HEAD~1..HEAD")
@@ -798,7 +956,7 @@ def _is_protected_test_func_name(name: str, *, is_selftest_file: bool = False) -
 def _extract_py_test_assertions(source: str, *, rel_file: str = "") -> dict[str, Counter[str]] | None:
     """回傳 {測試／自測函式全名: Counter(正規化斷言簽章)}；語法錯誤回 None。"""
     try:
-        tree = ast.parse(source)
+        tree = ast.parse(source.removeprefix("\ufeff"))
     except SyntaxError:
         return None
     out: dict[str, Counter[str]] = {}
@@ -1108,7 +1266,7 @@ def _diff_pairs_between_refs(
         elif new_ref is None:
             fp = repo_top / rel_f
             try:
-                new_s = fp.read_text(encoding="utf-8", errors="replace") if fp.is_file() else None
+                new_s = fp.read_text(encoding="utf-8", errors="replace") if not fp.is_symlink() and fp.is_file() else None
             except OSError:
                 continue
         else:
@@ -1493,7 +1651,7 @@ def scan_fakegreen_diff(
     findings: list[dict[str, Any]] = []
     explicit_diff = diff_text is not None
     if diff_text is None:
-        diff_text, _ = collect_diff(project_dir, staged_only=staged_only, base_ref=base_ref)
+        diff_text, _ = collect_diff(project_dir, staged_only=staged_only, base_ref=base_ref, errors=findings)
 
     if diff_text.strip():
         cur_file = ""
@@ -1532,23 +1690,27 @@ def scan_fakegreen_diff(
 
     # 非 staged_only 且非傳入固定字串時，一併檢查新建尚未 git add 的 untracked 測試檔
     if not staged_only and not explicit_diff:
-        rc_top, top_out = _run_git(project_dir, ["rev-parse", "--show-toplevel"])
-        repo_top = Path(top_out.strip()) if rc_top == 0 and top_out.strip() else project_dir
-        rc_u, u_out = _run_git(project_dir, ["ls-files", "--others", "--exclude-standard"])
+        rc_u, u_out = _run_git(project_dir, ["ls-files", "-z", "--others", "--exclude-standard", "--", "."])
+        if rc_u and (project_dir / ".git").exists():
+            findings.append({"kind": "git_error", "file": "", "detail": "無法列出未追蹤檔案"})
         if rc_u == 0 and u_out.strip():
-            for rel in u_out.splitlines():
-                rel = rel.strip()
+            for rel in u_out.split("\0"):
                 name = rel.rsplit("/", 1)[-1]
                 is_wf = rel.startswith(".github/workflows/") and rel.endswith((".yml", ".yaml"))
+                parts = Path(rel).parts
+                in_tests = (name.lower().endswith((*JS_EXTS, *PY_EXTS))
+                            and any(p.lower() in {"test", "tests", "__tests__"} for p in parts[:-1]))
                 if (not rel or rel in SELF_EXEMPT_FILES or rel.lower().endswith(QUOTE_ONLY_EXTS)
-                        or not (TEST_FILE_RE.search(name) or is_wf)):
+                        or not (TEST_FILE_RE.search(name) or in_tests or is_wf)):
                     continue
-                fp = (project_dir / rel) if (project_dir / rel).is_file() else (repo_top / rel)
-                if not fp.is_file():
-                    continue
+                fp = project_dir / rel
                 try:
-                    lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
-                except OSError:
+                    if fp.is_symlink() or not fp.is_file():
+                        continue
+                    with fp.open("rb") as raw, _project_text(raw) as stream:
+                        lines = stream.read().splitlines()
+                except (OSError, ValueError) as exc:
+                    findings.append({"kind": "scan_error", "file": rel, "detail": str(exc)})
                     continue
                 for ln in lines:
                     s = ln.strip()
@@ -1614,7 +1776,7 @@ def _collect_stmts(stmts: list[ast.stmt], out: set[str], prefix: str = "") -> No
 def extract_python_symbols(py_path: Path) -> set[str] | None:
     """以純標準庫 AST 抽出 Python 檔模組與類別符號（含多重賦值、條件／例外區塊、import 轉出、類別屬性與巢狀類別）。"""
     try:
-        src = py_path.read_text(encoding="utf-8", errors="replace")
+        src = py_path.read_bytes()
         tree = ast.parse(src, filename=str(py_path))
     except (OSError, SyntaxError):
         return None
@@ -1781,6 +1943,7 @@ def audit_omnikit_repo(
 
     # 3. 反假綠燈 diff 掃描、常駐規則版本遞增檢查與 AST 考卷斷言保護鎖
     problems.extend(scan_fakegreen_diff(repo_root, staged_only=staged_only, base_ref=base_ref))
+    problems.extend(_git_scope_errors(repo_root, staged_only, base_ref, check_tests))
     problems.extend(scan_rule_version_bump(repo_root, staged_only=staged_only, base_ref=base_ref))
     tampered = scan_test_tampering_ast(
         repo_root, staged_only=staged_only, base_ref=base_ref, commit_msg_file=commit_msg_file
@@ -1802,6 +1965,167 @@ def audit_omnikit_repo(
     }
 
 
+def _git_scope_errors(project: Path, staged: bool, base: str | None, check_tests: bool) -> list[dict[str, Any]]:
+    if not (staged or base or check_tests):
+        return []
+    if staged and base:
+        detail = "--staged 與 --base 指定了不同的 Git 比對範圍"
+    elif _run_git(project, ["rev-parse", "--is-inside-work-tree"])[1].strip() != "true":
+        detail = "指定的 Git 檢查需要可讀取的工作樹"
+    elif base and _run_git(project, ["merge-base", "--", base, "HEAD"])[0]:
+        detail = f"無法取得基準 {base} 與 HEAD 的共同祖先"
+    else:
+        return []
+    return [{"kind": "git_error", "file": "", "detail": detail}]
+
+
+def _literal_script_paths(command: str) -> Iterator[str]:
+    # 只解析可靜態判定工作目錄與檔名的命令。posix=False 保留 Windows 路徑反斜線。
+    lexer = shlex.shlex(command, posix=False, punctuation_chars=";&|")
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    try:
+        tokens = list(lexer)
+    except ValueError:
+        return
+    args: list[str] = []
+    for token in [*tokens, ";"]:
+        if token not in {";", "&&", "||", "|", "&"}:
+            args.append(token.strip("\"'"))
+            continue
+        if args and args[0].lower() in {"cd", "pushd", "popd"}:
+            return
+        if args and args[0] in {"cross-env", "env"}:
+            args.pop(0)
+        while args and re.match(r"^[A-Za-z_]\w*=", args[0]):
+            args.pop(0)
+        if args and args[0].lower() in {"node", "python", "python3", "pwsh", "powershell", "bash", "sh", "tsx", "ts-node"}:
+            runner, *params = args
+            if runner.lower() in {"pwsh", "powershell"} and params and params[0].lower() == "-file":
+                params = params[1:]
+            if params:
+                path = params[0].replace("\\", "/")
+                if (not path.startswith(("-", "~", "/")) and not re.match(r"^[A-Za-z]:", path)
+                        and not any(ch in path for ch in "$%*?{}<>")
+                        and Path(path).suffix.lower() in SCRIPT_EXTS):
+                    yield path
+        args.clear()
+
+
+def _package_problems(project: Path) -> list[dict[str, Any]]:
+    manifest = project / "package.json"
+    if manifest.is_symlink() or not manifest.is_file():
+        return []
+    try:
+        pkg = json.loads(manifest.read_text(encoding="utf-8-sig"))
+        if not isinstance(pkg, dict) or not isinstance(pkg.get("scripts", {}), dict):
+            raise TypeError("package.json 與 scripts 必須是 JSON 物件")
+    except (OSError, ValueError, TypeError) as exc:
+        return [{"kind": "invalid_json", "file": "package.json", "detail": str(exc)}]
+    return [
+        {"kind": "dangling_script", "file": "package.json", "detail": f"scripts.{name} 引用了不存在的腳本：{path}"}
+        for name, cmd in pkg.get("scripts", {}).items() if isinstance(cmd, str)
+        for path in _literal_script_paths(cmd) if not (project / path).is_file()
+    ]
+
+
+def _project_text(raw: io.BufferedReader) -> io.TextIOWrapper:
+    prefix = raw.read(4)
+    raw.seek(0)
+    encoding = "utf-8-sig"
+    if prefix.startswith((codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE)):
+        encoding = "utf-32"
+    elif prefix.startswith((codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)):
+        encoding = "utf-16"
+    # 未宣告編碼的舊檔保留 ASCII 檢查能力，並確保報告中的命中行可輸出為 UTF-8。
+    return io.TextIOWrapper(raw, encoding=encoding, errors="replace" if encoding == "utf-8-sig" else "strict")
+
+
+def _has_conflict(path: Path) -> bool:
+    with path.open("rb") as raw, _project_text(raw) as stream:
+        widths: set[int] = set()
+        for line in stream:
+            if "\0" in line:
+                raise ValueError("遇到 NUL，無法判讀文字編碼")
+            match = CONFLICT_LINE.match(line)
+            if match:
+                marker = match[1]
+                if marker.startswith("<"):
+                    widths.add(len(marker))
+                elif len(marker) in widths:
+                    return True
+    return False
+
+
+_LINK_REPARSE_TAGS = (
+    getattr(stat, "IO_REPARSE_TAG_SYMLINK", 0xA000000C),
+    getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003),
+)
+
+
+def _is_link_stat(info: Any) -> bool:
+    """只有符號連結與 Junction 算連結。OneDrive 佔位、重複資料刪除等其他 reparse point 是真實目錄，必須照常掃描。"""
+    if stat.S_ISLNK(info.st_mode):
+        return True
+    if not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return False
+    return getattr(info, "st_reparse_tag", 0) in _LINK_REPARSE_TAGS
+
+
+def _scan_project_files(project: Path, problems: list, warnings: list) -> Counter[str]:
+    counts: Counter[str] = Counter()
+
+    def on_error(exc: OSError) -> None:
+        problems.append({"kind": "scan_error", "file": str(exc.filename or project), "detail": str(exc)})
+
+    # 產物或快取目錄也可能含版本控制內的原始碼，只放回已追蹤的檔案。
+    generated = {"build", "dist", "target", ".pytest_cache"}
+    rc, index = _run_git(project, ["ls-files", "--cached", "-z", "--", "."])
+    tracked = {Path(rel) for rel in index.split("\0") if rel and Path(rel).suffix.lower() in PROJECT_EXTS
+               and any(p.lower() in generated for p in Path(rel).parts[:-1])}
+    tracked_dirs = {parent for path in tracked for parent in path.parents}
+    if rc and (project / ".git").exists():
+        problems.append({"kind": "git_error", "file": "", "detail": "無法列出 Git 追蹤檔案"})
+    for root, dirs, files in os.walk(project, onerror=on_error):
+        folder = Path(root)
+        rel_dir = folder.relative_to(project)
+        in_generated = any(p.lower() in generated for p in rel_dir.parts)
+        for name in dirs.copy():
+            rel = rel_dir / name
+            if name.lower() in EXCLUDED_DIRS or ((in_generated or name.lower() in generated) and rel not in tracked_dirs):
+                dirs.remove(name)
+                continue
+            path = folder / name
+            try:
+                if _is_link_stat(path.lstat()):
+                    # 符號連結與 Junction 可能指向專案外或形成迴圈，不跟進但一定留下警告。
+                    dirs.remove(name)
+                    warnings.append({"kind": "skipped_link", "file": rel.as_posix(), "detail": "略過連結目錄"})
+            except (OSError, RuntimeError) as exc:
+                dirs.remove(name)
+                problems.append({"kind": "scan_error", "file": rel.as_posix(), "detail": str(exc)})
+        for name in files:
+            path = folder / name
+            rel = rel_dir / name
+            ext = path.suffix.lower()
+            if ext not in PROJECT_EXTS or (in_generated and rel not in tracked):
+                continue
+            try:
+                if not stat.S_ISREG(path.lstat().st_mode):
+                    warnings.append({"kind": "skipped_link", "file": rel.as_posix(), "detail": "略過連結或非一般檔案"})
+                    continue
+                conflict = _has_conflict(path)
+            except (OSError, ValueError) as exc:
+                problems.append({"kind": "scan_error", "file": rel.as_posix(), "detail": str(exc)})
+                continue
+            counts[ext] += 1
+            if conflict:
+                problems.append({"kind": "merge_conflict", "file": rel.as_posix(), "detail": "檔案內殘留未解決的 Git 合併衝突標記"})
+    if not counts and not problems:
+        problems.append({"kind": "empty_scan", "file": "", "detail": "掃描範圍內沒有可檢查的原始碼或設定檔"})
+    return counts
+
+
 def audit_user_project(
     project_dir: Path,
     *,
@@ -1810,12 +2134,14 @@ def audit_user_project(
     check_tests: bool = False,
     commit_msg_file: Path | None = None,
 ) -> dict[str, Any]:
-    """稽核任意外部用戶專案：抓假綠燈作弊、package.json / workflow 斷頭腳本引用、未提交衝突標記與 AST 考卷保護鎖。"""
+    """稽核外部專案的 Git 變更、根目錄 package.json 腳本引用，以及工作樹檔案內的合併衝突。"""
     pdir = project_dir.resolve()
+    empty = {"scanned_files": 0, "scanned_by_extension": {}, "warnings": [], "test_tampering": []}
     if not pdir.is_dir():
-        return {"ok": False, "target": str(pdir), "mode": "project", "problems": [{"kind": "missing_dir", "file": "", "detail": f"找不到目錄：{pdir}"}]}
+        return {**empty, "ok": False, "target": str(pdir), "mode": "project",
+                "problems": [{"kind": "missing_dir", "file": "", "detail": f"找不到目錄：{pdir}"}]}
 
-    problems: list[dict[str, Any]] = []
+    problems = _git_scope_errors(pdir, staged_only, base_ref, check_tests)
     problems.extend(scan_fakegreen_diff(pdir, staged_only=staged_only, base_ref=base_ref))
     tampered = scan_test_tampering_ast(
         pdir, staged_only=staged_only, base_ref=base_ref, commit_msg_file=commit_msg_file
@@ -1823,49 +2149,9 @@ def audit_user_project(
     if check_tests:
         problems.extend(tampered)
 
-    # 1. 檢查 package.json 裡的本地檔案引用（如 node scripts/xxx.js）是否存在
-    pkg_json = pdir / "package.json"
-    if pkg_json.is_file():
-        try:
-            pkg = json.loads(pkg_json.read_text(encoding="utf-8"))
-            for sname, scmd in (pkg.get("scripts") or {}).items():
-                if not isinstance(scmd, str):
-                    continue
-                for m in re.finditer(r"(?:node|python|pwsh|bash|sh|tsx|ts-node)\s+([./A-Za-z0-9_-]+\.(?:js|mjs|cjs|ts|py|ps1|sh))", scmd):
-                    rel_f = m.group(1)
-                    if not (pdir / rel_f).is_file():
-                        problems.append({
-                            "kind": "dangling_script",
-                            "file": "package.json",
-                            "detail": f"scripts.{sname} 引用了不存在的腳本：{rel_f}",
-                        })
-        except (OSError, ValueError):
-            problems.append({"kind": "invalid_json", "file": "package.json", "detail": "package.json 不是合法的 JSON"})
-
-    # 2. 掃描常見原始碼是否有殘留 Git 合併衝突標記 `<<<<<<< `
-    skip_dirs = {".git", "node_modules", ".venv", "venv", "dist", "build", "__pycache__", ".next", "target"}
-    checked = 0
-    for root_s, dirs, files in os.walk(pdir):
-        dirs[:] = [d for d in dirs if d not in skip_dirs]
-        for fn in files:
-            if not fn.endswith((".py", ".js", ".ts", ".tsx", ".jsx", ".vue", ".html", ".css", ".json", ".yaml", ".yml")):
-                continue
-            fp = Path(root_s) / fn
-            checked += 1
-            if checked > 1500:
-                break
-            try:
-                content = fp.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            if re.search(r"(?m)^<<<<<<<\s", content) and re.search(r"(?m)^>>>>>>>\s", content):
-                problems.append({
-                    "kind": "merge_conflict",
-                    "file": fp.relative_to(pdir).as_posix(),
-                    "detail": "檔案內殘留未解決的 Git 合併衝突標記（<<<<<<<）",
-                })
-        if checked > 1500:
-            break
+    problems.extend(_package_problems(pdir))
+    scope_warnings: list[dict[str, Any]] = []
+    counts = _scan_project_files(pdir, problems, scope_warnings)
 
     user_warns = scan_removed_tests(
         pdir, staged_only=staged_only, base_ref=base_ref, commit_msg_file=commit_msg_file
@@ -1874,9 +2160,10 @@ def audit_user_project(
         "ok": len(problems) == 0,
         "target": str(pdir),
         "mode": "project",
-        "scanned_files": checked,
+        "scanned_files": sum(counts.values()),
+        "scanned_by_extension": dict(sorted(counts.items())),
         "problems": problems,
-        "warnings": user_warns,
+        "warnings": scope_warnings + user_warns,
         "test_tampering": tampered,
     }
 
@@ -2193,7 +2480,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="OmniKit 入口接線、孤兒引用與反假綠燈稽核器")
     parser.add_argument("--project", help="指定要檢查的外部專案目錄（不指定則檢查 OmniKit repo 自身）")
-    parser.add_argument("--staged", action="store_true", help="只掃描 git staged 變更（pre-commit / commit-msg hook 用）")
+    parser.add_argument("--staged", action="store_true", help="Git 差異只比對暫存區；靜態檢查仍讀工作樹")
     parser.add_argument("--commit-msg-file", default=None, help="commit-msg hook 傳入的訊息檔路徑（讀取 tests-removed: 理由）")
     parser.add_argument("--base", default=None, help="比對的基準分支或 commit（例如 origin/main）")
     parser.add_argument("--check-tests", action="store_true", help="啟用嚴格 AST 考卷保護鎖：既有測試斷言遭未授權刪減或竄改時直接 exit 1 阻斷")
@@ -2202,6 +2489,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.selftest:
+        if any((args.project is not None, args.staged, args.base is not None, args.check_tests,
+                args.commit_msg_file is not None, args.json)):
+            parser.error("--selftest 須單獨使用，不能與 --project 或其他稽核參數合併")
         return selftest()
 
     msg_file = Path(args.commit_msg_file) if args.commit_msg_file else None
