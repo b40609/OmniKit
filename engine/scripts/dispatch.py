@@ -4531,8 +4531,8 @@ def brief_text(b, runner="uv run scripts/run.py", limit=BRIEF_MAX_BYTES):
         add(f"審查輪次（{w_lbl}）：第 {rb['next_round']}/{rb['max_rounds']} 輪（上限 {rb['max_rounds']} 輪）", 2)
     if b.get("refactor_checklist"):
         add(b["refactor_checklist"])
-    is_review_target = bool(r and r.get("class"))
-    active = r if is_review_target else p
+    is_review_target = bool(r and (r.get("class") or b.get("task") == "verify" or b.get("level") == "verify"))
+    active = (r if r.get("class") else None) if is_review_target else p
     if active:
         tag = "（審查路由）" if is_review_target else ""
         add(f"任務說明寫明：級別 {b['level']}、{active['thinking_name']} {active['thinking']}{options_text(active)}{tag}、"
