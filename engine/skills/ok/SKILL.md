@@ -18,7 +18,7 @@ disable-model-invocation: true
 | （沒有參數） | 列出下面的「主選單」，請使用者回一個編號 |
 | `verify`、`驗收`、`真機` | 照 `omnikit-verify` 做防假完工真機實測，後面的字一併交給它 |
 | `handoff`、`交接`、`接手` | 照 `omnikit-handoff` 做，後面的字一併交給它 |
-| `ambitious`、`破局`、`深挖` | 照 `ambitious` 的模式 A（五步破局），後面的字當題目 |
+| `ambitious`、`破局`、`深挖` | 照 `ambitious` 的模式 A（四個角度調研與推薦），後面的字當題目 |
 | `audit`、`體檢` | 照 `ambitious` 的模式 C（等同 `/ambitious audit <後面的字>`）：四維度唯讀體檢，後面的字當範圍 |
 | `sweep`、`瘦身`、`降熵` | 照 `ambitious` 的模式 B（等同 `/ambitious sweep <後面的字>`） |
 | `panel`、`open`、`面板`、`控制台` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 打開本機控制面板並回報網址 |
@@ -26,7 +26,7 @@ disable-model-invocation: true
 | `research`、`調研` | 照 `omnikit-research` 做 |
 | `dispatch`、`分派` | 照 `omnikit-dispatch` 做 |
 | `setup`、`設定` | 照 `omnikit-setup` 做（或直接打開本機控制面板修改） |
-| `scan`、`盤點`、`掃描` | （實驗中，不列在主選單）照 `omnikit-setup` 做，交給它的字是 `盤點`：本機自動盤點、列出一頁建議配置，使用者點頭才套用；開場出現「OmniKit 自動盤點」提示時用這個 |
+| `scan`、`盤點`、`掃描` | （實驗中，不列在主選單）照 `omnikit-setup` 做，交給它的字是 `盤點` 加後面的條件：本機自動盤點、列出一頁建議配置，使用者點頭才套用；開場出現「OmniKit 自動盤點」提示時用這個 |
 | `capabilities`、`清點`、`能力` | 照 `omnikit-capabilities` 做 |
 | `doctor`、`診斷` | 執行 `uv run ~/.omnikit/current/engine/scripts/doctor.py` 檢查 OmniKit 本身有沒有接好，只摘要失敗與警告項和它給的修法 |
 | `papercut`、`卡關`、`報修` | 執行 `uv run ~/.omnikit/current/engine/scripts/papercut.py log --surface <skill:.../script:...> --summary "<摘要>"` 記錄 OmniKit 真實翻車（無參數則跑 `summary` 列待處置與回歸項） |
@@ -36,7 +36,7 @@ disable-model-invocation: true
 | `eval`、`評估` | 照 `omnikit-eval` 做（若有安裝） |
 | 其他任何字 | 依語意對應上表最接近的一項；拿不準就列主選單，並提醒：若需求還沒想清楚，可直接用內建 `/plan`（Antigravity 亦可用 `/grill-me`）讓 agent 先訪談對焦 |
 
-「照某個 skill 做」：若目標為純手動技能（`disable-model-invocation: true`，含 `ambitious`、`omnikit-handoff`、`omnikit-setup`、`omnikit-watch`、`omnikit-mem`），**所有 agent（含 Claude Code）一律直接讀取同一層資料夾裡的 `../<skill 名稱>/SKILL.md` 執行，不可用 `Skill` 工具叫用**（使用者已主動輸入 `/ok` 或 `/omnikit`，即為明確授權；Claude Code 的 `Skill` 工具會因 `disable-model-invocation: true` 拒絕）；其餘自動觸發技能於 Claude Code 可用 `Skill` 工具叫用，其他 agent 讀 `../<skill 名稱>/SKILL.md`。讀檔執行時，把該檔內文的 `$ARGUMENTS` 換成上表說要交給它的字（`ambitious` 的體檢、瘦身要在前面補上 `audit`、`sweep`）。
+「照某個 skill 做」：完整保留後續題目與限制（例如只驗收、指定網址）。若目標為純手動技能（`disable-model-invocation: true`，含 `ambitious`、`omnikit-handoff`、`omnikit-setup`、`omnikit-watch`、`omnikit-mem`），**所有 agent（含 Claude Code）一律直接讀取同一層資料夾裡的 `../<skill 名稱>/SKILL.md` 執行，不可用 `Skill` 工具叫用**（使用者已主動輸入 `/ok` 或 `/omnikit`，即為明確授權；Claude Code 的 `Skill` 工具會因 `disable-model-invocation: true` 拒絕）；其餘自動觸發技能於 Claude Code 可用 `Skill` 工具叫用，其他 agent 讀 `../<skill 名稱>/SKILL.md`。讀檔執行時，把該檔內文的 `$ARGUMENTS` 換成上表說要交給它的字（`ambitious` 的體檢、瘦身要在前面補上 `audit`、`sweep`）。
 
 ## 主選單
 
@@ -46,7 +46,7 @@ disable-model-invocation: true
 常用
 1. 驗收：完工前真機實測，抓假綠燈與斷頭接線
 2. 交接：把做到一半的工作交給新對話，或照交接檔接手
-3. 破局：卡關或大題目，拉高視角、挖深證據，列三條路給你選
+3. 破局：卡關或大題目，從四個角度調研，推薦解法並附依據
 4. 體檢：替專案做四維度唯讀體檢，附證據與 P0／P1／P2
 5. 面板：打開本機控制面板（勾選工作台、看專案進度與額度）
 其他
@@ -59,7 +59,7 @@ disable-model-invocation: true
 12. 卡關：記錄 OmniKit 自己的翻車，變成回歸考題
 ```
 
-使用者回 1 到 12 就照對應項目做；體檢、破局、瘦身沒給範圍或題目時，先用 1 句話問範圍或題目再開始。選單只列編號與名稱，不要先解釋每一項；使用者要的是少打字。
+使用者回 1 到 12 就照對應項目做；破局沿用最近的需求，沒有題目才問。體檢預設目前專案，瘦身範圍不明才問。選單只列編號與名稱，不要先解釋每一項；使用者要的是少打字。
 
 ## 錯誤恢復
 

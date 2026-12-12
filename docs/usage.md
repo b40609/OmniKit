@@ -57,7 +57,7 @@ OmniKit 規則版本與 profile 是什麼？
 |---|---|---|
 | 規則（`data/rules/baseline.md` + `data/rules/dispatch.md` + profile 的 `AGENTS.md`） | 安全底線與分派原則所有人都一樣；回覆用什麼語言、寫多詳細、哪些事可以直接做，照你選的 profile。`default` 是繁體中文、下載安裝前先問。完整分派政策在 `dispatch-policy.md`、個人帳號對應在 `dispatch.md`、行動端前端底線在 `omnikit-mobile-web` skill，都不常駐載入，需要時才讀 | Claude Code 直接 import 來源檔，改完開新 session 就生效；Codex 讀合併後的 `~/.codex/AGENTS.md` 受管區塊（<= 32 KiB）；Antigravity 拆成 `~/.gemini/AGENTS.md`（共用層）與 `~/.gemini/GEMINI.md`（個人層），單檔限制 <= 24,000 bytes 避免靜默截斷。改了 profile 跑 `uv run engine/scripts/profiles.py` 重新接上（開發模式 `-Dev` 下 commit 時由 git hook 自動同步） |
 | `omnikit`／`ok` 總入口（純手動，0 B 常駐） | 同一個總選單的兩個名字：不知用哪個就打 `/omnikit`（簡寫 `/ok`；Codex 打 `$omnikit` 或 `$ok`），後面可直接講白話或選 1 到 12 號主選單。選單只寫在 `ok` 一份，`omnikit` 轉發過去，不會兩份漂移 | Claude Code 與 Antigravity 輸入 `/omnikit` 或 `/ok`（如 `/ok 交接`），Codex 輸入 `$omnikit` 或 `$ok` |
-| `ambitious` skill（純手動，0 B 常駐） | 挖深做精、不堆肥（Felix Rieseberg 的 Deeper, not bigger）：卡關或大題目時查一手證據、拉高視角，列直球、砍半減法與跨領域三條路等你選號；`sweep` 安全瘦身；`audit` 照 Speed／Altitude／Depth／Range 四維度唯讀體檢，每條發現附 `file:line`、P0／P1／P2 與可執行的證偽判準 | Claude Code 與 Antigravity 輸入 `/ambitious`、`/ok 破局`、`/ok 體檢`、`/ok 瘦身`，Codex 輸入 `$ambitious` 或 `$ok 破局` |
+| `ambitious` skill（純手動，0 B 常駐） | 挖深做精、不堆肥（Felix Rieseberg 的 Deeper, not bigger）：從速度、高度、廣度、深度調研，先給首選、證據和驗證方式。只有明確要求時才查私人收藏；`sweep` 安全瘦身；`audit` 照 Speed／Altitude／Depth／Range 四維度唯讀體檢，每條發現附 `file:line`、P0／P1／P2 與可執行的證偽判準 | Claude Code 與 Antigravity 輸入 `/ambitious`、`/ok 破局`、`/ok 體檢`、`/ok 瘦身`，Codex 輸入 `$ambitious` 或 `$ok 破局` |
 | `omnikit-setup` skill（純手動，0 B 常駐） | 建立或重新設定個人 profile 並接上三家 agent（掃描環境、最多 5 題訪談、預覽確認後套用）。見[建立自己的 profile](#建立自己的-profile) | 純手動斜線入口（零開局描述開銷）：Claude Code／Antigravity 輸入 `/omnikit-setup` 或 `/ok 設定`，Codex 輸入 `$omnikit-setup` 或 `$ok 設定`（亦可用 `/ok 面板` 瀏覽器設定） |
 | `omnikit-handoff` skill（純手動，0 B 常駐） | 把做到一半的工作 commit、push，寫一份交接檔到狀態 repo，再開新對話接手；並維護專案 `NOW.md` 狀態板與 CI 確定性打勾 | 純手動斜線入口（零開局描述開銷）：Claude Code／Antigravity 輸入 `/omnikit-handoff` 或 `/ok 交接`，Codex 輸入 `$omnikit-handoff` 或 `$ok 交接` |
 | `omnikit-dispatch` skill | 派子任務、開子對話時照分派政策選模型與思考程度，收完結果後記一行委派紀錄（存在這台，不上傳）；也能看 Sonnet 試行、GPT 影子試行與降檔閘的比較，以及本週 Claude／Codex 用量。見[子任務分派](dispatch.md) | 三邊說「委派紀錄」「分派統計」都會觸發；要手動叫，Claude Code 輸入 `/omnikit-dispatch` 或 `/ok 分派`，Codex 輸入 `$omnikit-dispatch` 或 `$ok 分派`。本週用量的快照只有 Claude Code 的狀態列存得到 |
@@ -117,7 +117,7 @@ uv run engine/scripts/profiles.py --migrate       # 舊版存在 repo 裡的 pro
 | `/ok 分派`（或 `/ok dispatch`） | `omnikit-dispatch`（子任務分派與委派紀錄） |
 | `/ok 設定`（或 `/ok setup`） | `omnikit-setup`（開啟控制面板或對話建立個人 profile） |
 | `/ok 清點`（或 `/ok capabilities`） | `omnikit-capabilities`（清點這台可用的 CLI、MCP 與本機端點） |
-| `/ok 破局`（或 `/ok ambitious`） | `ambitious` 模式 A：卡關或大題目，查一手證據、拉高視角，列三條路等你選號 |
+| `/ok 破局`（或 `/ok ambitious`） | `ambitious` 模式 A：卡關或大題目，從四個角度調研，推薦解法並附依據 |
 | `/ok 體檢`（或 `/ok audit`） | `ambitious` 模式 C：替專案做 Speed／Altitude／Depth／Range 四維度唯讀體檢（`file:line` 證據、P0／P1／P2、可執行的證偽判準） |
 | `/ok 瘦身`（或 `/ok sweep`） | `ambitious` 模式 B：找重複抽象與死碼，先遷後拆、考卷零刪減 |
 | `/ok 診斷`（或 `/ok doctor`） | 跑 `doctor.py` 檢查 OmniKit 本身有沒有接好 |

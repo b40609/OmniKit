@@ -773,7 +773,7 @@ class CockpitApp:
             {
                 "agent": ok_agent_label,
                 "cmd": f"{ok_prefix[0]}ambitious",
-                "desc": "卡關或大題目：後面接題目，拉高視角、挖深證據，列三條路等你選；接 audit 替專案做四維度唯讀體檢",
+                "desc": "卡關或大題目，從四個角度調研，推薦解法並附依據；接 audit 替專案做四維度唯讀體檢",
             },
             {
                 "agent": "Claude / Codex / AGY",
