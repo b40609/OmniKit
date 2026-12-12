@@ -260,7 +260,7 @@ def test_utf16_untracked_test_skip(git_project):
 
 def test_strict_browser_and_offline_selftest_conflict(project):
     proc = subprocess.run([sys.executable, str(SCRIPTS / "cleanroom_e2e.py"), "--selftest", "--require-browser"],
-                          cwd=project, check=False, capture_output=True, encoding="utf-8")
+                          check=False, capture_output=True, encoding="utf-8")
     assert proc.returncode == 2
     assert "--require-browser" in proc.stderr and "--selftest" in proc.stderr
 
@@ -289,3 +289,42 @@ def test_project_and_selftest_are_distinct_cli_modes(project):
                            "--project", str(project)], capture_output=True, check=False)
     assert proc.returncode == 2
     assert b"--selftest" in proc.stderr and b"--project" in proc.stderr
+
+
+@pytest.mark.parametrize("encoding", ["utf-16", "utf-32"])
+def test_binary_git_snapshots(git_project, encoding):
+    path = git_project / "中文 example.test.mjs"
+    git = ["git", "-C", str(git_project), "-c", "user.name=example", "-c", "user.email=example@example.org"]
+    skip = "test." + "skip('x');\n"
+    path.write_bytes(skip.encode(encoding))
+    subprocess.run([*git, "add", "."], check=True)
+    path.write_bytes(b"")
+    assert [p["file"] for p in audit.scan_fakegreen_diff(git_project, staged_only=True)] == [path.name]
+    path.write_bytes(skip.encode(encoding))
+    subprocess.run([*git, "commit", "-qm", "first"], check=True)
+    assert [p["rule"] for p in audit.scan_fakegreen_diff(git_project)] == ["test-skip-js"]
+    path.write_bytes((skip + "// unchanged skip\n").encode(encoding))
+    assert audit.scan_fakegreen_diff(git_project) == []
+    path.write_bytes((skip + skip).encode(encoding))
+    subprocess.run([*git, "commit", "-qam", "second"], check=True)
+    for base in (None, "HEAD~1"):
+        assert [p["rule"] for p in audit.scan_fakegreen_diff(git_project, base_ref=base)] == ["test-skip-js"]
+
+
+def test_unborn_worktree_skip(git_project):
+    path = git_project / "login.test.mjs"
+    path.write_bytes(b"// safe\n")
+    subprocess.run(["git", "-C", str(git_project), "add", "."], check=True)
+    path.write_text("test." + "skip('login');", encoding="utf-8")
+    assert audit.scan_fakegreen_diff(git_project, staged_only=True) == []
+    assert [p["rule"] for p in audit.audit_user_project(git_project)["problems"]] == ["test-skip-js"]
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows Junction")
+def test_dangling_junction(git_project):
+    (git_project / "index.mjs").write_bytes(b"export {}")
+    subprocess.run(["cmd", "/d", "/c", "mklink", "/J", str(git_project / "linked"),
+                    str(git_project / "missing")], check=True, capture_output=True)
+    result = audit.audit_user_project(git_project)
+    assert result["ok"]
+    assert [(w["kind"], w["file"]) for w in result["warnings"]] == [("skipped_link", "linked")]

@@ -29,6 +29,7 @@ from __future__ import annotations
 import argparse
 import ast
 import codecs
+import difflib
 import functools
 import io
 import json
@@ -146,6 +147,49 @@ def _run_git(cwd: Path, args: list[str]) -> tuple[int, str]:
     return rc, raw.decode("utf-8", errors="replace")
 
 
+def _snapshot_lines(project: Path, rel: str, oid: str, local: bool = False) -> list[str]:
+    if local:
+        path = project / rel
+        if not stat.S_ISREG(path.lstat().st_mode):
+            return []
+        data = path.read_bytes()
+    elif not oid.strip("0"):
+        return []
+    else:
+        rc, data = _run_git_bytes(project, ["cat-file", "blob", oid])
+        if rc:
+            raise ValueError("無法讀取 Git blob")
+    with _project_text(io.BytesIO(data)) as stream:
+        return stream.read().splitlines()
+
+
+def _binary_text_patch(project: Path, patch: str, worktree: bool, errors: list | None) -> str:
+    """Git 將含 NUL 的文字視為二進位。比對兩版內容，只補入新增行。"""
+    if "Binary files " not in patch:
+        return patch
+    extra = []
+    for block in re.split(r"(?m)^diff --git ", patch):
+        match = re.search(r'(?m)^Binary files .*? and ("?b/.+) differ$', block)
+        ids = re.search(r"(?m)^index ([0-9a-f]+)\.\.([0-9a-f]+)", block)
+        if not match or not ids:
+            continue
+        name = match[1]
+        if name.startswith('"'):
+            name = ast.literal_eval(name).encode("latin1").decode("utf-8", "replace")
+        rel = name[2:]
+        if Path(rel).suffix.lower() not in PROJECT_EXTS:
+            continue
+
+        try:
+            extra.extend(difflib.unified_diff(_snapshot_lines(project, rel, ids[1]),
+                                             _snapshot_lines(project, rel, ids[2], worktree),
+                                             "a/" + rel, "b/" + rel, n=0, lineterm=""))
+        except (OSError, ValueError) as exc:
+            if errors is not None:
+                errors.append({"kind": "scan_error", "file": rel, "detail": str(exc)})
+    return "\n".join([patch, *extra])
+
+
 def collect_diff(project_dir: Path, *, staged_only: bool = False, base_ref: str | None = None,
                  errors: list[dict[str, Any]] | None = None) -> tuple[str, list[str]]:
     """收集要稽核的 git diff（--unified=0）：staged、工作區對 HEAD、基準分支提交差異，或 commit 後的 HEAD~1..HEAD。
@@ -157,15 +201,19 @@ def collect_diff(project_dir: Path, *, staged_only: bool = False, base_ref: str 
         if errors is not None:
             errors.append({"kind": "git_error", "file": "", "detail": f"無法完成 Git 比對：{operation}"})
 
+    def read_patch(args: list[str], *, worktree: bool = False) -> tuple[int, str]:
+        rc, patch = _run_git(project_dir, [args[0], "--full-index", "--relative", *args[1:]])
+        return rc, _binary_text_patch(project_dir, patch, worktree, errors)
+
     if staged_only:
-        rc, out = _run_git(project_dir, ["diff", "--cached", "--unified=0", "--", "."])
+        rc, out = read_patch(["diff", "--cached", "--unified=0", "--", "."])
         if rc:
             report_git_error("暫存區")
         if rc == 0 and out.strip():
             chunks.append(out)
         return "\n".join(chunks), ranges
 
-    rc, out = _run_git(project_dir, ["diff", "HEAD", "--unified=0", "--", "."])
+    rc, out = read_patch(["diff", "HEAD", "--unified=0", "--", "."], worktree=True)
     if rc != 0:
         if _run_git(project_dir, ["rev-parse", "--is-inside-work-tree"])[0]:
             if (project_dir / ".git").exists():
@@ -173,9 +221,14 @@ def collect_diff(project_dir: Path, *, staged_only: bool = False, base_ref: str 
             return "", []
         if not _run_git(project_dir, ["rev-parse", "--verify", "HEAD"])[0]:
             report_git_error("工作樹對 HEAD")
-        rc, out = _run_git(project_dir, ["diff", "--cached", "--unified=0", "--", "."])
+        rc, out = read_patch(["diff", "--cached", "--unified=0", "--", "."])
         if rc:
             report_git_error("暫存區")
+        elif out.strip():
+            chunks.append(out)
+        rc, out = read_patch(["diff", "--unified=0", "--", "."], worktree=True)
+        if rc:
+            report_git_error("工作樹對暫存區")
     if rc == 0 and out.strip():
         chunks.append(out)
 
@@ -188,17 +241,17 @@ def collect_diff(project_dir: Path, *, staged_only: bool = False, base_ref: str 
             if rc_b == 0:
                 resolved_base = f"origin/{gh_base}"
     if resolved_base:
-        rc_r, out_r = _run_git(project_dir, ["diff", f"{resolved_base}...HEAD", "--unified=0", "--", "."])
+        rc_r, out_r = read_patch(["diff", f"{resolved_base}...HEAD", "--unified=0", "--", "."])
         if rc_r:
             report_git_error(f"{resolved_base}...HEAD")
         if rc_r == 0 and out_r.strip():
             chunks.append(out_r)
             ranges.append(f"{resolved_base}..HEAD")
     elif not chunks:
-        rc_h, out_h = _run_git(project_dir, ["diff", "HEAD~1..HEAD", "--unified=0", "--", "."])
+        rc_h, out_h = read_patch(["diff", "HEAD~1..HEAD", "--unified=0", "--", "."])
         if rc_h and not _run_git(project_dir, ["rev-parse", "--verify", "-q", "HEAD"])[0]:
             # 首次提交沒有父節點，仍須檢查新增的測試和 workflow。
-            rc_h, out_h = _run_git(project_dir, ["diff-tree", "--root", "-p", "--no-commit-id", "--unified=0", "HEAD", "--", "."])
+            rc_h, out_h = read_patch(["diff-tree", "--root", "-p", "--no-commit-id", "--unified=0", "HEAD", "--", "."])
             if rc_h:
                 report_git_error("HEAD")
             elif out_h.strip():
@@ -1957,7 +2010,9 @@ def _scan_project_files(project: Path, problems: list, warnings: list) -> Counte
                 continue
             path = folder / name
             try:
-                if path.resolve(strict=True) != path:
+                info = path.lstat()
+                if (stat.S_ISLNK(info.st_mode)
+                        or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
                     dirs.remove(name)
                     warnings.append({"kind": "skipped_link", "file": rel.as_posix(), "detail": "略過連結目錄"})
             except (OSError, RuntimeError) as exc:
