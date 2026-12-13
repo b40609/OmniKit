@@ -17,5 +17,5 @@ reason: 2026-12-03 實機驗收確認本機三家與 marketplace 均無全域常
 sources:
 - 訪談
 - RIA:C003
-notes: 原為第一輪預設（2026-11-04）。2026-12-03 全工具實機盤點確認屬專案按需導入（執行 npx bmad-method install 寫入專案 .bmad），不設全域常駐安裝入口，改列 on_demand；日常輕量工作流另以 trial 之 mattpocock-skills 精選技能試用對照。
+notes: 原為第一輪預設（2026-11-04）。2026-12-03 全工具實機盤點確認屬專案按需導入（執行 npx bmad-method install 寫入專案 .bmad），不設全域常駐安裝入口，改列 on_demand；日常 PR 與手動訪談見 mattpocock-skills 精選技能。
 added: '2026-11-04'
