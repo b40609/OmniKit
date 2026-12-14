@@ -9,14 +9,14 @@
 
 嚴格靜默（輸出 0 bytes、exit 0）的情況：
 - 環境變數 OMNIKIT_WARROOM_HOOK=off 或 OMNIKIT_MEM=off（盲審、工具評測隔離用）；
-- snapshot.json 不存在、超過 24 小時、損毀，或 attention_queue 為空；
+- snapshot.json 不存在、超過 24 小時、損毀，或沒有待處理項目與里程碑；
 - stdin 看得出是子代理 session（有 agent_id／agent_type），或是 compact 觸發的 SessionStart；
 - cwd 不在 snapshot 登記的任何專案資料夾內，或在暫存目錄裡（未登記目錄、scratch、盲審隔離環境）。
 
 有待處理項目時輸出 <= 600 bytes 的
 {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "..."}}。
 
-註冊：claude_allow.HOOKS（同時帶進 Claude 薄 plugin 的 hooks.json）。Codex 暫不接（改 codex_hooks.py 會要求使用者重新信任 hooks）。
+註冊：claude_allow.HOOKS（同時帶進 Claude 薄 plugin 的 hooks.json）。Codex 經 t3_watch，Antigravity 經 mem_hook 共用 decide_context。
 自我測試：uv run engine/scripts/warroom_hook.py --selftest
 """
 from __future__ import annotations
@@ -49,18 +49,6 @@ def _parse(ts: str | None) -> datetime | None:
     return dt if dt.tzinfo else dt.replace(tzinfo=UTC)
 
 
-def _norm(p: str | Path) -> str:
-    try:
-        resolved = str(Path(p).resolve())
-    except OSError:
-        resolved = str(p)
-    return os.path.normcase(os.path.normpath(resolved))
-
-
-def _inside(child: str, parent: str) -> bool:
-    return child == parent or child.startswith(parent.rstrip("\\/") + os.sep)
-
-
 def load_snapshot(path: Path) -> dict | None:
     try:
         doc = json.loads(path.read_bytes().decode("utf-8-sig"))
@@ -69,47 +57,78 @@ def load_snapshot(path: Path) -> dict | None:
     return doc if isinstance(doc, dict) else None
 
 
-def _temp_roots(env: dict[str, str] | None = None) -> list[str]:
-    """收集所有暫存根目錄（純讀環境變數與系統常規暫存路徑，絕不呼叫會試寫磁碟的 tempfile.gettempdir()）。"""
-    e = os.environ if env is None else env
-    raw: list[str] = []
-    for k in ("TMPDIR", "TEMP", "TMP"):
-        v = str(e.get(k) or "").strip()
-        if v:
-            raw.append(v)
-    if os.name == "nt":
-        sys_root = str(e.get("SystemRoot") or e.get("WINDIR") or r"C:\Windows").strip()
-        if sys_root:
-            raw.append(os.path.join(sys_root, "Temp"))
-        local_app = str(e.get("LOCALAPPDATA") or "").strip()
-        if local_app:
-            raw.append(os.path.join(local_app, "Temp"))
-    else:
-        raw.extend(("/tmp", "/var/tmp"))
-    out: list[str] = []
-    seen: set[str] = set()
-    for p in raw:
-        n = _norm(p)
-        if n and n not in seen:
-            seen.add(n)
-            out.append(n)
-    return out
+SUBAGENT_KEYS = ("agent_id", "agent_type", "subagent", "isSubagent")
+BALL_LABELS = {"user": "使用者", "agent": "agent", "parked": "停泊"}
 
 
-def project_for_cwd(doc: dict, cwd: str, *, env: dict[str, str] | None = None) -> dict | None:
+def _payload_cwd(payload: dict) -> str:
+    ws = payload.get("workspacePaths") if isinstance(payload.get("workspacePaths"), list) else []
+    return str(payload.get("cwd") or (ws[0] if ws else "") or "").strip()
+
+
+def project_for_cwd(
+    doc: dict,
+    cwd: str,
+    *,
+    env: dict[str, str] | None = None,
+    sdir: Path | None = None,
+    home: Path | None = None,
+    payload: dict | None = None,
+) -> dict | None:
     if not cwd:
         return None
-    c = _norm(cwd)
-    if any(_inside(c, root) for root in _temp_roots(env)):
+    # 直接匹配與 linked worktree 都由同一組 G1–G7 判定，隔離檢查失敗時靜默。
+    try:
+        import mem_gate
+
+        projects = [p for p in doc.get("projects") or [] if isinstance(p, dict) and p.get("id") and p.get("path")]
+        allowed, _, match = mem_gate.should_inject(
+            {**(payload or {}), "cwd": cwd}, env=env, state_dir=sdir, home=home,
+            projects=[{"root": str(p["path"]), "project_id": str(p["id"])} for p in projects],
+        )
+        if allowed and match:
+            return next(p for p in projects if str(p["id"]) == match["project_id"])
+    except Exception:  # noqa: BLE001
         return None
-    best = None
-    for p in doc.get("projects") or []:
-        if not isinstance(p, dict) or not p.get("path"):
-            continue
-        root = _norm(p["path"])
-        if _inside(c, root) and (best is None or len(root) > len(_norm(best["path"]))):
-            best = p
-    return best
+    return None
+
+
+def resolve_project_milestone(doc: dict, proj: dict | None) -> dict | None:
+    if not isinstance(proj, dict):
+        return None
+    ms = proj.get("milestone")
+    if isinstance(ms, dict) and ms.get("source") not in (None, "", "none", "error"):
+        return ms
+    pid = str(proj.get("id") or "").strip()
+    if not pid:
+        return None
+    b2_proj = ((doc.get("b2") or {}).get("projects") or {}).get(pid.casefold())
+    if isinstance(b2_proj, dict):
+        b2_ms = b2_proj.get("milestone")
+        if isinstance(b2_ms, dict) and b2_ms.get("source") not in (None, "", "none", "error"):
+            return b2_ms
+    return None
+
+
+def format_milestone_line(proj: dict | None, ms: dict | None, limit: int = 24) -> str:
+    if not isinstance(proj, dict) or not isinstance(ms, dict):
+        return ""
+    phase = str(ms.get("current_phase") or "").strip()
+    done = ms.get("milestones_done")
+    total = ms.get("milestones_total")
+    pct = ms.get("pct")
+    nxt = str(ms.get("next_milestone") or "").strip()
+    if not phase and total is None and not nxt:
+        return ""
+    pname = str(proj.get("name") or proj.get("id") or "")[:14]
+    prog_txt = f" {done}/{total}({pct}%)" if (total is not None and pct is not None) else (
+        f" {done}/{total}" if total is not None else ""
+    )
+    phase_short = (phase[:limit] if limit > 0 else "") if phase else "進行中"
+    nxt_short = f"→{nxt[:limit]}" if (nxt and limit > 0) else ""
+    ball = BALL_LABELS.get(str(ms.get("ball_owner") or ""), "")
+    ball_txt = f"［球:{ball}］" if ball else ""
+    return f"本案({pname})：{phase_short}{prog_txt}{nxt_short}{ball_txt}".strip()
 
 
 def pick_items(doc: dict, top: int = 3) -> list[dict]:
@@ -120,11 +139,11 @@ def pick_items(doc: dict, top: int = 3) -> list[dict]:
     return ordered[:top]
 
 
-def render(doc: dict, items: list[dict], title_limit: int = 24) -> str:
+def render(doc: dict, items: list[dict], title_limit: int = 24, *, milestone_line: str = "", compact_tail: bool = False) -> str:
     parts = []
     for i, x in enumerate(items, 1):
         title = str(x.get("title") or "")[:title_limit]
-        tag = str(x.get("status_tag") or "")
+        tag = str(x.get("status_tag") or "")[:10]
         parts.append(f"{i}){KIND_LABEL.get(x.get('kind'), x.get('kind'))}｜{str(x.get('project_name') or '')[:16]}｜{title}{tag}")
     extra = []
     drift = len(doc.get("pin_drift") or [])
@@ -134,40 +153,74 @@ def render(doc: dict, items: list[dict], title_limit: int = 24) -> str:
     if sick:
         extra.append(f"病態單{sick}")
     tail = f"（{'、'.join(extra)}）" if extra else ""
-    return ("OmniKit 戰情台跨專案前3：" + "；".join(parts) + tail
-            + "。完整清單與額度：uv run engine/scripts/kit.py next；只供參考，照使用者這次的要求做。")
+    ms_seg = f"。{milestone_line}" if milestone_line else ""
+    if not parts:
+        if not milestone_line:
+            return ""
+        return f"OmniKit 路標：{milestone_line}。開場簡報卡點與進度，照本次要求做。"
+    ending = "。開場簡報卡點與進度，照本次要求做。" if compact_tail else "。完整清單與額度：uv run engine/scripts/kit.py next；開場簡報卡點與進度，照本次要求做。"
+    return f"OmniKit 戰情台跨專案前{len(parts)}：" + "；".join(parts) + tail + ms_seg + ending
 
 
-def build_output(doc: dict) -> str:
-    items = pick_items(doc)
-    if not items:
+def build_context(doc: dict, *, proj: dict | None = None, max_json_bytes: int = MAX_BYTES) -> str:
+    items = pick_items(doc) if doc.get("attention_queue") else []
+    ms = resolve_project_milestone(doc, proj)
+    if not items and not ms:
         return ""
-    for limit in (24, 16, 10, 6, 0):
-        ctx = render(doc, items, title_limit=limit)
-        out = json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}},
-                         ensure_ascii=False)
-        if len(out.encode("utf-8")) <= MAX_BYTES:
-            return out
+    # 優先保留本案進度與第一筆卡關的標題，先縮短文字，再減少低順位項目。
+    for count in range(len(items), (0 if items else -1), -1):
+        for limit, compact in ((24, False), (24, True), (16, True), (10, True), (6, True)):
+            line = format_milestone_line(proj, ms, limit=limit)
+            ctx = render(doc, items[:count], title_limit=limit, milestone_line=line, compact_tail=compact)
+            if ctx and len(_encode_context(ctx).encode("utf-8")) <= max_json_bytes:
+                return ctx
     return ""
 
 
-def decide(stdin_text: str, *, env: dict[str, str] | None = None, now: datetime | None = None) -> str:
-    """回傳要印的字串；空字串代表靜默。"""
+def _encode_context(ctx: str) -> str:
+    if not ctx:
+        return ""
+    return json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": ctx}},
+                      ensure_ascii=False)
+
+
+def build_output(doc: dict, *, proj: dict | None = None) -> str:
+    return _encode_context(build_context(doc, proj=proj))
+
+
+def decide_context(
+    stdin_or_payload: str | dict,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir_override: Path | None = None,
+    home: Path | None = None,
+    now: datetime | None = None,
+    max_json_bytes: int = MAX_BYTES,
+) -> str:
+    """回傳純文字戰情＋本案大局里程碑摘要（供 Claude warroom_hook、Codex t3_watch、Antigravity mem_hook 共用）；靜默時回空字串。"""
     e = os.environ if env is None else env
     if (e.get("OMNIKIT_WARROOM_HOOK", "").strip().lower() in OFF_VALUES
             or e.get("OMNIKIT_MEM", "").strip().lower() in OFF_VALUES
             or e.get("OMNIKIT_BLIND", "").strip()
-            or e.get("OMNIKIT_EVAL_ISOLATED", "").strip()):
+            or e.get("OMNIKIT_EVAL_ISOLATED", "").strip()
+            or e.get("OMNIKIT_NO_NOTIFY")):
         return ""
-    try:
-        payload = json.loads(stdin_text) if stdin_text.strip() else {}
-    except ValueError:
-        payload = {}
+    if isinstance(stdin_or_payload, dict):
+        payload = stdin_or_payload
+    else:
+        try:
+            payload = json.loads(stdin_or_payload) if stdin_or_payload.strip() else {}
+        except ValueError:
+            payload = {}
     if not isinstance(payload, dict):
-        payload = {}
-    if payload.get("agent_id") or payload.get("agent_type") or str(payload.get("source") or "") == "compact":
         return ""
-    path = state_dir(e) / "cockpit" / "snapshot.json"
+    if any(payload.get(k) for k in SUBAGENT_KEYS) or str(payload.get("source") or "").strip().lower() == "compact":
+        return ""
+    cwd = _payload_cwd(payload)
+    if not cwd or "\N{REPLACEMENT CHARACTER}" in cwd:
+        return ""
+    sdir = state_dir_override if state_dir_override is not None else state_dir(e)
+    path = sdir / "cockpit" / "snapshot.json"
     if not path.is_file():
         return ""
     doc = load_snapshot(path)
@@ -177,18 +230,21 @@ def decide(stdin_text: str, *, env: dict[str, str] | None = None, now: datetime 
     ref = now or datetime.now(UTC)
     if made is None or (ref - made).total_seconds() > MAX_AGE_H * 3600 or (made - ref).total_seconds() > 3600:
         return ""
-    if not [x for x in doc.get("attention_queue") or [] if isinstance(x, dict)]:
+    proj = project_for_cwd(doc, cwd, env=e, sdir=sdir, home=home, payload=payload)
+    if proj is None:
         return ""
-    cwd = str(payload.get("cwd") or "")
-    if project_for_cwd(doc, cwd, env=e) is None:
-        return ""
-    return build_output(doc)
+    return build_context(doc, proj=proj, max_json_bytes=max_json_bytes)
+
+
+def decide(stdin_text: str, *, env: dict[str, str] | None = None, now: datetime | None = None) -> str:
+    """回傳要印的 JSON 字串；空字串代表靜默。"""
+    return _encode_context(decide_context(stdin_text, env=env, now=now))
 
 
 def main() -> int:
     try:
-        data = sys.stdin.read() if not sys.stdin.isatty() else ""
-    except (OSError, ValueError):
+        data = sys.stdin.buffer.read().decode("utf-8-sig", errors="replace") if not sys.stdin.isatty() else ""
+    except (OSError, ValueError, AttributeError):
         data = ""
     try:
         out = decide(data)
@@ -248,7 +304,30 @@ def selftest() -> int:
         ok("compact 觸發：靜默", decide(json.dumps({"cwd": str(proj), "source": "compact"}), env=env, now=now) == "")
         ok("快照超過 24 小時：靜默", decide(stdin, env=env, now=datetime(2026, 12, 2, 9, 0, tzinfo=UTC)) == "")
         snap.write_text(json.dumps({**doc, "attention_queue": []}, ensure_ascii=False), encoding="utf-8")
-        ok("attention_queue 為空：靜默", decide(stdin, env=env, now=now) == "")
+        ok("attention_queue 為空（且無里程碑）：靜默", decide(stdin, env=env, now=now) == "")
+        doc_ms = {
+            **doc,
+            "projects": [{
+                "id": "P",
+                "name": "Proj",
+                "path": str(proj),
+                "milestone": {
+                    "current_phase": "W1 地基",
+                    "milestones_done": 2,
+                    "milestones_total": 8,
+                    "pct": 25,
+                    "next_milestone": "W1-03: 全局里程碑",
+                    "ball_owner": "agent",
+                    "source": "spec+now",
+                },
+            }],
+        }
+        snap.write_text(json.dumps(doc_ms, ensure_ascii=False), encoding="utf-8")
+        out_ms = decide(stdin, env=env, now=now)
+        ctx_ms = json.loads(out_ms)["hookSpecificOutput"]["additionalContext"] if out_ms else ""
+        ok("W1-04：帶結構化里程碑時同時輸出前 3 名與本案里程碑且 <= 600 bytes",
+           bool(out_ms) and len(out_ms.encode("utf-8")) <= MAX_BYTES
+           and "輪到你" in ctx_ms and "2/8(25%)" in ctx_ms)
         snap.write_text('{"schema_version": 2, "attention_qu', encoding="utf-8")
         ok("快照損毀：靜默", decide(stdin, env=env, now=now) == "")
         ok("stdin 不是 JSON：靜默", decide("not json", env=env, now=now) == "")

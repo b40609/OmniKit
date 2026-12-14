@@ -49,6 +49,8 @@ R4 的補丁每一條都要附上游 PR 連結，或寫明什麼條件成立就�
 
 Thoughtworks Technology Radar 的 Adopt／Trial／Assess／Hold，以及 OmniKit 名冊卡片的 `status`，講的都是「成熟度或信心夠不夠」。七條路講的是「要怎麼接進來」。兩件事分開寫，不要混用。
 
+雜訊基準的由來：2026-11-13 試跑（`data/evals/2026-11-13-web-sources-WR1.md`），挑戰者的工具 6 次只被叫用 1 次，評審卻判它 4 勝 1 負，表示同一個設定每次跑出來的差異就足以分出勝負；因此第 2 層一律混入現任自己跟自己比的組當雜訊基準。
+
 ## 一手出處
 
 - 修補順序由好到壞：[Brave patching](https://github.com/brave/brave-core/blob/master/docs/patching_and_chromium_src.md)；補丁要寫存在理由：[Electron patches](https://github.com/electron/electron/blob/main/docs/development/patches.md)

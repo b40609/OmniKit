@@ -1,6 +1,6 @@
 # OmniKit 規則：安全底線
 
-規則版本：2026-12-13-1
+規則版本：2026-12-14-1
 
 個人規則可以更嚴，不能放寬。
 
@@ -18,10 +18,10 @@
 - 壓縮後原件必讀：引用先前的定義、結論或數據前先重讀原檔並附 `file:line`，不憑摘要。
 
 ## 說做不到之前
-- 「做不到、沒有工具、要你手動做、還不能」是要查證的主張：先照 `omnikit-capabilities` 查完再說。先給現在就能做的路，沒實測寫「未實測」；記憶或交接檔裡的「做不到」只當線索。要使用者親手做的只限登入核准、付款與拍板。
+- 「做不到、沒有工具、要你手動做、還不能」是要查證的主張：先查 `omnikit-capabilities`，給現有可行路，沒測標「未實測」；舊紀錄僅作線索。須本人親手者只限登入核准、付款與拍板。
 
 ## 做到才讀
 - 查業界做法、找同類工具、比較方案：`omnikit-research`。
 - 改前端、手機版、PWA 或桌面 WebApp：動手前讀 `omnikit-mobile-web`。
-- 完工回執格式：`omnikit-verify`。
-- 交接、跨對話 settle 或紅燈（>= 500 步／第 2 次壓縮）：直接讀 `~/.omnikit/current/engine/skills/omnikit-handoff/SKILL.md`（純手動，勿用 `Skill` 工具）。
+- 完工回執格式：`omnikit-verify`；主線收尾附 3 行（現階段→剩餘階段→球權／下一步）。
+- 交接、跨對話 settle 或紅燈（>= 500 步／第 2 次壓縮）：直讀 `~/.omnikit/current/engine/skills/omnikit-handoff/SKILL.md`（勿用 `Skill` 工具）。

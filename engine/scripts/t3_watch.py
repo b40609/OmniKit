@@ -297,6 +297,68 @@ def selftest() -> int:
         code_ov, text_ov = run(lambda: "T3 連不上", scan_hint=lambda s: over_notice)
         ok("B9-5 防護：超長 notice 被輸出長度守門捨棄，保住 T3 提醒且無 systemMessage",
            code_ov == 0 and json.loads(text_ov) == json.loads(output("T3 連不上")))
+        # W1-04：Codex SessionStart 零改指令附掛戰情（needs_me）與本案里程碑；Claude session 與盲審環境嚴格 0 輸出
+        st_w = Path(t) / "state-w1"
+        (st_w / "cockpit").mkdir(parents=True)
+        # 只模擬專案路徑，不在家目錄建檔，避免 /tmp 被 G3 隔離。
+        proj_w = Path.home() / "omnikit-t3-watch-selftest-proj"
+        now_iso = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime())
+        (st_w / "cockpit" / "snapshot.json").write_text(
+            json.dumps({
+                "schema_version": 2,
+                "generated_at": now_iso,
+                "overview_generated_at": now_iso,
+                "projects": [{
+                    "id": "CodexProj",
+                    "name": "CodexProj",
+                    "path": str(proj_w),
+                    "milestone": {
+                        "current_phase": "W1 地基",
+                        "milestones_done": 1,
+                        "milestones_total": 4,
+                        "pct": 25,
+                        "next_milestone": "W1-02: 紅燈降噪",
+                        "ball_owner": "agent",
+                        "source": "spec+now",
+                    },
+                }],
+                "attention_queue": [{
+                    "kind": "needs_me",
+                    "project_id": "CodexProj",
+                    "project_name": "CodexProj",
+                    "thread_id": "t1",
+                    "title": "待拍板方案",
+                    "is_mainline": True,
+                    "status_tag": "【等你決定】",
+                    "reason": "末句【等你決定】",
+                    "provider_instance_id": "codex",
+                    "model": "gpt-6",
+                    "updated_at": now_iso,
+                    "open_url": None,
+                }],
+            }, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        codex_in = json.dumps({
+            "hook_event_name": "SessionStart",
+            "source": "startup",
+            "cwd": str(proj_w),
+            "transcript_path": str(home / ".codex" / "sessions" / "s1.jsonl"),
+        })
+        wr_codex = _warroom_for_codex(codex_in, env={"OMNIKIT_STATE_DIR": str(st_w)}, state_dir=st_w, home=home)
+        ok("W1-04：Codex SessionStart 附掛戰情 needs_me 與本案里程碑",
+           "輪到你" in wr_codex and "W1 地基" in wr_codex and "1/4(25%)" in wr_codex)
+        ok("W1-04：Codex transcript 優先於繼承的 Claude 環境變數",
+           _warroom_for_codex(codex_in, env={"OMNIKIT_STATE_DIR": str(st_w), "CLAUDECODE": "1",
+                                             "CLAUDE_CODE_ENTRYPOINT": "cli"}, state_dir=st_w, home=home) != "")
+        ok("W1-04：Claude session 不在 t3_watch 重複附掛戰情",
+           _warroom_for_codex(
+               json.dumps({"hook_event_name": "SessionStart", "cwd": str(proj_w),
+                           "transcript_path": str(home / ".claude" / "projects" / "p" / "s.jsonl")}),
+               env={"OMNIKIT_STATE_DIR": str(st_w)}, state_dir=st_w, home=home) == "")
+        ok("W1-04：OMNIKIT_WARROOM_HOOK=off 時 Codex 戰情靜默",
+           _warroom_for_codex(codex_in, env={"OMNIKIT_STATE_DIR": str(st_w), "OMNIKIT_WARROOM_HOOK": "off"},
+                              state_dir=st_w, home=home) == "")
     print("t3_watch selftest", "FAIL" if fails else "OK")
     return 1 if fails else 0
 
@@ -370,6 +432,39 @@ def _mem_hot_for_codex(stdin_text: str, *, env: dict[str, str] | None = None, st
         return ""
 
 
+def _warroom_for_codex(
+    stdin_text: str,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> str:
+    """W1-04：零改 config.toml 指令字串，於 Codex SessionStart 附掛高優先卡關（needs_me）與目前專案大局里程碑摘要。
+    Claude Code 已獨立掛載 warroom_hook.py，此處嚴格限定 _is_codex_session 且非 compact，杜絕雙重注入。"""
+    if not stdin_text or not stdin_text.strip():
+        return ""
+    try:
+        payload = json.loads(stdin_text)
+    except ValueError:
+        return ""
+    if not isinstance(payload, dict):
+        return ""
+    e = os.environ if env is None else env
+    if not _is_codex_session(payload, e):
+        return ""
+    if str(payload.get("source") or "").strip().lower() == "compact":
+        return ""
+    try:
+        here = str(Path(__file__).resolve().parent)
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import warroom_hook
+
+        return warroom_hook.decide_context(payload, env=e, state_dir_override=state_dir, home=home)
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _codex_app_paths() -> str | None:
     """Codex App 自動更新後設定裡的舊安裝路徑（node_repl／cua_repl MCP 啟動失敗）：開對話時自動改指新版。
     詳見 codex_app_paths.py；壞掉一律安靜略過，不能影響 T3 檢查與對話。"""
@@ -415,6 +510,7 @@ def run(fn=check, stdin_text: str = "", heal=None, scan_hint=None):
         fixed = heal() if heal else None
         msg = fn()
         hot = _mem_hot_for_codex(stdin_text)
+        warroom = _warroom_for_codex(stdin_text)
         try:
             notice = scan_hint(stdin_text) if scan_hint else None  # 最多 autoscan_hook.BUDGET_S 秒
         except Exception:  # noqa: BLE001  開場比對壞掉不能吃掉 T3 提醒與記憶熱頭
@@ -422,7 +518,7 @@ def run(fn=check, stdin_text: str = "", heal=None, scan_hint=None):
         notice = notice.strip() if isinstance(notice, str) and notice.strip() else None
         if notice and len(notice.encode("utf-8")) > MAX_NOTICE_BYTES:
             notice = None
-        base_parts = [part for part in (fixed, msg, hot) if part]
+        base_parts = [part for part in (fixed, msg, hot, warroom) if part]
         parts = list(base_parts)
         if notice and not any(notice in p for p in base_parts):
             parts.append(notice)
@@ -430,6 +526,9 @@ def run(fn=check, stdin_text: str = "", heal=None, scan_hint=None):
         if not combined:
             return 0, ""
         rendered = output(combined, notice)
+        if not rendered and warroom and (fixed or msg or hot):
+            no_wr_parts = [part for part in (fixed, msg, hot) if part]
+            rendered = output("\n\n".join(no_wr_parts), notice)
         if not rendered and hot and (fixed or msg):
             # 若熱頭加上 T3 斷線提醒超過總輸出上限，捨棄熱頭以保住關鍵 T3 斷線救援提示
             rescue_parts = [part for part in (fixed, msg) if part]
