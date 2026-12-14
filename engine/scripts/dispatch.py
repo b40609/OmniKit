@@ -1579,7 +1579,7 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                 if not single_vendor_skip:
                     if not superseded:
                         inst, blocked, unverified = candidates(o, cls)
-                    elif superseded_for:
+                    elif superseded_for or kind == "route":
                         s_inst, s_blocked, s_unv = candidates(o, cls)
                         standby = {"instances": s_inst, "blocked": s_blocked, "unverified": s_unv}
                 filtered = model_note(cls["model"]) if model_note else ""
@@ -4310,23 +4310,43 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                     swap = None
             fam, author_model = model_family(pol, author_class), classes[author_class]["model"]
 
+            _static_priors = None
+            _static_benchmarks = None
+
+            def _resolve_review_tier(cls_name, explicit_tier=None):
+                nonlocal _static_priors, _static_benchmarks
+                if explicit_tier is not None:
+                    return explicit_tier
+                plan_tiers = pol.get("_model_tiers")
+                if isinstance(plan_tiers, dict) and cls_name in plan_tiers:
+                    return plan_tiers.get(cls_name)
+                import routing_compiler
+                if _static_priors is None:
+                    data_dir = Path(data) if data is not None else (Path(__file__).resolve().parents[2] / "data")
+                    _static_priors = routing_compiler.load_priors(data_dir) if data_dir.is_dir() else {"aliases": {}, "models": {}}
+                if _static_benchmarks is None and state is not None:
+                    _static_benchmarks = routing_compiler.load_benchmarks(state)
+                m_id = str((classes.get(cls_name) or {}).get("model") or cls_name.removeprefix("auto:"))
+                return routing_compiler.resolve_model_prior(m_id, _static_priors, _static_benchmarks)["tiers"].get("review")
+
             def _family_ok(o):
-                """不同家、不同模型、接這個任務；選項寫了 author_families 的只審那幾家的產出；編譯計畫另強制 tier 門檻。"""
+                """不同家、不同模型、接這個任務；選項寫了 author_families 的只審那幾家的產出；靜態與編譯計畫一律守住 tier 門檻。"""
                 if o["kind"] != "second_opinion" or not takes(o):
                     return False
                 if model_family(pol, o["class"]) == fam or o["model"] == author_model:
                     return False
                 if o.get("author_families") and fam not in o["author_families"]:
                     return False
-                # P1-3：來自編譯器計畫的審查選項帶 tier 欄位時，強制守住 reviewer_code <= T3 與 reviewer_arch <= author_tier
-                if o.get("tier") is not None:
+                # P1-3 + R2-B：不論靜態政策或編譯計畫，強制守住 reviewer_code <= T3 與 reviewer_arch <= author_tier
+                rev_duty = o.get("duty") or (duty_for(task, author_class=author_class) if task in TASK_DUTY_MAP else None)
+                if rev_duty in ("reviewer_code", "reviewer_arch"):
                     import routing_compiler
-                    rev_duty = o.get("duty") or (duty_for(task, author_class=author_class) if task in TASK_DUTY_MAP else None)
-                    if rev_duty == "reviewer_code" and not routing_compiler.tier_meets_floor(o["tier"], "T3"):
+                    rev_tier = _resolve_review_tier(o["class"], o.get("tier"))
+                    if rev_duty == "reviewer_code" and not routing_compiler.tier_meets_floor(rev_tier, "T3"):
                         return False
                     if rev_duty == "reviewer_arch":
-                        author_tier = (pol.get("_model_tiers") or {}).get(author_class)
-                        if not routing_compiler.check_reviewer_arch_eligible(o["tier"], author_tier):
+                        author_tier = _resolve_review_tier(author_class)
+                        if not routing_compiler.check_reviewer_arch_eligible(rev_tier, author_tier):
                             return False
                 return True
 
@@ -4411,9 +4431,25 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
     if bt_name:
         out.update({"brief_trial": bt_name, "brief_control": bt_ctrl, "brief_trial_why": bt_why})
     usable_opts = [_apply_effort(pol, mine, _brief_option(pol, mine, u), level, effort) for u in usable]
+    fallback_route_opts = []
+    for o in routes:
+        sb = o.get("standby") or {}
+        if o.get("skip") and o.get("superseded") and sb.get("instances"):
+            restored = {
+                **o,
+                "instances": list(sb["instances"]),
+                "unverified": list(sb.get("unverified") or []),
+                "blocked": list(sb.get("blocked") or []),
+                "skip": False,
+            }
+            opt_b = _apply_effort(pol, mine, _brief_option(pol, mine, restored), level, effort)
+            if opt_b:
+                opt_b["_superseded_by"] = o.get("superseded")
+                fallback_route_opts.append(opt_b)
     import routing_compiler
     return routing_compiler.evaluate_floor_gate(
-        pol, out, data=data, state=state, usable_routes=usable_opts, override_floor=override_floor,
+        pol, out, data=data, state=state, usable_routes=usable_opts,
+        fallback_routes=fallback_route_opts, override_floor=override_floor,
     )
 
 
@@ -5742,8 +5778,15 @@ def selftest():
                               "ag": {"driver": "antigravity", "classes": ["gemini-carbon"]}}, "effort_trials": ["effort-opus-high-vs-xhigh"]}
     g_t = resolved(pol, gpt_mine, "claude", judge=lambda i, m: (m != "gemini-4-carbon", "測試冷卻"))
     g_b = brief_pick(pol, gpt_mine, g_t, None, "synthesis", "claude-opus")
-    ok("GPT：Carbon 冷卻時審 Claude 產出改派 codex-sol high，顯式帶 reasoningEffort 與 serviceTier: default；作者寫 gpt 換家審",
-       check(pol, gpt_mine) == [] and (g_b["review"]["class"], g_b["review"]["thinking"]) == ("codex-sol", "high")
+    sol_only = {"instances": {"cx": {"driver": "codex", "classes": ["codex-sol"]},
+                              "ag": {"driver": "antigravity", "classes": ["gemini-carbon"]}}}
+    g_t_sol = resolved(pol, sol_only, "claude", judge=lambda i, m: (m != "gemini-4-carbon", "測試冷卻"))
+    g_b_t3 = brief_pick(pol, sol_only, g_t_sol, None, "synthesis", "claude-sonnet")
+    g_b_t1_blocked = brief_pick(pol, sol_only, g_t_sol, None, "synthesis", "claude-opus")
+    ok("GPT：Carbon 冷卻時審 T1 Claude 產出改派對等 codex-astra high（僅有 codex-sol 時拒審 T1、可審 T3），顯式帶 reasoningEffort 與 serviceTier: default；作者寫 gpt 換家審",
+       check(pol, gpt_mine) == [] and (g_b["review"]["class"], g_b["review"]["thinking"]) == ("codex-astra", "high")
+       and (g_b_t3["review"]["class"], g_b_t3["review"]["thinking"]) == ("codex-sol", "high")
+       and g_b_t1_blocked["review"]["source"] == "none"
        and "reasoningEffort high、serviceTier: default" in brief_text({**g_b, "profile": "t"})
        and model_family(pol, brief_pick(pol, gpt_mine, g_t, None, "synthesis", "gpt")["review"]["class"]) == "claude")
     ok("GPT：沒有 GPT 實例的人，所有 GPT 選項都跳過",

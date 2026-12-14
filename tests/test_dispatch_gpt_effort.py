@@ -172,14 +172,20 @@ def test_gemini_cooldown_picks_codex_sol_high_with_explicit_options():
     t = dispatch.resolved(POL, THREE, "claude", judge=gemini_blocked_judge)
     b = dispatch.brief_pick(POL, THREE, t, None, "synthesis", "claude-opus")
     r = b["review"]
-    assert (r["source"], r["class"], r["thinking"], r["instance"]) == ("cross_vendor", "codex-sol", "high", "cx")
+    # R2-B：對等審查守衛下，審 T1 claude-opus 改派對等 T1 codex-astra high；審 T3 claude-sonnet 則由 codex-sol high 接手
+    assert (r["source"], r["class"], r["thinking"], r["instance"]) == ("cross_vendor", "codex-astra", "high", "cx")
     assert r["thinking_name"] == "reasoningEffort" and r["options"] == {"serviceTier": "default"}
     text = dispatch.brief_text({**b, "profile": "t"})
-    assert "codex-sol（gpt-6.2-sol）reasoningEffort high、serviceTier: default" in text
+    assert "codex-astra（gpt-6.2-astra）reasoningEffort high、serviceTier: default" in text
     assert "任務說明寫明：級別 high、reasoningEffort high、serviceTier: default（審查路由）" in text
-    # 高風險用 Sol xhigh
+    sol_only = {"instances": {**THREE["instances"], "cx": {"driver": "codex", "classes": ["codex-sol"]}}}
+    t_sol = dispatch.resolved(POL, sol_only, "claude", judge=gemini_blocked_judge)
+    b_t3 = dispatch.brief_pick(POL, sol_only, t_sol, None, "synthesis", "claude-sonnet")
+    assert (b_t3["review"]["class"], b_t3["review"]["thinking"]) == ("codex-sol", "high")
+    assert dispatch.brief_pick(POL, sol_only, t_sol, None, "synthesis", "claude-opus")["review"]["source"] == "none"
+    # 高風險審 T1 用對等 Astra xhigh
     acc = dispatch.brief_pick(POL, THREE, t, None, "accounting", "claude-opus")["review"]
-    assert (acc["class"], acc["thinking"]) == ("codex-sol", "xhigh")
+    assert (acc["class"], acc["thinking"]) == ("codex-astra", "xhigh")
     # 有 Carbon 時 GPT 不搶第一順位
     t_ok = dispatch.resolved(POL, THREE, "claude", judge=lambda i, m: (m != "gemini-4-neon", "cooldown"))
     assert dispatch.brief_pick(POL, THREE, t_ok, None, "synthesis", "claude-opus")["review"]["class"] == "gemini-carbon"
@@ -274,9 +280,9 @@ def test_manual_accounts_hint_when_no_auto_cross_reviewer():
     t = dispatch.resolved(POL, mine, "claude")
     b = dispatch.brief_pick(POL, mine, t, None, "synthesis", "claude-opus", manual=manual)
     m = b["review"]["manual"]
-    assert b["review"]["source"] == "none" and (m["class"], m["thinking"], m["instances"]) == ("codex-sol", "high", ["cx_m1"])
+    assert b["review"]["source"] == "none" and (m["class"], m["thinking"], m["instances"]) == ("codex-astra", "high", ["cx_m1"])
     text = dispatch.brief_text({**b, "profile": "t"})
-    assert "可手動派（手動帳號，要使用者同意）：codex-sol" in text and "cx_m1" in text and "serviceTier: default" in text
+    assert "可手動派（手動帳號，要使用者同意）：codex-astra" in text and "cx_m1" in text and "serviceTier: default" in text
     # 沒有手動帳號時維持原本的「不做跨家審查」
     assert "manual" not in dispatch.brief_pick(POL, CLAUDE_ONLY, dispatch.resolved(POL, CLAUDE_ONLY, "claude"), None,
                                                "synthesis", "claude-opus", manual=[])["review"]

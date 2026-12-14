@@ -1045,7 +1045,10 @@ def _pick_thinking(
         driver=str(cls_spec.get("driver") or ""),
     )
     sup_set = {s for s in (supported or []) if s in dispatch.THINKING}
-    for cand in DUTY_SAFE_THINKING.get(duty, ("high", "xhigh")):
+    base_order = list(DUTY_SAFE_THINKING.get(duty, ("high", "xhigh")))
+    if str(cls_spec.get("default_thinking") or "") == "xhigh" and "xhigh" in base_order and base_order[0] != "xhigh":
+        base_order = ["xhigh"] + [t for t in base_order if t != "xhigh"]
+    for cand in base_order:
         if cand in dispatch.MANUAL_ONLY_THINKING:
             continue
         if cand in forbid:
@@ -1303,16 +1306,39 @@ def compile_plan(
             pool = degraded_pool
             degraded_used = True
 
+        # 取得該職務於靜態政策中的順位與任務適配性（用於平手排序與防止僅限他職的省額度模型越位）
+        duty_tasks = {t for t, ts_spec in (pol.get("tasks") or {}).items() if dispatch.duty_for(t) == duty}
+        duty_level = next((str(ts_spec.get("level") or "") for t, ts_spec in (pol.get("tasks") or {}).items() if t in duty_tasks), "")
+        pol_route_list = ((pol.get("levels") or {}).get(duty_level) or {}).get("route") or []
+        policy_match_idx: dict[str, int] = {}
+        policy_any_seen: set[str] = set()
+        for r_i, r_o in enumerate(pol_route_list):
+            if not isinstance(r_o, dict) or not r_o.get("class"):
+                continue
+            r_cls = str(r_o["class"])
+            policy_any_seen.add(r_cls)
+            r_tasks = set(r_o.get("tasks") or []) if r_o.get("tasks") else None
+            if r_tasks is None or bool(r_tasks & duty_tasks):
+                policy_match_idx.setdefault(r_cls, r_i)
+        policy_excluded_for_duty = policy_any_seen - set(policy_match_idx)
+
         # 步驟 3：確定性字典序排序（絕不混加權）
-        def _sort_key(e: dict[str, Any], _goal: str = goal) -> tuple[Any, ...]:
+        def _sort_key(
+            e: dict[str, Any],
+            _goal: str = goal,
+            _p_idx: dict[str, int] = policy_match_idx,
+            _p_excl: set[str] = policy_excluded_for_duty,
+        ) -> tuple[Any, ...]:
             t_rank = TIER_RANK.get(e["tier"], 99)
             c_rank = COST_RANK.get(e["cost_band"], 2)
             post = e.get("posterior") or {}
             qual = 1 if post.get("qualified") else 0
             lo90 = float(post.get("lo90", 0.0)) if qual else 0.0
+            p_rank = _p_idx.get(e["class"], 999)
             if _goal == "quality":
-                return (0 if e["pinned"] else 1, -qual, -lo90, t_rank, c_rank, 0 if e["has_evidence"] else 1, e["class"])
-            return (0 if e["pinned"] else 1, 0 if e["has_evidence"] else 1, c_rank, t_rank, -qual, -lo90, e["class"])
+                return (0 if e["pinned"] else 1, -qual, -lo90, t_rank, c_rank, 0 if e["has_evidence"] else 1, p_rank, e["class"])
+            scope_pen = 1 if (e["class"] in _p_excl and not qual) else 0
+            return (0 if e["pinned"] else 1, 0 if e["has_evidence"] else 1, scope_pen, c_rank, t_rank, -qual, -lo90, p_rank, e["class"])
 
         pool.sort(key=_sort_key)
         blocked_floor = (on_miss == "hard_stop" and not pool)
@@ -1351,15 +1377,18 @@ def compile_plan(
             item["usage_gate"] = "below_threshold"
         return item
 
-    def _prune_inverted_fallbacks(items: list[dict[str, Any]], pinned_classes: set[str] | None = None) -> list[dict[str, Any]]:
-        """編譯排序或手動 pin 後，若 fallback_for 目標未出現在該項之前（或該項本身被 pin），移除 fallback_for 防靜默架空。"""
-        pinned = pinned_classes or set()
+    def _prune_inverted_fallbacks(
+        items: list[dict[str, Any]],
+        pinned_pairs: set[tuple[str | None, str]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """編譯排序或手動 pin 後，若 fallback_for 目標未出現在該項之前（或該職務該項本身被 pin），移除 fallback_for 防靜默架空。"""
+        pinned = pinned_pairs or set()
         seen_before: list[tuple[str, set[str] | None]] = []
         for it in items:
             fb = it.get("fallback_for")
             it_tasks = set(it.get("tasks") or []) if it.get("tasks") else None
             if fb:
-                is_pinned = it.get("class") in pinned
+                is_pinned = (it.get("duty"), str(it.get("class") or "")) in pinned
                 preceded = any(
                     cls == fb and (t_set is None or it_tasks is None or bool(t_set & it_tasks))
                     for cls, t_set in seen_before
@@ -1375,6 +1404,10 @@ def compile_plan(
     for lv_name, rev_duty in LEVEL_REVIEW_DUTY.items():
         lv_opts: list[dict[str, Any]] = []
         audit_rows: list[dict[str, Any]] = []
+        rev_policy_idx: dict[str, int] = {}
+        for r_i, r_o in enumerate(((pol.get("levels") or {}).get(lv_name) or {}).get("second_opinion") or []):
+            if isinstance(r_o, dict) and r_o.get("class"):
+                rev_policy_idx.setdefault(str(r_o["class"]), r_i)
         if rev_duty == "reviewer_code":
             # 跨家且能力不低於 T3（<= T3，即 T1/T2/T3；T4 與未知 null 一律被拒）
             rev_cands = []
@@ -1393,12 +1426,14 @@ def compile_plan(
                         "tier": t,
                         "role": f"一般程式跨家唯讀審查（reviewer_code，{t}）",
                     })
-                    rev_cands.append((COST_RANK.get(c["cost_band"], 2), TIER_RANK[t], c["class"], opt_item))
+                    in_pol = 0 if c["class"] in rev_policy_idx else 1
+                    p_idx = rev_policy_idx.get(c["class"], 999)
+                    rev_cands.append((in_pol, TIER_RANK[t], COST_RANK.get(c["cost_band"], 2), p_idx, c["class"], opt_item))
                     audit_rows.append({"class": c["class"], "tier": t, "eligible": True, "why": f"符合 reviewer_code <= T3（{t}）"})
                 else:
                     audit_rows.append({"class": c["class"], "tier": t, "eligible": False, "why": f"未達 reviewer_code <= T3（目前 {t or '未知 null'}）"})
-            rev_cands.sort(key=lambda x: (x[0], x[1], x[2]))
-            lv_opts = [x[3] for x in rev_cands]
+            rev_cands.sort(key=lambda x: (x[0], x[1], x[2], x[3], x[4]))
+            lv_opts = [x[5] for x in rev_cands]
         else:
             # P1-3：reviewer_arch 僅納入具備強深度審查能力之 <= T2（T1/T2），嚴禁收進 T3/T4；
             # 並在 brief_pick::_family_ok 依 author_tier 進一步執行 <= author_tier 檢查
@@ -1417,12 +1452,13 @@ def compile_plan(
                         "tier": t,
                         "role": f"跨家深度唯讀審查（reviewer_arch，{t}）",
                     })
-                    rev_cands.append((TIER_RANK[t], COST_RANK.get(c["cost_band"], 2), c["class"], opt_item))
+                    p_idx = rev_policy_idx.get(c["class"], 999)
+                    rev_cands.append((TIER_RANK[t], COST_RANK.get(c["cost_band"], 2), p_idx, c["class"], opt_item))
                     audit_rows.append({"class": c["class"], "tier": t, "eligible": True, "why": f"可審 tier >= {t} 之作者（作者未知時須 <= T2）"})
                 else:
                     audit_rows.append({"class": c["class"], "tier": t, "eligible": False, "why": f"未達 reviewer_arch 基礎門檻 <= T2（目前 {t or '未知 null'}）"})
-            rev_cands.sort(key=lambda x: (x[0], x[1], x[2]))
-            lv_opts = [x[3] for x in rev_cands]
+            rev_cands.sort(key=lambda x: (x[0], x[1], x[2], x[3]))
+            lv_opts = [x[4] for x in rev_cands]
         reviews_by_level[lv_name] = _prune_inverted_fallbacks(lv_opts)
         review_floor_audit[lv_name] = audit_rows
 
@@ -1435,11 +1471,11 @@ def compile_plan(
             d = dispatch.duty_for(t)
             duty_groups.setdefault(d, []).append(t)
         route_items: list[dict[str, Any]] = []
-        pinned_cls: set[str] = set()
+        pinned_pairs: set[tuple[str | None, str]] = set()
         for d, d_tasks in duty_groups.items():
             for cand in duties_out[d]["candidates"]:
                 if cand.get("pinned"):
-                    pinned_cls.add(str(cand["class"]))
+                    pinned_pairs.add((d, str(cand["class"])))
                 item = _inherit_policy_flags(lv_name, "route", cand["class"], cand["driver"], {
                     "class": cand["class"],
                     "thinking": cand["thinking"],
@@ -1449,7 +1485,7 @@ def compile_plan(
                 if len(duty_groups) > 1:
                     item["tasks"] = list(d_tasks)
                 route_items.append(item)
-        routes_by_level[lv_name] = _prune_inverted_fallbacks(route_items, pinned_cls)
+        routes_by_level[lv_name] = _prune_inverted_fallbacks(route_items, pinned_pairs)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -1966,6 +2002,7 @@ def evaluate_floor_gate(
     priors: dict[str, Any] | None = None,
     benchmarks: dict[str, Any] | None = None,
     usable_routes: list[dict[str, Any]] | None = None,
+    fallback_routes: list[dict[str, Any]] | None = None,
     override_floor: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
@@ -2035,6 +2072,17 @@ def evaluate_floor_gate(
             if isinstance(cand_opt, dict):
                 pool_opts.append(cand_opt)
     if on_miss == "hard_stop":
+        # R2-C：primary 不達硬下限時，原本被其 fallback_for 遮蔽的同級合格備援應解鎖參與提拔
+        if fallback_routes:
+            unmet_classes = {o.get("class") for o in pool_opts if not _opt_meets(o)[0] and o.get("class")}
+            if isinstance(primary, dict) and primary.get("class"):
+                unmet_classes.add(primary["class"])
+            for fb_opt in fallback_routes:
+                if not isinstance(fb_opt, dict):
+                    continue
+                sup_by = fb_opt.get("_superseded_by")
+                if not sup_by or sup_by in unmet_classes:
+                    pool_opts.append({k: v for k, v in fb_opt.items() if k != "_superseded_by"})
         qual_opts = [o for o in pool_opts if _opt_meets(o)[0]]
         if qual_opts:
             promoted = qual_opts[0]
@@ -2092,6 +2140,8 @@ def dynamic_escalation_chain(
     plan_doc: dict[str, Any] | None = None,
     inventory: dict[str, Any] | None = None,
     max_steps: int = 16,
+    visited_classes: set[str] | None = None,
+    vendor_switched: bool = False,
 ) -> dict[str, Any]:
     """PR-4（修 P1-5 與 PR-4 R1 P1-1/P2-3/P2-4/P2-5）：依職務動態產生嚴格單調升級鏈，適用所有類別含 auto:<slug>。
 
@@ -2194,9 +2244,9 @@ def dynamic_escalation_chain(
     cur_fam = start_family
     cur_tier = _class_axis_tier(cur_cls)
     visited_states: set[tuple[str, str]] = {(cur_cls, cur_th)}
-    visited_classes: set[str] = {cur_cls}
+    visited_classes = {cur_cls} | {str(c) for c in (visited_classes or ())}
     used_once_rules: set[int] = set()
-    vendor_switched = False
+    vendor_switched = bool(vendor_switched)
     steps: list[dict[str, Any]] = []
 
     def _safe_target_thinking(cls_name: str, wanted_th: str, *, strictly_above: str | None = None) -> str | None:
@@ -2272,9 +2322,38 @@ def dynamic_escalation_chain(
         return TIER_RANK[target_tier] <= TIER_RANK[cur_tier]
 
     esc_rules = list((pol or {}).get("escalation") or [])
+    mine_insts = ((mine or {}).get("instances") if isinstance((mine or {}).get("instances"), dict) else {}) or {}
+    declared_auto_classes: set[str] = set()
+    for sp in mine_insts.values():
+        if isinstance(sp, dict) and dispatch.is_auto_eligible_scope(sp.get("usage_scope")):
+            declared_auto_classes.update(dispatch.validated_instance_classes(pol, sp.get("classes"), driver=sp.get("driver")))
 
     for step_no in range(1, max_steps + 1):
         moved = False
+
+        # 0. R2-E：級別升級規則（如 from: medium, to: higher, after_failures: 2）
+        for r_idx, rule in enumerate(esc_rules):
+            if r_idx in used_once_rules:
+                continue
+            raw_fr, raw_to = rule.get("from"), rule.get("to")
+            if isinstance(raw_fr, str) and isinstance(raw_to, str) and raw_fr == level and raw_to in (pol.get("levels") or {}):
+                after_n = int(rule.get("after_failures") or 1)
+                if step_no >= after_n and _when_matches(rule.get("when")):
+                    level = raw_to
+                    used_once_rules.add(r_idx)
+                    for o in ((pol.get("levels") or {}).get(level) or {}).get("route") or []:
+                        c = o.get("class")
+                        if c in classes and c not in cand_by_class and (not declared_auto_classes or c in declared_auto_classes):
+                            cand_entry = {
+                                "class": c,
+                                "model": classes[c]["model"],
+                                "driver": classes[c]["driver"],
+                                "family": dispatch.class_family(classes[c]),
+                                "thinking": o.get("thinking") or "high",
+                            }
+                            duty_cands.append(cand_entry)
+                            cand_by_class[c] = cand_entry
+                    break
 
         # 1. 優先比對舊類別政策覆寫規則（完整解析規則層 thinking/same、when、after_peer、once 與 forbid_thinking）
         for r_idx, rule in enumerate(esc_rules):

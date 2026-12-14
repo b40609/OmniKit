@@ -305,7 +305,7 @@ def test_p0_3_all_claude_disabled_in_t3_never_routes_ghost_native(tmp_path: Path
     mine = _sample_multi_vendor_mine()
     live = dispatch.live_view(pol, mine, ROOT / "data", state_dir, agent="claude")
 
-    # 1. verify（作者 gemini-pro）：不可派給 native 或停用的 claudeAgent*；主路由走 gemini-pro (ag_main)，備援與跨家審查為 codex-sol (codex_main)
+    # 1. verify（作者 gemini-pro）：不可派給 native 或停用的 claudeAgent*；主路由走 gemini-pro (ag_main)，備援為 codex-sol、對等 T1 跨家審查為 codex-astra (codex_main)
     b_ver = dispatch.brief_pick(
         pol, mine, live["table"], live["burn"], "verify", author_class="gemini-pro",
         manual=live.get("manual"), data=ROOT / "data", state=state_dir,
@@ -319,7 +319,7 @@ def test_p0_3_all_claude_disabled_in_t3_never_routes_ghost_native(tmp_path: Path
     assert b_ver["backup"]["instance"] == "codex_main"
     assert b_ver["review"] is not None
     assert b_ver["review"].get("instance") not in ("native", "claudeAgent", "claudeAgent_2")
-    assert b_ver["review"].get("class") == "codex-sol"
+    assert b_ver["review"].get("class") == "codex-astra"
     assert b_ver["review"].get("instance") == "codex_main"
 
     # 2. architecture 與 hard-bug：不可派給 native 或停用的 Claude；主路由走 gemini-pro (ag_main)，健康跨家備援為 codex-astra (codex_main)

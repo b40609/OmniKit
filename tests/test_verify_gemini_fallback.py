@@ -124,7 +124,7 @@ def test_verify_falls_back_cleanly_when_either_gemini_or_codex_is_depleted():
 
 
 def test_verify_cross_family_review_guard_still_enforced():
-    """verify 跨家審查仍嚴守不同家：單家 Gemini 不自審；雙家時 Gemini 作者由 codex-sol 審、GPT 作者由 gemini-pro 審。"""
+    """verify 跨家審查仍嚴守不同家與對等層級：單家 Gemini 不自審；雙家時 T1 Gemini 作者由對等 T1 codex-astra 審、GPT 作者由 gemini-pro 審。"""
     gem_only = {"instances": {"ag_main": {"driver": "antigravity", "classes": GEM_CLASSES}}}
     t_only = dispatch.resolved(POL, gem_only, "antigravity")
     b_only = dispatch.brief_pick(POL, gem_only, t_only, None, "verify", None)
@@ -140,7 +140,7 @@ def test_verify_cross_family_review_guard_still_enforced():
     }
     t_both = dispatch.resolved(POL, gem_gpt, "antigravity")
     r_gem = dispatch.brief_pick(POL, gem_gpt, t_both, None, "verify", "gemini-pro")["review"]
-    assert (r_gem["source"], r_gem["class"], r_gem["thinking"]) == ("cross_vendor", "codex-sol", "high")
+    assert (r_gem["source"], r_gem["class"], r_gem["thinking"]) == ("cross_vendor", "codex-astra", "xhigh")
     r_gpt = dispatch.brief_pick(POL, gem_gpt, t_both, None, "verify", "codex-sol")["review"]
     assert (r_gpt["source"], r_gpt["class"], r_gpt["thinking"]) == ("cross_vendor", "gemini-pro", "xhigh")
 
@@ -167,7 +167,7 @@ def test_verify_plain_brief_emits_no_self_review_log_command_when_only_gemini_is
     }
     t_both = dispatch.resolved(POL, gem_gpt, "antigravity")
     b_cross = dispatch.brief_pick(POL, gem_gpt, t_both, None, "verify", "gemini-pro")
-    assert any(line.startswith("log：") and "--class codex-sol" in line for line in dispatch.brief_text(b_cross).splitlines())
+    assert any(line.startswith("log：") and "--class codex-astra" in line for line in dispatch.brief_text(b_cross).splitlines())
 
 
 def test_neon_xhigh_global_routes_and_real_account_pool_bucket_cooldown(tmp_path: Path):
@@ -228,7 +228,7 @@ def test_neon_xhigh_global_routes_and_real_account_pool_bucket_cooldown(tmp_path
     assert dispatch.brief_pick(POL, mine, t_q, None, "verify", data=ROOT / "data")["primary"]["class"] == "claude-opus"
     assert dispatch.brief_pick(POL, mine, t_q, None, "major-change", data=ROOT / "data")["primary"]["class"] == "claude-fable"
     assert dispatch.brief_pick(POL, mine, t_q, None, "hard-bug", data=ROOT / "data")["primary"]["class"] == "claude-opus"
-    assert dispatch.brief_pick(POL, mine, t_q, None, "major-change", "claude-opus", data=ROOT / "data")["review"]["class"] == "codex-sol"
+    assert dispatch.brief_pick(POL, mine, t_q, None, "major-change", "claude-opus", data=ROOT / "data")["review"]["class"] == "codex-astra"
 
     # 4. 單模型受限（model_forbidden 僅擋 Neon）：同實例退由 Carbon high 接手審查與無 Claude 主路由
     st_forb = tmp_path / "forb"
@@ -278,3 +278,79 @@ def test_compiled_plan_neon_t1_pinned_carbon_and_verify_escalation(tmp_path: Pat
     ch = routing_compiler.dynamic_escalation_chain(POL, sample, "verify", "gemini-pro", "xhigh", priors=priors)
     assert ch["steps"][0]["to"]["class"] == "claude-opus" and ch["steps"][0]["to"]["thinking"] == "xhigh", ch["steps"][0]
     assert ch["terminated_with_stop"] is True
+
+
+def test_r2_cross_vendor_review_six_defects_regression(tmp_path: Path):
+    """R2 跨家複審（Astra 6.3 xhigh）6 項阻擋缺陷 A–F 完整回歸防呆測試。"""
+    priors = routing_compiler.load_priors(ROOT / "data")
+    ag = {"driver": "antigravity", "classes": GEM_CLASSES, "owner": "self", "tos_ack": "ok"}
+    cl = {"driver": "claudeAgent", "classes": ["claude-opus", "claude-fable"], "owner": "self", "tos_ack": "ok"}
+    mine_ac = {"instances": {"ag_main": ag, "cl_a": cl}}
+
+    def _eff(mine, **kw):
+        st = tmp_path / f"st_{abs(hash(json.dumps(mine, sort_keys=True))) % 100000}_{len(kw)}"
+        (st / "dispatch").mkdir(parents=True, exist_ok=True)
+        plan = routing_compiler.compile_plan(POL, mine, priors, status="accepted", **kw)
+        (st / "dispatch" / "compiled-plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        return dispatch.effective_policy(POL, st), st
+
+    def _pair(pol, mine, task, author=None, **kw):
+        b = dispatch.brief_pick(pol, mine, dispatch.resolved(pol, mine, "antigravity", **kw), None, task, author, data=ROOT / "data")
+        p_id = (b["primary"]["class"], b["primary"]["thinking"]) if b.get("primary") else None
+        r_id = (b["review"]["class"], b["review"]["thinking"]) if b.get("review") and b["review"].get("class") else None
+        return p_id, r_id, bool(b.get("floor_blocked"))
+
+    # A：編譯後高風險／中級主路由維持 Neon xhigh、一般審查不被 Hydrogen 越位、80% gate 選 Carbon 不選 Opus
+    eff_ac, _ = _eff(mine_ac)
+    for task in ("orders", "synthesis", "code-small", "ui-small", "verify", "hard-bug", "architecture"):
+        assert _pair(eff_ac, mine_ac, task, "claude-opus") == _pair(POL, mine_ac, task, "claude-opus"), task
+    for pct, expected_cls in ((79, "claude-fable"), (80, "gemini-carbon")):
+        usage = {"cl_a": {"pct": pct, "threshold": 80, "over": pct >= 80}}
+        for pol in (POL, eff_ac):
+            t = dispatch.resolved(pol, mine_ac, "antigravity", judge=lambda i, v: (v != "gemini-4-neon", "denied"), usage=usage)
+            b = dispatch.brief_pick(pol, mine_ac, t, None, "major-change", data=ROOT / "data")
+            assert b["primary"]["class"] == expected_cls, (pct, b["primary"])
+
+    # B：靜態與編譯一致，T1 Neon 作者在 architecture 絕不被 T2 Sol 審，無 T1 時觸發 single_vendor_high_risk_gate
+    mine_sol = {"instances": {"ag_main": ag, "cx_a": {"driver": "codex", "classes": ["codex-sol"], "owner": "self", "tos_ack": "ok"}}}
+    b_sol = dispatch.brief_pick(POL, mine_sol, dispatch.resolved(POL, mine_sol, "antigravity"), None, "architecture", "gemini-pro", data=ROOT / "data")
+    assert b_sol["review"]["source"] == "none" and bool(b_sol.get("single_vendor_high_risk_gate"))
+    mine_both = {"instances": {"ag_main": ag, "cx_a": {"driver": "codex", "classes": ["codex-sol", "codex-astra"], "owner": "self", "tos_ack": "ok"}}}
+    b_astra = dispatch.brief_pick(POL, mine_both, dispatch.resolved(POL, mine_both, "antigravity"), None, "architecture", "gemini-pro", data=ROOT / "data")
+    assert (b_astra["review"]["class"], b_astra["review"]["thinking"]) == ("codex-astra", "xhigh")
+    assert not b_astra.get("single_vendor_high_risk_gate")
+
+    # C：本機基準將 Neon 降級時，靜態與編譯皆解鎖合格 T1 Carbon 不誤停
+    mine_gem = {"instances": {"ag_main": ag}}
+    bm = {"models": {"gemini-4-neon": {"checked": "2026-12-14", "tiers": {"reasoning": "T2", "review": "T3"}}}}
+    st_bm = tmp_path / "st_bm"
+    (st_bm / "dispatch").mkdir(parents=True)
+    (st_bm / "dispatch" / "benchmarks.json").write_text(json.dumps(bm), encoding="utf-8")
+    for task in ("orders", "architecture", "verify"):
+        b_c = dispatch.brief_pick(POL, mine_gem, dispatch.resolved(POL, mine_gem, "antigravity"), None, task, data=ROOT / "data", state=st_bm)
+        assert not b_c.get("floor_blocked") and (b_c["primary"]["class"], b_c["primary"]["thinking"]) == ("gemini-carbon", "high"), (task, b_c)
+
+    # D：只 pin risk-lead 為 Carbon，不得剝除 lead 的 fallback_for: gemini-pro，synthesis 跨家備援維持 codex-sol
+    mine_pin = {
+        "instances": {"ag_main": ag, "cx_a": {"driver": "codex", "classes": ["codex-sol"], "owner": "self", "tos_ack": "ok"}},
+        "pins": {"risk-lead": "gemini-carbon"},
+    }
+    eff_pin, _ = _eff(mine_pin)
+    flags = [(o["duty"], o.get("fallback_for")) for o in eff_pin["levels"]["high"]["route"] if o["class"] == "gemini-carbon"]
+    assert ("lead", "gemini-pro") in flags and ("risk-lead", None) in flags, flags
+    b_syn = dispatch.brief_pick(eff_pin, mine_pin, dispatch.resolved(eff_pin, mine_pin, "antigravity"), None, "synthesis", data=ROOT / "data")
+    assert b_syn["backup"]["class"] == "codex-sol"
+
+    # E：medium（docs）自 Hydrogen 起跑第 2 次失敗升至 higher，直達 Opus xhigh
+    ch_e = routing_compiler.dynamic_escalation_chain(POL, mine_ac, "docs", "gemini-fast", "xhigh", priors=priors)
+    seq_e = [(s["to"]["class"], s["to"]["thinking"]) if isinstance(s["to"], dict) else "stop" for s in ch_e["steps"]]
+    assert seq_e[0] == ("gemini-pro", "xhigh") and seq_e[1] == ("claude-opus", "xhigh"), seq_e
+
+    # F：逐步無狀態呼叫 next_escalation() 在 architecture 絕不產生 Neon <-> Fable 2-cycle
+    path = [("gemini-pro", "xhigh")]
+    for _ in range(4):
+        nxt = routing_compiler.next_escalation(POL, mine_ac, "architecture", *path[-1], priors=priors)["to"]
+        if nxt == "stop":
+            break
+        path.append((nxt["class"], nxt["thinking"]))
+    assert len(path) == len(set(path)) and path == [("gemini-pro", "xhigh"), ("claude-fable", "high")], path

@@ -215,10 +215,10 @@ def test_depleted_codex_is_excluded_from_route_and_review(synthetic_home):
     assert b["primary"]["class"] == "codex-sol" and b["primary"]["instances"] == ["cx_b"]
     sol = next(o for o in lv["table"]["verify"]["options"] if o["class"] == "codex-sol" and o["kind"] == "route")
     assert any(x["instance"] == "cx_a" and "見底" in x["why"] for x in sol["blocked"])
-    # 主控是 Claude（原生子代理）時，審 Claude 產出的 GPT 審查者也不能選到見底的 cx_a
+    # 主控是 Claude（原生子代理）時，審 T1 Claude 產出的 GPT 對等審查者也不能選到見底的 cx_a
     _, lc = live(synthetic_home, {"cx_a": codex_account(), "cx_b": codex_account()}, agent="claude")
     r = dispatch.brief_pick(POL, mine, lc["table"], lc["burn"], "verify", "claude", manual=lc["manual"])["review"]
-    assert r["class"] == "codex-sol" and r["instances"] == ["cx_b"]
+    assert r["class"] == "codex-astra" and r["instances"] == ["cx_b"]
 
 
 def test_only_depleted_codex_leaves_no_route_or_review(synthetic_home):
@@ -479,7 +479,7 @@ def test_manual_hint_skips_gemini_accounts_but_keeps_gpt():
     r = dispatch.brief_pick(POL, mine, t, None, "synthesis", "claude-opus", manual=only_gemini)["review"]
     assert r["source"] == "none" and "manual" not in r
     r = dispatch.brief_pick(POL, mine, t, None, "synthesis", "claude-opus", manual=dispatch.manual_candidates(rows))["review"]
-    assert (r["manual"]["class"], r["manual"]["instances"]) == ("codex-sol", ["cx_m"])
+    assert (r["manual"]["class"], r["manual"]["instances"]) == ("codex-astra", ["cx_m"])
 
 
 # ---------- R2（2026-12-01 GPT Sol high 第二輪複審 BLOCK：2 P1＋3 P2）----------
