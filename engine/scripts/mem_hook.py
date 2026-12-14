@@ -82,21 +82,56 @@ def format_output(provider: str, text: str) -> str:
     return encoded
 
 
-def format_agy_with_notice(text: str, notice: str | None) -> str:
-    """Antigravity：熱頭之外再加一個自動盤點提示的 injectSteps。
+def format_agy_steps(text: str, *extras: str | None) -> str:
+    """Antigravity：熱頭之外依序附加額外 injectSteps（如戰情里程碑摘要、自動盤點提示）。
 
-    熱頭照舊單獨守 MAX_JSON_BYTES（超過就跟以前一樣不注入熱頭）；提示另守 MAX_NOTICE_BYTES，
-    兩個合起來守 MAX_JSON_WITH_NOTICE_BYTES。任一超限都只捨棄提示，絕不因提示丟掉熱頭。
+    熱頭照舊單獨守 MAX_JSON_BYTES（超過就不注入熱頭）；每段額外提示單獨守 MAX_NOTICE_BYTES，
+    全部合起來守 MAX_JSON_WITH_NOTICE_BYTES。任一段超限只略過該段，絕不因額外提示丟掉熱頭。
     """
     base = format_output("agy", text)
-    if not notice or len(notice.encode("utf-8")) > MAX_NOTICE_BYTES:
-        return base
-    steps = [{"systemMessage": {"systemMessage": text}}] if base else []
-    steps.append({"systemMessage": {"systemMessage": notice}})
-    encoded = json.dumps({"injectSteps": steps}, ensure_ascii=False)
-    if len(encoded.encode("utf-8")) > MAX_JSON_WITH_NOTICE_BYTES:
-        return base
-    return encoded
+    steps: list[dict[str, Any]] = [{"systemMessage": {"systemMessage": text}}] if base else []
+    cur_encoded = base
+    for extra in extras:
+        clean = extra.strip() if isinstance(extra, str) else ""
+        if not clean or len(clean.encode("utf-8")) > MAX_NOTICE_BYTES:
+            continue
+        cand_steps = [*steps, {"systemMessage": {"systemMessage": clean}}]
+        encoded = json.dumps({"injectSteps": cand_steps}, ensure_ascii=False)
+        if len(encoded.encode("utf-8")) <= MAX_JSON_WITH_NOTICE_BYTES:
+            steps = cand_steps
+            cur_encoded = encoded
+    return cur_encoded
+
+
+def format_agy_with_notice(text: str, notice: str | None) -> str:
+    """Antigravity：熱頭之外再加一個自動盤點提示的 injectSteps（向下相容包裝）。"""
+    return format_agy_steps(text, notice)
+
+
+def _warroom_for_agy(
+    payload: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> str | None:
+    """W1-04：Antigravity SessionStart 呈現高優先卡關（needs_me）與目前專案大局里程碑摘要。
+    先過 mem_gate.should_inject（G1–G7）與 OMNIKIT_WARROOM_HOOK / OMNIKIT_MEM 雙閘門，盲審或未登記路徑嚴格回 None。"""
+    try:
+        e = os.environ if env is None else env
+        if str(e.get("OMNIKIT_WARROOM_HOOK") or "").strip().lower() in mem_gate.OFF_VALUES:
+            return None
+        allowed, _, _ = mem_gate.should_inject(payload, env=env, state_dir=state_dir, home=home)
+        if not allowed:
+            return None
+        h = home if home is not None else Path.home()
+        sdir = state_dir if state_dir is not None else Path(e.get("OMNIKIT_STATE_DIR") or (h / ".omnikit"))
+        import warroom_hook
+
+        ctx = warroom_hook.decide_context(payload, env=e, state_dir_override=sdir, home=h)
+        return ctx.strip() if isinstance(ctx, str) and ctx.strip() else None
+    except Exception:  # noqa: BLE001
+        return None
 
 
 def _autoscan_hint(payload: dict[str, Any], *, env: dict[str, str] | None = None, home: Path | None = None) -> str | None:
@@ -126,13 +161,19 @@ def handle_start(
         return ""
     is_agy = "hookEventName" in payload
     text = render_context(payload, env=env, state_dir=state_dir, home=home, repo_root=repo_root)
-    if not is_agy or scan_hint is None:
-        return format_output("agy" if is_agy else "claude", text)
-    try:
-        notice = scan_hint(payload, env=env, home=home)
-    except Exception:  # noqa: BLE001  開場比對壞掉不能吃掉記憶熱頭
-        notice = None
-    return format_agy_with_notice(text, notice.strip() if isinstance(notice, str) and notice.strip() else None)
+    if not is_agy:
+        return format_output("claude", text)
+    warroom_note = _warroom_for_agy(payload, env=env, state_dir=state_dir, home=home)
+    notice = None
+    if scan_hint is not None:
+        try:
+            raw_notice = scan_hint(payload, env=env, home=home)
+            notice = raw_notice.strip() if isinstance(raw_notice, str) and raw_notice.strip() else None
+        except Exception:  # noqa: BLE001  開場比對壞掉不能吃掉記憶熱頭
+            notice = None
+    if not warroom_note and not notice:
+        return format_output("agy", text)
+    return format_agy_steps(text, warroom_note, notice)
 
 
 def project_for_write(payload: dict[str, Any], e: dict[str, str], sdir: Path, h: Path) -> dict[str, str] | None:
@@ -295,6 +336,7 @@ def main(argv: list[str] | None = None) -> int:
         assert format_agy_with_notice("熱頭", "x" * 2000) == format_output("agy", "熱頭")
         near_full = "熱" * 333  # 999 B：接近 mem.HOT_MAX_BYTES 的真實熱頭，加上最長的四類提示（約 420 B）也要留住提示
         assert "y" * 420 in format_agy_with_notice(near_full, "y" * 420)
+        assert [s["systemMessage"]["systemMessage"] for s in json.loads(format_agy_steps("熱頭", "戰情", "盤點"))["injectSteps"]] == ["熱頭", "戰情", "盤點"]
         print("mem_hook.py selftest：全部通過")
         return 0
     raw = read_stdin()

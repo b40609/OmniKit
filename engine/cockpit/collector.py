@@ -532,8 +532,39 @@ def _parse_critique_item(index: int, done: bool, text: str) -> dict[str, Any]:
     return item
 
 
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_LEADING_OWNER_TAG_RE = re.compile(r"^\s*[【\[]([^】\]]+)[】\]]")
+
+
+def _strip_html_comments(text: str) -> str:
+    """移除單行與多行 HTML 註解（含 <!-- omnikit-mem:decisions:* -->；遇未閉合孤立 <!-- 行僅略過該行）。"""
+    cleaned = _HTML_COMMENT_RE.sub("", text)
+    out: list[str] = []
+    for ln in cleaned.splitlines():
+        if ln.lstrip().startswith("<!--"):
+            continue
+        if "<!--" in ln:
+            ln = ln.split("<!--", 1)[0].rstrip()
+        out.append(ln)
+    return "\n".join(out)
+
+
 def _parse_owner(text: str) -> str:
-    low = text.lower()
+    s = str(text or "").strip()
+    m = _LEADING_OWNER_TAG_RE.match(s)
+    if m:
+        tag = m.group(1).strip().lower()
+        if any(k in tag for k in ("已完成", "另案保留", "擱置")):
+            return "unassigned"
+        if any(k in tag for k in ("進行中", "agent", "可直接", "自動")) and not any(
+            u in tag for u in ("等使用者", "等你")
+        ):
+            return "agent"
+        if any(u in tag for u in ("等使用者", "等你", "使用者", "待拍板", "人工", "卡住")):
+            return "user"
+    low = s.lower()
+    if low.startswith("進行中"):
+        return "agent"
     if any(k in low for k in ("等使用者", "等你決定", "等你驗收", "待拍板", "需使用者", "人工")):
         return "user"
     if any(k in low for k in ("agent 可直接", "可直接做", "可直接跑", "自動執行", "agent")):
@@ -561,7 +592,7 @@ def parse_now_md(text: str | None, mtime: datetime | None = None) -> dict[str, A
             "raw_excerpt": "",
         }
 
-    lines = text.replace("\r\n", "\n").splitlines()
+    lines = _strip_html_comments(text).replace("\r\n", "\n").splitlines()
     meta_updated: datetime | None = None
     project_path = ""
     branch = ""
@@ -2562,9 +2593,9 @@ def collect_project(
     next_action = now_info.get("next_action")
     next_owner = next_action["owner"] if next_action else "unassigned"
 
-    waiting_count = int(t3_info.get("waiting_count") or 0)
     failed_count = int(t3_info.get("failed_count") or 0)
     running_count = int(t3_info.get("running_count") or 0)
+    in_progress_count = int(t3_info.get("in_progress_count") or 0)
     ready_settle_count = int(t3_info.get("ready_to_settle_count") or 0)
     dirty_count = int(git_info.get("dirty_count") or 0)
 
@@ -2581,10 +2612,57 @@ def collect_project(
         sys.stderr.write(f"[cockpit] 預覽包掃描失敗（{pid}）：{sanitize(exc)}\n")
         previews_pub = {"packs": [], "pending_count": 0, "total_count": 0}
 
-    # 球權分流判定（R1-2：不滿意待改只影響 health＝refining，不再把專案推進「卡在你身上」）
+    # 球權分流與紅燈疲勞分級（R1-2 + W1-02）：
+    # 區分「此刻真正阻擋（urgent_blocked：即時 T3 waiting/failed/最新末句等你決定或卡住、待挑樣品、服務異常、或新鮮 NOW.md 待決）」
+    # 與「陳年擱置待決（stale_pending：逾 parked_days 未動且無即時阻擋）／主線執行中暫緩（active_deferred）」。
+    threads_list = t3_info.get("threads") or []
+    main_tid = str((mainline or {}).get("thread_id") or "")
+    main_thread = next((t for t in threads_list if main_tid and t.get("thread_id") == main_tid), None)
+
+    stale_threshold_days = float(cfg["parked_days"])
+    now_age_days = (now - now_dt).total_seconds() / 86400.0 if now_dt is not None else days_idle
+    now_text_stale = days_idle > stale_threshold_days or now_age_days > stale_threshold_days
+
+    main_blocked = bool(main_thread and main_thread.get("bucket") in ("needs_me", "failed"))
+    main_in_progress = bool(main_thread and main_thread.get("bucket") in ("running", "in_progress"))
+    agent_actively_working = (
+        not main_blocked
+        and (running_count > 0 or in_progress_count > 0)
+        and (next_owner == "agent" or (next_owner != "user" and main_in_progress))
+    )
+
+    all_waiting_threads = [t for t in threads_list if t.get("bucket") == "needs_me"]
+    fresh_waiting_threads: list[dict[str, Any]] = []
+    stale_waiting_threads: list[dict[str, Any]] = []
+    for th in all_waiting_threads:
+        is_main_child = bool(main_tid and th.get("parent_thread_id") == main_tid)
+        if th.get("status") == "waiting" or th.get("is_mainline") or is_main_child:
+            fresh_waiting_threads.append(th)
+            continue
+        th_dt = parse_timestamp(th.get("updated_at"))
+        th_age_days = (now - th_dt).total_seconds() / 86400.0 if th_dt is not None else 0.0
+        superseded_by_active_now = (
+            agent_actively_working
+            and next_owner == "agent"
+            and now_dt is not None
+            and th_dt is not None
+            and th_dt < now_dt
+        )
+        aged_out_idle = th_age_days > stale_threshold_days and days_idle > stale_threshold_days
+        if superseded_by_active_now or aged_out_idle:
+            stale_waiting_threads.append(th)
+        else:
+            fresh_waiting_threads.append(th)
+
     block_reasons: list[str] = []
+    stale_block_reasons: list[str] = []
     if decisions:
-        block_reasons.append(f"{len(decisions)} 件等你決定")
+        if now_text_stale:
+            stale_block_reasons.append(f"{len(decisions)} 件等你決定（陳年擱置）")
+        elif agent_actively_working:
+            stale_block_reasons.append(f"{len(decisions)} 件等你決定（執行中暫緩）")
+        else:
+            block_reasons.append(f"{len(decisions)} 件等你決定")
     if previews_pub["pending_count"] > 0:
         first_title = next(
             (pk["title"] for pk in previews_pub["packs"] if pk.get("status") == "pending"),
@@ -2593,14 +2671,23 @@ def collect_project(
         suffix = f"：{sanitize(first_title, 48)}" if first_title else ""
         block_reasons.append(f"{previews_pub['pending_count']} 組樣品待挑選{suffix}")
     if next_owner == "user":
-        block_reasons.append("下一步卡在你身上")
-    if waiting_count > 0:
-        tag_waiting = int(t3_info.get("tag_waiting_count") or 0)
-        block_reasons.append(f"{waiting_count} 條對話等待回覆" + (f"（{tag_waiting} 條末句標【等你決定】或【卡住】）" if tag_waiting else ""))
+        if now_text_stale:
+            stale_block_reasons.append("下一步卡在你身上（陳年擱置）")
+        else:
+            block_reasons.append("下一步卡在你身上")
+    eff_waiting_count = len(fresh_waiting_threads)
+    if eff_waiting_count > 0:
+        eff_tag_waiting = sum(1 for t in fresh_waiting_threads if t.get("status") != "waiting")
+        block_reasons.append(
+            f"{eff_waiting_count} 條對話等待回覆"
+            + (f"（{eff_tag_waiting} 條末句標【等你決定】或【卡住】）" if eff_tag_waiting else "")
+        )
+    if stale_waiting_threads:
+        stale_block_reasons.append(f"{len(stale_waiting_threads)} 條歷史未結案對話標待決")
     if failed_count > 0:
         block_reasons.append(f"{failed_count} 條對話異常中斷")
-    # T3 即時訊號（等待回覆、異常中斷、末句等你決定／卡住）：手動停泊也蓋不過（P2-A5）
-    live_block = waiting_count > 0 or failed_count > 0
+    # T3 即時訊號（等待回覆、異常中斷、最新末句等你決定／卡住）：手動停泊也蓋不過（P2-A5）
+    t3_live_block = eff_waiting_count > 0 or failed_count > 0
     runtime_counts = runtime_reasons(runtime_project, block_reasons)
 
     settle_reasons: list[str] = []
@@ -2609,17 +2696,26 @@ def collect_project(
     if stale_reasons and days_idle <= cfg["parked_days"]:
         settle_reasons.append(stale_reasons[0])
 
-    if entry.get("manual_parked") and not live_block:
+    if entry.get("manual_parked") and not t3_live_block:
         # P2-A5：手動停泊優先於 NOW.md 文字類理由與收尾理由，但絕不蓋過 T3 即時 waiting／failed／末句等你決定
         lane = "parked"
     elif block_reasons:
         lane = "blocked_on_me"
     elif settle_reasons:
         lane = "ready_to_settle"
-    elif running_count > 0 or dirty_count > 0 or days_idle <= cfg["parked_days"]:
+    elif running_count > 0 or in_progress_count > 0 or dirty_count > 0 or days_idle <= cfg["parked_days"]:
         lane = "active"
     else:
         lane = "parked"
+
+    if lane == "blocked_on_me":
+        block_tier = "urgent_blocked"
+    elif stale_block_reasons and agent_actively_working and not now_text_stale:
+        block_tier = "active_deferred"
+    elif stale_block_reasons or (entry.get("manual_parked") and block_reasons):
+        block_tier = "stale_pending"
+    else:
+        block_tier = "none"
 
     # 健康三態（對應 Linear：Blocked on Me / Refining / On Track / Parked）
     if lane == "parked":
@@ -2634,10 +2730,7 @@ def collect_project(
     commands = _build_commands(pid, f"{pid}/NOW.md", now_info, stale_reasons, t3_info)
 
     # 主入口連結：只有「正在等你」的是某條非主線子單時才直連它；否則指向登記的主線，再退回最新未結案對話與 T3 首頁
-    threads_list = t3_info.get("threads") or []
-    main_tid = str((mainline or {}).get("thread_id") or "")
-    main_thread = next((t for t in threads_list if main_tid and t.get("thread_id") == main_tid), None)
-    waiting_threads = [t for t in threads_list if t.get("bucket") == "needs_me"]
+    waiting_threads = fresh_waiting_threads
     waiting_subagents = [t for t in waiting_threads if t.get("is_subagent") and not t.get("is_mainline")]
     main_url = (main_thread or {}).get("link") or ""
     registered = str((mainline or {}).get("link") or "")
@@ -2659,6 +2752,26 @@ def collect_project(
     if not primary_t3_url:
         primary_t3_url, primary_reason = cfg["t3_base_url"], "t3_home"
 
+    try:
+        import inbox as inbox_mod  # type: ignore
+
+        raw_ms = inbox_mod.collect_project_milestone(
+            state_dir, pid, now_info=now_info, now_text=now_raw, lane=lane, next_owner=next_owner
+        )
+        milestone = {k: v for k, v in raw_ms.items() if k not in ("status", "reason")}
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"[cockpit] 里程碑摘要計算失敗（{pid}）：{sanitize(exc)}\n")
+        milestone = {
+            "current_phase": "",
+            "milestones_done": now_info["progress"]["done"],
+            "milestones_total": now_info["progress"]["total"],
+            "pct": None,
+            "next_milestone": None,
+            "ball_owner": "user" if lane == "blocked_on_me" else ("parked" if lane == "parked" else "agent"),
+            "source": "error",
+            "active_spec_id": None,
+        }
+
     return {
         "id": pid,
         "name": entry.get("name") or pid,
@@ -2670,7 +2783,11 @@ def collect_project(
         "lane": lane,
         "lane_label": LANE_META[lane]["label"],
         "health": health,
+        "block_tier": block_tier,
+        "live_block": lane == "blocked_on_me",
         "block_reasons": block_reasons,
+        "stale_block_reasons": stale_block_reasons,
+        "stale_waiting_thread_ids": [str(t.get("thread_id")) for t in stale_waiting_threads if t.get("thread_id")],
         "settle_reasons": settle_reasons,
         "stale": bool(stale_reasons),
         "stale_reasons": stale_reasons,
@@ -2680,6 +2797,7 @@ def collect_project(
         "git": git_info,
         "t3": t3_info,
         "now": now_info,
+        "milestone": milestone,
         "open_critiques_count": len(open_critiques),
         "commands": commands,
         "primary_t3_url": primary_t3_url,
@@ -2879,12 +2997,15 @@ def build_warroom(projects: list[dict[str, Any]], *, state_dir: Path, overload_i
     deferred_list: list[dict[str, Any]] = []
     for p in projects:
         threads = (p.get("t3") or {}).get("threads") or []
+        stale_wids = set(p.get("stale_waiting_thread_ids") or ())
         thread_needs = False
         for th in threads:
             bucket = th.get("bucket")
             if th.get("thread_id") in sick_ids:
                 continue
             if bucket == "needs_me":
+                if th.get("thread_id") in stale_wids:
+                    continue
                 thread_needs = True
                 why = "T3 等你回覆" if th.get("status") == "waiting" else f"末句 {th.get('status_tag') or '等你決定'}"
                 attention.append(_warroom_item("needs_me", p, th, reason=why, mainline_ids=main_ids))
@@ -3242,6 +3363,7 @@ def collect_b2_section(
             budget_err = {"status": "error", "reason": f"超過 specs/now/mem 採集時間預算（{projects_budget_s:.1f}s）"}
             b2_projects[pid_key] = {
                 "specs": dict(budget_err),
+                "milestone": dict(budget_err),
                 "now": dict(budget_err),
                 "mem": dict(budget_err),
                 "rules_bridge": dict(budget_err),
@@ -3249,6 +3371,12 @@ def collect_b2_section(
             }
             continue
         entry: dict[str, Any] = {}
+        # 直接沿用專案摘要，不重讀會持續更新的 NOW.md 與 specs。
+        ms = p.get("milestone")
+        if isinstance(ms, dict):
+            failed = ms.get("source") == "error"
+            entry["milestone"] = {**ms, "status": "error" if failed else "ok",
+                                  "reason": "milestone unavailable" if failed else None}
         for key, fn in (
             ("specs", lambda _pid=pid: inbox_mod.collect_project_specs(state_dir, _pid)),
             ("now", lambda _pid=pid: _collect_project_now_b2(state_dir, _pid)),
@@ -3355,8 +3483,11 @@ def collect_overview(
     deferred_total = 0
     open_critiques_total = 0
     pending_previews_total = 0
+    stale_pending_total = 0
     for p in projects:
         counts[p["lane"]] += 1
+        if p.get("block_tier") in ("stale_pending", "active_deferred"):
+            stale_pending_total += 1
         if p["stale"]:
             stale_count += 1
         overloaded_total += int(p["t3"].get("overloaded_count") or 0)
@@ -3411,6 +3542,7 @@ def collect_overview(
             "runtime_bad": runtime_total["bad"],
             "runtime_warn": runtime_total["warn"],
             "pending_previews": pending_previews_total,
+            "stale_pending": stale_pending_total,
         },
         "runtime": {k: v for k, v in runtime.items() if k != "projects"} if isinstance(runtime, dict) else None,
         "projects": projects,
