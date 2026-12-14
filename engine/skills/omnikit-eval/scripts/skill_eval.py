@@ -23,7 +23,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -306,13 +308,13 @@ def _run_has_env_error(run_obj: dict[str, Any]) -> bool:
 def _arm_pass_stats(runs: list[dict[str, Any]]) -> dict[str, Any]:
     total = len(runs)
     if total == 0:
-        return {"runs": 0, "passed": 0, "pass_rate": 0.0, "pass_at_1": 0.0, "pass_at_k": 0.0, "pass_all_k": 0.0, "env_errors": 0}
+        raise ValueError("空組沒有通過率")
     passed_flags: list[bool] = []
     env_errors = 0
     for r in runs:
         if _run_has_env_error(r):
             env_errors += 1
-        passed_flags.append(bool(r.get("passed")))
+        passed_flags.append(r.get("passed") is True)
     passed_n = sum(1 for x in passed_flags if x)
     return {
         "runs": total,
@@ -325,15 +327,258 @@ def _arm_pass_stats(runs: list[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
+def _valid_names(names: Any) -> bool:
+    return (isinstance(names, list) and all(isinstance(n, str) and n.strip() for n in names)
+            and len(set(names)) == len(names))
+
+
+def _valid_score(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value <= 1
+
+
+def _run_issue(run: Any, arm: str, graders: dict, *, paired: bool, legacy: bool) -> str | None:
+    if not isinstance(run, dict) or type(run.get("passed")) is not bool:
+        return "invalid_passed"
+    error = run.get("error")
+    if run.get("aborted") is not None:
+        return "aborted"
+    if error is not None and (not isinstance(error, str) or (error and not error.strip())):
+        return "invalid_error"
+    if run.get("skippedPaidGraders", False) is not False:
+        return "skipped_graders"
+    if "score" in run and not _valid_score(run["score"]):
+        return "invalid_score"
+    rows = run.get("graders", [])
+    if not isinstance(rows, list):
+        return "invalid_graders"
+    if error:
+        return "run_error"
+    if legacy and not graders and not rows:
+        return None  # 舊版純 without 匯出只有布林通過值
+    seen, scored = set(), set()
+    for g in rows:
+        if (not isinstance(g, dict) or type(g.get("passed")) is not bool
+                or type(g.get("withOnly", False)) is not bool or type(g.get("scored", True)) is not bool
+                or g.get("error") not in (None, "") or g.get("skipped", False) is not False):
+            return "invalid_grader"
+        if legacy and not graders and "name" not in g:
+            continue
+        name = g.get("name")
+        if not isinstance(name, str) or not name.strip() or name in seen:
+            return "invalid_grader_name"
+        seen.add(name)
+        if paired and "withOnly" in g and g["withOnly"] != (graders.get(name) != "score"):
+            return "wrong_grader_arm"
+        if g.get("scored", not g.get("withOnly", False)):
+            scored.add(name)
+    if legacy and not graders:
+        return None
+    required = {n for n, role in graders.items() if role == "score"}
+    if not required or not required <= scored or not seen <= set(graders):
+        return "incomplete_graders"
+    # 單組依實際 scored 旗標驗分，可省略非計分的外掛指標；雙組仍須核對完整兩側。
+    if paired and (seen != (set(graders) if arm == "with" else required) or scored != required):
+        return "incomplete_graders"
+    if "score" in run and (run["score"] == 1) != run["passed"]:
+        return "inconsistent_score"
+    if run["passed"] != all(g["passed"] for g in rows if g["name"] in scored):
+        return "inconsistent_passed"
+    if paired and _run_has_env_error(run):
+        return "environment_error"
+    return None
+
+
+def _consistent_stats(stats: dict, expected: dict) -> bool:
+    return all(type(stats[key]) in (int, float) and -1 <= stats[key] <= 1
+               and math.isclose(stats[key], value, abs_tol=1e-9)
+               for key, value in expected.items() if key in stats)
+
+
+def _check_versioned_scores(cases: list, aggregates: dict, paired: bool) -> list[str]:
+    """只在回合和評分已驗證後呼叫。官方 delta 是分數差，不能拿通過率差核對。"""
+    totals = {"overallScore": 0.0, "overallPassRate": 0.0}
+    if paired:
+        totals["meanDelta"] = 0.0
+    for case in cases:
+        expected = {}
+        for arm, suffix in (("with", ""), ("without", "Without")):
+            if arm == "without" and not paired:
+                continue
+            runs = case["arms"][arm]
+            if any("score" not in run for run in runs):
+                return [f"{case['name']}/{arm}: missing_score"]
+            expected["score" + suffix] = sum(r["score"] for r in runs) / len(runs)
+            expected["passRate" + suffix] = sum(r["passed"] for r in runs) / len(runs)
+        totals["overallScore"] += expected["score"]
+        totals["overallPassRate"] += expected["passRate"]
+        if paired:
+            expected["delta"] = expected["score"] - expected["scoreWithout"]
+            totals["meanDelta"] += expected["delta"]
+        stats = case.get("aggregates", {})
+        if not isinstance(stats, dict) or not _consistent_stats(stats, expected):
+            return [f"{case['name']}: inconsistent_case_stats"]
+    if not _consistent_stats(aggregates, {k: v / len(cases) for k, v in totals.items()}):
+        return ["inconsistent_suite_stats"]
+    return []
+
+
+def _evidence(
+    report: dict, *, mode: str, plan: dict | None, runs: int | None,
+    exit_code: int | None, require_plan: bool = False,
+) -> dict:
+    """檢查整批契約。命令有 JSON、能比較、觀察到增益為三個獨立狀態。"""
+    issues = []
+    suite = report.get("suite", {})
+    if not isinstance(suite, dict):
+        issues.append("invalid_suite")
+        suite = {}
+    paired = mode == "with-without"
+    legacy = mode == "without"
+    if require_plan and (not plan or runs is None or exit_code is None):
+        issues.append("missing_execution_context")
+    if type(report.get("schemaVersion", 1)) is not int or report.get("schemaVersion", 1) != 1:
+        issues.append("unsupported_schema")
+    for key in ("costUsd", "durationSeconds"):
+        if key in report and (type(report[key]) not in (int, float) or not 0 <= report[key] < float("inf")):
+            issues.append(f"invalid_{key}")
+    if suite.get("ablation", mode) != mode or (mode == "none" and suite.get("plugins", []) != []):
+        issues.append("wrong_mode")
+    if report.get("partial", False if legacy else None) is not False or report.get("partialReason"):
+        issues.append("partial")
+    if report.get("error") or report.get("errors") or report.get("aborted"):
+        issues.append("report_error")
+    cases = report.get("cases")
+    if not isinstance(cases, list) or not cases:
+        issues.append("no_cases")
+        cases = []
+    names = [c.get("name") if isinstance(c, dict) else None for c in cases]
+    if not _valid_names(names) or (plan is not None and set(names) != set(plan)):
+        issues.append("case_mismatch")
+    aggregates = report.get("aggregates", {})
+    if (not isinstance(aggregates, dict) or type(aggregates.get("casesTotal", 0)) is not int
+            or aggregates.get("casesTotal", len(cases)) != len(cases)):
+        issues.append("case_total_mismatch")
+    actual, expected, triggers = {}, {}, {}
+    passed_cases = 0
+    threshold = suite.get("threshold", 1)
+    if not _valid_score(threshold):
+        issues.append("invalid_threshold")
+        threshold = 1
+    required = ("with", "without") if paired else ("without",) if legacy else ("with",)
+    if plan is not None:
+        expected = {name: dict.fromkeys(required, runs) for name in plan}
+    for case in cases:
+        if not isinstance(case, dict) or not isinstance(case.get("name"), str):
+            continue
+        name = case["name"]
+        if case.get("error") or case.get("aborted") or case.get("partial", False) is not False:
+            issues.append(f"{name}: case_error")
+        # 官方 v1 在兩組無法比較時會省略 delta，即使兩側都有回合。
+        if paired and ("schemaVersion" in report or "aggregates" in case):
+            stats = case.get("aggregates")
+            delta = stats.get("delta") if isinstance(stats, dict) else None
+            if type(delta) not in (float, int) or not -1 <= delta <= 1:
+                issues.append(f"{name}: missing_comparable_delta")
+        arms = case.get("arms")
+        if not isinstance(arms, dict):
+            issues.append(f"{name}: invalid_arms")
+            continue
+        counts = {k: len(v) if isinstance(v, list) else None for k, v in arms.items()}
+        actual[name] = counts
+        declared = case.get("runsPerCase", 3)
+        if type(declared) is not int or not 1 <= declared <= 50:
+            issues.append(f"{name}: invalid_runs_per_case")
+        # --runs 覆寫題目預設。離線未明示覆寫時必須採用原報告的跑次。
+        count = runs if runs is not None else declared
+        if legacy and runs is None and "runsPerCase" not in case:
+            count = counts.get("without")
+        if legacy and (count is None or (isinstance(arms.get("without"), list) and all(
+                isinstance(r, dict) and r.get("error") and r.get("passed") is False for r in arms["without"]))):
+            count = counts.get("without")
+        planned = dict.fromkeys(required, count)
+        if plan is None or name in plan:
+            expected[name] = planned
+        # --ablation none 可明列空 without，只有已證明裸跑時才接受。
+        if mode == "none" and arms.get("without") == []:
+            counts = {k: v for k, v in counts.items() if k != "without"}
+        if type(count) is not int or not 1 <= count <= 50 or counts != planned:
+            issues.append(f"{name}: run_count_mismatch")
+            continue
+        try:
+            definitions = _grader_plan(case.get("graders", []))
+        except (TypeError, ValueError) as exc:
+            issues.append(f"{name}: {exc}")
+            continue
+        grading = (plan or {}).get(name, {}).get("graders", definitions)
+        if definitions and definitions != grading:
+            issues.append(f"{name}: grader_mismatch")
+        triggers[name] = [n for n, role in grading.items() if role == "trigger"]
+        scores = []
+        for arm in required:
+            for index, run in enumerate(arms[arm]):
+                issue = _run_issue(run, arm, grading, paired=paired, legacy=legacy)
+                if legacy and issue == "run_error" and run["passed"] is False:
+                    continue  # 舊匯出逐題淘汰環境錯，不能污染其他完整題
+                if issue:
+                    issues.append(f"{name}/{arm}/{index}: {issue}")
+                elif arm == "with":
+                    scores.append(run.get("score", int(run["passed"])))
+        if scores and sum(scores) / len(scores) >= threshold:
+            passed_cases += 1
+    if (isinstance(aggregates, dict) and "casesPassed" in aggregates and not legacy
+            and (type(aggregates["casesPassed"]) is not int or aggregates["casesPassed"] != passed_cases)):
+        issues.append("case_pass_mismatch")
+    # 本機命令使用預設 threshold=1。只有 with 未達標能解釋 exit 1。
+    expected_exit = int(passed_cases < len(cases))
+    if exit_code is not None and (type(exit_code) is not int or threshold != 1 or exit_code != expected_exit):
+        issues.append(f"unexpected_exit: {exit_code}")
+    if not issues and "schemaVersion" in report:
+        issues.extend(_check_versioned_scores(cases, aggregates, paired))
+    plugins = suite.get("plugins")
+    return {
+        "ok": not issues, "result_received": True, "exit_code": exit_code, "issues": issues,
+        "evaluation_mode": mode, "expected_runs": expected, "actual_runs": actual,
+        "case_hashes": {n: p["sha256"] for n, p in (plan or {}).items()},
+        "claude_version": report.get("claudeVersion"),
+        "plugins": [{k: p.get(k) for k in ("name", "version")} for p in plugins if isinstance(p, dict)]
+                   if isinstance(plugins, list) else None,
+        "partial": report.get("partial", False if legacy else None), "partial_reason": report.get("partialReason"),
+        "cost_usd": report.get("costUsd"), "duration_seconds": report.get("durationSeconds"),
+        "trigger_graders": triggers,
+        **({"blocked_by": "insufficient_evidence", "error": "、".join(issues)} if issues else {}),
+    }
+
+
+def _legacy_baseline(report: dict) -> bool:
+    cases = report.get("cases")
+    return (set(report) == {"cases"}
+            and isinstance(cases, list) and bool(cases)
+            and all(isinstance(c, dict) and isinstance(c.get("arms"), dict)
+                    and set(c["arms"]) == {"without"} for c in cases))
+
+
 def evaluate_calibration_report(
     report: dict[str, Any],
     *,
+    plan: dict | None = None,
+    runs: int | None = None,
+    exit_code: int | None = None,
+    live_bare: bool = False,
     min_rate: float = DEFAULT_CALIBRATION_MIN,
     max_rate: float = DEFAULT_CALIBRATION_MAX,
     allow_papercut_zero: bool = False,
 ) -> dict[str, Any]:
     """對裸模型試跑結果（claude plugin eval --json 格式）執行 40%–90% 校準閘判定。"""
-    cases_in = report.get("cases") or []
+    suite = report.get("suite")
+    if live_bare or (isinstance(suite, dict) and suite.get("ablation") == "none" and suite.get("plugins") == []):
+        mode = "none"
+    elif _legacy_baseline(report):
+        mode = "without"
+        plan = None
+    else:
+        mode = "with-without"
+    evidence = _evidence(report, mode=mode, plan=plan, runs=runs, exit_code=exit_code)
+    cases_in = report.get("cases") if isinstance(report.get("cases"), list) else []
     kept: list[dict[str, Any]] = []
     dropped: list[dict[str, Any]] = []
 
@@ -342,8 +587,11 @@ def evaluate_calibration_report(
             continue
         cname = str(c.get("name") or "")
         arms = c.get("arms") if isinstance(c.get("arms"), dict) else {}
-        # 若為 with-without 結果，裸模型在 without；若為 --ablation none 裸目錄結果，在 with
-        bare_runs = arms.get("without") if isinstance(arms.get("without"), list) and arms.get("without") else arms.get("with") or []
+        bare_runs = arms.get("with" if mode == "none" else "without")
+        if not isinstance(bare_runs, list) or not bare_runs or any(
+                not isinstance(r, dict) or type(r.get("passed")) is not bool
+                or not isinstance(r.get("graders", []), list) for r in bare_runs):
+            continue
         st = _arm_pass_stats(bare_runs)
         rate = st["pass_rate"]
         env_errs = st["env_errors"]
@@ -369,6 +617,10 @@ def evaluate_calibration_report(
             row["reason"] = (
                 f"排除 {env_errs} 次環境錯誤後有效通過率 {eff_rate:.0%} > {max_rate:.0%}（過易題遭環境錯掩護），自動淘汰"
             )
+            dropped.append(row)
+        elif env_errs:
+            row["decision"] = "drop_env_error"
+            row["reason"] = "含環境錯誤，無法校準"
             dropped.append(row)
         elif rate > max_rate:
             row["decision"] = "drop_too_easy"
@@ -401,7 +653,11 @@ def evaluate_calibration_report(
                 )
             dropped.append(row)
 
+    if not evidence["ok"]:
+        dropped.extend(dict(row, decision="drop_incomplete", reason=evidence["error"]) for row in kept)
+        kept.clear()
     return {
+        **evidence,
         "schema_version": 1,
         "generated_at": _iso_now(),
         "band": [min_rate, max_rate],
@@ -535,24 +791,77 @@ def _isolated_subprocess_env(base_env: dict[str, str] | None = None) -> dict[str
     return env
 
 
+def _metadata(path: Path) -> dict:
+    import yaml
+
+    raw = path.read_text(encoding="utf-8-sig")
+    if path.suffix == ".md":
+        lines = raw.splitlines()
+        if not lines or lines[0].strip() != "---":
+            return {}
+        raw = "\n".join(lines[1:lines.index("---", 1)])
+    try:
+        data = yaml.safe_load(raw)
+    except yaml.YAMLError as exc:
+        raise ValueError(f"{path.name} YAML 格式錯誤") from exc
+    if not isinstance(data, dict):
+        raise TypeError(f"{path.name} 須為物件")
+    return data
+
+
+def _grader_plan(definitions: list) -> dict[str, str]:
+    """只把 tool_used: Skill 視為觸發證據，其他 with-only 不參與雙組評分。"""
+    plan = {}
+    if not isinstance(definitions, list):
+        raise TypeError("graders 須為陣列")
+    for g in definitions:
+        name = g.get("name") if isinstance(g, dict) else None
+        if not isinstance(name, str) or not name.strip() or name in plan:
+            raise ValueError("評分項名稱缺失或重複")
+        config = g.get("config", g)
+        if not isinstance(config, dict):
+            raise TypeError("grader config 格式錯誤")
+        arm = g.get("arm", config.get("arm"))
+        if g.get("type") == "tool_used" and config.get("tool") == "Skill" and arm != "both":
+            plan[name] = "trigger"
+        elif arm == "with-only" or g.get("withOnly") is True:
+            plan[name] = "indicator"
+        else:
+            plan[name] = "score"
+    return plan
+
+
 def _discover_eval_cases(suite_dir: Path, eval_dir: str = "evals") -> dict[str, Path]:
-    """掃描 evals/ 底下全部考題，回傳 {case_name: case_dir_path}（依名稱排序）。"""
     ed = suite_dir / eval_dir
-    if not ed.is_dir():
-        return {}
-    found: dict[str, Path] = {}
-    for pattern in ("case.yaml", "prompt.md"):
-        for f in sorted(ed.rglob(pattern)):
-            if "results" in f.relative_to(ed).parts:
-                continue
-            cname = f.parent.name
-            if cname not in found:
-                found[cname] = f.parent
+    found = {}
+    dirs = {f.parent for pattern in ("case.yaml", "prompt.md") for f in ed.rglob(pattern)
+            if "results" not in f.relative_to(ed).parts and f.is_file()}
+    for directory in sorted(dirs):
+        name = directory.name
+        for file in (directory / "case.yaml", directory / "prompt.md"):
+            if file.is_file():
+                name = _metadata(file).get("name", name)
+        if not isinstance(name, str) or not name.strip() or name in found:
+            raise ValueError(f"題目名稱無效或重複：{name}")
+        found[name] = directory
     return dict(sorted(found.items()))
 
 
-def _count_eval_cases(suite_dir: Path, eval_dir: str = "evals") -> list[str]:
-    return list(_discover_eval_cases(suite_dir, eval_dir=eval_dir).keys())
+def _case_plan(directory: Path) -> dict:
+    files = [file for file in (directory / "case.yaml", directory / "prompt.md") if file.is_file()]
+    definitions = []
+    for file in files:
+        meta = _metadata(file)
+        if file.suffix == ".yaml":
+            definitions = meta.get("graders", [])
+            if not isinstance(definitions, list):
+                raise TypeError("graders 須為陣列")
+    for file in sorted((directory / "graders").glob("*.md")):
+        files.append(file)
+        definitions.append({**_metadata(file), "name": file.stem})
+    hashes = {file.relative_to(directory).as_posix(): hashlib.sha256(file.read_bytes()).hexdigest() for file in files}
+    return {"sha256": hashlib.sha256(json.dumps(hashes, sort_keys=True).encode()).hexdigest(),
+            "graders": _grader_plan(definitions)}
 
 
 def _stage_ablation_target(
@@ -561,6 +870,7 @@ def _stage_ablation_target(
     eval_dir: str,
     kept_cases: list[str],
     stage_root: Path,
+    discovered: dict[str, Path],
 ) -> tuple[Path, str | None, bool, list[str]]:
     """準備供 claude plugin eval 執行的目標目錄與 --case 旗標。
 
@@ -568,7 +878,6 @@ def _stage_ablation_target(
     因此單題直接走 --case <name>，全集直接跑原目錄，多題真子集則於暫存目錄複製
     plugin 本體並只保留 kept_cases 子目錄，確保任意數量過關題都能精準執行。
     """
-    discovered = _discover_eval_cases(target_dir, eval_dir=eval_dir)
     missing = [c for c in kept_cases if c not in discovered]
     if missing:
         return target_dir, None, False, missing
@@ -601,12 +910,23 @@ def _stage_ablation_target(
     return staged, None, True, []
 
 
+def _read_result(path: Path, exit_code: int | None) -> tuple[dict, dict]:
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        if not isinstance(raw, dict):
+            raise TypeError("JSON 頂層須為物件")
+    except (OSError, TypeError, ValueError) as exc:
+        return {}, {"ok": False, "result_received": False, "exit_code": exit_code,
+                    "error": f"無法讀取評測結果：{exc}"}
+    return raw, {}
+
+
 def run_calibration(
     suite_dir: Path,
     *,
     eval_dir: str = "evals",
     from_result: Path | None = None,
-    runs: int = 3,
+    runs: int | None = None,
     model: str | None = "sonnet",
     judge_model: str | None = "haiku",
     max_weekly_pct: float = DEFAULT_MAX_WEEKLY_PCT,
@@ -619,25 +939,29 @@ def run_calibration(
     dry_run: bool = False,
     runner=None,
 ) -> dict[str, Any]:
+    if runs is not None and (type(runs) is not int or not 1 <= runs <= 50):
+        return {"ok": False, "error": "runs 須為 1–50 的整數"}
+    try:
+        plan = {n: _case_plan(d) for n, d in _discover_eval_cases(suite_dir, eval_dir).items()}
+    except (OSError, TypeError, ValueError) as exc:
+        return {"ok": False, "blocked_by": "invalid_plan", "error": str(exc)}
     if from_result is not None:
-        try:
-            raw = json.loads(Path(from_result).read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            return {"ok": False, "error": f"無法讀取校準來源 JSON：{exc}"}
-        if not isinstance(raw, dict):
-            return {"ok": False, "error": "校準來源 JSON 頂層必須為物件（dict）"}
-        cal = evaluate_calibration_report(raw, allow_papercut_zero=allow_papercut_zero)
-        cal["ok"] = True
+        raw, error = _read_result(Path(from_result), None)
+        if error:
+            return error
+        cal = evaluate_calibration_report(raw, plan=plan or None, runs=runs, allow_papercut_zero=allow_papercut_zero)
         cal["mode"] = "from_result"
         cal["source_result"] = str(from_result)
         return cal
 
+    if runs is None:
+        runs = 3
     try:
         allow_tools = sanitize_allow_tools(allow_tools)
     except (TypeError, ValueError) as exc:
         return {"ok": False, "blocked_by": "invalid_allow_tools", "error": str(exc)}
 
-    cases = _count_eval_cases(suite_dir, eval_dir=eval_dir)
+    cases = list(plan)
     if not cases:
         return {"ok": False, "error": f"在 {suite_dir / eval_dir} 找不到任何 case.yaml 或 prompt.md"}
 
@@ -699,53 +1023,44 @@ def run_calibration(
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "error": f"執行 claude plugin eval 校準失敗或逾時：{exc}"}
-        if not out_json.is_file():
-            return {
-                "ok": False,
-                "error": f"claude plugin eval 未產出結果 JSON（exit={proc.returncode}）",
-                "stderr": (proc.stderr or "")[:400],
-            }
-        try:
-            raw = json.loads(out_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            return {"ok": False, "error": f"claude plugin eval 產出的 JSON 格式毀損：{exc}"}
-        if not isinstance(raw, dict):
-            return {"ok": False, "error": "claude plugin eval 產出的 JSON 頂層非物件（dict）"}
-        cal = evaluate_calibration_report(raw, allow_papercut_zero=allow_papercut_zero)
-        cal["ok"] = True
-        cal["mode"] = "live_bare"
-        cal["budget"] = budget
-        cal["cost_usd"] = raw.get("costUsd")
-        cal["duration_seconds"] = raw.get("durationSeconds")
-        cal["partial"] = bool(raw.get("partial"))
-        return cal
+        raw, error = _read_result(out_json, proc.returncode)
+        if error:
+            return error
+        cal = evaluate_calibration_report(raw, live_bare=True, plan=plan, runs=runs,
+                                          exit_code=proc.returncode, allow_papercut_zero=allow_papercut_zero)
+        return {**cal, "mode": "live_bare", "budget": budget}
 
 
 # ---------- L1 觸發精度 ＋ L2 官方消融彙總 ----------
 
-def summarize_ablation_result(report: dict[str, Any]) -> dict[str, Any]:
+def summarize_ablation_result(
+    report: dict[str, Any], *, plan: dict | None = None, runs: int | None = None, exit_code: int | None = None,
+) -> dict[str, Any]:
     """解析 claude plugin eval --ablation with-without JSON，抽取 L1 觸發精度與 L2 消融淨增益。"""
+    evidence = _evidence(report, mode="with-without", plan=plan, runs=runs, exit_code=exit_code, require_plan=True)
+    if not evidence["ok"]:
+        return {
+            **evidence, "schema_version": 1, "generated_at": _iso_now(),
+            "comparable": False, "positive_lift": None, "effect": None, "verdict": "insufficient_evidence",
+            "cases": [], "cases_total": len(evidence["actual_runs"]),
+            "l1_trigger": {"skill_fired_hits": None, "skill_fired_total": None, "skill_fired_rate": None},
+            "l2_ablation": {"mean_with_pass_rate": None, "mean_without_pass_rate": None, "mean_delta": None},
+        }
     cases_out: list[dict[str, Any]] = []
     skill_fired_hits = 0
     skill_fired_total = 0
 
-    for c in report.get("cases") or []:
-        if not isinstance(c, dict):
-            continue
-        arms = c.get("arms") if isinstance(c.get("arms"), dict) else {}
-        w_runs = arms.get("with") if isinstance(arms.get("with"), list) else []
-        wo_runs = arms.get("without") if isinstance(arms.get("without"), list) else []
+    for c in report["cases"]:
+        w_runs, wo_runs = c["arms"]["with"], c["arms"]["without"]
         w_st = _arm_pass_stats(w_runs)
         wo_st = _arm_pass_stats(wo_runs)
 
-        # L1 觸發精度：統計 with 臂裡 tool_used / withOnly grader 命中率
+        # 只統計題組事先指定的 Skill 觸發評分項。
         c_fired = 0
         c_fire_total = 0
         for r in w_runs:
-            for g in r.get("graders") or []:
-                if not isinstance(g, dict):
-                    continue
-                if g.get("withOnly") is True or g.get("name") == "skill-fired":
+            for g in r["graders"]:
+                if g["name"] in evidence["trigger_graders"][c["name"]]:
                     c_fire_total += 1
                     if g.get("passed"):
                         c_fired += 1
@@ -762,14 +1077,14 @@ def summarize_ablation_result(report: dict[str, Any]) -> dict[str, Any]:
         })
 
     n = len(cases_out)
-    mean_with = round(sum(x["with"]["pass_rate"] for x in cases_out) / n, 4) if n else 0.0
-    mean_without = round(sum(x["without"]["pass_rate"] for x in cases_out) / n, 4) if n else 0.0
+    mean_with = round(sum(x["with"]["pass_rate"] for x in cases_out) / n, 4)
+    mean_without = round(sum(x["without"]["pass_rate"] for x in cases_out) / n, 4)
     mean_delta = round(mean_with - mean_without, 4)
     l1_rate = round(skill_fired_hits / skill_fired_total, 4) if skill_fired_total else None
 
-    if n == 0:
-        verdict = "no_cases"
-    elif mean_delta > 0 and (l1_rate is None or l1_rate >= 0.5):
+    if l1_rate is None or not all(evidence["trigger_graders"].values()):
+        verdict = "trigger_unconfirmed"
+    elif mean_delta > 0 and l1_rate >= 0.5:
         verdict = "keep_skill"
     elif mean_delta > 0:
         verdict = "check_trigger_precision"
@@ -779,6 +1094,8 @@ def summarize_ablation_result(report: dict[str, Any]) -> dict[str, Any]:
     return {
         "schema_version": 1,
         "generated_at": _iso_now(),
+        **evidence, "comparable": True, "positive_lift": mean_delta > 0,
+        "effect": "uplift" if mean_delta > 0 else "regression" if mean_delta < 0 else "flat",
         "cases_total": n,
         "l1_trigger": {
             "skill_fired_hits": skill_fired_hits,
@@ -790,9 +1107,6 @@ def summarize_ablation_result(report: dict[str, Any]) -> dict[str, Any]:
             "mean_without_pass_rate": mean_without,
             "mean_delta": mean_delta,
         },
-        "cost_usd": report.get("costUsd"),
-        "duration_seconds": report.get("durationSeconds"),
-        "partial": bool(report.get("partial")),
         "verdict": verdict,
         "cases": cases_out,
     }
@@ -821,6 +1135,9 @@ def run_ablation(
     except (TypeError, ValueError) as exc:
         return {"ok": False, "blocked_by": "invalid_allow_tools", "error": str(exc)}
 
+    if type(runs) is not int or not 1 <= runs <= 50:
+        return {"ok": False, "error": "runs 須為 1–50 的整數"}
+    cal_doc = {}
     kept_cases: list[str] = []
     if calibration_path is not None:
         try:
@@ -829,7 +1146,11 @@ def run_ablation(
             return {"ok": False, "error": f"無法讀取校準 JSON 檔：{exc}"}
         if not isinstance(cal_doc, dict):
             return {"ok": False, "error": "校準 JSON 檔頂層必須為物件（dict）"}
-        kept_cases = [str(x) for x in (cal_doc.get("kept_cases") or []) if x]
+        kept_cases = cal_doc.get("kept_cases")
+        if (not _valid_names(kept_cases) or cal_doc.get("ok", True) is not True
+                or cal_doc.get("ready_for_ablation", True) is not True or cal_doc.get("partial", False) is not False
+                or cal_doc.get("issues") or cal_doc.get("kept_count", len(kept_cases)) != len(kept_cases)):
+            return {"ok": False, "blocked_by": "invalid_calibration", "error": "校準未通過或題單無效"}
         if not kept_cases:
             return {
                 "ok": False,
@@ -842,8 +1163,16 @@ def run_ablation(
             "blocked_by": "missing_calibration",
             "error": "未提供 --calibration 校準檔。依 D-20261203-01 必先執行 skill_eval.py calibrate 過濾無鑑別度題目（緊急覆寫才加 --allow-uncalibrated）。",
         }
-    else:
-        kept_cases = _count_eval_cases(target_dir, eval_dir=eval_dir)
+    try:
+        discovered = _discover_eval_cases(target_dir, eval_dir)
+        if calibration_path is None:
+            kept_cases = list(discovered)
+        plan = {n: _case_plan(discovered[n]) for n in kept_cases if n in discovered}
+    except (OSError, TypeError, ValueError) as exc:
+        return {"ok": False, "blocked_by": "invalid_plan", "error": str(exc)}
+    hashes = cal_doc.get("case_hashes", {})
+    if not isinstance(hashes, dict) or (hashes and any(hashes.get(n) != p["sha256"] for n, p in plan.items())):
+        return {"ok": False, "blocked_by": "changed_cases", "error": "考題與校準時不符"}
 
     if not kept_cases:
         return {"ok": False, "error": f"找不到可執行考題：{target_dir / eval_dir}"}
@@ -872,6 +1201,7 @@ def run_ablation(
             eval_dir=eval_dir,
             kept_cases=kept_cases,
             stage_root=td_path / "stage",
+            discovered=discovered,
         )
         if missing:
             return {
@@ -916,20 +1246,10 @@ def run_ablation(
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             return {"ok": False, "error": f"執行 claude plugin eval --ablation 失敗或逾時：{exc}"}
-        if not out_json.is_file():
-            return {
-                "ok": False,
-                "error": f"claude plugin eval --ablation 未產出 JSON（exit={proc.returncode}）",
-                "stderr": (proc.stderr or "")[:400],
-            }
-        try:
-            raw = json.loads(out_json.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            return {"ok": False, "error": f"claude plugin eval --ablation 產出的 JSON 格式毀損：{exc}"}
-        if not isinstance(raw, dict):
-            return {"ok": False, "error": "claude plugin eval --ablation 產出的 JSON 頂層非物件（dict）"}
-        summary = summarize_ablation_result(raw)
-        summary["ok"] = True
+        raw, error = _read_result(out_json, proc.returncode)
+        if error:
+            return {**error, "comparable": False, "positive_lift": None, "verdict": "insufficient_evidence"}
+        summary = summarize_ablation_result(raw, plan=plan, runs=runs, exit_code=proc.returncode)
         summary["budget"] = budget
         summary["kept_cases"] = kept_cases
         summary["staged_subset"] = staged_subset
@@ -1097,7 +1417,11 @@ def selftest() -> int:
             }
         ],
     }
-    ab_sum = summarize_ablation_result(pilot_like)
+    ab_sum = summarize_ablation_result(
+        pilot_like, runs=1, exit_code=0,
+        plan={"fake-green-skip-and-empty-receipt": {"sha256": "example",
+              "graders": {"gate": "score", "skill-fired": "trigger"}}},
+    )
     check(
         "L1＋L2 消融彙總：準確算出 L1 skill_fired_rate=1.0 與 L2 delta=+1.0 判 keep_skill",
         ab_sum["l1_trigger"]["skill_fired_rate"] == 1.0
@@ -1161,7 +1485,7 @@ def main(argv: list[str] | None = None) -> int:
     p_cal.add_argument("suite_dir", help="含 evals/ 的套件目錄（搭配 --from-result 時可填任意路徑）")
     p_cal.add_argument("--eval-dir", default="evals")
     p_cal.add_argument("--from-result", default=None, help="直接判讀既有 claude plugin eval JSON 結果")
-    p_cal.add_argument("--runs", type=int, default=3)
+    p_cal.add_argument("--runs", type=int, help="實跑預設 3；回放預設依各題 runsPerCase")
     p_cal.add_argument("--model", default="sonnet")
     p_cal.add_argument("--judge-model", default="haiku")
     p_cal.add_argument("--max-weekly-pct", type=float, default=DEFAULT_MAX_WEEKLY_PCT)
@@ -1248,7 +1572,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_tools=args.allow_tools,
             dry_run=args.dry_run,
         )
-        if args.out and res.get("kept_cases") is not None:
+        if args.out:
             out_p = Path(args.out)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -1283,7 +1607,7 @@ def main(argv: list[str] | None = None) -> int:
             allow_tools=args.allow_tools,
             dry_run=args.dry_run,
         )
-        if args.out and res.get("ok"):
+        if args.out:
             out_p = Path(args.out)
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

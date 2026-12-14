@@ -35,6 +35,7 @@ description: 使用者要求評估工具、判斷是否採用、測 skill 消融
    uv run scripts/skill_eval.py budget-check --planned-runs <次數>
    uv run scripts/skill_eval.py ablation <skill或plugin目錄> --calibration <calibration.json> --runs 3 --max-cost-usd 0.50
    ```
+   消融依序看 `result_received`、`comparable`、`positive_lift`。證據不足查 `issues`，觸發未知不判去留。離線校準帶原 `--runs`，失敗也會寫入 `--out`。
 
 ## 安全
 
