@@ -239,13 +239,8 @@ def recommend(discovered):
     }
 
 
-DEFAULT_CLASSES_BY_DRIVER = {
-    # claude-fable 是選配（多數方案沒有），不放進預設；方案有的在答案檔的 classes 或 opt_in_classes 明確寫
-    "claudeAgent": ["claude-opus", "claude-sonnet"],
-    "antigravity": ["gemini-pro", "gemini-fast", "gemini-carbon", "gemini-orchestrator", "antigravity-opus"],
-    # 2026-11-30 Q5：GPT 可選。使用者在訪談把 Codex 實例設成自動派（要填 tos_ack）才會用到這組；manual_only 照樣留空
-    "codex": ["codex-sol", "codex-astra", "codex-terra", "codex-luna"],
-}
+# 和 T3 直讀共用預設類別。選配模型仍須明確登記，manual_only 不自動填入。
+DEFAULT_CLASSES_BY_DRIVER = accounts.DEFAULT_CLASSES_BY_DRIVER
 
 
 def infer_classes_for_instance(driver, visible_models, pol=None, opt_in=()):
