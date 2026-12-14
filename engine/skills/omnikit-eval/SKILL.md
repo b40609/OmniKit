@@ -95,9 +95,7 @@ uv run scripts/layer0.py <GitHub 網址或 owner/repo> [--scan]
 
 1. `uv run scripts/layer2.py run data/evals/<名稱>`：`claude -p` 非互動執行，每組 × 每題 × 3 次。在使用者資料夾外的中性目錄跑，不載入使用者的規則、hook、plugin 與 user scope 的 MCP（`--strict-mcp-config`）；子行程走假家目錄（`USERPROFILE`、`HOME`、`APPDATA`、`XDG_*` 換掉，各 harness 的 `*_HOME` 與 `DEJA_*`／`ENGRAM_*` 清掉），受測 MCP 讀不到真實的對話紀錄；登入優先用 `smoke.py login` 的隔離登入。`--tools` 只開這組的內建工具，`--disallowedTools` 擋掉檔案與指令類工具。
 2. `uv run scripts/layer2.py judge data/evals/<名稱>`：兩兩比較，去掉組別與工具名稱，A、B 兩種順序分給兩個評審。現任自己跟自己比的組會混在裡面，當雜訊基準。評審預設走 T3 子對話（Gemini 4 Hydrogen，T3 側邊欄看得到），`--via agy` 改用 `agy -p`；兩種都開在中性目錄（`OMNIKIT_EVAL_ROOT` 底下的 `judge`），不開在 OmniKit repo。
-3. `uv run scripts/layer2.py verdict data/evals/<名稱> --write`：兩種順序一致才算一勝。挑戰者要被叫用過半、淨勝率大於雜訊率、核對得到的比例不比現任低，才算勝出；結果寫 `result.json`（`contracts/layer2-result.schema.json`）。
-
-雜訊基準的由來：2026-11-13 試跑（`data/evals/2026-11-13-web-sources-WR1.md`），挑戰者的工具 6 次只被叫用 1 次，評審卻判它 4 勝 1 負，表示同一個設定每次跑出來的差異就足以分出勝負。牽涉品味的題目在 spec 寫 `judge.user: true`，評審結果只當建議，最後由使用者盲選。
+3. `uv run scripts/layer2.py verdict data/evals/<名稱> --write`：兩種順序一致才算一勝。挑戰者要被叫用過半、淨勝率大於雜訊率、核對得到的比例不比現任低，才算勝出；結果寫 `result.json`（`contracts/layer2-result.schema.json`；雜訊基準典故見 [references/adoption-paths.md](references/adoption-paths.md)）。牽涉品味的題目在 spec 寫 `judge.user: true`，評審結果只當建議，最後由使用者盲選。
 
 **盲選（品味題）：** `scripts/blind.py`，不要手動開站或手寫對照表（第三輪就是手動給錯網址）。在一個資料夾寫 `spec.json`（各版本的資料夾、啟動指令、`port_env`；不蒙的對照版本寫 `reference`，格式見腳本開頭），然後：
 

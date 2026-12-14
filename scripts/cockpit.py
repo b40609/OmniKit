@@ -66,9 +66,10 @@ def _utf8_stdio() -> None:
 def _print_snapshot_text(overview: dict) -> None:
     s = overview["summary"]
     print(f"OmniKit 控制面板摘要（{overview['generated_local']}）")
+    stale_p_txt = f"｜⏸️ 擱置待決 {s['stale_pending']}" if s.get("stale_pending") else ""
     print(
         f"總計 {s['total']} 個專案｜🔴 等你 {s['blocked_on_me']}｜🟡 待收尾 {s['ready_to_settle']}"
-        f"｜🟢 執行中 {s['active']}｜⚪ 停泊 {s['parked']}｜⚠️ 過期 {s['stale']}"
+        f"｜🟢 執行中 {s['active']}｜⚪ 停泊 {s['parked']}{stale_p_txt}｜⚠️ 過期 {s['stale']}"
     )
     print("-" * 72)
     badge = {
@@ -79,11 +80,18 @@ def _print_snapshot_text(overview: dict) -> None:
     }
     for p in overview["projects"]:
         prog = p["now"]["progress"]
-        step_txt = f"{prog['done']}/{prog['total']} 步" if prog["total"] is not None else "步數未填"
+        ms = p.get("milestone") or {}
+        if ms.get("source") in ("spec", "spec+now") and ms.get("milestones_total") is not None:
+            step_txt = f"{ms['milestones_done']}/{ms['milestones_total']} ({ms['pct']}%)"
+        else:
+            step_txt = f"{prog['done']}/{prog['total']} 步" if prog["total"] is not None else "步數未填"
         slope_txt = {"uphill": "上坡", "downhill": "下坡"}.get(prog["slope"], "未標坡度")
         remote_tag = " (遠端)" if p["remote_only"] else ""
         stale_tag = f" ⚠️ {'; '.join(p['stale_reasons'])}" if p["stale"] else ""
         print(f"{badge[p['lane']]} {p['name']}{remote_tag} | {step_txt} ({slope_txt}) | {p['last_activity_age']}{stale_tag}")
+        if ms.get("current_phase") and ms.get("source") in ("spec", "spec+now"):
+            nxt_ms = f" → {ms['next_milestone']}" if ms.get("next_milestone") else ""
+            print(f"  里程碑：{ms['current_phase']}{nxt_ms}")
         if p["now"]["conclusions"]:
             print(f"  結論：{p['now']['conclusions'][0]}")
         open_c = [c for c in p["now"]["critiques"] if not c["done"]]
@@ -375,13 +383,8 @@ def launch_on_demand(
             if uv_exe
             else [sys.executable, str(repo_root / "scripts" / "cockpit.py"), "--state-dir", str(state_dir), "serve", "--host", host, "--port", str(preferred_port)]
         )
-        log_f = open(cockpit_dir / "server.log", "ab")
-        err_f = open(cockpit_dir / "server.err.log", "ab")
-        try:
+        with (cockpit_dir / "server.log").open("ab") as log_f, (cockpit_dir / "server.err.log").open("ab") as err_f:
             subprocess.Popen(cmd, cwd=str(repo_root), stdin=subprocess.DEVNULL, stdout=log_f, stderr=err_f, start_new_session=True)
-        finally:
-            log_f.close()
-            err_f.close()
 
     deadline = time.monotonic() + wait_seconds
     while time.monotonic() < deadline:
@@ -700,7 +703,7 @@ def manage_autostart(
     if action == "install":
         os.makedirs(_win_fs_path(ps1_path.parent), exist_ok=True)
         ps1_bytes = build_autostart_ps1(repo_root, state_dir, host=host, port=port, strict_port=True).encode("utf-8")
-        collector.fs_retry(lambda: open(ps1_fs, "wb").write(ps1_bytes))
+        collector.fs_retry(Path(ps1_fs).write_bytes, ps1_bytes)
         if os.name == "nt":
             os.makedirs(_win_fs_path(lnk_path.parent), exist_ok=True)
             ps_exe = str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
@@ -1745,7 +1748,7 @@ def main() -> int:
         try:
             webbrowser.open(url)
         except Exception:  # noqa: BLE001
-            pass
+            print("瀏覽器未開啟，請使用上方網址。", file=sys.stderr)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

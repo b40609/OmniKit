@@ -34,6 +34,10 @@ import statedir
 import status as status_mod
 
 _SPEC_FENCE_RE = re.compile(r"```json[ \t]+omnikit-spec[ \t]*\r?\n([\s\S]*?)```")
+_HTML_COMMENT_RE = re.compile(r"<!--[\s\S]*?-->")
+_SPEC_H1_RE = re.compile(r"^#\s+(.+?)\s*$", re.MULTILINE)
+_SPEC_SUBHEADING_RE = re.compile(r"^#{2,4}\s+(.+?)\s*$", re.MULTILINE)
+_AC_PHASE_PREFIX_RE = re.compile(r"^([A-Za-z]+\d+)(?:[-_.:：]|$)")
 _CONSIDERED_HEADINGS = frozenset({"## 考慮過沒做", "### Considered Not Done", "考慮但未做："})
 _BULLET_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
 _REASON_RE = re.compile(r"(?:原因|理由|reason)\s*[:：]\s*([^；;）)]+)", re.IGNORECASE)
@@ -135,6 +139,215 @@ def collect_project_specs(state_dir: Path, project_id: str) -> dict[str, Any]:
         "total_specs": len(specs_out), "legacy_specs": legacy, "invalid_specs": invalid,
         "items_total": items_total, "items_passed": items_passed, "overall_pct": overall_pct,
         "specs": specs_out,
+    }
+
+
+def _strip_md_text(raw: str) -> str:
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", str(raw or ""))
+    s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)
+    s = re.sub(r"`([^`]+)`", r"\1", s)
+    return " ".join(s.split()).strip()
+
+
+def _clip_clean(raw: str | None, state_dir: Path, limit: int = 96) -> str:
+    txt = _strip_md_text(mem.redact(str(raw or ""), state_dir=state_dir))
+    if not txt:
+        return ""
+    return (txt[: limit - 1].rstrip() + "…") if len(txt) > limit else txt
+
+
+def _extract_spec_phase(raw_md: str, parsed_spec: dict[str, Any]) -> str:
+    cleaned = _HTML_COMMENT_RE.sub("", _SPEC_FENCE_RE.sub("", raw_md))
+    next_ac = str(parsed_spec.get("next_ac") or "").strip()
+    if next_ac:
+        pm = _AC_PHASE_PREFIX_RE.match(next_ac)
+        prefix = pm.group(1).upper() if pm else ""
+        if prefix:
+            for sm in _SPEC_SUBHEADING_RE.finditer(cleaned):
+                heading = _strip_md_text(sm.group(1))
+                up = heading.upper()
+                if up == prefix or (
+                    up.startswith(prefix) and len(up) > len(prefix) and up[len(prefix)] in "：: —-（("
+                ):
+                    return heading
+    hm = _SPEC_H1_RE.search(cleaned)
+    if hm:
+        h1 = _strip_md_text(hm.group(1))
+        spec_id = str(parsed_spec.get("id") or "").strip()
+        if spec_id and h1.startswith(spec_id):
+            rest = h1[len(spec_id):].lstrip("：: —-")
+            if rest:
+                h1 = rest
+        if parsed_spec.get("total") and parsed_spec.get("passed") == parsed_spec.get("total"):
+            return f"{h1}（已完成）"
+        return h1
+    return str(parsed_spec.get("id") or "")
+
+
+def _resolve_ball_owner(*, lane: str, next_owner: str, has_decisions: bool, has_work: bool) -> str:
+    if lane == "blocked_on_me":
+        return "user"
+    if lane == "parked":
+        return "parked"
+    if lane in ("active", "ready_to_settle"):
+        return "agent"
+    if next_owner in ("user", "agent"):
+        return next_owner
+    if has_decisions:
+        return "user"
+    if has_work:
+        return "agent"
+    return "unassigned"
+
+
+def collect_project_milestone(
+    state_dir: Path,
+    project_id: str,
+    *,
+    now_info: dict[str, Any] | None = None,
+    now_text: str | None = None,
+    lane: str = "",
+    next_owner: str = "",
+) -> dict[str, Any]:
+    """整合 specs/S-*.md（omnikit-spec JSON）與 NOW.md 產出單一專案結構化全局里程碑摘要（W1-03）。"""
+    pid = status_mod.validate_project_id(project_id)
+    pdir = state_dir / "status" / pid
+    # 與快照共用同一解析器，避免「還有 N 步」及球權在兩個出口各有解讀。
+    root = str(Path(__file__).resolve().parents[2])
+    if root not in sys.path:
+        sys.path.insert(0, root)
+    from engine.cockpit.collector import _strip_html_comments, parse_now_md
+
+    if now_text is None:
+        with contextlib.suppress(OSError):
+            now_text = (pdir / "NOW.md").read_text(encoding="utf-8-sig", errors="replace")
+    if now_info is None:
+        now_info = parse_now_md(now_text)
+    now_raw_ref = _strip_html_comments(now_text or "")
+    has_now = bool(now_info.get("exists"))
+    eff_next_owner = next_owner or str(((now_info.get("next_action") or {}).get("owner")) or "unassigned")
+    has_decisions = bool(now_info.get("decisions"))
+
+    # 1. 掃描 specs/S-*.md 挑選當前有效規格
+    sdir = pdir / "specs"
+    valid_specs: list[tuple[Path, dict[str, Any]]] = []
+    if sdir.is_dir():
+        for fp in sorted(sdir.glob("S-*.md")):
+            rel = fp.relative_to(pdir).as_posix()
+            parsed = parse_spec_file(fp, rel)
+            if parsed["status"] == "ok" and parsed["total"] > 0:
+                valid_specs.append((fp, parsed))
+
+    incomplete_specs = [t for t in valid_specs if t[1]["passed"] < t[1]["total"]]
+    chosen: tuple[Path, dict[str, Any]] | None = None
+    if incomplete_specs:
+        referenced = [
+            t for t in incomplete_specs
+            if t[0].name in now_raw_ref or re.search(
+                rf"(?<![A-Za-z0-9_-]){re.escape(t[1]['id'])}(?![A-Za-z0-9_-])", now_raw_ref
+            )
+        ]
+        chosen = referenced[-1] if referenced else incomplete_specs[-1]
+    elif valid_specs:
+        prog = now_info.get("progress") or {}
+        nd, nt = prog.get("done"), prog.get("total")
+        now_has_newer_incomplete = (
+            has_now and isinstance(nd, int) and isinstance(nt, int) and nt > 0 and nd < nt
+        )
+        if not now_has_newer_incomplete:
+            chosen = valid_specs[-1]
+
+    if chosen is not None:
+        fp, sp = chosen
+        raw_md = ""
+        with contextlib.suppress(OSError):
+            raw_md = fp.read_text(encoding="utf-8-sig", errors="replace")
+        phase_txt = _clip_clean(_extract_spec_phase(raw_md, sp), state_dir, 80)
+        nxt_item = next((it for it in sp["items"] if not it["passes"]), None)
+        if nxt_item is not None:
+            raw_nxt = f"{nxt_item['id']}: {nxt_item['title']}" if nxt_item.get("title") else str(nxt_item["id"])
+            nxt_txt: str | None = _clip_clean(raw_nxt, state_dir, 96) or str(nxt_item["id"])
+        else:
+            nxt_txt = None
+        src = "spec+now" if has_now else "spec"
+        owner = _resolve_ball_owner(
+            lane=lane, next_owner=eff_next_owner, has_decisions=has_decisions, has_work=nxt_txt is not None
+        )
+        return {
+            "status": "ok",
+            "reason": None,
+            "current_phase": phase_txt,
+            "milestones_done": sp["passed"],
+            "milestones_total": sp["total"],
+            "pct": sp["pct"],
+            "next_milestone": nxt_txt,
+            "ball_owner": owner,
+            "source": src,
+            "active_spec_id": sp["id"],
+        }
+
+    # 2. 回退 NOW.md 完工路徑與進行中階段
+    if not has_now:
+        owner = _resolve_ball_owner(lane=lane, next_owner=eff_next_owner, has_decisions=False, has_work=False)
+        return {
+            "status": "ok",
+            "reason": None,
+            "current_phase": "",
+            "milestones_done": None,
+            "milestones_total": None,
+            "pct": None,
+            "next_milestone": None,
+            "ball_owner": owner,
+            "source": "none",
+            "active_spec_id": None,
+        }
+
+    prog = now_info.get("progress") or {}
+    nd = prog.get("done") if isinstance(prog.get("done"), int) else None
+    nt = prog.get("total") if isinstance(prog.get("total"), int) else None
+    pct = (nd * 100 // nt) if (nd is not None and nt is not None and nt > 0) else None
+    steps = prog.get("steps") or []
+    first_todo_step = next((st.get("text") for st in steps if isinstance(st, dict) and not st.get("done") and st.get("text")), None)
+    last_done_step = next((st.get("text") for st in reversed(steps) if isinstance(st, dict) and st.get("done") and st.get("text")), None)
+    active_lines = now_info.get("active_lines") or []
+    conclusions = now_info.get("conclusions") or []
+    phase_cand = (
+        prog.get("summary")
+        or (active_lines[0] if active_lines else "")
+        or first_todo_step
+        or last_done_step
+        or (conclusions[0] if conclusions else "")
+    )
+    phase_txt = _clip_clean(phase_cand, state_dir, 80)
+
+    all_done = nt is not None and nd is not None and nt > 0 and nd >= nt and first_todo_step is None
+    nxt_act_txt = str((now_info.get("next_action") or {}).get("text") or "").strip()
+    if first_todo_step:
+        nxt_txt = _clip_clean(first_todo_step, state_dir, 96) or None
+    elif all_done:
+        nxt_txt = None
+    elif nxt_act_txt and not nxt_act_txt.startswith(("【已完成", "[已完成")):
+        nxt_txt = _clip_clean(nxt_act_txt, state_dir, 96) or None
+    else:
+        nxt_txt = None
+
+    owner = _resolve_ball_owner(
+        lane=lane,
+        next_owner=eff_next_owner,
+        has_decisions=has_decisions,
+        has_work=bool(nxt_txt or (nt and nd is not None and nd < nt)),
+    )
+    return {
+        "status": "ok",
+        "reason": None,
+        "current_phase": phase_txt,
+        "milestones_done": nd,
+        "milestones_total": nt,
+        "pct": pct,
+        "next_milestone": nxt_txt,
+        "ball_owner": owner,
+        "source": "now",
+        "active_spec_id": None,
     }
 
 
