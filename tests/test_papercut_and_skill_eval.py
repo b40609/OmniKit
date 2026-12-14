@@ -373,10 +373,7 @@ def test_skill_eval_funnel_calibration_budget_and_ablation_gates(tmp_path: Path,
     multi_suite = tmp_path / "multi-skill"
     multi_suite.mkdir(parents=True)
     (multi_suite / "SKILL.md").write_text("---\nname: multi-skill\ndescription: demo\n---\n# Demo\n", encoding="utf-8")
-    for cname in ("case-a", "case-b", "case-c"):
-        cdir = multi_suite / "evals" / cname
-        cdir.mkdir(parents=True)
-        (cdir / "prompt.md").write_text("---\nmax_turns: 4\n---\ntest\n", encoding="utf-8")
+    _suite(multi_suite, "case-a", "case-b", "case-c")
     subset_cal = tmp_path / "subset-cal.json"
     subset_cal.write_text(json.dumps({"kept_cases": ["case-a", "case-b"]}), encoding="utf-8")
     seen_staged: dict[str, list[str]] = {}
@@ -386,7 +383,8 @@ def test_skill_eval_funnel_calibration_budget_and_ablation_gates(tmp_path: Path,
         seen_staged["cases"] = sorted(p.name for p in (tdir / "evals").iterdir() if p.is_dir())
         seen_staged["has_skill_md"] = [(tdir / "SKILL.md").is_file()]
         out_idx = cmd.index("--json") + 1
-        Path(cmd[out_idx]).write_text(json.dumps({"cases": []}), encoding="utf-8")
+        report = {"partial": False, "cases": [_case("case-a"), _case("case-b")]}
+        Path(cmd[out_idx]).write_text(json.dumps(report), encoding="utf-8")
         class _P:
             returncode = 0
             stderr = ""
@@ -416,3 +414,340 @@ def test_skill_eval_funnel_calibration_budget_and_ablation_gates(tmp_path: Path,
     # resolve_state_dir 與 done_check 一致：局部 env 缺省時退讀行程 OMNIKIT_STATE_DIR
     monkeypatch.setenv("OMNIKIT_STATE_DIR", str(tmp_path / "proc-state"))
     assert papercut.resolve_state_dir(env={"OMNIKIT_DONE_CHECK": "block"}) == tmp_path / "proc-state"
+
+
+# ---------- 評測證據完整性：經過正式 runner、事前題單與 CLI 結果檔 ----------
+
+
+def _trial(passed, *, plugin=False):
+    graders = [{"name": "answer", "passed": passed, "scored": True}]
+    if plugin:
+        graders.append({"name": "skill-fired", "passed": True, "withOnly": True, "scored": False})
+    return {"passed": passed, "graders": graders, "score": int(passed)}
+
+
+def _case(name="a", on=True, off=False):
+    return {"name": name, "graders": [{"name": "answer", "type": "llm"},
+                                     {"name": "skill-fired", "type": "tool_used", "config": {"tool": "Skill"}}],
+            "arms": {"with": [_trial(on, plugin=True)], "without": [_trial(off)]}}
+
+
+def _suite(root, *names):
+    for name in names:
+        case = root / "evals" / name
+        (case / "graders").mkdir(parents=True)
+        (case / "prompt.md").write_text("example", encoding="utf-8")
+        (case / "graders/answer.md").write_text("---\ntype: llm\n---\nCheck answer", encoding="utf-8")
+        (case / "graders/skill-fired.md").write_text("---\ntype: tool_used\ntool: Skill\n---\n", encoding="utf-8")
+    return root
+
+
+def _runner(report, code=0):
+    def run(cmd, **kwargs):
+        from subprocess import CompletedProcess
+
+        assert kwargs["env"]["OMNIKIT_BLIND"] == "1"
+        assert "--no-publish" in cmd
+        Path(cmd[cmd.index("--json") + 1]).write_text(json.dumps(report), encoding="utf-8")
+        return CompletedProcess(cmd, code, stderr="example diagnostic")
+    return run
+
+
+def _ablate(root, report, code=0, runs=1):
+    return skill_eval.run_ablation(
+        root, runs=runs, allow_uncalibrated=True, quota_snapshot={"remaining_pct": 90},
+        runner=_runner(report, code),
+    )
+
+
+@pytest.mark.parametrize("fault", [
+    "cost", "missing", "environment", "unrelated", "asymmetric", "string", "skipped", "exit", "wrong",
+    "partial", "duplicate", "empty", "missing-grade", "bad-grade", "aborted", "extra", "both-short",
+    "null-run", "null-grade", "both-missing-grade", "error-on-pass", "exit2", "bad-partial",
+])
+def test_ablation_rejects_unusable_evidence(tmp_path, fault):
+    case = _case()
+    report = {"partial": False, "cases": [case]}
+    on, off = case["arms"]["with"][0], case["arms"]["without"][0]
+    code = 0
+    if fault == "cost":
+        code = 2
+        report.update(partial=True, partialReason="cost_ceiling", costUsd=0.51)
+        case["arms"]["without"] = []
+    elif fault == "missing":
+        del case["arms"]["without"]
+    elif fault == "environment":
+        off["error"] = "quota reached"
+    elif fault == "unrelated":
+        on["graders"][1]["name"] = "format"
+    elif fault == "asymmetric":
+        case["arms"]["with"].append(_trial(False, plugin=True))
+    elif fault == "string":
+        on["passed"] = "false"
+    elif fault == "skipped":
+        off["skippedPaidGraders"] = True
+    elif fault == "exit":
+        code = 1  # with 全對，無門檻失敗可解釋退出碼
+    elif fault == "wrong":
+        case["name"] = "b"
+    elif fault == "partial":
+        report["partial"] = True
+    elif fault == "duplicate":
+        report["cases"].append(_case())
+    elif fault == "empty":
+        report["cases"] = []
+    elif fault == "missing-grade":
+        off["graders"] = []
+    elif fault == "bad-grade":
+        on["graders"][1]["passed"] = "false"
+    elif fault == "aborted":
+        off["aborted"] = {"reason": "mock budget"}
+    elif fault == "extra":
+        report["cases"].append(_case("b"))
+    elif fault == "null-run":
+        case["arms"]["without"] = [None]
+    elif fault == "null-grade":
+        on["graders"].append(None)
+    elif fault == "both-missing-grade":
+        on["graders"].pop(0)
+        off["graders"] = []
+    elif fault == "error-on-pass":
+        on["error"] = "timeout"
+    elif fault == "exit2":
+        code = 2
+    elif fault == "bad-partial":
+        report["partial"] = "false"
+
+    result = _ablate(_suite(tmp_path, "a"), report, code, runs=2 if fault == "both-short" else 1)
+    assert result["ok"] is False, (fault, result.get("verdict"), result.get("l2_ablation"))
+    assert result["result_received"] is True and result["exit_code"] == code
+    assert result["comparable"] is False and result["positive_lift"] is None
+    assert result["verdict"] == "insufficient_evidence" and result["issues"]
+    assert result["l2_ablation"]["mean_delta"] is None
+    assert set(result["expected_runs"]) == {"a"}
+    if fault == "cost":
+        assert result["partial_reason"] == "cost_ceiling" and result["cost_usd"] == 0.51
+        assert result["actual_runs"]["a"] == {"with": 1, "without": 0}
+
+
+@pytest.mark.parametrize("on, off, code, effect, delta", [
+    (True, False, 0, "uplift", 1), (True, True, 0, "flat", 0), (False, True, 1, "regression", -1),
+])
+def test_ablation_distinguishes_complete_results(tmp_path, on, off, code, effect, delta):
+    result = _ablate(_suite(tmp_path, "a"), {"partial": False, "cases": [_case("a", on, off)]}, code)
+    assert result["ok"] and result["comparable"] and result["result_received"]
+    assert result["effect"] == effect and result["positive_lift"] is (delta > 0)
+    assert result["l2_ablation"]["mean_delta"] == delta
+    assert (result["verdict"] == "keep_skill") is (delta > 0)
+
+
+def test_ablation_checks_original_plan_independent_of_order(tmp_path):
+    suite = _suite(tmp_path, "a", "b")
+    report = {"partial": False, "cases": [_case("b"), _case("a")]}
+    assert _ablate(suite, report)["verdict"] == "keep_skill"
+    report["cases"][1] = _case("b")
+    assert not _ablate(suite, report)["ok"]
+    report["cases"].pop()
+    assert not _ablate(suite, report)["ok"]
+    cal = tmp_path / "cal.json"
+    for invalid in ({"kept_cases": ["a", "a"]}, {"kept_cases": "a"}, {"kept_cases": ["a"], "ok": False}):
+        cal.write_text(json.dumps(invalid), encoding="utf-8")
+        assert not skill_eval.run_ablation(suite, calibration_path=cal, dry_run=True)["ok"]
+
+
+def test_calibration_distinguishes_isolated_single_from_truncated_pair(tmp_path):
+    baseline = [_trial(True), _trial(False), _trial(True)]
+    report = {"partial": False, "suite": {"ablation": "none", "plugins": []},
+              "cases": [{"name": "a", "graders": [{"name": "answer", "type": "llm"}],
+                         "arms": {"with": baseline}}]}
+    src = tmp_path / "raw.json"
+
+    def replay():
+        src.write_text(json.dumps(report), encoding="utf-8")
+        return skill_eval.run_calibration(tmp_path, from_result=src)
+
+    assert replay()["kept_cases"] == ["a"]
+    report["suite"]["plugins"] = [{"name": "example"}]
+    assert replay()["kept_cases"] == []
+    report["suite"]["ablation"] = "with-without"
+    assert replay()["kept_cases"] == []
+    report["cases"][0]["arms"]["without"] = []
+    assert replay()["kept_cases"] == []
+    del report["suite"]
+    assert replay()["kept_cases"] == []
+    del report["cases"][0]["arms"]["without"]
+    assert replay()["kept_cases"] == []
+
+
+@pytest.mark.parametrize("fault", ["cost", "name", "short", "skipped", "bad-bool", "duplicate", "exit", "partial"])
+def test_live_calibration_rejects_incomplete_results(tmp_path, fault):
+    runs = [_trial(True), _trial(False), _trial(True)]
+    report = {"partial": False, "cases": [{"name": "a", "arms": {"with": runs}}]}
+    code = 1
+    if fault == "cost":
+        report.update(partial=True, partialReason="cost_ceiling")
+        code = 2
+    elif fault == "name":
+        report["cases"][0]["name"] = "wrong"
+    elif fault == "short":
+        runs.pop()
+    elif fault == "skipped":
+        runs[1]["skippedPaidGraders"] = True
+    elif fault == "bad-bool":
+        runs[1]["passed"] = 0
+    elif fault == "duplicate":
+        report["cases"] *= 2
+    elif fault == "exit":
+        code = 2
+    elif fault == "partial":
+        report["partial"] = True
+    suite = _suite(tmp_path, "a")
+    for trial in runs:
+        trial["graders"].append({"name": "skill-fired", "passed": True})
+    result = skill_eval.run_calibration(suite, runner=_runner(report, code), quota_snapshot={"remaining_pct": 90})
+    assert not result["ok"] and not result["ready_for_ablation"] and not result["kept_cases"]
+    assert result["issues"] and result["exit_code"] == code
+
+
+def test_bare_calibration_binds_case_content(tmp_path):
+    suite = _suite(tmp_path, "folder")
+    prompt = suite / "evals/folder/prompt.md"
+    prompt.write_text("---\nname: example\n---\noriginal", encoding="utf-8")
+    trials = [_trial(True), _trial(False), _trial(True)]
+    for trial in trials:
+        trial["graders"].append({"name": "skill-fired", "passed": True})
+    report = {"partial": False, "cases": [{"name": "example", "arms": {"with": trials, "without": []}}]}
+    quota = {"remaining_pct": 90}
+    result = skill_eval.run_calibration(suite, runner=_runner(report, 1), quota_snapshot=quota)
+    assert result["ok"] and result["kept_cases"] == ["example"]
+    assert result["expected_runs"]["example"] == {"with": 3}
+    cal = tmp_path / "cal.json"
+    cal.write_text(json.dumps(result), encoding="utf-8")
+    assert skill_eval.run_ablation(suite, calibration_path=cal, dry_run=True, quota_snapshot=quota)["ok"]
+    prompt.write_text("---\nname: example\n---\nchanged", encoding="utf-8")
+    blocked = skill_eval.run_ablation(suite, calibration_path=cal, dry_run=True, quota_snapshot=quota)
+    assert blocked["blocked_by"] == "changed_cases"
+    _suite(tmp_path, "example")
+    assert skill_eval.run_calibration(suite, dry_run=True)["blocked_by"] == "invalid_plan"
+
+
+def test_no_trigger_no_recommendation(tmp_path):
+    suite = _suite(tmp_path, "a")
+    grader = suite / "evals/a/graders/skill-fired.md"
+    grader.write_text("---\ntype: llm\narm: with-only\n---\nCheck formatting", encoding="utf-8")
+    case = _case()
+    case["graders"][1] = {"name": "skill-fired", "type": "llm", "arm": "with-only"}
+    report = {"partial": False, "cases": [case]}
+    result = _ablate(suite, report)
+    assert result["comparable"] and result["positive_lift"]
+    assert result["l1_trigger"]["skill_fired_rate"] is None
+    assert result["verdict"] == "trigger_unconfirmed"
+    case["runsPerCase"] = 1
+    assert skill_eval.summarize_ablation_result(report)["verdict"] == "insufficient_evidence"
+
+
+def test_calibration_cli_failed_replay_replaces_stale_success(tmp_path):
+    src, out = tmp_path / "source.json", tmp_path / "cal.json"
+    out.write_text('{"ok":true, "kept_cases":["a"]}', encoding="utf-8")
+    args = ["calibrate", str(tmp_path), "--from-result", str(src), "--out", str(out), "--json"]
+    for data in ("{", "[]", '{"partial":true,"cases":[]}'):
+        src.write_text(data, encoding="utf-8")
+        assert skill_eval.main(args) == 2
+        result = json.loads(out.read_text(encoding="utf-8"))
+        assert not result["ok"] and not result.get("kept_cases")
+        assert result["result_received"] is data.startswith('{"partial"')
+
+
+def test_ablation_unreadable_result(tmp_path):
+    from subprocess import CompletedProcess
+
+    def broken(cmd, **kwargs):
+        Path(cmd[cmd.index("--json") + 1]).write_text("invalid", encoding="utf-8")
+        return CompletedProcess(cmd, 2)
+
+    result = skill_eval.run_ablation(_suite(tmp_path, "a"), allow_uncalibrated=True,
+                                      quota_snapshot={"remaining_pct": 90}, runner=broken)
+    assert result["exit_code"] == 2 and not result["result_received"]
+    assert not result["comparable"] and result["positive_lift"] is None
+
+
+@pytest.mark.parametrize("fault", [
+    "missing-delta", "bad-delta", "invalid-score", "invalid-aggregate", "wrong-delta",
+    "wrong-baseline", "wrong-mean", "missing-score", "valid",
+])
+def test_versioned_cli_evidence(tmp_path, fault):
+    # 用既有 CLI 原檔驗證可比較旗標，報告的 delta 是分數差，不能直接當成通過率差。
+    path = ROOT / "data/evals/2026-12-09-text-rule-debt-audit/results/v2/E2-ablation.raw.json"
+    report = json.loads(path.read_text(encoding="utf-8"))
+    case = report["cases"][0]
+    if fault == "missing-delta":
+        del case["aggregates"]["delta"]
+    elif fault == "bad-delta":
+        case["aggregates"]["delta"] = "0.3"
+    elif fault == "invalid-score":
+        case["arms"]["with"][0]["score"] = True
+    elif fault == "invalid-aggregate":
+        report["aggregates"]["casesPassed"] = 0
+    elif fault == "wrong-delta":
+        case["aggregates"]["delta"] = -0.5
+    elif fault == "wrong-baseline":
+        case["aggregates"]["passRateWithout"] = 0
+    elif fault == "wrong-mean":
+        report["aggregates"]["meanDelta"] = False
+    elif fault == "missing-score":
+        del case["arms"]["without"][0]["score"]
+    src = tmp_path / "input.json"
+    src.write_text(json.dumps(report), encoding="utf-8")
+    result = skill_eval.run_calibration(tmp_path, from_result=src)
+    assert result["ok"] is (fault == "valid")
+    assert result["kept_cases"] == ([case["name"]] if fault == "valid" else [])
+
+
+@pytest.mark.parametrize("indicator", [None, {"withOnly": True}, {"withOnly": True, "scored": False}])
+def test_bare_non_scoring_indicator(tmp_path, indicator):
+    root = _suite(tmp_path, "a")
+    trials = [_trial(True), _trial(False), _trial(True)]
+    if indicator is not None:
+        for trial in trials:
+            trial["graders"].append({"name": "skill-fired", "passed": False, **indicator})
+    report = {"partial": False, "cases": [{"name": "a", "arms": {"with": trials}}]}
+    cal = skill_eval.run_calibration(root, runner=_runner(report, 1), quota_snapshot={"remaining_pct": 90})
+    assert cal["ok"] and cal["kept_cases"] == ["a"]
+
+
+@pytest.mark.parametrize("bad", [{"aborted": {"reason": "cost_ceiling"}}, {"aborted": True},
+                                 {"error": "  "}, {"error": False}])
+def test_legacy_abort_cannot_mask_easy_case_or_use_override(bad):
+    failed = {"passed": False, **bad}
+    for runs in ([{"passed": True}, {"passed": True}, failed], [failed] * 3):
+        cal = skill_eval.evaluate_calibration_report(
+            {"cases": [{"name": "pc-example", "arms": {"without": runs}}]}, allow_papercut_zero=True,
+        )
+        assert not cal["ok"] and not cal["kept_cases"]
+
+
+def test_bare_drops_only_case_with_environment_failure(tmp_path):
+    root = _suite(tmp_path, "good", "denied")
+    denied = _trial(False)
+    denied["graders"][0]["evidence"] = "permission denied"
+    good = [_trial(True), _trial(False), _trial(True)]
+    for trial in [*good, denied]:
+        trial["graders"].append({"name": "skill-fired", "passed": True})
+    report = {"partial": False, "cases": [{"name": "good", "arms": {"with": good}},
+                                         {"name": "denied", "arms": {"with": [denied] * 3}}]}
+    cal = skill_eval.run_calibration(root, runner=_runner(report, 1), quota_snapshot={"remaining_pct": 90})
+    assert cal["ok"] and cal["kept_cases"] == ["good"]
+    assert cal["dropped"][0]["decision"] == "drop_env_error"
+
+
+def test_offline_declared_runs_and_explicit_override(tmp_path):
+    src = tmp_path / "input.json"
+    case = {"name": "a", "runsPerCase": 5, "graders": [{"name": "answer", "type": "llm"}],
+            "arms": {"with": [_trial(True), _trial(False), _trial(True)]}}
+    report = {"partial": False, "suite": {"ablation": "none", "plugins": []}, "cases": [case]}
+    src.write_text(json.dumps(report), encoding="utf-8")
+    assert not skill_eval.run_calibration(tmp_path, from_result=src)["ok"]
+    assert skill_eval.run_calibration(tmp_path, from_result=src, runs=3)["kept_cases"] == ["a"]
+    case["runsPerCase"] = True
+    src.write_text(json.dumps(report), encoding="utf-8")
+    assert not skill_eval.run_calibration(tmp_path, from_result=src, runs=3)["ok"]
