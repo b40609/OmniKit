@@ -95,6 +95,34 @@ def test_ambitious_is_deeper_not_bigger_with_four_dimensions_and_audit_mode():
     assert "fs_guard.py run --watch" in audit_md and "| 編號 | 級別 | 維度 |" in audit_md
 
 
+def test_ambitious_recommends_without_a_private_lookup_or_a_forced_menu():
+    _, raw = _skill("ambitious")
+    default, optional = raw.split("## 按需使用", 1)
+    assert "先說最推薦的做法" in default
+    assert "只有使用者明確要求" in optional and "prep.py context" in optional
+    audit = (SKILLS / "ambitious/references/audit.md").read_text(encoding="utf-8")
+    for entry in (default, audit, _skill("ok")[1], _skill("omnikit")[1]):
+        for stale in ("prep.py", "omnikeep.db", "等你選", "回編號；選了才", "列三條路", "五步破局", "Move 37"):
+            assert stale not in entry, stale
+    assert "沿用最近的需求" in _skill("ok")[1]
+    prep = (SKILLS / "ambitious/scripts/prep.py").read_text(encoding="utf-8")
+    assert "Step 0" not in prep
+
+
+def test_skill_defaults_preserve_the_requested_scope():
+    _, setup = _skill("omnikit-setup")
+    scan_commands = [line.split() for line in setup.splitlines()
+                     if line.startswith("uv run scripts/setup.py autoscan scan")]
+    assert scan_commands and all("--no-history" in cmd for cmd in scan_commands)
+    _, verify = _skill("omnikit-verify")
+    assert "不改程式或測試" in verify and "發現異常時，修好" not in verify
+    assert "只貼 GitHub 連結" in _skill("omnikit-eval")[0]["description"]
+    assert "不開帳本、不附搜尋紀錄" in _skill("omnikit-research")[1]
+    assert "不跑全機清點" in _skill("omnikit-capabilities")[1]
+    _, watch = _skill("omnikit-watch")
+    assert "不掃收藏、不等選號、不推進水位線" in watch.split("### 2. Stage 1")[0]
+
+
 def test_no_stale_deeper_translation_in_user_facing_files():
     paths = [*SKILLS.rglob("*.md"), ROOT / "README.md", *(ROOT / "docs").glob("*.md"), ROOT / "AGENTS.md"]
     hits = [str(p.relative_to(ROOT)) for p in paths if "加深不加廣" in p.read_text(encoding="utf-8", errors="replace")]
@@ -314,6 +342,7 @@ def test_cockpit_shortcuts_point_to_omnikit_menu_and_ambitious():
     assert cmds[:3] == [f"{boot['ok_prefix']} 面板", f"{boot['ok_prefix']} 驗收", f"{lead}ambitious"]
     assert f"{lead}omnikit" in shortcuts[0]["desc"]
     assert "audit" in shortcuts[2]["desc"]
+    assert "推薦解法" in shortcuts[2]["desc"]
 
 
 def test_readme_art_menu_preview_matches_real_menu():

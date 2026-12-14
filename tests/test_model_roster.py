@@ -7,6 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine" / "scripts"))
@@ -15,6 +16,7 @@ import accounts
 import dispatch
 import homes
 import model_roster as roster
+import pool_setup
 import routing_compiler
 
 DATA = ROOT / "data"
@@ -190,7 +192,7 @@ def test_fast_deadline_is_per_instance_and_exclusive():
     assert dispatch.codex_service_tier(mine, IID, datetime.fromisoformat(deadline)) == "default"
     assert dispatch.codex_service_tier(mine, IID, datetime.fromisoformat("2027-01-01T00:00:00Z")) == "default"
     assert dispatch.codex_service_tier(mine, "other", before) == "default"
-    for raw in ["2026-12-31T00:00:00", "invalid", None]:
+    for raw in ["2026-12-31T00:00:00", "invalid", datetime(2026, 12, 31), False]:
         account["codex_priority_until"] = raw
         assert dispatch.codex_service_tier(mine, IID, before) == "default"
         assert any("codex_priority_until" in e for e in dispatch.check(POL, mine, t3={}))
@@ -240,3 +242,48 @@ def test_external_controller_never_becomes_a_provider_or_model():
     assert "quota_delta" in ctrl["metrics"] and "independent_review" in ctrl["delegate"]
     assert not {"omi", "muse"} & (POL["model_classes"].keys() | POL["probe_classes"].keys())
     assert "model" not in ctrl and "tiers" not in ctrl
+
+
+def test_t3_live_probe_override_reaches_roster(tmp_path):
+    env = homes.isolated_environ(tmp_path)
+    home = Path(env["HOME"])
+    overrides = home / "dispatch" / "overrides.yaml"
+    overrides.parent.mkdir()
+    overrides.write_text(yaml.safe_dump({"instance_overrides": {
+        IID: {**profile()["instances"][IID], "tos_ack": "example"},
+    }}), encoding="utf-8")
+    mine = dispatch.effective_personal(state=home, home=home, environ=env, data=DATA, pol=POL,
+                                       t3={IID: {"driver": "codex", "enabled": True}})
+    rows = roster.providers(catalog())
+    observed = roster.compare(POL, mine, rows, PRIORS, {})["instances"][IID]
+    assert observed["probe_classes"] == [CLS]
+    assert observed["classes"] == ["codex-sol"]
+    assert MID not in observed["advertised_only"]
+    assert roster.probe_target(POL, mine, rows, {}, IID, CLS)["model"] == MID
+    rows[IID]["models"][0]["options"][0]["values"].remove("high")
+    assert CLS in roster.compare(POL, mine, rows, PRIORS, {})["instances"][IID]["unsupported_options"]
+    with pytest.raises(ValueError, match="high"):
+        roster.probe_target(POL, mine, rows, {}, IID, CLS)
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ("2026-12-31T00:00:00+08:00", "priority"),
+    ("null", "default"),
+])
+def test_yaml_priority_deadline(raw, expected):
+    mine = profile()
+    account = mine["instances"][IID]
+    account.update(yaml.safe_load(f"codex_priority_until: {raw}"))
+    before = datetime.fromisoformat("2026-12-30T15:59:59+00:00")
+    assert dispatch.codex_service_tier(mine, IID, before) == expected
+    assert dispatch.codex_service_tier(mine, IID, datetime.fromisoformat("2026-12-30T16:00:00Z")) == "default"
+    assert not any("codex_priority_until" in e for e in dispatch.check(POL, mine, t3={}))
+
+
+def test_codex_defaults_prefer_astra63_and_keep_astra_fallback(tmp_path):
+    env = homes.isolated_environ(tmp_path)
+    live = accounts.infer_t3_instance_classes(IID, "codex", POL, home=env["HOME"], environ=env)
+    setup = pool_setup.infer_classes_for_instance("codex", [], POL)
+    assert live == setup
+    assert live.index("codex-astra63") < live.index("codex-astra")
+    assert pool_setup.infer_classes_for_instance("codex", ["gpt-6.2-astra"], POL) == ["codex-astra"]

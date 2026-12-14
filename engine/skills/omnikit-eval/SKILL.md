@@ -1,11 +1,13 @@
 ---
 name: omnikit-eval
-description: 評估模型異動或內外部工具（skill、MCP、plugin、CLI）。採 Uber×Anthropic 漏斗（L0 靜態、裸模型 40%–90% 校準閘、papercut、官方消融與 10% 停損）。貼 GitHub 連結、說「幫我評估」「這個值得用嗎」「測 skill 消融」「每週彙整」時使用，日常寫碼不觸發。
+description: 使用者要求評估工具或模型異動、判斷是否採用、測 skill 消融或產生每週彙整時使用。只貼 GitHub 連結、摘要或翻譯文件不觸發。Evaluates skills, MCP servers, plugins, CLIs and model changes.
 ---
 
 # OmniKit 工具與模型評估
 
 模型或帳號異動、外部主控 Omi 評估走 `omnikit-dispatch` 的 `roster` 流程。支配方案自動套用並存證，僅重大或不可逆的真取捨才問。
+
+只貼連結、翻譯文件、摘要專案或查單一事實時不啟動評測，不寫入名冊。以下流程僅適用於工具評估。
 
 名冊在 OmniKit repo 的 `data/`：`modules/<層>/<id>.yaml` 是模組，一個檔裡有幾個槽位與情境範本（層分基礎 `foundation`、能力 `capability`、領域 `domain`）；`tools/*.yaml` 一個工具一張卡。使用者自己的真實情境在 profile 資料夾的 `scenarios.yaml`：訪談產生的在 repo 外（`~/.omnikit/profiles/<名稱>/`），維護者的在 `data/profiles/<名稱>/`。下面的指令路徑都相對於這個 skill 的資料夾；腳本輸出的 `omnikit_root` 就是 repo 根目錄。`uv` 不在 PATH 時，用 `%LOCALAPPDATA%\Programs\uv\uv.exe`。
 

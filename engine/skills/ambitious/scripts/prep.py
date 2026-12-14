@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""/ambitious Step 0 確定性前置查證引擎（本機原件盤點 ＋ OmniKeep 活卡與內化即焚帳本雙源檢索 ＋ 狀態庫報告/決策/規格檢索）。
+"""/ambitious 選用的收藏與專案資料查詢工具（本機原件盤點 ＋ OmniKeep 活卡與內化即焚帳本雙源檢索 ＋ 狀態庫報告/決策/規格檢索）。
 
 設計原則：
 1. 嚴格唯讀：對 omnikeep.db 一律採用 SQLite URI `?mode=ro` 與 `PRAGMA query_only = ON`，絕不寫入或建鎖。
@@ -624,7 +624,7 @@ def render_text(report: dict[str, Any]) -> str:
     loc = report["local"]
     okp = report["omnikeep"]
     lines = [
-        f"# /ambitious Step 0 前置查證摘要（專案：{loc['project']}）",
+        f"# /ambitious 收藏與專案資料查詢摘要（專案：{loc['project']}）",
         f"- 專案路徑：{loc['project_path']}",
         f"- 專案規則：{'AGENTS.md 已就緒' if loc['agents_md'] else '無 AGENTS.md'}"
         + ("（CLAUDE.md -> @AGENTS.md 已橋接）" if loc["claude_md_bridge"] else ""),
@@ -633,7 +633,7 @@ def render_text(report: dict[str, Any]) -> str:
     if loc["primary_source_candidates"]:
         lines.append("- 待直讀本機一手原件候選：" + "、".join(f"`{p}`" for p in loc["primary_source_candidates"]))
     if loc.get("internalized_docs"):
-        lines.append("\n## 狀態庫已內化規格／決策／報告（Step 0 優先直讀）")
+        lines.append("\n## 狀態庫已內化規格／決策／報告")
         for doc in loc["internalized_docs"]:
             lines.append(f"- `[{doc['kind']}]` {doc['title']} — `{doc['path']}`")
     if loc["not_doing_redlines"]:
@@ -836,7 +836,7 @@ def selftest() -> int:
 def main(argv: list[str] | None = None) -> int:
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
-    ap = argparse.ArgumentParser(description="/ambitious Step 0 前置查證引擎")
+    ap = argparse.ArgumentParser(description="/ambitious 選用查詢工具，僅在使用者要求查收藏時使用")
     ap.add_argument("--selftest", action="store_true")
     sub = ap.add_subparsers(dest="cmd")
 

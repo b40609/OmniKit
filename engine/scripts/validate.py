@@ -321,6 +321,382 @@ def check_patches(data: Path) -> list[str]:
     return errors
 
 
+ENFORCER_KINDS = ("hook", "script", "test", "none")
+_MD_RULE_HEADING_RE = re.compile(r"^\s*#{1,6}\s")
+
+
+def _rule_clauses(md_path: Path) -> list[tuple[int, str]]:
+    """常駐規則檔的條款單位：每個非空、非標題行（條列與段落）各算一條，回傳（行號, 文字）。"""
+    out: list[tuple[int, str]] = []
+    for lineno, line in enumerate(md_path.read_text(encoding="utf-8-sig").splitlines(), 1):
+        if line.strip() and not _MD_RULE_HEADING_RE.match(line):
+            out.append((lineno, line))
+    return out
+
+
+def _symbol_defined(py_text: str, symbol: str) -> bool:
+    """以 AST 靜態確認 Python 原始碼有定義該頂層函式、類別（含類別方法）或頂層常數（不被字串／註解誤導、不執行模組）。"""
+    try:
+        tree = ast.parse(py_text)
+    except SyntaxError:
+        return False
+    cls_name, _, meth_name = symbol.partition(".")
+    for node in tree.body:
+        if not meth_name:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.name == symbol:
+                return True
+            if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == symbol for t in node.targets
+            ):
+                return True
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == symbol:
+                return True
+            if isinstance(node, ast.ClassDef) and any(
+                isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name == symbol
+                for sub in node.body
+            ):
+                return True
+        elif (
+            isinstance(node, ast.ClassDef)
+            and node.name == cls_name
+            and any(isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)) and sub.name == meth_name for sub in node.body)
+        ):
+            return True
+    return False
+
+
+_HOOK_CMD_SCRIPT_RE = re.compile(r'"([^"]+?\.py)"|\'([^\']+?\.py)\'|([^\s"\']+?\.py)(?=\s|$)')
+
+
+def _eval_hook_expr(node: ast.AST | None, env: dict[str, str]) -> str | None:
+    """靜態求值 hook 註冊表內的路徑／檔名運算式（字串常數、變數參照、Path `/` 串接、hook_command 包裝）。"""
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.Name):
+        return env.get(node.id)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        right = _eval_hook_expr(node.right, env)
+        if not right:
+            return None
+        left = _eval_hook_expr(node.left, env)
+        if not left:
+            return right
+        left_part = left.rstrip("/\\")
+        right_part = right.lstrip("/\\")
+        return f"{left_part}/{right_part}"
+    if isinstance(node, ast.Call):
+        fn_name = node.func.id if isinstance(node.func, ast.Name) else (
+            node.func.attr if isinstance(node.func, ast.Attribute) else ""
+        )
+        if fn_name in ("agy_hook_command", "hook_command", "cmd_uv_command", "uv_command") and node.args:
+            return _eval_hook_expr(node.args[-1] if fn_name.endswith("uv_command") else node.args[0], env)
+    return None
+
+
+def _collect_assign_env(stmts: list[ast.stmt], base_env: dict[str, str]) -> dict[str, str]:
+    """順序收集區塊內 `NAME = <靜態字串／路徑>` 綁定。"""
+    env = dict(base_env)
+    for stmt in stmts:
+        if isinstance(stmt, ast.Assign):
+            val = _eval_hook_expr(stmt.value, env)
+            if val:
+                for tgt in stmt.targets:
+                    if isinstance(tgt, ast.Name):
+                        env[tgt.id] = val
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            val = _eval_hook_expr(stmt.value, env)
+            if val:
+                env[stmt.target.id] = val
+    return env
+
+
+def _resolve_hook_ref(ref: str, reg_file: Path, repo_root: Path) -> set[Path]:
+    """將註冊表解出的腳本參考或 command 字串正規化為 repo 內的實際檔案絕對路徑集合。"""
+    s = ref.strip()
+    if not s:
+        return set()
+    root_resolved = repo_root.resolve()
+    out: set[Path] = set()
+    if s.endswith(".py") and not any(ch in s for ch in (' ', '\t', '"', "'")):
+        cand = (repo_root / s).resolve() if ("/" in s or "\\" in s) else (reg_file.parent / s).resolve()
+        if cand.is_relative_to(root_resolved):
+            out.add(cand)
+        return out
+    for m in _HOOK_CMD_SCRIPT_RE.finditer(s):
+        tok = next((g for g in m.groups() if g), "")
+        if not tok:
+            continue
+        p = Path(tok)
+        if p.is_absolute():
+            cand = p.resolve()
+        elif "/" in tok or "\\" in tok:
+            cand = (repo_root / tok).resolve()
+        elif (reg_file.parent / tok).is_file():
+            cand = (reg_file.parent / tok).resolve()
+        else:
+            cand = (repo_root / "engine" / "scripts" / tok).resolve()
+        if cand.is_relative_to(root_resolved):
+            out.add(cand)
+    return out
+
+
+def _dict_command_refs(tree_node: ast.AST, env: dict[str, str]) -> list[str]:
+    """掃描 AST 內 `{"type": "command", "command": <expr>}` 結構並求值 command。"""
+    refs: list[str] = []
+    for sub in ast.walk(tree_node):
+        if not isinstance(sub, ast.Dict):
+            continue
+        kv: dict[str, ast.AST] = {}
+        for k, v in zip(sub.keys, sub.values):
+            if isinstance(k, ast.Constant) and isinstance(k.value, str) and v is not None:
+                kv[k.value] = v
+        if "type" in kv and "command" in kv and _eval_hook_expr(kv["type"], env) == "command":
+            cmd_val = _eval_hook_expr(kv["command"], env)
+            if cmd_val:
+                refs.append(cmd_val)
+    return refs
+
+
+def _registered_hook_targets(reg_file: Path, repo_root: Path) -> set[Path]:
+    """從單一 hook 註冊來源（.json 或 .py）提取實際掛載的 hook 檔案路徑（註解與未掛載常數不算）。"""
+    try:
+        raw = reg_file.read_text(encoding="utf-8-sig")
+    except OSError:
+        return set()
+    targets: set[Path] = set()
+    if reg_file.suffix.lower() == ".json":
+        try:
+            jdoc = json.loads(raw)
+        except ValueError:
+            return set()
+        stack: list = [jdoc]
+        while stack:
+            cur = stack.pop()
+            if isinstance(cur, dict):
+                if cur.get("type") == "command" and isinstance(cur.get("command"), str):
+                    targets |= _resolve_hook_ref(cur["command"], reg_file, repo_root)
+                stack.extend(cur.values())
+            elif isinstance(cur, list):
+                stack.extend(cur)
+        return targets
+
+    if reg_file.suffix.lower() != ".py":
+        return set()
+    try:
+        tree = ast.parse(raw, filename=str(reg_file))
+    except SyntaxError:
+        return set()
+
+    imported_env: dict[str, str] = {}
+    for stmt in tree.body:
+        if isinstance(stmt, ast.ImportFrom) and stmt.module and not stmt.module.startswith("."):
+            sib = reg_file.parent / f"{stmt.module.split('.')[0]}.py"
+            if sib.is_file():
+                try:
+                    sib_tree = ast.parse(sib.read_text(encoding="utf-8-sig"), filename=str(sib))
+                    sib_consts = _collect_assign_env(sib_tree.body, {})
+                except (OSError, SyntaxError):
+                    sib_consts = {}
+                for alias in stmt.names:
+                    if alias.name in sib_consts:
+                        imported_env[alias.asname or alias.name] = sib_consts[alias.name]
+
+    top_env = _collect_assign_env(tree.body, imported_env)
+    refs: list[str] = []
+    for stmt in tree.body:
+        val_node: ast.AST | None = None
+        names: list[str] = []
+        if isinstance(stmt, ast.Assign):
+            val_node = stmt.value
+            names = [t.id for t in stmt.targets if isinstance(t, ast.Name)]
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            val_node = stmt.value
+            names = [stmt.target.id]
+        if "HOOKS" in names and isinstance(val_node, (ast.Tuple, ast.List)):
+            for elt in val_node.elts:
+                if isinstance(elt, (ast.Tuple, ast.List)) and len(elt.elts) >= 2:
+                    ev = _eval_hook_expr(elt.elts[0], top_env)
+                    sc = _eval_hook_expr(elt.elts[1], top_env)
+                    if ev and sc:
+                        refs.append(sc)
+        if "EVENTS" in names and isinstance(val_node, ast.Dict):
+            for k, v in zip(val_node.keys, val_node.values):
+                ev = _eval_hook_expr(v, top_env)
+                sc = _eval_hook_expr(k, top_env)
+                if ev and sc:
+                    refs.append(sc)
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            fn_env = _collect_assign_env(stmt.body, top_env)
+            refs.extend(_dict_command_refs(stmt, fn_env))
+
+    for ref in refs:
+        targets |= _resolve_hook_ref(ref, reg_file, repo_root)
+    return targets
+
+
+def check_enforcement(data: Path) -> tuple[list[str], dict]:
+    """共用常駐規則對執行者表（data/rules/enforcement.yaml，pstack P1／C2）確定性檢查：
+    1. scope 涵蓋 profiles.SHARED_RULES；2. 每條規則恰被一列命中、每列 match 恰命中一條；
+    3. hook／script／test 檔案（與 ::符號）真實存在，hook 必須出現在 hook_registries 的註冊來源；
+    4. coverage none 只配單一 kind none 並寫 reason，full／partial 至少一個 hook 或 script；
+    5. patch_id 存在於 patches.yaml，且該補丁 has_hook 列在 enforced_by。"""
+    path = data / "rules" / "enforcement.yaml"
+    is_canonical_repo = data.resolve() == (ROOT / "data").resolve()
+    if not path.is_file():
+        if is_canonical_repo:
+            return [f"{show(path)}: 找不到共用常駐規則對執行者表（pstack C2）"], {}
+        return [], {}
+    try:
+        doc = load_yaml(path)
+    except (OSError, yaml.YAMLError) as e:
+        return [f"{show(path)}: YAML 語法錯誤：{e}"], {}
+    if not isinstance(doc, dict):
+        return [f"{show(path)}: 頂層必須是 YAML 對應表"], {}
+    errors = schema_errors(validator("enforcement.schema.json"), doc, path)
+    if errors:
+        return errors, {}
+
+    repo_root = data.parent
+    scope = [str(x) for x in doc["scope"]]
+    for shared in profiles.SHARED_RULES:
+        rel = f"data/rules/{shared}"
+        if rel not in scope:
+            errors.append(f"{show(path)}: scope 缺少共用常駐規則檔「{rel}」（profiles.SHARED_RULES）")
+
+    registered_hook_targets: set[Path] = set()
+    for reg in doc["hook_registries"]:
+        reg_file = repo_root / str(reg)
+        if not reg_file.is_file():
+            errors.append(f"{show(path)}: hook_registries 指向不存在的檔案「{reg}」")
+            continue
+        registered_hook_targets |= _registered_hook_targets(reg_file, repo_root)
+
+    patches_by_id: dict[str, dict] = {}
+    patches_path = data / "rules" / "patches.yaml"
+    if patches_path.is_file():
+        try:
+            pdoc = load_yaml(patches_path)
+        except (OSError, yaml.YAMLError):
+            pdoc = {}
+        for item in (pdoc or {}).get("patches") or []:
+            if isinstance(item, dict) and isinstance(item.get("id"), str):
+                patches_by_id[item["id"]] = item
+
+    clauses_by_file: dict[str, list[tuple[int, str]]] = {}
+    for rel in scope:
+        md = repo_root / rel
+        if not md.is_file():
+            errors.append(f"{show(path)}: scope 指向不存在的規則檔「{rel}」")
+            continue
+        clauses_by_file[rel] = _rule_clauses(md)
+
+    hits: dict[tuple[str, int], list[str]] = {}
+    seen_ids: set[str] = set()
+    seen_patch_ids: set[str] = set()
+    kind_counts = Counter()
+    coverage_counts = Counter()
+    for row in doc["clauses"]:
+        cid, rel, match, coverage = row["id"], row["file"], row["match"], row["coverage"]
+        if cid in seen_ids:
+            errors.append(f"{show(path)}: 條款 id 重複：{cid}")
+        seen_ids.add(cid)
+        coverage_counts[coverage] += 1
+        if rel not in scope:
+            errors.append(f"{show(path)}: {cid}: file「{rel}」不在 scope 內")
+        else:
+            matched = [ln for ln, text in clauses_by_file.get(rel, []) if match in text]
+            if not matched:
+                errors.append(f"{show(path)}: {cid}: match「{match}」在 {rel} 找不到對應條款（規則改寫後請同步本表）")
+            elif len(matched) > 1:
+                errors.append(f"{show(path)}: {cid}: match「{match}」在 {rel} 命中多條（第 {matched} 行），請改成唯一片語")
+            else:
+                hits.setdefault((rel, matched[0]), []).append(cid)
+
+        enforcers = row["enforced_by"]
+        kinds = [e["kind"] for e in enforcers]
+        kind_counts.update(kinds)
+        if coverage == "none":
+            if kinds != ["none"]:
+                errors.append(f"{show(path)}: {cid}: coverage none 只能配單一 kind: none")
+            if not str(row.get("reason") or "").strip():
+                errors.append(f"{show(path)}: {cid}: coverage none 必須寫 reason（為什麼只能靠文字）")
+        else:
+            if "none" in kinds:
+                errors.append(f"{show(path)}: {cid}: coverage {coverage} 不可再列 kind: none")
+            if not any(k in ("hook", "script") for k in kinds):
+                errors.append(f"{show(path)}: {cid}: coverage {coverage} 至少要有一個 hook 或 script 執行者（test 只能佐證）")
+
+        declared_hooks: set[str] = set()
+        for ent in enforcers:
+            kind, raw = ent["kind"], str(ent.get("path") or "").strip()
+            if kind == "none":
+                if raw:
+                    errors.append(f"{show(path)}: {cid}: kind none 不可帶 path")
+                continue
+            if not raw:
+                errors.append(f"{show(path)}: {cid}: kind {kind} 必須帶 path")
+                continue
+            rel_file, _, symbol = raw.partition("::")
+            if kind == "hook":
+                declared_hooks.add(rel_file)
+            target = (repo_root / rel_file).resolve()
+            if not target.is_relative_to(repo_root.resolve()):
+                errors.append(f"{show(path)}: {cid}: {kind} 路徑「{rel_file}」穿出專案根目錄")
+                continue
+            if not target.is_file():
+                errors.append(f"{show(path)}: {cid}: {kind} 指向不存在的檔案「{rel_file}」")
+                continue
+            if kind == "test" and not (rel_file.startswith("tests/") and Path(rel_file).name.startswith("test_")):
+                errors.append(f"{show(path)}: {cid}: test 執行者必須是 tests/test_*.py（現為「{rel_file}」）")
+            if symbol and (
+                target.suffix != ".py" or not _symbol_defined(target.read_text(encoding="utf-8-sig"), symbol)
+            ):
+                errors.append(f"{show(path)}: {cid}: {rel_file} 找不到符號「{symbol}」")
+            if kind == "hook" and target not in registered_hook_targets:
+                errors.append(f"{show(path)}: {cid}: hook「{rel_file}」未出現在任何 hook_registries 註冊來源（沒註冊就不是 hook）")
+
+        pid = row.get("patch_id")
+        if pid is not None:
+            seen_patch_ids.add(pid)
+            patch = patches_by_id.get(pid)
+            if patch is None:
+                errors.append(f"{show(path)}: {cid}: patch_id「{pid}」不在 data/rules/patches.yaml")
+            else:
+                pfile = str(patch.get("file") or "").strip()
+                if pfile != rel:
+                    errors.append(
+                        f"{show(path)}: {cid}: 補丁「{pid}」屬於「{pfile}」，不可綁到「{rel}」的條款"
+                    )
+                hk = patch.get("has_hook")
+                if isinstance(hk, str) and hk.strip() and hk.strip() not in declared_hooks:
+                    errors.append(f"{show(path)}: {cid}: 補丁「{pid}」has_hook 為 {hk}，但 enforced_by 未以 kind: hook 列出")
+
+    for pid, patch in patches_by_id.items():
+        pfile = str(patch.get("file") or "").strip()
+        if pfile in scope and pid not in seen_patch_ids:
+            errors.append(f"{show(path)}: data/rules/patches.yaml 的共用常駐規則補丁「{pid}」（{pfile}）未在任何條款列登記 patch_id")
+
+    total_clauses = 0
+    for rel, clauses in clauses_by_file.items():
+        for lineno, text in clauses:
+            total_clauses += 1
+            owners = hits.get((rel, lineno), [])
+            if not owners:
+                errors.append(f"{show(path)}: {rel}:{lineno} 條款沒有對執行者列（新增規則要同步登記 enforced_by）：{text.strip()[:40]}")
+            elif len(owners) > 1:
+                errors.append(f"{show(path)}: {rel}:{lineno} 條款被多列重複登記：{'、'.join(owners)}")
+
+    stats = {
+        "clause_count": total_clauses,
+        "row_count": len(doc["clauses"]),
+        "coverage": dict(coverage_counts),
+        "kinds": dict(kind_counts),
+    }
+    return errors, stats
+
+
 def auto_skill_desc_bytes(skills_root: Path | None) -> tuple[int, int]:
     """統計未設 disable-model-invocation: true 的 SKILL.md 之 description 總 UTF-8 bytes 與個數。"""
     if skills_root is None or not skills_root.is_dir():
@@ -1130,16 +1506,32 @@ REQUIRED_PROMOTION_GATES = (
     "cross_family_no_mock_verify",
 )
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
-_FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
-_MD_HEADING_RE = re.compile(r"^\s*#{1,6}\s+(.+?)\s*$")
+# CommonMark 圍欄：最多 0..3 格空白縮排，開啟為 3 個以上同字元（` 或 ~），反引號圍欄的 info string 不可再含反引號；
+# 關閉圍欄須同字元、長度 >= 開啟長度，且後面只能接空白（CommonMark §4.5；WP-G 觀察 7）。
+_FENCE_LINE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
+_MD_HEADING_RE = re.compile(r"^ {0,3}#{1,6}\s+(.+?)\s*$")
+_INLINE_MD_MARKUP_RE = re.compile(r"[*_~`]+")
 _EXP_TAG_RE = re.compile(r"實驗中|\bexperimental\b", re.IGNORECASE)
 _DEFAULT_OFF_TAG_RE = re.compile(r"預設關(?:閉)?|\bdefault[- ]off\b", re.IGNORECASE)
+# 否定前綴緊貼在標記前（可隔空白或引號）即視為反義（如「非預設關閉」「不再是實驗中」「not default-off」），不給免責豁免（WP-G 觀察 2）。
+_NEGATION_PREFIX_RE = re.compile(
+    r"(?:非|不是|不再是|不再|不|並非|未|沒有|沒|無|毋須|"
+    r"\bnot|\bno\s+longer|\bisn't|\baren't|\bnever|\bnon)"
+    r"[\s\-「『\"'`（(]*$",
+    re.IGNORECASE,
+)
+# 實驗功能 entrypoint 的檔名自動納入 README 禁用詞時略過的通用檔名（避免 SKILL.md、server.py 這類通用名誤殺）（WP-G 觀察 1）。
+_GENERIC_ENTRYPOINT_STEMS = frozenset(
+    {"skill", "readme", "index", "__init__", "__main__", "main", "server", "app", "cli", "config", "utils", "run"}
+)
+_EXPERIMENTAL_STATUS = "實驗中"
 
 
-def _top_level_status_const(py_path: Path) -> str | None:
+def _top_level_status_const(py_path: Path, source: str | None = None) -> str | None:
     """靜態讀取 Python 檔頂層 STATUS = '...' 常數（不執行模組）。"""
     try:
-        tree = ast.parse(py_path.read_text(encoding="utf-8-sig"), filename=str(py_path))
+        raw = py_path.read_text(encoding="utf-8-sig") if source is None else source
+        tree = ast.parse(raw, filename=str(py_path))
     except (OSError, SyntaxError):
         return None
     for node in tree.body:
@@ -1173,6 +1565,57 @@ def _term_hits_line(term: str, line: str) -> bool:
     return t.lower() in line.lower()
 
 
+def _has_affirmative_tag(tag_re: re.Pattern, text: str) -> bool:
+    """text 內至少有一處 tag_re 命中且前面沒有緊貼否定前綴（「非預設關閉」「not **default-off**」都不算）。"""
+    plain = _INLINE_MD_MARKUP_RE.sub("", text)
+    for m in tag_re.finditer(plain):
+        if not _NEGATION_PREFIX_RE.search(plain[max(0, m.start() - 24):m.start()]):
+            return True
+    return False
+
+
+def _is_experimental_disclaimer(text: str) -> bool:
+    """同時肯定標註「實驗中」與「預設關閉」才算免責邊界說明；任一標記被否定即不豁免。"""
+    return _has_affirmative_tag(_EXP_TAG_RE, text) and _has_affirmative_tag(_DEFAULT_OFF_TAG_RE, text)
+
+
+def _entrypoint_terms(feat: dict) -> list[str]:
+    """實驗功能 entrypoint 的檔名（含副檔名）與主檔名，自動成為 README 禁用詞（如 autoscan_hook.py、autoscan_hook）。"""
+    out: list[str] = []
+    for ep in feat.get("entrypoints") or []:
+        if not isinstance(ep, str) or not ep.strip():
+            continue
+        name = Path(ep.strip()).name
+        stem = Path(name).stem
+        if len(stem) < 4 or stem.lower() in _GENERIC_ENTRYPOINT_STEMS:
+            continue
+        out.extend([name, stem])
+    return out
+
+
+def _readme_forbidden_terms(feat: dict) -> list[str]:
+    """單一功能的 README 禁用詞：功能 id、readme_forbidden_terms 與 entrypoint 檔名（去重保序）。"""
+    raw = [str(feat.get("id") or ""), *(str(x).strip() for x in (feat.get("readme_forbidden_terms") or []))]
+    raw += _entrypoint_terms(feat)
+    return [t for t in dict.fromkeys(raw) if t.strip()]
+
+
+def _fence_transition(line: str, fence: tuple[str, int] | None) -> tuple[bool, tuple[str, int] | None]:
+    """依 CommonMark 判斷此行是否為圍欄開／關行，回傳（是否為圍欄行, 新圍欄狀態）。"""
+    m = _FENCE_LINE_RE.match(line)
+    if not m:
+        return False, fence
+    marker, rest = m.group(1), m.group(2)
+    if fence is None:
+        if marker[0] == "`" and "`" in rest:
+            return False, None  # 反引號圍欄的 info string 不可含反引號：這行只是行內程式碼，不是圍欄
+        return True, (marker[0], len(marker))
+    ch, length = fence
+    if marker[0] == ch and len(marker) >= length and not rest.strip(" \t"):
+        return True, None
+    return False, fence
+
+
 def _check_readme_no_experimental(rm_file: Path, exp_features: list[dict]) -> list[str]:
     """核對 README.md 穩定功能段落未混入 experimental 功能宣稱。
     僅在章節標題或非標題單行同時明確標註「實驗中」與「預設關閉」時視為合理邊界說明，不誤殺；其餘穩定段落一律阻斷。"""
@@ -1182,31 +1625,25 @@ def _check_readme_no_experimental(rm_file: Path, exp_features: list[dict]) -> li
         return [f"{show(rm_file)}: 無法讀取 README：{e}"]
     cleaned = _HTML_COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), raw)
     errors: list[str] = []
-    in_fence = ""
+    fence: tuple[str, int] | None = None
     heading_allows_exp = False
+    feat_terms = [(str(feat["id"]), _readme_forbidden_terms(feat)) for feat in exp_features]
     for lineno, line in enumerate(cleaned.splitlines(), 1):
-        m_fence = _FENCE_OPEN_RE.match(line)
-        if m_fence:
-            marker = m_fence.group(1)
-            if not in_fence:
-                in_fence = marker[0] * len(marker)
-            elif line.lstrip().startswith(in_fence):
-                in_fence = ""
+        is_fence_line, fence = _fence_transition(line, fence)
+        if is_fence_line:
             continue
+        in_fence = fence is not None
         is_heading = False
         if not in_fence:
             m_head = _MD_HEADING_RE.match(line)
             if m_head:
                 is_heading = True
-                htxt = m_head.group(1)
-                heading_allows_exp = bool(_EXP_TAG_RE.search(htxt) and _DEFAULT_OFF_TAG_RE.search(htxt))
+                heading_allows_exp = _is_experimental_disclaimer(m_head.group(1))
         if heading_allows_exp:
             continue
-        if not is_heading and not in_fence and _EXP_TAG_RE.search(line) and _DEFAULT_OFF_TAG_RE.search(line):
+        if not is_heading and not in_fence and _is_experimental_disclaimer(line):
             continue
-        for feat in exp_features:
-            fid = str(feat["id"])
-            terms = list(dict.fromkeys([fid, *(str(x).strip() for x in (feat.get("readme_forbidden_terms") or []))]))
+        for fid, terms in feat_terms:
             for term in terms:
                 if _term_hits_line(term, line):
                     errors.append(
@@ -1225,7 +1662,7 @@ def _verify_experimental_runtime_default_off(path_label: str, repo_root: Path, e
     with tempfile.TemporaryDirectory(prefix="ok-q21-") as tmp:
         base = Path(tmp)
         empty_home = base / "home"
-        empty_state = base / "state"
+        empty_state = empty_home / ".omnikit"
         empty_proj = base / "proj"
         for d in (empty_home, empty_state, empty_proj):
             d.mkdir(parents=True, exist_ok=True)
@@ -1249,15 +1686,62 @@ def _verify_experimental_runtime_default_off(path_label: str, repo_root: Path, e
             import autoscan_hook
 
             iso_env = {
+                "PATH": "",
                 "USERPROFILE": str(empty_home),
                 "HOME": str(empty_home),
                 "OMNIKIT_STATE_DIR": str(empty_state),
                 "OMNIKIT_AUTOSCAN_HOME": str(empty_home),
             }
-            notice = autoscan_hook.hint({"cwd": str(empty_proj)}, env=iso_env, home=empty_home)
+            checker_calls: list[tuple] = []
+
+            def _spy_checker(*args):
+                checker_calls.append(args)
+                return "Q21 探針：基線存在時應走到比對", "probe"
+
+            # 探針 cwd 採不在暫存／scratch／worktrees 隔離根下的合成路徑，完全不替換行程共用的 mem_gate._temp_roots（執行緒安全）
+            probe_cwd = str(Path(empty_home.anchor or "/") / "omnikit-q21-probe-workspace" / "Proj")
+            notice = autoscan_hook.hint({"cwd": probe_cwd}, env=iso_env, home=empty_home, checker=_spy_checker)
+            has_default_off_err = False
             if notice is not None or (empty_state / "autoscan" / "scan.json").exists():
                 errors.append(f"{path_label}: 實驗功能「autoscan」在全新家目錄下未保持預設關閉（輸出={notice!r}）")
+                has_default_off_err = True
+            if checker_calls:
+                errors.append(f"{path_label}: 實驗功能「autoscan」在全新家目錄下仍呼叫比對器（未掃描過應 0 工作）")
+                has_default_off_err = True
+            if not has_default_off_err:
+                probe_base = empty_state / "autoscan" / "scan.json"
+                probe_base.parent.mkdir(parents=True, exist_ok=True)
+                probe_base.write_text('{"fingerprint":{}}', encoding="utf-8")
+                contrast = autoscan_hook.hint(
+                    {"cwd": probe_cwd}, env=iso_env, home=empty_home, checker=_spy_checker
+                )
+                if contrast is None or len(checker_calls) != 1:
+                    errors.append(
+                        f"{path_label}: 實驗功能「autoscan」預設關閉探針空跑（寫入基線對照組後仍未觸發比對：輸出={contrast!r}、呼叫={len(checker_calls)}）"
+                    )
     return errors
+
+
+def _scan_experimental_status_files(repo_root: Path, roots: tuple[str, ...] = ("engine", "scripts")) -> list[Path]:
+    """反向掃描 repo 內頂層宣告 STATUS = '實驗中' 的 .py 檔（WP-G 觀察 3；略過快取與測試夾具目錄）。"""
+    found: list[Path] = []
+    skip_dirs = {"__pycache__", ".pytest_cache", "node_modules", ".venv", "venv"}
+    for rel in roots:
+        base = repo_root / rel
+        if not base.is_dir():
+            continue
+        for py in sorted(base.rglob("*.py")):
+            if any(part in skip_dirs for part in py.relative_to(repo_root).parts):
+                continue
+            try:
+                text = py.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if "STATUS" not in text:
+                continue
+            if _top_level_status_const(py, text) == _EXPERIMENTAL_STATUS:
+                found.append(py)
+    return found
 
 
 def check_features(
@@ -1388,6 +1872,20 @@ def check_features(
                         f"{show(path)}: 穩定功能「{fid}」的 {ep} 頂層仍殘留 STATUS = '實驗中'，升級時請一併更新"
                     )
 
+    if check_files:
+        exp_ep_files = {
+            (repo_root / ep).resolve()
+            for f in exp_features
+            for ep in (f.get("entrypoints") if isinstance(f.get("entrypoints"), list) else [])
+            if isinstance(ep, str) and ep.strip()
+        }
+        for py in _scan_experimental_status_files(repo_root):
+            if py.resolve() not in exp_ep_files:
+                rel = py.relative_to(repo_root).as_posix()
+                errors.append(
+                    f"{show(path)}: {rel} 頂層宣告 STATUS = '實驗中'，但未登記為任何 experimental 功能的 entrypoint（漏登 features.yaml）"
+                )
+
     if len(exp_features) > eff_cap:
         exp_names = "、".join(str(f.get("id")) for f in exp_features)
         errors.append(
@@ -1451,7 +1949,7 @@ def check_version_alignment(data: Path) -> list[str]:
 
 
 def check_governance(data: Path, skills_root: Path | None = None) -> list[str]:
-    """Commit 與 CI 治理檢查（patches.yaml、review_on 標記語法、eval_doc 參照、model-priors 授權白名單、Q21 功能清單、單一版本號對齊、常駐預算棘輪、Skill Linter 硬規則 SKL-001 到 SKL-009），與執行期 check() 解耦。"""
+    """Commit 與 CI 治理檢查（patches.yaml、enforcement.yaml 規則對執行者表、review_on 標記語法、eval_doc 參照、model-priors 授權白名單、Q21 功能清單、單一版本號對齊、常駐預算棘輪、Skill Linter 硬規則 SKL-001 到 SKL-009），與執行期 check() 解耦。"""
     if skills_root is None:
         skills_root = _skills_root_for(data)
     skill_errors, _ = check_skills(
@@ -1461,6 +1959,7 @@ def check_governance(data: Path, skills_root: Path | None = None) -> list[str]:
     )
     return (
         check_patches(data)
+        + check_enforcement(data)[0]
         + check_review_markers(data)
         + check_public_roster(data)
         + check_baseline_eval_docs(data)
@@ -1845,6 +2344,13 @@ def main():
                   + (f"/{body_cap:,} B。" if body_cap else " B（沒設 skill_body_max_bytes）。"))
         n_skills = sum(1 for sd in skills_dir.iterdir() if (sd / "SKILL.md").is_file())
         print(f"Skill Linter：{n_skills} 個 Skill、硬錯誤 0、軟警告 {len(skill_warnings)}。")
+    _, e_stats = check_enforcement(data)
+    if e_stats:
+        cov = e_stats["coverage"]
+        print(
+            f"規則對執行者表：共用常駐 {e_stats['clause_count']} 條全數登記（full {cov.get('full', 0)}、"
+            f"partial {cov.get('partial', 0)}、none {cov.get('none', 0)}）。"
+        )
     _, f_stats = check_features(data, verify_runtime_default_off=False)
     if f_stats:
         exp_list = f"（{'、'.join(f_stats['experimental_ids'])}）" if f_stats["experimental_ids"] else ""

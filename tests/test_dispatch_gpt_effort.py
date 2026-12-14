@@ -517,10 +517,15 @@ def test_pool_setup_codex_auto_dispatch_gets_gpt_classes():
     import yaml
     answers = {"profile": "alice", "instances": {
         "codex": {"driver": "codex", "account": "A", "owner": "self", "usage_scope": "auto_dispatch", "tos_ack": "測試同意"},
+        "codex_legacy": {"driver": "codex", "account": "C", "owner": "self", "usage_scope": "auto_dispatch",
+                         "tos_ack": "測試同意", "classes": GPT_CLASSES},
         "codex_shared": {"driver": "codex", "account": "B", "usage_scope": "manual_only"}}}
     assert pool_setup.validate_pool_answers(answers, ROOT / "data") == []
     md = pool_setup.render_dispatch_md(answers, ROOT / "data", today="2026-11-30")
     parsed = yaml.load(dispatch.FENCE.search(md).group(1), dispatch.NoDupLoader)  # SafeLoader 的子類別
-    assert parsed["instances"]["codex"]["classes"] == GPT_CLASSES
+    assert parsed["instances"]["codex"]["classes"] == [
+        "codex-sol", "codex-astra63", "codex-astra", "codex-terra", "codex-luna",
+    ]
+    assert parsed["instances"]["codex_legacy"]["classes"] == GPT_CLASSES
     assert parsed["instances"]["codex_shared"]["classes"] == [], "手動帳號照樣留空"
     assert dispatch.check(POL, parsed) == []

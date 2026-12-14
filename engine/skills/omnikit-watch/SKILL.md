@@ -14,7 +14,7 @@ disable-model-invocation: true
 - **斜線指令**：`/omnikit-watch`（Claude Code、Antigravity）或 `$omnikit-watch`（Codex），支援 `--days 7`、`--batch-auto`（無人值守排程用）或 `<github-url> [專案名]`。
 - **顯式委派／選單**：排程提示詞或使用者直接點名呼叫本技能時由代理讀取 `SKILL.md` 執行。
 
-## 執行步驟（手動預設兩段式：Stage 1 全量對焦 → Stage 2 雙軌深挖）
+## 執行步驟
 
 ### 1. 跑確定性前置引擎（唯讀、零靜默隱藏）
 
@@ -30,11 +30,13 @@ disable-model-invocation: true
   uv run <OmniKit>/engine/scripts/competitor_watch.py target "<url-or-owner/repo>" --project "<可選專案名>" --note "<使用者提問>"
   ```
 
-### 2. Stage 1：全量對焦看板（手動模式必停下確認，絕不直接結案）
+單一目標用 `target` 後直接回答指定問題，核對一手來源與適用限制。問是否採用時沿用下方雙軌判準。不掃收藏、不等選號、不推進水位線。以下兩階段只適用於批次巡檢。
+
+### 2. Stage 1：全量對焦看板（手動批次才停下確認）
 
 1. 實讀 `watch_persona` 與本次 `Stage 1：全量收錄對焦清單` 的**每一筆**（含低訊號項、合集影片展開之 `sub_tools`、以及留言附帶的 `followup_urls`），禁止只看單行標題就替使用者判死刑。
 2. 輸出一張精簡編號表：`編號 | ID | 真正講什麼（方法／工具一句話） | 備註或關注角度 | AI 猜你想看的角度與對應專案`。
-3. 停下來問使用者一句：
+3. 手動批次尚未指定要深挖哪些項目時才問：
    > 「這批共 N 筆，我建議優先深挖 #A（看 XX 方法）、#B（拆 YY 源碼）……。請回編號＋想看的角度（例：`3 看分類接續、7 只看 modern-web-guidance`），或回『照建議』直接開挖。」
 4. **Stage 1 嚴禁推進水位線（不可加 `--mark-seen`）**。
 
@@ -50,7 +52,7 @@ disable-model-invocation: true
    - **至少 1 條反例／適用邊界**（含 Windows 環境實況或為何現任較好，嚴禁迎合）。
    - **可檢驗的改判條件**：寫明未來出現什麼客觀事實才重審。
    - **五選一處置**（必擇一，禁留 `pending`）：`adopt_or_integrate`、`steal_pattern`、`replace_or_retire`、`watch_with_trigger`、`dismiss_with_evidence`。
-3. **結案後才推進水位線（用 Stage 1 的 `max_item_updated_at`，不吃掉互動期間的新收錄）**：確認分析已完整交付使用者後，執行 Stage 1 附帶的精確推進指令：
+3. **手動批次結案後才推進水位線（用 Stage 1 的 `max_item_updated_at`，不吃掉互動期間的新收錄）**：確認分析已完整交付使用者後，執行 Stage 1 附帶的精確推進指令：
    ```
    uv run <OmniKit>/engine/scripts/competitor_watch.py scan --since-last --mark-seen-at "<Stage 1 max_item_updated_at>" --no-gh
    ```

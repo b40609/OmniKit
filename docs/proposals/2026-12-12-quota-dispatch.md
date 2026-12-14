@@ -61,24 +61,15 @@
 
 【使用者提供｜2026-12-12】Omi 在 T3 外編排工作，有自己的瀏覽器、記憶、排程、工具、跨裝置連線及訂閱用量。T3 目錄中 Muse Code 已停用，這不代表外部 Omi 停用。`roster.controller_evaluation.omi` 提供獨立評估範本，沒有新增 T3 實例、模型先驗、探測或路由席位。見 `data/rules/dispatch-policy.md:29-37`、`engine/scripts/model_roster.py:126-130`、`tests/test_model_roster.py:231-238`。
 
-【使用者查證｜2026-12-12】以下保留當日 [BenchLeader Index](https://www.benchleader.com/leaderboards/quality) 與 [Artificial Analysis Intelligence Index（AA）](https://artificialanalysis.ai/models/muse-spark-1-3) 快照。檔位依榜單補列。破折號表示這次未提供該值。
+【查核｜2026-12-12】[BenchLeader Quality 總榜](https://www.benchleader.com/leaderboards/quality)中，GPT-6.3 Astra max 領先 Gemini 4 Neon xhigh，其次是 Gemini 4 Hydrogen xhigh、Muse Spark 1.3 max。[Artificial Analysis Intelligence Index](https://artificialanalysis.ai/models/muse-spark-1-3) 的比較也顯示 Hydrogen 優於 Muse。兩榜各自比較，不換算分數。
 
-| 裸模型與榜單檔位 | BenchLeader 指數 | 名次 | AA |
-|---|---:|---:|---:|
-| Muse Spark 1.3 max | 67.6 | #27 | 37.0 |
-| Gemini 4 Hydrogen xhigh | 78.6 | #7 | 54.1 |
-| Gemini 4 Neon xhigh | 83.1 | — | — |
-| GPT-6.3 Astra max | 83.6 | — | — |
-
-【實查｜2026-12-12】[Quality 總榜](https://www.benchleader.com/leaderboards/quality)同日顯示 Muse 67.5（#27），[分榜 Index 欄](https://www.benchleader.com/benchmarks/vals_legal_research)可見 67.6，兩筆均保留。其他三款指數與總榜相符。[AA 原頁](https://artificialanalysis.ai/models/muse-spark-1-3)顯示 Muse 37，BenchLeader 列出的 AA v5.0.1 為 [Muse 36.6](https://www.benchleader.com/models/muse-spark-1-3) 與 [Hydrogen 54.1](https://www.benchleader.com/models/gemini-4-hydrogen)。不同精度與快照分列，兩種指數不互相換算。
-
-【判斷】以 Muse Spark 1.3 作參考，兩榜的裸模型能力都低於 Hydrogen。Omi 定位為主控、整合與追蹤層，深度推理交給通過能力與額度檢查的模型。公開榜單沒有測 Omi 的工具與記憶，也無法確認每次工作包的實際底模和檔位。不能用榜分抵扣審查或推估主控良率。
+【判斷】Omi 定位為主控、整合與追蹤層，深度推理交給通過能力與額度檢查的模型。公開榜單沒有測 Omi 的工具與記憶，也無法確認每次工作包的實際底模和檔位。不能用榜分抵扣審查或推估主控良率。
 
 【建議】Omi 自辦查原始資料、去重、整理約束、拆工作包、追蹤依賴及核對交付證據。已有資料能驗收就不再派。程式實作、困難推理、異家審查、隔離驗收交給合格執行者，只傳必要資料。三檔共用這條邊界。Omi 收回結果查差異與測試，不能充當異家審查者或獨立驗收者。
 
 【評估流程】按 `engine/skills/omnikit-dispatch/references/accounts.md:73-78`，在私有工作包用同一 `work_id` 連結主控與子任務。分別記自辦或轉派、準時追蹤、漏接、驗收是否首過、重工次數、重複派工次數及總耗時。主控另記訂閱桶、觀測窗、前後用量、重置時刻與可歸因差值。跨重置、共用干擾或無讀值填 null，同桶只計一次，子任務只連結既有紀錄。【無法確認】本次沒有 Omi 可歸因的訂閱差值。
 
-【建議】以同類低風險工作比較自辦與轉派的合格率、每件合格成果耗時和各桶實扣，再走第 4 節的支配性檢查。超過 30 天、換版或品質異常就重查上述總榜和 AA 原頁，核對型號、檔位、指數版本與精度，追加查詢日期、來源、數值和前後差異。取不到可比資料則標過期，保留舊快照，不據以升級。
+【建議】以同類低風險工作比較自辦與轉派的合格率、每件合格成果耗時和各桶實扣，再走第 4 節的支配性檢查。超過 30 天、換版或品質異常就重查上述總榜和 AA 原頁，核對型號、檔位和指數版本。公開文件只更新官方連結、查核日期與定性排序。取不到可比資料則標過期，不據以升級。
 
 ## 3. 三檔怎麼選
 

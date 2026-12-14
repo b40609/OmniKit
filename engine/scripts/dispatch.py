@@ -299,11 +299,12 @@ def upgrade_options(pol, items):
 def priority_deadline(spec):
     raw = spec.get("codex_priority_until")
     if isinstance(raw, str):
-        with contextlib.suppress(ValueError):
-            end = datetime.fromisoformat(raw)
-            if end.tzinfo:
-                return end
-    return None
+        try:
+            raw = datetime.fromisoformat(raw)
+        except ValueError:
+            return None
+    # PyYAML 會將未加引號的時間戳記直接解析成 datetime。
+    return raw if isinstance(raw, datetime) and raw.utcoffset() is not None else None
 
 
 def codex_service_tier(mine, iid, now=None):
@@ -641,6 +642,8 @@ def effective_personal(
         cfg_dir = ov_sp.get("config_dir") or live_spec.get("home_path")
         if cfg_dir:
             entry["config_dir"] = cfg_dir
+        if "probe_classes" in ov_sp:
+            entry["probe_classes"] = ov_sp["probe_classes"]
         if drv == "codex" and "codex_priority_until" in ov_sp:
             entry["codex_priority_until"] = ov_sp["codex_priority_until"]
         if "access_ends" in ov_sp and ov_sp["access_ends"] is not None:
@@ -1062,7 +1065,9 @@ def check(pol, mine=None, *, t3=None):
                 or accounts.access_end(raw_sp) is None
             ):
                 errors.append(f"個人層 {where_prefix}.{inst_id}.access_ends 要是含時區的 ISO 8601 時刻：{raw_sp.get('access_ends')!r}")
-            if "codex_priority_until" in raw_sp and (eff_drv != "codex" or not priority_deadline(raw_sp)):
+            if raw_sp.get("codex_priority_until") is not None and (
+                eff_drv != "codex" or priority_deadline(raw_sp) is None
+            ):
                 errors.append(f"個人層 {where_prefix}.{inst_id}.codex_priority_until 僅限 Codex，需含時區")
             allowed_probes = raw_sp.get("probe_classes", [])
             if not isinstance(allowed_probes, list) or any(

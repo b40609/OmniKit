@@ -54,7 +54,7 @@ PRIMARY_DRIVERS = ("antigravity", "claudeAgent", "codex")
 DEFAULT_CLASSES_BY_DRIVER = {
     "claudeAgent": ("claude-opus", "claude-sonnet"),
     "antigravity": ("gemini-pro", "gemini-fast", "gemini-carbon", "gemini-orchestrator", "antigravity-opus"),
-    "codex": ("codex-sol", "codex-astra", "codex-terra", "codex-luna"),
+    "codex": ("codex-sol", "codex-astra63", "codex-astra", "codex-terra", "codex-luna"),
 }
 THINKING_OPTION_IDS = ("thought_level", "effort", "reasoningEffort", "reasoning_effort", "variant")
 PROBE_STATUSES = ("listed", "verified", "denied", "transient_error", "stale")
