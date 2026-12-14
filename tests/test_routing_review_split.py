@@ -103,12 +103,12 @@ def test_medium_reviewer_code_supports_cross_vendor_and_track_under_1500b(tmp_pa
     }
     table = dispatch.resolved(POL, mine, "claude")
 
-    # Claude 作者改小程式 → 跨家派 Neon high（省 Carbon 額度）
+    # Claude 作者改小程式 → 跨家派 Neon xhigh
     b_cl = dispatch.brief_pick(POL, mine, table, None, "code-small", "claude-opus")
     assert b_cl["duty"] == "reviewer_code"
     r_cl = b_cl["review"]
     assert (r_cl["source"], r_cl["duty"], r_cl["class"], r_cl["thinking"]) == (
-        "cross_vendor", "reviewer_code", "gemini-pro", "high",
+        "cross_vendor", "reviewer_code", "gemini-pro", "xhigh",
     )
 
     # 帶 --track 寫入 pending（不報 SystemExit），記錄為 reviewer，且渲染 <= 1,500 bytes
@@ -117,7 +117,7 @@ def test_medium_reviewer_code_supports_cross_vendor_and_track_under_1500b(tmp_pa
     assert bid and ppath.is_file()
     pdoc = json.loads(ppath.read_text(encoding="utf-8"))
     assert (pdoc["target"], pdoc["role"], pdoc["class"], pdoc["thinking"], pdoc["instance"]) == (
-        "review", "reviewer", "gemini-pro", "high", "ag_a",
+        "review", "reviewer", "gemini-pro", "xhigh", "ag_a",
     )
     b_cl["brief_id"] = bid
     rendered = dispatch.brief_text(b_cl)
@@ -131,10 +131,10 @@ def test_medium_reviewer_code_supports_cross_vendor_and_track_under_1500b(tmp_pa
         "cross_vendor", "reviewer_code", "claude-opus", "high",
     )
 
-    # Codex 作者改小程式 → 跨家派 Neon high
+    # Codex 作者改小程式 → 跨家派 Neon xhigh
     b_cx = dispatch.brief_pick(POL, mine, table, None, "code-small", "codex-sol")
     assert (b_cx["review"]["source"], b_cx["review"]["duty"], b_cx["review"]["class"], b_cx["review"]["thinking"]) == (
-        "cross_vendor", "reviewer_code", "gemini-pro", "high",
+        "cross_vendor", "reviewer_code", "gemini-pro", "xhigh",
     )
 
     # docs／readonly 屬純讀檔文件，不自動派程式碼審查（維持與既有測試相容）
@@ -164,8 +164,10 @@ def test_single_vendor_and_manual_fallback_guardrails() -> None:
     assert r_man["manual"]["instances"] == ["ag_manual"]
 
 
-def test_major_change_and_higher_use_reviewer_arch_and_never_downgrade_fable() -> None:
-    """high／higher 以上一律走 reviewer_arch；major-change 作者為 Fable 時拒用 Neon 降級審查。"""
+def test_major_change_and_higher_use_reviewer_arch_and_prefer_neon_xhigh() -> None:
+    """high／higher 以上一律走 reviewer_arch；Neon xhigh 已升 T1，靜態政策與編譯計畫均優先以 Neon xhigh 跨家審 Fable 與 Opus。"""
+    import routing_compiler
+
     mine = {
         "instances": {
             "cl_f": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-fable"], "owner": "self", "tos_ack": "ok"},
@@ -177,11 +179,27 @@ def test_major_change_and_higher_use_reviewer_arch_and_never_downgrade_fable() -
     t = dispatch.resolved(POL, mine, "claude")
     b_fable = dispatch.brief_pick(POL, mine, t, None, "major-change", "claude-fable")
     assert b_fable["duty"] == "reviewer_arch"
-    assert b_fable["review"]["source"] == "none"  # Neon 不得降級審 Fable
+    assert (b_fable["review"]["source"], b_fable["review"]["class"], b_fable["review"]["thinking"]) == (
+        "cross_vendor", "gemini-pro", "xhigh",
+    )
 
     b_hb = dispatch.brief_pick(POL, mine, t, None, "hard-bug", "claude-opus")
     assert b_hb["duty"] == "reviewer_arch"
-    assert b_hb["review"]["source"] == "none"  # higher 級無 Neon 備援
+    assert (b_hb["review"]["source"], b_hb["review"]["class"], b_hb["review"]["thinking"]) == (
+        "cross_vendor", "gemini-pro", "xhigh",
+    )
+
+    # 編譯計畫與靜態政策完全一致：T1 Neon xhigh 可跨家審查 T1 Fable
+    priors = routing_compiler.load_priors(ROOT / "data")
+    cp = routing_compiler.compile_plan(POL, mine, priors, status="accepted")
+    eff_levels = {
+        lv: {**lv_cfg, "second_opinion": cp["reviews_by_level"][lv]}
+        for lv, lv_cfg in POL["levels"].items()
+    }
+    eff_pol = {**POL, "levels": eff_levels, "_model_tiers": cp["model_tiers"]}
+    t_cp = dispatch.resolved(eff_pol, mine, "claude")
+    r_cp = dispatch.brief_pick(eff_pol, mine, t_cp, None, "major-change", "claude-fable")["review"]
+    assert (r_cp["source"], r_cp["class"], r_cp["thinking"]) == ("cross_vendor", "gemini-pro", "xhigh")
 
 
 def test_cross_driver_override_and_explicit_external_instance_never_write_native_channel() -> None:

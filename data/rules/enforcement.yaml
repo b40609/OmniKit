@@ -166,7 +166,7 @@ clauses:
     coverage: partial
     enforced_by:
       - {kind: script, path: engine/scripts/dispatch.py::enforce_review_circuit_breaker}
-      - {kind: test, path: tests/test_dispatch_gpt_effort.py::test_gpt_author_reviewed_by_opus_xhigh_or_carbon_high}
+      - {kind: test, path: tests/test_dispatch_gpt_effort.py::test_gpt_author_reviewed_by_neon_with_carbon_and_opus_fallback}
     reason: 斷路器只在走 dispatch.py 派審時生效；拍板條件屬判斷。
 
   - id: dispatch-no-custom-agy-agent

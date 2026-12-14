@@ -94,12 +94,12 @@ def test_m01_import_v3_byte_identical_across_three_fixtures(tmp_path: Path) -> N
                 checked += 1
     assert checked == 3 * 14 * 7
 
-    # 專驗 R2 P1-A 反例：claude_and_neon 下 major-change 維持 Neon 審、hard-bug 維持 none
+    # 專驗 R2 P1-A 反例：claude_and_neon 下 major-change 維持 Neon 審、hard-bug 同樣優先 Neon
     t_cn = dispatch.resolved(eff_pol, fixtures["claude_and_neon"], "claude")
     r_mc = dispatch.brief_pick(eff_pol, fixtures["claude_and_neon"], t_cn, None, "major-change", "claude-opus")["review"]
     r_hb = dispatch.brief_pick(eff_pol, fixtures["claude_and_neon"], t_cn, None, "hard-bug", "claude-opus")["review"]
     assert r_mc["source"] == "cross_vendor" and r_mc["class"] == "gemini-pro"
-    assert r_hb["source"] == "none"
+    assert (r_hb["source"], r_hb["class"], r_hb["thinking"]) == ("cross_vendor", "gemini-pro", "xhigh")
 
 
 def test_g01_validate_blocks_non_allowlist_scores_and_repo_benchmarks_json(tmp_path: Path) -> None:
@@ -471,11 +471,11 @@ def test_r1_p1_3_compiled_reviewer_arch_enforces_tier_and_preserves_governance_f
     cpath.write_text(json.dumps(cp, ensure_ascii=False, indent=2), encoding="utf-8")
     eff = dispatch.effective_policy(POL, state)
 
-    # 2a. 作者 claude-opus（T1），所有 T1 跨家不可用（只剩 T2 gemini-pro / codex-sol 與 T3 gemini-fast）-> 絕不降級誤派
+    # 2a. 作者 claude-opus（T1），所有 T1 跨家不可用（只剩 T2 codex-sol 與 T3 gemini-fast）-> 絕不降級誤派
     mine_no_t1_cross = {
         "instances": {
             "cl_a": {"driver": "claudeAgent", "classes": ["claude-opus"], "owner": "self", "tos_ack": "ok"},
-            "ag_a": {"driver": "antigravity", "classes": ["gemini-pro", "gemini-fast"], "owner": "self", "tos_ack": "ok"},
+            "ag_a": {"driver": "antigravity", "classes": ["gemini-fast"], "owner": "self", "tos_ack": "ok"},
             "cx_a": {"driver": "codex", "classes": ["codex-sol"], "owner": "self", "tos_ack": "ok"},
         },
         "visibility": "visible",
@@ -484,20 +484,34 @@ def test_r1_p1_3_compiled_reviewer_arch_enforces_tier_and_preserves_governance_f
     rev_t1 = dispatch.brief_pick(eff, mine_no_t1_cross, t_no_t1, None, "major-change", "claude-opus")["review"]
     assert rev_t1["source"] == "none", f"T1 作者不應降級派 T2/T3 審查：{rev_t1}"
 
-    # 2b. 作者 gemini-pro（T2），只剩 codex-sol（T2）時，用量未超標可派、超標受 usage_gate 攔截
+    # 2a-bis. 跨家提供升格 T1 之 gemini-pro（Neon xhigh）時，編譯計畫放行審查 T1 claude-opus／claude-fable
+    mine_t1_neon = {
+        "instances": {
+            "cl_a": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-fable"], "owner": "self", "tos_ack": "ok"},
+            "ag_a": {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "ok"},
+        },
+        "opt_in_classes": ["claude-fable"],
+        "visibility": "visible",
+    }
+    t_t1_neon = dispatch.resolved(eff, mine_t1_neon, "claude")
+    for author_t1 in ("claude-opus", "claude-fable"):
+        rev_neon = dispatch.brief_pick(eff, mine_t1_neon, t_t1_neon, None, "major-change", author_t1)["review"]
+        assert (rev_neon["source"], rev_neon["class"], rev_neon["thinking"]) == ("cross_vendor", "gemini-pro", "xhigh")
+
+    # 2b. 作者 gemini-orchestrator（T2），只剩 codex-sol（T2）時，用量未超標可派、超標受 usage_gate 攔截
     mine_t2 = {
         "instances": {
-            "ag_a": {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "ok"},
+            "ag_a": {"driver": "antigravity", "classes": ["gemini-orchestrator"], "owner": "self", "tos_ack": "ok"},
             "cx_a": {"driver": "codex", "classes": ["codex-sol"], "owner": "self", "tos_ack": "ok"},
         },
         "visibility": "visible",
     }
     t_ok = dispatch.resolved(eff, mine_t2, "antigravity", usage={"cx_a": {"pct": 30.0, "threshold": 70, "over": False}})
-    rev_ok = dispatch.brief_pick(eff, mine_t2, t_ok, None, "major-change", "gemini-pro")["review"]
+    rev_ok = dispatch.brief_pick(eff, mine_t2, t_ok, None, "major-change", "gemini-orchestrator")["review"]
     assert rev_ok["source"] == "cross_vendor" and rev_ok["class"] == "codex-sol"
 
     t_over = dispatch.resolved(eff, mine_t2, "antigravity", usage={"cx_a": {"pct": 85.0, "threshold": 70, "over": True}})
-    rev_over = dispatch.brief_pick(eff, mine_t2, t_over, None, "major-change", "gemini-pro")["review"]
+    rev_over = dispatch.brief_pick(eff, mine_t2, t_over, None, "major-change", "gemini-orchestrator")["review"]
     assert rev_over["source"] == "none"
 
 

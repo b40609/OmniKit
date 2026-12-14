@@ -305,14 +305,14 @@ def test_p0_3_all_claude_disabled_in_t3_never_routes_ghost_native(tmp_path: Path
     mine = _sample_multi_vendor_mine()
     live = dispatch.live_view(pol, mine, ROOT / "data", state_dir, agent="claude")
 
-    # 1. verify（作者 gemini-pro）：不可派給 native 或停用的 claudeAgent*；主路由走 gemini-carbon (ag_main)，備援與跨家審查為 codex-sol (codex_main)
+    # 1. verify（作者 gemini-pro）：不可派給 native 或停用的 claudeAgent*；主路由走 gemini-pro (ag_main)，備援與跨家審查為 codex-sol (codex_main)
     b_ver = dispatch.brief_pick(
         pol, mine, live["table"], live["burn"], "verify", author_class="gemini-pro",
         manual=live.get("manual"), data=ROOT / "data", state=state_dir,
     )
     assert b_ver["primary"] is not None
     assert b_ver["primary"]["instance"] not in ("native", "claudeAgent", "claudeAgent_2")
-    assert b_ver["primary"]["class"] == "gemini-carbon"
+    assert b_ver["primary"]["class"] == "gemini-pro"
     assert b_ver["primary"]["instance"] == "ag_main"
     assert b_ver["backup"] is not None
     assert b_ver["backup"]["class"] == "codex-sol"
@@ -322,7 +322,7 @@ def test_p0_3_all_claude_disabled_in_t3_never_routes_ghost_native(tmp_path: Path
     assert b_ver["review"].get("class") == "codex-sol"
     assert b_ver["review"].get("instance") == "codex_main"
 
-    # 2. architecture 與 hard-bug：不可派給 native 或停用的 Claude，應改派 codex-astra (codex_main)
+    # 2. architecture 與 hard-bug：不可派給 native 或停用的 Claude；主路由走 gemini-pro (ag_main)，健康跨家備援為 codex-astra (codex_main)
     for task_name in ("architecture", "hard-bug"):
         b_t = dispatch.brief_pick(
             pol, mine, live["table"], live["burn"], task_name,
@@ -330,10 +330,14 @@ def test_p0_3_all_claude_disabled_in_t3_never_routes_ghost_native(tmp_path: Path
         )
         assert b_t["primary"] is not None
         assert b_t["primary"]["instance"] not in ("native", "claudeAgent", "claudeAgent_2")
-        assert b_t["primary"]["class"] == "codex-astra"
-        assert b_t["primary"]["instance"] == "codex_main"
+        assert b_t["primary"]["class"] == "gemini-pro"
+        assert b_t["primary"]["instance"] == "ag_main"
+        assert b_t["backup"] is not None
+        assert b_t["backup"]["instance"] not in ("native", "claudeAgent", "claudeAgent_2")
+        assert b_t["backup"]["class"] == "codex-astra"
+        assert b_t["backup"]["instance"] == "codex_main"
 
-    # 3. major-change：主路由 ag_main (gemini-carbon)，備援必須是健康跨家 codex_main，絕不是停用的 claude/native
+    # 3. major-change：主路由 ag_main (gemini-pro)，備援必須是健康跨家 codex_main，絕不是停用的 claude/native
     b_maj = dispatch.brief_pick(
         pol, mine, live["table"], live["burn"], "major-change",
         manual=live.get("manual"), data=ROOT / "data", state=state_dir,
@@ -387,9 +391,29 @@ def test_p0_3_primary_claude_disabled_routes_to_enabled_secondary_not_native(tmp
         pol, mine, live["table"], live["burn"], "verify", author_class="gemini-pro",
         manual=live.get("manual"), data=ROOT / "data", state=state_dir,
     )
-    assert b_ver["primary"]["instance"] == "claudeAgent_2"
-    assert "native" not in b_ver["primary"]["instances"]
-    assert "claudeAgent" not in b_ver["primary"]["instances"]
+    assert b_ver["backup"]["instance"] == "claudeAgent_2"
+    assert "native" not in b_ver["backup"]["instances"]
+    assert "claudeAgent" not in b_ver["backup"]["instances"]
+    # 同測實際派出的跨家審查路由（author_class="gemini-pro"）也走 claudeAgent_2，絕不落回幽靈 native 或停用主帳號
+    assert b_ver["review"] is not None
+    assert b_ver["review"]["instance"] == "claudeAgent_2"
+    assert "native" not in b_ver["review"]["instances"]
+    assert "claudeAgent" not in b_ver["review"]["instances"]
+    # 無可用 Gemini 時，Claude 為主路由（hard-bug／verify）亦必派給 claudeAgent_2，絕不落回幽靈 native
+    claude_only_mine = {
+        "instances": {k: v for k, v in mine["instances"].items() if v["driver"] == "claudeAgent"},
+        "visibility": "visible",
+    }
+    live_cl = dispatch.live_view(pol, claude_only_mine, ROOT / "data", state_dir, agent="claude")
+    for task_name in ("hard-bug", "verify"):
+        b_cl = dispatch.brief_pick(
+            pol, claude_only_mine, live_cl["table"], live_cl["burn"], task_name,
+            manual=live_cl.get("manual"), data=ROOT / "data", state=state_dir,
+        )
+        assert b_cl["primary"] is not None
+        assert b_cl["primary"]["instance"] == "claudeAgent_2"
+        assert "native" not in b_cl["primary"]["instances"]
+        assert "claudeAgent" not in b_cl["primary"]["instances"]
 
 
 def test_p0_3_single_account_without_t3_keeps_native_routing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):

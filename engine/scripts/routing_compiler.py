@@ -1351,6 +1351,24 @@ def compile_plan(
             item["usage_gate"] = "below_threshold"
         return item
 
+    def _prune_inverted_fallbacks(items: list[dict[str, Any]], pinned_classes: set[str] | None = None) -> list[dict[str, Any]]:
+        """編譯排序或手動 pin 後，若 fallback_for 目標未出現在該項之前（或該項本身被 pin），移除 fallback_for 防靜默架空。"""
+        pinned = pinned_classes or set()
+        seen_before: list[tuple[str, set[str] | None]] = []
+        for it in items:
+            fb = it.get("fallback_for")
+            it_tasks = set(it.get("tasks") or []) if it.get("tasks") else None
+            if fb:
+                is_pinned = it.get("class") in pinned
+                preceded = any(
+                    cls == fb and (t_set is None or it_tasks is None or bool(t_set & it_tasks))
+                    for cls, t_set in seen_before
+                )
+                if is_pinned or not preceded:
+                    it.pop("fallback_for", None)
+            seen_before.append((str(it.get("class") or ""), it_tasks))
+        return items
+
     # 審查端（依級別鍵保存，職務僅作標籤；守住 P1-A、P1-B <= T3 與 P1-3 reviewer_arch <= T2/author_tier）
     reviews_by_level: dict[str, list[dict[str, Any]]] = {}
     review_floor_audit: dict[str, list[dict[str, Any]]] = {}
@@ -1405,7 +1423,7 @@ def compile_plan(
                     audit_rows.append({"class": c["class"], "tier": t, "eligible": False, "why": f"未達 reviewer_arch 基礎門檻 <= T2（目前 {t or '未知 null'}）"})
             rev_cands.sort(key=lambda x: (x[0], x[1], x[2]))
             lv_opts = [x[3] for x in rev_cands]
-        reviews_by_level[lv_name] = lv_opts
+        reviews_by_level[lv_name] = _prune_inverted_fallbacks(lv_opts)
         review_floor_audit[lv_name] = audit_rows
 
     # 依各級任務產出 routes_by_level（供 brief 唯讀消費，並保留 trial／usage_gate／when 欄位）
@@ -1417,8 +1435,11 @@ def compile_plan(
             d = dispatch.duty_for(t)
             duty_groups.setdefault(d, []).append(t)
         route_items: list[dict[str, Any]] = []
+        pinned_cls: set[str] = set()
         for d, d_tasks in duty_groups.items():
             for cand in duties_out[d]["candidates"]:
+                if cand.get("pinned"):
+                    pinned_cls.add(str(cand["class"]))
                 item = _inherit_policy_flags(lv_name, "route", cand["class"], cand["driver"], {
                     "class": cand["class"],
                     "thinking": cand["thinking"],
@@ -1428,7 +1449,7 @@ def compile_plan(
                 if len(duty_groups) > 1:
                     item["tasks"] = list(d_tasks)
                 route_items.append(item)
-        routes_by_level[lv_name] = route_items
+        routes_by_level[lv_name] = _prune_inverted_fallbacks(route_items, pinned_cls)
 
     return {
         "schema_version": SCHEMA_VERSION,
@@ -2228,6 +2249,8 @@ def dynamic_escalation_chain(
             return "claude-fable" not in cand_by_class
         if "有可用的 Fable" in w:
             return "claude-fable" in cand_by_class
+        if "尚未跑過 Neon" in w:
+            return "gemini-pro" in cand_by_class and "gemini-pro" not in visited_classes
         if "尚未跑過 Carbon" in w:
             return "gemini-carbon" in cand_by_class and "gemini-carbon" not in visited_classes
         if "沒有 Claude 實例" in w:

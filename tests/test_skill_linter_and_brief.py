@@ -676,8 +676,9 @@ def test_brief_antigravity_primary_gets_four_finish_rules_and_review_is_cross_ve
     assert b["review"]["source"] == "none"                # 中級沒有第二意見：不讓同一個模型審自己
 
     high = dispatch.brief_pick(POL, SAMPLE, table, None, "synthesis", "claude-fable")
-    assert high["primary"]["class"] == "claude-fable" and high["primary"]["channel"] == "native"
-    assert high["review"]["source"] == "cross_vendor" and high["review"]["class"] == "gemini-carbon"
+    assert high["primary"]["class"] == "gemini-pro" and high["primary"]["thinking"] == "xhigh"
+    assert high["backup"]["class"] == "claude-fable" and high["backup"]["channel"] == "native"
+    assert high["review"]["source"] == "cross_vendor" and high["review"]["class"] == "gemini-pro"
     assert high["prework"]["class"] == "gemini-pro"
     rev = dispatch.brief_pick(POL, SAMPLE, table, None, "synthesis", "gemini-carbon")["review"]
     assert rev["class"] == "claude-fable" and dispatch.model_family(POL, rev["class"]) == "claude"
@@ -693,14 +694,14 @@ def test_brief_review_uses_burn_swap_when_quota_is_expiring():
         "author_class": "claude-fable", "class": "claude-opus", "model": "claude-opus-5-5", "thinking": "xhigh",
         "thinking_name": "effort", "instances": ["claudeAgent_claude_b", "claudeAgent_2"], "unverified": []}]}
     rev = dispatch.brief_pick(POL, SAMPLE, table, burn, "synthesis", "claude-fable")["review"]
-    # 2026-12-03：寫的與審的必須不同家；改判只附成附加工作（burn_extra），審查維持跨家 gemini-carbon
-    assert (rev["source"], rev["class"], rev["thinking"], rev["instance"]) == ("cross_vendor", "gemini-carbon", "high", "antigravity_main")
+    # 2026-12-03：寫的與審的必須不同家；改判只附成附加工作（burn_extra），審查維持跨家 gemini-pro
+    assert (rev["source"], rev["class"], rev["thinking"], rev["instance"]) == ("cross_vendor", "gemini-pro", "xhigh", "antigravity_main")
     assert rev["channels"] == ["delegate_task", "t3_thread_launch", "t3_cli"] and "不取代跨家審查" in rev["burn_extra"]["why"]
     assert (rev["burn_extra"]["class"], rev["burn_extra"]["thinking"], rev["burn_extra"]["instances"][0]) == (
         "claude-opus", "xhigh", "claudeAgent_claude_b")
     # 改判只套用在對照表列出的作者類別；其他作者照原本的跨家審查
     other = dispatch.brief_pick(POL, SAMPLE, table, burn, "synthesis", "claude-opus")["review"]
-    assert other["source"] == "cross_vendor" and other["class"] == "gemini-carbon"
+    assert other["source"] == "cross_vendor" and other["class"] == "gemini-pro"
 
 
 def test_brief_rejects_unknown_task_and_author(capsys: pytest.CaptureFixture):
@@ -838,24 +839,32 @@ def test_log_from_brief_rejects_bad_or_missing_id(isolated_state: Path, capsys: 
 def test_review_fixes_brief_track_review_and_override_guards(isolated_state: Path, capsys: pytest.CaptureFixture):
     """跨家審查 P1-1 + P2-5：--author-class --track 寫審查路由、覆寫 --channel native／跨 driver 不殘留舊實例、7 天孤檔清理、極長實例保護。"""
     use_sample_profile(isolated_state)
-    # 1. brief --task verify --author-class claude-fable --track 應追蹤審查路由 gemini-carbon，而非 primary claude-opus
+    # 1. brief --task verify --author-class gemini-pro --track 應追蹤跨家審查路由 claude-fable，而非同模型主路由 gemini-pro
+    got_v = json.loads(run_main(capsys, "brief", "--task", "verify", "--author-class", "gemini-pro", "--track", "--json"))
+    CREATED_BRIEF_IDS.add(got_v["brief_id"])
+    assert got_v["primary"]["class"] == "gemini-pro" and got_v["review"]["class"] == "claude-fable"
+    pfile_v = Path(got_v["pending_file"])
+    doc_v = json.loads(pfile_v.read_text(encoding="utf-8"))
+    assert (doc_v["target"], doc_v["class"], doc_v["role"], doc_v["channel"], doc_v["instance"]) == (
+        "review", "claude-fable", "reviewer", "native", "native")
+    # 並同步驗證 --task verify --author-class claude-fable --track 追蹤跨家審查路由 gemini-pro（antigravity_main）
     got = json.loads(run_main(capsys, "brief", "--task", "verify", "--author-class", "claude-fable", "--track", "--json"))
     CREATED_BRIEF_IDS.add(got["brief_id"])
-    assert got["primary"]["class"] == "claude-opus" and got["review"]["class"] == "gemini-carbon"
+    assert got["primary"]["class"] == "gemini-pro" and got["review"]["class"] == "gemini-pro"
     pfile = Path(got["pending_file"])
     doc = json.loads(pfile.read_text(encoding="utf-8"))
     assert (doc["target"], doc["class"], doc["role"], doc["channel"], doc["instance"]) == (
-        "review", "gemini-carbon", "reviewer", "delegate_task", "antigravity_main")
+        "review", "gemini-pro", "reviewer", "delegate_task", "antigravity_main")
     rec = log_record(capsys, "--from-brief", got["brief_id"], "--verdict", "pass", "--subject-pass", "no", "--dry-run")
     assert (rec["class"], rec["model"], rec["role"], rec["channel"], rec["instance"], rec["subject_pass"], rec["model_ok"]) == (
-        "gemini-carbon", "gemini-4-carbon", "reviewer", "delegate_task", "antigravity_main", False, True)
+        "gemini-pro", "gemini-4-neon", "reviewer", "delegate_task", "antigravity_main", False, True)
 
     # 2. 非 verify 任務（如 synthesis）帶 --author-class --track 也記為 reviewer；無可派審查者加 --track 明確報錯不寫 pending
     syn = json.loads(run_main(capsys, "brief", "--task", "synthesis", "--author-class", "claude-fable", "--track", "--json"))
     CREATED_BRIEF_IDS.add(syn["brief_id"])
     syn_rec = log_record(capsys, "--from-brief", syn["brief_id"], "--verdict", "pass", "--subject-pass", "no", "--dry-run")
     assert (syn_rec["task"], syn_rec["role"], syn_rec["class"], syn_rec["instance"]) == (
-        "synthesis", "reviewer", "gemini-carbon", "antigravity_main")
+        "synthesis", "reviewer", "gemini-pro", "antigravity_main")
     with pytest.raises(SystemExit):
         dispatch.main(["brief", "--task", "docs", "--author-class", "gemini-fast", "--track"])
     capsys.readouterr()
@@ -913,15 +922,17 @@ def test_review_fixes_brief_pick_burn_and_peer_review_policy():
     }
     st_single = dispatch.resolved(POL, single_claude, "claude")
     single_rev = dispatch.brief_pick(POL, single_claude, st_single, burn_all, "synthesis", "claude-fable")["review"]
-    assert single_rev["source"] == "cross_vendor" and single_rev["class"] == "gemini-carbon"
+    assert single_rev["source"] == "cross_vendor" and single_rev["class"] == "gemini-pro"
 
-    # 3. Carbon 冷卻不可用時，claude-fable 不得降級派 gemini-pro（Neon）；claude-opus 仍可用 Neon 備援且保留備援註記
-    no_carbon = dispatch.resolved(POL, SAMPLE, "claude",
-                                  judge=lambda i, m: (m != "gemini-4-carbon", "冷卻中"))
-    fable_rev = dispatch.brief_pick(POL, SAMPLE, no_carbon, None, "synthesis", "claude-fable")["review"]
-    assert fable_rev["source"] == "none"
-    opus_b = dispatch.brief_pick(POL, SAMPLE, no_carbon, None, "synthesis", "claude-opus")
-    assert opus_b["review"]["source"] == "cross_vendor" and opus_b["review"]["class"] == "gemini-pro"
+    # 3. 正常時 Fable 與 Opus 的跨家審查均優先 Neon xhigh；Neon 不可用時退回 Carbon high 且 brief_text 保留「備援」註記
+    fable_norm = dispatch.brief_pick(POL, SAMPLE, table, None, "synthesis", "claude-fable")["review"]
+    assert (fable_norm["source"], fable_norm["class"], fable_norm["thinking"]) == ("cross_vendor", "gemini-pro", "xhigh")
+    no_neon = dispatch.resolved(POL, SAMPLE, "claude",
+                                judge=lambda i, m: (m != "gemini-4-neon", "單模型不可用"))
+    fable_rev = dispatch.brief_pick(POL, SAMPLE, no_neon, None, "synthesis", "claude-fable")["review"]
+    assert (fable_rev["source"], fable_rev["class"], fable_rev["thinking"]) == ("cross_vendor", "gemini-carbon", "high")
+    opus_b = dispatch.brief_pick(POL, SAMPLE, no_neon, None, "synthesis", "claude-opus")
+    assert opus_b["review"]["source"] == "cross_vendor" and opus_b["review"]["class"] == "gemini-carbon"
     assert "備援" in dispatch.brief_text({**opus_b, "profile": "sample"})
 
     # 4. 無 Fable 時審 Gemini 由 Opus xhigh 備援接手，brief_text 保留「備援」註記

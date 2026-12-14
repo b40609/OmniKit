@@ -160,16 +160,16 @@ def test_no_gpt_instance_keeps_previous_routing(mine):
             assert "codex" not in families_in(new)
 
 
-# ---------- 3. 有 GPT：Carbon 冷卻時接手審查、GPT 產出換家審 ----------
+# ---------- 3. 有 GPT：Gemini 冷卻時接手審查、GPT 產出換家審 ----------
 
-def carbon_blocked_judge(iid, model):
-    if model == "gemini-4-carbon":
+def gemini_blocked_judge(iid, model):
+    if model in ("gemini-4-carbon", "gemini-4-neon"):
         return False, "Gemini Models 冷卻中（測試）"
     return True, "ok"
 
 
-def test_carbon_cooldown_picks_codex_sol_high_with_explicit_options():
-    t = dispatch.resolved(POL, THREE, "claude", judge=carbon_blocked_judge)
+def test_gemini_cooldown_picks_codex_sol_high_with_explicit_options():
+    t = dispatch.resolved(POL, THREE, "claude", judge=gemini_blocked_judge)
     b = dispatch.brief_pick(POL, THREE, t, None, "synthesis", "claude-opus")
     r = b["review"]
     assert (r["source"], r["class"], r["thinking"], r["instance"]) == ("cross_vendor", "codex-sol", "high", "cx")
@@ -181,21 +181,23 @@ def test_carbon_cooldown_picks_codex_sol_high_with_explicit_options():
     acc = dispatch.brief_pick(POL, THREE, t, None, "accounting", "claude-opus")["review"]
     assert (acc["class"], acc["thinking"]) == ("codex-sol", "xhigh")
     # 有 Carbon 時 GPT 不搶第一順位
-    t_ok = dispatch.resolved(POL, THREE, "claude")
+    t_ok = dispatch.resolved(POL, THREE, "claude", judge=lambda i, m: (m != "gemini-4-neon", "cooldown"))
     assert dispatch.brief_pick(POL, THREE, t_ok, None, "synthesis", "claude-opus")["review"]["class"] == "gemini-carbon"
 
 
 @pytest.mark.parametrize("alias", ["gpt", "codex", "GPT", "codex-sol", "codex-astra"])
-def test_gpt_author_reviewed_by_opus_xhigh_or_carbon_high(alias):
+def test_gpt_author_reviewed_by_neon_with_carbon_and_opus_fallback(alias):
     # 2026-12-01：有 Fable 的 profile 也一樣（Fable 只審 Gemini 產出，見 test_dispatch_pr30_fixes）
     with_fable = {"instances": {**THREE["instances"], "c1": {"driver": "claudeAgent", "classes": ["claude-opus", "claude-fable"]}}}
     for mine in (THREE, with_fable):
-        for judge in (None, carbon_blocked_judge):
+        for judge in (None, lambda i, m: (m != "gemini-4-neon", "cooldown"), gemini_blocked_judge):
             t = dispatch.resolved(POL, mine, "claude", judge=judge)
             for task in ("synthesis", "major-change", "accounting", "architecture", "verify", "hard-bug"):
                 r = dispatch.brief_pick(POL, mine, t, None, task, alias)["review"]
                 assert fam(r["author_class"]) == "codex"
-                assert (r["class"], r["thinking"]) in {("claude-opus", "xhigh"), ("gemini-carbon", "high")},                     (task, r.get("class"), r.get("thinking"))
+                expected = ("gemini-pro", "xhigh") if judge is None else (
+                    ("claude-opus", "xhigh") if judge is gemini_blocked_judge else ("gemini-carbon", "high"))
+                assert (r["class"], r["thinking"]) == expected, (task, r)
 
 
 def test_family_aliases_and_unknown_author():
@@ -207,17 +209,17 @@ def test_family_aliases_and_unknown_author():
         dispatch.brief_pick(POL, THREE, t, None, "synthesis", "openai")
 
 
-def test_neon_only_reviews_claude_output():
+def test_neon_reviews_claude_and_gpt_output():
     t = dispatch.resolved(POL, THREE, "claude", judge=lambda i, m: (m not in ("gemini-4-carbon", "gpt-6.2-sol", "gpt-6.2-astra"), "x"))
     r = dispatch.brief_pick(POL, THREE, t, None, "synthesis", "claude-opus")["review"]
     assert r["class"] == "gemini-pro"
     r = dispatch.brief_pick(POL, THREE, t, None, "synthesis", "gpt")["review"]
-    assert r["class"] == "claude-opus"
+    assert (r["class"], r["thinking"]) == ("gemini-pro", "xhigh")
 
 
 def test_codex_usage_gate_blocks_gpt_reviewer_over_threshold():
     usage = {"cx": {"over": True, "pct": 85.0, "threshold": 80}}
-    t = dispatch.resolved(POL, THREE, "claude", judge=carbon_blocked_judge, usage=usage)
+    t = dispatch.resolved(POL, THREE, "claude", judge=gemini_blocked_judge, usage=usage)
     sol = next(o for o in t["high"]["options"] if o["class"] == "codex-sol" and o["kind"] == "second_opinion")
     assert sol["skip"] and sol["blocked"] and "85%" in sol["blocked"][0]["why"]
     # 路由（route）的 GPT 選項不掛 usage_gate：只訂 GPT 的人不會被擋

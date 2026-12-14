@@ -65,12 +65,12 @@ models:
     checked: "2026-12-06"
   gemini-4-neon:
     family: gemini
-    tiers: {coding: T2, reasoning: T2, review: T2}
+    tiers: {coding: T1, reasoning: T1, review: T1}
     at: xhigh
     cost_band: medium
     source: omnikit-baseline
     license: MIT
-    checked: "2026-12-06"
+    checked: "2026-12-14"
   gemini-4-hydrogen:
     family: gemini
     tiers: {coding: T3, reasoning: T3, review: T3}

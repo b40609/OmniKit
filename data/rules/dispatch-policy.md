@@ -73,25 +73,25 @@ tasks:
   verify:          {level: verify,       desc: 獨立高風險驗收}
   architecture:    {level: architecture, desc: 重大架構決策與兩階段防迎合盲審}
 
-# 分工與雙向對等跨家審查原則（2026-11-26 定案）：
-# - 讀檔／雜務（docs、readonly）：Gemini 4 Hydrogen xhigh，或 Claude Opus effort medium。
+# 分工與雙向對等跨家審查原則（2026-12-14 定案：全域優先 Neon xhigh）：
+# - 讀檔／雜務（docs、readonly）：Gemini 4 Hydrogen xhigh（省額度），或 Gemini 4 Neon xhigh／Claude Opus effort medium。
 # - 日常多檔／UI 實作（ui-small、code-small）：Gemini 4 Neon xhigh，或 Claude Opus effort high。
 # - 重要統整、設計決策與核心／高風險改動（synthesis、major-change、design-decision、accounting、risk、orders）：
-#   前置 Neon xhigh，定案首選 Claude Fable 5.2 effort high 或 Gemini 4 Carbon thought_level high（依主線供應商互補）；
-#   沒有 Fable（選配沒宣告）或額度受限時由 Opus 5.5 high 接手。
-# - 高風險獨立驗收（verify）與難題（higher）：Claude Opus effort xhigh（失敗或遇高風險架構／重要統整，有 Fable 才升 Fable 5.2 high；不預設 max）；verify 在無 Claude 時由 Gemini 4 Carbon high 接手備援，Codex Sol xhigh 為 GPT 可選備援。
-# - 重大架構兩階段盲審（architecture）：Claude Fable 5.2 effort high（死結才升 xhigh）與 Gemini 4 Carbon high 對決；沒有 Fable 用 Opus 5.5 xhigh；
+#   全域優先 Gemini 4 Neon xhigh（已升 T1）；Neon 不可用時依序由選配 Fable 5.2 high、Carbon high、Opus 5.5 high、Astra high 接手。
+# - 難題與反覆驗收（higher：hard-bug、acceptance-loop）：優先 Neon xhigh，依序備援 Opus xhigh、Carbon high、Astra xhigh。
+# - 獨立驗收（verify）：優先 Neon xhigh，依序備援 Opus xhigh、Carbon high、Sol xhigh。
+# - 重大架構兩階段盲審（architecture）：優先 Gemini 4 Neon xhigh，與 Claude Fable 5.2 effort high（沒有 Fable 用 Opus 5.5 xhigh）或 Carbon high／Astra xhigh 跨家對決；
 #   強制隔離跨對話記憶注入。
-# - 雙向對等跨家審查（審查者不比作者弱）：Claude 產出 → Gemini 4 Carbon high 審；Gemini（Carbon／Neon）重要產出 → Claude Fable 5.2 high 審
-#   （有 Fable 時不用 Opus 審 Carbon；沒有 Fable 才退回 Opus xhigh，回報註明審查者是備援）。
+# - 雙向對等跨家審查（審查者不比作者弱）：Claude／GPT 產出 → Neon xhigh 審（Carbon high 備援）；Gemini（Neon／Carbon）重要產出 → Claude Fable 5.2 high 審
+#   （沒有 Fable 才退回 Opus xhigh，回報註明審查者是備援）。
 # - 只有一家模型（例如只有 Claude）：跨家第二意見全部跳過，不會出現同模型自己審自己。
 # GPT（2026-11-30 Q5 選 1，暫行，照 2026-11-29 實測報告「七種工作流」）：路由選項排在現有選項之後當可選備援（標 trial: gpt-shadow），
-#   輪到它代表前面都派不出去；只訂 GPT 的人照它派。審查：Claude 或 Gemini 產出 → GPT-6.2-Sol high（排在 Carbon 與 Claude 審查者之後、
-#   Neon 備援之前；帳務、風控、下單與 architecture 用 Sol xhigh 或 Astra high）；GPT 產出 → Carbon high 或 Opus xhigh（現有項目，依作者家族自動排除同家）。
+#   審查由跨家 Gemini／Claude 優先，GPT 備援用 Sol high，帳務、風控、下單與 architecture 用 Sol xhigh 或 Astra high。
+#   GPT 產出由 Neon xhigh 優先審查，依作者家族自動排除同家。
 #   Fable 的第二意見寫 author_families: [gemini]，只審 Gemini 產出；GPT 產出不派 Fable，有 Fable 的人審 GPT 產出也照樣用
 #   fallback_for: claude-fable 的 Opus xhigh（2026-12-01 PR #30 審查修正：fallback_for 的取代只套在主選項 author_families 列的家族）。
 #   GPT 審查選項掛 usage_gate（本週用量 >= 80% 自動跳過，同 Fable）。沒有 GPT 實例的人，GPT 選項全部跳過，行為跟以前一樣。
-# second_opinion 選項可寫 author_families（只審這些家族的產出），例如 Neon 只當審 Claude 的備援。
+# second_opinion 選項可寫 author_families（只審這些家族的產出）。
 levels:
   medium:
     name: 中
@@ -126,7 +126,7 @@ levels:
         trial: gpt-shadow
         note: GPT 可選備援（影子試行）：日常多檔／UI 用 GPT-6.2-Sol high
     second_opinion:
-      - {class: gemini-pro, thinking: high, tasks: [ui-small, code-small], role: 一般程式跨家唯讀審查（reviewer_code：審 Claude／GPT 小改與 UI 改動用 Neon high，省 Carbon 額度）}
+      - {class: gemini-pro, thinking: xhigh, tasks: [ui-small, code-small], role: 一般程式跨家唯讀審查（reviewer_code：審 Claude／GPT 小改與 UI 改動用 Neon xhigh）}
       - {class: gemini-carbon, thinking: high, tasks: [ui-small, code-small], role: 一般程式跨家唯讀審查備援（Neon 不可用時用 Carbon high）}
       - {class: claude-opus, thinking: high, tasks: [ui-small, code-small], role: 一般程式跨家唯讀審查（審 Gemini／GPT 小改與 UI 改動用 Opus high）}
       - {class: claude-sonnet, thinking: high, tasks: [ui-small, code-small], role: 一般程式跨家唯讀審查省額度備援（Sonnet high）}
@@ -136,16 +136,20 @@ levels:
     prework:
       - {class: gemini-pro, thinking: xhigh, role: 前置苦工：讀程式、收資料、重現、列候選與證據，不下結論、不改檔；交由主路由定案}
     route:
+      - class: gemini-pro
+        thinking: xhigh
+        note: 重要統整、設計決策與核心／高風險改動全域優先使用 Neon xhigh（T1）
       - class: claude-fable
         thinking: high
         when: 這次要派的實例本週 Claude 用量未達 80%（未知視為未達，見 usage_signal）
         usage_gate: below_threshold
-        note: 重要統整、設計決策與核心／高風險改動首選 Fable 5.2 high（選配：個人層宣告了 claude-fable 才會出現）
+        note: Neon 不可用或無 Gemini 時，由選配 Fable 5.2 high 接手（個人層宣告了 claude-fable 才會出現）
         pending: >-
           【待驗證】Fable 與 Opus 的週額度是否共池；達 80% 時由上往下自動改走下一順位
       - class: gemini-carbon
         thinking: high
-        note: 對等雙強主路由（Carbon high，與 Claude 主線互補；單一自動派工實例忙碌時優先派 Claude 實例免排隊）
+        fallback_for: gemini-pro
+        note: 無 Neon 實例或 Neon 單模型不可用時由 Carbon high（T1）備援
       - class: antigravity-opus
         thinking: high
         when: 本週 Claude 用量 >= 80%（見 usage_signal），而且任務是 accounting、risk 或 orders
@@ -153,51 +157,59 @@ levels:
         note: 同帳號 Claude & GPT 桶的 Opus 額度備援，只用在這三類
       - class: claude-opus
         thinking: high
-        when: 沒有可用的 Fable 5.2（選配沒宣告，或本週用量 >= 80%），也沒有可用的 Carbon 實例
-        note: 沒有 Fable 的人高級就用這一項（Opus 5.5 high）；有 Fable 的人當額度備援
+        when: 沒有可用的 Gemini 實例與 Fable 5.2（選配沒宣告，或本週用量 >= 80%）
+        note: 沒有 Gemini／Fable 的人高級就用這一項（Opus 5.5 high）；有 Fable 的人當額度備援
       - class: codex-astra
         thinking: high
         trial: gpt-shadow
         note: GPT 可選備援（影子試行）：GPT-6.2-Astra high；只訂 GPT 的人高級用它
     second_opinion:
-      - {class: gemini-carbon, thinking: high, role: 跨家唯讀審查 Claude（Fable／Opus）的產出（Carbon high，審查者不比作者弱）}
+      - {class: gemini-pro, thinking: xhigh, role: 跨家唯讀審查重要產出（Neon xhigh）}
+      - {class: gemini-carbon, thinking: high, role: 跨家唯讀審查重要產出備援（Neon 不可用時用 Carbon high）}
       - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家唯讀審查 Gemini（Carbon／Neon）的重要產出（有 Fable 時用 Fable 5.2 high，不降級用 Opus 審 Carbon）}
       - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 審 GPT 產出（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 重要產出的備援（回報註明審查者是備援）}
       - {class: codex-sol, thinking: high, tasks: [synthesis, major-change, design-decision], usage_gate: below_threshold, role: GPT 可選審查者：審 Claude 或 Gemini 產出（Sol high；Carbon 或 Claude 審查者不可用時接手）}
       - {class: codex-sol, thinking: xhigh, tasks: [accounting, risk, orders], usage_gate: below_threshold, role: GPT 可選審查者：帳務、風控、下單用 Sol xhigh}
       - {class: codex-astra, thinking: high, tasks: [accounting, risk, orders], usage_gate: below_threshold, role: GPT 高風險審查備援（Astra high）}
-      - {class: gemini-pro, thinking: xhigh, author_families: [claude], role: Carbon 不可用時審 Claude Opus 產出的備援（Neon xhigh）}
   higher:
     name: 更高
     prework:
       - {class: gemini-pro, thinking: xhigh, role: 前置苦工：讀程式、重現錯誤、縮小範圍、列假設與證據，不改檔；交由主路由定案}
     route:
-      - {class: claude-opus, thinking: xhigh, note: 維持 Opus 5.5 xhigh（不預設 max）；仍無法收斂或遇高風險架構／重要統整時，有 Fable 才升 Fable 5.2 high}
+      - {class: gemini-pro, thinking: xhigh, note: 難題與反覆驗收優先 Neon xhigh（T1）}
+      - {class: claude-opus, thinking: xhigh, note: 備援 Opus 5.5 xhigh（不預設 max）；仍無法收斂或遇高風險架構／重要統整時，有 Fable 才升 Fable 5.2 high}
+      - {class: gemini-carbon, thinking: high, fallback_for: gemini-pro, note: 無 Neon 實例或 Neon 單模型不可用時由 Carbon high 備援}
       - {class: codex-astra, thinking: xhigh, trial: gpt-shadow, note: GPT 可選備援（影子試行）：難題用 GPT-6.2-Astra xhigh；只訂 GPT 的人用它}
     second_opinion:
-      - {class: gemini-carbon, thinking: high, role: 跨家唯讀審查 Claude Opus 的修法（Carbon high）}
+      - {class: gemini-pro, thinking: xhigh, role: 跨家唯讀審查難題修法（Neon xhigh）}
+      - {class: gemini-carbon, thinking: high, role: 跨家唯讀審查難題修法備援（Neon 不可用時用 Carbon high）}
       - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家唯讀審查 Gemini 的修法（Fable 5.2 high）}
       - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 審 GPT 修法（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 修法的備援}
       - {class: codex-sol, thinking: high, usage_gate: below_threshold, role: GPT 可選審查者：審 Claude 或 Gemini 的修法（Sol high）}
   verify:
     name: 獨立驗收
     route:
-      - {class: claude-opus, thinking: xhigh, role: 高風險主驗收（維持 Opus 5.5 xhigh；失敗或審 Gemini Carbon／Neon 重要產出時，有 Fable 才升 Fable 5.2 high）}
-      - {class: gemini-carbon, thinking: high, role: Gemini 備援主驗收（無 Claude 或 Claude 額度見底時用 Carbon high 獨立驗收，省 Codex 額度供跨家審查；只訂 Gemini 的人用它）}
+      - {class: gemini-pro, thinking: xhigh, role: 獨立驗收首選 Neon xhigh}
+      - {class: claude-opus, thinking: xhigh, role: Neon 不可用時以 Opus xhigh 獨立驗收}
+      - {class: gemini-carbon, thinking: high, fallback_for: gemini-pro, role: Neon 與 Opus 不可用時以 Carbon high 獨立驗收}
       - {class: codex-sol, thinking: xhigh, trial: gpt-shadow, role: GPT 可選備援（影子試行）：獨立驗收用 GPT-6.2-Sol xhigh；只訂 GPT 的人用它}
     second_opinion:
-      - {class: gemini-carbon, thinking: high, role: 跨家唯讀第二意見（作者是 Claude 時用 Carbon high）}
+      - {class: gemini-pro, thinking: xhigh, role: 跨家獨立驗收（Neon xhigh）}
+      - {class: gemini-carbon, thinking: high, role: 跨家獨立驗收備援（Neon 不可用時用 Carbon high）}
       - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家唯讀第二意見（作者是 Gemini Carbon／Neon、而且有 Fable 時用 Fable 5.2 high；日常中級才允許 Opus xhigh）}
       - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 審 GPT 產出（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 產出的備援（回報註明審查者是備援）}
       - {class: codex-sol, thinking: high, usage_gate: below_threshold, role: GPT 可選第二意見：審 Claude 或 Gemini 產出（Sol high）}
   architecture:
     name: 重大架構盲審
     route:
-      - {class: claude-fable, thinking: high, role: 兩階段防迎合盲審（Stage 1 零錨定獨立設計寫盤 → Stage 2 讀提案對決；強制隔離記憶注入；死結才 xhigh）}
-      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 沒有 Fable 時的兩階段盲審（Opus 5.5 xhigh；協定與記憶隔離照 blind_review）}
+      - {class: gemini-pro, thinking: xhigh, role: 兩階段防迎合盲審首選 Neon xhigh（Stage 1 零錨定獨立設計寫盤 → Stage 2 讀提案對決；強制隔離記憶注入）}
+      - {class: claude-fable, thinking: high, role: 兩階段防迎合盲審（有選配 Fable 時跨家對決／備援；強制隔離記憶注入；死結才 xhigh）}
+      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 沒有 Fable 時的兩階段盲審備援（Opus 5.5 xhigh；協定與記憶隔離照 blind_review）}
+      - {class: gemini-carbon, thinking: high, fallback_for: gemini-pro, role: 無 Neon 實例或 Neon 單模型不可用時以 Carbon high 進行兩階段盲審（協定與記憶隔離照 blind_review）}
       - {class: codex-astra, thinking: xhigh, trial: gpt-shadow, role: GPT 可選備援（影子試行）：兩階段盲審用 GPT-6.2-Astra xhigh（協定與記憶隔離照 blind_review）}
     second_opinion:
-      - {class: gemini-carbon, thinking: high, role: 跨家架構盲審（作者或主審是 Claude 時用 Carbon high；強制隔離記憶注入）}
+      - {class: gemini-pro, thinking: xhigh, role: 跨家架構盲審，強制隔離記憶注入（Neon xhigh）}
+      - {class: gemini-carbon, thinking: high, role: 跨家架構盲審，強制隔離記憶注入備援（Neon 不可用時用 Carbon high）}
       - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家架構盲審（作者或主審是 Gemini 時用 Fable 5.2 high；強制隔離記憶注入）}
       - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 作者或主審是 GPT 時的跨家架構盲審（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 的備援（強制隔離記憶注入）}
       - {class: codex-sol, thinking: xhigh, usage_gate: below_threshold, role: GPT 可選跨家架構盲審（Sol xhigh；強制隔離記憶注入）}
@@ -218,15 +230,20 @@ blind_review:
 # 驗收不過時怎麼升級。每次升級都要記進紀錄的 escalations；同設定重跑記 retries。單調往上不循環。
 escalation:
   - {from: gemini-fast, to: gemini-pro, thinking: xhigh, why: Hydrogen xhigh 驗收不過，先升 Neon xhigh 重跑}
-  - {from: gemini-pro, to: claude-opus, thinking: high, why: Neon xhigh 驗收不過，改由 Opus high 定案重跑}
+  - {from: {class: gemini-pro, thinking: xhigh, levels: [medium]}, to: {class: claude-opus, thinking: high}, once: true, when: 有 Claude 實例（原生子代理或 T3）, why: 中級任務 Neon xhigh 驗收不過時換家改由 Opus high 定案重跑（僅一次，不循環）}
+  - {from: {class: gemini-pro, thinking: xhigh, levels: [verify, higher]}, to: {class: claude-opus, thinking: xhigh}, once: true, when: 有 Claude 實例（原生子代理或 T3）, why: 獨立驗收或難題 Neon xhigh 驗收不過時，直接換家改由 Opus xhigh 定案（不降檔至 Opus high，僅一次）}
+  - {from: {class: gemini-pro, thinking: xhigh, levels: [high, architecture]}, to: {class: claude-fable, thinking: high}, once: true, when: 有可用的 Fable 5.2, why: Neon xhigh 驗收不過時換家改由 Fable 5.2 high 定案（僅對調一次，不循環）}
+  - {from: {class: gemini-pro, thinking: xhigh, levels: [high, architecture]}, to: {class: claude-opus, thinking: xhigh}, once: true, when: 沒有可用的 Fable 5.2, why: 沒有 Fable 的人，Neon xhigh 驗收不過時換家改由 Opus xhigh 定案（僅一次；仍不過照 Opus xhigh 的終點停下）}
+  - {from: {class: gemini-pro, thinking: xhigh}, to: stop, after_peer: true, why: Neon xhigh 與跨家定案皆無法收斂（或無跨家實例）時為升級終點，停下來回報【等你決定】}
   - {from: claude-sonnet, to: claude-opus, thinking: same, why: Sonnet 試行的品質保護：驗收不過就用 Opus、同一級 effort 重跑}
-  - {from: medium, to: higher, after_failures: 2, why: 中級任務驗收不過 2 次升到 higher（Opus xhigh）；high 級自己的主路由（Fable／Carbon，都沒有時 Opus high）照下面幾條升，不走這條}
+  - {from: medium, to: higher, after_failures: 2, why: 中級任務驗收不過 2 次升到 higher（Neon xhigh／Opus xhigh）；high 級自己的主路由（Neon／Fable／Carbon，都沒有時 Opus high）照下面幾條升，不走這條}
   - {from: {class: claude-opus, thinking: high, levels: [high]}, to: {class: claude-fable, thinking: high}, when: 有可用的 Fable 5.2, why: high 級 Opus high 備援驗收不過時升到 Fable 5.2 high（中級 Opus high 不走這條，走失敗 2 次升 Opus xhigh）}
   - {from: {class: claude-opus, thinking: xhigh}, to: {class: claude-fable, thinking: high}, when: 有可用的 Fable 5.2, why: Opus xhigh 仍無法收斂或遇高風險架構／重要統整時升到 Fable 5.2 high（max 不預設，僅限使用者明確指定）}
   - {from: {class: gemini-carbon, thinking: high}, to: {class: claude-fable, thinking: high}, once: true, when: 有可用的 Fable 5.2, why: Carbon high 驗收不過時換家改由 Fable 5.2 high 定案（僅對調一次，不循環）}
   - {from: {class: gemini-carbon, thinking: high}, to: {class: claude-opus, thinking: xhigh}, once: true, when: 沒有可用的 Fable 5.2, why: 沒有 Fable 的人，Carbon high 驗收不過時換家改由 Opus xhigh 定案（僅一次；仍不過照 Opus xhigh 的終點停下）}
-  - {from: {class: claude-fable, thinking: high}, to: {class: gemini-carbon, thinking: high}, once: true, when: 有 Gemini Carbon 實例且尚未跑過 Carbon, why: Fable 5.2 high 驗收不過時換家改由 Carbon high 定案（僅對調一次，不循環）}
-  - {from: {class: claude-fable, thinking: high}, to: stop, after_peer: true, why: Fable 5.2 high 與 Carbon high 皆無法收斂（或無跨家實例）時為升級終點，停下來回報【等你決定】（使用者明確指定才開 xhigh／max）}
+  - {from: {class: claude-fable, thinking: high}, to: {class: gemini-pro, thinking: xhigh}, once: true, when: 有 Gemini Neon 實例且尚未跑過 Neon, why: Fable 5.2 high 驗收不過時換家改由 Neon xhigh 定案（僅對調一次，不循環）}
+  - {from: {class: claude-fable, thinking: high}, to: {class: gemini-carbon, thinking: high}, once: true, when: 有 Gemini Carbon 實例且尚未跑過 Carbon, why: Fable 5.2 high 驗收不過且無可用 Neon 時換家改由 Carbon high 定案（僅對調一次，不循環）}
+  - {from: {class: claude-fable, thinking: high}, to: stop, after_peer: true, why: Fable 5.2 high 與 Gemini（Neon／Carbon）皆無法收斂（或無跨家實例）時為升級終點，停下來回報【等你決定】（使用者明確指定才開 xhigh／max）}
   - {from: {class: claude-opus, thinking: high, levels: [high]}, to: {class: claude-opus, thinking: xhigh}, when: 沒有可用的 Fable 5.2, why: 沒有 Fable 的人，high 級 Opus high 驗收不過時升到 Opus xhigh}
   - {from: {class: claude-opus, thinking: xhigh}, to: stop, when: 沒有可用的 Fable 5.2, why: 沒有 Fable 的人以 Opus xhigh 為升級終點，仍不過就停下來回報【等你決定】}
   # GPT（2026-11-30）：同家先升檔、再換 Astra，最後換家一次；單調往上，max／ultra 不在升級鏈裡（使用者明確指定才開）。

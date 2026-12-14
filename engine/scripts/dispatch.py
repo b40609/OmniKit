@@ -4318,9 +4318,6 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                     return False
                 if o.get("author_families") and fam not in o["author_families"]:
                     return False
-                # 政策明訂 gemini-pro（Neon）僅作審 Claude Opus 的備援，不得降級審 Claude Fable
-                if author_class == "claude-fable" and o["class"] == "gemini-pro":
-                    return False
                 # P1-3：來自編譯器計畫的審查選項帶 tier 欄位時，強制守住 reviewer_code <= T3 與 reviewer_arch <= author_tier
                 if o.get("tier") is not None:
                     import routing_compiler
@@ -5381,19 +5378,22 @@ def selftest():
        [o for o in t["high"]["options"] if o["class"] == "claude-fable"][0]["instances"][0] == "native"  # noqa: RUF015
        and [o for o in t["high"]["options"] if o["class"] == "claude-opus"][0]["instances"][0] == "native")  # noqa: RUF015
     high_routes = [o["class"] for o in t["high"]["options"] if o["kind"] == "route"]
-    ok("sample：high 含 synthesis／major-change 且首選 Fable 5.2 high 與 Carbon high；verify／higher 維持 Opus xhigh；雙向對等跨家審查齊備",
+    higher_routes = [(o["class"], o["thinking"]) for o in t["higher"]["options"] if o["kind"] == "route"]
+    arch_routes = [(o["class"], o["thinking"]) for o in t["architecture"]["options"] if o["kind"] == "route"]
+    ok("sample：high／higher／verify／architecture 全域優先 Neon xhigh（保留 Fable／Opus／Carbon 備援）；雙向對等跨家審查齊備",
        "synthesis" in t["high"]["tasks"] and "major-change" in t["high"]["tasks"]
-       and high_routes[:2] == ["claude-fable", "gemini-carbon"]
+       and high_routes[:3] == ["gemini-pro", "claude-fable", "gemini-carbon"]
        and all(t[lv]["options"][0]["kind"] == "prework" and t[lv]["options"][0]["class"] == "gemini-pro" for lv in ("high", "higher"))
        and all(
-           any(o["kind"] == "second_opinion" and o["class"] == "gemini-carbon" and o["thinking"] == "high" for o in t[lv]["options"])
+           any(o["kind"] == "second_opinion" and o["class"] == "gemini-pro" and o["thinking"] == "xhigh" for o in t[lv]["options"])
+           and any(o["kind"] == "second_opinion" and o["class"] == "gemini-carbon" and o["thinking"] == "high" for o in t[lv]["options"])
            and any(o["kind"] == "second_opinion" and o["class"] == "claude-fable" and o["thinking"] == "high" for o in t[lv]["options"])
            for lv in ("high", "higher", "verify", "architecture")
        )
-       and [o for o in t["higher"]["options"] if o["kind"] == "route"][0]["class"] == "claude-opus"  # noqa: RUF015
-       and [o for o in t["higher"]["options"] if o["kind"] == "route"][0]["thinking"] == "xhigh"  # noqa: RUF015
-       and t["verify"]["options"][0]["class"] == "claude-opus" and t["verify"]["options"][0]["thinking"] == "xhigh"
-       and t["architecture"]["options"][0]["class"] == "claude-fable" and t["architecture"]["options"][0]["thinking"] == "high")
+       and higher_routes[:2] == [("gemini-pro", "xhigh"), ("claude-opus", "xhigh")]
+       and t["verify"]["options"][0]["class"] == "gemini-pro" and t["verify"]["options"][0]["thinking"] == "xhigh"
+       and t["verify"]["options"][1]["class"] == "claude-opus" and t["verify"]["options"][1]["thinking"] == "xhigh"
+       and arch_routes[:2] == [("gemini-pro", "xhigh"), ("claude-fable", "high")])
     bare = resolved(pol, None, "claude")
     ok("沒有個人層（同事只有 Claude）：Gemini 與 Antigravity 選項、以及所有跨家第二意見全部跳過（不自己審自己），Claude 原生主路由可用",
        all(o["skip"] for lv in bare.values() for o in lv["options"] if not o["class"].startswith("claude-"))
