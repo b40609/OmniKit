@@ -1,8 +1,7 @@
 """OmniKit 本機控制面板（Control Panel / Cockpit）私有 HTTP + PWA 伺服器。
 
-範圍（Q2，2026-12-09 收斂）：網頁只剩三頁——環境設定、健康診斷、記憶瀏覽（Q16：看、搜、忘、標成已取代）。
-跨專案戰情、對話暫緩與預覽畫廊已移到 T3 DeskCat（D-20261207-02）；這裡的後端模組與既有 API 保留給 DeskCat 與 CLI，
-網頁不再呈現入口。serve 預設按需啟動、不開背景巡檢（要開帶 --with-runtime-poller）。
+D-20261214-01：跨專案總覽為首頁，另有環境設定、健康診斷、記憶瀏覽。
+serve 預設巡檢，環境設定可切換登入常駐與巡檢。CLI 可用 --no-runtime-poller 單次停用。
 
 安全邊界：
 - 預設只綁定 127.0.0.1:3780，在 Windows 強制啟用 SO_EXCLUSIVEADDRUSE 防雙進程搶同埠（P0-1），埠被佔用時支援自動順移 3780..3789。
@@ -211,9 +210,9 @@ def _collect_tripwire_summary(state_dir: Path) -> dict[str, Any]:
     }
 
 
-def _autostart_installed(state_dir: Path) -> bool:
+def _autostart_installed(state_dir: Path, appdata: Path | None = None) -> bool:
     if os.name == "nt":
-        appdata = Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
+        appdata = appdata or Path(os.environ.get("APPDATA") or (Path.home() / "AppData" / "Roaming"))
         lnk = appdata / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Startup" / "OmniKit Cockpit 自動啟動.lnk"
         return lnk.is_file()
     return (state_dir / "cockpit" / "autostart-cockpit.ps1").is_file()
@@ -271,12 +270,14 @@ class RuntimePoller(threading.Thread):
                 runtime = self.app.poll_once()
                 self.rounds += 1
                 self.last_ok_at = runtime.get("generated_at")
+                self.last_error = None
                 wait_s = self.interval or float(runtime.get("poll_interval_s") or wait_s)
             except Exception as exc:  # noqa: BLE001  這一輪失敗就不寫心跳，下一輪再試；執行緒不能死
                 self.errors += 1
                 self.last_error = collector.sanitize(f"{type(exc).__name__}: {exc}", 200)
                 sys.stderr.write(f"[cockpit-poller] 這一輪巡檢失敗：{traceback.format_exc()}\n")
-            self._halt.wait(max(0.2, wait_s - (time.monotonic() - started)))
+            # 專案多或離線時，慢輪次也留出休息時間，避免連續重掃。
+            self._halt.wait(max(0.2, wait_s / 4, wait_s - (time.monotonic() - started)))
 
 
 class CockpitApp:
@@ -325,6 +326,7 @@ class CockpitApp:
         self.wake = probes.WakeDetector()
         self.poller: RuntimePoller | None = None
         self._scan_lock = threading.Lock()
+        self._overview_lock = threading.Lock()
         self._runtime: dict[str, Any] | None = None
         self._runtime_at = 0.0
         self._runtime_signature: tuple | None = None
@@ -357,6 +359,10 @@ class CockpitApp:
 
     def _is_isolated_home(self) -> bool:
         return os.path.normcase(str(self.home_dir.resolve())) != os.path.normcase(str(Path.home().resolve()))
+
+    def startup_appdata(self) -> Path | None:
+        # 顯式注入的測試家目錄必須同時隔離 Startup 捷徑和工作排程。
+        return self.home_dir / "AppData" / "Roaming" if self._is_isolated_home() else None
 
     def _scoped_which(self, name: str) -> str | None:
         iso = self._is_isolated_home()
@@ -436,8 +442,7 @@ class CockpitApp:
                 self._runtime = runtime
                 self._runtime_at = time.monotonic()
                 self._runtime_signature = signature
-                if not persist:
-                    self._runtime_persisted = False
+                self._runtime_persisted = False
             if persist:
                 try:
                     collector.write_snapshot(self.state_dir, runtime=runtime)
@@ -492,12 +497,30 @@ class CockpitApp:
 
     def poll_once(self) -> dict[str, Any]:
         """背景巡檢的一輪：掃描、寫快照，順便補接新 T3 帳號，並更新自己的心跳。"""
-        runtime = self.refresh_runtime(tick=True)
-        if self._snapshot_error:
-            raise OSError(f"snapshot.json 寫不進去：{self._snapshot_error}")
+        # 即使沒開網頁也要推進 W1 欄位。每輪只發布一份完整快照，失敗不續心跳。
+        with self._overview_lock:
+            runtime = self.refresh_runtime(tick=True, persist=False)
+            data = collector.collect_overview(
+                self.state_dir, default_repo_root=self.default_repo_root, t3_runner=self.t3_runner,
+                runtime=runtime, home=self.home_dir, now=collector.parse_timestamp(runtime["generated_at"]),
+                tag_budget_s=1.0,
+            )
+            self._publish_overview(data, runtime)
         self._check_home_watch()
         self._write_poller_heartbeat(runtime)
         return runtime
+
+    def _publish_overview(self, data: dict[str, Any], runtime: dict[str, Any]) -> None:
+        try:
+            collector.write_snapshot(self.state_dir, data, runtime=runtime)
+        except OSError as exc:
+            self._snapshot_error = collector.sanitize(exc, 200)
+            raise
+        self._snapshot_error = None
+        with self._lock:
+            if self._runtime is runtime:
+                self._runtime_persisted = self._overview_persisted = True
+                self._cache["overview"] = (time.monotonic(), data)
 
     def poller_heartbeat_path(self) -> Path:
         return collector.cockpit_dir(self.state_dir) / "poller-heartbeat.json"
@@ -528,10 +551,34 @@ class CockpitApp:
         if self.poller is not None:
             self.poller.stop()
 
+    def configure_poller(self, enabled: bool) -> None:
+        """持久化巡檢偏好，讓當前服務與 watchdog 同步切換，避免重複啟動。"""
+        import kit
+
+        with self._mutate_lock:
+            if self.poller and self.poller._halt.is_set() and self.poller.is_alive():
+                raise ValueError("上一輪巡檢正在結束，請稍後再試")
+            path = collector.cockpit_dir(self.state_dir) / "server.json"
+            info = json.loads(collector.read_utf8(path)) if path.is_file() else {}
+            if info and info.get("instance") != self.instance:
+                raise ValueError("控制台已更換，請重新載入")
+            kit.patch(self.state_dir, machine_patch={"server": {"runtime_poller": enabled}}, mirror_profile=False)
+            if info:
+                info["poller"] = enabled
+                collector.write_utf8_atomic(path, json.dumps(info, ensure_ascii=False, indent=2) + "\n")
+            if enabled:
+                self.start_runtime_poller()
+            else:
+                self.stop_runtime_poller()
+                if self.poller:
+                    self.poller.join(timeout=1)
+            self.invalidate("bootstrap")
+
     def poller_status(self) -> dict[str, Any]:
         """監控者自己的狀態：背景巡檢有沒有在跑、它的心跳由 stale_check 判定是不是新鮮。"""
         out: dict[str, Any] = {
-            "running": bool(self.poller is not None and self.poller.is_alive()),
+            "running": bool(self.poller and self.poller.is_alive() and not self.poller._halt.is_set()),
+            "stopping": bool(self.poller and self.poller.is_alive() and self.poller._halt.is_set()),
             "rounds": self.poller.rounds if self.poller else 0,
             "errors": self.poller.errors if self.poller else 0,
             "last_error": self.poller.last_error if self.poller else None,
@@ -606,6 +653,10 @@ class CockpitApp:
         return {**res, "layers": probes.describe_layers(self.state_dir, pid, root), "runtime": by_id.get(pid.lower())}
 
     def get_overview(self, *, force_sync: bool = False, read_only: bool = False) -> dict[str, Any]:
+        with self._overview_lock:
+            return self._get_overview(force_sync=force_sync, read_only=read_only)
+
+    def _get_overview(self, *, force_sync: bool, read_only: bool, require_write: bool = False) -> dict[str, Any]:
         if read_only:
             force_sync = False
         now_m = time.monotonic()
@@ -617,16 +668,10 @@ class CockpitApp:
                 if cached and (now_m - cached[0]) < self.cache_ttl:
                     data = cached[1]
                     need_persist_cached = (not read_only) and (not self._overview_persisted)
-        if data is not None and need_persist_cached:
-            runtime = self.current_runtime(persist=True)
-            try:
-                collector.write_snapshot(self.state_dir, data, runtime=runtime)
-                with self._lock:
-                    self._overview_persisted = True
-            except OSError:
-                pass
+        if data is not None and not need_persist_cached:
+            return {**data, "reconcile": self.reconciler.snapshot()}
+        runtime = self.current_runtime(persist=False)
         if data is None:
-            runtime = self.current_runtime(persist=not read_only)
             data = collector.collect_overview(
                 self.state_dir,
                 sync=force_sync,
@@ -635,16 +680,16 @@ class CockpitApp:
                 runtime=runtime,
                 home=self.home_dir,
             )
-            persisted = False
-            if not read_only:
-                try:
-                    collector.write_snapshot(self.state_dir, data, runtime=runtime)
-                    persisted = True
-                except OSError:
-                    pass
+        if read_only:
             with self._lock:
                 self._cache["overview"] = (time.monotonic(), data)
-                self._overview_persisted = persisted
+                self._overview_persisted = False
+        else:
+            try:
+                self._publish_overview(data, runtime)
+            except OSError:
+                if require_write:
+                    raise
         return {**data, "reconcile": self.reconciler.snapshot()}
 
     def get_snapshot(self) -> dict[str, Any]:
@@ -673,9 +718,10 @@ class CockpitApp:
 
     def refresh_snapshot(self) -> dict[str, Any]:
         """強制透過既有採集器重寫一次 snapshot.json 並回讀磁碟快照。"""
-        self.invalidate("overview")
-        self.get_overview(force_sync=False)
-        return self.get_snapshot()
+        with self._overview_lock:
+            self.invalidate("overview")
+            self._get_overview(force_sync=False, read_only=False, require_write=True)
+            return self.get_snapshot()
 
     def get_tools(self, *, force: bool = False) -> dict[str, Any]:
         now_m = time.monotonic()
@@ -818,7 +864,7 @@ class CockpitApp:
             "registered_projects_count": len(cfg.get("projects") or []),
             "status_repo": status_mode,
             "tripwire": tripwire,
-            "autostart_enabled": _autostart_installed(self.state_dir),
+            "autostart_enabled": _autostart_installed(self.state_dir, self.startup_appdata()),
             "cli_shortcuts": shortcuts,
         }
         with self._lock:
@@ -1811,8 +1857,14 @@ def _make_handler(app: CockpitApp):
                     self._send_json(HTTPStatus.OK, {"ok": True, "imported": imported})
                     return
 
-                if path == "/api/autostart":
-                    enable = bool(body.get("enabled", True))
+                if path in ("/api/autostart", "/api/runtime/poller"):
+                    enable = body.get("enabled")
+                    if not isinstance(enable, bool):
+                        raise ValueError("enabled 必須是布林值")
+                    if path == "/api/runtime/poller":
+                        app.configure_poller(enable)
+                        self._send_json(HTTPStatus.OK, {"ok": True, "poller": app.poller_status()})
+                        return
                     cockpit_top = collector.ROOT / "scripts" / "cockpit.py"
                     import importlib.util
 
@@ -1821,15 +1873,20 @@ def _make_handler(app: CockpitApp):
                         raise RuntimeError("載入啟動管理模組失敗")
                     mod = importlib.util.module_from_spec(spec)
                     spec.loader.exec_module(mod)
-                    res = mod.manage_autostart(
-                        app.state_dir,
-                        action="install" if enable else "uninstall",
-                        repo_root=app.repo_root,
-                        port=self.server.server_address[1],
-                        start_now=False,
-                    )
-                    kit_mod.patch(app.state_dir, machine_patch={"server": {"autostart": enable, "port": self.server.server_address[1]}})
-                    app.invalidate("bootstrap")
+                    with app._mutate_lock:
+                        res = mod.manage_autostart(
+                            app.state_dir,
+                            action="install" if enable else "uninstall",
+                            repo_root=app.repo_root,
+                            appdata=app.startup_appdata(),
+                            port=self.server.server_address[1],
+                            start_now=False,
+                        )
+                        kit_mod.patch(app.state_dir, machine_patch={"server": {
+                            "autostart": res["installed"], "port": self.server.server_address[1],
+                            "mode": "autostart" if res["installed"] else "on_demand",
+                        }}, mirror_profile=False)
+                        app.invalidate("bootstrap")
                     self._send_json(HTTPStatus.OK, {"ok": True, "autostart": res})
                     return
 

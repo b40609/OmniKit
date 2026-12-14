@@ -1,11 +1,10 @@
-// OmniKit 控制台（Q2 收斂版）：只有三頁——環境設定、健康診斷、記憶瀏覽（Q16：看、搜、忘、標成已取代）。
-// 跨專案戰情、對話暫緩與預覽畫廊已移到 T3 DeskCat；這裡不再呈現入口，也不做背景輪詢。
+// D-20261214-01：總覽、環境設定、健康診斷、記憶瀏覽。背景採集由伺服器負責。
 "use strict";
 
-const TABS = ["settings", "health", "memory"];
+const TABS = ["overview", "settings", "health", "memory"];
 const KINDS = [["decision", "決策"], ["pitfall", "踩坑"], ["summary", "收尾摘要"]];
 const STATUS_LABEL = { active: "現役", superseded: "已取代", proposed: "待確認", retracted: "已撤回", forgotten: "已忘掉" };
-const state = { token: null, writable: false, tab: "settings", loaded: {}, memProject: "", memKind: "pitfall", memView: null, memSearch: null, armed: "", armedBtn: null };
+const state = { token: null, writable: false, tab: "overview", loaded: {}, memProject: "", memKind: "pitfall", memView: null, memSearch: null, armed: "", armedBtn: null };
 
 // 兩段確認：同時間只會有一顆按鈕在等第二下；換按鈕、換分頁或重繪時把上一顆的文字復原
 function disarm() {
@@ -56,7 +55,7 @@ function toast(msg, kind = "ok") {
 }
 
 function setTab(tab) {
-  if (!TABS.includes(tab)) tab = "settings";
+  if (!TABS.includes(tab)) tab = "overview";
   disarm();
   state.tab = tab;
   for (const t of TABS) $(`#tab-${t}`).hidden = t !== tab;
@@ -65,18 +64,127 @@ function setTab(tab) {
   });
   if (location.hash !== `#${tab}`) history.replaceState(null, "", `#${tab}`);
   $("#main-scroll").scrollTop = 0;
-  if (!state.loaded[tab]) {
+  clearTimeout(overviewTimer);
+  clearTimeout(settingsTimer);
+  if (tab === "overview") { loadOverview(); return; }
+  if (tab === "settings" || !state.loaded[tab]) {
     state.loaded[tab] = true;
     ({ settings: loadSettings, health: loadHealth, memory: loadMemoryProjects })[tab]();
   }
 }
 
-// ---------- 環境設定 ----------
-async function loadSettings() {
-  const root = $("#settings-root");
-  root.innerHTML = '<p class="muted">載入中…</p>';
+// ---------- 總覽 ----------
+const lanes = { blocked_on_me: "等你", ready_to_settle: "待收尾", active: "執行中", stale_pending: "擱置待決", parked: "停泊", stale: "過期" };
+const owners = { user: "你", agent: "Agent", parked: "停泊", unassigned: "待分派" };
+let overview, overviewTimer, filter = "";
+const pending = (p) => ["stale_pending", "active_deferred"].includes(p.block_tier);
+function localTime(value) {
+  const date = new Date(value);
+  return value && Number.isFinite(+date) ? date.toLocaleString("zh-TW", { hour12: false }) : "尚無紀錄";
+}
+function inboxRow(p, item = {}) {
+  const url = [item.open_url, p.primary_t3_url, p.mainline?.link].find((v) =>
+    /^(?:t3-thread|t3):\/\/|^https:\/\/app\.t3\.codes\/|^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(v));
+  const reason = pending(p) ? p.stale_block_reasons?.join("、") || "稍後再看" : item.reason || p.block_reasons?.join("、");
+  return `<div class="row-between inbox-row">
+    <div><strong>${esc(p.name)}</strong>${item.title && item.title !== p.name ? ` · ${esc(item.title)}` : ""}
+    <div class="sub">${esc(reason)}</div></div>
+    ${url ? `<a href="${esc(url)}" aria-label="開啟 ${esc(item.title || p.name)}">開啟 ↗</a>` : ""}
+  </div>`;
+}
+
+function milestoneCard(p) {
+  const m = p.milestone || {};
+  const done = Number(m.milestones_done ?? m.done), total = Number(m.milestones_total ?? m.total);
+  const pct = Math.max(0, Math.min(100, Number(m.pct ?? Math.round(done / total * 100))));
+  const measured = total > 0 && Number.isFinite(done) && Number.isFinite(pct);
+  const phase = m.current_phase || "尚未設定階段";
+  return `<article class="card project">
+    <div class="row-between wrap"><h3>${esc(p.name)}</h3>
+      <span class="badge ${p.block_tier === "urgent_blocked" ? "badge-warn" : ""}">${esc(lanes[p.lane] || p.lane_label)}</span></div>
+    <div class="row-between wrap"><strong>${esc(phase)}</strong>
+      <span class="small">${measured ? `${done}/${total} (${pct}%)` : "尚無里程碑數量"}</span></div>
+    ${measured ? `<progress aria-label="${esc(p.name)}進度" value="${pct}" max="100"></progress>` : ""}
+    <dl><dt>下一步</dt><dd>${esc(m.next_milestone || "待確認")}</dd>
+      <dt>球權</dt><dd>${esc(owners[m.ball_owner] || m.ball_owner || "待分派")}</dd>
+      <dt>結論</dt><dd>${esc(p.now?.conclusions?.[0] || "尚無紀錄")}</dd></dl>
+    ${p.stale ? `<div class="small stale">過期 · ${esc(p.stale_reasons?.join("、") || p.last_activity_age || "請確認近況")}</div>` : ""}
+  </article>`;
+}
+
+function renderMilestones() {
+  const projects = overview.projects.filter((p) => !filter || (filter === "stale" ? p.stale :
+    filter === "stale_pending" ? pending(p) : p.lane === filter));
+  document.querySelectorAll("[data-lane]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.lane === filter)));
+  $("#filter-reset").hidden = !filter;
+  $("#milestone-heading").textContent = `專案里程碑 · ${filter ? lanes[filter] + " " : ""}${projects.length}`;
+  $("#milestones").innerHTML = projects.map(milestoneCard).join("") || '<p class="muted">目前沒有符合的專案。</p>';
+}
+
+function renderOverview(data) {
+  overview = data;
+  const group = $("#overview-filters");
+  if (!group.childElementCount) {
+    group.innerHTML = Object.entries(lanes).map(([k, label]) =>
+      `<button type="button" data-lane="${k}">${label}<strong></strong></button>`).join("");
+  }
+  for (const b of group.children) b.querySelector("strong").textContent = data.summary[b.dataset.lane] ?? 0;
+  const urgent = data.projects.filter((p) => p.block_tier === "urgent_blocked");
+  $("#urgent").innerHTML = urgent.map((p) => {
+    const items = (data.attention_queue || []).filter((i) => i.kind === "needs_me" && i.project_id === p.id &&
+      !p.stale_waiting_thread_ids?.includes(i.thread_id));
+    return items.length ? items.map((i) => inboxRow(p, i)).join("") : inboxRow(p);
+  }).join("") || '<p class="muted">目前沒有等你回覆的項目。</p>';
+  const later = data.projects.filter(pending);
+  $("#pending").hidden = !later.length;
+  $("#pending summary").textContent = `擱置待決與暫緩 · ${later.length}`;
+  $("#pending div").innerHTML = later.map((p) => inboxRow(p)).join("");
+  renderMilestones();
+  $("#overview-content").hidden = false;
+  $("#overview-time").textContent = `更新於 ${localTime(data.overview_generated_at || data.generated_at)}`;
+}
+
+async function loadOverview(refresh = false) {
+  const btn = $("#overview-refresh");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  clearTimeout(overviewTimer);
   try {
-    const b = await api("/api/bootstrap");
+    const data = refresh ? await api("/api/snapshot/refresh", { method: "POST", body: {} }) :
+      await api(overview ? "/api/snapshot" : "/api/overview");
+    // 唯讀冷啟動可能比磁碟上的舊快照新，切回總覽時不要倒退。
+    const last = overview?.overview_generated_at || overview?.generated_at;
+    if (!refresh && last && Date.parse(data.overview_generated_at || data.generated_at) < Date.parse(last)) return;
+    if (data.summary && Array.isArray(data.projects)) renderOverview(data);
+    else if (!refresh) renderOverview(await api("/api/overview"));
+    else throw new Error("快照未寫入");
+  } catch (e) {
+    $("#overview-time").textContent = `${overview ? "保留上次資料，" : ""}更新失敗：${e.message}`;
+  } finally {
+    btn.disabled = false;
+    if (!document.hidden && state.tab === "overview") overviewTimer = setTimeout(loadOverview, 60000);
+  }
+}
+document.addEventListener("visibilitychange", () => {
+  clearTimeout(overviewTimer);
+  if (!document.hidden && state.tab === "overview") loadOverview();
+});
+
+// ---------- 環境設定 ----------
+let settingsTimer;
+async function loadSettings(quiet = false) {
+  clearTimeout(settingsTimer);
+  const root = $("#settings-root");
+  if (!quiet) root.innerHTML = '<p class="muted">載入中…</p>';
+  try {
+    const [b, runtime] = await Promise.all([api("/api/bootstrap"), api("/api/runtime")]);
+    const { poller, watchdog } = runtime;
+    const heartbeat = poller.heartbeat;
+    const toggle = (id, label, on, detail) => `<div class="row-between service">
+      <div><strong>${label}</strong> · ${on ? "已開啟" : "已關閉"}<div class="sub">${esc(detail)}</div></div>
+      <button type="button" class="btn" data-write-only id="${id}-toggle" aria-label="${label}" role="switch"
+        aria-checked="${on}" ${id === "poller" && poller.stopping ? "disabled" : ""}>${on ? "關閉" : "開啟"}</button>
+    </div>`;
     const agents = (b.installed_agents || []).join("、") || "（未偵測到）";
     const drifts = (b.drifts || []).length;
     const dc = b.done_check || "log";
@@ -99,16 +207,17 @@ async function loadSettings() {
         <p class="readonly-only muted">目前：${esc(dc)}</p>
       </div>
       <div class="card">
-        <h2>啟動方式</h2>
-        <p class="muted">預設按需啟動（<code>/ok 面板</code> 或 <code>uv run scripts/cockpit.py serve</code>），不常駐、不開機自啟、不做背景巡檢。</p>
-        <div class="row-between wrap">
-          <span>${b.autostart_enabled ? '舊版登入自動啟動：<span class="badge badge-warn">偵測到殘留</span>' : '啟動模式：<span class="badge badge-ok">按需啟動（不開機自啟）</span>'}</span>
-          <span class="btn-row" data-write-only>
-            ${b.autostart_enabled ? '<button type="button" class="btn" id="autostart-toggle" data-enable="0">關閉自動啟動</button>' : ""}
-            <button type="button" class="btn btn-danger" id="server-stop">關閉控制台</button>
-          </span>
+        <h2>常駐與巡檢</h2>
+        ${toggle("autostart", "開機自動常駐", b.autostart_enabled,
+          `登入後啟動控制台。每 10 分鐘檢查服務的看門狗${watchdog.installed ? "已安裝" : "未安裝"}${watchdog.breaker_open ? "，已暫停重啟" : ""}。`)}
+        ${toggle("poller", "背景輕量巡檢", poller.running,
+          poller.stopping ? "正在結束本輪巡檢…" : `每 ${runtime.poll_interval_s || 60} 秒更新總覽與心跳。${poller.running ? heartbeat?.verdict || "等待首次巡檢" : ""} · ${localTime(heartbeat?.last_success_ts)}`)}
+        ${poller.last_error ? `<p class="notice notice-err break">${esc(poller.last_error)}</p>` : ""}
+        <div class="btn-row" data-write-only>
+          <button type="button" class="btn btn-danger" id="server-stop">關閉控制台</button>
         </div>
       </div>`;
+    if (state.tab === "settings" && poller.stopping) settingsTimer = setTimeout(() => loadSettings(true), 2000);
   } catch (e) {
     root.innerHTML = `<div class="notice notice-err">讀取設定失敗：${esc(e.message)}</div>`;
   }
@@ -123,10 +232,23 @@ document.addEventListener("click", async (ev) => {
       await api("/api/settings", { method: "PATCH", body: { done_check: t.dataset.doneCheck } });
       toast("已更新完工回執模式");
       state.loaded.settings = false; loadSettings();
-    } else if (t.id === "autostart-toggle") {
-      await api("/api/autostart", { method: "POST", body: { enabled: false } });
-      toast("已關閉舊版自動啟動");
-      state.loaded.settings = false; loadSettings();
+    } else if (t.id === "overview-refresh") {
+      await loadOverview(true);
+    } else if (t.dataset.lane || t.id === "filter-reset") {
+      filter = filter === t.dataset.lane ? "" : t.dataset.lane || "";
+      renderMilestones();
+    } else if (t.id === "autostart-toggle" || t.id === "poller-toggle") {
+      const enabled = t.getAttribute("aria-checked") !== "true";
+      const path = t.id === "autostart-toggle" ? "/api/autostart" : "/api/runtime/poller";
+      t.disabled = true;
+      try {
+        const result = await api(path, { method: "POST", body: { enabled } });
+        const wd = result.autostart?.watchdog;
+        if (wd && (wd.error || wd.installed !== enabled)) toast(wd.error || wd.reason || "看門狗設定未同步", "err");
+        else toast(`${t.getAttribute("aria-label")}已${enabled ? "開啟" : "關閉"}`);
+      } finally {
+        await loadSettings();
+      }
     } else if (t.id === "server-stop") {
       if (state.armed !== "server-stop") { arm(t, "server-stop", "再按一次確認關閉"); return; }
       disarm();
@@ -342,7 +464,7 @@ async function boot() {
   document.body.classList.toggle("is-readonly", !state.writable);
   $("#readonly-banner").hidden = state.writable;
   $("#mode-meta").textContent = state.writable ? "本機" : "唯讀";
-  setTab((location.hash || "").replace("#", "") || "settings");
+  setTab((location.hash || "").replace("#", "") || "overview");
 }
 window.addEventListener("hashchange", () => setTab((location.hash || "").replace("#", "")));
 if ("serviceWorker" in navigator) {

@@ -214,13 +214,13 @@ def test_api_snapshot_remote_readonly_and_refresh_blocked(short_tmp: Path) -> No
 
 
 def test_w3a_static_assets_include_b2_contract_and_w4_guards() -> None:
-    """Q2（2026-12-09）後：b2 戰情首頁已移到 T3 DeskCat，網頁不再消費 /api/snapshot（後端 b2 契約測試保留），且未違反行動端底線。"""
+    """D-20261214-01：重新使用總覽快照，不改 b2 後端契約與行動端底線。"""
     app_js = (ROOT / "engine" / "cockpit" / "static" / "app.js").read_text(encoding="utf-8")
     style_css = (ROOT / "engine" / "cockpit" / "static" / "style.css").read_text(encoding="utf-8")
     sw_js = (ROOT / "engine" / "cockpit" / "static" / "sw.js").read_text(encoding="utf-8")
 
-    assert "/api/snapshot" not in app_js
+    assert '"/api/snapshot"' in app_js and '"/api/snapshot/refresh"' in app_js
 
     # 樣式不可出現 100vh（行動端底線禁用）
     assert "100vh" not in style_css
-    assert "omnikit-cockpit-v8" in sw_js
+    assert "omnikit-cockpit-v9" in sw_js

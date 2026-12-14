@@ -11,7 +11,7 @@
   uv run scripts/cockpit.py launch [--host 127.0.0.1] [--port 3780] [--open] [--json]
   uv run scripts/cockpit.py open [--port 3780]
   uv run scripts/cockpit.py stop [--json]
-  uv run scripts/cockpit.py serve [--host 127.0.0.1] [--port 3780] [--strict-port] [--open]
+  uv run scripts/cockpit.py serve [--host 127.0.0.1] [--port 3780] [--strict-port] [--open] [--no-runtime-poller]
   uv run scripts/cockpit.py snapshot [--json] [--sync] [--write]
   uv run scripts/cockpit.py register --name <名稱> [--path <目錄>] [--id <代號>] [--parked|--unpark]
   uv run scripts/cockpit.py autostart [--install|--uninstall|--status] [--port 3780] [--no-watchdog]
@@ -20,8 +20,8 @@
   uv run scripts/cockpit.py --selftest
 
 監控者自保（控制平面 L1）：
-- serve 預設按需啟動、不開背景巡檢（Q2：跨專案戰情已移到 T3 DeskCat）；要舊行為帶 --with-runtime-poller
-  （每 60 秒掃一輪探針，寫 snapshot.json 與 poller-heartbeat.json）。沒開巡檢時 server.json 記 poller: false，看門狗不查心跳。
+- D-20261214-01：serve、launch 與登入常駐共用巡檢設定，預設每 60 秒更新總覽快照與心跳。
+  --no-runtime-poller 只停用本次巡檢，server.json 記 poller: false，讓看門狗略過心跳。
 - watchdog-tick 是「看監控者的人」：面板沒回應就馬上重啟；背景巡檢的心跳連續兩次都過期也重啟；
   每小時最多重啟 3 次，超過就停手（熔斷），紀錄在 ~/.omnikit/cockpit/watchdog-state.json。
 - autostart --install 會順手登記一個使用者層級、不用系統管理員的工作排程（每 10 分鐘跑一次 watchdog-tick，沒有黑窗）；
@@ -219,7 +219,7 @@ def build_autostart_ps1(
         "} catch {}\n"
         f"$LogDir = '{_ps_sq(log_file.parent)}'\n"
         "New-Item -ItemType Directory -Force -Path $LogDir | Out-Null\n"
-        f"Start-Process -FilePath '{_ps_sq(uv_exe)}' -ArgumentList @('run', '{_ps_sq(cockpit_script)}', '--state-dir', '{_ps_sq(state_dir)}', 'serve', '--host', $HostAddr, '--port', \"$Port\"{strict_arg}) "
+        f"Start-Process -FilePath '{_ps_sq(uv_exe)}' -ArgumentList @('run', '\"{_ps_sq(cockpit_script)}\"', '--state-dir', '\"{_ps_sq(state_dir)}\"', 'serve', '--host', $HostAddr, '--port', \"$Port\"{strict_arg}) "
         f"-WorkingDirectory '{_ps_sq(repo_root)}' -WindowStyle Hidden -RedirectStandardOutput '{_ps_sq(log_file)}' -RedirectStandardError '{_ps_sq(err_file)}'\n"
     )
 
@@ -365,14 +365,14 @@ def launch_on_demand(
     auto_ps1 = cockpit_dir / "autostart-cockpit.ps1"
     if auto_ps1.is_file():
         try:
-            auto_ps1.write_text(build_autostart_ps1(repo_root, state_dir, host=host, port=preferred_port, strict_port=True), encoding="utf-8")
+            auto_ps1.write_text(build_autostart_ps1(repo_root, state_dir, host=host, port=preferred_port, strict_port=True), encoding="utf-8-sig")
         except OSError:
             pass
     if os.name == "nt":
         ps1_path = cockpit_dir / "launch-on-demand.ps1"
         ps1_path.write_text(
             build_autostart_ps1(repo_root, state_dir, host=host, port=preferred_port, strict_port=False),
-            encoding="utf-8",
+            encoding="utf-8-sig",
         )
         ps_exe = str(Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe")
         _spawn_detached_windows(ps_exe, ps1_path, repo_root)
@@ -702,7 +702,7 @@ def manage_autostart(
 
     if action == "install":
         os.makedirs(_win_fs_path(ps1_path.parent), exist_ok=True)
-        ps1_bytes = build_autostart_ps1(repo_root, state_dir, host=host, port=port, strict_port=True).encode("utf-8")
+        ps1_bytes = build_autostart_ps1(repo_root, state_dir, host=host, port=port, strict_port=True).encode("utf-8-sig")
         collector.fs_retry(Path(ps1_fs).write_bytes, ps1_bytes)
         if os.name == "nt":
             os.makedirs(_win_fs_path(lnk_path.parent), exist_ok=True)
@@ -891,7 +891,7 @@ def manage_watchdog_task(
     out: dict[str, Any] = {"managed": True, "task_name": name, "interval_min": WATCHDOG_INTERVAL_MIN, "script": str(ps1_path)}
     if action == "install":
         cdir.mkdir(parents=True, exist_ok=True)
-        ps1_path.write_text(build_watchdog_ps1(repo_root, state_dir, host=host, port=port), encoding="utf-8")
+        ps1_path.write_text(build_watchdog_ps1(repo_root, state_dir, host=host, port=port), encoding="utf-8-sig")
         xml_path.write_text(build_watchdog_task_xml(ps1_path, repo_root), encoding="utf-16")
         rc, text = run(["/Create", "/TN", name, "/XML", str(xml_path), "/F"])
         out["installed"] = rc == 0
@@ -990,7 +990,7 @@ def watchdog_tick(
         hb_path = cdir / "poller-heartbeat.json"
         verdict = "MISSING"
         if info.get("poller") is False:
-            verdict = "PAUSED"  # 按需啟動、沒開背景巡檢（Q2）：本來就不寫心跳，不能拿心跳判它卡死
+            verdict = "PAUSED"  # 使用者暫停或指定 --no-runtime-poller：本來就不寫心跳，不能拿心跳判它卡死
         elif hb_path.is_file():
             res = probes.stale_check.check_file(hb_path, ref, {})
             verdict = res["verdict"]
@@ -1589,8 +1589,10 @@ def main() -> int:
     p_serve.add_argument("--port", type=int, default=3780, help="監聽埠號（預設 3780）")
     p_serve.add_argument("--strict-port", action="store_true", help="禁止連接埠自動順移（供登入自啟／Tailscale 綁定使用）")
     p_serve.add_argument("--open", action="store_true", help="啟動後自動開啟瀏覽器")
-    p_serve.add_argument("--with-runtime-poller", action="store_true",
-                         help="也帶起跨專案背景巡檢（預設不開；Q2 後跨專案戰情由 T3 DeskCat 負責）")
+    poll = p_serve.add_mutually_exclusive_group()
+    poll.add_argument("--with-runtime-poller", action="store_true", default=None, help="本次強制啟用背景巡檢")
+    poll.add_argument("--no-runtime-poller", action="store_false", dest="with_runtime_poller",
+                      help="本次停用背景巡檢（未指定時沿用環境設定，預設啟用）")
 
     p_snap = sub.add_parser("snapshot", help="輸出跨專案指揮台狀態快照")
     p_snap.add_argument("--json", action="store_true", help="輸出 UTF-8 JSON")
@@ -1736,7 +1738,11 @@ def main() -> int:
     app = server.CockpitApp(state_dir=sdir)
     httpd = server.bind_server(host, port, app=app, strict_port=strict_port)
     actual_port = httpd.server_address[1]
-    with_poller = bool(getattr(args, "with_runtime_poller", False))
+    with_poller = getattr(args, "with_runtime_poller", None)
+    if with_poller is None:
+        import kit
+
+        with_poller = kit.load(sdir)["machine"]["server"].get("runtime_poller", True) is not False
     write_server_info(sdir, host=host, port=actual_port, app=app, poller=with_poller)
     if with_poller:
         app.start_runtime_poller()   # 背景巡檢：每輪寫 snapshot.json 與自己的心跳，看門狗靠那份心跳知道它還活著

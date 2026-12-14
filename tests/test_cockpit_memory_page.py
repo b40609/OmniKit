@@ -198,24 +198,29 @@ def test_memory_view_rejects_bad_project_id(box):
         memory_view.project_view(box["state"], "NoSuchProj", env=box["env"], home=box["home"])
 
 
-def test_static_ui_converged_to_three_pages():
+def test_static_ui_overview_first_four_pages():
     html = (STATIC / "index.html").read_text(encoding="utf-8")
     js = (STATIC / "app.js").read_text(encoding="utf-8")
     sw = (STATIC / "sw.js").read_text(encoding="utf-8")
-    assert sorted(set(re.findall(r'data-tab="([a-z]+)"', html))) == ["health", "memory", "settings"]
+    assert sorted(set(re.findall(r'data-tab="([a-z]+)"', html))) == ["health", "memory", "overview", "settings"]
+    assert re.findall(r'data-tab="([a-z]+)"', html) == ["overview", "settings", "health", "memory"] * 2
+    assert '|| "overview");' in js and 'id="tab-overview"' in html
+    for required in ("/api/overview", "/api/runtime", "/api/snapshot", "/api/snapshot/refresh", "urgent_blocked",
+                     "stale_pending", "active_deferred", "stale_block_reasons", "milestones_done", "next_milestone", "ball_owner"):
+        assert required in js
     for label in ("環境設定", "健康診斷", "記憶瀏覽", "上一場開場實際注入", "忘掉", "標成已取代"):
         assert label in html + js, label
     # 「未驗證，用前先查」的字樣由後端給（memory_view.UNVERIFIED），前端照 r.label 原樣畫成警示徽章
     assert memory_view.UNVERIFIED == "未驗證，用前先查"
     assert '${r.label ? `<span class="badge badge-warn">${esc(r.label)}</span>` : ""}' in js
-    for gone in ("/api/overview", "/api/runtime", "/api/snapshot", "/api/threads/defer", "/api/previews", "dlg-preview",
+    for gone in ("/api/threads/defer", "/api/previews", "dlg-preview",
                  "thread-command-deck", "setInterval("):
         assert gone not in html + js, gone
     assert "X-OmniKit-Token" in js and "data-write-only" in js
-    assert 'CACHE_NAME = "omnikit-cockpit-v8"' in sw
+    assert 'CACHE_NAME = "omnikit-cockpit-v9"' in sw
 
 
-def test_serve_defaults_to_no_runtime_poller(monkeypatch: pytest.MonkeyPatch):
+def test_serve_uses_persisted_runtime_poller_with_explicit_overrides(monkeypatch: pytest.MonkeyPatch):
     import argparse
 
     spec = importlib.util.spec_from_file_location("cockpit_cli_mem_page", str(ROOT / "scripts" / "cockpit.py"))
@@ -229,7 +234,7 @@ def test_serve_defaults_to_no_runtime_poller(monkeypatch: pytest.MonkeyPatch):
     class _Parsed(Exception):
         pass
 
-    for argv, want in ((["serve"], False), (["serve", "--with-runtime-poller"], True)):
+    for argv, want in ((["serve"], None), (["serve", "--with-runtime-poller"], True), (["serve", "--no-runtime-poller"], False)):
         def fake_parse(self, args=None, namespace=None, _argv=argv):
             seen["ns"] = real_parse(self, _argv, namespace)
             raise _Parsed  # 解析完就停，不真的開伺服器

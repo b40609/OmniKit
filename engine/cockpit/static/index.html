@@ -29,6 +29,7 @@
           <span class="brand-meta" id="mode-meta">載入中</span>
         </div>
         <nav class="desk-nav" aria-label="主分頁">
+          <button type="button" class="nav-tab" data-tab="overview">總覽</button>
           <button type="button" class="nav-tab" data-tab="settings">環境設定</button>
           <button type="button" class="nav-tab" data-tab="health">健康診斷</button>
           <button type="button" class="nav-tab" data-tab="memory">記憶瀏覽</button>
@@ -40,10 +41,36 @@
       <div id="readonly-banner" class="notice notice-info" hidden>經 Tailscale 開啟：只能看。忘掉、標成已取代與設定請在這台電腦上開本機網址。</div>
       <div id="toast" class="notice" role="status" aria-live="polite" hidden></div>
 
+      <section id="tab-overview" class="tab-panel" aria-label="總覽" hidden>
+        <div class="page-head row-between wrap">
+          <div>
+            <h1>總覽</h1>
+            <p id="overview-time" class="sub small" role="status">讀取專案中…</p>
+          </div>
+          <button type="button" id="overview-refresh" class="btn" data-write-only>重新整理</button>
+        </div>
+        <div id="overview-filters" role="group" aria-label="依狀態篩選里程碑"></div>
+        <div id="overview-content" class="break" hidden>
+          <h2>等你回覆 <span class="muted small" lang="en">Needs You</span></h2>
+          <div class="card inbox">
+            <div id="urgent"></div>
+            <details id="pending">
+              <summary></summary>
+              <div></div>
+            </details>
+          </div>
+          <div class="row-between">
+            <h2 id="milestone-heading">專案里程碑</h2>
+            <button type="button" class="btn btn-sm" id="filter-reset" hidden>顯示全部</button>
+          </div>
+          <div id="milestones"></div>
+        </div>
+      </section>
+
       <section id="tab-settings" class="tab-panel" aria-label="環境設定" hidden>
         <div class="page-head">
           <h1>環境設定</h1>
-          <p class="sub">這台電腦上的 OmniKit：規則版本、完工回執模式、按需啟動控制台（不開機自啟）。</p>
+          <p class="sub">這台電腦上的 OmniKit：規則版本、完工回執模式、開機常駐與背景巡檢。</p>
         </div>
         <div id="settings-root" class="stack"><p class="muted">載入中…</p></div>
       </section>
@@ -79,6 +106,7 @@
     </main>
 
     <nav class="mobile-nav" aria-label="主分頁">
+      <button type="button" class="mnav-btn" data-tab="overview"><span>總覽</span></button>
       <button type="button" class="mnav-btn" data-tab="settings"><span>環境設定</span></button>
       <button type="button" class="mnav-btn" data-tab="health"><span>健康診斷</span></button>
       <button type="button" class="mnav-btn" data-tab="memory"><span>記憶瀏覽</span></button>

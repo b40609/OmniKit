@@ -132,7 +132,7 @@ svg { flex: 0 0 auto; }
   }
 }
 
-/* ---------- 外殼：頂欄＋單一捲動區＋手機底部分頁（Q2 收斂為三頁） ---------- */
+/* ---------- 外殼：頂欄＋單一捲動區＋手機底部分頁 ---------- */
 .app-shell { display: flex; flex-direction: column; height: 100dvh; }
 .topbar {
   flex: 0 0 auto;
@@ -311,17 +311,68 @@ body.is-readonly [data-write-only] { display: none !important; }
 .readonly-only { display: none; }
 body.is-readonly .readonly-only { display: block; }
 
+/* ---------- 總覽與常駐設定 ---------- */
+#overview-filters, #milestones { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+#overview-filters {
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  padding: 6px;
+  gap: 4px;
+  border: 1px solid var(--line);
+  border-radius: var(--r-card);
+  background: var(--surface);
+}
+[data-lane] {
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: center;
+  min-height: 60px;
+  border: 0;
+  border-radius: var(--r-control);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  padding: 6px 2px;
+  cursor: pointer;
+}
+[data-lane] strong { font-size: 21px; font-variant-numeric: tabular-nums; color: var(--text); }
+[data-lane]:hover { background: var(--hover); }
+[data-lane][aria-pressed="true"], .service [aria-checked="true"] { background: var(--accent-soft); color: var(--accent); }
+#overview-content h2 { margin: 20px 0 10px; font-size: 16px; }
+#overview-content h2 span { margin-left: 4px; font-weight: 400; }
+.inbox { padding-block: 4px; }
+.inbox-row, .service { padding-block: 10px; }
+.inbox-row + .inbox-row, #pending, .service + .service { border-top: 1px solid var(--line); }
+.inbox-row a, #pending summary { min-height: 44px; line-height: 44px; cursor: pointer; }
+.inbox-row a { flex: none; color: var(--accent); text-decoration: none; }
+.inbox-row a:hover { text-decoration: underline; }
+#pending { font-size: 13px; color: var(--text-2); }
+.project { display: flex; flex-direction: column; gap: 10px; }
+.project h3 { margin: 0; font-size: 16px; }
+.project .row-between { gap: 4px 10px; }
+.project .row-between strong { font-weight: 500; }
+.project progress { width: 100%; height: 7px; border: none; border-radius: 4px; overflow: hidden; background: var(--surface-2); }
+.project progress::-webkit-progress-bar { background: var(--surface-2); }
+.project progress::-webkit-progress-value { background: var(--accent); border-radius: 4px; }
+.project progress::-moz-progress-bar { background: var(--accent); }
+.project dl { display: grid; grid-template-columns: 3em 1fr; gap: 4px 12px; margin: 0; }
+.project dt { color: var(--text-3); }
+.project dd { color: var(--text-2); margin: 0; }
+.stale { color: var(--warn); }
+.service button { flex: none; }
+
 @media (max-width: 720px) {
   .desk-nav { display: none; }
   .mobile-nav {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     flex: 0 0 auto;
     background: var(--chrome);
     border-top: 1px solid var(--line);
     padding: 4px 8px calc(4px + var(--safe-bottom));
   }
-  .mnav-btn { font-size: 13px; }
+  .mnav-btn { font-size: 13px; padding-inline: 2px; }
+  #overview-filters { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #milestones { grid-template-columns: minmax(0, 1fr); }
   .stat-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .kv { grid-template-columns: minmax(0, 1fr); }
   .kv dd { margin-bottom: 6px; }

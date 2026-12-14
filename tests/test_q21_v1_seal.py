@@ -215,13 +215,14 @@ def test_single_version_source_converged_to_1_0_0(tmp_path: Path) -> None:
 
 # ---------- (3) P3-1 Q1 Cockpit UI 自啟按鈕收斂與 chrome-devtools-mcp 單點同步 ----------
 
-def test_cockpit_ui_hides_enable_autostart_and_keeps_legacy_cleanup() -> None:
+def test_cockpit_ui_resident_and_poller_switches() -> None:
     js = (ROOT / "engine" / "cockpit" / "static" / "app.js").read_text(encoding="utf-8")
     html = (ROOT / "engine" / "cockpit" / "static" / "index.html").read_text(encoding="utf-8")
-    assert "開啟自動啟動" not in js and "開啟自動啟動" not in html
-    assert "按需啟動（不開機自啟）" in js
-    assert "關閉自動啟動" in js
-    assert 'body: { enabled: false }' in js
+    assert "開機自動常駐" in js and "背景輕量巡檢" in js
+    assert "/api/autostart" in js and "/api/runtime/poller" in js
+    assert 'data-write-only id="${id}-toggle"' in js and 'role="switch"' in js
+    assert 'enabled = t.getAttribute("aria-checked") !== "true"' in js and 'body: { enabled }' in js
+    assert "不開機自啟" not in html and "關閉控制台" in js
 
 
 def test_toggle_chrome_devtools_mcp_runs_mcp_only_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

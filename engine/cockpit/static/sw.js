@@ -1,5 +1,5 @@
-// OmniKit 個人控制面板 Service Worker（v8，Q2 三頁收斂）：API 永遠直連，靜態外殼以去 query 網址當快取鍵（防網址參數殘留快取）
-const CACHE_NAME = "omnikit-cockpit-v8";
+// OmniKit 總覽與設定外殼。API 永遠直連，靜態資產以去除查詢參數的網址快取。
+const CACHE_NAME = "omnikit-cockpit-v9";
 const SHELL_ASSETS = ["/", "/style.css", "/app.js", "/manifest.webmanifest", "/icon.svg"];
 
 self.addEventListener("install", (event) => {
