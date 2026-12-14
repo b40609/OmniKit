@@ -244,7 +244,7 @@ escalation:
   - {from: {class: claude-opus, thinking: xhigh}, to: {class: claude-fable, thinking: high}, when: 有可用的 Fable 5.2, why: Opus xhigh 仍無法收斂或遇高風險架構／重要統整時升到 Fable 5.2 high（max 不預設，僅限使用者明確指定）}
   - {from: {class: gemini-carbon, thinking: high}, to: {class: claude-fable, thinking: high}, once: true, when: 有可用的 Fable 5.2, why: Carbon high 驗收不過時換家改由 Fable 5.2 high 定案（僅對調一次，不循環）}
   - {from: {class: gemini-carbon, thinking: high}, to: {class: claude-opus, thinking: xhigh}, once: true, when: 沒有可用的 Fable 5.2, why: 沒有 Fable 的人，Carbon high 驗收不過時換家改由 Opus xhigh 定案（僅一次；仍不過照 Opus xhigh 的終點停下）}
-  - {from: {class: claude-fable, thinking: high}, to: stop, why: Fable 5.2 high 為升級終點（全域預設已自 Neon xhigh 起跑並於失敗時升至 Fable），仍無法收斂即停下來回報【等你決定】（使用者明確指定才開 xhigh／max）}
+  - {from: {class: claude-fable}, to: stop, why: Fable 5.2（high／xhigh）為升級終點（全域預設已自 Neon xhigh 起跑並於失敗時升至 Fable），仍無法收斂即停下來回報【等你決定】（使用者明確指定才開 max）}
   - {from: {class: claude-opus, thinking: high, levels: [high]}, to: {class: claude-opus, thinking: xhigh}, when: 沒有可用的 Fable 5.2, why: 沒有 Fable 的人，high 級 Opus high 驗收不過時升到 Opus xhigh}
   - {from: {class: claude-opus, thinking: xhigh}, to: stop, when: 沒有可用的 Fable 5.2, why: 沒有 Fable 的人以 Opus xhigh 為升級終點，仍不過就停下來回報【等你決定】}
   # GPT（2026-11-30）：同家先升檔、再換 Astra，最後換家一次；單調往上，max／ultra 不在升級鏈裡（使用者明確指定才開）。

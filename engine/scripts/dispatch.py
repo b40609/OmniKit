@@ -1579,7 +1579,7 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                 if not single_vendor_skip:
                     if not superseded:
                         inst, blocked, unverified = candidates(o, cls)
-                    elif superseded_for or kind == "route":
+                    elif superseded_for or kind in ("route", "second_opinion"):
                         s_inst, s_blocked, s_unv = candidates(o, cls)
                         standby = {"instances": s_inst, "blocked": s_blocked, "unverified": s_unv}
                 filtered = model_note(cls["model"]) if model_note else ""
@@ -4141,7 +4141,18 @@ def manual_candidates(rows, state_doc=None, now=None):
             continue
         if state_doc is not None and account_pool.is_blocked(state_doc, r["id"], driver=r.get("driver"), now=now)[0]:
             continue
-        out.append({"instance": r["id"], "driver": r.get("driver"), "account": r.get("account") or r.get("label") or r["id"]})
+        item = {"instance": r["id"], "driver": r.get("driver"), "account": r.get("account") or r.get("label") or r["id"]}
+        if isinstance(state_doc, dict):
+            acct_rec = (state_doc.get("accounts") or {}).get(r["id"]) or {}
+            forb_map = acct_rec.get("forbidden_models") if isinstance(acct_rec, dict) else None
+            if isinstance(forb_map, dict) and forb_map:
+                forb_models = sorted(
+                    m_key for m_key in forb_map
+                    if account_pool.is_blocked(state_doc, r["id"], driver=r.get("driver"), model=m_key, now=now)[0]
+                )
+                if forb_models:
+                    item["forbidden_models"] = forb_models
+        out.append(item)
     return out
 
 
@@ -4313,13 +4324,9 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
             _static_priors = None
             _static_benchmarks = None
 
-            def _resolve_review_tier(cls_name, explicit_tier=None):
+            def _resolve_review_tier(cls_name, explicit_tier=None, *, is_author=False):
+                """解析最新有效 review tier（R3 B2：結合當前先驗＋本機基準與計畫快照，絕不讓舊計畫繞過對等守衛）。"""
                 nonlocal _static_priors, _static_benchmarks
-                if explicit_tier is not None:
-                    return explicit_tier
-                plan_tiers = pol.get("_model_tiers")
-                if isinstance(plan_tiers, dict) and cls_name in plan_tiers:
-                    return plan_tiers.get(cls_name)
                 import routing_compiler
                 if _static_priors is None:
                     data_dir = Path(data) if data is not None else (Path(__file__).resolve().parents[2] / "data")
@@ -4327,7 +4334,27 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                 if _static_benchmarks is None and state is not None:
                     _static_benchmarks = routing_compiler.load_benchmarks(state)
                 m_id = str((classes.get(cls_name) or {}).get("model") or cls_name.removeprefix("auto:"))
-                return routing_compiler.resolve_model_prior(m_id, _static_priors, _static_benchmarks)["tiers"].get("review")
+                fresh_pr = routing_compiler.resolve_model_prior(m_id, _static_priors, _static_benchmarks)
+                fresh_tier = fresh_pr["tiers"].get("review")
+                has_fresh_source = bool(fresh_pr.get("sources")) or bool(fresh_pr.get("stale"))
+
+                plan_tiers = pol.get("_model_tiers")
+                snap_tier = explicit_tier
+                if snap_tier is None and isinstance(plan_tiers, dict) and cls_name in plan_tiers:
+                    snap_tier = plan_tiers.get(cls_name)
+
+                # 若當前先驗／基準查無此模型（例如純測試用自訂假模型），退回計畫快照
+                if not has_fresh_source:
+                    return snap_tier
+                if snap_tier not in routing_compiler.TIER_RANK:
+                    return fresh_tier
+                if fresh_tier not in routing_compiler.TIER_RANK:
+                    # 過期或最新基準已撤銷為未知（null）：審查端保守回 None，作者端亦以最新為準
+                    return None
+                # 兩邊皆有效：作者取較強（較嚴格門檻 min rank），審查者取較弱（較保守 max rank）
+                if is_author:
+                    return fresh_tier if routing_compiler.TIER_RANK[fresh_tier] <= routing_compiler.TIER_RANK[snap_tier] else snap_tier
+                return fresh_tier if routing_compiler.TIER_RANK[fresh_tier] >= routing_compiler.TIER_RANK[snap_tier] else snap_tier
 
             def _family_ok(o):
                 """不同家、不同模型、接這個任務；選項寫了 author_families 的只審那幾家的產出；靜態與編譯計畫一律守住 tier 門檻。"""
@@ -4337,23 +4364,33 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                     return False
                 if o.get("author_families") and fam not in o["author_families"]:
                     return False
-                # P1-3 + R2-B：不論靜態政策或編譯計畫，強制守住 reviewer_code <= T3 與 reviewer_arch <= author_tier
+                # P1-3 + R2-B + R3-B2/B4：不論靜態政策或編譯計畫，強制守住 reviewer_code <= T3 與 reviewer_arch <= T2 且 <= author_tier
                 rev_duty = o.get("duty") or (duty_for(task, author_class=author_class) if task in TASK_DUTY_MAP else None)
                 if rev_duty in ("reviewer_code", "reviewer_arch"):
                     import routing_compiler
-                    rev_tier = _resolve_review_tier(o["class"], o.get("tier"))
+                    rev_tier = _resolve_review_tier(o["class"], o.get("tier"), is_author=False)
                     if rev_duty == "reviewer_code" and not routing_compiler.tier_meets_floor(rev_tier, "T3"):
                         return False
                     if rev_duty == "reviewer_arch":
-                        author_tier = _resolve_review_tier(author_class)
+                        if not routing_compiler.tier_meets_floor(rev_tier, "T2"):
+                            return False
+                        author_tier = _resolve_review_tier(author_class, is_author=True)
                         if not routing_compiler.check_reviewer_arch_eligible(rev_tier, author_tier):
                             return False
                 return True
 
             def _standby(o):
-                """主選項只審特定家族（例如 Fable 只審 Gemini）而作者不在其中時，被它取代的備援（Opus xhigh）照樣能用。"""
+                """主選項只審特定家族而作者不在其中，或主選項因等級守衛被拒／不可用時，解鎖被它取代的合格備援（如 Opus xhigh）。"""
                 sb = o.get("standby") or {}
-                if o.get("superseded") and o.get("superseded_for") and fam not in o["superseded_for"] and sb.get("instances"):
+                sup_cls = o.get("superseded")
+                if not sup_cls or not sb.get("instances"):
+                    return None
+                family_outside = bool(o.get("superseded_for") and fam not in o["superseded_for"])
+                sup_usable = any(
+                    x["kind"] == "second_opinion" and x.get("class") == sup_cls and not x["skip"] and _family_ok(x)
+                    for x in lv["options"]
+                )
+                if family_outside or not sup_usable:
                     return {**o, "instances": list(sb["instances"]), "unverified": list(sb.get("unverified") or []),
                             "blocked": list(sb.get("blocked") or []), "skip": False}
                 return None
@@ -4379,11 +4416,28 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                           "why": "這一級沒有能自動派的對等不同家審查者：不自動做跨家審查，也不讓同一個模型審自己"}
                 if swap:
                     review["why"] += "；額度到期的同家改判不能取代跨家審查"
-                # 可手動派的跨家帳號（要使用者同意）：照政策第二意見的順序，第一個有手動帳號的不同家選項
+                # 可手動派的跨家帳號（要使用者同意）：照政策第二意見的順序，第一個有合格手動帳號的不同家選項（R3 B3：過濾 model_forbidden 與非空 classes）
+                import account_pool
+                mine_insts_map = ((mine or {}).get("instances") if isinstance((mine or {}).get("instances"), dict) else {}) or {}
                 for o in lv["options"]:
+                    if not _family_ok(o):
+                        continue
                     drv = classes[o["class"]]["driver"]
-                    insts = [m["instance"] for m in (manual or []) if m.get("driver") == drv]
-                    if _family_ok(o) and insts:
+                    o_norm_model = account_pool.norm_model(o["model"])
+                    insts = []
+                    for m in (manual or []):
+                        if m.get("driver") != drv:
+                            continue
+                        iid = m["instance"]
+                        if o_norm_model in {account_pool.norm_model(x) for x in (m.get("forbidden_models") or ())}:
+                            continue
+                        sp = mine_insts_map.get(iid)
+                        if isinstance(sp, dict) and sp.get("classes"):
+                            declared_c = validated_instance_classes(pol, sp.get("classes"), driver=drv)
+                            if o["class"] not in declared_c:
+                                continue
+                        insts.append(iid)
+                    if insts:
                         review["manual"] = {"class": o["class"], "model": o["model"], "thinking_name": o["thinking_name"],
                                             "thinking": o["thinking"], "options": dict(o.get("options") or {}),
                                             "instances": insts}
@@ -4430,9 +4484,15 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
            "antigravity_finish": list(AGY_FINISH_SHORT) if any(x["driver"] == "antigravity" for x in picked) else None}
     if bt_name:
         out.update({"brief_trial": bt_name, "brief_control": bt_ctrl, "brief_trial_why": bt_why})
-    usable_opts = [_apply_effort(pol, mine, _brief_option(pol, mine, u), level, effort) for u in usable]
+    route_order_map = {id(o): idx for idx, o in enumerate(routes)}
+    usable_opts = []
+    for u in usable:
+        opt_u = _apply_effort(pol, mine, _brief_option(pol, mine, u), level, effort)
+        if opt_u:
+            opt_u["_route_order"] = route_order_map[id(u)]
+            usable_opts.append(opt_u)
     fallback_route_opts = []
-    for o in routes:
+    for idx, o in enumerate(routes):
         sb = o.get("standby") or {}
         if o.get("skip") and o.get("superseded") and sb.get("instances"):
             restored = {
@@ -4445,6 +4505,7 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
             opt_b = _apply_effort(pol, mine, _brief_option(pol, mine, restored), level, effort)
             if opt_b:
                 opt_b["_superseded_by"] = o.get("superseded")
+                opt_b["_route_order"] = idx
                 fallback_route_opts.append(opt_b)
     import routing_compiler
     return routing_compiler.evaluate_floor_gate(

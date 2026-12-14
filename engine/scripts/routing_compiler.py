@@ -1337,7 +1337,7 @@ def compile_plan(
             p_rank = _p_idx.get(e["class"], 999)
             if _goal == "quality":
                 return (0 if e["pinned"] else 1, -qual, -lo90, t_rank, c_rank, 0 if e["has_evidence"] else 1, p_rank, e["class"])
-            scope_pen = 1 if (e["class"] in _p_excl and not qual) else 0
+            scope_pen = 1 if (e["class"] in _p_excl and not e.get("posterior_qualified")) else 0
             return (0 if e["pinned"] else 1, 0 if e["has_evidence"] else 1, scope_pen, c_rank, t_rank, -qual, -lo90, p_rank, e["class"])
 
         pool.sort(key=_sort_key)
@@ -2072,18 +2072,28 @@ def evaluate_floor_gate(
             if isinstance(cand_opt, dict):
                 pool_opts.append(cand_opt)
     if on_miss == "hard_stop":
-        # R2-C：primary 不達硬下限時，原本被其 fallback_for 遮蔽的同級合格備援應解鎖參與提拔
+        # R2-C + R3-C：primary 不達硬下限時，解鎖被其 fallback_for 遮蔽的同級合格備援，並嚴格維持原始政策順位
+        ordered_pool: list[tuple[int, int, dict[str, Any]]] = [
+            (int(o.get("_route_order", i)), i, o) for i, o in enumerate(pool_opts)
+        ]
         if fallback_routes:
             unmet_classes = {o.get("class") for o in pool_opts if not _opt_meets(o)[0] and o.get("class")}
             if isinstance(primary, dict) and primary.get("class"):
                 unmet_classes.add(primary["class"])
-            for fb_opt in fallback_routes:
+            base_i = len(ordered_pool)
+            for j, fb_opt in enumerate(fallback_routes):
                 if not isinstance(fb_opt, dict):
                     continue
                 sup_by = fb_opt.get("_superseded_by")
                 if not sup_by or sup_by in unmet_classes:
-                    pool_opts.append({k: v for k, v in fb_opt.items() if k != "_superseded_by"})
-        qual_opts = [o for o in pool_opts if _opt_meets(o)[0]]
+                    ord_key = int(fb_opt.get("_route_order", base_i + j))
+                    ordered_pool.append((ord_key, base_i + j, fb_opt))
+        ordered_pool.sort(key=lambda x: (x[0], x[1]))
+        cleaned_pool = [
+            {k: v for k, v in item.items() if k not in ("_superseded_by", "_route_order")}
+            for _, _, item in ordered_pool
+        ]
+        qual_opts = [o for o in cleaned_pool if _opt_meets(o)[0]]
         if qual_opts:
             promoted = qual_opts[0]
             next_bk = qual_opts[1] if len(qual_opts) > 1 else None
@@ -2142,6 +2152,7 @@ def dynamic_escalation_chain(
     max_steps: int = 16,
     visited_classes: set[str] | None = None,
     vendor_switched: bool = False,
+    failure_count: int | None = None,
 ) -> dict[str, Any]:
     """PR-4（修 P1-5 與 PR-4 R1 P1-1/P2-3/P2-4/P2-5）：依職務動態產生嚴格單調升級鏈，適用所有類別含 auto:<slug>。
 
@@ -2166,17 +2177,18 @@ def dynamic_escalation_chain(
     classes = (pol or {}).get("model_classes") or {}
     axis = DUTY_AXIS.get(duty, "reasoning")
 
-    # 取得該職務合規候選清單（優先使用已傳入的 plan_doc，其次即時編譯，失敗時退回靜態路由）
+    # 取得該職務合規候選清單（優先使用已傳入的 plan_doc，其次即時編譯，僅在無 mine 失敗時退回靜態路由）
+    compiled_plan_cache: dict[str, Any] | None = plan_doc if isinstance(plan_doc, dict) else None
     duty_cands: list[dict[str, Any]] = []
-    if isinstance(plan_doc, dict) and isinstance((plan_doc.get("duties") or {}).get(duty), dict):
-        duty_cands = list(plan_doc["duties"][duty].get("candidates") or [])
+    if isinstance(compiled_plan_cache, dict) and isinstance((compiled_plan_cache.get("duties") or {}).get(duty), dict):
+        duty_cands = list(compiled_plan_cache["duties"][duty].get("candidates") or [])
     else:
         try:
-            cp = compile_plan(pol, mine, pr_doc, inventory=inventory)
-            duty_cands = list((cp["duties"].get(duty) or {}).get("candidates") or [])
+            compiled_plan_cache = compile_plan(pol, mine, pr_doc, inventory=inventory)
+            duty_cands = list((compiled_plan_cache["duties"].get(duty) or {}).get("candidates") or [])
         except ValueError:
             duty_cands = []
-        if not duty_cands:
+        if not duty_cands and mine is None:
             for o in ((pol.get("levels") or {}).get(level) or {}).get("route") or []:
                 c = o.get("class")
                 if c in classes:
@@ -2322,37 +2334,53 @@ def dynamic_escalation_chain(
         return TIER_RANK[target_tier] <= TIER_RANK[cur_tier]
 
     esc_rules = list((pol or {}).get("escalation") or [])
-    mine_insts = ((mine or {}).get("instances") if isinstance((mine or {}).get("instances"), dict) else {}) or {}
-    declared_auto_classes: set[str] = set()
-    for sp in mine_insts.values():
-        if isinstance(sp, dict) and dispatch.is_auto_eligible_scope(sp.get("usage_scope")):
-            declared_auto_classes.update(dispatch.validated_instance_classes(pol, sp.get("classes"), driver=sp.get("driver")))
+    # R3-E2：累計失敗次數基準（考慮呼叫端傳入之 failure_count、已訪類別數，以及 scout 中已跳過首選 gemini-fast 進入 gemini-pro 的隱含前次失敗）
+    prior_failures = 0
+    if failure_count is not None:
+        prior_failures = max(0, int(failure_count) - 1)
+    prior_failures = max(prior_failures, max(0, len(visited_classes) - 1))
+    if duty == "scout" and start_class != "gemini-fast" and "gemini-fast" in cand_by_class:
+        prior_failures = max(prior_failures, 1)
 
     for step_no in range(1, max_steps + 1):
         moved = False
+        effective_failures = prior_failures + step_no
 
-        # 0. R2-E：級別升級規則（如 from: medium, to: higher, after_failures: 2）
+        # 0. R2-E + R3-E1/E2：級別升級規則（如 from: medium, to: higher, after_failures: 2），僅自合規編譯候選補入，絕不放回 denied／未登記類別
         for r_idx, rule in enumerate(esc_rules):
             if r_idx in used_once_rules:
                 continue
             raw_fr, raw_to = rule.get("from"), rule.get("to")
             if isinstance(raw_fr, str) and isinstance(raw_to, str) and raw_fr == level and raw_to in (pol.get("levels") or {}):
                 after_n = int(rule.get("after_failures") or 1)
-                if step_no >= after_n and _when_matches(rule.get("when")):
+                if effective_failures >= after_n and _when_matches(rule.get("when")):
                     level = raw_to
                     used_once_rules.add(r_idx)
-                    for o in ((pol.get("levels") or {}).get(level) or {}).get("route") or []:
-                        c = o.get("class")
-                        if c in classes and c not in cand_by_class and (not declared_auto_classes or c in declared_auto_classes):
-                            cand_entry = {
-                                "class": c,
-                                "model": classes[c]["model"],
-                                "driver": classes[c]["driver"],
-                                "family": dispatch.class_family(classes[c]),
-                                "thinking": o.get("thinking") or "high",
-                            }
-                            duty_cands.append(cand_entry)
-                            cand_by_class[c] = cand_entry
+                    target_duties = {
+                        dispatch.duty_for(t)
+                        for t, tspec in (pol.get("tasks") or {}).items()
+                        if tspec.get("level") == level and dispatch.duty_for(t)
+                    }
+                    if isinstance(compiled_plan_cache, dict):
+                        for td in sorted(target_duties):
+                            for cand in ((compiled_plan_cache.get("duties") or {}).get(td) or {}).get("candidates") or []:
+                                c = str(cand.get("class") or "")
+                                if c and c not in cand_by_class:
+                                    duty_cands.append(dict(cand))
+                                    cand_by_class[c] = dict(cand)
+                    elif mine is None:
+                        for o in ((pol.get("levels") or {}).get(level) or {}).get("route") or []:
+                            c = o.get("class")
+                            if c in classes and c not in cand_by_class:
+                                cand_entry = {
+                                    "class": c,
+                                    "model": classes[c]["model"],
+                                    "driver": classes[c]["driver"],
+                                    "family": dispatch.class_family(classes[c]),
+                                    "thinking": o.get("thinking") or "high",
+                                }
+                                duty_cands.append(cand_entry)
+                                cand_by_class[c] = cand_entry
                     break
 
         # 1. 優先比對舊類別政策覆寫規則（完整解析規則層 thinking/same、when、after_peer、once 與 forbid_thinking）
@@ -2498,16 +2526,23 @@ def dynamic_escalation_chain(
             visited_classes.add(cur_cls)
             continue
 
-        # 4. 換家一次（跨家接手，全鏈最多 1 次；P1-1 嚴格單調：僅挑已知 tier 且不弱於現任之跨家候選）
+        # 4. 換家一次（跨家接手，全鏈最多 1 次；P1-1 + R3-F 嚴格單調偏序：只升往更強 tier，或同 tier 時依固定家族拓撲序 gemini < codex < claude，保證逐步無狀態查詢 0 循環）
         if not vendor_switched:
-            cross_pool = [
-                (TIER_RANK[_class_axis_tier(str(c["class"]))], idx, c)
-                for idx, c in enumerate(duty_cands)
-                if c["class"] not in visited_classes
-                and c.get("family") != cur_fam
-                and c.get("family") != start_family
-                and _is_monotonic_upgrade(_class_axis_tier(str(c["class"])))
-            ]
+            fam_ord = {"gemini": 0, "codex": 1, "claude": 2}
+            cur_f_rank = fam_ord.get(str(cur_fam or "").lower(), 3)
+            cross_pool = []
+            for idx, c in enumerate(duty_cands):
+                c_cls = str(c["class"])
+                if c_cls in visited_classes or c.get("family") == cur_fam or c.get("family") == start_family:
+                    continue
+                c_tier = _class_axis_tier(c_cls)
+                if not _is_monotonic_upgrade(c_tier):
+                    continue
+                c_t_rank = TIER_RANK[c_tier]
+                strictly_stronger = (cur_tier not in TIER_RANK) or (c_t_rank < TIER_RANK[cur_tier])
+                if not strictly_stronger and fam_ord.get(str(c.get("family") or "").lower(), 3) <= cur_f_rank:
+                    continue
+                cross_pool.append((c_t_rank, idx, c))
             cross_pool.sort(key=lambda x: (x[0], x[1]))
             picked_cross = None
             for _, _, cand in cross_pool:

@@ -354,3 +354,126 @@ def test_r2_cross_vendor_review_six_defects_regression(tmp_path: Path):
             break
         path.append((nxt["class"], nxt["thinking"]))
     assert len(path) == len(set(path)) and path == [("gemini-pro", "xhigh"), ("claude-fable", "high")], path
+
+
+def test_r3_adversarial_nine_defects_regression(tmp_path: Path):
+    """R3 末輪跨家複審（Astra 6.3 xhigh）9 項對抗邊界缺陷（11 案例）完整回歸測試。"""
+    priors = routing_compiler.load_priors(ROOT / "data")
+    now = datetime(2026, 12, 14, 7, 0, tzinfo=UTC)
+
+    def _prof(*classes: str) -> dict:
+        mm: dict = {"instances": {}}
+        for c in classes:
+            drv = POL["model_classes"][c]["driver"]
+            key = {"antigravity": "ag_main", "claudeAgent": "cl_a", "codex": "cx_a"}[drv]
+            mm["instances"].setdefault(
+                key, {"driver": drv, "classes": [], "owner": "self", "tos_ack": "ok"},
+            )["classes"].append(c)
+        return mm
+
+    def _bench(cls_name: str, **tiers: str) -> dict:
+        return {"models": {POL["model_classes"][cls_name]["model"]: {"checked": "2026-12-14", "tiers": tiers}}}
+
+    def _pick(mm: dict, task: str, author: str | None = None, *, plan: dict | None = None, bm: dict | None = None, manual=None):
+        st = tmp_path / f"st_{abs(hash((task, str(author), bool(plan), json.dumps(bm or {}, sort_keys=True), json.dumps(mm, sort_keys=True)))) % 1000000}"
+        (st / "dispatch").mkdir(parents=True, exist_ok=True)
+        if plan is not None:
+            (st / "dispatch" / "compiled-plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        if bm is not None:
+            (st / "dispatch" / "benchmarks.json").write_text(json.dumps(bm), encoding="utf-8")
+        eff = dispatch.effective_policy(POL, st) if plan is not None else POL
+        return dispatch.brief_pick(
+            eff, mm, dispatch.resolved(eff, mm, "antigravity"), None, task, author,
+            manual=manual, data=ROOT / "data", state=st,
+        )
+
+    # A20：20 次全敗（qualified=True 但 lo90=0.03 < 0.75）絕不得解除 Hydrogen 任務限制搶 code-small 首選
+    mm_hn = _prof("gemini-fast", "gemini-pro")
+    fail_rows = [{
+        "schema_version": 2, "origin": "field", "role": "reviewer", "task": "code-small", "level": "medium",
+        "class": "claude-opus", "model": "claude-opus-5-5", "thinking": "high",
+        "judged_model": "gemini-4-hydrogen", "judged_thinking": "xhigh",
+        "verdict": "pass", "subject_pass": False, "review_findings": 2,
+        "project": "example", "work_id": str(i), "ts": now.isoformat(),
+    } for i in range(20)]
+    posts = routing_compiler.compute_posteriors(fail_rows, POL, priors, now=now)
+    cp_a20 = routing_compiler.compile_plan(POL, mm_hn, priors, status="accepted", posteriors=posts)
+    assert cp_a20["duties"]["builder"]["candidates"][0]["class"] == "gemini-pro"
+    assert _pick(mm_hn, "code-small", plan=cp_a20)["primary"]["class"] == "gemini-pro"
+
+    # B1：Fable 基準降級 T2 不符審 T1 Neon 時，靜態審查須解鎖合格 standby Opus xhigh
+    mm_nfo = _prof("gemini-pro", "claude-fable", "claude-opus")
+    b1 = _pick(mm_nfo, "architecture", "gemini-pro", bm=_bench("claude-fable", review="T2"))
+    assert (b1["review"]["class"], b1["review"]["thinking"]) == ("claude-opus", "xhigh")
+
+    # B2：已簽核舊計畫載有 Astra=T1，但最新 benchmarks 將 Astra 降至 T2 → 必拒審並提示高風險簽核
+    mm_na = _prof("gemini-pro", "codex-astra")
+    cp_old_na = routing_compiler.compile_plan(POL, mm_na, priors, status="accepted")
+    b2 = _pick(mm_na, "architecture", "gemini-pro", plan=cp_old_na, bm=_bench("codex-astra", review="T2"))
+    assert b2["review"]["source"] == "none" and bool(b2.get("single_vendor_high_risk_gate"))
+
+    # B2-prior：舊快照把 Neon 記為 T2，但當前先驗已升 Neon=T1 → 絕不得放行 T2 Sol 審 Neon
+    mm_ncs = _prof("gemini-pro", "gemini-carbon", "codex-sol")
+    cp_stale = routing_compiler.compile_plan(POL, mm_ncs, priors, status="accepted")
+    cp_stale["model_tiers"]["gemini-pro"] = "T2"
+    b2p = _pick(mm_ncs, "architecture", "gemini-pro", plan=cp_stale)
+    assert b2p["review"]["source"] == "none" and bool(b2p.get("single_vendor_high_risk_gate"))
+
+    # B3：已標記 model_forbidden（或 classes 僅列 Sol）的手動 Codex 帳號不得推薦 Astra、不得消掉簽核提示
+    mm_ns = _prof("gemini-pro", "codex-sol")
+    mm_ns["instances"]["cx_a"]["usage_scope"] = "manual_only"
+    astra_mid = POL["model_classes"]["codex-astra"]["model"]
+    pool_doc = {"accounts": {"cx_a": {"forbidden_models": {ap.norm_model(astra_mid): {}}}}}
+    manual = dispatch.manual_candidates(
+        [{"id": "cx_a", "driver": "codex", "registered": True, "owner": "self", "in_t3": True, "enabled": True, "usage_scope": "manual_only"}],
+        pool_doc,
+    )
+    b3 = _pick(mm_ns, "architecture", "gemini-pro", manual=manual)
+    assert not b3["review"].get("manual") and bool(b3.get("single_vendor_high_risk_gate"))
+
+    # B4：靜態 reviewer_arch 同樣守住 <= T2 基礎硬門檻，不放行 T3 審 T3
+    mm_nso = _prof("gemini-pro", "claude-sonnet", "claude-opus")
+    b4 = _pick(mm_nso, "architecture", "claude-sonnet", bm=_bench("gemini-pro", review="T3"))
+    assert b4["review"]["source"] == "none" and bool(b4.get("single_vendor_high_risk_gate"))
+
+    # C：解鎖合格 Carbon 備援須維持原始政策順位，排在 Opus 之前
+    mm_nco = _prof("gemini-pro", "gemini-carbon", "claude-opus")
+    bc = _pick(mm_nco, "orders", bm=_bench("gemini-pro", reasoning="T2"))
+    assert (bc["primary"]["class"], bc["primary"]["thinking"]) == ("gemini-carbon", "high")
+    assert bc["backup"]["class"] == "claude-opus"
+
+    # E1 & E1-empty：切至 higher 時絕不放回 capabilities denied 或未登記模型
+    mm_hno = _prof("gemini-fast", "gemini-pro", "claude-opus")
+    cp_denied = routing_compiler.compile_plan(
+        POL, mm_hno, priors, status="accepted",
+        capabilities={"cl_a": {"models": {"claude-opus-5-5": {"status": "denied"}}}},
+    )
+    ch_e1 = routing_compiler.dynamic_escalation_chain(POL, mm_hno, "docs", "gemini-fast", "xhigh", priors=priors, plan_doc=cp_denied)
+    assert all(not (isinstance(s["to"], dict) and s["to"]["class"] == "claude-opus") for s in ch_e1["steps"]), ch_e1
+
+    mm_manual_only = _prof("codex-sol")
+    mm_manual_only["instances"]["cx_a"]["usage_scope"] = "manual_only"
+    cp_empty = routing_compiler.compile_plan(POL, mm_manual_only, priors, status="accepted")
+    ch_e1_empty = routing_compiler.dynamic_escalation_chain(POL, mm_manual_only, "docs", "codex-sol", "medium", priors=priors, plan_doc=cp_empty)
+    assert all(s["to"] == "stop" or s["to"]["class"] == "codex-sol" for s in ch_e1_empty["steps"]), ch_e1_empty
+
+    # E2：逐步無狀態與顯式追蹤查詢 docs 第 2 步均直達 Opus xhigh
+    step1 = routing_compiler.next_escalation(POL, mm_hno, "docs", "gemini-fast", "xhigh", priors=priors)["to"]
+    step2 = routing_compiler.next_escalation(POL, mm_hno, "docs", step1["class"], step1["thinking"], priors=priors)["to"]
+    tracked = routing_compiler.next_escalation(
+        POL, mm_hno, "docs", "gemini-pro", "xhigh", priors=priors,
+        visited_classes={"gemini-fast", "gemini-pro"}, vendor_switched=False,
+    )["to"]
+    assert (step1["class"], step1["thinking"]) == ("gemini-pro", "xhigh")
+    assert (step2["class"], step2["thinking"]) == ("claude-opus", "xhigh")
+    assert (tracked["class"], tracked["thinking"]) == ("claude-opus", "xhigh")
+
+    # F：verify 僅登記 Neon+Fable，逐步呼叫 next_escalation 絕不循環
+    mm_nf = _prof("gemini-pro", "claude-fable")
+    path_f = [("gemini-pro", "xhigh")]
+    for _ in range(4):
+        z = routing_compiler.next_escalation(POL, mm_nf, "verify", *path_f[-1], priors=priors)["to"]
+        if z == "stop":
+            break
+        path_f.append((z["class"], z["thinking"]))
+    assert len(path_f) == len(set(path_f)) and path_f == [("gemini-pro", "xhigh"), ("claude-fable", "xhigh")], path_f
