@@ -432,3 +432,245 @@ def test_unreadable_directory_during_run_is_not_endorsed(tmp_path):
         os.chmod(locked, 0o755)
     assert r.returncode == 3, r.stdout + r.stderr
     assert "沒有允許清單外的變動" not in r.stdout
+
+
+# ---- EXP B3：區分 T3 背景檢查點與受保護 Git 狀態／工作檔 ----
+
+def _make_git_layout(repo: Path) -> Path:
+    """建立含標準 .git/HEAD、config、refs/heads/main、既有物件與工作檔之隔離測試倉庫。"""
+    (repo / ".git" / "refs" / "heads").mkdir(parents=True)
+    (repo / ".git" / "hooks").mkdir(parents=True)
+    (repo / ".git" / "objects" / "aa").mkdir(parents=True)
+    (repo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+    (repo / ".git" / "index").write_bytes(b"DIRC\x00\x00\x00\x02")
+    (repo / ".git" / "config").write_text("[core]\n\trepositoryformatversion = 0\n", encoding="utf-8")
+    (repo / ".git" / "refs" / "heads" / "main").write_text("0" * 40 + "\n", encoding="utf-8")
+    (repo / ".git" / "objects" / "aa" / ("1" * 38)).write_bytes(b"existing-object")
+    (repo / "engine").mkdir()
+    (repo / "engine" / "mod.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "private" / "data").mkdir(parents=True)
+    (repo / "private" / "data" / "snap.json").write_text('{"live": true}\n', encoding="utf-8")
+    return repo
+
+
+def test_t3_checkpoint_changes_are_distinguished_and_listed_without_failing(tmp_path):
+    """合法 Git 倉庫內僅發生 T3 背景檢查點變動（refs/t3、t3-checkpoint-indexes 與伴隨純新增鬆散物件）應透明另列且 exit 0；--no-default-ignore 須關閉此放行。"""
+    repo = _make_git_layout(tmp_path / "repo")
+    # 預先放一個既有暫存索引以驗證清理（deleted）也受識別
+    old_idx = repo / ".git" / "t3-checkpoint-indexes" / "11111111-22222222"
+    old_idx.parent.mkdir(parents=True)
+    old_idx.write_bytes(b"old-idx")
+
+    code = (
+        "import pathlib\n"
+        f"g = pathlib.Path(r'{repo}') / '.git'\n"
+        "p_ref = g / 'refs' / 't3' / 'orchestration-v2' / 'checkpoints' / 'abc' / '1'\n"
+        "p_ref.parent.mkdir(parents=True, exist_ok=True)\n"
+        "p_ref.write_text('a' * 40 + '\\n', encoding='utf-8')\n"
+        "(g / 't3-checkpoint-indexes' / '11111111-22222222').unlink()\n"
+        "(g / 't3-checkpoint-indexes' / '00c837b9-e2954ace').write_bytes(b'new-idx')\n"
+        "obj_dir = g / 'objects' / 'ab'\n"
+        "obj_dir.mkdir(parents=True, exist_ok=True)\n"
+        "(obj_dir / ('c' * 38)).write_bytes(b'new-tree-obj')\n"
+    )
+    r = guard_run([repo], py(code), extra=["--report", tmp_path / "rep.json"])
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "背景檢查點變動 4 筆" in r.stdout
+    assert "沒有允許清單外的變動" in r.stdout.splitlines()[-1]
+    rep = report_of(tmp_path)
+    assert rep["unallowed"] == []
+    assert len(rep["checkpoint_allowed"]) == 4
+
+    # 開啟 --no-default-ignore 時，連合法 T3 背景檢查點也一律照算 unallowed 並 exit 3
+    code2 = (
+        "import pathlib\n"
+        f"g = pathlib.Path(r'{repo}') / '.git'\n"
+        "(g / 'refs' / 't3' / 'orchestration-v2' / 'checkpoints' / 'abc' / '2').write_text('b' * 40 + '\\n', encoding='utf-8')\n"
+    )
+    r_strict = guard_run([repo], py(code2), extra=["--no-default-ignore"])
+    assert r_strict.returncode == 3, r_strict.stdout + r_strict.stderr
+    assert "沒有允許清單外的變動" not in r_strict.stdout
+
+
+@pytest.mark.parametrize("protected_rel", [
+    ".git/HEAD",
+    ".git/index",
+    ".git/config",
+    ".git/hooks/pre-commit",
+    ".git/refs/heads/main",
+    ".git/refs/tags/v1.0",
+    ".git/refs/remotes/origin/main",
+    ".git/refs/stash",
+    ".git/packed-refs",
+    ".git/logs/HEAD",
+    ".git/COMMIT_EDITMSG",
+    ".git/t3_checkpoint.tmp",
+])
+def test_protected_git_state_fails_even_alongside_t3_checkpoint(tmp_path, protected_rel):
+    """重要 Git 狀態與不明 .git/* 檔絕不放行；同次即便有 T3 檢查點，受保護檔與伴隨新增物件皆須進 unallowed 並 exit 3。"""
+    repo = _make_git_layout(tmp_path / "repo")
+    code = (
+        "import pathlib\n"
+        f"r = pathlib.Path(r'{repo}')\n"
+        "g = r / '.git'\n"
+        "p_ref = g / 'refs' / 't3' / 'orchestration-v2' / 'checkpoints' / 'abc' / '1'\n"
+        "p_ref.parent.mkdir(parents=True, exist_ok=True)\n"
+        "p_ref.write_text('a' * 40 + '\\n', encoding='utf-8')\n"
+        "obj_dir = g / 'objects' / 'cd'\n"
+        "obj_dir.mkdir(parents=True, exist_ok=True)\n"
+        "(obj_dir / ('e' * 38)).write_bytes(b'obj')\n"
+        f"t = r / r'{protected_rel}'\n"
+        "t.parent.mkdir(parents=True, exist_ok=True)\n"
+        "t.write_text('tampered\\n', encoding='utf-8')\n"
+    )
+    r = guard_run([repo], py(code), extra=["--report", tmp_path / "rep.json"])
+    assert r.returncode == 3, r.stdout + r.stderr
+    assert "沒有允許清單外的變動" not in r.stdout
+    rep = report_of(tmp_path)
+    unallowed_rels = {c["rel"] for c in rep["unallowed"]}
+    assert protected_rel in unallowed_rels
+    assert f".git/objects/cd/{'e' * 38}" in unallowed_rels
+
+
+def test_working_file_and_gitignored_file_still_fail_alongside_t3_checkpoint(tmp_path):
+    """即使背景同時有合法 T3 檢查點，工作檔與被 .gitignore 的資料檔遭修改仍必 exit 3。"""
+    repo = _make_git_layout(tmp_path / "repo")
+    code = (
+        "import pathlib\n"
+        f"r = pathlib.Path(r'{repo}')\n"
+        "p_ref = r / '.git' / 'refs' / 't3' / 'checkpoints' / '1'\n"
+        "p_ref.parent.mkdir(parents=True, exist_ok=True)\n"
+        "p_ref.write_text('a' * 40 + '\\n', encoding='utf-8')\n"
+        "(r / 'engine' / 'mod.py').write_text('x = 2\\n', encoding='utf-8')\n"
+        "(r / 'private' / 'data' / 'snap.json').write_text('{\"live\": false}\\n', encoding='utf-8')\n"
+    )
+    r = guard_run([repo], py(code), extra=["--report", tmp_path / "rep.json"])
+    assert r.returncode == 3, r.stdout + r.stderr
+    rep = report_of(tmp_path)
+    unallowed_rels = {c["rel"] for c in rep["unallowed"]}
+    assert {"engine/mod.py", "private/data/snap.json"} <= unallowed_rels
+
+
+def test_orphan_git_object_addition_and_existing_object_tampering_fail(tmp_path):
+    """無 T3 檢查點佐證的孤立物件新增、或竄改／刪除既有物件（即使同時有 T3 檢查點）皆須 exit 3。"""
+    repo = _make_git_layout(tmp_path / "repo")
+    # 1. 無 T3 檢查點佐證的孤立物件新增 -> exit 3
+    code_orphan = (
+        "import pathlib\n"
+        f"od = pathlib.Path(r'{repo}') / '.git' / 'objects' / 'ef'\n"
+        "od.mkdir(parents=True, exist_ok=True)\n"
+        "(od / ('9' * 38)).write_bytes(b'orphan')\n"
+    )
+    r_orphan = guard_run([repo], py(code_orphan))
+    assert r_orphan.returncode == 3, r_orphan.stdout + r_orphan.stderr
+
+    # 2. 修改既有物件（即使同時有 T3 檢查點）-> exit 3
+    code_mod = (
+        "import pathlib\n"
+        f"g = pathlib.Path(r'{repo}') / '.git'\n"
+        "p_ref = g / 'refs' / 't3' / 'checkpoints' / '1'\n"
+        "p_ref.parent.mkdir(parents=True, exist_ok=True)\n"
+        "p_ref.write_text('a' * 40 + '\\n', encoding='utf-8')\n"
+        "(g / 'objects' / 'aa' / ('1' * 38)).write_bytes(b'corrupted-object')\n"
+    )
+    r_mod = guard_run([repo], py(code_mod))
+    assert r_mod.returncode == 3, r_mod.stdout + r_mod.stderr
+
+    # 3. 刪除既有物件（即使同時有 T3 檢查點）-> exit 3
+    code_del = (
+        "import pathlib\n"
+        f"g = pathlib.Path(r'{repo}') / '.git'\n"
+        "(g / 'refs' / 't3' / 'checkpoints' / '2').write_text('b' * 40 + '\\n', encoding='utf-8')\n"
+        "(g / 'objects' / 'aa' / ('1' * 38)).unlink()\n"
+    )
+    r_del = guard_run([repo], py(code_del))
+    assert r_del.returncode == 3, r_del.stdout + r_del.stderr
+
+
+def test_fake_git_dir_without_head_and_unverified_checkpoint_fail(tmp_path):
+    """非 Git 目錄假造 .git/refs/t3/（缺 .git/HEAD）與無法確認（unverified）的檢查點檔案均不得放行。"""
+    fake_dir = tmp_path / "not_a_repo"
+    fake_dir.mkdir()
+    code_fake = (
+        "import pathlib\n"
+        f"p = pathlib.Path(r'{fake_dir}') / '.git' / 'refs' / 't3' / 'checkpoints' / '1'\n"
+        "p.parent.mkdir(parents=True, exist_ok=True)\n"
+        "p.write_text('forged', encoding='utf-8')\n"
+    )
+    r_fake = guard_run([fake_dir], py(code_fake))
+    assert r_fake.returncode == 3, r_fake.stdout + r_fake.stderr
+
+    # 即使有合法 .git/HEAD，unverified（讀不到檔案資訊）的 refs/t3 檔仍必進 unallowed
+    repo_root = Path("/demo/repo").resolve()
+    head_path = str(repo_root / ".git" / "HEAD")
+    bad_ref_path = str(repo_root / ".git" / "refs" / "t3" / "locked")
+    snap = {
+        "spec": 1,
+        "tool": "fs_guard",
+        "created": "2026-12-15T00:00:00+00:00",
+        "roots": [{"path": str(repo_root), "exists": True}],
+        "ignore": [],
+        "files": {
+            head_path: {"root": 0, "rel": ".git/HEAD", "size": 21, "mtime_ns": 1, "sha256": "a" * 64},
+            bad_ref_path: {"root": 0, "rel": ".git/refs/t3/locked", "error": "讀不到檔案資訊：Permission denied"},
+        },
+    }
+    sys.path.insert(0, str(SCRIPT.parent))
+    import fs_guard as fg
+
+    res = fg.compare(snap, json.loads(json.dumps(snap)))
+    assert fg.exit_code(res) == 3
+    assert [c["rel"] for c in res["unallowed"]] == [".git/refs/t3/locked"]
+    assert res["checkpoint_allowed"] == []
+
+
+def test_scoped_watch_and_real_git_read_vs_write_isolation(tmp_path):
+    """EXP B3 正反例＋真實 git 讀寫對照：限縮監看 engine 不受 .git 影響但仍抓工作檔；監看根目錄放行唯讀 git、攔截 git add/commit/config/hash-object。"""
+    if not shutil.which("git"):
+        pytest.skip("系統未安裝 git")
+    repo = tmp_path / "real_repo"
+    repo.mkdir()
+    git_base = ["git", "-c", "core.longpaths=true", "-C", str(repo)]
+    if subprocess.run([*git_base, "init", "-q"], capture_output=True, check=False).returncode != 0:
+        pytest.skip("暫存路徑無法建立 git repo")
+    subprocess.run([*git_base, "config", "user.name", "Test User"], check=True, capture_output=True)
+    subprocess.run([*git_base, "config", "user.email", "test@example.com"], check=True, capture_output=True)
+    (repo / "engine").mkdir()
+    (repo / "engine" / "a.py").write_text("v = 1\n", encoding="utf-8")
+    subprocess.run([*git_base, "add", "engine/a.py"], check=True, capture_output=True)
+    subprocess.run([*git_base, "commit", "-q", "-m", "init"], check=True, capture_output=True)
+
+    # 1. EXP B3：限縮 --watch <repo>/engine 時寫 .git/t3_checkpoint.tmp 得 0，寫 engine/a.py 得 3
+    r_sub_ok = guard_run(
+        [repo / "engine"],
+        py(f"open(r'{repo / '.git' / 't3_checkpoint.tmp'}', 'w', encoding='utf-8').write('tmp')"),
+    )
+    assert r_sub_ok.returncode == 0, r_sub_ok.stdout + r_sub_ok.stderr
+    (repo / ".git" / "t3_checkpoint.tmp").unlink()
+
+    r_sub_dirty = guard_run(
+        [repo / "engine"],
+        py(f"open(r'{repo / 'engine' / 'a.py'}', 'w', encoding='utf-8').write('v = 2\\n')"),
+    )
+    assert r_sub_dirty.returncode == 3, r_sub_dirty.stdout + r_sub_dirty.stderr
+    (repo / "engine" / "a.py").write_text("v = 1\n", encoding="utf-8")
+
+    # 2. 監看整個 repo 根目錄：真實唯讀 git log/status 得 0
+    r_git_ro = guard_run([repo], [*git_base, "log", "-n", "1", "--oneline"])
+    assert r_git_ro.returncode == 0, r_git_ro.stdout + r_git_ro.stderr
+
+    # 3. 監看整個 repo 根目錄：真實 git hash-object -w（對全新內容孤立寫物件庫）必得 3
+    (repo / "engine" / "untracked_blob.txt").write_text("brand-new-blob-content\n", encoding="utf-8")
+    r_hash = guard_run([repo], [*git_base, "hash-object", "-w", "engine/untracked_blob.txt"])
+    assert r_hash.returncode == 3, r_hash.stdout + r_hash.stderr
+
+    # 4. 監看整個 repo 根目錄：真實 git config 改設定必得 3
+    r_cfg = guard_run([repo], [*git_base, "config", "user.name", "Changed"])
+    assert r_cfg.returncode == 3, r_cfg.stdout + r_cfg.stderr
+
+    # 5. 監看整個 repo 根目錄：真實 git add + commit 必得 3
+    (repo / "engine" / "b.py").write_text("b = 1\n", encoding="utf-8")
+    r_add = guard_run([repo], [*git_base, "add", "engine/b.py"])
+    assert r_add.returncode == 3, r_add.stdout + r_add.stderr
+    r_ci = guard_run([repo], [*git_base, "commit", "-q", "-m", "second"])
+    assert r_ci.returncode == 3, r_ci.stdout + r_ci.stderr

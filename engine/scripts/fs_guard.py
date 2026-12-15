@@ -39,7 +39,11 @@
 - 符號連結與 junction 不跟進，只記它指向哪裡。
 - 讀不到內容的檔（被鎖住、沒權限）記下原因，只比大小與修改時間，並在輸出標明。
   連大小與修改時間都讀不到（資料夾不能列出、檔案資訊讀不到），就列為「無法確認」，算在允許清單外：不能背書沒改檔。
-- .git 資料夾不在內建忽略：監看 repo 根目錄時，git 指令改了索引也會列出來，要的話 --allow ".git/*"。
+- .git 資料夾不在內建忽略，亦嚴禁以 --allow ".git/*" 整個放行：.git/HEAD、index、config、hooks、
+  refs/heads|tags|remotes|stash、logs、packed-refs 與工作檔皆受嚴格保護。預設僅區分合法 Git 倉庫內的
+  T3 背景檢查點（.git/refs/t3/*、.git/t3-checkpoint-indexes/*，以及同倉庫無其他未授權 .git 變動時伴隨
+  純新增之標準鬆散物件），於報告中透明另列且不算失敗（--no-default-ignore 關閉）。若只需檢查特定子目錄，
+  直接以 --watch 限定該範圍。
 - 抓不到：指令結束之後才由背景行程寫的檔。
 
 結束碼：0 沒有允許清單外的變動；3 有（含讀不到而無法確認的）；run 時被包住的指令失敗就傳出它的結束碼（變動清單照印）；
@@ -51,6 +55,7 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import shutil
 import stat
 import subprocess
@@ -66,6 +71,8 @@ from fsretry import retry  # 防毒短暫鎖住剛寫好的檔時等一下再試
 SPEC = 1
 BUILTIN_IGNORE_DIRS = ("__pycache__", ".pytest_cache", ".ruff_cache")
 APPEND_ONLY_FILES = ("*.log",)  # 預設：新增或只在後面附加不算失敗；刪除、清空、改寫照算
+_GIT_LOOSE_OBJ_RE = re.compile(r"^objects/[0-9a-f]{2}/[0-9a-f]{38}$")
+_GIT_TMP_OBJ_RE = re.compile(r"^objects/[0-9a-f]{2}/tmp_obj_[A-Za-z0-9_.-]+$")
 WILDCARDS = "*?["
 EXIT_CHANGED = 3
 EXIT_USAGE = 2
@@ -138,6 +145,57 @@ def matches(globs, rel, abspath, anywhere=False):
 def _append_only(rel):
     name = rel.rsplit("/", 1)[-1]
     return any(fnmatch.fnmatch(name, g) for g in APPEND_ONLY_FILES)
+
+
+def _split_git_dir(path_abs):
+    """若 path_abs 位於 .git 目錄之下，回傳 (git_dir_abs, git_dir_key, inner_rel)；否則回傳 None。"""
+    parts = Path(path_abs).parts
+    git_idx = None
+    for idx, part in enumerate(parts):
+        if (part.lower() == ".git") if os.name == "nt" else (part == ".git"):
+            git_idx = idx
+    if git_idx is None or git_idx + 1 >= len(parts):
+        return None
+    git_dir_abs = str(Path(*parts[: git_idx + 1]))
+    inner = "/".join(parts[git_idx + 1 :])
+    return git_dir_abs, os.path.normcase(git_dir_abs), inner
+
+
+def _is_valid_git_dir(git_dir_abs, after_keys, cache):
+    """僅認具備實體 HEAD（存在於 after 快照或磁碟）之合法 Git 目錄，防一般目錄假造 .git/refs/t3/ 繞過。"""
+    gkey = os.path.normcase(git_dir_abs)
+    if gkey in cache:
+        return cache[gkey]
+    head_abs = os.path.join(git_dir_abs, "HEAD")
+    head_key = os.path.normcase(head_abs)
+    valid = head_key in after_keys or os.path.isfile(head_abs)
+    cache[gkey] = valid
+    return valid
+
+
+def _classify_git_checkpoint(item, path_abs, after_keys, valid_cache):
+    """判別單筆變動與 T3 背景檢查點的關係：
+    - ('t3_marker', gkey)：合法 .git 下專屬 .git/refs/t3/* 或 .git/t3-checkpoint-indexes/*（非 unverified）
+    - ('t3_obj_cand', gkey)：標準鬆散物件純新增或暫存物件檔（需同倉庫有 t3_marker 且無其他未授權 .git 變動才放行）
+    - ('git_protected', gkey)：合法 .git 內受保護之重要 Git 狀態／既有物件改刪／其他不明檔案
+    - ('other', None)：非合法 .git 內之工作檔或無法確認項目
+    """
+    if item["kind"] == "unverified":
+        return "other", None
+    split = _split_git_dir(path_abs)
+    if split is None:
+        return "other", None
+    git_dir_abs, gkey, inner = split
+    if not _is_valid_git_dir(git_dir_abs, after_keys, valid_cache):
+        return "other", None
+    inner_chk = inner.lower() if os.name == "nt" else inner
+    if inner_chk.startswith(("refs/t3/", "t3-checkpoint-indexes/")):
+        return "t3_marker", gkey
+    if item["kind"] == "added" and _GIT_LOOSE_OBJ_RE.match(inner_chk):
+        return "t3_obj_cand", gkey
+    if item["kind"] in ("added", "deleted") and _GIT_TMP_OBJ_RE.match(inner_chk):
+        return "t3_obj_cand", gkey
+    return "git_protected", gkey
 
 
 # ---- 快照 ----
@@ -332,7 +390,8 @@ def compare(before, after, allow=(), defaults=None):
                 if rk not in seen_roots:
                     seen_roots.add(rk)
                     watch_roots.append((rk, r_abs))
-    allowed, unallowed, unreadable, default_allowed = [], [], [], []
+    allowed, unallowed, unreadable, default_allowed, checkpoint_allowed = [], [], [], [], []
+    raw_unallowed = []
     for key in sorted(set(bk) | set(ak)):
         bp, ap = bk.get(key), ak.get(key)
         b, a = (bf[bp] if bp else None), (af[ap] if ap else None)
@@ -366,8 +425,33 @@ def compare(before, after, allow=(), defaults=None):
         elif defaults and _append_only(rel) and (kind == "added" or (kind == "modified" and _appended(b, a))):
             default_allowed.append(item)
         else:
-            unallowed.append(item)
-    return {"allowed": allowed, "unallowed": unallowed, "unreadable": unreadable, "default_allowed": default_allowed}
+            raw_unallowed.append((item, path_abs))
+
+    if defaults and raw_unallowed:
+        valid_git_cache = {}
+        classified = [
+            (item, *_classify_git_checkpoint(item, path_abs, ak, valid_git_cache))
+            for item, path_abs in raw_unallowed
+        ]
+        marker_git_dirs = {gkey for _, role, gkey in classified if role == "t3_marker"}
+        protected_git_dirs = {gkey for _, role, gkey in classified if role == "git_protected"}
+        for item, role, gkey in classified:
+            if role == "t3_marker" or (
+                role == "t3_obj_cand" and gkey in marker_git_dirs and gkey not in protected_git_dirs
+            ):
+                checkpoint_allowed.append(item)
+            else:
+                unallowed.append(item)
+    else:
+        unallowed.extend(item for item, _ in raw_unallowed)
+
+    return {
+        "allowed": allowed,
+        "unallowed": unallowed,
+        "unreadable": unreadable,
+        "default_allowed": default_allowed,
+        "checkpoint_allowed": checkpoint_allowed,
+    }
 
 
 def _change_lines(items):
@@ -398,6 +482,10 @@ def format_report(before, after, result, command_rc=None, command=None):
         lines.append(f"內建允許的 log 變動 {len(result['default_allowed'])} 筆（*.log 新增或只在後面附加，不算失敗；"
                      "刪除、清空、改寫照算；--no-default-ignore 關掉）：")
         lines += [f"  {'新增' if c['kind'] == 'added' else '附加'}日誌  {c['path']}" for c in result["default_allowed"]]
+    if result.get("checkpoint_allowed"):
+        lines.append(f"背景檢查點變動 {len(result['checkpoint_allowed'])} 筆（僅限合法 .git 的 refs/t3、t3-checkpoint-indexes 與伴隨純新增鬆散物件；"
+                     "重要 Git 狀態與工作檔均照保護，不算失敗；--no-default-ignore 關掉）：")
+        lines += _change_lines(result["checkpoint_allowed"])
     if result["unreadable"]:
         lines.append(f"讀不到內容、只比大小與修改時間的檔 {len(result['unreadable'])} 個：")
         lines += [f"  {p}" for p in result["unreadable"]]
@@ -629,6 +717,32 @@ def selftest():
         r5 = compare(locked, json.loads(json.dumps(locked)))
         ok("前後都讀不到：列為無法確認，exit 3", exit_code(r5) == EXIT_CHANGED
            and [c["kind"] for c in r5["unallowed"]] == ["unverified"])
+
+        # 背景檢查點 vs 受保護 Git 狀態正反例
+        grepo = base / "grepo"
+        (grepo / ".git" / "refs" / "heads").mkdir(parents=True)
+        (grepo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (grepo / ".git" / "refs" / "heads" / "main").write_text("0" * 40 + "\n", encoding="utf-8")
+        (grepo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
+        (grepo / "app.py").write_text("x = 1\n", encoding="utf-8")
+        bg = take_snapshot([grepo])
+        (grepo / ".git" / "refs" / "t3" / "checkpoints").mkdir(parents=True)
+        (grepo / ".git" / "refs" / "t3" / "checkpoints" / "1").write_text("1" * 40 + "\n", encoding="utf-8")
+        (grepo / ".git" / "t3-checkpoint-indexes").mkdir(parents=True)
+        (grepo / ".git" / "t3-checkpoint-indexes" / "a1b2c3d4-e5f60718").write_bytes(b"idx")
+        (grepo / ".git" / "objects" / "ab").mkdir(parents=True)
+        (grepo / ".git" / "objects" / "ab" / ("c" * 38)).write_bytes(b"obj")
+        ag_cp = take_snapshot([grepo], prev=bg)
+        rcp = compare(bg, ag_cp)
+        ok("T3 背景檢查點（refs/t3 + t3-checkpoint-indexes + 伴隨新物件）透明另列且 exit 0",
+           exit_code(rcp) == 0 and len(rcp["checkpoint_allowed"]) == 3 and not rcp["unallowed"])
+        (grepo / ".git" / "config").write_text("[core]\n\thooksPath = evil\n", encoding="utf-8")
+        ag_bad = take_snapshot([grepo], prev=bg)
+        rbad = compare(bg, ag_bad)
+        ok("受保護 .git/config 遭改動時 exit 3 且伴隨物件一併曝光",
+           exit_code(rbad) == EXIT_CHANGED
+           and any(c["rel"] == ".git/config" for c in rbad["unallowed"])
+           and any(c["rel"].startswith(".git/objects/") for c in rbad["unallowed"]))
 
     print(f"\nfs_guard.py selftest：{'全部通過' if not failures else f'{len(failures)} 項失敗'}")
     return 1 if failures else 0

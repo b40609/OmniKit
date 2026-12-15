@@ -8,7 +8,7 @@
 - **誰來派**：結果要回到同一個決定的（前置苦工、調研、審查），由主控派。彼此獨立的工作包，各開一條對話。
 - 帳號設定在個人 profile 的 `dispatch.md`（不常駐載入）；沒有那份就只用目前這個 agent 的原生子代理。
 - **重大架構決策走兩階段防迎合盲審**：Stage 1 不看既有提案，先把零錨定的獨立設計寫入磁碟；Stage 2 才讀提案正面對決並列出改判條件（協定在 `dispatch-policy.md` 的 `blind_review`）。
-- **任務標唯讀時**，「唯讀」指交付物以外的檔案前後雜湊不變：跑測試必包在 `fs_guard run`（`uv run engine/scripts/fs_guard.py run --watch <根目錄…> --allow <交付檔> -- <指令>`，含被 `.gitignore` 的資料夾與專案宣告的家目錄路徑）裡；有允許清單外的變動就停下回報，不能宣稱沒改檔。
+- **任務標唯讀時**，「唯讀」指交付物以外的檔案前後雜湊不變：跑測試必包在 `fs_guard run`（`uv run engine/scripts/fs_guard.py run --watch <根目錄…> --allow <交付檔> -- <指令>`，含被 `.gitignore` 的資料夾與專案宣告的家目錄路徑）裡；依任務需求選最小必要 `--watch` 範圍，監看整個 Git 倉庫時 `fs_guard` 會預設區分 T3 背景檢查點（`.git/refs/t3/`、`.git/t3-checkpoint-indexes/` 與同倉庫無其他 `.git` 異常時伴隨純新增之標準鬆散物件）並繼續保護 `.git/HEAD`、`index`、`config`、`hooks`、`refs/heads` 與工作檔，**嚴禁以 `--allow ".git/*"` 放行整個 `.git`**。有允許清單外的變動就停下回報，不能宣稱沒改檔。
 
 ## 派之後
 
