@@ -4509,8 +4509,12 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                              if m.get("driver") == drv and m_norm not in {str(x).lower() for x in (m.get("forbidden_models") or ())}]
                     if insts:
                         manual_cands.append((o, insts))
-                picked_manual = next(((o, insts) for o, insts in manual_cands if not _opt_model_forbidden(o)),
-                                     manual_cands[0] if manual_cands else None)
+                picked_manual = None
+                if manual_cands:
+                    first_drv = classes[manual_cands[0][0]["class"]]["driver"]
+                    same_drv_cands = [(o, insts) for o, insts in manual_cands if classes[o["class"]]["driver"] == first_drv]
+                    picked_manual = next(((o, insts) for o, insts in same_drv_cands if not _opt_model_forbidden(o)),
+                                         same_drv_cands[0])
                 if picked_manual is not None:
                     o, insts = picked_manual
                     review["manual"] = {"class": o["class"], "model": o["model"], "thinking_name": o["thinking_name"],

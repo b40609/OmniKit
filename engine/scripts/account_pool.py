@@ -1705,7 +1705,8 @@ def _is_3p_excluded(mine):
     return "claude-opus-5-5" in excl and "claude-opus-5-5" not in incl
 
 
-def _agy_dispatch_models(pol, mine, iid, state_doc, now_dt, rates):
+def _agy_registered_buckets(pol, mine, iid, rates):
+    """只依實例登記與 profile 模型篩選計算各桶是否已登記（不受冷卻／暫時阻斷影響）。"""
     import accounts
 
     instance = (((mine or {}).get("instances") or {}).get(iid) or {})
@@ -1719,9 +1720,17 @@ def _agy_dispatch_models(pol, mine, iid, state_doc, now_dt, rates):
         if bucket == "3p" and model != (classes.get("antigravity-opus") or {}).get("model"):
             continue
         status, _ = accounts.model_status(model, registered, mine, rates, roles, driver="antigravity")
-        if status == "keep" and not is_blocked(state_doc, iid, driver="antigravity", model=model, now=now_dt)[0]:
+        if status == "keep":
             buckets[bucket].append(model)
     return buckets
+
+
+def _agy_dispatch_models(pol, mine, iid, state_doc, now_dt, rates):
+    reg = _agy_registered_buckets(pol, mine, iid, rates)
+    return {
+        bk: [m for m in ms if not is_blocked(state_doc, iid, driver="antigravity", model=m, now=now_dt)[0]]
+        for bk, ms in reg.items()
+    }
 
 
 def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=None, candidates=None):
@@ -1870,14 +1879,16 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
         else:
             ev_3p = _agy_bucket_dispatch_eval(r, state_doc, aq, "3p", now_dt, model="claude-opus-5-5", candidates=opus_models)
             bstat_3p = ev_3p["bucket_status"]
-            if not opus_models:
-                why_3p = ("已由 profile exclude_models 排除 Claude 第三方桶（不接手）"
-                          if _is_3p_excluded(mine) else "沒有已登記且可用的 Opus 模型（不接手）")
+            if not opus_models and _is_3p_excluded(mine):
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
-                              "models": [], "status": "skipped", "why": why_3p})
+                              "models": [], "status": "skipped",
+                              "why": "已由 profile exclude_models 排除 Claude 第三方桶（不接手）"})
             elif ev_3p["blocked"]:
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
                               "models": opus_models, "status": "skipped", "why": ev_3p["blocked_reason"]})
+            elif not opus_models:
+                steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
+                              "models": [], "status": "skipped", "why": "沒有已登記且可用的 Opus 模型（不接手）"})
             elif not ev_3p["dispatch_allowed"]:
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
                               "models": opus_models, "status": "skipped",
@@ -2094,6 +2105,7 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
         acct_blk, acct_why, acct_code = is_blocked(doc, iid, driver="antigravity", now=now_dt)
         buckets = {}
         ev_by_bucket = {}
+        reg_models = _agy_registered_buckets(pol, mine, iid, rates)
         models = _agy_dispatch_models(pol, mine, iid, doc, now_dt, rates)
         for bk in ("gemini", "argon", "3p"):
             ev = _agy_bucket_dispatch_eval(r, doc, aq, bk, now_dt, model=("claude-opus-5-5" if bk == "3p" else None),
@@ -2106,7 +2118,7 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
                     "quota_state": ev["quota_state"],
                     "dispatch_allowed": ev["dispatch_allowed"],
                     "excluded": bk == "3p" and excluded_3p,
-                    "registered": bool(models.get(bk)),
+                    "registered": bool(reg_models.get(bk)),
                     "cooldown": ev["blocked_reason"] if ev["blocked"] else None,
                 }
         fetched = parse_ts(aq.get("fetched_at"))

@@ -190,3 +190,71 @@ def test_excluded_3p_bucket_skipped_in_failover_and_usage_text(tmp_path: Path, m
     assert "cl_off（Off，已停用）：T3 已停用，不派工" in txt
     assert "exclude_models 排除 Claude 第三方桶（3p）" in txt
     assert "Claude and GPT models 冷卻中" not in txt
+
+
+def test_unexcluded_opus_cooldown_reports_blocked_reason_and_registered(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """P2 回歸：未排除 Opus（或 include_models 加回）且 3p 冷卻時，failover 須顯示真實冷卻原因且 buckets[3p].registered 仍為 True。"""
+    env = homes.isolated_environ(tmp_path)
+    home = Path(env["HOME"])
+    state = tmp_path / "state"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("T3CODE_HOME", str(home / ".t3"))
+
+    ap.record_error(
+        state, "ag_main", "quota_exhausted", driver="antigravity", model="claude-opus-5-5",
+        resets_at=ap.iso_utc(T0 + timedelta(hours=6)), now=T0,
+    )
+    mine = {
+        "exclude_models": ["claude-opus-5-5"],
+        "include_models": ["claude-opus-5-5"],
+        "instances": {
+            "ag_main": {"driver": "antigravity", "account": "Main", "classes": ["gemini-pro", "antigravity-opus"], "owner": "self", "tos_ack": "ok"},
+        },
+    }
+    rows = [
+        {"id": "ag_main", "driver": "antigravity", "account": "Main", "usage_scope": "auto_dispatch",
+         "enabled": True, "in_t3": True, "auto": (True, "ok"), "terms": {"verdict": "caution"}},
+    ]
+    doc = ap.load_state(state)
+    plan = ap.failover_plan(POL, mine, rows, doc, [], now=T0, home=home)
+    step_3p = next(s for s in plan["steps"] if s["stage"] == "antigravity_3p" and s["instance"] == "ag_main")
+    assert step_3p["status"] == "skipped"
+    assert "冷卻中" in step_3p["why"] and "exclude_models" not in step_3p["why"]
+
+    view = ap.quota_view_data(state, POL, mine, rows, home=home, now=T0)
+    ag_row = next(a for a in view["antigravity"] if a["instance"] == "ag_main")
+    assert ag_row["buckets"]["3p"]["excluded"] is False
+    assert ag_row["buckets"]["3p"]["registered"] is True
+
+
+def test_manual_review_preserves_policy_driver_priority_across_vendors():
+    """P2 回歸：兩家手動帳號皆可用時，manual 推薦須嚴守政策供應商優先順序，只在首個可用供應商內避開 model_forbidden。"""
+    mine = {
+        "instances": {
+            "ag_a": {"driver": "antigravity", "account": "A", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "ok"},
+            "cl_m": {"driver": "claudeAgent", "account": "CM", "classes": ["claude-opus"], "owner": "self", "usage_scope": "manual_only"},
+            "cx_m": {"driver": "codex", "account": "XM", "classes": ["codex-astra63"], "owner": "self", "usage_scope": "manual_only"},
+        },
+    }
+    table = {
+        "verify": {
+            "options": [
+                {"kind": "route", "skip": False, "class": "gemini-pro", "model": "gemini-4-neon", "thinking_name": "thoughtLevel", "thinking": "high",
+                 "instances": ["ag_a"], "blocked": []},
+                {"kind": "second_opinion", "skip": True, "class": "claude-opus", "model": "claude-opus-5-5", "thinking_name": "effort", "thinking": "max",
+                 "instances": [], "blocked": [{"instance": "cl_auto", "why": "model_forbidden: claude-opus-5-5"}]},
+                {"kind": "second_opinion", "skip": True, "class": "codex-astra63", "model": "gpt-6.3-astra", "thinking_name": "reasoningEffort", "thinking": "high",
+                 "instances": [], "blocked": [{"instance": "cx_auto", "why": "週用量 100%"}]},
+            ],
+        },
+    }
+    manual = [
+        {"instance": "cl_m", "driver": "claudeAgent", "account": "CM", "forbidden_models": []},
+        {"instance": "cx_m", "driver": "codex", "account": "XM", "forbidden_models": []},
+    ]
+    pick = dispatch.brief_pick(POL, mine, table, {}, "verify", author_class="gemini-pro", manual=manual)
+    assert pick["review"]["source"] == "none"
+    assert pick["review"]["manual"]["class"] == "claude-opus"
+    assert pick["review"]["manual"]["instances"] == ["cl_m"]
+
