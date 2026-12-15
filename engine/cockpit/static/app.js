@@ -29,6 +29,7 @@ const state = {
   persp: "daily",
   selected: "spine",
   simDecided: false,
+  hillFilter: "all",
   density: window.innerWidth <= 640 ? "compact" : "detail",
 };
 
@@ -61,6 +62,14 @@ function psQuote(v, maxLen = 160) {
 }
 function buildDeferCommand(pid, text) {
   return `uv run engine/scripts/inbox.py considered-add --project ${psQuote(pid, 80)} --text ${psQuote(text, 160)} --reason '暫緩'`;
+}
+function localTime(value) {
+  const date = new Date(value);
+  return value && Number.isFinite(+date) ? date.toLocaleString("zh-TW", { hour12: false }) : "尚無紀錄";
+}
+function safeThreadUrl(v) {
+  const s = String(v || "").trim();
+  return /^(?:t3-thread|t3):\/\/|^https:\/\/app\.t3\.codes\/|^http:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?\//i.test(s) ? s : "";
 }
 const $ = (sel) => document.querySelector(sel);
 
@@ -151,6 +160,7 @@ function setView(view) {
     history.replaceState(null, "", wantedHash);
   }
   $("#main-scroll").scrollTop = 0;
+  clearTimeout(settingsTimer);
 
   if (isDevmap) {
     if (!state.loaded.devmap) {
@@ -159,7 +169,7 @@ function setView(view) {
     } else {
       requestAnimationFrame(renderWires);
     }
-  } else if (!state.loaded[view]) {
+  } else if (view === "settings" || !state.loaded[view]) {
     state.loaded[view] = true;
     ({ settings: loadSettings, health: loadHealth, memory: loadMemoryProjects })[view]();
   }
@@ -552,7 +562,9 @@ function renderFocusBar(dm) {
   chips.innerHTML = fq.slice(0, 5).map((item) => {
     const active = item.project_id === state.activeProject;
     const prog = item.done != null && item.total ? ` ${item.done}/${item.total}` : "";
-    return `<button type="button" class="v2-chip is-warn${active ? " is-active" : ""}" data-pick-project="${esc(item.project_id)}" title="${esc(item.summary || "")}"><i></i><span>${esc(item.name || item.project_id)}</span><span class="v2-num">${esc(prog)}</span></button>`;
+    const url = safeThreadUrl(item.primary_t3_url);
+    const linkHtml = url ? `<a class="v2-thread-link" href="${esc(url)}" aria-label="開啟 ${esc(item.name || item.project_id)} 主線對話">開啟 ↗</a>` : "";
+    return `<span class="v2-focus-item"><button type="button" class="v2-chip is-warn${active ? " is-active" : ""}" data-pick-project="${esc(item.project_id)}" title="${esc(item.summary || "")}"><i></i><span>${esc(item.name || item.project_id)}</span><span class="v2-num">${esc(prog)}</span></button>${linkHtml}</span>`;
   }).join("");
 }
 
@@ -582,23 +594,58 @@ function renderHillPanel(dm) {
     return;
   }
   panel.hidden = false;
-  $("#hill-count").textContent = `${hills.length} 專案`;
-  $("#hill-list").innerHTML = hills.map((h) => {
+  document.querySelectorAll("[data-hill-filter]").forEach((b) => {
+    b.dataset.active = String(b.dataset.hillFilter === state.hillFilter);
+  });
+  const isDeferred = (h) => h.block_tier === "stale_pending" || h.block_tier === "active_deferred";
+  const isBlocked = (h) => h.lane === "blocked_on_me" || h.block_tier === "urgent_blocked";
+
+  let mainRows = hills;
+  let deferredRows = [];
+  if (state.hillFilter === "all") {
+    mainRows = hills.filter((h) => !isDeferred(h) || isBlocked(h));
+    deferredRows = hills.filter((h) => isDeferred(h) && !isBlocked(h));
+  } else if (state.hillFilter === "blocked") {
+    mainRows = hills.filter((h) => isBlocked(h));
+  } else if (state.hillFilter === "pending") {
+    mainRows = hills.filter((h) => isDeferred(h));
+  } else if (state.hillFilter === "active") {
+    mainRows = hills.filter((h) => !isBlocked(h) && !isDeferred(h));
+  }
+
+  const renderCard = (h) => {
     const active = h.project_id === state.activeProject;
     const isUp = h.side === "uphill";
-    const prog = h.done != null && h.total ? `${h.done}/${h.total}` : "—";
+    const pctNum = h.pct != null ? Math.max(0, Math.min(100, Number(h.pct))) : null;
+    const prog = h.done != null && h.total ? `${h.done}/${h.total}${pctNum != null ? ` (${pctNum}%)` : ""}` : "—";
+    const badgeCls = isBlocked(h) ? "amber" : (isUp ? "" : "up");
     return `
       <button type="button" class="v2-hill-row${active ? " is-active" : ""}" data-pick-project="${esc(h.project_id)}">
         <div class="v2-item-top">
           <span class="v2-item-title">${esc(h.name || h.project_id)}</span>
-          <span class="v2-tag ${h.lane === "blocked_on_me" ? "amber" : (isUp ? "" : "up")}">${isUp ? "上坡" : "下坡"} ${esc(prog)}</span>
+          <span class="v2-tag ${badgeCls}">${isUp ? "上坡" : "下坡"} ${esc(prog)}</span>
         </div>
         <div class="v2-hill-bar" aria-hidden="true">
           <span class="v2-hill-dot${isUp ? " is-uphill" : ""}" style="left:${Math.max(5, Math.min(95, Number(h.x || 50)))}%"></span>
         </div>
         <div class="v2-item-sub">${esc(h.reason || "")}</div>
       </button>`;
-  }).join("");
+  };
+
+  $("#hill-count").textContent = `${mainRows.length}${deferredRows.length ? ` (+${deferredRows.length} 擱置)` : ""} / ${hills.length} 專案`;
+  $("#hill-list").innerHTML = mainRows.length
+    ? mainRows.map(renderCard).join("")
+    : '<div class="v2-item"><span class="v2-item-sub">此篩選條件目前沒有專案。</span></div>';
+
+  const fold = $("#hill-deferred-wrap");
+  if (deferredRows.length) {
+    fold.hidden = false;
+    $("#hill-deferred-summary").textContent = `陳年擱置／暫緩（${deferredRows.length} 專案，點擊展開）`;
+    $("#hill-deferred-list").innerHTML = deferredRows.map(renderCard).join("");
+  } else {
+    fold.hidden = true;
+    $("#hill-deferred-list").innerHTML = "";
+  }
 }
 
 function renderNodes(model) {
@@ -851,14 +898,18 @@ function renderInspectorDetails(pmap, model, nodeId) {
       : '<div class="v2-item"><span class="v2-item-sub">尚無活躍 Worktree（或正在補載）。</span></div>';
 
     const thHtml = threads.length
-      ? threads.map((t) => `
+      ? threads.map((t) => {
+          const url = safeThreadUrl(t.link);
+          const openHtml = url ? `<a class="v2-thread-link" href="${esc(url)}" aria-label="開啟 ${esc(t.title || t.thread_id)}">開啟 ↗</a>` : "";
+          return `
           <div class="v2-item">
             <div class="v2-item-top">
               <span class="v2-item-title">${esc(t.title || t.thread_id)}</span>
-              <span class="v2-tag ${t.is_mainline ? "gold" : ""}">${esc(t.is_mainline ? "主線" : (t.status || "對話"))}</span>
+              <span class="v2-item-right">${openHtml}<span class="v2-tag ${t.is_mainline ? "gold" : ""}">${esc(t.is_mainline ? "主線" : (t.status || "對話"))}</span></span>
             </div>
             <div class="v2-item-sub">${esc(t.model || "")}${t.open_pr_count ? ` · 開放 PR ${t.open_pr_count}` : ""}${t.status_tag ? ` · ${esc(t.status_tag)}` : ""}</div>
-          </div>`).join("")
+          </div>`;
+        }).join("")
       : '<div class="v2-item"><span class="v2-item-sub">此專案目前無未結案 T3 對話。</span></div>';
 
     return `
@@ -1123,11 +1174,20 @@ function syncDevmapUI() {
 }
 
 // ---------- 環境設定（收進更多） ----------
-async function loadSettings() {
+let settingsTimer;
+async function loadSettings(quiet = false) {
+  clearTimeout(settingsTimer);
   const root = $("#settings-root");
-  root.innerHTML = '<p class="muted">載入中…</p>';
+  if (!quiet) root.innerHTML = '<p class="muted">載入中…</p>';
   try {
-    const b = await api("/api/bootstrap");
+    const [b, runtime] = await Promise.all([api("/api/bootstrap"), api("/api/runtime")]);
+    const { poller, watchdog } = runtime;
+    const heartbeat = poller.heartbeat;
+    const toggle = (id, label, on, detail) => `<div class="row-between service">
+      <div><strong>${label}</strong> · ${on ? "已開啟" : "已關閉"}<div class="sub">${esc(detail)}</div></div>
+      <button type="button" class="btn" data-write-only id="${id}-toggle" aria-label="${label}" role="switch"
+        aria-checked="${on}" ${id === "poller" && poller.stopping ? "disabled" : ""}>${on ? "關閉" : "開啟"}</button>
+    </div>`;
     const agents = (b.installed_agents || []).join("、") || "（未偵測到）";
     const drifts = (b.drifts || []).length;
     const dc = b.done_check || "log";
@@ -1150,16 +1210,17 @@ async function loadSettings() {
         <p class="readonly-only muted">目前：${esc(dc)}</p>
       </div>
       <div class="card">
-        <h2>啟動方式</h2>
-        <p class="muted">預設按需啟動（<code>/ok 面板</code> 或 <code>uv run scripts/cockpit.py serve</code>），不常駐、不開機自啟、不做背景巡檢。</p>
-        <div class="row-between wrap">
-          <span>${b.autostart_enabled ? '舊版登入自動啟動：<span class="badge badge-warn">偵測到殘留</span>' : '啟動模式：<span class="badge badge-ok">按需啟動（不開機自啟）</span>'}</span>
-          <span class="btn-row" data-write-only>
-            ${b.autostart_enabled ? '<button type="button" class="btn" id="autostart-toggle" data-enable="0">關閉自動啟動</button>' : ""}
-            <button type="button" class="btn btn-danger" id="server-stop">關閉控制台</button>
-          </span>
+        <h2>常駐與巡檢</h2>
+        ${toggle("autostart", "開機自動常駐", b.autostart_enabled,
+          `登入後啟動控制台。每 10 分鐘檢查服務的看門狗${watchdog.installed ? "已安裝" : "未安裝"}${watchdog.breaker_open ? "，已暫停重啟" : ""}。`)}
+        ${toggle("poller", "背景輕量巡檢", poller.running,
+          poller.stopping ? "正在結束本輪巡檢…" : `每 ${runtime.poll_interval_s || 60} 秒更新總覽與心跳。${poller.running ? heartbeat?.verdict || "等待首次巡檢" : ""} · ${localTime(heartbeat?.last_success_ts)}`)}
+        ${poller.last_error ? `<p class="notice notice-err break">${esc(poller.last_error)}</p>` : ""}
+        <div class="btn-row" data-write-only>
+          <button type="button" class="btn btn-danger" id="server-stop">關閉控制台</button>
         </div>
       </div>`;
+    if (state.view === "settings" && poller.stopping) settingsTimer = setTimeout(() => loadSettings(true), 2000);
   } catch (e) {
     root.innerHTML = `<div class="notice notice-err">讀取設定失敗：${esc(e.message)}</div>`;
   }
@@ -1423,14 +1484,25 @@ document.addEventListener("click", async (ev) => {
       toast("已標記該草稿分支為駁回");
       delete state.detailCache[state.activeProject];
       await loadProjectDetail(state.activeProject, { forceRefresh: true });
+    } else if (t.dataset.hillFilter) {
+      state.hillFilter = t.dataset.hillFilter;
+      if (state.devmap) renderHillPanel(state.devmap);
     } else if (t.dataset.doneCheck) {
       await api("/api/settings", { method: "PATCH", body: { done_check: t.dataset.doneCheck } });
       toast("已更新完工回執模式");
       state.loaded.settings = false; loadSettings();
-    } else if (t.id === "autostart-toggle") {
-      await api("/api/autostart", { method: "POST", body: { enabled: false } });
-      toast("已關閉舊版自動啟動");
-      state.loaded.settings = false; loadSettings();
+    } else if (t.id === "autostart-toggle" || t.id === "poller-toggle") {
+      const enabled = t.getAttribute("aria-checked") !== "true";
+      const path = t.id === "autostart-toggle" ? "/api/autostart" : "/api/runtime/poller";
+      t.disabled = true;
+      try {
+        const result = await api(path, { method: "POST", body: { enabled } });
+        const wd = result.autostart?.watchdog;
+        if (wd && (wd.error || wd.installed !== enabled)) toast(wd.error || wd.reason || "看門狗設定未同步", "err");
+        else toast(`${t.getAttribute("aria-label")}已${enabled ? "開啟" : "關閉"}`);
+      } finally {
+        await loadSettings();
+      }
     } else if (t.id === "server-stop") {
       if (state.armed !== "server-stop") { arm(t, "server-stop", "再按一次確認關閉"); return; }
       disarm();

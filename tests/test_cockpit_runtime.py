@@ -322,6 +322,66 @@ def test_poller_writes_snapshot_and_self_heartbeat(box):
     assert later["verdict"] == "STALE"
 
 
+def test_poller_updates_milestones_without_browser(box):
+    app = make_app(box)
+    now = box / "state" / "status" / "Demo" / "NOW.md"
+    now.parent.mkdir(parents=True, exist_ok=True)
+    for done in (1, 3):
+        now.write_text(f"# Demo\n## 完工路徑\nP0-B 還有 1 步，完成 {done} 步（下坡）\n", encoding="utf-8")
+        runtime = app.poll_once()
+        snap = app.get_snapshot()
+        assert snap["overview_generated_at"] == runtime["generated_at"]
+        assert snap["projects"][0]["milestone"]["milestones_done"] == done
+        assert snap["projects"][0]["milestone"]["milestones_total"] == done + 1
+        assert "block_tier" in snap["projects"][0] and "attention_queue" in snap
+        assert snap["contract_version"] == "2.1"
+        dm = app.get_devmap(project_id="Demo", scan_worktrees=False, include_breadth=False)
+        assert dm["snapshot_source"] == "disk"
+        assert dm["zoom0"]["hill_chart"][0]["done"] == done
+
+
+def test_resident_controls_are_local_authenticated_and_persistent(served):
+    import kit
+
+    box, app, base, _ = served
+    cli = _load_cli()
+    port = int(base.rsplit(":", 1)[1])
+    cli.write_server_info(box / "state", host="127.0.0.1", port=port, app=app, poller=False)
+    assert app.startup_appdata().is_relative_to(box)
+    for path in ("/api/autostart", "/api/runtime/poller"):
+        url = base + path
+        assert http_json(url, method="POST", payload={"enabled": True}, token=None)[0] == 403
+        assert http_json(url, method="POST", payload={"enabled": True}, headers=TAILSCALE)[0] == 403
+        assert http_json(url, method="POST", payload={"enabled": "false"})[0] == 400
+    for enabled in (True, False):
+        status, data = http_json(base + "/api/runtime/poller", method="POST", payload={"enabled": enabled})
+        assert status == 200 and data["poller"]["running"] is enabled
+        assert cli.read_server_info(box / "state")["poller"] is enabled
+        status, data = http_json(base + "/api/autostart", method="POST", payload={"enabled": enabled})
+        assert status == 200 and data["autostart"]["installed"] is enabled
+        assert not data["autostart"]["watchdog"]["managed"]
+        assert server._autostart_installed(app.state_dir, app.startup_appdata()) is enabled
+        saved = kit.load(app.state_dir)["machine"]["server"]
+        assert saved["runtime_poller"] is enabled and saved["autostart"] is enabled
+        assert saved["port"] == port
+
+
+def test_autostart_ps1_quotes_spaces_and_chinese_paths(tmp_path: Path):
+    cli = _load_cli()
+    repo_dir = tmp_path / "測試 專案"
+    state_dir = tmp_path / "狀態 目錄"
+    appdata = tmp_path / "AppData" / "Roaming"
+    repo_dir.mkdir(parents=True)
+    state_dir.mkdir(parents=True)
+    res = cli.manage_autostart(state_dir, action="install", repo_root=repo_dir, appdata=appdata, port=3789, start_now=False, watchdog=False)
+    assert res["installed"] is True
+    ps1 = (state_dir / "cockpit" / "autostart-cockpit.ps1").read_bytes()
+    assert ps1.startswith(b"\xef\xbb\xbf")
+    text = ps1.decode("utf-8-sig")
+    assert f'\'"{repo_dir / "scripts" / "cockpit.py"}"\'' in text
+    assert f'\'"{state_dir}"\'' in text
+
+
 def test_poller_failed_round_does_not_refresh_heartbeat(box, monkeypatch):
     app = make_app(box)
     hb = app.poller_heartbeat_path()
@@ -553,6 +613,9 @@ def test_poller_auto_syncs_new_t3_antigravity_instance(box: Path, monkeypatch: p
         raise AssertionError("隔離家目錄未注入 home_watch_popen 不得啟動真實子行程")
 
     monkeypatch.setattr(subprocess, "Popen", boom)
+    # D-20261214-01 每輪也會產生總覽。隔離兩個 Git 資料來源，保留全域 Popen 禁令。
+    monkeypatch.setattr(collector, "probe_git", lambda *a, **kw: {"available": False})
+    monkeypatch.setattr(collector, "_git_head_short", lambda *a: "unknown")
     app_default = make_app(box)
     assert app_default._check_home_watch() is None
 

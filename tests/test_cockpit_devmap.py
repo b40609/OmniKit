@@ -669,7 +669,10 @@ def test_devmap_frontend_smoked_glass_and_more_menu_contract() -> None:
     # 頂欄「更多」保留既有三頁直達
     assert 'id="more-popover"' in html
     assert 'data-tab="settings"' in html and 'data-tab="health"' in html and 'data-tab="memory"' in html
-    assert 'CACHE_NAME = "omnikit-cockpit-v9"' in sw
+    assert 'CACHE_NAME = "omnikit-cockpit-v10"' in sw
+    # W2-01/02 對齊：山丘篩選、陳年擱置摺疊、安全深連結白名單與常駐巡檢開關
+    assert 'data-hill-filter="blocked"' in html and 'id="hill-deferred-wrap"' in html
+    assert "function safeThreadUrl(" in js and "/api/runtime/poller" in js
     # 遠端唯讀降級指令必走 inbox.py considered-add 且用單引號跳脫防 Shell 注入
     assert "inbox.py consider " not in js
     assert "inbox.py considered-add" in js
