@@ -3407,6 +3407,9 @@ def quota_summary_text(quotas, threshold, native=None):
     """show 第 2 行：每個 Claude 實例本週用量對門檻（跟 weekly-first 同一個來源），加上這段對話自己（native）的狀態列快照。"""
     parts = []
     for q in quotas or []:
+        if q.get("enabled") is False and not q.get("auto"):
+            parts.append(f"{q['instance']} 已停用")
+            continue
         u = instance_usage(q, threshold)
         if u["over"] is None:
             parts.append(f"{q['instance']} 未知")
@@ -4267,7 +4270,10 @@ def manual_candidates(rows, state_doc=None, now=None):
             continue
         if state_doc is not None and account_pool.is_blocked(state_doc, r["id"], driver=r.get("driver"), now=now)[0]:
             continue
-        out.append({"instance": r["id"], "driver": r.get("driver"), "account": r.get("account") or r.get("label") or r["id"]})
+        forb = sorted((((state_doc or {}).get("accounts") or {}).get(r["id"]) or {}).get("forbidden_models") or {})
+        out.append({"instance": r["id"], "driver": r.get("driver"),
+                    "account": r.get("account") or r.get("label") or r["id"],
+                    "forbidden_models": forb})
     return out
 
 
@@ -4488,15 +4494,28 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                           "why": "這一級沒有能自動派的對等不同家審查者：不自動做跨家審查，也不讓同一個模型審自己"}
                 if swap:
                     review["why"] += "；額度到期的同家改判不能取代跨家審查"
-                # 可手動派的跨家帳號（要使用者同意）：照政策第二意見的順序，第一個有手動帳號的不同家選項
+                # 可手動派的跨家帳號（要使用者同意）：照政策第二意見的順序，跳過已被過濾（exclude_models／淘汰）的選項，
+                # 並避開該手動帳號本身禁用（forbidden_models）的模型；若某選項在同供應商已回報 model_forbidden，優先選後面未被禁的正式選項
+                def _opt_model_forbidden(opt):
+                    return any("model_forbidden" in str(b.get("why") or "") for b in (opt.get("blocked") or []))
+
+                manual_cands = []
                 for o in lv["options"]:
+                    if o.get("filtered") or not _family_ok(o):
+                        continue
                     drv = classes[o["class"]]["driver"]
-                    insts = [m["instance"] for m in (manual or []) if m.get("driver") == drv]
-                    if _family_ok(o) and insts:
-                        review["manual"] = {"class": o["class"], "model": o["model"], "thinking_name": o["thinking_name"],
-                                            "thinking": o["thinking"], "options": dispatch_options(classes[o["class"]], mine, insts),
-                                            "instances": insts}
-                        break
+                    m_norm = str(o.get("model") or "").strip().lower()
+                    insts = [m["instance"] for m in (manual or [])
+                             if m.get("driver") == drv and m_norm not in {str(x).lower() for x in (m.get("forbidden_models") or ())}]
+                    if insts:
+                        manual_cands.append((o, insts))
+                picked_manual = next(((o, insts) for o, insts in manual_cands if not _opt_model_forbidden(o)),
+                                     manual_cands[0] if manual_cands else None)
+                if picked_manual is not None:
+                    o, insts = picked_manual
+                    review["manual"] = {"class": o["class"], "model": o["model"], "thinking_name": o["thinking_name"],
+                                        "thinking": o["thinking"], "options": dispatch_options(classes[o["class"]], mine, insts),
+                                        "instances": insts}
                 # 同家降級（照 second_opinion_burn.same_vendor）：只在沒有其他家可自動派時提示，標明不是跨家審查
                 configured = {(sp or {}).get("driver") for sp in ((mine or {}).get("instances") or {}).values()
                               if (sp or {}).get("classes") and (sp or {}).get("usage_scope") != "manual_only"}

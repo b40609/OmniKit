@@ -1201,6 +1201,8 @@ def claude_quotas(state, rows, mine=None, threshold=80, home=None, t3_raw=None, 
             "instance": iid,
             "account": r.get("account") or r.get("label") or iid,
             "config_dir": str(cdir) if cdir else None,
+            "enabled": r.get("enabled", True) is not False,
+            "auto": bool(r["auto"][0]) if isinstance(r.get("auto"), (tuple, list)) and r["auto"] else False,
             "threshold": threshold,
             "status": "unknown",
             "five_hour_used_pct": None,
@@ -1684,6 +1686,25 @@ def agy_last_rejection(state_doc, iid, now_dt):
     }
 
 
+def _is_inactive_row(row):
+    """已在 T3 停用或下線且不可自動派工的實例（例如已停用的舊帳號）。"""
+    if not isinstance(row, dict):
+        return False
+    auto_flag = bool(row["auto"][0]) if isinstance(row.get("auto"), (tuple, list)) and row["auto"] else False
+    if auto_flag:
+        return False
+    return row.get("enabled") is False or row.get("in_t3") is False
+
+
+def _is_3p_excluded(mine):
+    """個人層 exclude_models 是否已明確排除 Antigravity 3p 桶的 Claude Opus 模型（且未以 include_models 加回）。"""
+    if not isinstance(mine, dict):
+        return False
+    excl = {norm_model(m) for m in (mine.get("exclude_models") or []) if isinstance(m, str)}
+    incl = {norm_model(m) for m in (mine.get("include_models") or []) if isinstance(m, str)}
+    return "claude-opus-5-5" in excl and "claude-opus-5-5" not in incl
+
+
 def _agy_dispatch_models(pol, mine, iid, state_doc, now_dt, rates):
     import accounts
 
@@ -1849,12 +1870,14 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
         else:
             ev_3p = _agy_bucket_dispatch_eval(r, state_doc, aq, "3p", now_dt, model="claude-opus-5-5", candidates=opus_models)
             bstat_3p = ev_3p["bucket_status"]
-            if ev_3p["blocked"]:
+            if not opus_models:
+                why_3p = ("已由 profile exclude_models 排除 Claude 第三方桶（不接手）"
+                          if _is_3p_excluded(mine) else "沒有已登記且可用的 Opus 模型（不接手）")
+                steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
+                              "models": [], "status": "skipped", "why": why_3p})
+            elif ev_3p["blocked"]:
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
                               "models": opus_models, "status": "skipped", "why": ev_3p["blocked_reason"]})
-            elif not opus_models:
-                steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
-                              "models": [], "status": "skipped", "why": "沒有已登記且可用的 Opus 模型"})
             elif not ev_3p["dispatch_allowed"]:
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
                               "models": opus_models, "status": "skipped",
@@ -1915,17 +1938,23 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
 # ---------- 警示與通知（提案第八節、第十節） ----------
 
 def pending_alerts(state_doc, rows=None, now=None):
-    """列出所有需要使用者介入的帳號異常（validation_required、auth_expired、tos_banned、hard_forbidden）。"""
+    """列出所有需要使用者介入的帳號異常（validation_required、auth_expired、tos_banned、hard_forbidden）。
+    若傳入 rows 且某實例在 T3 已停用或下線（且不可自動派），略過 auth_expired／validation_required／hard_forbidden 假警報；
+    tos_banned 涉及同家風控，仍一律保留。"""
     now_dt = utc_now(now)
+    row_by_id = {r["id"]: r for r in (rows or []) if isinstance(r, dict) and r.get("id")}
     alerts = []
     for iid, acc in sorted(((state_doc or {}).get("accounts") or {}).items()):
         if not isinstance(acc, dict):
             continue
+        inactive = _is_inactive_row(row_by_id.get(iid))
         if acc.get("tos_banned"):
             info = acc["tos_banned"]
             alerts.append({"instance": iid, "kind": "tos_banned", "severity": "critical",
                            "since": info.get("since"), "url": info.get("url"),
                            "message": f"帳號 {iid} 被標記停權（TOS_VIOLATION）" + (f"，申訴：{info['url']}" if info.get("url") else "")})
+        if inactive:
+            continue
         val = acc.get("validation_required")
         if isinstance(val, dict):
             until = parse_ts(val.get("until"))
@@ -2054,6 +2083,7 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
     x_sel = select_claude_instance(rows, mine, x_quotas, doc, now=now_dt, driver="codex")
     import accounts
     rates = accounts.rates_index(Path(home) / ".t3" / "userdata" if home is not None else None)
+    excluded_3p = _is_3p_excluded(mine)
     agy_rows = []
     shared_agy = deskcat_agy_snapshot(home)
     for r in rows:
@@ -2075,6 +2105,8 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
                     **(bs or {}),
                     "quota_state": ev["quota_state"],
                     "dispatch_allowed": ev["dispatch_allowed"],
+                    "excluded": bk == "3p" and excluded_3p,
+                    "registered": bool(models.get(bk)),
                     "cooldown": ev["blocked_reason"] if ev["blocked"] else None,
                 }
         fetched = parse_ts(aq.get("fetched_at"))
@@ -2097,12 +2129,15 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
             "buckets": buckets,
         })
     return {"claude": c_quotas, "claude_selection": sel, "codex": x_quotas, "codex_selection": x_sel,
-            "antigravity": agy_rows, "alerts": pending_alerts(doc, rows, now_dt)}
+            "antigravity": agy_rows, "excluded_3p": excluded_3p, "alerts": pending_alerts(doc, rows, now_dt)}
 
 
 def usage_view_text(view):
     lines = ["Claude 帳號額度（多設定目錄快照）："]
     for q in view["claude"]:
+        if q.get("enabled") is False and not q.get("auto"):
+            lines.append(f"  {q['instance']}（{q['account']}，已停用）：T3 已停用，不派工")
+            continue
         if q["status"] == "unknown":
             lines.append(f"  {q['instance']}（{q['account']}，{q['config_dir']}）：未知（尚無快照）")
         else:
@@ -2137,6 +2172,8 @@ def usage_view_text(view):
             lines.append(f"  推薦下一個工作包用：{x_sel['chosen']}（{x_sel['reason']}）")
 
     lines.append("\nAntigravity 帳號額度（T3 快取為主，agy -p /usage 較新時用它）：")
+    if view.get("excluded_3p"):
+        lines.append("  （註：profile 已透過 exclude_models 排除 Claude 第三方桶（3p），不接手亦略過 3p 冷卻顯示）")
     for a in view["antigravity"]:
         tag = "自動派" if a["auto"] else "手動"
         if a["blocked"]:
@@ -2145,9 +2182,14 @@ def usage_view_text(view):
         if a["buckets"]:
             b_parts = []
             for bk, info in a["buckets"].items():
+                if bk == "3p" and info.get("excluded"):
+                    continue
                 txt = info.get("cooldown") or info.get("text") or "未知"
                 b_parts.append(f"{BUCKET_NAMES.get(bk, bk)}：{txt}")
-            lines.append(f"  {a['instance']}（{a['account']}，{tag}）：" + "；".join(b_parts))
+            if b_parts:
+                lines.append(f"  {a['instance']}（{a['account']}，{tag}）：" + "；".join(b_parts))
+            else:
+                lines.append(f"  {a['instance']}（{a['account']}，{tag}）：無已啟用之可用額度桶")
         else:
             note = f"刷新失敗：{a['quota_error']}" if a.get("quota_error") else "尚無額度（T3 還沒查過這個帳號，在 T3 用它開一次對話就會有）"
             lines.append(f"  {a['instance']}（{a['account']}，{tag}）：{note}")
@@ -2197,7 +2239,8 @@ def status_text(rows, doc, now=None):
             if u and u > now_dt:
                 flags.append(f"cooldown:{b}({fmt_remain(u, now_dt)})")
         state_str = ("阻塞：" + why) if blk else ("正常" + (f"（部分限制：{'、'.join(flags)}）" if flags else ""))
-        lines.append(f"  {iid}（{r['driver']}，{r['usage_scope']}）：{state_str}")
+        inactive_tag = "，已停用" if _is_inactive_row(r) else ""
+        lines.append(f"  {iid}（{r['driver']}，{r['usage_scope']}{inactive_tag}）：{state_str}")
     alerts = pending_alerts(doc, rows, now_dt)
     if alerts:
         lines.append("\n未解決警示：")
