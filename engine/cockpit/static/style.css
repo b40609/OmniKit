@@ -1086,6 +1086,47 @@ select, input[type="search"] {
 .next-preview { margin-top: 8px; }
 .next-preview summary { cursor: pointer; color: var(--text-2); min-height: 44px; display: flex; align-items: center; }
 
+/* ---------- W2 常駐與巡檢開關 ＋ 跨專案安全深連結與陳年擱置摺疊 ---------- */
+.service { padding-block: 10px; gap: 12px; }
+.service + .service { border-top: 1px solid var(--line); }
+.service .sub { margin-top: 3px; font-size: 12.5px; color: var(--text-2); }
+.service button { flex: none; min-height: 44px; }
+.service [aria-checked="true"] {
+  background: var(--v2-accent-soft);
+  border-color: rgba(212, 178, 114, 0.48);
+  color: var(--v2-accent-bright);
+}
+.v2-focus-item { display: inline-flex; align-items: center; gap: 4px; }
+.v2-item-right { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.v2-thread-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 28px;
+  padding: 0 8px;
+  border-radius: 7px;
+  border: 1px solid rgba(212, 178, 114, 0.28);
+  background: rgba(212, 178, 114, 0.08);
+  color: var(--v2-accent-bright);
+  font-size: 11px;
+  text-decoration: none;
+  white-space: nowrap;
+}
+.v2-thread-link:hover { background: rgba(212, 178, 114, 0.16); border-color: rgba(212, 178, 114, 0.5); }
+.v2-deferred-fold {
+  margin: 4px 16px 12px;
+  border-top: 1px solid rgba(255, 255, 255, 0.07);
+  padding-top: 6px;
+}
+.v2-deferred-fold summary {
+  cursor: pointer;
+  color: var(--v2-muted);
+  font-size: 12px;
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+}
+.v2-deferred-fold .v2-hill-list { padding: 4px 0 0; }
+
 /* 經 Tailscale 開啟（唯讀）：會寫入的控制項整個藏起來 */
 body.is-readonly [data-write-only] { display: none !important; }
 .readonly-only { display: none; }
@@ -1119,6 +1160,8 @@ body.is-readonly p.readonly-only { display: block; }
   .v2-pop-item { min-height: 44px; }
   .v2-switch-wrap { min-height: 36px; }
   .v2-mini-btn { min-height: 38px; padding: 4px 10px; }
+  .v2-thread-link { min-height: 40px; padding: 0 10px; }
+  .v2-deferred-fold { margin: 4px 12px 10px; }
 
   .v2-card-head { padding: 10px 12px 4px; }
   .v2-stage { padding: 10px 12px 12px; }

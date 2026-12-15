@@ -571,7 +571,7 @@ def test_frontend_static_preview_contracts_and_mobile_guardrails() -> None:
 
     # Service Worker 必跳過 /previews/（後端預覽路由仍在，給 DeskCat 與 CLI）；Q2（2026-12-09）後網頁不再有預覽彈窗入口
     assert 'url.pathname.startsWith("/previews/")' in sw_js
-    assert "omnikit-cockpit-v9" in sw_js
+    assert "omnikit-cockpit-v10" in sw_js
     assert 'id="dlg-preview"' not in index_html
     assert "/api/previews/open-windows" not in app_js
 

@@ -135,16 +135,25 @@
         <!-- 底部獨立煙燻玻璃檢視卡（呈現真實 DAG / 前提待確認 / 可先推進工作 / 衝突 / 決策與踩坑 / 廣度靈感） -->
         <section class="v2-inspector" id="inspector" aria-label="節點細節與一手依據"></section>
 
-        <!-- 全景模式延伸：跨專案山丘分布（Zoom 0） -->
+        <!-- 全景模式延伸：跨專案山丘分布與里程碑（Zoom 0） -->
         <section class="v2-leaf v2-hill-panel" id="hill-panel" aria-label="跨專案山丘分布" hidden>
           <div class="v2-card-head">
             <div class="v2-head-left">
               <h2 class="v2-head-title">跨專案山丘全景</h2>
-              <span class="v2-sub-note">左坡探索定案 · 右坡執行收尾（點任一專案切換工作台）</span>
+              <div class="v2-seg" id="hill-filter" role="group" aria-label="篩選專案狀態">
+                <button type="button" class="v2-seg-btn" data-hill-filter="all" data-active="true">全部</button>
+                <button type="button" class="v2-seg-btn" data-hill-filter="blocked" data-active="false">等你</button>
+                <button type="button" class="v2-seg-btn" data-hill-filter="active" data-active="false">推進中</button>
+                <button type="button" class="v2-seg-btn" data-hill-filter="pending" data-active="false">擱置</button>
+              </div>
             </div>
             <span class="v2-tab-count" id="hill-count">—</span>
           </div>
           <div class="v2-hill-list" id="hill-list"></div>
+          <details class="v2-deferred-fold" id="hill-deferred-wrap" hidden>
+            <summary id="hill-deferred-summary">陳年擱置待決</summary>
+            <div class="v2-hill-list" id="hill-deferred-list"></div>
+          </details>
         </section>
       </section>
 
@@ -153,7 +162,7 @@
         <div class="page-head row-between wrap">
           <div>
             <h1>環境設定</h1>
-            <p class="sub">這台電腦上的 OmniKit：規則版本、完工回執模式、按需啟動控制台（不開機自啟）。</p>
+            <p class="sub">這台電腦上的 OmniKit：規則版本、完工回執模式、開機常駐與背景巡檢。</p>
           </div>
           <button type="button" class="btn btn-sm" data-view="devmap">返回開發地圖</button>
         </div>

@@ -208,14 +208,14 @@ def test_static_ui_converged_to_three_pages():
     # 「未驗證，用前先查」的字樣由後端給（memory_view.UNVERIFIED），前端照 r.label 原樣畫成警示徽章
     assert memory_view.UNVERIFIED == "未驗證，用前先查"
     assert '${r.label ? `<span class="badge badge-warn">${esc(r.label)}</span>` : ""}' in js
-    for gone in ("/api/overview", "/api/runtime", "/api/snapshot", "/api/threads/defer", "/api/previews", "dlg-preview",
+    for gone in ("/api/overview", "/api/snapshot", "/api/threads/defer", "/api/previews", "dlg-preview",
                  "thread-command-deck", "setInterval("):
         assert gone not in html + js, gone
     assert "X-OmniKit-Token" in js and "data-write-only" in js
-    assert 'CACHE_NAME = "omnikit-cockpit-v9"' in sw
+    assert 'CACHE_NAME = "omnikit-cockpit-v10"' in sw
 
 
-def test_serve_defaults_to_no_runtime_poller(monkeypatch: pytest.MonkeyPatch):
+def test_serve_uses_persisted_runtime_poller_with_explicit_overrides(monkeypatch: pytest.MonkeyPatch):
     import argparse
 
     spec = importlib.util.spec_from_file_location("cockpit_cli_mem_page", str(ROOT / "scripts" / "cockpit.py"))
@@ -229,7 +229,7 @@ def test_serve_defaults_to_no_runtime_poller(monkeypatch: pytest.MonkeyPatch):
     class _Parsed(Exception):
         pass
 
-    for argv, want in ((["serve"], False), (["serve", "--with-runtime-poller"], True)):
+    for argv, want in ((["serve"], None), (["serve", "--with-runtime-poller"], True), (["serve", "--no-runtime-poller"], False)):
         def fake_parse(self, args=None, namespace=None, _argv=argv):
             seen["ns"] = real_parse(self, _argv, namespace)
             raise _Parsed  # 解析完就停，不真的開伺服器
