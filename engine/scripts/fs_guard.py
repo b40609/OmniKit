@@ -62,6 +62,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import zlib
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -73,6 +74,12 @@ BUILTIN_IGNORE_DIRS = ("__pycache__", ".pytest_cache", ".ruff_cache")
 APPEND_ONLY_FILES = ("*.log",)  # 預設：新增或只在後面附加不算失敗；刪除、清空、改寫照算
 _GIT_LOOSE_OBJ_RE = re.compile(r"^objects/[0-9a-f]{2}/[0-9a-f]{38}$")
 _GIT_TMP_OBJ_RE = re.compile(r"^objects/[0-9a-f]{2}/tmp_obj_[A-Za-z0-9_.-]+$")
+_GIT_HEAD_RE = re.compile(r"^(?:ref:\s+refs/\S+|[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?)$")
+_GIT_OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?\r?\n?$")
+_T3_REF_RE = re.compile(r"^refs/t3/(?:[A-Za-z0-9._-]+/)*checkpoints/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
+_T3_IDX_RE = re.compile(r"^t3-checkpoint-indexes/[0-9A-Fa-f-]+$")
+_GIT_OBJ_HDR_RE = re.compile(rb"^(?:blob|tree|commit|tag) (\d+)\x00")
+_MAX_GIT_OBJ_CHECK_BYTES = 64 * 1024 * 1024
 WILDCARDS = "*?["
 EXIT_CHANGED = 3
 EXIT_USAGE = 2
@@ -161,23 +168,98 @@ def _split_git_dir(path_abs):
     return git_dir_abs, os.path.normcase(git_dir_abs), inner
 
 
-def _is_valid_git_dir(git_dir_abs, after_keys, cache):
-    """僅認具備實體 HEAD（存在於 after 快照或磁碟）之合法 Git 目錄，防一般目錄假造 .git/refs/t3/ 繞過。"""
+def _is_valid_git_dir(git_dir_abs, after_by_key, cache):
+    """僅認具備有效 HEAD 內容與基本 Git 倉庫結構（objects/refs 或 config）之合法 Git 目錄，防空 HEAD 或假目錄繞過。"""
     gkey = os.path.normcase(git_dir_abs)
     if gkey in cache:
         return cache[gkey]
     head_abs = os.path.join(git_dir_abs, "HEAD")
     head_key = os.path.normcase(head_abs)
-    valid = head_key in after_keys or os.path.isfile(head_abs)
+    valid = False
+    if os.path.isfile(head_abs) and not os.path.islink(head_abs):
+        try:
+            with open(head_abs, "rb") as f:
+                raw_head = f.read(256)
+            head_txt = raw_head.decode("ascii", errors="strict").strip()
+        except (OSError, UnicodeDecodeError):
+            head_txt = ""
+        has_struct = (
+            (os.path.isdir(os.path.join(git_dir_abs, "objects")) and os.path.isdir(os.path.join(git_dir_abs, "refs")))
+            or os.path.isfile(os.path.join(git_dir_abs, "config"))
+        )
+        valid = bool(_GIT_HEAD_RE.match(head_txt) and has_struct)
+    else:
+        head_rec = after_by_key.get(head_key)
+        if (
+            isinstance(head_rec, dict)
+            and not head_rec.get("error")
+            and "link" not in head_rec
+            and isinstance(head_rec.get("size"), int)
+            and head_rec["size"] >= 10
+        ):
+            prefix = gkey.rstrip(os.sep) + os.sep
+            cfg_key = os.path.normcase(os.path.join(git_dir_abs, "config"))
+            obj_prefix = os.path.normcase(os.path.join(git_dir_abs, "objects")) + os.sep
+            heads_prefix = os.path.normcase(os.path.join(git_dir_abs, "refs", "heads")) + os.sep
+            has_snap_struct = any(
+                k == cfg_key or k.startswith((obj_prefix, heads_prefix))
+                for k, rec in after_by_key.items()
+                if k.startswith(prefix) and isinstance(rec, dict) and not rec.get("error")
+            )
+            valid = has_snap_struct
     cache[gkey] = valid
     return valid
 
 
-def _classify_git_checkpoint(item, path_abs, after_keys, valid_cache):
+def _is_valid_t3_ref_file(path_abs, rec):
+    """驗證 refs/t3/.../checkpoints/... 標記檔：非 symlink、無 error、大小符合 OID 範圍，且磁碟可讀時為有效 hex OID。"""
+    if not isinstance(rec, dict) or rec.get("error") or "link" in rec:
+        return False
+    size = rec.get("size")
+    if not isinstance(size, int) or not (40 <= size <= 66):
+        return False
+    if os.path.isfile(path_abs) and not os.path.islink(path_abs):
+        try:
+            with open(path_abs, "rb") as f:
+                raw = f.read(128)
+            return bool(_GIT_OID_RE.match(raw.decode("ascii", errors="strict")))
+        except (OSError, UnicodeDecodeError):
+            return False
+    return True
+
+
+def _is_valid_loose_git_object(path_abs, inner_chk, rec):
+    """驗證新增的鬆散 Git 物件：非 symlink、無 error、大小 > 0，且磁碟可讀時驗證 zlib 解壓、物件標頭與 SHA-1 吻合路徑。"""
+    if not isinstance(rec, dict) or rec.get("error") or "link" in rec:
+        return False
+    size = rec.get("size")
+    if not isinstance(size, int) or size <= 0:
+        return False
+    if os.path.isfile(path_abs) and not os.path.islink(path_abs):
+        if size > _MAX_GIT_OBJ_CHECK_BYTES:
+            return False
+        try:
+            with open(path_abs, "rb") as f:
+                raw = zlib.decompress(f.read())
+        except (OSError, zlib.error):
+            return False
+        m = _GIT_OBJ_HDR_RE.match(raw)
+        if not m:
+            return False
+        if int(m.group(1)) != len(raw) - m.end():
+            return False
+        parts = inner_chk.split("/")
+        expected_oid = (parts[1] + parts[2]).lower()
+        return hashlib.sha1(raw).hexdigest().lower() == expected_oid
+    return True
+
+
+def _classify_git_checkpoint(item, path_abs, path_key, after_by_key, valid_cache):
     """判別單筆變動與 T3 背景檢查點的關係：
-    - ('t3_marker', gkey)：合法 .git 下專屬 .git/refs/t3/* 或 .git/t3-checkpoint-indexes/*（非 unverified）
-    - ('t3_obj_cand', gkey)：標準鬆散物件純新增或暫存物件檔（需同倉庫有 t3_marker 且無其他未授權 .git 變動才放行）
-    - ('git_protected', gkey)：合法 .git 內受保護之重要 Git 狀態／既有物件改刪／其他不明檔案
+    - ('t3_marker', gkey)：合法 .git 下新增／更新的合法格式 checkpoint ref 或索引檔（可佐證同倉庫伴隨物件）
+    - ('t3_marker_del', gkey)：合法 .git 下清理既有 checkpoint ref 或索引檔（本身放行但不佐證新增物件）
+    - ('t3_obj_cand', gkey)：純新增之標準鬆散物件或暫存物件檔（需同倉庫有 t3_marker 且無 git_protected 才放行）
+    - ('git_protected', gkey)：合法 .git 內受保護之重要 Git 狀態／既有物件改刪／非法標記檔
     - ('other', None)：非合法 .git 內之工作檔或無法確認項目
     """
     if item["kind"] == "unverified":
@@ -186,15 +268,30 @@ def _classify_git_checkpoint(item, path_abs, after_keys, valid_cache):
     if split is None:
         return "other", None
     git_dir_abs, gkey, inner = split
-    if not _is_valid_git_dir(git_dir_abs, after_keys, valid_cache):
+    if not _is_valid_git_dir(git_dir_abs, after_by_key, valid_cache):
         return "other", None
     inner_chk = inner.lower() if os.name == "nt" else inner
-    if inner_chk.startswith(("refs/t3/", "t3-checkpoint-indexes/")):
-        return "t3_marker", gkey
+    rec = after_by_key.get(path_key)
+    if _T3_REF_RE.match(inner_chk):
+        if item["kind"] == "deleted":
+            return "t3_marker_del", gkey
+        if item["kind"] in ("added", "modified") and _is_valid_t3_ref_file(path_abs, rec):
+            return "t3_marker", gkey
+        return "git_protected", gkey
+    if _T3_IDX_RE.match(inner_chk):
+        if item["kind"] == "deleted":
+            return "t3_marker_del", gkey
+        if item["kind"] in ("added", "modified") and isinstance(rec, dict) and not rec.get("error") and "link" not in rec:
+            return "t3_marker", gkey
+        return "git_protected", gkey
     if item["kind"] == "added" and _GIT_LOOSE_OBJ_RE.match(inner_chk):
-        return "t3_obj_cand", gkey
-    if item["kind"] in ("added", "deleted") and _GIT_TMP_OBJ_RE.match(inner_chk):
-        return "t3_obj_cand", gkey
+        if _is_valid_loose_git_object(path_abs, inner_chk, rec):
+            return "t3_obj_cand", gkey
+        return "git_protected", gkey
+    if item["kind"] == "added" and _GIT_TMP_OBJ_RE.match(inner_chk):
+        if isinstance(rec, dict) and not rec.get("error") and "link" not in rec and isinstance(rec.get("size"), int) and rec["size"] > 0:
+            return "t3_obj_cand", gkey
+        return "git_protected", gkey
     return "git_protected", gkey
 
 
@@ -398,9 +495,17 @@ def compare(before, after, allow=(), defaults=None):
         path = ap or bp
         note = ""
         if b is None:
-            kind = "added"
+            if a.get("error") or ("link" not in a and any(a.get(k) is None for k in ("size", "mtime_ns"))):
+                kind = "unverified"
+                note = a.get("error") or "讀不到檔案資訊，無法確認有沒有變動"
+            else:
+                kind = "added"
         elif a is None:
-            kind = "deleted"
+            if b.get("error") or ("link" not in b and any(b.get(k) is None for k in ("size", "mtime_ns"))):
+                kind = "unverified"
+                note = b.get("error") or "讀不到檔案資訊，無法確認有沒有變動"
+            else:
+                kind = "deleted"
         else:
             same, note = _same(b, a)
             if same:
@@ -422,28 +527,34 @@ def compare(before, after, allow=(), defaults=None):
             item["note"] = note
         if any(matches(allow, cr, path) for cr in rels_to_check):
             allowed.append(item)
-        elif defaults and _append_only(rel) and (kind == "added" or (kind == "modified" and _appended(b, a))):
+        elif (
+            defaults
+            and _split_git_dir(path_abs) is None
+            and _append_only(rel)
+            and (kind == "added" or (kind == "modified" and _appended(b, a)))
+        ):
             default_allowed.append(item)
         else:
-            raw_unallowed.append((item, path_abs))
+            raw_unallowed.append((item, path_abs, path_k))
 
     if defaults and raw_unallowed:
+        after_by_key = {os.path.normcase(os.path.abspath(p)): rec for p, rec in af.items()}
         valid_git_cache = {}
         classified = [
-            (item, *_classify_git_checkpoint(item, path_abs, ak, valid_git_cache))
-            for item, path_abs in raw_unallowed
+            (item, *_classify_git_checkpoint(item, path_abs, path_k, after_by_key, valid_git_cache))
+            for item, path_abs, path_k in raw_unallowed
         ]
         marker_git_dirs = {gkey for _, role, gkey in classified if role == "t3_marker"}
         protected_git_dirs = {gkey for _, role, gkey in classified if role == "git_protected"}
         for item, role, gkey in classified:
-            if role == "t3_marker" or (
+            if role in ("t3_marker", "t3_marker_del") or (
                 role == "t3_obj_cand" and gkey in marker_git_dirs and gkey not in protected_git_dirs
             ):
                 checkpoint_allowed.append(item)
             else:
                 unallowed.append(item)
     else:
-        unallowed.extend(item for item, _ in raw_unallowed)
+        unallowed.extend(item for item, _, _ in raw_unallowed)
 
     return {
         "allowed": allowed,
@@ -730,8 +841,10 @@ def selftest():
         (grepo / ".git" / "refs" / "t3" / "checkpoints" / "1").write_text("1" * 40 + "\n", encoding="utf-8")
         (grepo / ".git" / "t3-checkpoint-indexes").mkdir(parents=True)
         (grepo / ".git" / "t3-checkpoint-indexes" / "a1b2c3d4-e5f60718").write_bytes(b"idx")
-        (grepo / ".git" / "objects" / "ab").mkdir(parents=True)
-        (grepo / ".git" / "objects" / "ab" / ("c" * 38)).write_bytes(b"obj")
+        raw_obj = b"blob 3\x00obj"
+        obj_oid = hashlib.sha1(raw_obj).hexdigest()
+        (grepo / ".git" / "objects" / obj_oid[:2]).mkdir(parents=True)
+        (grepo / ".git" / "objects" / obj_oid[:2] / obj_oid[2:]).write_bytes(zlib.compress(raw_obj))
         ag_cp = take_snapshot([grepo], prev=bg)
         rcp = compare(bg, ag_cp)
         ok("T3 背景檢查點（refs/t3 + t3-checkpoint-indexes + 伴隨新物件）透明另列且 exit 0",

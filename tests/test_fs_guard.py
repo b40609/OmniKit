@@ -462,16 +462,18 @@ def test_t3_checkpoint_changes_are_distinguished_and_listed_without_failing(tmp_
     old_idx.write_bytes(b"old-idx")
 
     code = (
-        "import pathlib\n"
+        "import hashlib, pathlib, zlib\n"
         f"g = pathlib.Path(r'{repo}') / '.git'\n"
         "p_ref = g / 'refs' / 't3' / 'orchestration-v2' / 'checkpoints' / 'abc' / '1'\n"
         "p_ref.parent.mkdir(parents=True, exist_ok=True)\n"
         "p_ref.write_text('a' * 40 + '\\n', encoding='utf-8')\n"
         "(g / 't3-checkpoint-indexes' / '11111111-22222222').unlink()\n"
         "(g / 't3-checkpoint-indexes' / '00c837b9-e2954ace').write_bytes(b'new-idx')\n"
-        "obj_dir = g / 'objects' / 'ab'\n"
+        "raw = b'blob 12\\x00new-tree-obj'\n"
+        "oid = hashlib.sha1(raw).hexdigest()\n"
+        "obj_dir = g / 'objects' / oid[:2]\n"
         "obj_dir.mkdir(parents=True, exist_ok=True)\n"
-        "(obj_dir / ('c' * 38)).write_bytes(b'new-tree-obj')\n"
+        "(obj_dir / oid[2:]).write_bytes(zlib.compress(raw))\n"
     )
     r = guard_run([repo], py(code), extra=["--report", tmp_path / "rep.json"])
     assert r.returncode == 0, r.stdout + r.stderr
@@ -674,3 +676,64 @@ def test_scoped_watch_and_real_git_read_vs_write_isolation(tmp_path):
     assert r_add.returncode == 3, r_add.stdout + r_add.stderr
     r_ci = guard_run([repo], [*git_base, "commit", "-q", "-m", "second"])
     assert r_ci.returncode == 3, r_ci.stdout + r_ci.stderr
+
+
+def test_r1_hardening_empty_head_single_sided_error_forged_marker_tmp_delete_and_log_branch(tmp_path):
+    """PR #104 R1 審查 4 項 P1 回歸：空 HEAD 假目錄、單側 error 紀錄、任意標記／假物件／刪 tmp_obj、.log 結尾分支均必 exit 3。"""
+    import hashlib
+    sys.path.insert(0, str(SCRIPT.parent))
+    import fs_guard as fg
+
+    repo = _make_git_layout(tmp_path / "real_repo")
+    snap = fg.take_snapshot([repo])
+    base = snap["files"]
+
+    def mk_file(rel: str, data: bytes = b"x") -> dict:
+        return {
+            str(repo / rel): {
+                "root": 0, "rel": rel, "mtime_ns": 1, "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        }
+
+    oid = ("a" * 40 + "\n").encode("ascii")
+    cp = mk_file(".git/refs/t3/orchestration-v2/checkpoints/abc/1", oid)
+    obj = mk_file(".git/objects/ab/" + "c" * 38, b"not an object")
+
+    # A. 空 HEAD 假目錄不得拿檢查點豁免
+    empty_head = mk_file("fixture/.git/HEAD", b"")
+    r_a = fg.compare(dict(snap, files=base | empty_head), dict(snap, files=base | empty_head | mk_file("fixture/.git/refs/t3/notes.txt")))
+    assert fg.exit_code(r_a) == 3 and len(r_a["unallowed"]) == 1 and r_a["checkpoint_allowed"] == []
+
+    # B. 單側首次出現且含 error 的路徑必為 unverified 並 exit 3
+    err_rec = {str(repo / ".git/refs/t3/locked"): {"root": 0, "rel": ".git/refs/t3/locked", "error": "Permission denied"}}
+    r_b = fg.compare(dict(snap, files=base), dict(snap, files=base | err_rec))
+    assert fg.exit_code(r_b) == 3 and len(r_b["unallowed"]) == 1 and r_b["unallowed"][0]["kind"] == "unverified"
+
+    # C1. 非 checkpoints 標記（refs/t3/notes.txt）不得放行自己也不得連帶放行物件
+    r_c1 = fg.compare(dict(snap, files=base), dict(snap, files=base | mk_file(".git/refs/t3/notes.txt") | obj))
+    assert fg.exit_code(r_c1) == 3 and len(r_c1["unallowed"]) == 2 and r_c1["checkpoint_allowed"] == []
+
+    # C1b. 磁碟上塞入非合法 zlib／SHA-1 不符的假鬆散物件，即使旁邊有合法 checkpoint 標記仍必 exit 3
+    code_bad_obj = (
+        "import pathlib\n"
+        f"g = pathlib.Path(r'{repo}') / '.git'\n"
+        "p_ref = g / 'refs' / 't3' / 'orchestration-v2' / 'checkpoints' / 'abc' / '9'\n"
+        "p_ref.parent.mkdir(parents=True, exist_ok=True)\n"
+        "p_ref.write_text('a' * 40 + '\\n', encoding='utf-8')\n"
+        "od = g / 'objects' / 'ab'\n"
+        "od.mkdir(parents=True, exist_ok=True)\n"
+        "(od / ('c' * 38)).write_bytes(b'not a git object')\n"
+    )
+    r_c1b = guard_run([repo], py(code_bad_obj))
+    assert r_c1b.returncode == 3, r_c1b.stdout + r_c1b.stderr
+
+    # C2. 刪除既有 tmp_obj_* 即使同次有合法 checkpoint 標記仍必 exit 3
+    r_c2 = fg.compare(dict(snap, files=base | mk_file(".git/objects/ab/tmp_obj_ABC123")), dict(snap, files=base | cp))
+    assert fg.exit_code(r_c2) == 3 and len(r_c2["unallowed"]) == 1
+
+    # D. .log 結尾的分支（refs/heads/release.log）不得套用通用 *.log 豁免，須與伴隨物件一併 exit 3
+    branch_log = mk_file(".git/refs/heads/release.log", oid)
+    r_d = fg.compare(dict(snap, files=base), dict(snap, files=base | cp | obj | branch_log))
+    assert fg.exit_code(r_d) == 3 and len(r_d["unallowed"]) == 2 and r_d["default_allowed"] == []
+
