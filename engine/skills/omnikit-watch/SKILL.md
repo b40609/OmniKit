@@ -24,7 +24,7 @@ disable-model-invocation: true
   ```
   uv run <OmniKit>/engine/scripts/competitor_watch.py scan --since-last --no-gh
   ```
-  - 固定回看 N 天改用 `--days 7`；無人值守排程加 `--batch-auto --mark-seen`（單段直出 Stage 1 清單＋Top 3 雙軌深挖，僅在輸出成功後推進本批水位線與同時間戳已交付 ID；若 `has_more` 為真表示尚有剩餘筆數，須續跑 `--since-last`）。
+  - 固定回看 N 天改用 `--days 7`（若已有較舊的增量游標且期間尚有未交付項目，固定回看不會推進共用游標，須改用 `--since-last` 續讀）；無人值守排程加 `--batch-auto --mark-seen`（單段直出 Stage 1 清單＋Top 3 雙軌深挖，僅在輸出成功後推進本批水位線與同時間戳已交付 ID；若 `has_more` 為真表示尚有剩餘筆數，須續跑 `--since-last`）。
 - **單一專案即時對決**（參數含 GitHub URL 或 `owner/repo`）：
   ```
   uv run <OmniKit>/engine/scripts/competitor_watch.py target "<url-or-owner/repo>" --project "<可選專案名>" --note "<使用者提問>"

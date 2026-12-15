@@ -952,3 +952,57 @@ def test_r1_race_manual_tie_over20_days_asc_and_config_isolation(tmp_path: Path,
     assert "b" in [x["id"] for x in p_r2["all_items"]]
 
 
+def test_r2_fixed_days_and_manual_ack_cannot_skip_cursor_gap(tmp_path: Path):
+    """PR #103 R2 審查 P1 回歸：已有舊增量游標時，固定回看 --days 7 預覽禁印推進指令，手動強推與 --days --batch-auto --mark-seen 均不得跳過原游標後未交付項目。"""
+    data_dir = tmp_path / "data"
+    (data_dir / "tools").mkdir(parents=True)
+    status_dir = tmp_path / "status"
+    status_dir.mkdir()
+    no_cfg = tmp_path / "no_watch.yaml"
+    db_path = tmp_path / "gap.db"
+    cur_path = tmp_path / "cursor.json"
+
+    now = datetime.now(UTC)
+    old_ts = (now - timedelta(days=12)).isoformat()
+    mid_ts = (now - timedelta(days=9)).isoformat()
+    new_ts = (now - timedelta(days=1)).isoformat()
+    rows = [(f"old{i:03d}", mid_ts, mid_ts) for i in range(301)] + [("recent", new_ts, new_ts)]
+    _make_batch_db(db_path, rows)
+
+    def reset_cursor() -> None:
+        cw.save_cursor(cur_path, last_scan_at=old_ts, seen_ids=["done"], watermark_seen_ids=["done"])
+
+    base = [
+        "scan", "--no-gh", "--db", str(db_path), "--cursor", str(cur_path),
+        "--config", str(no_cfg), "--data", str(data_dir), "--status-dir", str(status_dir),
+    ]
+
+    # 1. --days 7 預覽：因 12 天前到 7 天前尚有 301 筆未交付項目，Markdown 絕不可印出 --mark-seen-at
+    reset_cursor()
+    buf_md = io.StringIO()
+    with contextlib.redirect_stdout(buf_md):
+        assert cw.main([*base, "--days", "7", "--format", "markdown"]) == 0
+    md = buf_md.getvalue()
+    assert "--mark-seen-at" not in md
+    assert "游標保護提示" in md and "301" in md
+
+    # 2. 手動強行以 --since-last --mark-seen-at <new_ts> --mark-seen-ids recent 結案：old300 未在本批交付 -> 拒絕推進共用游標
+    reset_cursor()
+    ack = _run_scan_inproc([*base, "--since-last", "--format", "json", "--mark-seen-at", new_ts, "--mark-seen-ids", "recent"])
+    assert ack["cursor_advance_blocked"] is True and ack["cursor_gap_items"] >= 1
+    assert cw.load_cursor(cur_path)["last_scan_at"] == old_ts
+
+    # 3. --days 7 --batch-auto --mark-seen：因會跳過 301 筆舊未讀項 -> 拒絕推進共用游標，續跑 --since-last 一筆不漏
+    reset_cursor()
+    auto = _run_scan_inproc([*base, "--days", "7", "--batch-auto", "--mark-seen", "--format", "json"])
+    assert [x["id"] for x in auto["all_items"]] == ["recent"]
+    assert auto["cursor_advance_blocked"] is True and auto["cursor_gap_items"] == 301
+    assert cw.load_cursor(cur_path)["last_scan_at"] == old_ts
+    # 正常 --since-last 兩輪可讀完 old000..old300 + recent
+    p1 = _run_scan_inproc([*base, "--since-last", "--batch-auto", "--mark-seen", "--format", "json"])
+    p2 = _run_scan_inproc([*base, "--since-last", "--batch-auto", "--mark-seen", "--format", "json"])
+    got_all = {x["id"] for x in p1["all_items"]} | {x["id"] for x in p2["all_items"]}
+    assert "old300" in got_all and "recent" in got_all and len(got_all) == 302
+
+
+

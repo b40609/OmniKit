@@ -577,6 +577,42 @@ def _open_readonly_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _item_after_cursor(
+    eff_ts: str,
+    row_id: str,
+    since_clean: str,
+    since_dt: datetime | None,
+    seen_set: set[str] | None,
+) -> bool:
+    """判斷項目是否位於游標 (since_clean, seen_set) 之後（尚未交付）。"""
+    row_dt = _parse_iso_dt(eff_ts)
+    if since_dt is not None and row_dt is not None:
+        if row_dt < since_dt:
+            return False
+        return not (row_dt == since_dt and (seen_set is None or row_id in seen_set))
+    if eff_ts < since_clean:
+        return False
+    return not (eff_ts == since_clean and (seen_set is None or row_id in seen_set))
+
+
+def _cursor_would_exclude(
+    eff_ts: str,
+    row_id: str,
+    target_ts: str,
+    target_dt: datetime | None,
+    target_ids: set[str],
+) -> bool:
+    """判斷若將共用游標推進到 (target_ts, target_ids)，該筆項目是否會被後續 --since-last 排除。"""
+    row_dt = _parse_iso_dt(eff_ts)
+    if target_dt is not None and row_dt is not None:
+        if row_dt < target_dt:
+            return True
+        return bool(row_dt == target_dt and row_id in target_ids)
+    if eff_ts < target_ts:
+        return True
+    return bool(eff_ts == target_ts and row_id in target_ids)
+
+
 def fetch_recent_items(
     db_path: Path,
     days: int = 7,
@@ -587,6 +623,10 @@ def fetch_recent_items(
     limit: int = DEFAULT_SCAN_BATCH_SIZE,
     oldest_first: bool = False,
     meta: dict[str, Any] | None = None,
+    cursor_guard_since: str = "",
+    cursor_guard_seen_ids: Iterable[str] | None = None,
+    cursor_guard_target_ts: str = "",
+    cursor_guard_target_ids: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
     """唯讀查詢 OmniKeep 手動收錄（同時比對 created_at 與 updated_at，排除 radar 與 agent 寫回的 insight）。
 
@@ -644,26 +684,75 @@ def fetch_recent_items(
         for kr in conn.execute(key_sql, params):
             row_id = str(kr["id"])
             eff_ts = str(kr["_eff_ts"] or "").strip()
-            if since_clean:
-                row_dt = _parse_iso_dt(eff_ts)
-                if since_dt is not None and row_dt is not None:
-                    if row_dt < since_dt:
-                        continue
-                    if row_dt == since_dt and (seen_set is None or row_id in seen_set):
-                        continue
-                else:
-                    if eff_ts < since_clean:
-                        continue
-                    if eff_ts == since_clean and (seen_set is None or row_id in seen_set):
-                        continue
+            if since_clean and not _item_after_cursor(eff_ts, row_id, since_clean, since_dt, seen_set):
+                continue
             matched_keys.append((_ts_sort_key(eff_ts), row_id, eff_ts))
 
         matched_keys.sort(key=lambda tup: (tup[0], tup[1]), reverse=not asc_order)
         total_matched = len(matched_keys)
         selected_slice = matched_keys[:batch_limit]
         selected_ids = [row_id for _, row_id, _ in selected_slice]
+        selected_id_set = set(selected_ids)
         stage1_ts_by_id = {row_id: eff_ts for _, row_id, eff_ts in selected_slice}
         remaining_items = max(0, total_matched - len(selected_ids))
+
+        # 游標連續性守衛（同一唯讀快照內）：確認將共用游標推進到目標水位線時，不會跳過原游標後尚未交付的任何項目
+        cursor_gap_items = 0
+        guard_since = str(cursor_guard_since or "").strip()
+        guard_target_ts = str(cursor_guard_target_ts or "").strip()
+        guard_target_ids = {str(x).strip() for x in (cursor_guard_target_ids or ()) if str(x).strip()}
+        if guard_target_ts:
+            check_target_ts = guard_target_ts
+            check_target_ids = guard_target_ids
+        elif selected_slice:
+            max_s1_key = max(tup[0] for tup in selected_slice)
+            check_target_ts = next(eff for tk, _, eff in selected_slice if tk == max_s1_key)
+            check_target_ids = {rid for _, rid, eff in selected_slice if _same_instant(eff, check_target_ts)}
+        else:
+            check_target_ts = ""
+            check_target_ids = set()
+
+        if check_target_ts:
+            check_target_dt = _parse_iso_dt(check_target_ts)
+            # (1) 檢查本次已查得之 matched_keys 中未入選者是否會被目標游標跳過（涵蓋 --since-last 強傳較晚 --mark-seen-at）
+            if guard_target_ts or not asc_order:
+                for _, row_id, eff_ts in matched_keys:
+                    if row_id in selected_id_set:
+                        continue
+                    if _cursor_would_exclude(eff_ts, row_id, check_target_ts, check_target_dt, check_target_ids):
+                        cursor_gap_items += 1
+            # (2) 固定回看（非 --since-last）但已存在舊增量游標時，檢查原游標之後、不在本批內的項目是否會被目標游標吃掉
+            if not since_clean and guard_since:
+                guard_since_dt = _parse_iso_dt(guard_since)
+                # 只有在目標游標會把原游標往前推（或停在同瞬間）時才可能造成跳過；低於原游標者不會倒退原游標
+                advances_old = (
+                    _ts_sort_key(check_target_ts) >= _ts_sort_key(guard_since)
+                    or bool(guard_target_ts)
+                )
+                if advances_old:
+                    guard_seen_set: set[str] | None = (
+                        {str(x).strip() for x in cursor_guard_seen_ids if str(x).strip()}
+                        if cursor_guard_seen_ids is not None
+                        else None
+                    )
+                    guard_where = [f"julianday({ts_expr}) >= julianday(?) - (1.0 / 86400.0)"]
+                    if not include_radar and "origin" in cols:
+                        guard_where.append("(origin = 'manual' OR origin IS NULL OR origin = '')")
+                    if "source_type" in cols:
+                        guard_where.append("(source_type IS NULL OR source_type != 'insight')")
+                    guard_sql = f"SELECT id, {ts_expr} AS _eff_ts FROM items WHERE {' AND '.join(guard_where)}"
+                    gap_ids: set[str] = set()
+                    for gkr in conn.execute(guard_sql, [guard_since]):
+                        g_id = str(gkr["id"])
+                        if g_id in selected_id_set:
+                            continue
+                        g_ts = str(gkr["_eff_ts"] or "").strip()
+                        if not _item_after_cursor(g_ts, g_id, guard_since, guard_since_dt, guard_seen_set):
+                            continue
+                        if _cursor_would_exclude(g_ts, g_id, check_target_ts, check_target_dt, check_target_ids):
+                            gap_ids.add(g_id)
+                    cursor_gap_items = max(cursor_gap_items, len(gap_ids))
+
         if meta is not None:
             meta["total_matched"] = total_matched
             meta["remaining_items"] = remaining_items
@@ -671,6 +760,7 @@ def fetch_recent_items(
             meta["limit"] = batch_limit
             meta["oldest_first"] = asc_order
             meta["stage1_ts_by_id"] = stage1_ts_by_id
+            meta["cursor_gap_items"] = cursor_gap_items
 
         if not selected_ids:
             return []
@@ -942,6 +1032,8 @@ def build_scan_packet(
     has_more: bool = False,
     remaining_items: int = 0,
     ordered_oldest_first: bool = True,
+    cursor_gap_items: int = 0,
+    cursor_advance_blocked: bool = False,
 ) -> dict[str, Any]:
     """執行兩段降噪漏斗的第 1 段確定性篩選，產出含即時畫像、全量對焦表（0 靜默漏項）與 Top N 雙軌深挖基底的結構化檢視包。"""
     cfg = watch_cfg or {}
@@ -1257,6 +1349,8 @@ def build_scan_packet(
         "mode": "scan",
         "batch_auto": bool(batch_auto),
         "ordered_oldest_first": bool(ordered_oldest_first),
+        "cursor_gap_items": max(0, int(cursor_gap_items)),
+        "cursor_advance_blocked": bool(cursor_advance_blocked or int(cursor_gap_items) > 0),
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "max_item_updated_at": max_item_ts,
         "watermark_item_ids": watermark_item_ids,
@@ -1407,14 +1501,24 @@ def render_markdown(packet: dict[str, Any]) -> str:
             if not packet.get("batch_auto"):
                 lines.append("")
                 lines.append("> 互動對焦提示：執行互動 `/omnikit-watch` 時，先讓使用者掃完上方 Stage 1 清單並確認本輪重點項目與關注角度（看方法／評工具／借介面），再進 Stage 2 雙軌深挖。")
-                can_adv = packet.get("ordered_oldest_first", True) is not False or not (
-                    packet.get("has_more") or int(c.get("remaining_items") or 0) > 0
+                gap_cnt = int(packet.get("cursor_gap_items") or 0)
+                can_adv = (
+                    not packet.get("cursor_advance_blocked")
+                    and gap_cnt == 0
+                    and (
+                        packet.get("ordered_oldest_first", True) is not False
+                        or not (packet.get("has_more") or int(c.get("remaining_items") or 0) > 0)
+                    )
                 )
                 if packet.get("max_item_updated_at") and can_adv:
                     wm_ids = packet.get("watermark_item_ids") or []
                     ids_flag = f' --mark-seen-ids "{",".join(wm_ids)}"' if wm_ids else ""
                     lines.append(
                         f"> 結案精確水位線（不漏期間新收錄）：`--mark-seen-at \"{packet['max_item_updated_at']}\"{ids_flag}`"
+                    )
+                elif gap_cnt > 0 or packet.get("cursor_advance_blocked"):
+                    lines.append(
+                        f"> 游標保護提示：原增量水位線之後尚有 **{gap_cnt}** 筆未涵蓋於本輪的待讀項目，不提供共用游標推進指令；請改用 `--since-last` 由舊到新分批續讀。"
                     )
             lines.append("")
 
@@ -1774,15 +1878,29 @@ def main(argv: list[str] | None = None) -> int:
             print("錯誤：找不到 omnikeep.db，請以 --db、環境變數 OMNIKEEP_DB 或 ~/.omnikit/watch.yaml 指定路徑。", file=sys.stderr)
             return 1
         since_iso = ""
-        cursor_doc: dict[str, Any] = {}
+        cursor_doc = load_cursor(args.cursor)
+        prev_cursor_ts = str(cursor_doc.get("last_scan_at") or "").strip()
+        prev_cursor_wm_ids = cursor_watermark_ids(cursor_doc) if prev_cursor_ts else None
         cursor_seen_ids: list[str] | None = None
         want_mark = bool(args.mark_seen or str(args.mark_seen_at or "").strip())
-        if args.since_last or want_mark:
-            cursor_doc = load_cursor(args.cursor)
-        if args.since_last:
-            since_iso = str(cursor_doc.get("last_scan_at") or "").strip()
-            if since_iso:
-                cursor_seen_ids = cursor_watermark_ids(cursor_doc)
+        if args.since_last and prev_cursor_ts:
+            since_iso = prev_cursor_ts
+            cursor_seen_ids = prev_cursor_wm_ids
+        explicit_ts = str(args.mark_seen_at or "").strip()
+        explicit_ids: list[str] = []
+        if want_mark:
+            explicit_ids = [s.strip() for s in str(args.mark_seen_ids or "").split(",") if s.strip()]
+            ids_file = getattr(args, "mark_seen_ids_file", None)
+            if ids_file is not None:
+                raw_ids_txt = Path(ids_file).read_text(encoding="utf-8-sig").strip()
+                if raw_ids_txt.startswith("["):
+                    parsed_ids = json.loads(raw_ids_txt)
+                    if not isinstance(parsed_ids, list):
+                        raise ValueError("--mark-seen-ids-file 的 JSON 必須是字串陣列")
+                    explicit_ids.extend(str(x).strip() for x in parsed_ids if str(x).strip())
+                else:
+                    explicit_ids.extend(s.strip() for s in re.split(r"[\s,]+", raw_ids_txt) if s.strip())
+            explicit_ids = list(dict.fromkeys(explicit_ids))
         fetch_meta: dict[str, Any] = {}
         try:
             items = fetch_recent_items(
@@ -1794,10 +1912,16 @@ def main(argv: list[str] | None = None) -> int:
                 limit=args.batch_size,
                 oldest_first=True,
                 meta=fetch_meta,
+                cursor_guard_since=prev_cursor_ts,
+                cursor_guard_seen_ids=prev_cursor_wm_ids,
+                cursor_guard_target_ts=explicit_ts,
+                cursor_guard_target_ids=explicit_ids if explicit_ts else None,
             )
         except sqlite3.OperationalError as exc:
             print(f"錯誤：無法唯讀開啟資料庫 {db_path}（{exc}）；若為 WAL 模式且服務已停止，請確認有目錄讀取權限或先啟動服務。", file=sys.stderr)
             return 1
+        cursor_gap_items = int(fetch_meta.get("cursor_gap_items") or 0)
+        cursor_advance_blocked = cursor_gap_items > 0
         packet = build_scan_packet(
             items,
             roster,
@@ -1811,21 +1935,15 @@ def main(argv: list[str] | None = None) -> int:
             has_more=bool(fetch_meta.get("has_more")),
             remaining_items=int(fetch_meta.get("remaining_items") or 0),
             ordered_oldest_first=bool(fetch_meta.get("oldest_first", True)),
+            cursor_gap_items=cursor_gap_items,
+            cursor_advance_blocked=cursor_advance_blocked,
         )
-        if want_mark:
-            explicit_ts = str(args.mark_seen_at or "").strip()
-            explicit_ids = [s.strip() for s in str(args.mark_seen_ids or "").split(",") if s.strip()]
-            ids_file = getattr(args, "mark_seen_ids_file", None)
-            if ids_file is not None:
-                raw_ids_txt = Path(ids_file).read_text(encoding="utf-8-sig").strip()
-                if raw_ids_txt.startswith("["):
-                    parsed_ids = json.loads(raw_ids_txt)
-                    if not isinstance(parsed_ids, list):
-                        raise ValueError("--mark-seen-ids-file 的 JSON 必須是字串陣列")
-                    explicit_ids.extend(str(x).strip() for x in parsed_ids if str(x).strip())
-                else:
-                    explicit_ids.extend(s.strip() for s in re.split(r"[\s,]+", raw_ids_txt) if s.strip())
-            explicit_ids = list(dict.fromkeys(explicit_ids))
+        if want_mark and cursor_advance_blocked:
+            print(
+                f"警告：偵測到原增量水位線之後尚有 {cursor_gap_items} 筆未涵蓋於本輪的待讀項目，已拒絕推進共用游標（請改用 --since-last 由舊到新分批續讀）。",
+                file=sys.stderr,
+            )
+        elif want_mark:
             newest_ts = explicit_ts or str(packet.get("max_item_updated_at") or "").strip()
             if newest_ts:
                 if explicit_ts:
@@ -1833,7 +1951,7 @@ def main(argv: list[str] | None = None) -> int:
                     batch_wm_ids = explicit_ids
                 else:
                     batch_wm_ids = list(packet.get("watermark_item_ids") or [])
-                prev_ts = str(cursor_doc.get("last_scan_at") or "").strip()
+                prev_ts = prev_cursor_ts
                 if prev_ts and _same_instant(newest_ts, prev_ts):
                     merged_wm_ids = list(dict.fromkeys(cursor_watermark_ids(cursor_doc) + batch_wm_ids))
                 elif prev_ts and not explicit_ts and _ts_sort_key(newest_ts) < _ts_sort_key(prev_ts):
