@@ -34,7 +34,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, unquote
@@ -723,6 +723,10 @@ def format_decision_prompt(project_name: str, pack: dict[str, Any], decision: di
             lines.append(f"  - {label_by_id.get(iid, iid)} (`{iid}`): {ntxt}")
     if decision.get("note"):
         lines.append(f"- 總體備註：{decision['note']}")
+    decided_at = str(decision.get("decided_at") or "").strip()
+    if decided_at:
+        rev_suffix = f"（rev {decision['rev']}）" if decision.get("rev") else ""
+        lines.append(f"- 決策時間戳：`{decided_at}`{rev_suffix}")
     lines.append(f"- 決策檔：`{pack['rel_dir']}/{DECISION_FILE}`")
     return "\n".join(lines)
 
@@ -793,6 +797,14 @@ def save_preview_decision(
         raise PreviewSecurityError("拒絕寫入符號連結目標", status=403)
     prev_dec = _normalize_decision(_read_json_safe(dec_path))
     next_rev = (prev_dec["rev"] if prev_dec else 0) + 1
+    now_dt = datetime.now(UTC)
+    prev_dt = _parse_iso_dt(prev_dec["decided_at"]) if prev_dec else None
+    if prev_dt is not None and now_dt <= prev_dt:
+        try:
+            now_dt = prev_dt + timedelta(microseconds=1)
+        except OverflowError:
+            now_dt = prev_dt
+    decided_at = now_dt.isoformat(timespec="microseconds")
 
     decision = {
         "schema": "omnikit.preview.decision/1",
@@ -805,7 +817,7 @@ def save_preview_decision(
         "rejected_ids": rejected,
         "item_notes": item_notes,
         "note": _clean_note(payload.get("note") or ""),
-        "decided_at": _iso_now(),
+        "decided_at": decided_at,
         "resolved_at": None,
     }
     _atomic_write_json(dec_path, decision)
@@ -823,21 +835,35 @@ def resolve_preview_decision(
     pack_id: str,
     *,
     expected_decided_at: str | None = None,
+    expected_rev: int | None = None,
 ) -> dict[str, Any]:
-    """Agent 處理完拍板結果後，將 decision.json 標記為 resolved（僅限 decided/archived 狀態，不吃掉 reopen）。"""
+    """Agent 處理完拍板結果後，將 decision.json 標記為 resolved（僅限 decided/archived 狀態且強制核對決策版本，不吃掉 reopen 或改選）。"""
     pack = find_pack(project_root, project_id, pack_id)
     if pack is None:
         raise FileNotFoundError(f"找不到預覽包：{project_id}/{pack_id}")
     pack_real = Path(os.path.realpath(pack["pack_root"], strict=True))
+    proj_real = Path(os.path.realpath(project_root, strict=True))
+    if not _is_within(pack_real, proj_real):
+        raise PreviewSecurityError("預覽包根目錄超出專案邊界", status=403)
     dec_path = pack_real / DECISION_FILE
+    if dec_path.is_symlink():
+        raise PreviewSecurityError("拒絕寫入符號連結目標", status=403)
     cur = _read_json_safe(dec_path)
     if cur is None:
         raise FileNotFoundError(f"尚未產生拍板決策檔：{pack['rel_dir']}/{DECISION_FILE}")
     norm = _normalize_decision(cur)
     if norm is None or norm["status"] not in ("decided", "archived") or pack["status"] == "pending":
         raise ValueError(f"目前預覽包狀態為 {pack['status']}（決策狀態 {norm['status'] if norm else 'none'}），不可直接標記為 resolved")
-    if expected_decided_at and norm["decided_at"] != expected_decided_at:
-        raise ValueError(f"決策時間戳已變更（預期 {expected_decided_at}，實際 {norm['decided_at']}），請重讀最新決策")
+    if not isinstance(expected_decided_at, str) or not expected_decided_at.strip():
+        raise ValueError("結案必須提供 expected_decided_at（目標決策時間戳），不可省略版本核對")
+    exp_ts = expected_decided_at.strip()
+    if not norm["decided_at"] or norm["decided_at"] != exp_ts:
+        raise ValueError(f"決策時間戳已變更（預期 {exp_ts}，實際 {norm['decided_at'] or '空值'}），請重讀最新決策")
+    if expected_rev is not None:
+        if isinstance(expected_rev, bool) or not isinstance(expected_rev, int) or expected_rev <= 0:
+            raise ValueError(f"無效的 expected_rev：{expected_rev!r}")
+        if norm["rev"] != expected_rev:
+            raise ValueError(f"決策修訂號已變更（預期 rev {expected_rev}，實際 rev {norm['rev']}），請重讀最新決策")
     cur["status"] = "resolved"
     cur["resolved_at"] = _iso_now()
     _atomic_write_json(dec_path, cur)
@@ -1107,7 +1133,19 @@ def _selftest() -> int:
         check("pending cleared after decision", disc2["pending_count"] == 0)
         win = open_chrome_windows(root, "DemoProj", "ui-v1", server_port=3780, item_ids=["v1", "v2"], layout="phone_row", dry_run=True)
         check("chrome dry_run", win["opened"] == 2 and all("http://127.0.0.1:3780/previews/" in u for u in win["urls"]))
-        res_ok = resolve_preview_decision(root, "DemoProj", "ui-v1")
+        missing_blocked = False
+        try:
+            resolve_preview_decision(root, "DemoProj", "ui-v1")
+        except ValueError:
+            missing_blocked = True
+        check("resolve requires expected_decided_at", missing_blocked)
+        res_ok = resolve_preview_decision(
+            root,
+            "DemoProj",
+            "ui-v1",
+            expected_decided_at=dec_res["decision"]["decided_at"],
+            expected_rev=dec_res["decision"]["rev"],
+        )
         check("resolve decision", res_ok["decision"]["status"] == "resolved")
 
     if fails:

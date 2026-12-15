@@ -53,7 +53,7 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
   1. 掃描產出清單：`uv run ~/.omnikit/current/scripts/cockpit.py preview init "<pack 目錄>" --title "<標題>" --viewport phone|desktop [--baseline <基準版 id>] [--allow-google-fonts]`
   2. 確認掛載狀態：`uv run ~/.omnikit/current/scripts/cockpit.py preview list --pending`
   3. 同步等使用者在 Cockpit 拍板：`uv run ~/.omnikit/current/scripts/cockpit.py preview wait <project> <pack> --json`（收到拍板印 JSON 退出 0，逾時退出 124）；事後讀取用 `preview decision <project> <pack> --json`。
-  4. 依拍板改完後標記結案：`uv run ~/.omnikit/current/scripts/cockpit.py preview resolve <project> <pack>`；重產新版再挑則重跑 `preview init` 或 `preview reopen <project> <pack>`。
+  4. 依拍板改完後標記結案：`uv run ~/.omnikit/current/scripts/cockpit.py preview resolve <project> <pack> --expected-decided-at "<decided_at>"`（必填處理前讀到的 `decision.decided_at`，可另加 `--expected-rev <rev>`；若因使用者改選遭拒，立即停下重讀最新決策，不得改帶新時間戳強行結案）；重產新版再挑則重跑 `preview init` 或 `preview reopen <project> <pack>`。
 - **沙盒與離線邊界**：Cockpit 單埠 `:3780` 以 `CSP: sandbox`（無 `allow-same-origin`、`connect-src 'none'`）託管預覽，預設純離線零外連；同包相對路徑 JS／CSS／圖片／SVG 皆正常載入，僅在樣品確實需載入 Google Fonts 時才加 `--allow-google-fonts`。
 
 ## 錯誤恢復

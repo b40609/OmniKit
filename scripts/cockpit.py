@@ -1535,6 +1535,7 @@ def _run_preview_cli(args: argparse.Namespace, sdir: Path) -> int:
                 str(entry["id"]),
                 args.pack,
                 expected_decided_at=args.expected_decided_at,
+                expected_rev=args.expected_rev,
             )
             if args.json:
                 print(json.dumps(res, ensure_ascii=False, indent=2))
@@ -1655,7 +1656,8 @@ def main() -> int:
     pp_res = prev_sub.add_parser("resolve", help="Agent 處理完畢後將決策標記為 resolved")
     pp_res.add_argument("project", help="專案代號")
     pp_res.add_argument("pack", help="預覽包代號")
-    pp_res.add_argument("--expected-decided-at", default=None, help="選填：比對決定時間戳防止覆蓋新決定")
+    pp_res.add_argument("--expected-decided-at", required=True, help="必填：比對已確認之決定時間戳（decided_at），防止改選後誤結案")
+    pp_res.add_argument("--expected-rev", type=int, default=None, help="選填：額外比對決策修訂號（rev）")
     pp_res.add_argument("--json", action="store_true", help="輸出 JSON")
 
     pp_reopen = prev_sub.add_parser("reopen", help="將預覽包重新打開為待挑選（pending）")
