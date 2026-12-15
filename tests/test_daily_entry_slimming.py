@@ -85,6 +85,12 @@ def test_omnikit_dispatch_separates_discussion_from_execution_and_keeps_guardrai
     ):
         assert needle in raw, f"omnikit-dispatch 首屏缺少核心契約：{needle}"
 
+    # 執行段範例必須明列 --track（禁止將 --track 標為選填導致審查第 3 輪漏記 pending、第 4 輪漏攔）
+    exec_section = raw.split("## 2.", 1)[1].split("## 3.", 1)[0]
+    brief_cmd = next(line.strip() for line in exec_section.splitlines() if line.strip().startswith("uv run scripts/run.py brief "))
+    assert " --track" in brief_cmd and "[--track]" not in brief_cmd, brief_cmd
+    assert "每次實際派工（含指定路由）都先跑 `brief --task <任務類型> --track`" in exec_section
+
     # 外部主控長文與個別試行說明移出首屏，仍無損保留於既有 references/
     assert "Omi（Muse）" not in raw and "gpt-shadow" not in raw
     assert "Omi（Muse）" in (SKILLS / "omnikit-dispatch" / "references" / "accounts.md").read_text(encoding="utf-8")
