@@ -141,6 +141,8 @@ jobs:
       - run: uv run engine/scripts/profile_new.py --selftest
       - run: uv run engine/scripts/module_new.py --selftest
       - run: uv run engine/skills/omnikit-setup/scripts/setup.py scan > /dev/null
+      # 開發地圖純唯讀資料投影核心（R3：山丘、Spec DAG／Ready Frontier、Worktree 衝突預警、盲審隔離與 JSON Canvas 匯出）
+      - run: uv run engine/cockpit/devmap.py --selftest
       # 單元測試（治理護欄、無帳本同步、個人面板等 pytest 測試集；不寫 .pytest_cache 以免污染 git status）
       - run: uv run --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -p no:cacheprovider
 
