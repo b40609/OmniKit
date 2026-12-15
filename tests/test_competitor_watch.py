@@ -1,11 +1,13 @@
 """範圍 C（外部競品與收錄交叉檢視）前置漏斗與 CLI 測試。"""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sqlite3
 import subprocess
 import sys
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -15,7 +17,8 @@ SCRIPTS = ROOT / "engine" / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import competitor_watch as cw  # noqa: E402
+import competitor_watch as cw
+import homes
 
 
 def _make_demo_env(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -33,8 +36,8 @@ def _make_demo_env(tmp_path: Path) -> tuple[Path, Path, Path]:
             target_name TEXT, target_canonical_url TEXT, mention_context TEXT
         );
     """)
-    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    old_iso = (datetime.now(timezone.utc) - timedelta(days=12)).isoformat(timespec="seconds")
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+    old_iso = (datetime.now(UTC) - timedelta(days=12)).isoformat(timespec="seconds")
     conn.executemany(
         "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [
@@ -189,6 +192,7 @@ def test_target_mode_does_not_false_match_different_owner_and_cli_selftest(tmp_p
     # CLI --selftest 端到端執行（帶 stdin=DEVNULL 防 Windows WinError 6）
     proc = subprocess.run(
         [sys.executable, str(SCRIPTS / "competitor_watch.py"), "--selftest"],
+        check=False,
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -209,6 +213,7 @@ def test_target_mode_does_not_false_match_different_owner_and_cli_selftest(tmp_p
             "--status-dir", str(status_dir),
             "--no-gh", "--format", "json",
         ],
+        check=False,
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -238,8 +243,8 @@ def test_dynamic_now_inference_watch_yaml_merged_update_and_cursor(tmp_path: Pat
             target_name TEXT, target_canonical_url TEXT, mention_context TEXT
         );
     """)
-    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    old_iso = (datetime.now(timezone.utc) - timedelta(days=20)).isoformat(timespec="seconds")
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
+    old_iso = (datetime.now(UTC) - timedelta(days=20)).isoformat(timespec="seconds")
     conn.executemany(
         "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [
@@ -333,7 +338,7 @@ def test_slice1_persona_zero_hide_f1_guard_lenses_subtools_and_followup(tmp_path
             target_name TEXT, target_canonical_url TEXT, mention_context TEXT
         );
     """)
-    now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    now_iso = datetime.now(UTC).isoformat(timespec="seconds")
     conn.executemany(
         "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         [
@@ -345,9 +350,9 @@ def test_slice1_persona_zero_hide_f1_guard_lenses_subtools_and_followup(tmp_path
             ("bundle1", "https://threads.net/p/d94", "web", "AI", "7 款 Agent 效率合集",
              "介紹多款工具", '["Agent"]', 0, 0, "manual", "", "read", "none",
              now_iso, now_iso, "",
-             "No.01 Graphify（架構知識圖譜）\nNo.02 SkillRouter（路由引擎）\nNo.03 ModernWeb（前端標準）\n"
-             "完整長文在留言：https://short.example.tw/skills-over-mcp\n"
-             "附圖：https://cdn.example.com/pic.png\n"),
+             ("No.01 Graphify（架構知識圖譜）\nNo.02 SkillRouter（路由引擎）\nNo.03 ModernWeb（前端標準）\n"
+              "完整長文在留言：https://short.example.tw/skills-over-mcp\n"
+              "附圖：https://cdn.example.com/pic.png\n")),
             # 案例 3：Telegram 1-tap 必深挖（lens:must）即使在生活分類也必進快車道
             ("must1", "https://threads.net/p/must", "web", "生活", "某介面交互靈感",
              "極簡卡片互動模式", '["UI"]', 0, 0, "manual", "[借介面]", "lens:must", "none",
@@ -495,4 +500,322 @@ def test_review_fixes_citation_name_grounding_watermark_and_noise_edges(tmp_path
     cw.save_cursor(cursor_p, last_scan_at=pkt["max_item_updated_at"], seen_ids=["old1"])
     later_items = cw.fetch_recent_items(db_path, since_iso=cw.load_cursor(cursor_p)["last_scan_at"])
     assert [i["id"] for i in later_items] == ["mid_new"]
+
+
+def _make_batch_db(db_path: Path, rows: list[tuple[str, str, str]]) -> None:
+    """建立含 (id, created_at, updated_at) 之測試用 OmniKeep 資料庫。"""
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE items (
+            id TEXT PRIMARY KEY, url TEXT, source_type TEXT, category_name TEXT,
+            title_l1 TEXT, summary_l1 TEXT, tech_tags TEXT, is_starred INTEGER,
+            is_read INTEGER, origin TEXT, user_note TEXT, intent TEXT, agent_status TEXT,
+            created_at TEXT, updated_at TEXT, deep_analysis TEXT, content_raw TEXT
+        );
+    """)
+    full_rows = [
+        (
+            rid,
+            f"https://github.com/acme/repo-{rid}",
+            "web",
+            "AI",
+            f"Tool {rid}",
+            f"Summary {rid}",
+            '["Agent"]',
+            0,
+            0,
+            "manual",
+            "",
+            "read",
+            "none",
+            created_ts,
+            updated_ts,
+            "",
+            f"https://github.com/acme/repo-{rid}",
+        )
+        for rid, created_ts, updated_ts in rows
+    ]
+    conn.executemany("INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", full_rows)
+    conn.commit()
+    conn.close()
+
+
+def _run_scan_inproc(args: list[str]) -> dict:
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = cw.main(args)
+    assert rc == 0
+    return json.loads(buf.getvalue())
+
+
+@pytest.mark.parametrize("total_count", [1, 300, 301, 306])
+def test_watch_batch_pagination_300_301_306_and_same_ts_late_arrival(tmp_path: Path, total_count: int):
+    """EXP B2 回歸：1/300/301/306 筆分批續讀與同時間戳晚到，核對 ID 集合零漏讀、零重複交付。"""
+    db_path = tmp_path / f"ok_{total_count}.db"
+    cursor_p = tmp_path / f"cursor_{total_count}.json"
+    data_dir = tmp_path / "data"
+    (data_dir / "tools").mkdir(parents=True, exist_ok=True)
+    status_dir = tmp_path / "status"
+    status_dir.mkdir(exist_ok=True)
+
+    base_dt = datetime.now(UTC) - timedelta(hours=2)
+    rows = []
+    expected_ids: set[str] = set()
+    for i in range(1, total_count + 1):
+        rid = f"item_{i:04d}"
+        ts = (base_dt + timedelta(seconds=i)).isoformat(timespec="seconds")
+        rows.append((rid, ts, ts))
+        expected_ids.add(rid)
+    _make_batch_db(db_path, rows)
+
+    common = [
+        "scan", "--since-last", "--batch-auto", "--no-gh", "--format", "json",
+        "--db", str(db_path), "--cursor", str(cursor_p),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ]
+
+    # 首輪帶 --mark-seen，先驗證不帶 --mark-seen 的次輪預覽能看到正確剩餘筆數（301->1, 306->6）
+    p1 = _run_scan_inproc([*common, "--mark-seen"])
+    r1_ids = {x["id"] for x in p1["all_items"]}
+    assert p1["counts"]["scanned_items"] == len(r1_ids) == min(total_count, 300)
+    expected_rem = max(0, total_count - 300)
+    assert p1["counts"]["remaining_items"] == expected_rem
+    assert p1["has_more"] is (expected_rem > 0)
+
+    p2_preview = _run_scan_inproc(common)
+    r2_preview_ids = {x["id"] for x in p2_preview["all_items"]}
+    assert p2_preview["counts"]["scanned_items"] == len(r2_preview_ids) == expected_rem
+    assert r1_ids.isdisjoint(r2_preview_ids)
+    assert r1_ids | r2_preview_ids == expected_ids
+
+    # 續跑帶 --mark-seen 直到清空，再查必回 0 筆
+    delivered: list[str] = list(r1_ids)
+    if expected_rem > 0:
+        p2_commit = _run_scan_inproc([*common, "--mark-seen"])
+        r2_ids = {x["id"] for x in p2_commit["all_items"]}
+        assert r2_ids == r2_preview_ids
+        assert p2_commit["has_more"] is False
+        assert p2_commit["counts"]["remaining_items"] == 0
+        delivered.extend(r2_ids)
+
+    assert len(delivered) == len(set(delivered)) == total_count
+    assert set(delivered) == expected_ids
+
+    p_empty = _run_scan_inproc(common)
+    assert p_empty["counts"]["scanned_items"] == 0 and p_empty["all_items"] == []
+
+    # 補入兩筆與最新水位線時間戳完全相同的晚到項目（故意含字典序小於前筆與大於前筆的 ID）
+    latest_ts = cw.load_cursor(cursor_p)["last_scan_at"]
+    late_ids = ["000_late_same_ts", "zzz_late_same_ts"]
+    conn = sqlite3.connect(db_path)
+    for lid in late_ids:
+        conn.execute(
+            "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (lid, f"https://github.com/acme/{lid}", "web", "AI", f"Late {lid}", "desc", '["AI"]',
+             0, 0, "manual", "", "read", "none", latest_ts, latest_ts, "", f"https://github.com/acme/{lid}"),
+        )
+    conn.commit()
+    conn.close()
+
+    p_late = _run_scan_inproc([*common, "--mark-seen"])
+    got_late_ids = {x["id"] for x in p_late["all_items"]}
+    assert got_late_ids == set(late_ids)
+    assert got_late_ids.isdisjoint(expected_ids)
+
+    # 再次掃描必歸 0（不重複交付）
+    p_after_late = _run_scan_inproc(common)
+    assert p_after_late["counts"]["scanned_items"] == 0 and p_after_late["all_items"] == []
+
+
+def test_watch_same_timestamp_over_300_items_and_merged_update(tmp_path: Path):
+    """同時間戳超過 300 筆（305 筆）分兩輪全讀完不漏不重，且舊項後續歸併更新仍會重新撈出。"""
+    db_path = tmp_path / "same_ts.db"
+    cursor_p = tmp_path / "cursor.json"
+    data_dir = tmp_path / "data"
+    (data_dir / "tools").mkdir(parents=True)
+    status_dir = tmp_path / "status"
+    status_dir.mkdir()
+
+    same_ts = (datetime.now(UTC) - timedelta(minutes=30)).isoformat(timespec="seconds")
+    rows = [(f"same_{i:04d}", same_ts, same_ts) for i in range(1, 306)]
+    expected_ids = {r[0] for r in rows}
+    _make_batch_db(db_path, rows)
+
+    common = [
+        "scan", "--since-last", "--batch-auto", "--no-gh", "--format", "json",
+        "--db", str(db_path), "--cursor", str(cursor_p),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ]
+    p1 = _run_scan_inproc([*common, "--mark-seen"])
+    p2 = _run_scan_inproc([*common, "--mark-seen"])
+    p3 = _run_scan_inproc(common)
+
+    ids1 = {x["id"] for x in p1["all_items"]}
+    ids2 = {x["id"] for x in p2["all_items"]}
+    assert len(ids1) == 300 and p1["has_more"] is True and p1["counts"]["remaining_items"] == 5
+    assert len(ids2) == 5 and p2["has_more"] is False and p2["counts"]["remaining_items"] == 0
+    assert ids1.isdisjoint(ids2) and (ids1 | ids2) == expected_ids
+    assert p3["counts"]["scanned_items"] == 0
+
+    # 舊項 same_0001 後續更新 updated_at -> 必須重新撈出，不被 watermark_seen_ids 誤殺
+    newer_ts = (datetime.now(UTC) - timedelta(minutes=1)).isoformat(timespec="seconds")
+    conn = sqlite3.connect(db_path)
+    conn.execute("UPDATE items SET updated_at = ? WHERE id = ?", (newer_ts, "same_0001"))
+    conn.commit()
+    conn.close()
+    p_upd = _run_scan_inproc([*common, "--mark-seen"])
+    assert [x["id"] for x in p_upd["all_items"]] == ["same_0001"]
+    assert cw.load_cursor(cursor_p)["watermark_seen_ids"] == ["same_0001"]
+
+
+def test_watch_delivery_failure_keeps_cursor_unchanged_and_retry_succeeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """EXP B2 回歸：渲染或 stdout 寫出／flush 失敗時絕不推進進度；重試交付確認後才更新，空結果亦不超前寫入現在時間。"""
+    db_path = tmp_path / "fail_retry.db"
+    cursor_p = tmp_path / "cursor_fail.json"
+    data_dir = tmp_path / "data"
+    (data_dir / "tools").mkdir(parents=True)
+    status_dir = tmp_path / "status"
+    status_dir.mkdir()
+
+    base_dt = datetime.now(UTC) - timedelta(hours=1)
+    t1 = (base_dt + timedelta(seconds=10)).isoformat(timespec="seconds")
+    t2 = (base_dt + timedelta(seconds=20)).isoformat(timespec="seconds")
+    _make_batch_db(db_path, [("a1", t1, t1), ("a2", t2, t2)])
+
+    md_args = [
+        "scan", "--since-last", "--batch-auto", "--no-gh", "--mark-seen", "--format", "markdown",
+        "--db", str(db_path), "--cursor", str(cursor_p),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ]
+
+    # (a) 全新無 cursor 下 render_markdown 拋 BrokenPipeError -> cursor 檔不可建立
+    monkeypatch.setattr(cw, "render_markdown", lambda _pkt: (_ for _ in ()).throw(BrokenPipeError("broken pipe")))
+    with pytest.raises(BrokenPipeError):
+        cw.main(md_args)
+    assert not cursor_p.exists()
+
+    # 復原重試（JSON 模式）-> 完整交付 a1, a2 並建立 cursor
+    monkeypatch.undo()
+    json_args = [
+        "scan", "--since-last", "--batch-auto", "--no-gh", "--mark-seen", "--format", "json",
+        "--db", str(db_path), "--cursor", str(cursor_p),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ]
+    p_ok = _run_scan_inproc(json_args)
+    assert {x["id"] for x in p_ok["all_items"]} == {"a1", "a2"}
+    saved_before = cursor_p.read_text(encoding="utf-8")
+
+    # (b) 新增 2 筆後令 stdout.flush 拋 BrokenPipeError -> cursor 檔一字不變，重試後精準交付新 2 筆
+    t3 = (base_dt + timedelta(seconds=30)).isoformat(timespec="seconds")
+    t4 = (base_dt + timedelta(seconds=40)).isoformat(timespec="seconds")
+    conn = sqlite3.connect(db_path)
+    conn.executemany(
+        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            ("a3", "https://github.com/acme/a3", "web", "AI", "A3", "s", '["AI"]', 0, 0, "manual", "", "read", "none", t3, t3, "", "https://github.com/acme/a3"),
+            ("a4", "https://github.com/acme/a4", "web", "AI", "A4", "s", '["AI"]', 0, 0, "manual", "", "read", "none", t4, t4, "", "https://github.com/acme/a4"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    class _FailFlushStdout:
+        def write(self, s: str) -> int:
+            return len(s)
+
+        def flush(self) -> None:
+            raise BrokenPipeError("flush failed")
+
+    monkeypatch.setattr(sys, "stdout", _FailFlushStdout())
+    with pytest.raises(BrokenPipeError):
+        cw.main(json_args)
+    assert cursor_p.read_text(encoding="utf-8") == saved_before
+
+    monkeypatch.undo()
+    p_retry = _run_scan_inproc(json_args)
+    assert {x["id"] for x in p_retry["all_items"]} == {"a3", "a4"}
+    assert cw.load_cursor(cursor_p)["last_scan_at"] == t4
+
+    # (c) 空結果帶 --mark-seen 不可用 datetime.now() 亂推進水位線，避免吃掉延遲入庫的舊時間戳項目
+    saved_at_t4 = cursor_p.read_text(encoding="utf-8")
+    p_zero = _run_scan_inproc(json_args)
+    assert p_zero["counts"]["scanned_items"] == 0
+    assert cursor_p.read_text(encoding="utf-8") == saved_at_t4
+
+    t5_delayed = (base_dt + timedelta(seconds=50)).isoformat(timespec="seconds")
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("a5_delayed", "https://github.com/acme/a5", "web", "AI", "A5", "s", '["AI"]', 0, 0, "manual", "", "read", "none", t5_delayed, t5_delayed, "", "https://github.com/acme/a5"),
+    )
+    conn.commit()
+    conn.close()
+    p_delayed = _run_scan_inproc(json_args)
+    assert [x["id"] for x in p_delayed["all_items"]] == ["a5_delayed"]
+
+
+def test_watch_cli_subprocess_isolated_306_items_and_mark_seen_ids(tmp_path: Path):
+    """經 homes.isolated_environ 端到端執行真實 CLI 子行程，驗證 306 筆分批、--mark-seen-ids 與原 DB 零寫動。"""
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    env = homes.isolated_environ(fake_home)
+    db_path = tmp_path / "cli_306.db"
+    cursor_p = tmp_path / "cli_cursor.json"
+    data_dir = tmp_path / "data"
+    (data_dir / "tools").mkdir(parents=True)
+    status_dir = tmp_path / "status"
+    status_dir.mkdir()
+
+    base_dt = datetime.now(UTC) - timedelta(hours=2)
+    rows = [(f"c_{i:04d}", (base_dt + timedelta(seconds=i)).isoformat(timespec="seconds"),
+             (base_dt + timedelta(seconds=i)).isoformat(timespec="seconds")) for i in range(1, 307)]
+    _make_batch_db(db_path, rows)
+    db_bytes_before = db_path.read_bytes()
+
+    cmd = [
+        sys.executable, str(SCRIPTS / "competitor_watch.py"),
+        "scan", "--since-last", "--batch-auto", "--no-gh", "--format", "json",
+        "--db", str(db_path), "--cursor", str(cursor_p),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ]
+    r1 = subprocess.run([*cmd, "--mark-seen"], check=False, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=30)
+    assert r1.returncode == 0, r1.stderr
+    d1 = json.loads(r1.stdout)
+    r2 = subprocess.run([*cmd, "--mark-seen"], check=False, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=30)
+    assert r2.returncode == 0, r2.stderr
+    d2 = json.loads(r2.stdout)
+    r3 = subprocess.run(cmd, check=False, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=30)
+    assert r3.returncode == 0, r3.stderr
+    d3 = json.loads(r3.stdout)
+
+    ids1 = {x["id"] for x in d1["all_items"]}
+    ids2 = {x["id"] for x in d2["all_items"]}
+    assert len(ids1) == 300 and d1["has_more"] is True and d1["counts"]["remaining_items"] == 6
+    assert len(ids2) == 6 and d2["has_more"] is False and d2["counts"]["remaining_items"] == 0
+    assert ids1.isdisjoint(ids2) and len(ids1 | ids2) == 306
+    assert d3["counts"]["scanned_items"] == 0
+    # 唯讀查詢絕不修改原 SQLite 資料庫位元組
+    assert db_path.read_bytes() == db_bytes_before
+
+    # 測試顯式 --mark-seen-at + --mark-seen-ids 鎖定單筆，同時間戳另一筆仍可撈出
+    ts_tie = (base_dt + timedelta(seconds=999)).isoformat(timespec="seconds")
+    conn = sqlite3.connect(db_path)
+    conn.executemany(
+        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            ("tie_seen", "https://github.com/acme/t1", "web", "AI", "T1", "s", '["AI"]', 0, 0, "manual", "", "read", "none", ts_tie, ts_tie, "", "https://github.com/acme/t1"),
+            ("tie_late", "https://github.com/acme/t2", "web", "AI", "T2", "s", '["AI"]', 0, 0, "manual", "", "read", "none", ts_tie, ts_tie, "", "https://github.com/acme/t2"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    r_pin = subprocess.run(
+        [*cmd, "--mark-seen-at", ts_tie, "--mark-seen-ids", "tie_seen"],
+        check=False, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=30,
+    )
+    assert r_pin.returncode == 0, r_pin.stderr
+    r_after_pin = subprocess.run(cmd, check=False, cwd=ROOT, env=env, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=30)
+    assert r_after_pin.returncode == 0, r_after_pin.stderr
+    d_after_pin = json.loads(r_after_pin.stdout)
+    assert [x["id"] for x in d_after_pin["all_items"]] == ["tie_late"]
 

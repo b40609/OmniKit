@@ -24,7 +24,7 @@ disable-model-invocation: true
   ```
   uv run <OmniKit>/engine/scripts/competitor_watch.py scan --since-last --no-gh
   ```
-  - 固定回看 N 天改用 `--days 7`；無人值守排程加 `--batch-auto --mark-seen`（單段直出 Stage 1 清單＋Top 3 雙軌深挖，並以本次最大項目時間戳推進水位線）。
+  - 固定回看 N 天改用 `--days 7`；無人值守排程加 `--batch-auto --mark-seen`（單段直出 Stage 1 清單＋Top 3 雙軌深挖，僅在輸出成功後推進本批水位線與同時間戳已交付 ID；若 `has_more` 為真表示尚有剩餘筆數，須續跑 `--since-last`）。
 - **單一專案即時對決**（參數含 GitHub URL 或 `owner/repo`）：
   ```
   uv run <OmniKit>/engine/scripts/competitor_watch.py target "<url-or-owner/repo>" --project "<可選專案名>" --note "<使用者提問>"
@@ -52,7 +52,7 @@ disable-model-invocation: true
    - **至少 1 條反例／適用邊界**（含 Windows 環境實況或為何現任較好，嚴禁迎合）。
    - **可檢驗的改判條件**：寫明未來出現什麼客觀事實才重審。
    - **五選一處置**（必擇一，禁留 `pending`）：`adopt_or_integrate`、`steal_pattern`、`replace_or_retire`、`watch_with_trigger`、`dismiss_with_evidence`。
-3. **手動批次結案後才推進水位線（用 Stage 1 的 `max_item_updated_at`，不吃掉互動期間的新收錄）**：確認分析已完整交付使用者後，執行 Stage 1 附帶的精確推進指令：
+3. **手動批次結案後才推進水位線（用 Stage 1 的 `max_item_updated_at`，不吃掉互動期間的新收錄）**：確認分析已完整交付使用者後，執行 Stage 1 附帶的精確推進指令（同時間戳有多筆時可加 `--mark-seen-ids "<id1,id2>"`）：
    ```
    uv run <OmniKit>/engine/scripts/competitor_watch.py scan --since-last --mark-seen-at "<Stage 1 max_item_updated_at>" --no-gh
    ```
