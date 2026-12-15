@@ -1,176 +1,137 @@
 <div align="center">
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/hero-dark.svg">
-  <img alt="OmniKit：Coding agent 的共用設定層。安全底線、技能、MCP 與護欄寫一次，同步到 Claude Code、Codex 與 Antigravity。" src=".github/assets/hero-light.svg">
-</picture>
+**English** | [繁體中文](README.zh-TW.md)
 
-<br>
+# OmniKit
 
-[![檢查](https://github.com/b40609/OmniKit/actions/workflows/validate.yml/badge.svg)](https://github.com/b40609/OmniKit/actions/workflows/validate.yml)
-[![授權 MIT](https://img.shields.io/badge/%E6%8E%88%E6%AC%8A-MIT-2456d6)](LICENSE)
-[![平台 Windows 11](https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%2011-26251e)](docs/install.md#疑難排解)
-[![支援 Claude Code、Codex、Antigravity](https://img.shields.io/badge/agent-Claude%20Code%20%C2%B7%20Codex%20%C2%B7%20Antigravity-2456d6)](#一份設定三個-agent)
+**One declarative configuration, deterministic guardrail, and cross-session memory layer for OpenAI Codex, Claude Code, and Antigravity.**
 
-[快速開始](#快速開始) · [裝好之後](#裝好之後) · [功能](#功能) · [文件](#文件) · [常見問題](#常見問題) · [線上槽位看板](https://b40609.github.io/OmniKit/)
+[![CI](https://github.com/b40609/OmniKit/actions/workflows/validate.yml/badge.svg)](https://github.com/b40609/OmniKit/actions/workflows/validate.yml)
+[![Release](https://img.shields.io/github/v/release/b40609/OmniKit?color=2456d6)](https://github.com/b40609/OmniKit/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2456d6.svg)](LICENSE)
+[![Python >=3.11](https://img.shields.io/badge/Python-%3E%3D3.11-3776ab.svg)](engine/scripts/sync.py)
+[![Platform: Windows 11](https://img.shields.io/badge/Platform-Windows%2011-26251e.svg)](docs/install.md)
+[![Agents: Codex · Claude Code · Antigravity](https://img.shields.io/badge/Agents-Codex%20%C2%B7%20Claude%20Code%20%C2%B7%20Antigravity-2456d6.svg)](#cross-agent-compatibility-matrix)
+
+[Quickstart for Codex](#openai-codex-integration--quickstart) · [Why OmniKit](#why-omnikit-matters-for-the-coding-agent-ecosystem) · [Compatibility Matrix](#cross-agent-compatibility-matrix) · [Security & Testing](#security-testing--maintenance) · [Slot Board](https://b40609.github.io/OmniKit/)
 
 </div>
 
-<br>
+---
 
-同時用 Claude Code、Codex 與 Antigravity，同一套規矩就得寫三遍：哪些事要先問、金鑰不能碰、改完沒真跑實測就說「好了」結果一開就爆。plugin、skill、MCP 每週都有新的，裝到後來也說不清哪個真的有用、吃了多少開場 Context。
+**OmniKit** solves configuration drift, prompt bloat, and probabilistic safety decay across coding agents. Write your safety baseline, skills, MCP servers, and deterministic hooks once, then reconcile them without a state ledger across **OpenAI Codex**, **Claude Code**, and **Antigravity**—with first-class **Windows 11** support (PowerShell 5.1 & 7), zero GitHub account requirement, dry-run previews (`-WhatIf`), and one-command clean uninstall.
 
-OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定性護欄 ＋ 跨對話記憶與三頁按需控制台**，一次同步到三個 agent。目前專注支援 **Windows 11**：不蓋掉你原本的規則，免建 GitHub 帳號就能用本機 `NOW.md` 專案狀態板與跨對話記憶，不想用了一行指令乾淨還原。
+Prompt-only rules decay in long sessions, and maintaining separate rule files, skills, MCP configs, and hooks across Codex and other agents quickly diverges. OmniKit compiles a tight always-on rule budget (~5 KB), enforces two-tier deterministic `PreToolUse` / `Stop` / `PreCompact` hooks directly in `~/.codex/config.toml` (and Claude Code / Antigravity thin plugins), and ships an on-demand local cockpit (`127.0.0.1:3780`) plus local Git `NOW.md` handoff.
 
-## 快速開始
+## Why OmniKit Matters for the Coding-Agent Ecosystem
 
-**需要：** Windows 11、[Git](https://git-scm.com/download/win)，以及 Claude Code、Codex、Antigravity 至少一個（裝 [Node.js LTS](https://nodejs.org/) 可啟用瀏覽器自動實測 MCP；沒裝也能先用規則、技能與控制面板）。**不需要 GitHub 帳號。**
+- **~5 KB Byte-Budget Ratchet (`data/rules/budget.yaml`)**: Always-on rules and auto-triggered skill descriptions are hard-capped in CI (`<= 5,800 B` for Codex `~/.codex/AGENTS.md` managed block vs. the 32 KiB platform cap; `<= 2,800 B` combined for 6 auto-triggered skills). All 7 manual skills declare `allow_implicit_invocation: false` in `agents/openai.yaml` (Codex) and `disable-model-invocation: true` (Claude Code / Antigravity) for **0 B startup context overhead**.
+- **Two-Tier Deterministic Security Guardrails (`engine/scripts/harness_hooks.py`, `engine/scripts/codex_hooks.py`)**:
+  - **Tier 1 (Hard Deny)**: Blocks reading/writing secret files (`.env`, `.env.local`, `*.pem`, `*.key`, `id_rsa`, `cookies*.txt`, etc., while permitting `.env.example`/`.template`), blocks hook/verification bypasses (`git commit/push --no-verify`, `HUSKY=0`, `SKIP=...`, `core.hooksPath` overrides), blocks bulk linter/gate disabling (`>= 3` ignore/skip additions in one edit), and blocks test-runner pipe false-greens (`pytest | tail` without `pipefail`/`PIPESTATUS`).
+  - **Tier 2 (9 Destructive Command Classes)**: Gates file/directory wipes, `git reset --hard`, `git push -f` / `--force-with-lease`, `git clean -f`, DB `DROP` / `TRUNCATE` / unguarded `DELETE FROM` / `ALTER TABLE`, and forced branch deletion. On **Codex**, where `PreToolUse` `ask` is parsed but not enforced as an interactive prompt, OmniKit deterministically returns `deny` and requires explicit user approval via a trailing `# omnikit:user-confirmed` comment.
+- **Anti-Fake-Completion & Real-Browser Verification (`engine/scripts/done_check.py`, `engine/skills/omnikit-verify/SKILL.md`)**: Tracks `.skip` / `xit` / `@pytest.mark.skip` fake-green tests and unverified completion claims (default `log` mode; toggleable to `block` in Cockpit), paired with real-browser 0-error checks via Chrome DevTools MCP and an AST test-tampering lock (`engine/scripts/wiring_audit.py --check-tests`).
+- **On-Demand Local Cockpit (`http://127.0.0.1:3780/`)**: Launches on demand (`uv run scripts/cockpit.py open` or `$ok 面板`) with zero background daemon or login autostart by default. Provides three focused views—**Environment Settings**, **Health Diagnostics** (cross-agent reconciliation + memory round-trip checks), and **Memory Browser**—hardened with loopback binding, `SO_EXCLUSIVEADDRUSE`, Host allowlisting, and `X-OmniKit-Token` + `Origin` / `Sec-Fetch-Site` CSRF checks.
+- **Zero-Account `NOW.md` Handoff & Cross-Session Memory (`engine/scripts/status.py`, `engine/scripts/omnikit_mem.py`)**: Initializes a local Git state repo at `~/.omnikit/status` with a `<= 6 KB` `NOW.md` status board per project, plus a zero-dependency bilingual bigram FTS5 memory store (`search` -> `context` -> `get`) with `<= 1,000 B` session-start injection and 0-byte blind-review isolation.
+- **Vetted Tool Registry & Dual Plugin Marketplaces (`data/tools/`, `.agents/plugins/marketplace.json`)**: Maintains **36 vetted tool cards** across **26 slots** in **12 modules** (browsable on the [Slot Board](https://b40609.github.io/OmniKit/)), generating synchronized marketplaces for both **OpenAI Codex** and **Claude Code** from a single source of truth.
 
-最省事的做法是直接跟 Claude Code、Codex 或 Antigravity 說：
+## OpenAI Codex Integration & Quickstart
 
-```text
-幫我安裝 OmniKit：https://github.com/b40609/OmniKit
-```
+### Prerequisites
 
-> **給 agent：** 照[安裝說明](docs/install.md#直接安裝不用-fork不用-github-帳號)執行 `install.ps1`（若本機已有舊 OmniKit 目錄，先 `git fetch --tags --force` 並 `git checkout <最新 tag>` 再執行，勿沿用過期副本）。裝完可按需開啟本機控制台（`http://127.0.0.1:3780/`，含環境設定、健康診斷、記憶瀏覽三頁），或讀 `engine/skills/omnikit-setup/SKILL.md` 在對話內完成個人化設定。
+- **Windows 11** (PowerShell 5.1 or PowerShell 7) and [Git](https://git-scm.com/download/win)
+- At least one supported agent installed: **OpenAI Codex**, **Claude Code**, or **Antigravity**
+- Optional: [Node.js LTS](https://nodejs.org/) for the browser verification MCP (`chrome-devtools-mcp`)
+- **No GitHub account required.** `install.ps1` pins and SHA256-verifies `uv`, `gh`, and `gitleaks` into `%LOCALAPPDATA%\Programs\` (reusing existing binaries and leaving your `PATH` untouched). Python `>= 3.11` is managed automatically via PEP 723 script headers and `uv`.
 
-想自己來，在 PowerShell 跑（預設鎖定最新穩定發行 tag，不受開發分支變動影響；也可加上 `-Tag <版本>` 指定版本）：
+### 1. Install & Sync (Windows 11 PowerShell)
 
 ```powershell
-git clone https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
+git clone --branch v1.0.0 https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
 cd "$env:USERPROFILE\OmniKit"
-powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf   # 只列出會改哪裡，什麼都不寫
+
+# Dry-run preview: runs preflight checks and prints planned changes with zero writes
+powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
+
+# Apply installation (syncs Codex, Claude Code, and Antigravity; preserves existing configs)
 powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
 ```
 
-裝完預設只啟用精實核心（常駐規則壓在 ~5 KB 預算棘輪內、跨三家兩級確定性護欄、跨對話記憶預設層與高頻按需 skill），不常駐、不開機自啟。需要檢視狀態或調整模式時，隨時可打開**本機控制台**（`http://127.0.0.1:3780/`：環境設定、健康診斷、記憶瀏覽三頁），或在對話輸入 `/ok 設定` 建立個人 profile。
+### 2. Enable Hooks in Codex & Verify
 
-| 你在意的 | OmniKit 怎麼做 |
-|---|---|
-| 原本的設定會不會被蓋掉 | 規則只加一段受管區塊，第一次接上先備份；若你外部手動改過受管區塊，背景同步自動保留不覆寫 |
-| 裝了什麼、吃多少額度看得到嗎 | 常駐規則與自動觸發 skill 描述受 ~5 KB 位元組預算棘輪與 `doctor.py` 開局審計把關；`-WhatIf` 預覽零寫入副作用 |
-| AI 老是只跑假測試就說完工怎麼辦 | 內建防假完工護欄（`done_check` 預設記錄、可在控制台切換擋下 `.skip` 假綠燈與無實測宣稱）＋ `/ok 驗收` 真機瀏覽器驗收 |
-| 不想用了怎麼辦 | `engine\scripts\uninstall.ps1` 停止面板並只拿掉 OmniKit 加的東西，備份放回原位 |
+1. **Trust OmniKit hooks in Codex**: OmniKit registers 8 TOML-verified hooks in `~/.codex/config.toml` (`PreToolUse` on `^(?:Bash|apply_patch)$`, `SessionStart`, `PreCompact`, and `Stop`) using direct Python interpreter paths with automatic `uv run` fallback so trust hashes remain stable. Run `/hooks` in Codex CLI (or open **Settings -> Hooks** in Codex desktop) to trust them once.
+2. **Run diagnostics & read-only reconciliation**:
+   ```powershell
+   uv run engine/scripts/sync.py sync --check   # Read-only drift check (exits non-zero on drift)
+   uv run engine/scripts/doctor.py              # End-to-end health, startup token audit & hook check
+   uv run scripts/cockpit.py open               # Open on-demand local Cockpit at http://127.0.0.1:3780/
+   ```
+3. **Use the 4 day-to-day entry points** (use `$` in Codex, `/` in Claude Code & Antigravity):
+   - `$omnikit` (or `$ok`): unified command menu
+   - `$ambitious <topic>`: deep architectural breakdown (`audit` for repo health, `sweep` for cleanup)
+   - `$ok 驗收` (`omnikit-verify`): real-runtime & browser verification before claiming done
+   - `$ok 交接` (`omnikit-handoff`): clean cross-session handoff via `NOW.md`
 
-之後要更新到新發行版：`git fetch --tags --force; git checkout <版本>`，再跑 `install.ps1 -Tag <版本> -WhatIf` 預覽、`install.ps1 -Tag <版本>` 套用。fork 一份自己維護與每一處改動的完整清單，見[安裝說明](docs/install.md)。
+### Alternative: Codex Plugin Marketplace or Standalone Skills (Cross-Platform)
 
-## 裝好之後
+If you are on macOS/Linux or only want individual plugins/skills without full Windows sync:
 
-**只要記這 4 個**（Codex 把 `/` 換成 `$`）：
+```bash
+# Add OmniKit as a Codex plugin marketplace (.agents/plugins/marketplace.json)
+codex plugin marketplace add b40609/OmniKit
+codex plugin add frontend-design@omnikit-b40609
 
-| 你想做的 | 在對話輸入 |
-|---|---|
-| 不知道用哪個、看全部功能 | `/omnikit`（簡寫 `/ok`，兩個一樣） |
-| 卡關或大題目，想做到業界頂尖 | `/ambitious <題目>`（`/ambitious audit` 替專案體檢、`/ambitious sweep <目錄>` 瘦身） |
-| 做完了，先真機驗收再說完工 | `/ok 驗收` |
-| 對話太長要換新對話，或接手別人的進度 | `/ok 交接` |
+# Or install individual OmniKit skills directly (also indexed on Skills Directory)
+npx -y skills add b40609/OmniKit --skill omnikit-setup --agent codex
+npx -y skills add b40609/OmniKit --skill omnikit-mem --agent codex
+npx -y skills add b40609/OmniKit --skill ambitious --agent codex
+```
 
-其他都在背景自動跑，不用打指令：安全底線、擋讀 `.env` 與 `--no-verify` 的護欄、完工宣稱檢查、開新對話提醒、跨對話記憶，以及你說「驗收」「調研」「派子任務」等話時自動觸發的 6 個 skill。
+### Safe Config Handling & Clean Uninstall
 
-安裝完成會自動開啟本機控制面板（隨時可在對話打 `/ok 面板` 或執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 叫出來，預設按需啟動不常駐吃資源），並在對話裡提供 `/omnikit`（簡寫 `/ok`）總入口：
+- **Non-destructive**: Existing rules in `~/.codex/AGENTS.md`, `~/.claude/CLAUDE.md`, and `~/.gemini/{AGENTS,GEMINI}.md` stay outside OmniKit's managed block, with automatic `.pre-omnikit` backups on first connect. Manual edits inside managed blocks are preserved rather than overwritten.
+- **Clean removal**: Restore backups and remove only OmniKit-installed hooks, junctions, and tools recorded in `~/.omnikit/install-record.json`:
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\uninstall.ps1
+  ```
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/session-dark.svg">
-  <img alt="示意：輸入 /omnikit（簡寫 /ok）列出驗收、交接、破局、體檢、面板等常用功能；要 agent 讀 .env 或跳過驗證時，OmniKit 護欄直接擋下。" src=".github/assets/session-light.svg">
-</picture>
+## Cross-Agent Compatibility Matrix
 
-## 功能
+Every capability below is verified directly against `engine/scripts/sync.py`, `engine/scripts/codex_hooks.py`, `engine/scripts/harness_hooks.py`, and `engine/scripts/homes.py`.
 
-<table>
-<tr>
-<td width="50%" valign="top">
+| Capability | OpenAI Codex | Claude Code | Antigravity |
+|---|---|---|---|
+| **Managed Rules Sync** | Managed block in `~/.codex/AGENTS.md` (`<= 5,800 B` CI ratchet; `.pre-omnikit` backup) | Managed `@import` block in `~/.claude/CLAUDE.md` | Split `~/.gemini/AGENTS.md` (shared) + `GEMINI.md` (personal), each `<= 24,000 B` |
+| **Skills Sync** | Directory Junctions in `~/.codex/skills` | Directory Junctions in `~/.claude/skills` (+ 3rd-party mirror across profiles) | Native path references in `~/.gemini/config/skills.json` |
+| **0 B Manual Skill Gating** | `agents/openai.yaml` (`allow_implicit_invocation: false`) on all 7 manual skills | `disable-model-invocation: true` in `SKILL.md` frontmatter | `disable-model-invocation: true` in `SKILL.md` frontmatter |
+| **MCP Reconciliation** | `codex mcp` CLI + TOML-verified `default_tools_approval_mode` (consent-gated) | Local thin plugin `omnikit@omnikit-local` (`.mcp.json`) | Thin plugin `config/plugins/omnikit/mcp_config.json` (leaves top-level MCP untouched) |
+| **Two-Tier Deterministic Hooks** | 8 hooks in `~/.codex/config.toml` (`PreToolUse` `Bash\|apply_patch`, `SessionStart`, `PreCompact`, `Stop`; Tier 2 hard-denies pending `# omnikit:user-confirmed`) | Thin plugin hooks (`PreToolUse`, `PostToolUse` Ruff, `PreCompact`, `Stop`, `SubagentStop`; Tier 2 triggers native `ask`) + `permissions.deny` | Thin plugin `hooks.json` (`PreToolUse`, `PostToolUse`, `Stop`; camelCase protocol adapter; Tier 2 hard-denies pending confirmation) |
+| **Multi-Account / Instance Discovery** | `CODEX_HOME` + T3 Code instance discovery (`homes.py`) | `CLAUDE_CONFIG_DIR` + T3 Code instances (`homes.py`) | `~/.gemini` + all T3 Code instances (`homes.py`) |
+| **Plugin Marketplace** | `.agents/plugins/marketplace.json` (`codex plugin marketplace add b40609/OmniKit`) | `.claude-plugin/marketplace.json` (`/plugin marketplace add b40609/OmniKit`) | Local thin plugin per instance |
 
-### 按需三頁控制台與跨對話記憶
+## Security, Testing & Maintenance
 
-預設按需啟動、不常駐、不開機自啟：瀏覽器三頁集中管理「環境設定」（規則版本、完工回執模式）、「健康診斷」（一鍵對帳三家設定與記憶來回測試）與「記憶瀏覽」（看、搜、忘掉與標記取代決策／踩坑／收尾摘要，並顯示上一場實際開場注入）。
+OmniKit is built and maintained with deterministic CI gates rather than ad-hoc scripts:
 
-</td>
-<td width="50%" valign="top">
+- **Automated CI on Every Push & PR ([`.github/workflows/validate.yml`](.github/workflows/validate.yml))**:
+  - **`validate` job (Ubuntu)**: Schema & budget-ratchet validation (`engine/scripts/validate.py`), marketplace consistency (`engine/scripts/build.py --check`), AST test-tampering protection (`engine/scripts/wiring_audit.py --check-tests`), **73 offline `--selftest` scripts** (covering hooks, TOML/JSON patching, memory isolation, sync, dispatch, and eval pipelines), and **2,411 `pytest` tests** across `tests/`.
+  - **`windows` job (PowerShell 5.1 & PowerShell 7 matrix)**: Re-runs the full validation suite plus `preflight.ps1 -SelfTest`, `install.ps1 -SelfTest`, and `install.ps1 -WhatIf` inside long paths containing spaces and CJK characters under simulated `cp950`.
+  - **`secrets` job**: Runs pinned, SHA256-verified `gitleaks v8.30.1` against full Git history, checks privacy rules (`.github/gitleaks-tree.toml` + `engine/scripts/privacy_rules.py`), and executes real UTF-16 & commit-message secret-leak E2E regressions.
+- **Release & Feature Discipline**: Semantic releases (`v0.1.0` through `v1.0.0`), protected `main` branch with PR workflow, cross-model review with a 3-round circuit breaker (`data/rules/dispatch.md`), and a CI-enforced feature maturity manifest (`data/features.yaml`) that strictly isolates stable features from default-off experimental work.
+- **Local Verification Commands** (run before every commit/PR):
+  ```powershell
+  uv run engine/scripts/validate.py
+  uv run engine/scripts/build.py --check
+  uv run engine/scripts/wiring_audit.py --check-tests --base origin/main
+  uv run --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -p no:cacheprovider --basetemp "$env:TEMP\pytest-omnikit"
+  ```
 
-### 防假完工護欄與 `/ok 驗收`
+### Governance & Documentation
 
-根治「AI 寫一堆 Mock 單測全綠就宣稱完工，真人一打開就白屏報錯」：`done_check` 追蹤偷加 `.skip` 的假綠燈與無實測證據的完工宣稱（預設記錄模式，控制台可隨時切換擋下或關閉）；搭配 `/ok 驗收`（`omnikit-verify`）自動掃描斷頭引用、真開服務與桌機／手機寬度瀏覽器確認 0 錯誤。
+- **Security Policy**: [SECURITY.md](SECURITY.md) — threat model, deterministic guardrail architecture, Cockpit security boundary, and vulnerability reporting
+- **Contributing Guide**: [CONTRIBUTING.md](CONTRIBUTING.md) — PR workflow, mandatory verification gates, test-protection lock, and privacy rules
+- **Engineering Baseline**: [AGENTS.md](AGENTS.md) — single source of truth index for contributors and coding agents
+- **Detailed Guides (Traditional Chinese)**: [README.zh-TW.md](README.zh-TW.md) · [Install](docs/install.md) · [Usage](docs/usage.md) · [Dispatch](docs/dispatch.md) · [Architecture](docs/architecture.md) · [Maintainer](docs/maintainer.md) · [CLI Feature Comparison](docs/cli-features.md) · [New Machine Starter](docs/starter.md)
 
-</td>
-</tr>
-<tr>
-<td valign="top">
+## Credits & License
 
-### 零帳號本機 `NOW.md` 專案狀態板
-
-不用先去開 GitHub 私人 repo：安裝即自動在 `~/.omnikit/status` 建立本機 Git 狀態庫，以 6 KB 上限的精實 `NOW.md` 記錄每個專案的完工進度、現行結論、不滿意待改與下一步，搭配 `/ok 交接` 跨對話無縫接棒；日後想跨機同步再綁遠端即可。
-
-</td>
-<td valign="top">
-
-### 一份設定，三個 agent（直讀 T3 實例）
-
-規則、skills、MCP 與護欄寫一次，同步到 Claude Code、Codex 與 Antigravity（純單家或單一帳號環境零設定開箱即用；多帳號直讀 T3 Code 目前啟用的實例與快取額度，支援最多 3 輪異家審查與按需模型榜單修改建議）。
-
-</td>
-</tr>
-<tr>
-<td valign="top">
-
-### 安全底線與跨三家確定性護欄
-
-刪檔、`git push -f`、對外發送、付款之前先問你；金鑰不讀、不印、不寫死（需 API Key 的工具只讀環境變數，絕不明文落盤）。Claude Code、Codex 與 Antigravity 三家皆掛載兩級確定性護欄 hook：硬擋偷讀 `.env` 等機密檔與 `--no-verify`，並對 9 類破壞性指令要求使用者確認。
-
-</td>
-<td valign="top">
-
-### 36 張實測工具名冊與 ~5 KB 預算棘輪
-
-公開名冊只收實測定案的精選工具卡（目前 36 張，分在 26 個槽位；待評草稿與歷史評測產物移至私有實驗庫），附信任徽章與選用理由，線上可看[槽位看板](https://b40609.github.io/OmniKit/)。常駐規則壓在 ~5 KB 位元組預算棘輪內，超過即擋 CI，確保開場 Context 永遠精實。
-
-</td>
-</tr>
-</table>
-
-## 文件
-
-| 文件 | 內容 |
-|---|---|
-| [安裝說明](docs/install.md) | 直接安裝、fork 自己維護、只裝預設 plugin、安裝會改動哪些地方、標準安裝與開發模式（`-Dev`）、移除 |
-| [使用指南](docs/usage.md) | 真人只要記的 4 個入口、確認接上了、安裝前後差在哪、建立 profile、`/omnikit`（`/ok`）總入口、評估新工具、診斷 |
-| [子任務分派](docs/dispatch.md) | 每一級用什麼模型、設定自己的帳號、選配模型 Fable 5.2、委派紀錄 |
-| [運作方式](docs/architecture.md) | 設計原則、資料怎麼流、無帳本對帳、互動架構地圖、目錄結構 |
-| [維護名冊](docs/maintainer.md) | 槽位看板、新增一種業務、改名冊、更新門面圖、跟上原作者的更新 |
-| [三家內建功能對照](docs/cli-features.md) | Claude Code、Codex、Antigravity 內建指令一覽 |
-| [新電腦起步清單](docs/starter.md) | 新電腦該裝哪些東西 |
-
-## 常見問題
-
-<details>
-<summary><b>會不會蓋掉我原本的設定？</b></summary>
-
-不會直接蓋掉。`~/.claude/CLAUDE.md`、`~/.gemini/AGENTS.md` 與 `~/.gemini/GEMINI.md` 只加一段受管區塊，原本的內容留在區塊外；`~/.codex/AGENTS.md` 第一次接上時會先備份；MCP 與權限都是合併寫入，同名但不是 OmniKit 的 skill 也不碰。只有加上 `-Fresh` 才會移除 CLAUDE.md 的其他內容，而且也會先備份。完整清單見[安裝會改動哪些地方](docs/install.md#安裝會改動哪些地方)。
-
-</details>
-
-<details>
-<summary><b>我沒有 Fable 5.2，也沒有 Gemini，能用嗎？</b></summary>
-
-可以。分派政策只會派給你方案裡有的模型：只有 Claude 時，各級用 Opus（effort medium 到 xhigh）與 Sonnet，跨家審查自動跳過，不會同一個模型自己審自己。方案有 Fable 5.2 的，在 profile 的 `dispatch.md` 寫一行 `opt_in_classes: [claude-fable]` 才會啟用。見[子任務分派](docs/dispatch.md)。
-
-</details>
-
-<details>
-<summary><b>裝好了，要去哪裡調整設定或開關工具？</b></summary>
-
-隨時可在對話輸入 `/ok 面板`，或在任意資料夾執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 按需開啟本機控制台（`http://127.0.0.1:3780/`，檢視環境設定、健康診斷與跨對話記憶）；建立或調整個人 profile 可輸入 `/ok 設定`，啟停工具可執行 `uv run engine/scripts/kit.py toggle <工具代號> --tier resident|disabled`。改完後新開的 Agent 對話即生效。
-
-</details>
-
-<details>
-<summary><b>支援 macOS 或 Linux 嗎？</b></summary>
-
-OmniKit v1.0 目前專注支援 **Windows 11**（PowerShell 5.1 或 7）。[只裝預設的 plugin](docs/install.md#只想裝預設的-plugin) 不受作業系統限制。
-
-</details>
-
-更多問題見[安裝說明的疑難排解](docs/install.md#疑難排解)與[使用指南的常見問題](docs/usage.md#常見問題)。遇到問題請開 [Issue](https://github.com/b40609/OmniKit/issues)。
-
-## 致謝與授權
-
-OmniKit 建立在 [uv](https://github.com/astral-sh/uv)、[gitleaks](https://github.com/gitleaks/gitleaks)、[GitHub CLI](https://github.com/cli/cli) 與 [Floorplan](https://github.com/haydenschmitty/floorplan) 之上；門面圖的字體是 [Geist](https://github.com/vercel/geist-font) 與 [Noto Sans TC](https://github.com/notofonts/noto-cjk)（SIL OFL）。以 [MIT](LICENSE) 授權釋出。
+Built on [uv](https://github.com/astral-sh/uv), [gitleaks](https://github.com/gitleaks/gitleaks), [GitHub CLI](https://github.com/cli/cli), and [Floorplan](https://github.com/haydenschmitty/floorplan). Released under the [MIT License](LICENSE).
