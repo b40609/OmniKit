@@ -358,3 +358,50 @@ def test_readme_art_menu_preview_matches_real_menu():
     for num, text in shown:
         assert f"\n{num}. {text}\n" in menu, (num, text)
     assert '("/omnikit", "ink")' in src
+
+
+def test_omnikit_eval_separates_comparison_eval_and_roster_and_blocks_public_pending(tmp_path: Path):
+    """EXP B4 與 D1 回歸：日常比較零寫入、正式實測與名冊維護分流、解除 15 KB 貼邊、且不再導向公開倉 status: pending。"""
+    fm, raw = _skill("omnikit-eval")
+    desc = str(fm["description"])
+    assert "日常比較" in desc and "只貼 GitHub 連結" in desc
+
+    # 三路徑硬切：日常比較零寫入、正式實測不授權登記安裝、名冊維護明確要求才啟用
+    assert "日常比較（零寫入" in raw
+    assert "不安裝、不建卡、不改名冊" in raw
+    assert "不因此授權登記或安裝" in raw
+    assert "嚴禁把 `status: pending` 寫進公開倉 `data/tools/`" in raw
+    assert "OMNIKIT_LAB" in raw and "omnikit-lab" in raw
+
+    # 安全底線與錯誤恢復完整保留
+    assert "--scan" in raw
+    assert "靜態掃描召回率約 8%" in raw
+    assert "不碰金鑰" in raw
+    assert "## 錯誤恢復" in raw
+
+    # 解除 14,995/15,000 B 貼邊並完成一層分流
+    skill_path = SKILLS / "omnikit-eval" / "SKILL.md"
+    formal_ref = SKILLS / "omnikit-eval" / "references" / "formal-eval.md"
+    roster_ref = SKILLS / "omnikit-eval" / "references" / "roster-maintenance.md"
+    assert skill_path.stat().st_size < 8000
+    assert formal_ref.is_file() and formal_ref.stat().st_size > 2000
+    assert roster_ref.is_file() and roster_ref.stat().st_size > 1500
+    assert "references/formal-eval.md" in raw and "references/roster-maintenance.md" in raw
+    roster_text = roster_ref.read_text(encoding="utf-8")
+    assert "嚴禁在公開倉寫入 `status: pending`" in roster_text and "OMNIKIT_LAB" in roster_text
+    # R1 回歸：正式實測不得盲從 layer0.next 的「寫卡片」指示，且兩份手冊皆具備 verdict == fail 停止條件
+    formal_text = formal_ref.read_text(encoding="utf-8")
+    assert "再照 `next` 欄位走" not in formal_text
+    assert "略過任何建卡、更新名冊或寫卡片指示" in formal_text
+    assert "`verdict` 是 `fail`" in formal_text and "`verdict` 是 `fail`" in roster_text
+    assert "不得只靠結束碼" in roster_text
+
+    # EXP B4 確定性閘門複驗：公開名冊放 status: pending 必拒、定案 default 通過
+    fake_data = tmp_path / "data"
+    (fake_data / "tools").mkdir(parents=True)
+    card = fake_data / "tools" / "demo.yaml"
+    card.write_text("id: demo\nname: Demo\nstatus: default\n", encoding="utf-8")
+    assert validate.check_public_roster(fake_data) == []
+    card.write_text("id: demo\nname: Demo\nstatus: pending\n", encoding="utf-8")
+    errs = validate.check_public_roster(fake_data)
+    assert len(errs) == 1 and "pending" in errs[0]
