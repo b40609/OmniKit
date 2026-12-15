@@ -1,8 +1,8 @@
 """OmniKit 本機控制面板（Control Panel / Cockpit）私有 HTTP + PWA 伺服器。
 
-範圍（Q2，2026-12-09 收斂）：網頁只剩三頁——環境設定、健康診斷、記憶瀏覽（Q16：看、搜、忘、標成已取代）。
-跨專案戰情、對話暫緩與預覽畫廊已移到 T3 DeskCat（D-20261207-02）；這裡的後端模組與既有 API 保留給 DeskCat 與 CLI，
-網頁不再呈現入口。serve 預設按需啟動、不開背景巡檢（要開帶 --with-runtime-poller）。
+範圍（D-20261215-02 / D-20261215-04）：
+- `:3780` 預設首頁為開發地圖（`GET /api/devmap` 純唯讀投影），既有三頁——環境設定、健康診斷、記憶瀏覽（Q16：看、搜、忘、標成已取代）收進頂欄「更多」並保留 URL hash 直達。
+- 跨專案戰情、對話暫緩與預覽畫廊由 T3 DeskCat（`:8765`）使用既有後端模組與 API；serve 預設按需啟動、不開背景巡檢（要開帶 --with-runtime-poller）。
 
 安全邊界：
 - 預設只綁定 127.0.0.1:3780，在 Windows 強制啟用 SO_EXCLUSIVEADDRUSE 防雙進程搶同埠（P0-1），埠被佔用時支援自動順移 3780..3789。
@@ -45,7 +45,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import collector, memory_view, previews, probes, reconciler, threads_gov
+from . import collector, devmap, memory_view, previews, probes, reconciler, threads_gov
 
 SCRIPTS_DIR = collector.ROOT / "engine" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -350,6 +350,9 @@ class CockpitApp:
             else:
                 for k in keys:
                     self._cache.pop(k, None)
+                    if k in ("devmap", "overview"):
+                        for ck in [c for c in self._cache if c.startswith("devmap:")]:
+                            self._cache.pop(ck, None)
                 if "overview" in keys:
                     self._overview_persisted = False
                 if "overview" in keys or "previews" in keys:
@@ -676,6 +679,156 @@ class CockpitApp:
         self.invalidate("overview")
         self.get_overview(force_sync=False)
         return self.get_snapshot()
+
+    def get_devmap(
+        self,
+        *,
+        project_id: str | None = None,
+        read_only: bool = False,
+        refresh: bool = False,
+        scan_worktrees: bool = True,
+        include_breadth: bool = True,
+    ) -> dict[str, Any]:
+        """純唯讀輸出開發地圖投影（直接調用 devmap.py，絕不寫磁碟、嚴守盲審隔離與遠端唯讀）。"""
+        pid_clean = collector.validate_project_id(project_id) if project_id else None
+        if read_only:
+            refresh = False
+        ckey = f"devmap:{(pid_clean or '').casefold()}:wt={int(scan_worktrees)}:br={int(include_breadth)}"
+        now_m = time.monotonic()
+        if not refresh and self.cache_ttl > 0:
+            with self._lock:
+                cached = self._cache.get(ckey)
+                if cached and (now_m - cached[0]) < max(20.0, self.cache_ttl):
+                    return {**cached[1], "read_only": read_only}
+
+        snap: dict[str, Any] | None = None
+        snap_source = "live"
+        if not refresh:
+            disk_snap = collector.read_snapshot(self.state_dir)
+            if isinstance(disk_snap, dict) and isinstance(disk_snap.get("projects"), list) and disk_snap["projects"]:
+                snap = disk_snap
+                snap_source = "disk"
+        if snap is None:
+            # 純記憶體組裝快照，絕不寫入 snapshot.json，確保 GET /api/devmap 100% 零磁碟寫入
+            snap = collector.collect_overview(
+                self.state_dir,
+                sync=False,
+                default_repo_root=self.default_repo_root,
+                t3_runner=self.t3_runner,
+                home=self.home_dir,
+            )
+
+        data = devmap.build_devmap(
+            snap,
+            state_dir=self.state_dir,
+            env=self.mem_env(),
+            home=self.home_dir,
+            project_filter=pid_clean,
+            scan_worktrees=scan_worktrees,
+            include_breadth=include_breadth,
+        )
+        if pid_clean and not data["projects"]:
+            raise FileNotFoundError(f"找不到專案：{pid_clean}")
+
+        data["snapshot_source"] = snap_source
+        data["snapshot_generated_at"] = str(snap.get("generated_at") or "") or None
+        if self.cache_ttl > 0:
+            with self._lock:
+                self._cache[ckey] = (time.monotonic(), data)
+        return {**data, "read_only": read_only}
+
+    def apply_devmap_action(self, body: dict[str, Any]) -> dict[str, Any]:
+        """本機開發地圖極小寫入動作（擱置寫回 inbox considered；駁回 AI 草稿寫回 devmap-branches.jsonl）。"""
+        import inbox as inbox_mod  # type: ignore
+        import mem as mem_mod  # type: ignore
+        import mem_notes as mem_notes_mod  # type: ignore
+        import omnikit_mem as omnikit_mem_mod  # type: ignore
+
+        env = self.mem_env()
+        if mem_notes_mod.isolated(env):
+            raise memory_view.MemoryDenied("目前處於盲審／記憶隔離模式，禁止寫入開發地圖紀錄")
+
+        for field in ("project_id", "action", "text", "reason", "revisit_when", "branch_id"):
+            val = body.get(field)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"{field} 欄位必須是字串")
+
+        raw_pid = str(body.get("project_id") or "").strip()
+        action = str(body.get("action") or "").strip().lower()
+        if action not in ("defer", "reject"):
+            raise ValueError("action 僅支援 defer 或 reject")
+
+        pid = collector.validate_project_id(raw_pid)
+        # 確認為已知專案（已登記或存在狀態目錄），防任意建立目錄
+        cfg = collector.load_config(self.state_dir)
+        known = collector.discover_projects(self.state_dir, cfg, default_repo_root=self.default_repo_root)
+        matched_entry = next((e for e in known if str(e.get("id") or "").casefold() == pid.casefold()), None)
+        status_root = (self.state_dir / "status").resolve()
+        proj_status_dir = (self.state_dir / "status" / (str(matched_entry["id"]) if matched_entry else pid)).resolve()
+        if status_root not in proj_status_dir.parents:
+            raise ValueError("不合法的專案路徑")
+        if matched_entry is None and not proj_status_dir.is_dir():
+            raise FileNotFoundError(f"找不到專案：{pid}")
+
+        canon_pid = str(matched_entry["id"]) if matched_entry else pid
+        proj_path = str((matched_entry or {}).get("path") or "").strip()
+        if proj_path and omnikit_mem_mod.isolation_reason(proj_path, state_dir=self.state_dir, env=env, home=self.home_dir):
+            raise memory_view.MemoryDenied("該專案位於記憶隔離區，禁止寫入開發地圖紀錄")
+
+        text = str(body.get("text") or "").strip()
+        reason = str(body.get("reason") or "").strip()
+        revisit = str(body.get("revisit_when") or "").strip() or "待下次檢視"
+        branch_id = str(body.get("branch_id") or "").strip()
+
+        if action == "reject" and branch_id:
+            existing = devmap.load_ai_branches(self.state_dir, canon_pid, env=env)
+            target = next((b for b in existing if b["id"] == branch_id), None)
+            if target is None:
+                raise FileNotFoundError(f"找不到 AI 草稿分支：{branch_id}")
+            bfile = self.state_dir / "status" / canon_pid / "devmap-branches.jsonl"
+            if bfile.is_symlink() or status_root not in bfile.resolve().parents:
+                raise ValueError("不合法的分支草稿路徑")
+            record = {
+                "id": target["id"],
+                "title": target["title"],
+                "why": mem_mod.redact(reason or target.get("why") or "使用者已駁回", state_dir=self.state_dir, env=env)[:180],
+                "kind": target["kind"],
+                "depends_on": target.get("depends_on") or [],
+                "state": "rejected",
+                "created_at": datetime.now(UTC).isoformat(timespec="seconds").replace("+00:00", "Z"),
+            }
+            with self._mutate_lock:
+                bfile.parent.mkdir(parents=True, exist_ok=True)
+                with bfile.open("a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+            self.invalidate("devmap")
+            return {"ok": True, "action": "reject", "project_id": canon_pid, "branch_id": target["id"], "state": "rejected"}
+
+        if not text:
+            raise ValueError("缺少項目描述（text）")
+        if len(text) > 200:
+            text = text[:199].rstrip() + "…"
+        note_reason = reason or ("使用者於開發地圖標記不要" if action == "reject" else "於開發地圖暫時擱置")
+        if action == "reject" and not note_reason.startswith("已駁回"):
+            note_reason = f"已駁回：{note_reason}"
+        with self._mutate_lock:
+            res = inbox_mod.record_considered(
+                self.state_dir,
+                canon_pid,
+                [{"text": text, "reason": note_reason, "revisit_when": revisit}],
+                provider="cockpit",
+                session_id="devmap-ui",
+                env=env,
+            )
+        if not res.get("ok"):
+            raise ValueError(str(res.get("error") or "寫入擱置紀錄失敗"))
+        self.invalidate("devmap")
+        return {
+            "ok": True,
+            "action": action,
+            "project_id": canon_pid,
+            "added": int(res.get("added") or 0),
+        }
 
     def get_tools(self, *, force: bool = False) -> dict[str, Any]:
         now_m = time.monotonic()
@@ -1553,6 +1706,23 @@ def _make_handler(app: CockpitApp):
                     self._send_json(HTTPStatus.OK, app.get_snapshot())
                     return
 
+                if path == "/api/devmap":
+                    pid_q = (qs.get("project", [""])[0] or "").strip() or None
+                    wt_flag = qs.get("worktrees", ["1"])[0].strip().lower() not in ("0", "false", "no")
+                    br_flag = qs.get("breadth", ["1"])[0].strip().lower() not in ("0", "false", "no")
+                    refresh = (not is_remote) and (qs.get("refresh", ["0"])[0].strip().lower() in ("1", "true", "yes"))
+                    self._send_json(
+                        HTTPStatus.OK,
+                        app.get_devmap(
+                            project_id=pid_q,
+                            read_only=is_remote,
+                            refresh=refresh,
+                            scan_worktrees=wt_flag,
+                            include_breadth=br_flag,
+                        ),
+                    )
+                    return
+
                 if path == "/api/runtime":
                     self._send_json(HTTPStatus.OK, app.runtime_payload(read_only=is_remote))
                     return
@@ -1842,6 +2012,10 @@ def _make_handler(app: CockpitApp):
                 if path == "/api/previews/open-windows":
                     res = app.open_preview_windows(body, server_port=self.server.server_address[1])
                     self._send_json(HTTPStatus.OK, res)
+                    return
+
+                if path == "/api/devmap/action":
+                    self._send_json(HTTPStatus.OK, app.apply_devmap_action(body))
                     return
 
                 if path.startswith("/api/memory/"):

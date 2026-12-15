@@ -223,4 +223,4 @@ def test_w3a_static_assets_include_b2_contract_and_w4_guards() -> None:
 
     # 樣式不可出現 100vh（行動端底線禁用）
     assert "100vh" not in style_css
-    assert "omnikit-cockpit-v8" in sw_js
+    assert "omnikit-cockpit-v9" in sw_js

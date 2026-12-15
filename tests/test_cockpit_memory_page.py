@@ -212,7 +212,7 @@ def test_static_ui_converged_to_three_pages():
                  "thread-command-deck", "setInterval("):
         assert gone not in html + js, gone
     assert "X-OmniKit-Token" in js and "data-write-only" in js
-    assert 'CACHE_NAME = "omnikit-cockpit-v8"' in sw
+    assert 'CACHE_NAME = "omnikit-cockpit-v9"' in sw
 
 
 def test_serve_defaults_to_no_runtime_poller(monkeypatch: pytest.MonkeyPatch):
