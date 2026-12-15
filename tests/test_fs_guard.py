@@ -453,27 +453,61 @@ def _make_git_layout(repo: Path) -> Path:
     return repo
 
 
+def _make_dirc_index(entries: list[tuple[str, str]]) -> bytes:
+    """組裝標準 Git binary index v2（DIRC + 尾端 SHA-1 校驗和）。"""
+    import hashlib
+    import struct
+    buf = bytearray(b"DIRC" + struct.pack(">II", 2, len(entries)))
+    for name, oid_hex in entries:
+        nb = name.encode("utf-8")
+        head = struct.pack(">10I", 0, 0, 0, 0, 0, 0, 0o100644, 0, 0, 0)
+        entry = head + bytes.fromhex(oid_hex) + struct.pack(">H", min(len(nb), 0xFFF)) + nb + b"\x00"
+        pad = (8 - (len(entry) % 8)) % 8
+        buf.extend(entry + b"\x00" * pad)
+    buf.extend(hashlib.sha1(buf).digest())
+    return bytes(buf)
+
+
+def _write_loose_obj(git_dir: Path, obj_type: str, body: bytes) -> str:
+    """在指定 .git/objects 下寫入標準 zlib 壓縮 Git 物件並回傳 40-hex OID。"""
+    import hashlib
+    import zlib
+    raw = f"{obj_type} {len(body)}\x00".encode("ascii") + body
+    oid = hashlib.sha1(raw).hexdigest()
+    od = git_dir / "objects" / oid[:2]
+    od.mkdir(parents=True, exist_ok=True)
+    (od / oid[2:]).write_bytes(zlib.compress(raw))
+    return oid
+
+
 def test_t3_checkpoint_changes_are_distinguished_and_listed_without_failing(tmp_path):
     """合法 Git 倉庫內僅發生 T3 背景檢查點變動（refs/t3、t3-checkpoint-indexes 與伴隨純新增鬆散物件）應透明另列且 exit 0；--no-default-ignore 須關閉此放行。"""
     repo = _make_git_layout(tmp_path / "repo")
-    # 預先放一個既有暫存索引以驗證清理（deleted）也受識別
+    # 預先放一個合法既有暫存索引以驗證清理（deleted）也受識別
     old_idx = repo / ".git" / "t3-checkpoint-indexes" / "11111111-22222222"
     old_idx.parent.mkdir(parents=True)
-    old_idx.write_bytes(b"old-idx")
+    old_idx.write_bytes(_make_dirc_index([("engine/mod.py", "1" * 40)]))
 
     code = (
-        "import hashlib, pathlib, zlib\n"
+        "import hashlib, pathlib, struct, zlib\n"
         f"g = pathlib.Path(r'{repo}') / '.git'\n"
-        "p_ref = g / 'refs' / 't3' / 'orchestration-v2' / 'checkpoints' / 'abc' / '1'\n"
-        "p_ref.parent.mkdir(parents=True, exist_ok=True)\n"
-        "p_ref.write_text('a' * 40 + '\\n', encoding='utf-8')\n"
-        "(g / 't3-checkpoint-indexes' / '11111111-22222222').unlink()\n"
-        "(g / 't3-checkpoint-indexes' / '00c837b9-e2954ace').write_bytes(b'new-idx')\n"
+        "def dirc(items):\n"
+        "    buf = bytearray(b'DIRC' + struct.pack('>II', 2, len(items)))\n"
+        "    for nm, h in items:\n"
+        "        nb = nm.encode('utf-8')\n"
+        "        e = struct.pack('>10I', 0,0,0,0,0,0,0o100644,0,0,0) + bytes.fromhex(h) + struct.pack('>H', len(nb)) + nb + b'\\x00'\n"
+        "        buf.extend(e + b'\\x00' * ((8 - (len(e) % 8)) % 8))\n"
+        "    buf.extend(hashlib.sha1(buf).digest()); return bytes(buf)\n"
         "raw = b'blob 12\\x00new-tree-obj'\n"
         "oid = hashlib.sha1(raw).hexdigest()\n"
         "obj_dir = g / 'objects' / oid[:2]\n"
         "obj_dir.mkdir(parents=True, exist_ok=True)\n"
         "(obj_dir / oid[2:]).write_bytes(zlib.compress(raw))\n"
+        "p_ref = g / 'refs' / 't3' / 'orchestration-v2' / 'checkpoints' / 'abc' / '1'\n"
+        "p_ref.parent.mkdir(parents=True, exist_ok=True)\n"
+        "p_ref.write_text('a' * 40 + '\\n', encoding='utf-8')\n"
+        "(g / 't3-checkpoint-indexes' / '11111111-22222222').unlink()\n"
+        "(g / 't3-checkpoint-indexes' / '00c837b9-e2954ace').write_bytes(dirc([('engine/mod.py', oid)]))\n"
     )
     r = guard_run([repo], py(code), extra=["--report", tmp_path / "rep.json"])
     assert r.returncode == 0, r.stdout + r.stderr
@@ -698,6 +732,8 @@ def test_r1_hardening_empty_head_single_sided_error_forged_marker_tmp_delete_and
 
     oid = ("a" * 40 + "\n").encode("ascii")
     cp = mk_file(".git/refs/t3/orchestration-v2/checkpoints/abc/1", oid)
+    cp_key = next(iter(cp))
+    cp[cp_key]["git_meta"] = {"kind": "t3_ref", "valid": True, "oid": "a" * 40, "sha256": cp[cp_key]["sha256"]}
     obj = mk_file(".git/objects/ab/" + "c" * 38, b"not an object")
 
     # A. 空 HEAD 假目錄不得拿檢查點豁免
@@ -736,4 +772,94 @@ def test_r1_hardening_empty_head_single_sided_error_forged_marker_tmp_delete_and
     branch_log = mk_file(".git/refs/heads/release.log", oid)
     r_d = fg.compare(dict(snap, files=base), dict(snap, files=base | cp | obj | branch_log))
     assert fg.exit_code(r_d) == 3 and len(r_d["unallowed"]) == 2 and r_d["default_allowed"] == []
+
+
+def test_r2_hardening_index_reachability_invalid_delete_and_offline_snapshot_tamper(tmp_path):
+    """PR #104 R2 審查 3 項 P1 回歸：空索引／無關 ref 不可放行無關 blob、單字節 tmp_obj 不放行、刪無效標記不放行、離線缺檔與磁碟雜湊不符不放行、真實快照離線比對仍可過。"""
+    import hashlib
+    sys.path.insert(0, str(SCRIPT.parent))
+    import fs_guard as fg
+
+    repo = _make_git_layout(tmp_path / "real_repo")
+    base_blob = _write_loose_obj(repo / ".git", "blob", b"untracked-blob-payload")
+    snap_with_blob = fg.take_snapshot([repo])
+    files_with_blob = snap_with_blob["files"]
+    blob_key = str(repo / ".git" / "objects" / base_blob[:2] / base_blob[2:])
+    assert blob_key in files_with_blob
+    files_before_blob = {k: v for k, v in files_with_blob.items() if k != blob_key}
+
+    def mk_file(rel: str, data: bytes = b"x") -> dict:
+        return {
+            str(repo / rel): {
+                "root": 0, "rel": rel, "mtime_ns": 1, "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+            }
+        }
+
+    # 1a. 空索引 .git/t3-checkpoint-indexes/a 不得放行自己也不得放行無關 blob
+    r_empty_idx = fg.compare(
+        dict(snap_with_blob, files=files_before_blob),
+        dict(snap_with_blob, files=files_with_blob | mk_file(".git/t3-checkpoint-indexes/a", b"")),
+    )
+    assert fg.exit_code(r_empty_idx) == 3 and len(r_empty_idx["unallowed"]) == 2 and r_empty_idx["checkpoint_allowed"] == []
+
+    # 1b. 合法真實 checkpoint ref 指向無關舊 HEAD，不得放行不可達之無關 blob
+    head_oid = "0" * 40
+    cp_path = repo / ".git" / "refs" / "t3" / "orchestration-v2" / "checkpoints" / "abc" / "1"
+    cp_path.parent.mkdir(parents=True, exist_ok=True)
+    cp_path.write_text(head_oid + "\n", encoding="utf-8")
+    snap_with_cp = fg.take_snapshot([repo])
+    r_unrelated = fg.compare(dict(snap_with_blob, files=files_before_blob), snap_with_cp)
+    assert fg.exit_code(r_unrelated) == 3
+    assert any(c["rel"] == f".git/objects/{base_blob[:2]}/{base_blob[2:]}" for c in r_unrelated["unallowed"])
+
+    # 1c. 單字節 tmp_obj_x（即使配合真實合法 ref）必進 unallowed 並 exit 3
+    tmp_path_obj = repo / ".git" / "objects" / "ab" / "tmp_obj_x"
+    tmp_path_obj.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path_obj.write_bytes(b"x")
+    snap_with_tmp = fg.take_snapshot([repo])
+    r_tmp = fg.compare(snap_with_cp, snap_with_tmp)
+    assert fg.exit_code(r_tmp) == 3 and [c["rel"] for c in r_tmp["unallowed"]] == [".git/objects/ab/tmp_obj_x"]
+    tmp_path_obj.unlink()
+    cp_path.unlink()
+
+    # 2. 刪除 1-byte 非法檢查點檔必 exit 3；刪除真實有效檢查點檔才放行
+    bad_ref_disk = repo / ".git" / "refs" / "t3" / "checkpoints" / "notes.txt"
+    bad_ref_disk.parent.mkdir(parents=True, exist_ok=True)
+    bad_ref_disk.write_bytes(b"x")
+    snap_bad_before = fg.take_snapshot([repo])
+    bad_ref_disk.unlink()
+    snap_bad_after = fg.take_snapshot([repo])
+    r_bad_del = fg.compare(snap_bad_before, snap_bad_after)
+    assert fg.exit_code(r_bad_del) == 3 and [c["rel"] for c in r_bad_del["unallowed"]] == [".git/refs/t3/checkpoints/notes.txt"]
+
+    # 3a. 離線快照缺檔且無 git_meta：不給豁免，必 exit 3
+    ref_fake = mk_file(".git/refs/t3/checkpoints/1", b"!" * 40)
+    obj_fake = mk_file(".git/objects/ab/" + "c" * 38, b"not an object")
+    r_off = fg.compare(snap_bad_after, dict(snap_bad_after, files=snap_bad_after["files"] | ref_fake | obj_fake))
+    assert fg.exit_code(r_off) == 3 and len(r_off["unallowed"]) == 2 and r_off["checkpoint_allowed"] == []
+
+    # 3b. 後快照記錄損毀物件（SHA-256 與磁碟上同名正常物件不符）：拒絕採信磁碟，必 exit 3
+    corrupt_rec = mk_file(files_with_blob[blob_key]["rel"], b"!" * files_with_blob[blob_key]["size"])
+    assert corrupt_rec[blob_key]["sha256"] != files_with_blob[blob_key]["sha256"]
+    r_diff_disk = fg.compare(
+        dict(snap_with_blob, files=files_before_blob),
+        dict(snap_with_blob, files=files_before_blob | corrupt_rec),
+    )
+    assert fg.exit_code(r_diff_disk) == 3 and len(r_diff_disk["unallowed"]) == 1
+
+    # 3c. 正例：真實 take_snapshot 產出的兩份快照，就算原倉庫事後整個刪除，離線 compare() 仍可憑綁定 sha256 的 git_meta 驗過合法 checkpoint
+    repo2 = _make_git_layout(tmp_path / "offline_ok_repo")
+    snap_b = fg.take_snapshot([repo2])
+    b_oid = _write_loose_obj(repo2 / ".git", "blob", b"ok-payload")
+    t_oid = _write_loose_obj(repo2 / ".git", "tree", b"100644 a.txt\x00" + bytes.fromhex(b_oid))
+    c_oid = _write_loose_obj(repo2 / ".git", "commit", f"tree {t_oid}\n\ncp\n".encode("ascii"))
+    r_p = repo2 / ".git" / "refs" / "t3" / "checkpoints" / "1"
+    r_p.parent.mkdir(parents=True, exist_ok=True)
+    r_p.write_text(c_oid + "\n", encoding="utf-8")
+    snap_a = fg.take_snapshot([repo2], prev=snap_b)
+    shutil.rmtree(repo2)
+    r_off_ok = fg.compare(snap_b, snap_a)
+    assert fg.exit_code(r_off_ok) == 0 and len(r_off_ok["checkpoint_allowed"]) == 4 and r_off_ok["unallowed"] == []
+
 

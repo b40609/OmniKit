@@ -58,6 +58,7 @@ import posixpath
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -76,10 +77,13 @@ _GIT_LOOSE_OBJ_RE = re.compile(r"^objects/[0-9a-f]{2}/[0-9a-f]{38}$")
 _GIT_TMP_OBJ_RE = re.compile(r"^objects/[0-9a-f]{2}/tmp_obj_[A-Za-z0-9_.-]+$")
 _GIT_HEAD_RE = re.compile(r"^(?:ref:\s+refs/\S+|[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?)$")
 _GIT_OID_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?\r?\n?$")
+_GIT_HEX_RE = re.compile(r"^[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?$")
 _T3_REF_RE = re.compile(r"^refs/t3/(?:[A-Za-z0-9._-]+/)*checkpoints/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
-_T3_IDX_RE = re.compile(r"^t3-checkpoint-indexes/[0-9A-Fa-f-]+$")
-_GIT_OBJ_HDR_RE = re.compile(rb"^(?:blob|tree|commit|tag) (\d+)\x00")
+_T3_IDX_FILE_RE = re.compile(r"^t3-checkpoint-indexes/[0-9a-fA-F]{8,}(?:-[0-9a-fA-F]{4,})+(?:/index\.[0-9a-fA-F]{40,64})?$")
+_T3_IDX_META_RE = re.compile(r"^t3-checkpoint-indexes/[0-9a-fA-F]{8,}(?:-[0-9a-fA-F]{4,})+/meta\.json$")
+_GIT_OBJ_HDR_RE = re.compile(rb"^(blob|tree|commit|tag) (\d+)\x00")
 _MAX_GIT_OBJ_CHECK_BYTES = 64 * 1024 * 1024
+_MAX_GIT_INDEX_CHECK_BYTES = 64 * 1024 * 1024
 WILDCARDS = "*?["
 EXIT_CHANGED = 3
 EXIT_USAGE = 2
@@ -168,131 +172,312 @@ def _split_git_dir(path_abs):
     return git_dir_abs, os.path.normcase(git_dir_abs), inner
 
 
-def _is_valid_git_dir(git_dir_abs, after_by_key, cache):
-    """僅認具備有效 HEAD 內容與基本 Git 倉庫結構（objects/refs 或 config）之合法 Git 目錄，防空 HEAD 或假目錄繞過。"""
+def _git_meta_kind(inner_chk):
+    """回傳 .git 內部路徑對應的核驗類別，非背景檢查點相關路徑回 None。"""
+    if inner_chk in ("head", "HEAD"):
+        return "git_head"
+    if _T3_REF_RE.match(inner_chk):
+        return "t3_ref"
+    if _T3_IDX_FILE_RE.match(inner_chk):
+        return "t3_idx"
+    if _T3_IDX_META_RE.match(inner_chk):
+        return "t3_idx_meta"
+    if _GIT_LOOSE_OBJ_RE.match(inner_chk):
+        return "git_obj"
+    if _GIT_TMP_OBJ_RE.match(inner_chk):
+        return "git_tmp_obj"
+    return None
+
+
+def _parse_git_head_bytes(raw, sha256):
+    if len(raw) > 256:
+        return {"kind": "git_head", "valid": False, "sha256": sha256}
+    try:
+        head_txt = raw.decode("ascii", errors="strict").strip()
+    except UnicodeDecodeError:
+        return {"kind": "git_head", "valid": False, "sha256": sha256}
+    return {"kind": "git_head", "valid": bool(_GIT_HEAD_RE.match(head_txt)), "sha256": sha256}
+
+
+def _parse_t3_ref_bytes(raw, sha256):
+    if not (40 <= len(raw) <= 66):
+        return {"kind": "t3_ref", "valid": False, "sha256": sha256}
+    try:
+        txt = raw.decode("ascii", errors="strict")
+    except UnicodeDecodeError:
+        return {"kind": "t3_ref", "valid": False, "sha256": sha256}
+    if not _GIT_OID_RE.match(txt):
+        return {"kind": "t3_ref", "valid": False, "sha256": sha256}
+    return {"kind": "t3_ref", "valid": True, "oid": txt.strip().lower(), "sha256": sha256}
+
+
+def _parse_git_index_bytes(raw, sha256):
+    """解析標準 Git binary index（DIRC v2/v3/v4）並驗證尾端 SHA-1 校驗和，抽出全部 entry blob OID。"""
+    invalid = {"kind": "t3_idx", "valid": False, "sha256": sha256}
+    if not (32 <= len(raw) <= _MAX_GIT_INDEX_CHECK_BYTES) or raw[:4] != b"DIRC":
+        return invalid
+    if hashlib.sha1(raw[:-20]).digest() != raw[-20:]:
+        return invalid
+    version, nentries = struct.unpack(">II", raw[4:12])
+    if version not in (2, 3, 4):
+        return invalid
+    limit = len(raw) - 20
+    pos = 12
+    oids = set()
+    for _ in range(nentries):
+        if pos + 62 > limit:
+            return invalid
+        oid_hex = raw[pos + 40 : pos + 60].hex()
+        flags = struct.unpack(">H", raw[pos + 60 : pos + 62])[0]
+        name_start = pos + 64 if (version >= 3 and (flags & 0x4000)) else pos + 62
+        if name_start > limit:
+            return invalid
+        if version == 4:
+            # v4 entry prefix-compression varint
+            p = name_start
+            while p < limit and (raw[p] & 0x80):
+                p += 1
+            if p >= limit:
+                return invalid
+            nul = raw.find(b"\x00", p + 1, limit)
+            if nul < 0:
+                return invalid
+            pos = nul + 1
+        else:
+            nul = raw.find(b"\x00", name_start, limit)
+            if nul < 0:
+                return invalid
+            pos = pos + (((nul - pos) // 8) + 1) * 8
+            if pos > limit:
+                return invalid
+        oids.add(oid_hex)
+    return {"kind": "t3_idx", "valid": True, "oids": sorted(oids), "sha256": sha256}
+
+
+def _parse_t3_idx_meta_bytes(raw, sha256):
+    """解析 T3 checkpoint index 的 meta.json，驗證 JSON 結構與合法 tree OID。"""
+    invalid = {"kind": "t3_idx_meta", "valid": False, "sha256": sha256}
+    if not (2 <= len(raw) <= 65536):
+        return invalid
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return invalid
+    if not isinstance(doc, dict):
+        return invalid
+    tree_oid = doc.get("tree")
+    if not isinstance(tree_oid, str) or not _GIT_HEX_RE.match(tree_oid):
+        return invalid
+    for k in ("scope", "cwd", "fingerprint"):
+        if k in doc and not isinstance(doc[k], str):
+            return invalid
+    return {"kind": "t3_idx_meta", "valid": True, "oids": [tree_oid.lower()], "sha256": sha256}
+
+
+def _parse_git_object_bytes(raw_compressed, sha256, kind, expected_oid=None):
+    """驗證 zlib 壓縮之標準 Git 物件（blob/tree/commit/tag）、SHA-1 與內部可達子引用。"""
+    invalid = {"kind": kind, "valid": False, "sha256": sha256}
+    if not (0 < len(raw_compressed) <= _MAX_GIT_OBJ_CHECK_BYTES):
+        return invalid
+    try:
+        raw = zlib.decompress(raw_compressed)
+    except zlib.error:
+        return invalid
+    m = _GIT_OBJ_HDR_RE.match(raw)
+    if not m:
+        return invalid
+    obj_type = m.group(1).decode("ascii")
+    body = raw[m.end() :]
+    if int(m.group(2)) != len(body):
+        return invalid
+    actual_oid = hashlib.sha1(raw).hexdigest().lower()
+    if expected_oid is not None and actual_oid != expected_oid.lower():
+        return invalid
+    refs = set()
+    if obj_type == "commit":
+        hdr = body.split(b"\n\n", 1)[0]
+        has_tree = False
+        for line in hdr.splitlines():
+            if line.startswith(b"tree "):
+                val = line[5:].decode("ascii", errors="ignore").strip()
+                if not _GIT_HEX_RE.match(val):
+                    return invalid
+                has_tree = True
+                refs.add(val.lower())
+            elif line.startswith(b"parent "):
+                val = line[7:].decode("ascii", errors="ignore").strip()
+                if not _GIT_HEX_RE.match(val):
+                    return invalid
+                refs.add(val.lower())
+        if not has_tree:
+            return invalid
+    elif obj_type == "tag":
+        hdr = body.split(b"\n\n", 1)[0]
+        has_obj = False
+        for line in hdr.splitlines():
+            if line.startswith(b"object "):
+                val = line[7:].decode("ascii", errors="ignore").strip()
+                if not _GIT_HEX_RE.match(val):
+                    return invalid
+                has_obj = True
+                refs.add(val.lower())
+        if not has_obj:
+            return invalid
+    elif obj_type == "tree":
+        pos = 0
+        blen = len(body)
+        while pos < blen:
+            sp = body.find(b" ", pos)
+            nul = body.find(b"\x00", sp + 1) if sp > pos else -1
+            if sp <= pos or nul <= sp + 1 or nul + 21 > blen:
+                return invalid
+            mode_b = body[pos:sp]
+            name_b = body[sp + 1 : nul]
+            if not mode_b or any(b < 48 or b > 55 for b in mode_b) or b"/" in name_b:
+                return invalid
+            refs.add(body[nul + 1 : nul + 21].hex())
+            pos = nul + 21
+    return {
+        "kind": kind,
+        "valid": True,
+        "oid": actual_oid,
+        "obj_type": obj_type,
+        "refs": sorted(refs),
+        "sha256": sha256,
+    }
+
+
+def _inspect_git_file(path_abs, inner_chk, expected_sha256):
+    """在磁碟檔案 SHA-256 與快照完全一致的前提下解析 .git 核驗資訊；不一致或讀不到回 None。"""
+    kind = _git_meta_kind(inner_chk)
+    if kind is None or not isinstance(expected_sha256, str) or len(expected_sha256) != 64:
+        return None
+    max_bytes = {
+        "git_head": 256,
+        "t3_ref": 128,
+        "t3_idx_meta": 65536,
+        "t3_idx": _MAX_GIT_INDEX_CHECK_BYTES,
+        "git_obj": _MAX_GIT_OBJ_CHECK_BYTES,
+        "git_tmp_obj": _MAX_GIT_OBJ_CHECK_BYTES,
+    }[kind]
+    try:
+        st = os.stat(path_abs, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            return None
+        with open(path_abs, "rb") as f:
+            raw = f.read(max_bytes + 1)
+    except OSError:
+        return None
+    if len(raw) > max_bytes or hashlib.sha256(raw).hexdigest() != expected_sha256:
+        return None
+    if kind == "git_head":
+        return _parse_git_head_bytes(raw, expected_sha256)
+    if kind == "t3_ref":
+        return _parse_t3_ref_bytes(raw, expected_sha256)
+    if kind == "t3_idx":
+        return _parse_git_index_bytes(raw, expected_sha256)
+    if kind == "t3_idx_meta":
+        return _parse_t3_idx_meta_bytes(raw, expected_sha256)
+    if kind == "git_obj":
+        parts = inner_chk.split("/")
+        return _parse_git_object_bytes(raw, expected_sha256, kind, expected_oid=parts[1] + parts[2])
+    return _parse_git_object_bytes(raw, expected_sha256, kind, expected_oid=None)
+
+
+def _resolve_git_meta(path_abs, inner_chk, rec, expected_kind, allow_disk_fallback=True):
+    """優先採信快照內與 sha256 綁定之 git_meta；僅在磁碟現檔 SHA-256 吻合快照時才允許即時補驗，無從核驗一律回 None。"""
+    if not isinstance(rec, dict) or rec.get("error") or "link" in rec:
+        return None
+    sha = rec.get("sha256")
+    if not isinstance(sha, str) or len(sha) != 64:
+        return None
+    gm = rec.get("git_meta")
+    if isinstance(gm, dict) and gm.get("kind") == expected_kind and gm.get("sha256") == sha:
+        return gm
+    if allow_disk_fallback and os.path.isfile(path_abs) and not os.path.islink(path_abs):
+        return _inspect_git_file(path_abs, inner_chk, sha)
+    return None
+
+
+def _is_valid_git_dir(git_dir_abs, before_by_key, after_by_key, cache):
+    """僅認具備有效 HEAD 內容（綁定快照 SHA-256 或磁碟實測）與基本 Git 倉庫結構（objects/refs 或 config）之合法 Git 目錄。"""
     gkey = os.path.normcase(git_dir_abs)
     if gkey in cache:
         return cache[gkey]
     head_abs = os.path.join(git_dir_abs, "HEAD")
     head_key = os.path.normcase(head_abs)
-    valid = False
-    if os.path.isfile(head_abs) and not os.path.islink(head_abs):
+    head_rec = after_by_key.get(head_key)
+    if head_rec is None:
+        head_rec = before_by_key.get(head_key)
+    head_ok = False
+    if head_rec is not None:
+        gm = _resolve_git_meta(head_abs, "head", head_rec, "git_head", allow_disk_fallback=True)
+        head_ok = bool(gm and gm.get("valid") is True)
+    elif os.path.isfile(head_abs) and not os.path.islink(head_abs):
         try:
             with open(head_abs, "rb") as f:
                 raw_head = f.read(256)
-            head_txt = raw_head.decode("ascii", errors="strict").strip()
+            head_ok = bool(_GIT_HEAD_RE.match(raw_head.decode("ascii", errors="strict").strip()))
         except (OSError, UnicodeDecodeError):
-            head_txt = ""
-        has_struct = (
-            (os.path.isdir(os.path.join(git_dir_abs, "objects")) and os.path.isdir(os.path.join(git_dir_abs, "refs")))
-            or os.path.isfile(os.path.join(git_dir_abs, "config"))
-        )
-        valid = bool(_GIT_HEAD_RE.match(head_txt) and has_struct)
-    else:
-        head_rec = after_by_key.get(head_key)
-        if (
-            isinstance(head_rec, dict)
-            and not head_rec.get("error")
-            and "link" not in head_rec
-            and isinstance(head_rec.get("size"), int)
-            and head_rec["size"] >= 10
-        ):
-            prefix = gkey.rstrip(os.sep) + os.sep
-            cfg_key = os.path.normcase(os.path.join(git_dir_abs, "config"))
-            obj_prefix = os.path.normcase(os.path.join(git_dir_abs, "objects")) + os.sep
-            heads_prefix = os.path.normcase(os.path.join(git_dir_abs, "refs", "heads")) + os.sep
-            has_snap_struct = any(
+            head_ok = False
+    has_struct = (
+        (os.path.isdir(os.path.join(git_dir_abs, "objects")) and os.path.isdir(os.path.join(git_dir_abs, "refs")))
+        or os.path.isfile(os.path.join(git_dir_abs, "config"))
+    )
+    if not has_struct:
+        prefix = gkey.rstrip(os.sep) + os.sep
+        cfg_key = os.path.normcase(os.path.join(git_dir_abs, "config"))
+        obj_prefix = os.path.normcase(os.path.join(git_dir_abs, "objects")) + os.sep
+        heads_prefix = os.path.normcase(os.path.join(git_dir_abs, "refs", "heads")) + os.sep
+        for snap_map in (after_by_key, before_by_key):
+            if any(
                 k == cfg_key or k.startswith((obj_prefix, heads_prefix))
-                for k, rec in after_by_key.items()
+                for k, rec in snap_map.items()
                 if k.startswith(prefix) and isinstance(rec, dict) and not rec.get("error")
-            )
-            valid = has_snap_struct
+            ):
+                has_struct = True
+                break
+    valid = bool(head_ok and has_struct)
     cache[gkey] = valid
     return valid
 
 
-def _is_valid_t3_ref_file(path_abs, rec):
-    """驗證 refs/t3/.../checkpoints/... 標記檔：非 symlink、無 error、大小符合 OID 範圍，且磁碟可讀時為有效 hex OID。"""
-    if not isinstance(rec, dict) or rec.get("error") or "link" in rec:
-        return False
-    size = rec.get("size")
-    if not isinstance(size, int) or not (40 <= size <= 66):
-        return False
-    if os.path.isfile(path_abs) and not os.path.islink(path_abs):
-        try:
-            with open(path_abs, "rb") as f:
-                raw = f.read(128)
-            return bool(_GIT_OID_RE.match(raw.decode("ascii", errors="strict")))
-        except (OSError, UnicodeDecodeError):
-            return False
-    return True
-
-
-def _is_valid_loose_git_object(path_abs, inner_chk, rec):
-    """驗證新增的鬆散 Git 物件：非 symlink、無 error、大小 > 0，且磁碟可讀時驗證 zlib 解壓、物件標頭與 SHA-1 吻合路徑。"""
-    if not isinstance(rec, dict) or rec.get("error") or "link" in rec:
-        return False
-    size = rec.get("size")
-    if not isinstance(size, int) or size <= 0:
-        return False
-    if os.path.isfile(path_abs) and not os.path.islink(path_abs):
-        if size > _MAX_GIT_OBJ_CHECK_BYTES:
-            return False
-        try:
-            with open(path_abs, "rb") as f:
-                raw = zlib.decompress(f.read())
-        except (OSError, zlib.error):
-            return False
-        m = _GIT_OBJ_HDR_RE.match(raw)
-        if not m:
-            return False
-        if int(m.group(1)) != len(raw) - m.end():
-            return False
-        parts = inner_chk.split("/")
-        expected_oid = (parts[1] + parts[2]).lower()
-        return hashlib.sha1(raw).hexdigest().lower() == expected_oid
-    return True
-
-
-def _classify_git_checkpoint(item, path_abs, path_key, after_by_key, valid_cache):
-    """判別單筆變動與 T3 背景檢查點的關係：
-    - ('t3_marker', gkey)：合法 .git 下新增／更新的合法格式 checkpoint ref 或索引檔（可佐證同倉庫伴隨物件）
-    - ('t3_marker_del', gkey)：合法 .git 下清理既有 checkpoint ref 或索引檔（本身放行但不佐證新增物件）
-    - ('t3_obj_cand', gkey)：純新增之標準鬆散物件或暫存物件檔（需同倉庫有 t3_marker 且無 git_protected 才放行）
-    - ('git_protected', gkey)：合法 .git 內受保護之重要 Git 狀態／既有物件改刪／非法標記檔
-    - ('other', None)：非合法 .git 內之工作檔或無法確認項目
+def _classify_git_checkpoint(item, path_abs, path_key, before_by_key, after_by_key, valid_cache):
+    """判別單筆變動與 T3 背景檢查點的關係，回傳 (role, gkey, git_meta)：
+    - ('t3_marker', gkey, gm)：合法 .git 下新增／更新且內容驗過之 checkpoint ref / DIRC index / meta.json（提供可達 OID 種子）
+    - ('t3_marker_del', gkey, gm)：合法 .git 下清理前快照已驗有效之 checkpoint ref / index / meta.json（不佐證新增物件）
+    - ('t3_obj_cand', gkey, gm)：純新增且內容驗過之標準鬆散物件或完整暫存物件（須能由同倉庫 t3_marker 可達且無 git_protected 才放行）
+    - ('git_protected', gkey, None)：合法 .git 內受保護之重要 Git 狀態／無效標記或假索引／既有物件改刪／離線無從核驗項目
+    - ('other', None, None)：非合法 .git 內之工作檔或無法確認項目
     """
     if item["kind"] == "unverified":
-        return "other", None
+        return "other", None, None
     split = _split_git_dir(path_abs)
     if split is None:
-        return "other", None
+        return "other", None, None
     git_dir_abs, gkey, inner = split
-    if not _is_valid_git_dir(git_dir_abs, after_by_key, valid_cache):
-        return "other", None
+    if not _is_valid_git_dir(git_dir_abs, before_by_key, after_by_key, valid_cache):
+        return "other", None, None
     inner_chk = inner.lower() if os.name == "nt" else inner
-    rec = after_by_key.get(path_key)
-    if _T3_REF_RE.match(inner_chk):
+    kind = _git_meta_kind(inner_chk)
+    if kind in ("t3_ref", "t3_idx", "t3_idx_meta"):
         if item["kind"] == "deleted":
-            return "t3_marker_del", gkey
-        if item["kind"] in ("added", "modified") and _is_valid_t3_ref_file(path_abs, rec):
-            return "t3_marker", gkey
-        return "git_protected", gkey
-    if _T3_IDX_RE.match(inner_chk):
-        if item["kind"] == "deleted":
-            return "t3_marker_del", gkey
-        if item["kind"] in ("added", "modified") and isinstance(rec, dict) and not rec.get("error") and "link" not in rec:
-            return "t3_marker", gkey
-        return "git_protected", gkey
-    if item["kind"] == "added" and _GIT_LOOSE_OBJ_RE.match(inner_chk):
-        if _is_valid_loose_git_object(path_abs, inner_chk, rec):
-            return "t3_obj_cand", gkey
-        return "git_protected", gkey
-    if item["kind"] == "added" and _GIT_TMP_OBJ_RE.match(inner_chk):
-        if isinstance(rec, dict) and not rec.get("error") and "link" not in rec and isinstance(rec.get("size"), int) and rec["size"] > 0:
-            return "t3_obj_cand", gkey
-        return "git_protected", gkey
-    return "git_protected", gkey
+            gm = _resolve_git_meta(path_abs, inner_chk, before_by_key.get(path_key), kind, allow_disk_fallback=False)
+            if gm and gm.get("valid") is True:
+                return "t3_marker_del", gkey, gm
+            return "git_protected", gkey, None
+        if item["kind"] in ("added", "modified"):
+            gm = _resolve_git_meta(path_abs, inner_chk, after_by_key.get(path_key), kind, allow_disk_fallback=True)
+            if gm and gm.get("valid") is True:
+                return "t3_marker", gkey, gm
+            return "git_protected", gkey, None
+        return "git_protected", gkey, None
+    if item["kind"] == "added" and kind in ("git_obj", "git_tmp_obj"):
+        gm = _resolve_git_meta(path_abs, inner_chk, after_by_key.get(path_key), kind, allow_disk_fallback=True)
+        if gm and gm.get("valid") is True:
+            return "t3_obj_cand", gkey, gm
+        return "git_protected", gkey, None
+    return "git_protected", gkey, None
 
 
 # ---- 快照 ----
@@ -354,7 +539,30 @@ def _iter_entries(root, ignores, defaults=True):
             yield rel, e.path, e
 
 
-def _record(path, entry, prev, full_hash, counter, append_check=False):
+def _attach_git_meta(rec, path, prev=None):
+    """對 .git 內檢查點相關檔案附加與 sha256 綁定之核驗資訊，供刪除核對與離線快照比對使用。"""
+    sha = rec.get("sha256")
+    if not sha or rec.get("error") or "link" in rec:
+        return
+    split = _split_git_dir(path)
+    if split is None:
+        return
+    _, _, inner = split
+    inner_chk = inner.lower() if os.name == "nt" else inner
+    kind = _git_meta_kind(inner_chk)
+    if kind is None:
+        return
+    if prev and isinstance(prev.get("git_meta"), dict):
+        pgm = prev["git_meta"]
+        if pgm.get("kind") == kind and pgm.get("sha256") == sha:
+            rec["git_meta"] = pgm
+            return
+    gm = _inspect_git_file(path, inner_chk, sha)
+    if gm is not None:
+        rec["git_meta"] = gm
+
+
+def _record(path, entry, prev, full_hash, counter, append_check=False, git_check=False):
     """一個檔的紀錄：大小、修改時間、SHA-256；連結記指向哪裡；讀不到記原因。
     append_check（*.log）：檔變大時另外記之前那段的雜湊（prefix_sha256），比對時看是不是只在後面附加。"""
     try:
@@ -374,6 +582,8 @@ def _record(path, entry, prev, full_hash, counter, append_check=False):
             and prev.get("mtime_ns") == rec["mtime_ns"]):
         rec["sha256"] = prev["sha256"]
         counter["reused"] += 1
+        if git_check:
+            _attach_git_meta(rec, path, prev=prev)
         return rec
     prefix_len = None
     if (append_check and prev and prev.get("sha256") and isinstance(prev.get("size"), int)
@@ -389,6 +599,8 @@ def _record(path, entry, prev, full_hash, counter, append_check=False):
         counter["hashed"] += 1
     except OSError as e:
         rec["error"] = f"讀不到內容：{e}"
+    if git_check:
+        _attach_git_meta(rec, path, prev=None)
     return rec
 
 
@@ -412,7 +624,7 @@ def take_snapshot(roots, ignores=(), prev=None, full_hash=False, exclude=(), def
                 files[path] = {"root": idx, "rel": rel, "error": f"讀不到資料夾：{entry}"}
                 continue
             rec = _record(path, entry, prev_files.get(key), full_hash, counter,
-                          append_check=defaults and _append_only(rel))
+                          append_check=defaults and _append_only(rel), git_check=defaults)
             files[path] = {"root": idx, "rel": rel, **rec}
     return {
         "spec": SPEC,
@@ -538,17 +750,45 @@ def compare(before, after, allow=(), defaults=None):
             raw_unallowed.append((item, path_abs, path_k))
 
     if defaults and raw_unallowed:
+        before_by_key = {os.path.normcase(os.path.abspath(p)): rec for p, rec in bf.items()}
         after_by_key = {os.path.normcase(os.path.abspath(p)): rec for p, rec in af.items()}
         valid_git_cache = {}
         classified = [
-            (item, *_classify_git_checkpoint(item, path_abs, path_k, after_by_key, valid_git_cache))
+            (item, *_classify_git_checkpoint(item, path_abs, path_k, before_by_key, after_by_key, valid_git_cache))
             for item, path_abs, path_k in raw_unallowed
         ]
-        marker_git_dirs = {gkey for _, role, gkey in classified if role == "t3_marker"}
-        protected_git_dirs = {gkey for _, role, gkey in classified if role == "git_protected"}
-        for item, role, gkey in classified:
+        protected_git_dirs = {gkey for _, role, gkey, _ in classified if role == "git_protected"}
+        seed_oids_by_git = {}
+        added_obj_refs_by_git = {}
+        for _, role, gkey, gm in classified:
+            if role == "t3_marker" and gm:
+                seeds = seed_oids_by_git.setdefault(gkey, set())
+                if gm["kind"] == "t3_ref":
+                    seeds.add(gm["oid"])
+                elif gm["kind"] in ("t3_idx", "t3_idx_meta"):
+                    seeds.update(gm.get("oids") or ())
+            elif role == "t3_obj_cand" and gm:
+                added_obj_refs_by_git.setdefault(gkey, {})[gm["oid"]] = gm.get("refs") or ()
+        reachable_by_git = {}
+        for gkey, seeds in seed_oids_by_git.items():
+            if gkey in protected_git_dirs or not seeds:
+                continue
+            reachable = set(seeds)
+            queue = list(seeds)
+            obj_refs = added_obj_refs_by_git.get(gkey, {})
+            while queue:
+                cur = queue.pop()
+                for child in obj_refs.get(cur, ()):
+                    if child not in reachable:
+                        reachable.add(child)
+                        queue.append(child)
+            reachable_by_git[gkey] = reachable
+        for item, role, gkey, gm in classified:
             if role in ("t3_marker", "t3_marker_del") or (
-                role == "t3_obj_cand" and gkey in marker_git_dirs and gkey not in protected_git_dirs
+                role == "t3_obj_cand"
+                and gm is not None
+                and gkey not in protected_git_dirs
+                and gm["oid"] in reachable_by_git.get(gkey, ())
             ):
                 checkpoint_allowed.append(item)
             else:
@@ -829,7 +1069,26 @@ def selftest():
         ok("前後都讀不到：列為無法確認，exit 3", exit_code(r5) == EXIT_CHANGED
            and [c["kind"] for c in r5["unallowed"]] == ["unverified"])
 
-        # 背景檢查點 vs 受保護 Git 狀態正反例
+        # 背景檢查點 vs 受保護 Git 狀態正反例（使用真實 Git blob/tree/commit 與 DIRC index）
+        def _write_git_obj(gdir, obj_type, body):
+            raw = f"{obj_type} {len(body)}\x00".encode("ascii") + body
+            oid = hashlib.sha1(raw).hexdigest()
+            od = gdir / "objects" / oid[:2]
+            od.mkdir(parents=True, exist_ok=True)
+            (od / oid[2:]).write_bytes(zlib.compress(raw))
+            return oid
+
+        def _make_dirc_index(entries):
+            buf = bytearray(b"DIRC" + struct.pack(">II", 2, len(entries)))
+            for name, oid_hex in entries:
+                nb = name.encode("utf-8")
+                entry_head = struct.pack(">10I", 0, 0, 0, 0, 0, 0, 0o100644, 0, 0, 0)
+                entry = entry_head + bytes.fromhex(oid_hex) + struct.pack(">H", min(len(nb), 0xFFF)) + nb + b"\x00"
+                pad = (8 - (len(entry) % 8)) % 8
+                buf.extend(entry + b"\x00" * pad)
+            buf.extend(hashlib.sha1(buf).digest())
+            return bytes(buf)
+
         grepo = base / "grepo"
         (grepo / ".git" / "refs" / "heads").mkdir(parents=True)
         (grepo / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
@@ -837,14 +1096,13 @@ def selftest():
         (grepo / ".git" / "config").write_text("[core]\n", encoding="utf-8")
         (grepo / "app.py").write_text("x = 1\n", encoding="utf-8")
         bg = take_snapshot([grepo])
+        blob_oid = _write_git_obj(grepo / ".git", "blob", b"obj")
         (grepo / ".git" / "refs" / "t3" / "checkpoints").mkdir(parents=True)
-        (grepo / ".git" / "refs" / "t3" / "checkpoints" / "1").write_text("1" * 40 + "\n", encoding="utf-8")
+        (grepo / ".git" / "refs" / "t3" / "checkpoints" / "1").write_text(blob_oid + "\n", encoding="utf-8")
         (grepo / ".git" / "t3-checkpoint-indexes").mkdir(parents=True)
-        (grepo / ".git" / "t3-checkpoint-indexes" / "a1b2c3d4-e5f60718").write_bytes(b"idx")
-        raw_obj = b"blob 3\x00obj"
-        obj_oid = hashlib.sha1(raw_obj).hexdigest()
-        (grepo / ".git" / "objects" / obj_oid[:2]).mkdir(parents=True)
-        (grepo / ".git" / "objects" / obj_oid[:2] / obj_oid[2:]).write_bytes(zlib.compress(raw_obj))
+        (grepo / ".git" / "t3-checkpoint-indexes" / "a1b2c3d4-e5f60718").write_bytes(
+            _make_dirc_index([("app.py", blob_oid)])
+        )
         ag_cp = take_snapshot([grepo], prev=bg)
         rcp = compare(bg, ag_cp)
         ok("T3 背景檢查點（refs/t3 + t3-checkpoint-indexes + 伴隨新物件）透明另列且 exit 0",
