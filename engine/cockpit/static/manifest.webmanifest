@@ -1,12 +1,12 @@
 {
-  "name": "OmniKit 個人面板",
+  "name": "OmniKit 開發地圖",
   "short_name": "OmniKit",
-  "description": "多專案進度指揮台、個人工具疊層與多帳號額度工作台",
+  "description": "OmniKit 煙燻玻璃開發地圖與環境控制台",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#f6f5f1",
-  "theme_color": "#1d5c47",
+  "background_color": "#000000",
+  "theme_color": "#090b10",
   "icons": [
     {
       "src": "/icon.svg",

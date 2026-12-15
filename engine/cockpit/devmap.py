@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -70,6 +71,11 @@ _STALE_WT_SEGMENT_RE = re.compile(
     re.IGNORECASE,
 )
 _SPEC_FENCE_RE = re.compile(r"```json[ \t]+omnikit-spec[ \t]*\r?\n([\s\S]*?)```")
+_EXTERNAL_GATE_RE = re.compile(
+    r"定案|拍板|決策|審批|吸收|等待|前提|確認|核准|瘦身線|外部|待定|未定",
+    re.IGNORECASE,
+)
+_NO_DECISION_RE = re.compile(r"^(?:無|none|n/a|—|-|暫無|目前無)$", re.IGNORECASE)
 
 VALID_BRANCH_KINDS = frozenset({"parallel", "breadth", "unblock"})
 VALID_BRANCH_STATES = frozenset({"draft", "spawned", "deferred", "rejected"})
@@ -543,15 +549,23 @@ def collect_parallel_topology(
         if proj_path.is_dir():
             rc, out = git_runner(proj_path, ["worktree", "list", "--porcelain"])
             if rc == 0 and out.strip():
-                for wt in _parse_worktree_porcelain(out):
-                    if wt.get("bare"):
-                        continue
+                wt_entries = [wt for wt in _parse_worktree_porcelain(out) if not wt.get("bare")]
+
+                def _scan_one(wt: dict[str, Any]) -> list[str]:
+                    wt_p = Path(wt["path"])
+                    if not wt_p.is_dir():
+                        return []
+                    src_rc, src_out = git_runner(wt_p, ["status", "--porcelain"])
+                    return _parse_status_files(src_out) if src_rc == 0 else []
+
+                if git_runner is _default_git_runner and len(wt_entries) > 4:
+                    with ThreadPoolExecutor(max_workers=min(8, len(wt_entries))) as pool:
+                        changed_per_wt = list(pool.map(_scan_one, wt_entries))
+                else:
+                    changed_per_wt = [_scan_one(wt) for wt in wt_entries]
+
+                for wt, changed in zip(wt_entries, changed_per_wt, strict=True):
                     wt_path = Path(wt["path"])
-                    changed: list[str] = []
-                    if wt_path.is_dir():
-                        src_rc, src_out = git_runner(wt_path, ["status", "--porcelain"])
-                        if src_rc == 0:
-                            changed = _parse_status_files(src_out)
                     is_stale = _is_stale_review_worktree(wt, len(changed))
                     if is_stale:
                         stale_count += 1
@@ -824,6 +838,148 @@ def _collect_breadth_index(
     return "ok", grouped, ledger_stats
 
 
+# ---------- 5.5 前提核實與可先推進項目判定（防僅依 depends_on 誤報可開始） ----------
+
+
+def assess_project_readiness(
+    proj: dict[str, Any],
+    spine: dict[str, Any],
+    parallel: dict[str, Any],
+    depth: dict[str, Any],
+    breadth: dict[str, Any],
+    *,
+    state_dir: Path,
+    env: dict[str, str],
+) -> dict[str, Any]:
+    """純唯讀評估前沿節點是否仍有未核實外部前提，並列出不卡前提可先推進的工作。"""
+    lane = str(proj.get("lane") or "active")
+    block_tier = str(proj.get("block_tier") or "none")
+    now = proj.get("now") or {}
+
+    block_reasons = [
+        _redact_clip(r, state_dir=state_dir, env=env, limit=140)
+        for r in (proj.get("block_reasons") or [])
+        if str(r or "").strip()
+    ]
+    pending_decisions: list[str] = []
+    for raw_dec in (now.get("decisions") or []):
+        cleaned = _redact_clip(raw_dec, state_dir=state_dir, env=env, limit=140)
+        if cleaned and not _NO_DECISION_RE.match(cleaned):
+            pending_decisions.append(cleaned)
+
+    open_critiques: list[str] = []
+    for c in (now.get("critiques") or []):
+        if isinstance(c, dict) and not c.get("done"):
+            txt = _redact_clip(c.get("text") or c.get("symptom") or "", state_dir=state_dir, env=env, limit=140)
+            if txt:
+                open_critiques.append(txt)
+
+    next_act = now.get("next_action") if isinstance(now.get("next_action"), dict) else {}
+    next_owner = str(next_act.get("owner") or "").strip() or None
+    next_text = _redact_clip(next_act.get("text") or "", state_dir=state_dir, env=env, limit=140)
+
+    conflicts = parallel.get("file_conflicts") or []
+    nodes_by_id = {str(n["id"]): n for n in (spine.get("nodes") or []) if isinstance(n, dict) and n.get("id")}
+    frontier_ids = [str(fid) for fid in (spine.get("ready_frontier") or [])]
+
+    frontier_checks: list[dict[str, Any]] = []
+    for fid in frontier_ids:
+        node = nodes_by_id.get(fid) or {}
+        title = str(node.get("title") or fid)
+        reasons: list[str] = []
+        if lane == "blocked_on_me" or block_tier == "urgent_blocked":
+            reasons.append("專案處於等待決定或緊急阻塞狀態")
+        if pending_decisions:
+            reasons.append(f"NOW.md 尚有 {len(pending_decisions)} 件待使用者決定")
+        if block_reasons:
+            reasons.append(f"存在阻塞訊號：{block_reasons[0]}")
+        if conflicts:
+            reasons.append(f"存在 {len(conflicts)} 項多 Worktree 同檔修改衝突")
+        if next_owner == "user":
+            reasons.append("NOW.md 下一步球權目前標示在使用者")
+        if _EXTERNAL_GATE_RE.search(title):
+            reasons.append("驗收文字含外部前提或定案條件，結構化相依無法自動證明已齊備")
+        if spine.get("source") not in ("spec", "spec+now"):
+            reasons.append("僅依 NOW.md 步驟推估，缺乏結構化規格相依契約")
+        frontier_checks.append({
+            "node_id": fid,
+            "title": title,
+            "status": "needs_confirmation" if reasons else "ready_for_review",
+            "reasons": reasons,
+        })
+
+    # 盤點不卡上述外部前提、現在就能先推進的工作
+    can_do_now: list[dict[str, str]] = []
+    conflict_branches = {
+        str(wt_name)
+        for cf in conflicts
+        for wt_name in (cf.get("worktrees") or [])
+    }
+    for fc in frontier_checks:
+        if fc["status"] == "ready_for_review":
+            can_do_now.append({
+                "kind": "frontier",
+                "label": fc["node_id"],
+                "detail": fc["title"],
+            })
+    for th in (parallel.get("threads") or []):
+        if len(can_do_now) >= 6:
+            break
+        st = str(th.get("status") or "").lower()
+        tag = str(th.get("status_tag") or "")
+        if st in ("running", "working") and "等" not in tag and "卡" not in tag:
+            can_do_now.append({
+                "kind": "thread",
+                "label": str(th.get("title") or th.get("thread_id") or "活躍對話"),
+                "detail": f"進行中對話（PR {int(th.get('open_pr_count') or 0)}）",
+            })
+    # 活躍且有未提交變更的無衝突分支優先於乾淨舊分支
+    candidate_wts = [
+        wt
+        for wt in (parallel.get("worktrees") or [])
+        if str(wt.get("branch") or "").strip() not in ("", "main", "master")
+        and str(wt.get("branch") or "").strip() not in conflict_branches
+    ]
+    candidate_wts.sort(key=lambda w: (int(w.get("dirty_count") or 0) == 0, str(w.get("branch") or "")))
+    for wt in candidate_wts:
+        if len(can_do_now) >= 6:
+            break
+        branch = str(wt.get("branch") or "").strip()
+        dirty = int(wt.get("dirty_count") or 0)
+        can_do_now.append({
+            "kind": "worktree",
+            "label": branch,
+            "detail": f"無同檔衝突的活躍分支（{dirty} 檔變更）" if dirty else "無同檔衝突的獨立工作樹分支",
+        })
+    if not depth.get("isolated"):
+        for br in (breadth.get("ai_branches") or []):
+            if len(can_do_now) >= 6:
+                break
+            if br.get("state") == "draft":
+                can_do_now.append({
+                    "kind": "branch_draft",
+                    "label": str(br.get("title") or br.get("id") or ""),
+                    "detail": str(br.get("why") or "候選平行／廣度草稿，可先評估"),
+                })
+
+    external_check_needed = bool(
+        any(fc["status"] == "needs_confirmation" for fc in frontier_checks)
+        or pending_decisions
+        or block_reasons
+        or conflicts
+    )
+    return {
+        "external_check_needed": external_check_needed,
+        "block_reasons": block_reasons[:6],
+        "pending_decisions": pending_decisions[:8],
+        "open_critiques": open_critiques[:6],
+        "next_owner": next_owner,
+        "next_text": next_text,
+        "frontier_checks": frontier_checks,
+        "can_do_now": can_do_now[:6],
+    }
+
+
 # ---------- 6. 主入口：投影完整 devmap.json ----------
 
 
@@ -947,6 +1103,32 @@ def build_devmap(
                 "primary_t3_url": str(proj.get("primary_t3_url") or ""),
             })
 
+        breadth_obj = {
+            "omnikeep_status": proj_ok_status,
+            "omnikeep_matches": matches,
+            "ai_branches": ai_branches,
+            "ledger_stats": None if depth["isolated"] else ledger_stats,
+        }
+        readiness = assess_project_readiness(
+            proj,
+            spine,
+            parallel,
+            depth,
+            breadth_obj,
+            state_dir=eff_state,
+            env=eff_env,
+        )
+        head_short = ""
+        for wt in parallel.get("worktrees") or []:
+            if wt.get("branch") in ("main", "master") and wt.get("head"):
+                head_short = f"{wt['branch']} · {str(wt['head'])[:7]}"
+                break
+        if not head_short and (parallel.get("worktrees") or []):
+            wt0 = parallel["worktrees"][0]
+            if wt0.get("head"):
+                b0 = wt0.get("branch") or "HEAD"
+                head_short = f"{b0} · {str(wt0['head'])[:7]}"
+
         projects_out[pid] = {
             "meta": {
                 "id": pid,
@@ -956,17 +1138,14 @@ def build_devmap(
                 "block_tier": block_tier,
                 "primary_t3_url": str(proj.get("primary_t3_url") or ""),
                 "stale": bool(proj.get("stale")),
+                "git_head": head_short,
             },
             "hill": hill,
             "spine": spine,
             "parallel": parallel,
             "depth": depth,
-            "breadth": {
-                "omnikeep_status": proj_ok_status,
-                "omnikeep_matches": matches,
-                "ai_branches": ai_branches,
-                "ledger_stats": None if depth["isolated"] else ledger_stats,
-            },
+            "breadth": breadth_obj,
+            "readiness": readiness,
         }
 
     # Zoom 0 焦點排序：上坡高風險優先，其次進度較低者
@@ -1264,6 +1443,9 @@ def run_selftest() -> int:
         assert pa["parallel"]["stale_worktrees_count"] == 1
         assert pa["parallel"]["file_conflicts"] == [{"file": "engine/shared.py", "worktrees": ["feat/a1", "feat/a2"]}]
         assert len(pa["breadth"]["ai_branches"]) == 1
+        assert pa["readiness"]["external_check_needed"] is True
+        assert all(fc["status"] == "needs_confirmation" for fc in pa["readiness"]["frontier_checks"])
+        assert any(it["kind"] == "branch_draft" for it in pa["readiness"]["can_do_now"])
 
         pb = dm["projects"]["beta_svc"]
         assert pb["hill"]["side"] == "downhill"
