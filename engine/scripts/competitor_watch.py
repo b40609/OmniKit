@@ -596,6 +596,12 @@ def fetch_recent_items(
     """
     conn = _open_readonly_db(db_path)
     try:
+        # 顯式啟用唯讀 DEFERRED 交易（配合 PRAGMA query_only=ON 絕不取寫鎖），讓兩階段與 citations 共用一致快照
+        if not conn.in_transaction:
+            try:
+                conn.execute("BEGIN DEFERRED")
+            except sqlite3.OperationalError:
+                pass
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
         wanted = [
             "id", "url", "source_type", "category_name", "title_l1", "summary_l1",
@@ -634,7 +640,7 @@ def fetch_recent_items(
         # 第一階段僅取輕量 (id, eff_ts)，以精確 UTC datetime 過濾與排序，再切本批 ID 避免截斷漏讀與大記憶體占用
         key_sql = f"SELECT id, {ts_expr} AS _eff_ts FROM items WHERE {' AND '.join(where)}"
         since_dt = _parse_iso_dt(since_clean) if since_clean else None
-        matched_keys: list[tuple[tuple[int, datetime, str], str]] = []
+        matched_keys: list[tuple[tuple[int, datetime, str], str, str]] = []
         for kr in conn.execute(key_sql, params):
             row_id = str(kr["id"])
             eff_ts = str(kr["_eff_ts"] or "").strip()
@@ -650,17 +656,21 @@ def fetch_recent_items(
                         continue
                     if eff_ts == since_clean and (seen_set is None or row_id in seen_set):
                         continue
-            matched_keys.append((_ts_sort_key(eff_ts), row_id))
+            matched_keys.append((_ts_sort_key(eff_ts), row_id, eff_ts))
 
-        matched_keys.sort(key=lambda pair: (pair[0], pair[1]), reverse=not asc_order)
+        matched_keys.sort(key=lambda tup: (tup[0], tup[1]), reverse=not asc_order)
         total_matched = len(matched_keys)
-        selected_ids = [row_id for _, row_id in matched_keys[:batch_limit]]
+        selected_slice = matched_keys[:batch_limit]
+        selected_ids = [row_id for _, row_id, _ in selected_slice]
+        stage1_ts_by_id = {row_id: eff_ts for _, row_id, eff_ts in selected_slice}
         remaining_items = max(0, total_matched - len(selected_ids))
         if meta is not None:
             meta["total_matched"] = total_matched
             meta["remaining_items"] = remaining_items
             meta["has_more"] = remaining_items > 0
             meta["limit"] = batch_limit
+            meta["oldest_first"] = asc_order
+            meta["stage1_ts_by_id"] = stage1_ts_by_id
 
         if not selected_ids:
             return []
@@ -676,7 +686,12 @@ def fetch_recent_items(
                 d = dict(r)
                 if "content_raw" in d and isinstance(d["content_raw"], str) and len(d["content_raw"]) > 8000:
                     d["content_raw"] = d["content_raw"][:8000]
-                rows_by_id[str(d["id"])] = d
+                rid = str(d["id"])
+                s1_ts = stage1_ts_by_id.get(rid, "")
+                # 防護非 MVCC 環境（如 shared-cache 記憶體測試）在兩段之間發生並發更新導致游標超前跳過未交付項目
+                if s1_ts and _ts_sort_key(_item_effective_ts(d)) > _ts_sort_key(s1_ts):
+                    d["_snapshot_eff_ts"] = s1_ts
+                rows_by_id[rid] = d
         rows = [rows_by_id[rid] for rid in selected_ids if rid in rows_by_id]
 
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
@@ -713,6 +728,11 @@ def fetch_recent_items(
             r["citations"] = citations_by_parent.get(str(r["id"]), [])
         return rows
     finally:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
         conn.close()
 
 
@@ -921,6 +941,7 @@ def build_scan_packet(
     batch_auto: bool = False,
     has_more: bool = False,
     remaining_items: int = 0,
+    ordered_oldest_first: bool = True,
 ) -> dict[str, Any]:
     """執行兩段降噪漏斗的第 1 段確定性篩選，產出含即時畫像、全量對焦表（0 靜默漏項）與 Top N 雙軌深挖基底的結構化檢視包。"""
     cfg = watch_cfg or {}
@@ -933,7 +954,7 @@ def build_scan_packet(
     max_item_key: tuple[int, datetime, str] | None = None
 
     for item in items:
-        item_ts = _item_effective_ts(item)
+        item_ts = str(item.get("_snapshot_eff_ts") or "").strip() or _item_effective_ts(item)
         if item_ts:
             tkey = _ts_sort_key(item_ts)
             if max_item_key is None or tkey > max_item_key:
@@ -1226,13 +1247,16 @@ def build_scan_packet(
         dict.fromkeys(
             str(it.get("id")).strip()
             for it in items
-            if max_item_ts and str(it.get("id") or "").strip() and _same_instant(_item_effective_ts(it), max_item_ts)
+            if max_item_ts
+            and str(it.get("id") or "").strip()
+            and _same_instant(str(it.get("_snapshot_eff_ts") or "").strip() or _item_effective_ts(it), max_item_ts)
         )
     )
 
     return {
         "mode": "scan",
         "batch_auto": bool(batch_auto),
+        "ordered_oldest_first": bool(ordered_oldest_first),
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "max_item_updated_at": max_item_ts,
         "watermark_item_ids": watermark_item_ids,
@@ -1330,10 +1354,16 @@ def render_markdown(packet: dict[str, Any]) -> str:
             f"（上限 {packet['max_deep']}）、觀察備選 {c['overflow_candidates']} 項、低訊號標記 {c['filtered_out']} 項（Stage 1 全量露出、0 靜默漏項）"
         )
         rem_cnt = int(c.get("remaining_items") or 0)
+        asc_mode = packet.get("ordered_oldest_first", True) is not False
         if packet.get("has_more") or rem_cnt > 0:
-            lines.append(
-                f"- 分批提示：本批依時間由舊到新取前 {c['scanned_items']} 筆，尚有 **{rem_cnt}** 筆待下一輪接續（交付並推進水位線後再執行 `--since-last` 即可不漏續讀）"
-            )
+            if asc_mode:
+                lines.append(
+                    f"- 分批提示：本批依時間由舊到新取前 {c['scanned_items']} 筆，尚有 **{rem_cnt}** 筆待下一輪接續（交付並推進水位線後再執行 `--since-last` 即可不漏續讀）"
+                )
+            else:
+                lines.append(
+                    f"- 分批提示：本批依時間由新到舊取最新 {c['scanned_items']} 筆，尚有 **{rem_cnt}** 筆較舊項目未顯示（請改用 `--since-last` 由舊到新分批，勿以本批最新時間推進水位線）"
+                )
         lines.append(
             "- 活躍專案定位："
             + ("、".join(p["name"] for p in packet["active_projects"]) or "（未偵測到 NOW.md）")
@@ -1377,9 +1407,12 @@ def render_markdown(packet: dict[str, Any]) -> str:
             if not packet.get("batch_auto"):
                 lines.append("")
                 lines.append("> 互動對焦提示：執行互動 `/omnikit-watch` 時，先讓使用者掃完上方 Stage 1 清單並確認本輪重點項目與關注角度（看方法／評工具／借介面），再進 Stage 2 雙軌深挖。")
-                if packet.get("max_item_updated_at"):
+                can_adv = packet.get("ordered_oldest_first", True) is not False or not (
+                    packet.get("has_more") or int(c.get("remaining_items") or 0) > 0
+                )
+                if packet.get("max_item_updated_at") and can_adv:
                     wm_ids = packet.get("watermark_item_ids") or []
-                    ids_flag = f' --mark-seen-ids "{",".join(wm_ids)}"' if 0 < len(wm_ids) <= 20 else ""
+                    ids_flag = f' --mark-seen-ids "{",".join(wm_ids)}"' if wm_ids else ""
                     lines.append(
                         f"> 結案精確水位線（不漏期間新收錄）：`--mark-seen-at \"{packet['max_item_updated_at']}\"{ids_flag}`"
                     )
@@ -1693,6 +1726,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan.add_argument("--mark-seen", action="store_true", help="交付輸出成功後，把本批最大時間戳與同時間戳已交付 ID 寫入增量水位線")
     p_scan.add_argument("--mark-seen-at", default="", help="搭配或單獨使用：顯式指定要推進至的水位線 ISO 時間戳（例 Stage 1 的 max_item_updated_at）")
     p_scan.add_argument("--mark-seen-ids", default="", help="選填：搭配 --mark-seen-at 使用，以逗號分隔該時間戳已交付的項目 ID")
+    p_scan.add_argument("--mark-seen-ids-file", type=Path, default=None, help="選填：搭配 --mark-seen-at 使用，從檔案讀入已交付項目 ID（JSON 陣列或逗號／換行分隔）")
     p_scan.add_argument("--batch-size", type=int, default=DEFAULT_SCAN_BATCH_SIZE, help=f"單批最多處理筆數（預設 {DEFAULT_SCAN_BATCH_SIZE}，超出者待下一輪續讀）")
     p_scan.add_argument("--cursor", type=Path, default=DEFAULT_CURSOR_PATH, help="增量水位線檔案路徑")
     p_scan.add_argument("--config", type=Path, default=DEFAULT_WATCH_CONFIG, help="個人擴充設定檔路徑（預設 ~/.omnikit/watch.yaml）")
@@ -1758,7 +1792,7 @@ def main(argv: list[str] | None = None) -> int:
                 since_iso=since_iso,
                 seen_ids=cursor_seen_ids,
                 limit=args.batch_size,
-                oldest_first=bool(args.since_last or want_mark),
+                oldest_first=True,
                 meta=fetch_meta,
             )
         except sqlite3.OperationalError as exc:
@@ -1776,20 +1810,27 @@ def main(argv: list[str] | None = None) -> int:
             batch_auto=bool(args.batch_auto),
             has_more=bool(fetch_meta.get("has_more")),
             remaining_items=int(fetch_meta.get("remaining_items") or 0),
+            ordered_oldest_first=bool(fetch_meta.get("oldest_first", True)),
         )
         if want_mark:
             explicit_ts = str(args.mark_seen_at or "").strip()
             explicit_ids = [s.strip() for s in str(args.mark_seen_ids or "").split(",") if s.strip()]
+            ids_file = getattr(args, "mark_seen_ids_file", None)
+            if ids_file is not None:
+                raw_ids_txt = Path(ids_file).read_text(encoding="utf-8-sig").strip()
+                if raw_ids_txt.startswith("["):
+                    parsed_ids = json.loads(raw_ids_txt)
+                    if not isinstance(parsed_ids, list):
+                        raise ValueError("--mark-seen-ids-file 的 JSON 必須是字串陣列")
+                    explicit_ids.extend(str(x).strip() for x in parsed_ids if str(x).strip())
+                else:
+                    explicit_ids.extend(s.strip() for s in re.split(r"[\s,]+", raw_ids_txt) if s.strip())
+            explicit_ids = list(dict.fromkeys(explicit_ids))
             newest_ts = explicit_ts or str(packet.get("max_item_updated_at") or "").strip()
             if newest_ts:
-                if explicit_ids:
+                if explicit_ts:
+                    # 手動結案必須以呼叫端明確交付的 ID 為準；未傳 --mark-seen-ids 時絕不拿當次重掃結果冒充原批 ID（避免吞掉互動期間晚到的同時間戳項目）
                     batch_wm_ids = explicit_ids
-                elif explicit_ts:
-                    batch_wm_ids = [
-                        str(i.get("id")).strip()
-                        for i in items
-                        if str(i.get("id") or "").strip() and _same_instant(_item_effective_ts(i), explicit_ts)
-                    ]
                 else:
                     batch_wm_ids = list(packet.get("watermark_item_ids") or [])
                 prev_ts = str(cursor_doc.get("last_scan_at") or "").strip()
@@ -1801,8 +1842,12 @@ def main(argv: list[str] | None = None) -> int:
                 else:
                     merged_wm_ids = list(dict.fromkeys(batch_wm_ids))
                 prev_ids = list(cursor_doc.get("seen_ids") or [])
-                new_ids = [str(i.get("id")).strip() for i in items if str(i.get("id") or "").strip()]
-                pending_cursor_update = (newest_ts, prev_ids + new_ids + explicit_ids, merged_wm_ids)
+                new_ids = (
+                    explicit_ids
+                    if explicit_ts
+                    else [str(i.get("id")).strip() for i in items if str(i.get("id") or "").strip()]
+                )
+                pending_cursor_update = (newest_ts, prev_ids + new_ids, merged_wm_ids)
     elif args.command == "target":
         packet = build_target_packet(
             args.target,

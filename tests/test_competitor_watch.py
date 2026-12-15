@@ -571,6 +571,7 @@ def test_watch_batch_pagination_300_301_306_and_same_ts_late_arrival(tmp_path: P
     common = [
         "scan", "--since-last", "--batch-auto", "--no-gh", "--format", "json",
         "--db", str(db_path), "--cursor", str(cursor_p),
+        "--config", str(tmp_path / "no_watch.yaml"),
         "--data", str(data_dir), "--status-dir", str(status_dir),
     ]
 
@@ -644,6 +645,7 @@ def test_watch_same_timestamp_over_300_items_and_merged_update(tmp_path: Path):
     common = [
         "scan", "--since-last", "--batch-auto", "--no-gh", "--format", "json",
         "--db", str(db_path), "--cursor", str(cursor_p),
+        "--config", str(tmp_path / "no_watch.yaml"),
         "--data", str(data_dir), "--status-dir", str(status_dir),
     ]
     p1 = _run_scan_inproc([*common, "--mark-seen"])
@@ -685,6 +687,7 @@ def test_watch_delivery_failure_keeps_cursor_unchanged_and_retry_succeeds(tmp_pa
     md_args = [
         "scan", "--since-last", "--batch-auto", "--no-gh", "--mark-seen", "--format", "markdown",
         "--db", str(db_path), "--cursor", str(cursor_p),
+        "--config", str(tmp_path / "no_watch.yaml"),
         "--data", str(data_dir), "--status-dir", str(status_dir),
     ]
 
@@ -699,6 +702,7 @@ def test_watch_delivery_failure_keeps_cursor_unchanged_and_retry_succeeds(tmp_pa
     json_args = [
         "scan", "--since-last", "--batch-auto", "--no-gh", "--mark-seen", "--format", "json",
         "--db", str(db_path), "--cursor", str(cursor_p),
+        "--config", str(tmp_path / "no_watch.yaml"),
         "--data", str(data_dir), "--status-dir", str(status_dir),
     ]
     p_ok = _run_scan_inproc(json_args)
@@ -818,4 +822,133 @@ def test_watch_cli_subprocess_isolated_306_items_and_mark_seen_ids(tmp_path: Pat
     assert r_after_pin.returncode == 0, r_after_pin.stderr
     d_after_pin = json.loads(r_after_pin.stdout)
     assert [x["id"] for x in d_after_pin["all_items"]] == ["tie_late"]
+
+
+def test_r1_race_manual_tie_over20_days_asc_and_config_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """PR #103 R1 審查 4 項 P1 回歸：並發更新不超前跳批、>20 同時間戳完整輸出與禁重掃冒充、--days 由舊到新分批、行程內零讀個人 watch.yaml。"""
+    data_dir = tmp_path / "data"
+    (data_dir / "tools").mkdir(parents=True)
+    status_dir = tmp_path / "status"
+    status_dir.mkdir()
+    no_cfg = tmp_path / "no_watch.yaml"
+    now = datetime.now(UTC) - timedelta(minutes=2)
+    t1, t2, t3 = [(now + timedelta(microseconds=i)).isoformat() for i in (1, 2, 3)]
+
+    # 1. --days 7 --batch-size 1 必須由舊到新（a -> b -> c），結案後不漏 b
+    db_days = tmp_path / "days.db"
+    cur_days = tmp_path / "cur_days.json"
+    _make_batch_db(db_days, [("a", t1, t1), ("b", t2, t2), ("c", t3, t3)])
+    buf_md = io.StringIO()
+    with contextlib.redirect_stdout(buf_md):
+        rc = cw.main([
+            "scan", "--days", "7", "--batch-size", "1", "--no-gh",
+            "--db", str(db_days), "--cursor", str(cur_days), "--config", str(no_cfg),
+            "--data", str(data_dir), "--status-dir", str(status_dir),
+        ])
+    assert rc == 0
+    md_out = buf_md.getvalue()
+    assert "| `a` |" in md_out and "| `c` |" not in md_out
+    assert f'--mark-seen-at "{t1}" --mark-seen-ids "a"' in md_out
+    _run_scan_inproc([
+        "scan", "--since-last", "--batch-size", "1", "--no-gh", "--format", "json",
+        "--mark-seen-at", t1, "--mark-seen-ids", "a",
+        "--db", str(db_days), "--cursor", str(cur_days), "--config", str(no_cfg),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ])
+    p_next = _run_scan_inproc([
+        "scan", "--since-last", "--batch-size", "1", "--no-gh", "--format", "json",
+        "--db", str(db_days), "--cursor", str(cur_days), "--config", str(no_cfg),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ])
+    assert [x["id"] for x in p_next["all_items"]] == ["b"]
+
+    # 2. 超過 20 筆同時間戳（30 筆）：Markdown 必帶完整 --mark-seen-ids；未帶 --mark-seen-ids 結案絕不把晚到項吞進 watermark_seen_ids
+    db_tie = tmp_path / "tie30.db"
+    cur_tie = tmp_path / "cur_tie.json"
+    tie_ids = [f"x{i:03d}" for i in range(30)]
+    _make_batch_db(db_tie, [(rid, t1, t1) for rid in tie_ids])
+    buf_tie = io.StringIO()
+    with contextlib.redirect_stdout(buf_tie):
+        assert cw.main([
+            "scan", "--since-last", "--no-gh", "--format", "markdown",
+            "--db", str(db_tie), "--cursor", str(cur_tie), "--config", str(no_cfg),
+            "--data", str(data_dir), "--status-dir", str(status_dir),
+        ]) == 0
+    md_tie = buf_tie.getvalue()
+    assert f'--mark-seen-ids "{",".join(tie_ids)}"' in md_tie
+    conn = sqlite3.connect(db_tie)
+    conn.execute(
+        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("late_000", "https://github.com/acme/late", "web", "AI", "Late", "s", "[]", 0, 0, "manual", "", "read", "none", t1, t1, "", ""),
+    )
+    conn.commit()
+    conn.close()
+    # (a) 僅帶 --mark-seen-at 不帶 --mark-seen-ids：絕不把 late_000 誤標已交付
+    _run_scan_inproc([
+        "scan", "--since-last", "--no-gh", "--format", "json", "--mark-seen-at", t1,
+        "--db", str(db_tie), "--cursor", str(cur_tie), "--config", str(no_cfg),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ])
+    assert "late_000" not in cw.load_cursor(cur_tie)["watermark_seen_ids"]
+    # (b) 帶完整原批清單（經 --mark-seen-ids-file）：下一輪精準只剩 late_000
+    ids_f = tmp_path / "wm_ids.json"
+    ids_f.write_text(json.dumps(tie_ids), encoding="utf-8")
+    _run_scan_inproc([
+        "scan", "--since-last", "--no-gh", "--format", "json",
+        "--mark-seen-at", t1, "--mark-seen-ids-file", str(ids_f),
+        "--db", str(db_tie), "--cursor", str(cur_tie), "--config", str(no_cfg),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ])
+    p_after_tie = _run_scan_inproc([
+        "scan", "--since-last", "--no-gh", "--format", "json",
+        "--db", str(db_tie), "--cursor", str(cur_tie), "--config", str(no_cfg),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ])
+    assert [x["id"] for x in p_after_tie["all_items"]] == ["late_000"]
+
+    # 3. 兩階段讀取間若 a 被外部連線更新至 t3，游標仍鎖在第一階段快照 t1，絕不跳過未交付的 b（t2）
+    db_race = tmp_path / "race.db"
+    cur_race = tmp_path / "cur_race.json"
+    _make_batch_db(db_race, [("a", t1, t1), ("b", t2, t2)])
+    c_wal = sqlite3.connect(db_race)
+    c_wal.execute("PRAGMA journal_mode=WAL")
+    c_wal.close()
+    race_fired = {"flag": True}
+    orig_open = cw._open_readonly_db
+
+    class _RacingConn(sqlite3.Connection):
+        def execute(self, sql, *args):
+            if race_fired["flag"] and "FROM items WHERE id IN" in sql:
+                race_fired["flag"] = False
+                w = sqlite3.connect(db_race, timeout=5.0)
+                try:
+                    w.execute("UPDATE items SET updated_at = ? WHERE id = 'a'", (t3,))
+                    w.commit()
+                finally:
+                    w.close()
+            return super().execute(sql, *args)
+
+    def _open_racing(path: Path) -> sqlite3.Connection:
+        uri = path.resolve().as_uri() + "?mode=ro"
+        c_ro = sqlite3.connect(uri, uri=True, timeout=5.0, factory=_RacingConn)
+        c_ro.row_factory = sqlite3.Row
+        c_ro.execute("PRAGMA query_only = ON")
+        return c_ro
+
+    monkeypatch.setattr(cw, "_open_readonly_db", _open_racing)
+    p_r1 = _run_scan_inproc([
+        "scan", "--since-last", "--batch-size", "1", "--no-gh", "--format", "json", "--mark-seen",
+        "--db", str(db_race), "--cursor", str(cur_race), "--config", str(no_cfg),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ])
+    monkeypatch.setattr(cw, "_open_readonly_db", orig_open)
+    assert [x["id"] for x in p_r1["all_items"]] == ["a"]
+    assert cw.load_cursor(cur_race)["last_scan_at"] == t1
+    p_r2 = _run_scan_inproc([
+        "scan", "--since-last", "--no-gh", "--format", "json",
+        "--db", str(db_race), "--cursor", str(cur_race), "--config", str(no_cfg),
+        "--data", str(data_dir), "--status-dir", str(status_dir),
+    ])
+    assert "b" in [x["id"] for x in p_r2["all_items"]]
+
 
