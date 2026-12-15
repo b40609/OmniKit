@@ -20,7 +20,7 @@ description: 使用者明確要求正式評測工具、跑 skill 消融、維護
 - 報告固定附免責句：「靜態掃描召回率約 8%（廠商自測），中文自然語言指令無法偵測；通過不代表安全」。
 - 不碰金鑰、`.env`、token；安裝或修改本機設定另依授權與安全流程辦理。
 
-## 最短指令入口（相對於本技能目錄；`uv` 不在 PATH 用 `%LOCALAPPDATA%\Programs\uv\uv.exe`）
+## 最短指令入口（`scripts/...` 從本技能目錄執行、`engine/scripts/...` 從 repo 根目錄執行；`uv` 不在 PATH 用 `%LOCALAPPDATA%\Programs\uv\uv.exe`）
 
 - **L0 靜態初篩（免費）**：`uv run scripts/layer0.py <GitHub 網址或 owner/repo> [--scan]`
 - **Skill 消融四關（真實翻車題 → L0 → 40%–90% 裸模型校準 → 額度停損與隔離消融）**：

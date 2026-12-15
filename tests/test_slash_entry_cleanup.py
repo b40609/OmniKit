@@ -389,6 +389,12 @@ def test_omnikit_eval_separates_comparison_eval_and_roster_and_blocks_public_pen
     assert "references/formal-eval.md" in raw and "references/roster-maintenance.md" in raw
     roster_text = roster_ref.read_text(encoding="utf-8")
     assert "嚴禁在公開倉寫入 `status: pending`" in roster_text and "OMNIKIT_LAB" in roster_text
+    # R1 回歸：正式實測不得盲從 layer0.next 的「寫卡片」指示，且兩份手冊皆具備 verdict == fail 停止條件
+    formal_text = formal_ref.read_text(encoding="utf-8")
+    assert "再照 `next` 欄位走" not in formal_text
+    assert "略過任何建卡、更新名冊或寫卡片指示" in formal_text
+    assert "`verdict` 是 `fail`" in formal_text and "`verdict` 是 `fail`" in roster_text
+    assert "不得只靠結束碼" in roster_text
 
     # EXP B4 確定性閘門複驗：公開名冊放 status: pending 必拒、定案 default 通過
     fake_data = tmp_path / "data"
