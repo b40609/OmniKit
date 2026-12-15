@@ -1142,9 +1142,15 @@ def render_summary(devmap: dict[str, Any]) -> str:
 
 def run_selftest() -> int:
     """全隔離離線自測（絕不讀寫真實家目錄或執行外部 git）。"""
+    from unittest.mock import patch
+
+    import homes
+
     with tempfile.TemporaryDirectory(prefix="omnikit-devmap-selftest-") as td:
         tmp = Path(td)
         state = tmp / "state"
+        env = homes.isolated_environ(tmp, base={})
+        env["OMNIKIT_STATE_DIR"] = str(state)
         repo_a = tmp / "alpha_app"
         wt_a1 = tmp / "wt-alpha-1"
         wt_a2 = tmp / "wt-alpha-2"
@@ -1237,18 +1243,22 @@ def run_selftest() -> int:
             ],
         }
 
-        dm = build_devmap(
-            snapshot,
-            state_dir=state,
-            env={"OMNIKIT_STATE_DIR": str(state)},
-            home=tmp,
-            include_breadth=False,
-            git_runner=fake_git,
-        )
+        # Linux 會隔離整個 /tmp。只在一般專案情境模擬沙盒內的暫存根，
+        # 保留正式隔離判斷，並在下方用真實 TMPDIR 規則驗證相反情境。
+        with patch.object(mem_gate, "_temp_roots", return_value=[str(tmp / "sandbox-temp")]):
+            dm = build_devmap(
+                snapshot,
+                state_dir=state,
+                env=env,
+                home=tmp,
+                include_breadth=False,
+                git_runner=fake_git,
+            )
         assert dm["schema_version"] == SCHEMA_VERSION
         assert dm["capabilities"]["has_floorplan"] is True
         assert dm["zoom0"]["counts"]["blocked"] == 1
         pa = dm["projects"]["alpha_app"]
+        assert pa["depth"]["isolated"] is False
         assert pa["hill"]["side"] == "uphill"
         assert pa["spine"]["ready_frontier"] == ["A-02", "A-03"], f"unexpected frontier: {pa['spine']['ready_frontier']}"
         assert pa["parallel"]["stale_worktrees_count"] == 1
@@ -1263,11 +1273,22 @@ def run_selftest() -> int:
         canvas = export_json_canvas(pa)
         assert len(canvas["nodes"]) >= 7 and len(canvas["edges"]) >= 3
 
+        dm_temp = build_devmap(
+            snapshot,
+            state_dir=state,
+            env={**env, "TMPDIR": str(tmp)},
+            home=tmp,
+            include_breadth=False,
+            git_runner=fake_git,
+        )
+        assert dm_temp["projects"]["alpha_app"]["depth"]["isolated"] is True
+        assert dm_temp["projects"]["alpha_app"]["breadth"]["ai_branches"] == []
+
         # 盲審隔離檢查
         dm_iso = build_devmap(
             snapshot,
             state_dir=state,
-            env={"OMNIKIT_STATE_DIR": str(state), "OMNIKIT_MEM": "off"},
+            env={**env, "OMNIKIT_MEM": "off"},
             home=tmp,
             include_breadth=True,
             git_runner=fake_git,
