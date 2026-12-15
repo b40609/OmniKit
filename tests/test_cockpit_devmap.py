@@ -426,3 +426,339 @@ def test_cli_summary_json_and_canvas(tmp_path: Path, capsys) -> None:
     assert devmap.main(["--state-dir", str(state_dir), "--snapshot", str(snap_p), "--no-worktrees", "--no-breadth", "--export-canvas", "--project", "demo_proj"]) == 0
     canvas = json.loads(capsys.readouterr().out)
     assert len(canvas["nodes"]) >= 5
+
+
+def test_readiness_marks_needs_confirmation_and_lists_can_do_now(tmp_path: Path, monkeypatch) -> None:
+    """外部前提不明、待決或有文字條件時，前沿必標 needs_confirmation（待確認）絕不誤報可開工，並列出可先做的平行工作。"""
+    monkeypatch.setattr(mem_gate, "_temp_roots", lambda _env: [str(tmp_path / "sandbox-temp")])
+    home, state_dir, env = _make_isolated_state(tmp_path)
+    repo = tmp_path / "work" / "delta_app"
+    wt_main = tmp_path / "work" / "delta_app"
+    wt_side = tmp_path / "work" / "wt-side-clean"
+    for d in (repo, wt_side):
+        d.mkdir(parents=True, exist_ok=True)
+    _write_spec(
+        state_dir,
+        "delta_app",
+        "S-2026-12-15-delta",
+        [
+            {"id": "DM-01", "title": "純資料層", "passes": True, "evidence": "ok"},
+            {"id": "DM-02", "title": "吸收外部定案後接線前端", "depends_on": ["DM-01"], "passes": False, "evidence": None},
+        ],
+    )
+
+    def fake_git(cwd: Path, args: list[str]) -> tuple[int, str]:
+        if args[:2] == ["worktree", "list"]:
+            return 0, (
+                f"worktree {wt_main}\nHEAD a1b2c3d4e5f6\nbranch refs/heads/main\n\n"
+                f"worktree {wt_side}\nHEAD f6e5d4c3b2a1\nbranch refs/heads/feat/parallel-side\n"
+            )
+        if args[:2] == ["status", "--porcelain"]:
+            return 0, ""
+        return 1, ""
+
+    snap = {
+        "schema_version": 2,
+        "contract_version": "2.1",
+        "projects": [
+            {
+                "id": "delta_app",
+                "name": "delta_app",
+                "path": str(repo),
+                "lane": "active",
+                "block_tier": "none",
+                "milestone": {"current_phase": "下坡", "milestones_done": 1, "milestones_total": 2, "pct": 50, "active_spec_id": "S-2026-12-15-delta", "source": "spec+now"},
+                "now": {"decisions": ["等確認最終定案"], "progress": {"summary": "下坡"}},
+                "t3": {"available": True, "threads": [{"thread_id": "t-run", "title": "平行壓測線", "status": "running", "open_pr_count": 1}]},
+            }
+        ],
+    }
+    dm = devmap.build_devmap(snap, state_dir=state_dir, env=env, home=home, scan_worktrees=True, include_breadth=False, git_runner=fake_git)
+    rd = dm["projects"]["delta_app"]["readiness"]
+    assert rd["external_check_needed"] is True
+    assert len(rd["frontier_checks"]) == 1
+    assert rd["frontier_checks"][0]["node_id"] == "DM-02"
+    assert rd["frontier_checks"][0]["status"] == "needs_confirmation"
+    assert any("待使用者決定" in r for r in rd["frontier_checks"][0]["reasons"])
+    assert any("外部前提" in r for r in rd["frontier_checks"][0]["reasons"])
+    assert any(it["kind"] == "worktree" and it["label"] == "feat/parallel-side" for it in rd["can_do_now"])
+    assert dm["projects"]["delta_app"]["meta"]["git_head"] == "main · a1b2c3d"
+
+
+def test_http_api_devmap_readonly_security_isolation_and_actions(tmp_path: Path, monkeypatch) -> None:
+    """驗證 GET /api/devmap、?project= 查詢、Tailscale 遠端零寫入、盲審隔離、以及 POST /api/devmap/action 安全護欄。"""
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from engine.cockpit import server
+
+    monkeypatch.setattr(mem_gate, "_temp_roots", lambda _env: [str(tmp_path / "sandbox-temp")])
+    home, state_dir, env = _make_isolated_state(tmp_path)
+    repo = tmp_path / "work" / "eps_app"
+    repo.mkdir(parents=True, exist_ok=True)
+    (state_dir / "cockpit").mkdir(parents=True, exist_ok=True)
+    (state_dir / "cockpit" / "config.json").write_text(
+        json.dumps({"projects": [{"id": "eps_app", "name": "eps_app", "path": str(repo), "domain": "personal"}]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    pdir = state_dir / "status" / "eps_app"
+    pdir.mkdir(parents=True, exist_ok=True)
+    (pdir / "NOW.md").write_text(
+        f"# eps_app\n- 專案路徑：`{repo}`\n\n## 完工路徑\n還有 1 步，完成 1 步（下坡）\n- [x] 地基\n- [ ] 接線\n\n## 等使用者決定的事\n- 確認視覺風格\n",
+        encoding="utf-8",
+    )
+    _write_spec(
+        state_dir,
+        "eps_app",
+        "S-2026-12-15-eps",
+        [
+            {"id": "E-01", "title": "地基完成", "passes": True, "evidence": "pytest ok"},
+            {"id": "E-02", "title": "確認前提後完成介面", "depends_on": ["E-01"], "passes": False, "evidence": None},
+        ],
+    )
+    (pdir / "devmap-branches.jsonl").write_text(
+        json.dumps({"id": "br-eps", "title": "延伸實驗", "why": "測試駁回", "kind": "breadth", "state": "draft"}, ensure_ascii=False) + "\n",
+        encoding="utf-8",
+    )
+
+    token = "devmap-test-token"
+    app = server.CockpitApp(
+        state_dir=state_dir,
+        home_dir=home,
+        default_repo_root=None,
+        t3_runner=lambda _p: [],
+        cache_ttl=0,
+        allowed_hosts={"box.example.ts.net"},
+        token=token,
+        mem_env=env,
+    )
+    httpd = server.create_server("127.0.0.1", 0, app=app)
+    port = httpd.server_address[1]
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+
+    def _req(path: str, *, method: str = "GET", body: dict | None = None, hdrs: dict | None = None, tok: str | None = token):
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
+        h = dict(hdrs or {})
+        if raw is not None:
+            h.setdefault("Content-Type", "application/json")
+        if method != "GET" and tok is not None:
+            h.setdefault("X-OmniKit-Token", tok)
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=raw, headers=h, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                return resp.status, dict(resp.headers), json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, dict(exc.headers), json.loads(exc.read().decode("utf-8"))
+
+    try:
+        before = _snapshot_tree(state_dir)
+        # 1. GET /api/devmap（全專案與單專案）必須純唯讀、帶 no-store、且零磁碟寫入
+        st, hdrs, dm = _req("/api/devmap?worktrees=0&breadth=0")
+        assert st == 200
+        assert "no-store" in (hdrs.get("Cache-Control") or "")
+        assert dm["schema_version"] == 1 and "eps_app" in dm["projects"]
+        assert dm["read_only"] is False
+        assert dm["projects"]["eps_app"]["readiness"]["external_check_needed"] is True
+        assert _snapshot_tree(state_dir) == before, "GET /api/devmap 必須 100% 零磁碟寫入"
+
+        # 2. 單專案查詢與非法／不存在專案錯誤處理
+        st_one, _, dm_one = _req("/api/devmap?project=eps_app&worktrees=0&breadth=0")
+        assert st_one == 200 and list(dm_one["projects"].keys()) == ["eps_app"]
+        assert _req("/api/devmap?project=no_such_proj&worktrees=0&breadth=0")[0] == 404
+        assert _req("/api/devmap?project=../escape")[0] == 400
+
+        # 3. Host 白名單與跨站阻擋、Tailscale 遠端只讀零寫入
+        assert _req("/api/devmap", hdrs={"Host": "evil.example"})[0] == 403
+        assert _req("/api/devmap", hdrs={"Sec-Fetch-Site": "cross-site"})[0] == 403
+        ts_hdrs = {"Host": f"box.example.ts.net:{port}", "Tailscale-User-Login": "viewer@example.test"}
+        st_ts, _, dm_ts = _req("/api/devmap?worktrees=0&breadth=0&refresh=1", hdrs=ts_hdrs)
+        assert st_ts == 200 and dm_ts["read_only"] is True
+        assert _snapshot_tree(state_dir) == before
+
+        # 4. POST /api/devmap/action 安全邊界：遠端、缺 token、壞 Origin、非字串一律擋下
+        action_url = "/api/devmap/action"
+        assert _req(action_url, method="POST", body={"project_id": "eps_app", "action": "defer", "text": "t"}, hdrs=ts_hdrs)[0] == 403
+        assert _req(action_url, method="POST", body={"project_id": "eps_app", "action": "defer", "text": "t"}, tok=None)[0] == 403
+        assert _req(action_url, method="POST", body={"project_id": "eps_app", "action": "defer", "text": "t"}, hdrs={"Origin": "http://evil.example"})[0] == 403
+        assert _req(action_url, method="POST", body={"project_id": "eps_app", "action": "defer", "text": ["bad"]})[0] == 400
+        assert _req(action_url, method="POST", body={"project_id": "ghost_proj", "action": "defer", "text": "t"})[0] == 404
+
+        # 5. 本機合法 defer 寫回 inbox considered、合法 reject 寫回 devmap-branches.jsonl
+        local_origin = {"Origin": f"http://127.0.0.1:{port}"}
+        st_def, _, res_def = _req(
+            action_url,
+            method="POST",
+            body={"project_id": "eps_app", "action": "defer", "text": "暫緩功能甲", "reason": "下週再議"},
+            hdrs=local_origin,
+        )
+        assert st_def == 200 and res_def["ok"] is True and res_def["added"] == 1
+
+        st_rej, _, res_rej = _req(
+            action_url,
+            method="POST",
+            body={"project_id": "eps_app", "action": "reject", "branch_id": "br-eps"},
+            hdrs=local_origin,
+        )
+        assert st_rej == 200 and res_rej["state"] == "rejected"
+
+        st_after, _, dm_after = _req("/api/devmap?project=eps_app&worktrees=0&breadth=0")
+        assert st_after == 200
+        assert any(c["text"] == "暫緩功能甲" for c in dm_after["projects"]["eps_app"]["depth"]["considered"])
+        assert dm_after["projects"]["eps_app"]["breadth"]["ai_branches"][0]["state"] == "rejected"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 6. 盲審隔離下 GET /api/devmap 遮罩記憶且 POST /api/devmap/action 回 403
+    iso_app = server.CockpitApp(
+        state_dir=state_dir,
+        home_dir=home,
+        default_repo_root=None,
+        t3_runner=lambda _p: [],
+        cache_ttl=0,
+        allowed_hosts=set(),
+        token=token,
+        mem_env={**env, "OMNIKIT_BLIND": "1"},
+    )
+    httpd_iso = server.create_server("127.0.0.1", 0, app=iso_app)
+    iso_port = httpd_iso.server_address[1]
+    threading.Thread(target=httpd_iso.serve_forever, daemon=True).start()
+    try:
+        req_get = urllib.request.Request(f"http://127.0.0.1:{iso_port}/api/devmap?project=eps_app&worktrees=0&breadth=1")
+        with urllib.request.urlopen(req_get, timeout=10) as resp:
+            dm_iso = json.loads(resp.read().decode("utf-8"))
+        assert dm_iso["capabilities"]["memory_isolated"] is True
+        assert dm_iso["projects"]["eps_app"]["depth"]["isolated"] is True
+        assert dm_iso["projects"]["eps_app"]["breadth"]["omnikeep_status"] == "isolated"
+
+        req_post = urllib.request.Request(
+            f"http://127.0.0.1:{iso_port}/api/devmap/action",
+            data=json.dumps({"project_id": "eps_app", "action": "defer", "text": "x"}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-OmniKit-Token": token},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(req_post, timeout=10)
+            raise AssertionError("盲審模式寫入應回 403")
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 403
+    finally:
+        httpd_iso.shutdown()
+        httpd_iso.server_close()
+
+
+def test_devmap_frontend_smoked_glass_and_more_menu_contract() -> None:
+    """靜態守門：驗證 :3780 開發地圖首頁採 CatOS v2 煙燻玻璃光學配方、零卡通 icon、保留三頁直達與行動端底線。"""
+    static = ROOT / "engine" / "cockpit" / "static"
+    html = (static / "index.html").read_text(encoding="utf-8")
+    css = (static / "style.css").read_text(encoding="utf-8")
+    js = (static / "app.js").read_text(encoding="utf-8")
+    sw = (static / "sw.js").read_text(encoding="utf-8")
+
+    # 1:1 煙燻玻璃核心配方（D-20261215-04）
+    assert 'data-mat="smoked"' in html
+    assert "rgba(9, 11, 16, 0.58)" in css
+    assert "blur(24px) saturate(135%)" in css
+    assert "#d4b272" in css and "#df9452" in css and "#24c98b" in css
+    # 首頁消費純唯讀 /api/devmap，不依賴舊輪詢
+    assert "/api/devmap" in js
+    assert "預演試算（未寫入" in js
+    assert "外部前提待確認" in js
+    # 頂欄「更多」保留既有三頁直達
+    assert 'id="more-popover"' in html
+    assert 'data-tab="settings"' in html and 'data-tab="health"' in html and 'data-tab="memory"' in html
+    assert 'CACHE_NAME = "omnikit-cockpit-v9"' in sw
+    # 遠端唯讀降級指令必走 inbox.py considered-add 且用單引號跳脫防 Shell 注入
+    assert "inbox.py consider " not in js
+    assert "inbox.py considered-add" in js
+    assert "function psQuote(" in js and "buildDeferCommand(" in js
+
+
+def test_unscanned_or_failed_worktree_never_falsely_marks_ready_and_snapshot_ts(tmp_path: Path, monkeypatch) -> None:
+    """回歸測試（R1 跨家審查抓出）：worktree 未掃描或 git status 失敗時絕不可靜默當 0 衝突放行；API 回傳真實快照時間。"""
+    from engine.cockpit import server
+
+    monkeypatch.setattr(mem_gate, "_temp_roots", lambda _env: [str(tmp_path / "sandbox-temp")])
+    home, state_dir, env = _make_isolated_state(tmp_path)
+    repo = tmp_path / "work" / "zeta_app"
+    wt_side = tmp_path / "work" / "wt-zeta-b"
+    for d in (repo, wt_side):
+        d.mkdir(parents=True, exist_ok=True)
+    _write_spec(
+        state_dir,
+        "zeta_app",
+        "S-2026-12-15-zeta",
+        [
+            {"id": "Z-01", "title": "base", "passes": True, "evidence": "ok"},
+            {"id": "Z-02", "title": "wire ui", "depends_on": ["Z-01"], "passes": False, "evidence": None},
+        ],
+    )
+
+    def git_conflict(cwd: Path, args: list[str]) -> tuple[int, str]:
+        if args[:2] == ["worktree", "list"]:
+            return 0, (
+                f"worktree {repo}\nHEAD aaaaaaa1\nbranch refs/heads/feat/a\n\n"
+                f"worktree {wt_side}\nHEAD bbbbbbb2\nbranch refs/heads/feat/b\n"
+            )
+        if args[:2] == ["status", "--porcelain"]:
+            return 0, " M engine/shared.py\n"
+        return 1, ""
+
+    def git_status_fail(cwd: Path, args: list[str]) -> tuple[int, str]:
+        if args[:2] == ["worktree", "list"]:
+            return git_conflict(cwd, args)
+        return 1, ""
+
+    snap = {
+        "schema_version": 2,
+        "contract_version": "2.1",
+        "generated_at": "2026-12-15T05:00:00Z",
+        "projects": [
+            {
+                "id": "zeta_app",
+                "name": "zeta_app",
+                "path": str(repo),
+                "lane": "active",
+                "block_tier": "none",
+                "milestone": {"active_spec_id": "S-2026-12-15-zeta", "source": "spec"},
+                "now": {},
+                "t3": {"available": False, "threads": []},
+            }
+        ],
+    }
+
+    # Case 1：完整掃描偵測到同檔衝突 -> 待確認
+    dm1 = devmap.build_devmap(snap, state_dir=state_dir, env=env, home=home, scan_worktrees=True, include_breadth=False, git_runner=git_conflict)
+    p1 = dm1["projects"]["zeta_app"]
+    assert p1["parallel"]["worktree_scan_status"] == "ok"
+    assert p1["readiness"]["frontier_checks"][0]["status"] == "needs_confirmation"
+    assert p1["readiness"]["can_do_now"] == []
+
+    # Case 2：scan_worktrees=False（未掃描）-> 絕不可誤標 ready_for_review 或塞進 can_do_now
+    dm2 = devmap.build_devmap(snap, state_dir=state_dir, env=env, home=home, scan_worktrees=False, include_breadth=False, git_runner=git_conflict)
+    p2 = dm2["projects"]["zeta_app"]
+    assert p2["parallel"]["worktree_scan_status"] == "skipped"
+    assert p2["readiness"]["external_check_needed"] is True
+    assert p2["readiness"]["frontier_checks"][0]["status"] == "needs_confirmation"
+    assert p2["readiness"]["can_do_now"] == []
+
+    # Case 3：git status 失敗／逾時 -> 必標 partial_error 與 needs_confirmation，且失敗 worktree 不得進入 can_do_now
+    dm3 = devmap.build_devmap(snap, state_dir=state_dir, env=env, home=home, scan_worktrees=True, include_breadth=False, git_runner=git_status_fail)
+    p3 = dm3["projects"]["zeta_app"]
+    assert p3["parallel"]["worktree_scan_status"] == "partial_error"
+    assert p3["parallel"]["worktree_scan_errors"] == 2
+    assert p3["readiness"]["external_check_needed"] is True
+    assert p3["readiness"]["frontier_checks"][0]["status"] == "needs_confirmation"
+    assert p3["readiness"]["can_do_now"] == []
+
+    # 驗證 server.get_devmap 保留磁碟快照真實時間戳
+    (state_dir / "cockpit").mkdir(parents=True, exist_ok=True)
+    (state_dir / "cockpit" / "snapshot.json").write_text(json.dumps(snap, ensure_ascii=False), encoding="utf-8")
+    app = server.CockpitApp(state_dir=state_dir, home_dir=home, default_repo_root=None, t3_runner=lambda _p: [], cache_ttl=0, allowed_hosts=set(), mem_env=env)
+    got = app.get_devmap(project_id="zeta_app", scan_worktrees=False, include_breadth=False)
+    assert got["snapshot_source"] == "disk"
+    assert got["snapshot_generated_at"] == "2026-12-15T05:00:00Z"
+
+

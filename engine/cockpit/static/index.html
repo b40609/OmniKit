@@ -3,12 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#131417" media="(prefers-color-scheme: dark)">
-  <meta name="theme-color" content="#fafafb" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#090b10">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="OmniKit">
-  <title>OmniKit 控制台</title>
+  <title>OmniKit 開發地圖</title>
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" type="image/svg+xml" href="/icon.svg">
   <link rel="apple-touch-icon" href="/icon.svg">
@@ -16,53 +15,172 @@
 </head>
 <body>
   <div class="ios-safe-top-shield" aria-hidden="true"></div>
-  <div class="app-shell">
+  <div class="app-shell v2-root" id="app-root" data-mat="smoked" data-surface="explore" data-density="detail">
+    <div class="v2-mist" aria-hidden="true"></div>
+
     <header class="topbar">
-      <div class="topbar-inner">
-        <div class="brand">
-          <span class="brand-mark" aria-hidden="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-              <circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="2.5" fill="currentColor" stroke="none"/>
-            </svg>
-          </span>
-          <span class="brand-name">OmniKit</span>
-          <span class="brand-meta" id="mode-meta">載入中</span>
+      <div class="v2-topbar">
+        <div class="v2-brand">
+          <button type="button" class="v2-brand-home" data-view="devmap" aria-label="返回 OmniKit 開發地圖">
+            <span class="v2-brand-mark" aria-hidden="true"></span>
+            <span class="v2-brand-title">OmniKit 開發地圖</span>
+          </button>
+          <span class="v2-brand-meta v2-num" id="head-meta">載入中</span>
+          <span class="v2-mode-pill" id="mode-meta">載入中</span>
         </div>
-        <nav class="desk-nav" aria-label="主分頁">
-          <button type="button" class="nav-tab" data-tab="settings">環境設定</button>
-          <button type="button" class="nav-tab" data-tab="health">健康診斷</button>
-          <button type="button" class="nav-tab" data-tab="memory">記憶瀏覽</button>
-        </nav>
+
+        <div class="v2-top-right">
+          <label class="v2-proj-select-wrap" id="devmap-proj-wrap">
+            <span class="visually-hidden">切換專案</span>
+            <select id="devmap-project" class="v2-proj-select" aria-label="切換專案"></select>
+          </label>
+
+          <div class="v2-seg" id="surface-seg" role="group" aria-label="焦點與全景">
+            <button type="button" class="v2-seg-btn" data-surface-btn="focus" data-active="false">日常焦點</button>
+            <button type="button" class="v2-seg-btn" data-surface-btn="explore" data-active="true">全景工作台</button>
+          </div>
+
+          <button type="button" class="v2-tool-btn" id="density-btn" aria-pressed="false" title="切換節點顯示密度">精簡</button>
+          <button type="button" class="v2-tool-btn" id="devmap-refresh" title="重新載入地圖投影">重整</button>
+
+          <div class="more-wrap">
+            <button type="button" class="v2-tool-btn" id="more-btn" aria-expanded="false" aria-haspopup="menu">更多 ▾</button>
+            <div class="v2-popover" id="more-popover" role="menu" hidden>
+              <button type="button" class="v2-pop-item" role="menuitem" data-view="devmap"><span>開發地圖</span><span class="v2-num">首頁</span></button>
+              <button type="button" class="v2-pop-item" role="menuitem" data-tab="settings"><span>環境設定</span><span class="v2-num">:3780</span></button>
+              <button type="button" class="v2-pop-item" role="menuitem" data-tab="health"><span>健康診斷</span><span class="v2-num">doctor</span></button>
+              <button type="button" class="v2-pop-item" role="menuitem" data-tab="memory"><span>記憶瀏覽</span><span class="v2-num" id="more-mem-meta">mem</span></button>
+            </div>
+          </div>
+        </div>
       </div>
     </header>
 
     <main class="app-scroll" id="main-scroll">
-      <div id="readonly-banner" class="notice notice-info" hidden>經 Tailscale 開啟：只能看。忘掉、標成已取代與設定請在這台電腦上開本機網址。</div>
+      <div id="readonly-banner" class="notice notice-info" hidden>經 Tailscale 開啟：只能看。擱置、忘掉、標成已取代與設定請在這台電腦上開本機網址（遠端可複製短指令）。</div>
       <div id="toast" class="notice" role="status" aria-live="polite" hidden></div>
 
+      <!-- 預設首頁：CatOS v2 煙燻玻璃開發地圖 -->
+      <section id="view-devmap" class="devmap-view" aria-label="開發地圖工作台">
+        <!-- Zoom 0 跨專案今日焦點條 -->
+        <div class="v2-focus-bar" id="focus-bar" aria-label="跨專案今日焦點">
+          <div class="v2-focus-summary" id="focus-summary">正在讀取本機唯讀開發地圖投影…</div>
+          <div class="v2-focus-chips" id="focus-chips"></div>
+        </div>
+
+        <!-- 主透感煙燻玻璃葉卡：2C 固定能力版圖 × 多視角旅程 -->
+        <section class="v2-leaf" aria-label="能力版圖與多視角旅程">
+          <div class="v2-card-head">
+            <div class="v2-head-left">
+              <h1 class="v2-head-title" id="board-title">能力版圖</h1>
+              <div class="v2-seg" role="group" aria-label="多視角旅程">
+                <button type="button" class="v2-seg-btn" data-p="all" data-active="false">全部 <span class="v2-tab-count" id="cnt-all">5</span></button>
+                <button type="button" class="v2-seg-btn" data-p="daily" data-active="true">日常拍板 <span class="v2-tab-count" id="cnt-daily">—</span></button>
+                <button type="button" class="v2-seg-btn" data-p="spec" data-active="false">規格路徑 <span class="v2-tab-count" id="cnt-spec">—</span></button>
+                <button type="button" class="v2-seg-btn" data-p="parallel" data-active="false">無須等我 <span class="v2-tab-count" id="cnt-parallel">—</span></button>
+              </div>
+            </div>
+
+            <button type="button" class="v2-switch-wrap" id="sim-btn" aria-pressed="false">
+              <span>試算定案</span>
+              <span class="v2-switch-sm" aria-hidden="true"><span class="v2-switch-sm-knob"></span></span>
+            </button>
+          </div>
+
+          <div class="v2-sim-strip" id="sim-banner" hidden>
+            <span id="sim-banner-text">預演試算（未寫入・0 Token）：模擬待確認前提放行後的下游路徑影響。</span>
+            <button type="button" class="v2-sim-reset" id="sim-reset">還原</button>
+          </div>
+
+          <div class="v2-stage" id="stage">
+            <div class="v2-mobile-flow" id="mobile-flow"></div>
+            <svg class="v2-wire-svg" id="wire-svg" aria-hidden="true"></svg>
+
+            <div class="v2-board" id="board">
+              <div class="v2-lane">
+                <div class="v2-lane-head"><span>感知入口</span><span class="v2-tab-count" id="lane-left-cnt">2</span></div>
+                <div class="v2-lane-body">
+                  <button type="button" class="v2-node" data-node="status" id="node-status"></button>
+                  <button type="button" class="v2-node" data-node="breadth" id="node-breadth"></button>
+                </div>
+              </div>
+
+              <div class="v2-lane">
+                <div class="v2-lane-head"><span>決策中樞</span><span class="v2-tab-count" id="lane-mid-cnt">—</span></div>
+                <div class="v2-lane-body centered">
+                  <button type="button" class="v2-node" data-node="spine" id="node-spine"></button>
+                </div>
+              </div>
+
+              <div class="v2-lane">
+                <div class="v2-lane-head"><span>執行沉澱</span><span class="v2-tab-count" id="lane-right-cnt">2</span></div>
+                <div class="v2-lane-body">
+                  <button type="button" class="v2-node" data-node="parallel" id="node-parallel"></button>
+                  <button type="button" class="v2-node" data-node="memory" id="node-memory"></button>
+                </div>
+              </div>
+            </div>
+
+            <div class="v2-foot">
+              <span class="v2-leg">
+                <span class="v2-leg-i"><span class="v2-leg-sw gold"></span>已接通旅程</span>
+                <span class="v2-leg-i"><span class="v2-leg-sw amber"></span>待確認焦點</span>
+                <span class="v2-leg-i"><span class="v2-leg-sw dash"></span>缺口 / 衝突</span>
+              </span>
+              <span class="v2-foot-meta" id="devmap-foot-meta">本機唯讀投影 · <span class="v2-num">0</span> Token</span>
+            </div>
+          </div>
+        </section>
+
+        <!-- 底部獨立煙燻玻璃檢視卡（呈現真實 DAG / 前提待確認 / 可先推進工作 / 衝突 / 決策與踩坑 / 廣度靈感） -->
+        <section class="v2-inspector" id="inspector" aria-label="節點細節與一手依據"></section>
+
+        <!-- 全景模式延伸：跨專案山丘分布（Zoom 0） -->
+        <section class="v2-leaf v2-hill-panel" id="hill-panel" aria-label="跨專案山丘分布" hidden>
+          <div class="v2-card-head">
+            <div class="v2-head-left">
+              <h2 class="v2-head-title">跨專案山丘全景</h2>
+              <span class="v2-sub-note">左坡探索定案 · 右坡執行收尾（點任一專案切換工作台）</span>
+            </div>
+            <span class="v2-tab-count" id="hill-count">—</span>
+          </div>
+          <div class="v2-hill-list" id="hill-list"></div>
+        </section>
+      </section>
+
+      <!-- 既有三頁：收進頂欄「更多」，完整保留功能與 URL hash 直達 -->
       <section id="tab-settings" class="tab-panel" aria-label="環境設定" hidden>
-        <div class="page-head">
-          <h1>環境設定</h1>
-          <p class="sub">這台電腦上的 OmniKit：規則版本、完工回執模式、按需啟動控制台（不開機自啟）。</p>
+        <div class="page-head row-between wrap">
+          <div>
+            <h1>環境設定</h1>
+            <p class="sub">這台電腦上的 OmniKit：規則版本、完工回執模式、按需啟動控制台（不開機自啟）。</p>
+          </div>
+          <button type="button" class="btn btn-sm" data-view="devmap">返回開發地圖</button>
         </div>
         <div id="settings-root" class="stack"><p class="muted">載入中…</p></div>
       </section>
 
       <section id="tab-health" class="tab-panel" aria-label="健康診斷" hidden>
-        <div class="page-head row-between">
+        <div class="page-head row-between wrap">
           <div>
             <h1>健康診斷</h1>
             <p class="sub">等同 <code>omnikit doctor</code>：檢查三家設定、技能連結、規則與狀態目錄。</p>
           </div>
-          <button type="button" class="btn" id="health-run">重新檢查</button>
+          <div class="btn-row">
+            <button type="button" class="btn btn-sm" data-view="devmap">返回開發地圖</button>
+            <button type="button" class="btn btn-sm" id="health-run">重新檢查</button>
+          </div>
         </div>
         <div id="health-root" class="stack"><p class="muted">切到這頁才會跑，請稍候…</p></div>
       </section>
 
       <section id="tab-memory" class="tab-panel" aria-label="記憶瀏覽" hidden>
-        <div class="page-head">
-          <h1>記憶瀏覽</h1>
-          <p class="sub">跨對話記憶：只能看、搜、忘掉與標成已取代；決策要使用者拍板，網頁上唯讀。</p>
+        <div class="page-head row-between wrap">
+          <div>
+            <h1>記憶瀏覽</h1>
+            <p class="sub">跨對話記憶：只能看、搜、忘掉與標成已取代；決策要使用者拍板，網頁上唯讀。</p>
+          </div>
+          <button type="button" class="btn btn-sm" data-view="devmap">返回開發地圖</button>
         </div>
         <div class="mem-toolbar">
           <label class="field">
@@ -77,12 +195,6 @@
         <div id="mem-root" class="stack"><p class="muted">載入中…</p></div>
       </section>
     </main>
-
-    <nav class="mobile-nav" aria-label="主分頁">
-      <button type="button" class="mnav-btn" data-tab="settings"><span>環境設定</span></button>
-      <button type="button" class="mnav-btn" data-tab="health"><span>健康診斷</span></button>
-      <button type="button" class="mnav-btn" data-tab="memory"><span>記憶瀏覽</span></button>
-    </nav>
   </div>
   <script src="/app.js" defer></script>
 </body>
