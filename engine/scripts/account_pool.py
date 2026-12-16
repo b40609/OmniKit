@@ -1733,6 +1733,41 @@ def _agy_dispatch_models(pol, mine, iid, state_doc, now_dt, rates):
     }
 
 
+GEMINI_IMPORTANT = frozenset({"high", "higher", "verify", "architecture"})
+
+
+def gemini_budget(status, level, pending=()):
+    """評估單一 Gemini 帳號。預留是規劃值（週、5h 百分點），不寫回供應商用量。"""
+    def estimate(task_level):
+        return (3, 9) if task_level in GEMINI_IMPORTANT else (1, 3)
+
+    st = status or {}
+    pending = list(pending)
+    costs = [estimate(other) for other in pending]
+    budget = estimate(level)
+    remaining = []
+    parts = []
+    reason = ""
+    for i, (key, label) in enumerate((("weekly", "週"), ("five_hour", "5h"))):
+        raw = st.get(f"{key}_remaining_pct")
+        if raw is None or st.get(f"{key}_reset_passed"):
+            parts.append(f"{label}未知")
+            continue
+        left = raw - sum(cost[i] for cost in costs)
+        parts.append(f"{label}{raw:g}%")
+        remaining.append(left)
+        if left <= 5:
+            reason = f"{label}可用 <= 5%，停止自動派工"
+        elif not reason and left <= 15 and level not in GEMINI_IMPORTANT:
+            reason = f"{label}可用 <= 15%，保留給重要任務"
+        elif not reason and left < budget[i]:
+            reason = f"{label}不足本次預估用量"
+    low = min(remaining, default=None)
+    band = 3 if low is None else 2 if low <= 15 else 1 if low <= 30 else 0
+    text = "、".join(parts) + f"，待結 {len(costs)}，預估週/5h {budget[0]}/{budget[1]} 百分點"
+    return {"blocked": reason, "band": band, "pending": len(costs), "text": text}
+
+
 def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=None, candidates=None):
     """顯示視圖（quota_view_data）與接手計畫（failover_plan）共用的 Antigravity 模型桶派工資格判定。
     正交回傳：quota_state（僅額度面）與 dispatch_allowed（自動派工資格，含帳號／桶阻斷與額度見底）。"""
@@ -1743,6 +1778,10 @@ def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=N
         q_state = "known_exhausted"
     else:
         q_state = (bstat or {}).get("quota_state") or "unknown"
+    if bucket_key == "gemini" and not blk and q_state != "known_exhausted":
+        reserve = gemini_budget(bstat, "medium")["blocked"]
+        if reserve:
+            blk, why, code = True, reserve + "（" + bstat["text"] + "）", "quota_reserve"
     auto_ok = bool(row.get("auto", (False,))[0])
     dispatch_allowed = auto_ok and (candidates is None or bool(candidates)) and (not blk) and (not bool(bstat and bstat.get("exhausted")))
     return {
@@ -1788,7 +1827,8 @@ def select_agy_instances(rows, mine, state_doc, *, bucket="gemini", now=None, ho
         ends_first = fresh and end is not None and end > now_dt and (w_reset is None or end < w_reset)
         eff_reset = (end if ends_first else w_reset) if fresh else None
         exhausted = bool(st and st["exhausted"])
-        eligible = auto_ok and not blk and not exhausted
+        reserve = gemini_budget(st, "verify")["blocked"] if bucket == "gemini" else ""
+        eligible = auto_ok and not blk and not exhausted and not reserve
         expiring = bool(eligible and fresh and eff_reset and eff_reset > now_dt
                         and (eff_reset - now_dt).total_seconds() < EXPIRING_SOON_SEC
                         and (w_rem is None or w_rem > 0))
@@ -1798,6 +1838,8 @@ def select_agy_instances(rows, mine, state_doc, *, bucket="gemini", now=None, ho
             why = blk_why
         elif exhausted:
             why = f"額度見底（{st['text']}）"
+        elif reserve:
+            why = reserve
         elif fresh:
             why = (f"距重置剩 {fmt_remain(eff_reset, now_dt)}（< 48 小時，快到期的額度先燒完）；" if expiring else "") + (st["text"] or "有新鮮額度")
         elif st and age_sec is not None and age_sec > fresh_sec:
@@ -1805,6 +1847,7 @@ def select_agy_instances(rows, mine, state_doc, *, bucket="gemini", now=None, ho
         else:
             why = "尚無可用的額度觀測，視為未知（照 profile 順序）" + (f"；{st['text']}" if st and st["text"] else "")
         cands.append({"instance": iid, "eligible": eligible, "fresh": fresh, "expiring_soon": expiring,
+                      "bucket_status": st,
                       "w_rem": w_rem, "w_reset_ts": eff_reset.timestamp() if eff_reset else None,
                       "age_sec": age_sec, "order": order.get(iid, 999), "why": why})
 

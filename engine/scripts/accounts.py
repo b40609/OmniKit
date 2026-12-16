@@ -361,13 +361,10 @@ def probe_agy_cli_models(*, which_fn=None, runner=None, timeout: int = 15, envir
     return parsed, None
 
 
-def infer_t3_instance_classes(iid, driver, pol=None, *, home=None, environ=None, opt_in=()) -> list[str]:
-    """依 T3 實例本機模型快取（白名單投影，不讀 auth）推導可用模型類別；無快取或無交集時退回 driver 預設類別（Q20）。"""
+def cached_model_ids(iid, *, home=None, environ=None):
+    """只讀 T3 模型白名單。空集合表示未取得清單，不能據此擴大授權。"""
     import homes
 
-    defaults = list(DEFAULT_CLASSES_BY_DRIVER.get(driver, ()))
-    if driver not in DEFAULT_CLASSES_BY_DRIVER:
-        return []
     home_p = Path(home) if home is not None else Path.home()
     env = os.environ if environ is None else environ
     t3_base = homes.t3_base_dir(home_p, env)
@@ -380,6 +377,15 @@ def infer_t3_instance_classes(iid, driver, pol=None, *, home=None, environ=None,
                 vis_norm = {norm(m.get("id")) for m in ((proj or {}).get("models") or []) if m.get("id")}
             except (OSError, UnicodeDecodeError, cachescan.CacheFormatError):
                 vis_norm = set()
+    return vis_norm
+
+
+def infer_t3_instance_classes(iid, driver, pol=None, *, home=None, environ=None, opt_in=()) -> list[str]:
+    """依 T3 實例本機模型快取（白名單投影，不讀 auth）推導可用模型類別；無快取或無交集時退回 driver 預設類別（Q20）。"""
+    defaults = list(DEFAULT_CLASSES_BY_DRIVER.get(driver, ()))
+    if driver not in DEFAULT_CLASSES_BY_DRIVER:
+        return []
+    vis_norm = cached_model_ids(iid, home=home, environ=environ)
     if not vis_norm or not isinstance(pol, dict):
         return defaults
     mc = pol.get("model_classes") or {}
@@ -1385,6 +1391,7 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
     roles_all = role_models(pol)
     pdoc = account_pool.load_dispatch_state(state) if pool_doc is None else pool_doc
     shared_agy = account_pool.deskcat_agy_snapshot() if any(r["driver"] == "antigravity" for r in rows) else {}
+    catalogs = {}
 
     def judge(iid, model):
         if iid == "native":
@@ -1450,6 +1457,11 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
             status = account_pool._agy_bucket_status(observed, bucket, account_pool.utc_now(None))
             if status and status["exhausted"]:
                 return False, f"{bucket} 額度已用盡，{status['text']}"
+            if bucket == "gemini":
+                if iid not in catalogs:
+                    catalogs[iid] = cached_model_ids(iid)
+                if catalogs[iid] and norm(model) not in catalogs[iid]:
+                    return False, "T3 模型清單未列出此模型"
         st, mwhy = model_status(model, avail.get(iid), mine, rates, role_models(pol, r["driver"]), driver=r["driver"])
         if st == "filtered":
             return False, mwhy
