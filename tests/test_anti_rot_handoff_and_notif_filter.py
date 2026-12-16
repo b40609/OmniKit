@@ -215,3 +215,145 @@ def test_agy_waterline_yellow_stop_and_red_pretool_once_with_blind_isolation(
         "continuationActive": False,
     }
     assert harness_hooks.handle(blind_stop, env=env) == {}
+
+
+def test_r1_review_regressions_token_mask_multiblock_stop_gate_and_linear_perf(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #108 R1 4 項 P1 ＋ 2 項 P2 回歸：中文緊鄰 token 遮罩與讀回清洗、多區塊通知不吃後續原話、Stop 防重不吞紅燈、52k 截斷線性效能、壓縮併入 NOW.md 交接與無問號問句排除。"""
+    import time
+
+    home, state, proj, env = _setup_iso_env(tmp_path, monkeypatch)
+
+    # P1-A：中文緊貼 token=合成值 必被遮罩，絕不落盤或於換手回傳；舊檔含非字串或未遮罩項讀回也清洗
+    marker = "DUMMY" + ("X" * 18)
+    doc_a = anti_rot.empty_anchors("r1-mask")
+    anti_rot._record_user_prompt(doc_a, "前" * 400 + f"。禁止印出token={marker}", "", [])
+    saved_f = anti_rot.save_anchors(doc_a, env=env, state_dir=state, home=home)
+    assert saved_f is not None
+    assert marker not in saved_f.read_text(encoding="utf-8")
+    rendered_a = anti_rot.render_six_checks(anti_rot.load_anchors("r1-mask", env=env, state_dir=state, home=home), trigger="handoff")
+    assert marker not in rendered_a
+    # 讀回髒檔（含非字串與舊未遮罩條目）亦重新清洗
+    raw_doc = json.loads(saved_f.read_text(encoding="utf-8"))
+    raw_doc["safety_decisions"] = [123, None, f"禁止印出token={marker}", "嚴禁自動部署正式環境"]
+    saved_f.write_text(json.dumps(raw_doc, ensure_ascii=False), encoding="utf-8")
+    reloaded = anti_rot.load_anchors("r1-mask", env=env, state_dir=state, home=home)
+    assert all(isinstance(x, str) and marker not in x for x in reloaded["safety_decisions"])
+    assert "嚴禁自動部署正式環境" in reloaded["safety_decisions"]
+
+    # P1-B：Codex response_item 多 input_text 區塊與 T3 雙 <user_request> 中，派工通知絕不吃掉後續獨立使用者指令
+    notif_line = "Delegated task node:delegated-task:a (A) in child thread abc-123 [completed]:\r\nOK"
+    user_cmd = "定案禁止部署正式環境。"
+    doc_b = anti_rot.empty_anchors("r1-blocks")
+    anti_rot._process_entry(
+        doc_b,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": notif_line}, {"type": "input_text", "text": user_cmd}],
+            },
+        },
+        0,
+        [],
+    )
+    assert any(user_cmd in vp for vp in doc_b["verbatim_prompts"])
+    assert any("定案禁止部署正式環境" in sd for sd in doc_b["safety_decisions"])
+
+    dual_t3 = (
+        "<USER_REQUEST>\n<t3_code_instructions>rules</t3_code_instructions>\n"
+        f"<user_request>\n{notif_line}\n</user_request>\n"
+        f"<user_request>\n{user_cmd}\n</user_request>\n</USER_REQUEST>"
+    )
+    assert user_cmd in anti_rot.clean_user_prompt(dual_t3)
+
+    # P1-C：AGY 未傳 continuationActive 時，499 步 Stop 黃燈 -> +1 步 Stop 放行但不偷核銷 red -> 下次 PreToolUse 必送達紅燈
+    tf_c = tmp_path / "r1-stop-red.jsonl"
+    lines_c = [json.dumps({"type": "USER_INPUT", "content": "開始任務"}, ensure_ascii=False)]
+    lines_c.extend(
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "content": f"s{i}"}, ensure_ascii=False)
+        for i in range(498)
+    )
+    tf_c.write_text("\n".join(lines_c) + "\n", encoding="utf-8")
+    p_stop = {
+        "hookEventName": "Stop",
+        "conversationId": "r1-lost-red",
+        "workspacePaths": [str(proj)],
+        "transcriptPath": str(tf_c),
+    }
+    p_pre = {**p_stop, "hookEventName": "PreToolUse", "toolCall": {"name": "read_file", "args": {"Path": str(proj / "x.py")}}}
+    r1 = harness_hooks.handle(p_stop, env=env) or {}
+    assert r1.get("decision") == "continue" and "黃燈" in r1.get("reason", "")
+    with tf_c.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "step-500"}, ensure_ascii=False) + "\n")
+    r2 = harness_hooks.handle(p_stop, env=env) or {}
+    assert r2 == {}
+    assert anti_rot.load_anchors("r1-lost-red", env=env, state_dir=state, home=home)["hook_state"]["notified_waterline"] == "yellow"
+    r3 = harness_hooks.handle(p_pre, env=env) or {}
+    assert r3.get("decision") == "allow" and "紅燈" in r3.get("reason", "")
+    assert anti_rot.load_anchors("r1-lost-red", env=env, state_dir=state, home=home)["hook_state"]["notified_waterline"] == "red"
+    assert harness_hooks.handle(p_stop, env=env) == {}
+
+    # P1-D：52,020 字截斷通知線性時間處理（絕無平方級回溯）
+    t0 = time.perf_counter()
+    assert anti_rot.clean_user_prompt("Delegated task node:" + ("a" * 52000)) == "Delegated task node:" + ("a" * 52000)
+    assert (time.perf_counter() - t0) < 0.5
+
+    # P2-1 & P2-2：壓縮同時跨黃燈之 Six Checks 含主動交接 NOW.md；無問號「是否…」不收、4 字硬禁令「不要部署」收錄、截斷狀態通知濾除
+    tf_p2 = tmp_path / "r1-p2-compact.jsonl"
+    p2_lines = [json.dumps({"type": "USER_INPUT", "content": "任務開始"}, ensure_ascii=False)]
+    p2_lines.extend(
+        json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "content": f"k{i}"}, ensure_ascii=False)
+        for i in range(298)
+    )
+    p2_lines.append(
+        json.dumps({"type": "CHECKPOINT", "source": "SYSTEM", "content": "# Resuming from a compaction\n(truncated)"}, ensure_ascii=False)
+    )
+    tf_p2.write_text("\n".join(p2_lines) + "\n", encoding="utf-8")
+    p_p2 = {
+        "hookEventName": "PreToolUse",
+        "conversationId": "r1-p2-comp",
+        "workspacePaths": [str(proj)],
+        "transcriptPath": str(tf_p2),
+        "toolCall": {"name": "read_file", "args": {"Path": str(proj / "a.py")}},
+    }
+    rec_p2 = harness_hooks.handle(p_p2, env=env) or {}
+    assert "NOW.md" in rec_p2.get("reason", "")
+    assert len(rec_p2.get("reason", "").encode("utf-8")) <= anti_rot.MAX_INJECT_BYTES
+    assert anti_rot._extract_safety_decisions("是否禁止部署正式環境。不要部署。") == ["不要部署"]
+    assert anti_rot.clean_user_prompt(notif_line.split("]")[0]) == ""
+
+    # 追加加固邊界：前綴變數名／中文冒號／Claude 多 text 區塊與 T3 外框混排皆安全遮罩且不吞指令
+    m2 = "SYNTH" + ("Z" * 16)
+    doc_extra = anti_rot.empty_anchors("r1-extra-mask")
+    anti_rot._record_user_prompt(
+        doc_extra,
+        f"禁止印出my_token={m2}。禁止印出密碼：{m2}。定案只跑測試。",
+        "",
+        [],
+    )
+    assert m2 not in json.dumps(doc_extra, ensure_ascii=False)
+    assert any("定案只跑測試" in sd for sd in doc_extra["safety_decisions"])
+
+    doc_cl = anti_rot.empty_anchors("r1-claude-blocks")
+    anti_rot._process_entry(
+        doc_cl,
+        {
+            "type": "user",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": notif_line},
+                    {"type": "text", "text": user_cmd},
+                ],
+            },
+        },
+        0,
+        [],
+    )
+    assert any(user_cmd in vp for vp in doc_cl["verbatim_prompts"])
+    assert any("定案禁止部署正式環境" in sd for sd in doc_cl["safety_decisions"])
+
+
