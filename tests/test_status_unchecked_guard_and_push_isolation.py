@@ -204,3 +204,133 @@ def test_save_push_isolated_with_dirty_other_project_behind_zero_ahead_and_confl
         assert r_conf["ok"] is False and r_conf["committed"] is True and r_conf["pushed"] is False
         assert p_other.read_text(encoding="utf-8") == dirty_other_text
         assert untracked_other.read_text(encoding="utf-8") == "untracked note\n"
+
+
+def test_r1_review_regressions_staged_preservation_conflict_abort_and_guard_bypasses(tmp_path: Path) -> None:
+    """PR #109 R1 回歸：H1 衝突禁推無未合併索引、H2 保護他案已暫存 STAGED 與工作檔 LOCAL、P2 訊息誠實、G1 一對一配對不碰撞、G2 rename 來源檢查、G3 BOM 處理、G4 NTFS junction 拒認。"""
+    with _short_work_dir(tmp_path) as work_dir:
+        def _git(cwd: Path, env: dict[str, str], *args: str) -> str:
+            return subprocess.check_output(
+                ["git", "-c", "core.longpaths=true", "-c", "user.name=Demo", "-c", "user.email=demo@example.com", *args],
+                cwd=str(cwd),
+                env=env,
+                encoding="utf-8",
+                errors="replace",
+                stderr=subprocess.STDOUT,
+            ).rstrip()
+
+        # H1 / H2 / P2：覆蓋 equal / clean / stash / untracked / same 五組情境
+        for case in ("equal", "clean", "stash", "untracked", "same"):
+            sub = work_dir / f"case_{case}"
+            state, env = _iso_git_env(sub)
+            sdir = status_mod.status_dir(state)
+            bare, peer = sub / "remote.git", sub / "peer"
+            for rel, body in (
+                ("A/NOW.md", "baseA\n"),
+                ("B/NOW.md", "baseB\n"),
+                ("B/delete.md", "old\n"),
+                ("B/dirty.md", "old\n"),
+            ):
+                fp = sdir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(body, encoding="utf-8")
+            assert status_mod.init_status(state=state, extra_env=env)["ok"] is True
+            _git(sub, env, "init", "--bare", "-q", "-b", "main", "remote.git")
+            assert status_mod.bind_remote(os.path.relpath(bare, sdir), state=state, extra_env=env)["ok"] is True
+
+            if case != "equal":
+                _git(sub, env, "clone", "-q", "remote.git", "peer")
+                remote_rel = {"stash": "B/NOW.md", "untracked": "B/draft.md", "same": "A/NOW.md"}.get(case, "peer.md")
+                rf = peer / remote_rel
+                rf.parent.mkdir(parents=True, exist_ok=True)
+                rf.write_text("REMOTE\n", encoding="utf-8")
+                _git(peer, env, "add", "-A")
+                _git(peer, env, "commit", "-qm", "peer")
+                _git(peer, env, "push", "-q")
+
+            (sdir / "B" / "NOW.md").write_text("STAGED\n", encoding="utf-8")
+            _git(sdir, env, "add", "B/NOW.md")
+            (sdir / "B" / "NOW.md").write_text("LOCAL\n", encoding="utf-8")
+            (sdir / "B" / "dirty.md").write_text("dirty\n", encoding="utf-8")
+            (sdir / "B" / "delete.md").unlink()
+            (sdir / "B" / "draft.md").write_text("DRAFT\n", encoding="utf-8")
+            (sdir / "A" / "NOW.md").write_text("localA\n", encoding="utf-8")
+
+            before_b = _git(sdir, env, "status", "--porcelain", "--", "B")
+            assert _git(sdir, env, "show", ":B/NOW.md") == "STAGED"
+
+            res = status_mod.save_status(state=state, rel_paths=["A/NOW.md"], message="test", push=True, extra_env=env)
+            after_b = _git(sdir, env, "status", "--porcelain", "--", "B")
+            unmerged = _git(sdir, env, "ls-files", "-u")
+            stash_list = _git(sdir, env, "stash", "list")
+            remote_a = _git(bare, env, "show", "main:A/NOW.md")
+
+            assert unmerged == ""
+            assert stash_list == ""
+            assert not list((sdir / ".git").glob("rebase-*"))
+            assert after_b == before_b
+            assert _git(sdir, env, "show", ":B/NOW.md") == "STAGED"
+            assert (sdir / "B" / "NOW.md").read_text(encoding="utf-8").strip() == "LOCAL"
+            assert (sdir / "B" / "draft.md").read_text(encoding="utf-8").strip() == "DRAFT"
+            assert not (sdir / "B" / "delete.md").exists()
+            assert (sdir / "B" / "dirty.md").read_text(encoding="utf-8").strip() == "dirty"
+
+            if case in ("equal", "clean"):
+                assert res["ok"] is True and res["pushed"] is True and remote_a == "localA"
+                if case == "clean":
+                    assert (sdir / "peer.md").is_file()
+            else:
+                expected_remote_a = "REMOTE" if case == "same" else "baseA"
+                assert res["ok"] is False and res["pushed"] is False and remote_a == expected_remote_a
+                if case == "untracked":
+                    assert "已保留於 git stash" not in res["note"]
+
+        # G1 / G2 / G3 / G4：防丟守衛 4 類漏判回歸
+        task = "- [ ] 備份資料庫到異地"
+        prefix = "- [ ] 執行整合測試："
+        link = "- [ ] [登入驗收流程](https://example.com) "
+        header = "# Demo\n" + ("line\n" * 40)
+        guard_cases = [
+            ("G1-topic", f"{prefix}登入\n{prefix}結帳\n", f"{prefix}登入\n"),
+            ("G1-link", f"{link}桌機版\n{link}手機版\n", f"{link}桌機版\n"),
+            ("G1-count", f"{task}\n{task}\n", f"{task}\n"),
+            ("G2", f"{header}{task}\n", header),
+            ("G3", f"\ufeff{task}\n", "# empty\n"),
+            ("G4", f"{task}\n", "# empty\n"),
+        ]
+        for label, old_txt, new_txt in guard_cases:
+            sub = work_dir / f"guard_{label}"
+            state, env = _iso_git_env(sub)
+            sdir = status_mod.status_dir(state)
+            now_f = sdir / "Demo" / "NOW.md"
+            now_f.parent.mkdir(parents=True, exist_ok=True)
+            now_f.write_bytes(old_txt.encode("utf-8"))
+            assert status_mod.init_status(state=state, extra_env=env)["ok"] is True
+
+            paths: list[str] | None = ["Demo/NOW.md"]
+            if label == "G2":
+                _git(sdir, env, "mv", "Demo/NOW.md", "Demo/notes.md")
+                (now_f.parent / "notes.md").write_text(new_txt, encoding="utf-8")
+                _git(sdir, env, "add", "Demo/notes.md")
+                paths = None
+            else:
+                now_f.write_text(new_txt, encoding="utf-8")
+
+            if label == "G4":
+                ext_dir = sub / "other"
+                ext_dir.mkdir(parents=True, exist_ok=True)
+                (ext_dir / "a.md").write_text(f"{task}\n", encoding="utf-8")
+                if os.name == "nt":
+                    subprocess.run(
+                        ["cmd", "/d", "/c", "mklink", "/J", str(now_f.parent / "archive"), str(ext_dir)],
+                        cwd=str(sdir),
+                        env=env,
+                        check=True,
+                        capture_output=True,
+                    )
+                else:
+                    (now_f.parent / "archive").symlink_to(ext_dir, target_is_directory=True)
+
+            r_guard = status_mod.save_status(state=state, rel_paths=paths, message=f"test-{label}", extra_env=env)
+            assert r_guard["ok"] is False and r_guard["committed"] is False, (label, r_guard)
+
