@@ -546,4 +546,81 @@ def test_r2_review_regressions_mask_codex_blocks_deferred_acks_and_overlap_water
     assert any("紅燈" in s for s in (_call(p_d, pre=True), _call(p_d)))
 
 
+def test_r3_review_regressions_concat_keys_symbol_passwords_long_key_and_linear_dedup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #108 R3 末輪三項 P1 回歸：無分隔符敏感鍵名（accesstoken/REFRESHTOKEN/CLIENTSECRET/secretkey/privatekey）、含 >/</）/ab! 符號密碼、超長鍵名與 60,000 句線性去重。"""
+    import time
+
+    home, state, proj, env = _setup_iso_env(tmp_path, monkeypatch)
+    m = "DUMMY" + ("X" * 18)
+
+    def _run_probe(sid: str, raw: str) -> None:
+        tf = tmp_path / f"{sid}.jsonl"
+        tf.write_text(json.dumps({"type": "USER_INPUT", "content": raw}, ensure_ascii=False) + "\n", encoding="utf-8")
+        p = {
+            "hookEventName": "PreToolUse",
+            "conversationId": sid,
+            "workspacePaths": [str(proj)],
+            "transcriptPath": str(tf),
+            "toolCall": {"name": "read_file", "args": {"Path": str(proj / "x.py")}},
+        }
+        first = (harness_hooks.handle({**p, "providerInstanceId": "ag_a"}, env=env) or {}).get("reason", "")
+        apath = anti_rot.anchors_path(sid, env=env, state_dir=state, home=home)
+        assert m not in apath.read_text(encoding="utf-8"), sid
+        second = (harness_hooks.handle({**p, "providerInstanceId": "ag_b"}, env=env) or {}).get("reason", "")
+        doc = anti_rot.load_anchors(sid, env=env, state_dir=state, home=home)
+        assert m not in first and m not in second and m not in str(doc["safety_decisions"]), sid
+        assert "換手" in second, sid
+        # 舊檔讀回三欄亦完整遮罩
+        old_doc = anti_rot.empty_anchors(sid)
+        old_doc["verbatim_prompts"] = [raw]
+        old_doc["user_prompts"] = [{"turn": 1, "ts": "", "preview": raw, "has_numbered_items": False, "has_questions": False}]
+        old_doc["safety_decisions"] = [raw]
+        apath.write_text(json.dumps(old_doc, ensure_ascii=False), encoding="utf-8")
+        reloaded = anti_rot.load_anchors(sid, env=env, state_dir=state, home=home)
+        for field in ("verbatim_prompts", "user_prompts", "safety_decisions"):
+            assert m not in str(reloaded[field]), (sid, field)
+
+    heads = [
+        "accesstoken=",
+        "REFRESHTOKEN=",
+        "CLIENTSECRET=",
+        "secretkey=",
+        "privatekey=",
+        "password=YYYY>",
+        "password=YYYY<",
+        "password=YYYY）",
+        "password=YYYY)ab!",
+        ("A_" * 150) + "TOKEN=",
+    ]
+    for idx, head in enumerate(heads):
+        _run_probe(f"r3-case-{idx}", f"禁止印出 {head}{m}")
+    _run_probe("r3-late", ("前" * 400) + f"。禁止印出 accesstoken={m}")
+
+    # P1-3：60,000 句不同編號安全定案於 PreToolUse 線性時間完成（遠低於 10 秒預算）
+    tf_perf = tmp_path / "r3-perf-60k.jsonl"
+    big_raw = "".join(f"禁止{i:05d}。" for i in range(60000))
+    tf_perf.write_text(
+        json.dumps({"type": "USER_INPUT", "content": big_raw}, ensure_ascii=False)
+        + "\n"
+        + json.dumps({"type": "CHECKPOINT", "source": "SYSTEM", "content": "# Resuming from a compaction\n(truncated)"})
+        + "\n",
+        encoding="utf-8",
+    )
+    p_perf = {
+        "hookEventName": "PreToolUse",
+        "conversationId": "r3-perf-60k",
+        "workspacePaths": [str(proj)],
+        "transcriptPath": str(tf_perf),
+        "toolCall": {"name": "read_file", "args": {"Path": str(proj / "x.py")}},
+    }
+    t0 = time.perf_counter()
+    msg_perf = (harness_hooks.handle(p_perf, env=env) or {}).get("reason", "")
+    elapsed = time.perf_counter() - t0
+    assert "原件必讀" in msg_perf
+    assert elapsed < 3.0, f"60k safety_decisions took {elapsed:.3f}s"
+
+
+
 

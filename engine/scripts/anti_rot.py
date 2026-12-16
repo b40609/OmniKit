@@ -108,7 +108,43 @@ _REDACT_RES: tuple[tuple[re.Pattern[str], str], ...] = (
 )
 
 _SENSITIVE_KEY_SINGLE_TOKENS = frozenset(
-    {"apikey", "token", "secret", "password", "passwd", "credential", "cookie"}
+    {
+        "apikey",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "bottoken",
+        "clientsecret",
+        "privatekey",
+        "secretkey",
+        "accesskey",
+        "sessiontoken",
+        "idtoken",
+        "oauthtoken",
+        "apitoken",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "credential",
+        "credentials",
+        "cookie",
+        "cookies",
+    }
+)
+_SENSITIVE_KEY_SUFFIX_TOKENS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "apikey",
+    "privatekey",
+    "secretkey",
+    "accesskey",
+    "credential",
+    "credentials",
 )
 _SENSITIVE_KEY_PAIR_TOKENS = frozenset(
     {("api", "key"), ("private", "key"), ("secret", "key"), ("access", "key")}
@@ -117,18 +153,14 @@ _SENSITIVE_ZH_KEY_SUFFIXES = ("金鑰", "密鑰", "密碼", "憑證")
 _NON_SECRET_LITERAL_VALS = frozenset(
     {"true", "false", "none", "null", "yes", "no", "ok", "無", "否", "是", "空"}
 )
-_KV_HEAD_RE = re.compile(
-    r"(?:"
-    r"(['\"`])([A-Za-z0-9][A-Za-z0-9_./-]{0,255})\1"
-    r"|(?<![A-Za-z0-9_])([A-Za-z0-9][A-Za-z0-9_-]{0,255})(?![A-Za-z0-9_])"
-    r"|(['\"`]?)(金鑰|密鑰|密碼|憑證)\4"
-    r")(\s*[:=：＝]\s*)"
-)
+_KV_SEP_RE = re.compile(r"[:=：＝]")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _UNMASKED_ASCII_SECRET_RESIDUAL_RE = re.compile(r"(?<![A-Za-z0-9_/\\.-])[A-Za-z0-9_+/=-]{12,}(?![A-Za-z0-9_/\\.-])")
-_KV_HARD_STOP_CHARS = frozenset(" \t\r\n（）<>")
-_KV_SENTENCE_OR_STRUCT_STOP_CHARS = frozenset("\",;{}[]()'，。；")
-_ASCII_TOKEN_CHAR_RE = re.compile(r"[A-Za-z0-9_+/=-]")
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+_NEXT_KV_START_RE = re.compile(r"(?:['\"`]?[A-Za-z0-9][A-Za-z0-9_.-]{0,63}['\"`]?|金鑰|密鑰|密碼|憑證)\s*[:=：＝]")
+_KV_TRAILING_STRIP_CHARS = frozenset("\",;{}[]()<>，。；（）")
+_KV_ASCII_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+_KV_QUOTED_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-")
 
 _GLOB_SECRET_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "server.pem", "server.key", ".npmrc", ".netrc")
 
@@ -245,7 +277,7 @@ def detect_leaked_secrets(text: str) -> list[str]:
 
 
 def _is_sensitive_key(key: str) -> bool:
-    """線性判斷鍵名是否為機密欄位（支援任意段數前綴／後綴、點號／斜線路徑鍵名、尾數字、camelCase 與中文機密詞，零回溯）。"""
+    """線性判斷鍵名是否為機密欄位（支援任意段數前綴／後綴、無分隔符複合鍵名如 accesstoken/CLIENTSECRET/privatekey、點號／斜線路徑鍵名、尾數字、camelCase 與中文機密詞，零回溯）。"""
     k = str(key or "").strip()
     if not k:
         return False
@@ -256,16 +288,46 @@ def _is_sensitive_key(key: str) -> bool:
     parts = [p.rstrip("0123456789") or p for p in raw_parts]
     if not parts:
         return False
-    if any(p in _SENSITIVE_KEY_SINGLE_TOKENS for p in parts):
+    if any(p in _SENSITIVE_KEY_SINGLE_TOKENS or p.endswith(_SENSITIVE_KEY_SUFFIX_TOKENS) for p in parts):
         return True
     return any((parts[i], parts[i + 1]) in _SENSITIVE_KEY_PAIR_TOKENS for i in range(len(parts) - 1))
+
+
+def _extract_key_before_sep(text: str, sep_pos: int, floor_pos: int) -> tuple[str, int]:
+    """從分隔符 `sep_pos` 向左單趟回溯抽取鍵名（無鍵長上限、嚴格 O(N) 總掃描量），回傳 `(key, key_start)`。"""
+    end = sep_pos
+    while end > floor_pos and text[end - 1] in " \t":
+        end -= 1
+    if end <= floor_pos:
+        return "", end
+    last_ch = text[end - 1]
+    if last_ch in ("\"", "'", "`"):
+        i = end - 2
+        while i >= floor_pos and text[i] != last_ch and text[i] not in "\r\n":
+            i -= 1
+        if i >= floor_pos and text[i] == last_ch:
+            inner = text[i + 1 : end - 1]
+            if inner and (inner.endswith(_SENSITIVE_ZH_KEY_SUFFIXES) or all(c in _KV_QUOTED_KEY_CHARS for c in inner)):
+                return inner, i
+        return "", end
+    for zh in _SENSITIVE_ZH_KEY_SUFFIXES:
+        if end - len(zh) >= floor_pos and text[end - len(zh) : end] == zh:
+            return zh, end - len(zh)
+    if last_ch in _KV_ASCII_KEY_CHARS:
+        i = end - 1
+        while i > floor_pos and text[i - 1] in _KV_ASCII_KEY_CHARS:
+            i -= 1
+        raw_k = text[i:end].lstrip("-")
+        if raw_k and raw_k[0].isalnum():
+            return raw_k, end - len(raw_k)
+    return "", end
 
 
 def _scan_kv_value_span(text: str, val_start: int) -> tuple[int, str, bool]:
     """從 `val_start` 單趟掃描鍵值賦值的完整值範圍，回傳 `(val_end, replacement, ambiguous)`。
     - 引號包住的值：完整遮罩至同類未跳脫閉合引號；若同列未閉合則遮罩至行尾並標記 `ambiguous=True`。
-    - 無引號值：僅在空白、中文句號／分號或結構結束界停止，`!`、`！`、`?`、`？`、`、` 皆納入密碼值一併遮罩；
-      遇到全形逗號 `，` 或半形結構符 `,;)}]>'"` 若緊接 >= 4 字無分隔符之純 ASCII token 字元亦視為密碼一部分一併吞入。"""
+    - 無引號值：先以空白／換行為主邊界完整涵蓋 `>`、`<`、`）`、`)ab!`、`！` 等含符號密碼，
+      僅於「中文句讀後緊接中文字／下一組鍵值對」或「逗號／分號後緊接下一組鍵值對」切分，並剝除段尾孤立閉合標點。"""
     n = len(text)
     if val_start >= n or text[val_start] in "\r\n":
         return val_start, "", False
@@ -288,51 +350,59 @@ def _scan_kv_value_span(text: str, val_start: int) -> tuple[int, str, bool]:
         # 引號同列未閉合（截斷或跨行）：寧可整段遮到行尾並標記邊界不確定
         return i, "[REDACTED]", True
 
+    # 先找出整個非空白連續段，絕不在 `>`、`<`、`）`、`)ab!` 處提前截斷密碼尾段（P1-2）
+    ws_end = val_start
+    while ws_end < n and text[ws_end] not in " \t\r\n":
+        ws_end += 1
+
+    cut = ws_end
     i = val_start
-    while i < n:
-        c = text[i]
-        if c in _KV_HARD_STOP_CHARS:
-            break
-        if c in _KV_SENTENCE_OR_STRUCT_STOP_CHARS:
-            # 若標點／結構符後緊接 >= 4 字（中文句分號需 >= 6 字）純 ASCII token 且非下一組鍵值對，視為密碼含符號一併吞入
-            min_tail = 6 if c in ("。", "；") else 4
-            j = i + 1
-            while j < n and _ASCII_TOKEN_CHAR_RE.match(text[j]) and text[j] != "=":
-                j += 1
-            next_ch = text[j] if j < n else ""
-            if (j - (i + 1)) >= min_tail and next_ch not in (":", "=", "：", "＝"):
-                i = j
-                continue
-            break
+    while i < ws_end:
+        if text[i] in ("。", "；", "，", ",", ";"):
+            nxt_idx = i + 1
+            if nxt_idx >= ws_end or _CJK_CHAR_RE.match(text[nxt_idx]) or _NEXT_KV_START_RE.match(text, nxt_idx, ws_end):
+                cut = i
+                break
         i += 1
-    raw_val = text[val_start:i]
+
+    # 僅剝除位於切點最尾端的孤立結構／標點閉合符（例如 `(token=abc)` 的末字 `)` 或句尾 `。`）
+    while cut > val_start and text[cut - 1] in _KV_TRAILING_STRIP_CHARS:
+        cut -= 1
+
+    raw_val = text[val_start:cut]
     if not raw_val or raw_val.startswith("[REDACTED"):
-        return i, "", False
+        return cut, "", False
     low = raw_val.lower()
     if low in _NON_SECRET_LITERAL_VALS:
-        return i, "", False
+        return cut, "", False
     has_non_alpha = any(not c.isalpha() for c in raw_val)
     if len(raw_val) >= 4 or (len(raw_val) >= 3 and has_non_alpha):
-        return i, "[REDACTED]", False
-    return i, "", False
+        return cut, "[REDACTED]", False
+    return cut, "", False
 
 
 def _redact_kv_assignments(text: str) -> tuple[str, bool, bool]:
-    """單趟 O(N) 掃描並遮罩任意前綴／後綴、JSON 帶引號鍵名與含全形符號密碼之敏感賦值。
+    """單趟 O(N) 掃描並遮罩任意長度鍵名、無分隔符複合鍵名、JSON 帶引號鍵名與含符號密碼之敏感賦值。
     回傳 `(redacted_text, found_sensitive_kv, had_unmasked_or_ambiguous)`。"""
     if not text or (":" not in text and "=" not in text and "：" not in text and "＝" not in text):
         return text, False, False
     out: list[str] = []
     pos = 0
+    scan_floor = 0
     found_kv = False
     unsafe = False
-    for m in _KV_HEAD_RE.finditer(text):
-        if m.start() < pos:
+    n = len(text)
+    for m in _KV_SEP_RE.finditer(text):
+        sep_pos = m.start()
+        if sep_pos < pos:
             continue
-        key = m.group(2) or m.group(3) or m.group(5) or ""
-        if not _is_sensitive_key(key):
+        key, _key_start = _extract_key_before_sep(text, sep_pos, scan_floor)
+        scan_floor = sep_pos + 1
+        if not key or not _is_sensitive_key(key):
             continue
-        val_start = m.end()
+        val_start = sep_pos + 1
+        while val_start < n and text[val_start] in " \t":
+            val_start += 1
         val_end, repl, ambiguous = _scan_kv_value_span(text, val_start)
         if ambiguous:
             unsafe = True
@@ -341,13 +411,14 @@ def _redact_kv_assignments(text: str) -> tuple[str, bool, bool]:
             out.append(text[pos:val_start])
             out.append(repl)
             pos = val_end
+            scan_floor = max(scan_floor, val_end)
         else:
             raw_val = text[val_start:val_end]
             if raw_val and raw_val.startswith("[REDACTED"):
                 found_kv = True
-                # 若原值為已遮罩標記，保留但跳過此區段避免重複掃描
                 out.append(text[pos:val_end])
                 pos = val_end
+                scan_floor = max(scan_floor, val_end)
             elif raw_val and raw_val.strip("\"'`").lower() not in _NON_SECRET_LITERAL_VALS:
                 # 出現敏感鍵賦值但因過短或邊界異常未被遮罩，標記為不可安全放行供安全定案拒收
                 found_kv = True
@@ -657,11 +728,13 @@ def load_anchors(
         if k in doc and isinstance(doc[k], type(base[k])):
             if k == "safety_decisions":
                 sanitized_sd: list[str] = []
+                seen_sd: set[str] = set()
                 for item in doc[k]:
                     if not isinstance(item, str):
                         continue
                     safe_it = _sanitize_safety_decision_text(item)
-                    if safe_it and safe_it not in sanitized_sd:
+                    if safe_it and safe_it not in seen_sd:
+                        seen_sd.add(safe_it)
                         sanitized_sd.append(safe_it)
                 base[k] = sanitized_sd[-MAX_SAFETY_DECISIONS:]
             elif k == "verbatim_prompts":
@@ -1228,12 +1301,18 @@ def _record_user_prompt(
             vlist.append(verbatim)
             if len(vlist) > 40:
                 doc["verbatim_prompts"] = [vlist[0], *vlist[-39:]]
-    for sd_item in _extract_safety_decisions(cleaned):
+    extracted_sd = _extract_safety_decisions(cleaned)
+    if extracted_sd:
+        if len(extracted_sd) > MAX_SAFETY_DECISIONS:
+            extracted_sd = [*extracted_sd[:2], *extracted_sd[-(MAX_SAFETY_DECISIONS - 2) :]]
         slist: list[str] = doc.setdefault("safety_decisions", [])
-        if sd_item not in slist:
-            slist.append(sd_item)
-            if len(slist) > MAX_SAFETY_DECISIONS:
-                doc["safety_decisions"] = [*slist[:2], *slist[-(MAX_SAFETY_DECISIONS - 2) :]]
+        seen_s = set(slist)
+        for sd_item in extracted_sd:
+            if sd_item not in seen_s:
+                slist.append(sd_item)
+                seen_s.add(sd_item)
+        if len(slist) > MAX_SAFETY_DECISIONS:
+            doc["safety_decisions"] = [*slist[:2], *slist[-(MAX_SAFETY_DECISIONS - 2) :]]
     _scan_prompt_for_registered_projects(cleaned, reg_projects, doc["touched_projects"])
 
 
@@ -1249,17 +1328,18 @@ def _sanitize_safety_decision_text(raw_seg: str) -> str:
     if detect_leaked_secrets(safe_seg):
         return ""
     if found_kv:
-        # 若同句曾出現敏感鍵賦值，移除 [REDACTED...] 後仍殘留 >= 12 字無空白 ASCII 代碼即視為邊界不可信，整句拒收
+        # 若同句曾出現敏感鍵賦值，移除 [REDACTED...] 與鍵名賦值頭後仍殘留 >= 12 字無空白 ASCII 代碼即視為邊界不可信，整句拒收
         residual = re.sub(r"\[REDACTED(?:_[A-Z]+)?\]", " ", safe_seg)
-        residual = _KV_HEAD_RE.sub(" ", residual)
+        residual = _NEXT_KV_START_RE.sub(" ", residual)
         if _UNMASKED_ASCII_SECRET_RESIDUAL_RE.search(residual):
             return ""
     return safe_seg[:120].strip()
 
 
 def _extract_safety_decisions(cleaned: str) -> list[str]:
-    """從淨化後的使用者原話抽取安全紅線與拍板定案短句（排除問句與無法安全遮罩的敏感賦值）。"""
+    """從淨化後的使用者原話以 O(N) 線性時間抽取安全紅線與拍板定案短句（使用 set 去重，避免萬句輸入平方級劣化）。"""
     out: list[str] = []
+    seen: set[str] = set()
     for raw_seg in re.split(r"[\n。；;]+", cleaned):
         seg = " ".join(raw_seg.split()).strip(" -*•")
         if len(seg) < 4:
@@ -1269,7 +1349,8 @@ def _extract_safety_decisions(cleaned: str) -> list[str]:
         if not _SAFETY_DECISION_RE.search(seg):
             continue
         safe_seg = _sanitize_safety_decision_text(seg)
-        if safe_seg and safe_seg not in out:
+        if safe_seg and safe_seg not in seen:
+            seen.add(safe_seg)
             out.append(safe_seg)
     return out
 
