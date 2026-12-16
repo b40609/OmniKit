@@ -4039,11 +4039,12 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None, w
     target_work = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(work_id) else str(work_id).strip()
     reviews = []
 
-    def add(wid, record, n=1):
-        number = _review_pr(wid, record.get("pr", record.get("pr_number")))
+    def add(wid, record, n=1, *, committed=True):
+        raw_pr = record.get("pr") if record.get("pr") is not None else record.get("pr_number")
+        number = _review_pr(wid, raw_pr)
         ref = _review_branch(record.get("branch"))
         counts[wid] = counts.get(wid, 0) + n
-        reviews.append((wid, number, ref, n))
+        reviews.append((wid, number, ref, n, committed))
 
     for raw in rows or ():
         if not isinstance(raw, dict):
@@ -4079,11 +4080,11 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None, w
                 continue
             raw_wid = str(pd.get("work_id") or "").strip()
             r_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(raw_wid) else raw_wid
-            add(r_wid, pd)
+            add(r_wid, pd, committed=False)
     for (inf_proj, inf_wid, inf_pr, inf_branch), n_inf in _INFLIGHT_REVIEWS.items():
         if _norm_project_key(inf_proj) == target_proj and n_inf > 0:
             norm_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(inf_wid) else inf_wid
-            add(norm_wid, {"pr": inf_pr, "branch": inf_branch}, n_inf)
+            add(norm_wid, {"pr": inf_pr, "branch": inf_branch}, n_inf, committed=False)
     # 先用分支與具名工作包串起開 PR 前的紀錄。已知 PR 是邊界，不能經重用分支把多張 PR 相加。
     def aliases(wid, ref):
         if wid != UNSCOPED_REVIEW_WORK_ID:
@@ -4093,25 +4094,43 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None, w
 
     before = {}
     numbered = {}
-    for idx, (wid, number, ref, _) in enumerate(reviews):
+    work_committed: dict[str, list[tuple[int, int, str | None]]] = {}
+    branch_committed: dict[str, list[tuple[int, int]]] = {}
+    for idx, (wid, number, ref, _, committed) in enumerate(reviews):
         if number:
             numbered.setdefault(number, set()).add(idx)
+            if committed:
+                if wid != UNSCOPED_REVIEW_WORK_ID:
+                    work_committed.setdefault(wid, []).append((idx, number, ref))
+                if ref:
+                    branch_committed.setdefault(ref, []).append((idx, number))
         else:
             for key in aliases(wid, ref):
                 before.setdefault(key, set()).add(idx)
 
-    work_prs: dict[str, set[int]] = {}
-    for number, indices in numbered.items():
-        for idx in indices:
-            wid = reviews[idx][0]
-            if wid != UNSCOPED_REVIEW_WORK_ID:
-                work_prs.setdefault(wid, set()).add(number)
+    # 僅以已完成（非 pending）之具名 work_id 紀錄建立排他歸屬，且保留先前已在原分支認領的 PR，避免跨 PR 重用倒扣輪數。
+    owners_by_idx: dict[int, set[int]] = {}
+    for idx, (wid, number, ref, _, _) in enumerate(reviews):
+        if number:
+            continue
+        hits = work_committed.get(wid)
+        if not hits:
+            continue
+        owners = {num for _, num, _ in hits}
+        if ref:
+            b_hits = branch_committed.get(ref, ())
+            first_after = min((j for j, _, _ in hits if j > idx), default=None)
+            if first_after is not None:
+                owners.update(num for j, num in b_hits if idx < j < first_after)
+            if not any(hr in (None, ref) for _, _, hr in hits):
+                owners.update(num for j, num in b_hits if j < idx)
+        owners_by_idx[idx] = owners
 
     def expand(indices, keys=(), *, pr=None):
         seen = set(indices)
         todo = list(keys)
         for idx in indices:
-            wid, _, ref, _ = reviews[idx]
+            wid, _, ref, _, _ = reviews[idx]
             todo.extend(aliases(wid, ref))
         linked = set()
         while todo:
@@ -4121,12 +4140,12 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None, w
             linked.add(key)
             for idx in before.get(key, ()):
                 if idx not in seen:
-                    owners = work_prs.get(reviews[idx][0])
-                    # 已透過具名 work_id 歸屬其他 PR 的開 PR 前紀錄，不得經重用分支跨 PR 吸納。
+                    owners = owners_by_idx.get(idx)
+                    # 已明確歸屬其他 PR 的開 PR 前紀錄，不得經重用分支跨 PR 吸納。
                     if owners and (pr is None or pr not in owners):
                         continue
                     seen.add(idx)
-                    wid, _, ref, _ = reviews[idx]
+                    wid, _, ref, _, _ = reviews[idx]
                     todo.extend(aliases(wid, ref))
         return seen, linked
 
@@ -5080,13 +5099,16 @@ def apply_pending(args, pending, pol=None, now=None, *, mine=None):
         args.work = pending["work_id"]
     if getattr(args, "project", None) is None and isinstance(pending.get("project"), str) and pending["project"]:
         args.project = pending["project"]
-    args.review_scope = {k: pending[k] for k in ("pr", "branch") if pending.get(k)}
+    raw_pending_pr = pending.get("pr") if pending.get("pr") is not None else pending.get("pr_number")
+    norm_pr = _review_pr(None, raw_pending_pr)
+    norm_branch = _review_branch(pending.get("branch"))
+    args.review_scope = {k: v for k, v in (("pr", norm_pr), ("branch", norm_branch)) if v is not None}
     if (args.review_scope or pending.get("role") in ("reviewer", "judge")
             or pending.get("target") == "review" or pending.get("task") == "verify"):
-        bound_pr = _review_pr(pending.get("work_id"), pending.get("pr", pending.get("pr_number")))
+        bound_pr = _review_pr(pending.get("work_id"), norm_pr)
         bound = {"work": pending.get("work_id"), "project": pending.get("project"),
                  "role": pending.get("role") or "reviewer", "origin": pending.get("origin") or "field",
-                 "pr": bound_pr, "branch": pending.get("branch")}
+                 "pr": bound_pr, "branch": norm_branch}
         normalize = {"pr": lambda v: _review_pr(None, v), "branch": _review_branch,
                      "project": _norm_project_key, "work": str.strip}
         for key, original in bound.items():

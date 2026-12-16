@@ -89,6 +89,20 @@ def test_reused_branch_isolates_pre_pr_records_owned_by_other_prs():
         {}, finished + [review("wp-55", pr=55, branch="fix/x")], work_id="wp-55", project="Example", pr=55) == 1
 
 
+def test_cross_pr_work_id_reuse_cannot_reduce_existing_pr_rounds():
+    rows = [review("a", branch="fix/x"), review("b", pr=53, branch="fix/x"), review("c", pr=53, branch="fix/x")]
+    other_pend = [review("a", pr=54, branch="fix/y")]
+    assert dispatch.count_work_reviews({}, rows, other_pend, work_id="fourth", project="Example", pr=53) == 3
+    with pytest.raises(SystemExit, match="防繞過"):
+        dispatch.enforce_review_circuit_breaker({}, rows, other_pend, task="verify", project="Example")
+    for other_done in (review("a", pr=54, branch="fix/y"), review("a", pr=54, branch="fix/x")):
+        assert dispatch.count_work_reviews({}, rows + [other_done], work_id="fourth", project="Example", pr=53) == 3
+        with pytest.raises(SystemExit, match="防繞過"):
+            dispatch.enforce_review_circuit_breaker({}, rows + [other_done], task="verify", project="Example")
+    late_rows = [review("a", pr=53, branch="fix/x")] * 2 + [review("b", branch="fix/x"), review("b", pr=54, branch="fix/y")]
+    assert dispatch.count_work_reviews({}, late_rows, work_id="fourth", project="Example", pr=53) == 3
+
+
 @pytest.mark.parametrize(("key", "value"), [("project", "Other"), ("work", "decoy"),
                                            ("role", "author"), ("origin", "eval")])
 def test_review_cannot_be_reclassified_even_without_pr(key, value):
@@ -128,6 +142,13 @@ def test_legacy_pending_allows_filling_work_project_but_locks_scope_and_unscoped
     assert ok_args.work == "pr114-scope"
     with pytest.raises(SystemExit, match="不可改寫"):
         dispatch.apply_pending(Namespace(pr="999"), pre_upgrade)
+    legacy_pr_num = {"task": "verify", "role": "reviewer", "project": "Example", "pr_number": 53, "work_id": "third"}
+    ln_args = Namespace(pr="53")
+    dispatch.apply_pending(ln_args, legacy_pr_num)
+    assert ln_args.review_scope == {"pr": 53}
+    legacy_pr_num_no_work = {"task": "verify", "role": "reviewer", "project": "Example", "pr_number": 53}
+    with pytest.raises(SystemExit, match="不可改寫"):
+        dispatch.apply_pending(Namespace(work="demo-1"), legacy_pr_num_no_work)
 
 
 def test_auto_branch_and_inflight_scope(tmp_path, monkeypatch):
