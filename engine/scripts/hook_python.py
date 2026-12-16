@@ -291,6 +291,7 @@ def selftest() -> int:
     ok("hook 腳本都只用標準函式庫（dependencies = []）", all(stdlib_only(here / s) for s in (
         "session_nudge.py", "home_watch.py", "claim_check.py", "t3_watch.py", "harness_hooks.py", "done_check.py",
         "warroom_hook.py", "mem_hook.py", "mem_compact_hook.py", "anti_rot.py", "thread_triage.py")))
+    ok("output_budget.py 只用標準函式庫（dependencies = []）", stdlib_only(here / "output_budget.py"))
     ok("有依賴的腳本（dispatch.py 用 pyyaml）不直接跑", not stdlib_only(here / "dispatch.py"))
     with tempfile.TemporaryDirectory() as t:
         noh = Path(t) / "x.py"
