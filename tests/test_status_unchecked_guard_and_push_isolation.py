@@ -334,3 +334,132 @@ def test_r1_review_regressions_staged_preservation_conflict_abort_and_guard_bypa
             r_guard = status_mod.save_status(state=state, rel_paths=paths, message=f"test-{label}", extra_env=env)
             assert r_guard["ok"] is False and r_guard["committed"] is False, (label, r_guard)
 
+
+def test_r2_review_regressions_literal_pathspecs_pre_unmerged_renames_wontdo_and_proj_junction(tmp_path: Path) -> None:
+    """PR #109 R2 五項 P1 回歸：中括號字面路徑不誤傷他案、暫存前先擋未合併索引、遠端改名拆增刪、定了不做勾選項不重複計數、專案層 junction 拒讀拒存。"""
+    with _short_work_dir(tmp_path) as work_dir:
+        def _git(cwd: Path, env: dict[str, str], *args: str) -> str:
+            return subprocess.check_output(
+                ["git", "-c", "core.longpaths=true", "-c", "user.name=Demo", "-c", "user.email=demo@example.com", *args],
+                cwd=str(cwd),
+                env=env,
+                encoding="utf-8",
+                errors="replace",
+                stderr=subprocess.STDOUT,
+            ).rstrip()
+
+        # 1. 定了不做勾選項不雙計 + 專案層 junction 拒存且不讀外部大檔
+        task = "- [ ] 備份資料庫到異地"
+        done_wont = "## 定了不做\n- [x] 備份資料庫到異地"
+        for case in ("double", "prior-wont", "project-junction", "project-large"):
+            sub = work_dir / f"r2_{case}"
+            state, env = _iso_git_env(sub)
+            sdir = status_mod.status_dir(state)
+            now_f = sdir / "Demo" / "NOW.md"
+            now_f.parent.mkdir(parents=True, exist_ok=True)
+            extra_old = {"double": f"\n{task}", "prior-wont": f"\n{done_wont}"}.get(case, "")
+            now_f.write_text(f"{task}{extra_old}\n", encoding="utf-8")
+            assert status_mod.init_status(state=state, extra_env=env)["ok"] is True
+            if case.startswith("project-"):
+                other = sub / "other"
+                now_f.parent.rename(other)
+                if os.name == "nt":
+                    subprocess.run(
+                        ["cmd", "/d", "/c", "mklink", "/J", str(now_f.parent), str(other)],
+                        cwd=str(sdir),
+                        env=env,
+                        capture_output=True,
+                        check=True,
+                    )
+                else:
+                    now_f.parent.symlink_to(other, target_is_directory=True)
+                assert status_mod._safe_rel_in_sdir(sdir, "Demo/NOW.md") is None
+                (other / "NOW.md").write_text(("X" * 7000 if case == "project-large" else "# empty") + "\n", encoding="utf-8")
+            else:
+                now_f.write_text(f"{done_wont}\n", encoding="utf-8")
+            r = status_mod.save_status(state=state, rel_paths=["Demo/NOW.md"], message=f"r2-{case}", extra_env=env)
+            assert r["ok"] is False and r["committed"] is False and "oversize" not in r, (case, r)
+
+        # 2. 暫存前先檢查未合併索引（merge / stash-pop）
+        for case in ("merge", "stash-pop"):
+            sub = work_dir / f"r2_{case}"
+            state, env = _iso_git_env(sub)
+            sdir = status_mod.status_dir(state)
+            bare = sub / "remote.git"
+            for rel, body in (("A/NOW.md", "baseA\n"), ("B/NOW.md", "baseB\n")):
+                fp = sdir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(body, encoding="utf-8")
+            assert status_mod.init_status(state=state, extra_env=env)["ok"] is True
+            _git(sub, env, "init", "--bare", "-q", "-b", "main", "remote.git")
+            assert status_mod.bind_remote(os.path.relpath(bare, sdir), state=state, extra_env=env)["ok"] is True
+            b = sdir / "B" / "NOW.md"
+            if case == "merge":
+                _git(sdir, env, "checkout", "-qb", "side")
+                b.write_text("side\n", encoding="utf-8")
+                _git(sdir, env, "commit", "-qam", "side")
+                _git(sdir, env, "checkout", "-q", "main")
+            else:
+                b.write_text("side\n", encoding="utf-8")
+                _git(sdir, env, "stash", "push", "-q")
+            b.write_text("ours\n", encoding="utf-8")
+            _git(sdir, env, "commit", "-qam", "ours")
+            try:
+                _git(sdir, env, "merge", "side") if case == "merge" else _git(sdir, env, "stash", "pop")
+            except subprocess.CalledProcessError:
+                pass
+            unmerged_before = _git(sdir, env, "ls-files", "-u")
+            assert unmerged_before and "<<<<<<<" in b.read_text(encoding="utf-8")
+            r = status_mod.save_status(
+                state=state, rel_paths=None if case == "merge" else ["B/NOW.md"], message="test", push=True, extra_env=env
+            )
+            assert r["ok"] is False and r["committed"] is False and r["pushed"] is False, (case, r)
+            assert _git(sdir, env, "ls-files", "-u") == unmerged_before
+
+        # 3. 遠端中括號檔名（glob / globdel）與遠端改名（renameB / rename）
+        for case in ("glob", "globdel", "renameB", "rename"):
+            sub = work_dir / f"r2_{case}"
+            state, env = _iso_git_env(sub)
+            sdir = status_mod.status_dir(state)
+            bare, peer = sub / "remote.git", sub / "peer"
+            init_files = [("A/NOW.md", "baseA\n"), ("B/NOW.md", "baseB\n"), ("C/old.md", "unique\n")]
+            if case == "globdel":
+                init_files.append(("B/[N]OW.md", "match\n"))
+            for rel, body in init_files:
+                fp = sdir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(body, encoding="utf-8")
+            assert status_mod.init_status(state=state, extra_env=env)["ok"] is True
+            _git(sub, env, "init", "--bare", "-q", "-b", "main", "remote.git")
+            assert status_mod.bind_remote(os.path.relpath(bare, sdir), state=state, extra_env=env)["ok"] is True
+            _git(sub, env, "clone", "-q", "remote.git", "peer")
+            if case == "glob":
+                (peer / "B" / "[N]OW.md").write_text("REMOTE\n", encoding="utf-8")
+            elif case == "globdel":
+                (peer / "B" / "[N]OW.md").unlink()
+            elif case == "renameB":
+                _git(peer, env, "mv", "B/NOW.md", "B/notes.md")
+            elif case == "rename":
+                _git(peer, env, "mv", "C/old.md", "C/new.md")
+            _git(peer, env, "add", "-A")
+            _git(peer, env, "commit", "-qm", "peer")
+            _git(peer, env, "push", "-q")
+            remote0 = _git(bare, env, "rev-parse", "main")
+
+            b = sdir / "B" / "NOW.md"
+            b.write_text("STAGED\n", encoding="utf-8")
+            _git(sdir, env, "add", "B/NOW.md")
+            b.write_text("LOCAL\n", encoding="utf-8")
+            (sdir / "A" / "NOW.md").write_text("localA\n", encoding="utf-8")
+
+            r = status_mod.save_status(state=state, rel_paths=["A/NOW.md"], message="test", push=True, extra_env=env)
+            assert _git(sdir, env, "show", ":B/NOW.md") == "STAGED", (case, r)
+            assert b.read_text(encoding="utf-8").strip() == "LOCAL", (case, r)
+            if case == "renameB":
+                assert r["ok"] is False and r["pushed"] is False and _git(bare, env, "rev-parse", "main") == remote0
+            else:
+                assert r["ok"] is True and r["pushed"] is True
+                if case == "rename":
+                    assert not (sdir / "C" / "old.md").exists()
+                    assert (sdir / "C" / "new.md").is_file()
+                    assert _git(sdir, env, "status", "--porcelain", "--", "C") == ""

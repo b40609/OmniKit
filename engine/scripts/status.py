@@ -104,11 +104,13 @@ def _git_env(sdir: Path, extra_env: dict[str, str] | None = None) -> dict[str, s
 
 
 def _run_git(sdir: Path, args: list[str], *, timeout: int = 15, extra_env: dict[str, str] | None = None,
-             use_git_dir: bool = True, strip_stdout: bool = True) -> tuple[int, str, str]:
+             use_git_dir: bool = True, strip_stdout: bool = True, literal_pathspecs: bool = False) -> tuple[int, str, str]:
     git_exe = shutil.which("git")
     if not git_exe:
         return 127, "", "找不到 git 執行檔"
     cmd = [git_exe, "-c", "core.longpaths=true", "-c", "core.quotepath=false"]
+    if literal_pathspecs:
+        cmd.append("--literal-pathspecs")
     if use_git_dir:
         # 使用相對於 cwd(sdir) 的 .git，避免 Windows 含中文長路徑超過 260 UTF-8 bytes 觸發 fatal: '$GIT_DIR' too big
         cmd.extend(["--git-dir=.git", "--work-tree=."])
@@ -363,7 +365,7 @@ def _is_reparse_or_link(path: Path) -> bool:
 
 
 def _safe_rel_in_sdir(sdir: Path, rel: str) -> Path | None:
-    """驗證相對路徑不包含 `..` 或絕對前綴，且解析後嚴格位於 `sdir` 之內（防前置越界讀取）。"""
+    """逐層驗證相對路徑不含 `..`、絕對前綴、symlink 或 Windows NTFS junction，且解析後嚴格位於 `sdir` 之內（防前置越界讀取）。"""
     raw = str(rel or "").replace("\\", "/").strip()
     if not raw or raw.startswith("/") or (len(raw) >= 2 and raw[1] == ":"):
         return None
@@ -372,15 +374,17 @@ def _safe_rel_in_sdir(sdir: Path, rel: str) -> Path | None:
         return None
     try:
         sdir_resolved = sdir.resolve()
-        cand = sdir.joinpath(*parts)
-        if _is_reparse_or_link(cand):
-            return None
-        cand_resolved = cand.resolve()
+        cur = sdir
+        for part in parts:
+            cur = cur / part
+            if (cur.exists() or cur.is_symlink()) and _is_reparse_or_link(cur):
+                return None
+        cand_resolved = cur.resolve()
         if sdir_resolved not in cand_resolved.parents:
             return None
     except OSError:
         return None
-    return cand
+    return cur
 
 
 def _candidate_now_rels(sdir: Path, rel_paths: list[str] | None, extra_env: dict[str, str] | None) -> list[str]:
@@ -390,16 +394,14 @@ def _candidate_now_rels(sdir: Path, rel_paths: list[str] | None, extra_env: dict
             norm = os.path.normpath(str(raw)).replace("\\", "/").lstrip("/").removeprefix("./")
             if norm in (".", ""):
                 for nf in sorted(sdir.glob("*/NOW.md")):
-                    if _safe_rel_in_sdir(sdir, f"{nf.parent.name}/NOW.md") is not None:
-                        found.append(f"{nf.parent.name}/NOW.md")
+                    found.append(f"{nf.parent.name}/NOW.md")
             elif _NOW_REL_RE.match(norm):
-                if _safe_rel_in_sdir(sdir, norm) is not None:
-                    found.append(norm)
+                found.append(norm)
             else:
                 target = _safe_rel_in_sdir(sdir, norm)
                 if target is not None and target.is_dir():
                     cand = target / "NOW.md"
-                    if cand.is_file() and not _is_reparse_or_link(cand):
+                    if cand.is_file() or cand.is_symlink():
                         found.append(f"{target.relative_to(sdir).as_posix()}/NOW.md")
     status_args = ["status", "--porcelain=v1", "-z", "-uall"]
     if rel_paths:
@@ -581,6 +583,64 @@ def _collect_archive_checkbox_norms(proj_dir: Path) -> list[tuple[str, str]]:
     return norms
 
 
+def _extract_now_item_pools(text: str) -> tuple[list[str], list[str], list[str]]:
+    """單趟按行抽取 NOW.md 項目，確保每一行最多只歸屬一個候選桶（絕不將『定了不做』內之勾選項重複計數）：
+    回傳 `(unchecked, checked, wont_do_non_checkbox)`。"""
+    unchecked: list[str] = []
+    checked: list[str] = []
+    wont_do: list[str] = []
+    in_wont = False
+    clean_text = str(text or "").lstrip("\ufeff").replace("\r\n", "\n")
+    for ln in clean_text.splitlines():
+        hm = _H23_RE.match(ln)
+        if hm:
+            in_wont = _classify_now_heading(hm.group(2)) == "wont_do"
+            continue
+        cb = _CHECKBOX_ANY_RE.match(ln)
+        if cb:
+            body = cb.group(2).strip()
+            if _is_placeholder_item(body) or body in _INITIAL_TEMPLATE_TASKS:
+                continue
+            if cb.group(1) == " ":
+                unchecked.append(body)
+            else:
+                checked.append(body)
+            continue
+        if in_wont:
+            s = ln.strip()
+            if not s:
+                continue
+            bm = _BULLET_ANY_RE.match(ln)
+            body = bm.group(1).strip() if bm else s
+            if not _is_placeholder_item(body):
+                wont_do.append(body)
+    return unchecked, checked, wont_do
+
+
+def _subtract_prior_items(prior_bodies: list[str], candidates: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """一對一扣除上一版原本就已存在的 `[x]` 或『定了不做』項目，防止舊項頂替新刪掉的同名未勾選 `[ ]`。"""
+    if not prior_bodies or not candidates:
+        return candidates
+    used = [False] * len(candidates)
+    prior_pairs = [(_norm_task_text(x), _task_core_norm(x)) for x in prior_bodies if _norm_task_text(x)]
+    matched_prior = [False] * len(prior_pairs)
+    for i, (pf, _pc) in enumerate(prior_pairs):
+        for j, (cf, _cc) in enumerate(candidates):
+            if not used[j] and pf == cf:
+                used[j] = True
+                matched_prior[i] = True
+                break
+    for i, (_pf, pc) in enumerate(prior_pairs):
+        if matched_prior[i] or not pc:
+            continue
+        for j, (_cf, cc) in enumerate(candidates):
+            if not used[j] and cc and pc == cc:
+                used[j] = True
+                matched_prior[i] = True
+                break
+    return [item for j, item in enumerate(candidates) if not used[j]]
+
+
 def check_dropped_unchecked(
     sdir: Path,
     rel: str,
@@ -595,7 +655,7 @@ def check_dropped_unchecked(
     rc_old, old_txt, _ = _run_git(sdir, ["show", f"HEAD:{rel}"], extra_env=extra_env, strip_stdout=False)
     if rc_old != 0 or not old_txt:
         return [], False
-    old_unchecked, old_checked = _extract_checkbox_items(old_txt.lstrip("\ufeff"))
+    old_unchecked, old_checked, old_wont = _extract_now_item_pools(old_txt)
     if not old_unchecked:
         return [], False
 
@@ -603,27 +663,14 @@ def check_dropped_unchecked(
     if fp.is_file() and not _is_reparse_or_link(fp):
         with contextlib.suppress(OSError):
             new_txt = fp.read_bytes().decode("utf-8-sig", errors="replace")
-    new_u, new_c = _extract_checkbox_items(new_txt)
-    new_wont = _extract_wont_do_items(new_txt)
+    new_u, new_c, new_wont = _extract_now_item_pools(new_txt)
 
-    # 先扣除原本就已經是 [x] 的同文項目，避免舊 [x] 頂替新被刪除的同名 [ ]
-    rem_new_c = [(_norm_task_text(x), _task_core_norm(x)) for x in new_c if _norm_task_text(x)]
-    if old_checked and rem_new_c:
-        used_old_c = [False] * len(rem_new_c)
-        for oc in old_checked:
-            oc_full = _norm_task_text(oc)
-            if not oc_full:
-                continue
-            for j, (nc_full, _nc_core) in enumerate(rem_new_c):
-                if not used_old_c[j] and oc_full == nc_full:
-                    used_old_c[j] = True
-                    break
-        rem_new_c = [item for j, item in enumerate(rem_new_c) if not used_old_c[j]]
-
+    rem_new_c = _subtract_prior_items(old_checked, [(_norm_task_text(x), _task_core_norm(x)) for x in new_c if _norm_task_text(x)])
+    rem_new_wont = _subtract_prior_items(old_wont, [(_norm_task_text(x), _task_core_norm(x)) for x in new_wont if _norm_task_text(x)])
     new_pool = [
         *[(_norm_task_text(x), _task_core_norm(x)) for x in new_u if _norm_task_text(x)],
         *rem_new_c,
-        *[(_norm_task_text(x), _task_core_norm(x)) for x in new_wont if _norm_task_text(x)],
+        *rem_new_wont,
     ]
 
     pending: list[tuple[str, str, str]] = []
@@ -697,7 +744,7 @@ def _paths_overlap(paths_a: set[str], paths_b: set[str]) -> list[str]:
 
 
 def _git_diff_z_paths(sdir: Path, rev_a: str, rev_b: str, *, diff_filter: str = "", extra_env: dict[str, str] | None = None) -> list[str]:
-    args = ["diff", "-z", "--name-only"]
+    args = ["diff", "-z", "--name-only", "--no-renames"]
     if diff_filter:
         args.append(f"--diff-filter={diff_filter}")
     args.extend([rev_a, rev_b])
@@ -805,21 +852,37 @@ def _integrate_behind_isolated(
         return False, f"已記錄本機歷史，但推進本機分支失敗（未推送）：{err_ur}"
 
     sync_err = ""
-    for i in range(0, len(upsert_files), 50):
-        batch = upsert_files[i : i + 50]
-        rc_co, _, err_co = _run_git(sdir, ["checkout", new_head, "--", *batch], timeout=20, extra_env=extra_env)
-        if rc_co != 0:
-            sync_err = err_co or "git checkout 失敗"
+    # 先移除遠端已刪／改名舊路徑，再寫出遠端新增／更新檔案（同時相容大小寫改名與 file↔dir 轉換），且一律啟用 --literal-pathspecs 防中括號檔名誤傷他案
+    for i in range(0, len(delete_files), 50):
+        batch = delete_files[i : i + 50]
+        rc_rm, _, err_rm = _run_git(
+            sdir,
+            ["rm", "-f", "--ignore-unmatch", "--", *batch],
+            timeout=20,
+            extra_env=extra_env,
+            literal_pathspecs=True,
+        )
+        if rc_rm != 0:
+            sync_err = err_rm or "git rm 失敗"
             break
     if not sync_err:
-        for i in range(0, len(delete_files), 50):
-            batch = delete_files[i : i + 50]
-            rc_rm, _, err_rm = _run_git(sdir, ["rm", "-f", "--ignore-unmatch", "--", *batch], timeout=20, extra_env=extra_env)
-            if rc_rm != 0:
-                sync_err = err_rm or "git rm 失敗"
+        for i in range(0, len(upsert_files), 50):
+            batch = upsert_files[i : i + 50]
+            rc_co, _, err_co = _run_git(
+                sdir,
+                ["checkout", new_head, "--", *batch],
+                timeout=20,
+                extra_env=extra_env,
+                literal_pathspecs=True,
+            )
+            if rc_co != 0:
+                sync_err = err_co or "git checkout 失敗"
                 break
     if sync_err:
         _run_git(sdir, ["update-ref", branch_ref, old_head, new_head], extra_env=extra_env)
+        for i in range(0, len(delete_files), 50):
+            batch = delete_files[i : i + 50]
+            _run_git(sdir, ["checkout", old_head, "--", *batch], timeout=20, extra_env=extra_env, literal_pathspecs=True)
         return False, f"已記錄本機歷史，但同步遠端檔案至工作樹失敗已回滾分支（未推送）：{sync_err}"
 
     rc_u3, out_u3, _ = _run_git(sdir, ["ls-files", "-u"], extra_env=extra_env)
@@ -857,13 +920,66 @@ def save_status(
                 "mode": info["mode"],
                 "note": f"狀態板鎖定檔殘留（{sdir / '.git' / 'index.lock'}），請確認無 git 執行後移除該鎖檔",
             }
+        # 任何暫存／提交前先確認整個 index 無未合併衝突且無進行中 rebase（防 git add 清掉衝突階段或破壞半成品狀態）
+        if (sdir / ".git" / "rebase-merge").exists() or (sdir / ".git" / "rebase-apply").exists():
+            return {
+                "ok": False,
+                "committed": False,
+                "pushed": False,
+                "mode": info["mode"],
+                "warnings": [],
+                "note": "狀態庫正處於未完成的 rebase 中，已拒絕暫存與提交（請先完成或執行 git rebase --abort）",
+            }
+        rc_unm_pre, out_unm_pre, err_unm_pre = _run_git(sdir, ["ls-files", "-u"], extra_env=extra_env)
+        if rc_unm_pre != 0 or out_unm_pre.strip():
+            return {
+                "ok": False,
+                "committed": False,
+                "pushed": False,
+                "mode": info["mode"],
+                "warnings": [],
+                "note": f"狀態庫存在未解決的合併衝突（unmerged index），已拒絕暫存與提交（請先解決衝突）：{err_unm_pre or out_unm_pre.splitlines()[0][:120]}",
+            }
         # B5 硬閘：NOW.md 超過 6,144 B 預設拒絕 commit；PC-HIST-007 防丟守衛：禁止未歸檔直接刪除未勾選 - [ ] 條目
         warnings: list[str] = []
         oversize_hits: list[dict[str, Any]] = []
         dropped_hits: list[dict[str, Any]] = []
+        if rel_paths:
+            for raw_rp in rel_paths:
+                rp_s = str(raw_rp or "").strip()
+                rp_norm = rp_s.replace("\\", "/")
+                if rp_norm.startswith("/") or (len(rp_norm) >= 2 and rp_norm[1] == ":") or ".." in rp_norm.split("/"):
+                    return {
+                        "ok": False,
+                        "committed": False,
+                        "pushed": False,
+                        "mode": info["mode"],
+                        "warnings": warnings,
+                        "note": f"拒絕存取不安全或越界路徑（含上層目錄跳脫或絕對路徑）：{rp_s}",
+                    }
+                if rp_s in ("", ".") or any(ch in rp_s for ch in "*?["):
+                    continue
+                if _safe_rel_in_sdir(sdir, rp_s) is None:
+                    return {
+                        "ok": False,
+                        "committed": False,
+                        "pushed": False,
+                        "mode": info["mode"],
+                        "warnings": warnings,
+                        "note": f"拒絕存取不安全或越界路徑（含符號連結／目錄接合點或跳出狀態庫）：{rp_s}",
+                    }
         cand_now_rels = _candidate_now_rels(sdir, rel_paths, extra_env)
         for rel in cand_now_rels:
-            fp = sdir / rel
+            fp = _safe_rel_in_sdir(sdir, rel)
+            if fp is None:
+                return {
+                    "ok": False,
+                    "committed": False,
+                    "pushed": False,
+                    "mode": info["mode"],
+                    "warnings": warnings,
+                    "note": f"拒絕存取不安全或越界路徑（含符號連結／目錄接合點或跳出狀態庫）：{rel}",
+                }
             if fp.is_file():
                 insp = inspect_now_file(fp)
                 if insp["long_lines"] > 0:
