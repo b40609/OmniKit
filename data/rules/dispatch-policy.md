@@ -151,6 +151,7 @@ levels:
       - {class: claude-opus, thinking: high, tasks: [ui-small, code-small], role: 一般程式跨家唯讀審查（審 Gemini／GPT 小改與 UI 改動用 Opus high）}
       - {class: claude-sonnet, thinking: high, tasks: [ui-small, code-small], role: 一般程式跨家唯讀審查省額度備援（Sonnet high）}
       - {class: codex-sol, thinking: high, tasks: [ui-small, code-small], usage_gate: below_threshold, role: GPT 可選一般程式審查者（審 Claude 或 Gemini 小改與 UI 改動用 Sol high）}
+      - {class: codex-astra, thinking: high, tasks: [ui-small, code-small], usage_gate: below_threshold, role: GPT 一般程式審查備援（Astra high，依 model_upgrades 選版；Sol 不可用時接手）}
   high:
     name: 高
     prework:
@@ -185,7 +186,7 @@ levels:
       - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 審 GPT 產出（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 重要產出的備援（回報註明審查者是備援）}
       - {class: codex-sol, thinking: high, tasks: [synthesis, major-change, design-decision], usage_gate: below_threshold, role: GPT 可選審查者：審 Claude 或 Gemini 產出（Sol high；Carbon 或 Claude 審查者不可用時接手）}
       - {class: codex-sol, thinking: xhigh, tasks: [accounting, risk, orders], usage_gate: below_threshold, role: GPT 可選審查者：帳務、風控、下單用 Sol xhigh}
-      - {class: codex-astra, thinking: high, tasks: [accounting, risk, orders], usage_gate: below_threshold, role: GPT 高風險審查備援（Astra high，依 model_upgrades 選版）}
+      - {class: codex-astra, thinking: high, usage_gate: below_threshold, role: GPT 跨家審查備援（Astra high，依 model_upgrades 選版；Sol 不可用時接手）}
       - {class: gemini-pro, thinking: xhigh, author_families: [claude], role: Carbon 不可用時審 Claude Opus 產出的備援（Neon xhigh）}
   higher:
     name: 更高
@@ -199,6 +200,7 @@ levels:
       - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家唯讀審查 Gemini 的修法（Fable 5.2 high）}
       - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 審 GPT 修法（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 修法的備援}
       - {class: codex-sol, thinking: high, usage_gate: below_threshold, role: GPT 可選審查者：審 Claude 或 Gemini 的修法（Sol high）}
+      - {class: codex-astra, thinking: high, usage_gate: below_threshold, role: GPT 難題審查備援（Astra high，依 model_upgrades 選版；Sol 不可用時接手）}
   verify:
     name: 獨立驗收
     route:
@@ -210,6 +212,7 @@ levels:
       - {class: claude-fable, thinking: high, author_families: [gemini], role: 跨家唯讀第二意見（作者是 Gemini Carbon／Neon、而且有 Fable 時用 Fable 5.2 high；日常中級才允許 Opus xhigh）}
       - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 審 GPT 產出（有沒有 Fable 都用 Opus xhigh），以及沒有 Fable 時審 Gemini 產出的備援（回報註明審查者是備援）}
       - {class: codex-sol, thinking: high, usage_gate: below_threshold, role: GPT 可選第二意見：審 Claude 或 Gemini 產出（Sol high）}
+      - {class: codex-astra, thinking: high, usage_gate: below_threshold, role: GPT 第二意見備援（Astra high，依 model_upgrades 選版；Sol 不可用時接手）}
   architecture:
     name: 重大架構盲審
     route:
