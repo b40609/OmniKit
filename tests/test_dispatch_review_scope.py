@@ -1,0 +1,110 @@
+"""PC-HIST-030：同一 PR 或分支改工作包名稱，仍合計審查輪次。"""
+import json
+import subprocess
+import sys
+from argparse import Namespace
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "engine" / "scripts"))
+import dispatch
+import homes
+
+
+def review(work, **extra):
+    return {"schema_version": 2, "project": "Example", "task": "verify", "role": "reviewer",
+            "work_id": work, "verdict": "pass", **extra}
+
+
+def test_pr_aliases_and_pending_count_once():
+    rows = [review("wp-a", pr=53, branch="fix/x")] * 3 + [review("wp-a-r3fix", pr=53)]
+    with pytest.raises(SystemExit, match=r"PR #53.*4 輪"):
+        dispatch.enforce_review_circuit_breaker({}, rows, task="verify", project="example",
+                                                work_id="another", pr=53, branch="fix/y")
+    assert dispatch.count_work_reviews({}, rows, work_id="wp-b", project="example", pr=54, branch="fix/x") == 0
+    assert dispatch.count_work_reviews({}, rows, work_id="wp-a", project="example", pr=53, branch="fix/x") == 4
+    assert dispatch.count_work_reviews({}, rows, project="other", pr=53) == 0
+    pending = review("pr-53-rc", brief_id="b1")
+    assert dispatch.count_work_reviews({}, rows, [pending, pending], "pr53-v2", project="Example") == 5
+    with pytest.raises(SystemExit, match="防繞過"):
+        dispatch.enforce_review_circuit_breaker({}, [review(f"PR #53-{i}") for i in range(3)],
+                                                task="verify", project="Example")
+
+
+def test_branch_before_and_after_opening_pr():
+    rows = [review("first", branch="refs/heads/fix/A"), review("second", pr=53, branch="fix/A"),
+            review("skip", branch="fix/A", verdict="skipped"), review("eval", branch="fix/A", origin="eval"),
+            review("timeout", branch="fix/A", infra_issue="harness_timeout")]
+    assert dispatch.count_work_reviews({}, rows, work_id="third", project="example", branch="fix/A", pr=53) == 2
+    assert dispatch.count_work_reviews({}, rows, work_id="third", project="example", pr=53) == 2
+    assert dispatch.count_work_reviews({}, rows, work_id="third", project="example", branch="fix/B") == 0
+    result = dispatch.enforce_review_circuit_breaker(
+        {}, rows, [review("new", branch="fix/A")], task="verify", project="Example",
+        work_id="third", branch="fix/A", force_reason="fixture")
+    assert result["next_round"] == 4 and result["forced_by"] == "fixture"
+
+
+def test_mixed_scope_cannot_restart_rounds():
+    rows = [review("a", branch="fix/x"), review("pr53-b", branch="fix/x"), review("c", pr=53)]
+    for scope in ({"pr": 53}, {"branch": "fix/x"}, {"pr": 53, "branch": "fix/x"}):
+        with pytest.raises(SystemExit, match="3 輪"):
+            dispatch.enforce_review_circuit_breaker({}, rows, task="verify", project="Example",
+                                                    work_id="renamed", **scope)
+    with pytest.raises(SystemExit, match="防繞過"):
+        dispatch.enforce_review_circuit_breaker({}, rows, task="verify", project="Example")
+
+
+def test_auto_branch_and_inflight_scope(tmp_path, monkeypatch):
+    env = homes.isolated_environ(tmp_path / "home")
+    for key in homes.CONFIG_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
+    for key in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+        monkeypatch.setenv(key, env[key])
+    repo = tmp_path / "Example"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, env=env)
+    monkeypatch.chdir(repo)
+    args = Namespace(work="another", pr=None, branch=None)
+    assert dispatch._review_scope(args, "Example") == {}
+    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/fix/x"], check=True, env=env)
+    assert dispatch._review_scope(args, "other") == {}
+    scope = dispatch._review_scope(args, "example")
+    assert scope == {"branch": "fix/x"}
+    monkeypatch.setattr(dispatch, "_INFLIGHT_REVIEWS", {("example", "original", 53, "fix/x"): 1})
+    with pytest.raises(SystemExit, match="分支 fix/x"):
+        dispatch.enforce_review_circuit_breaker({}, [review("old", branch="fix/x")] * 2,
+                                                task="verify", project="Example", work_id="new", **scope)
+
+
+def test_brief_log_roundtrip_isolated(tmp_path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    for key in homes.CONFIG_ENV_VARS:
+        monkeypatch.delenv(key, raising=False)
+    for key, val in homes.isolated_environ(home, base={}).items():
+        monkeypatch.setenv(key, val)
+    pol = dispatch.policy(ROOT / "data")
+    table = dispatch.resolved(pol, dispatch.personal(dispatch.SAMPLE_PROFILE), "claude")
+    monkeypatch.setattr(dispatch, "context", lambda *a, **kw: (ROOT / "data", state, "sample", dispatch.SAMPLE_PROFILE))
+    monkeypatch.setattr(dispatch, "live_view", lambda *a, **kw: {"table": table, "burn": None})
+    monkeypatch.setattr(dispatch, "test_tampering_alert_for", lambda *_: None)
+    cmd = ["brief", "--task", "verify", "--author-class", "gemini-carbon", "--project", "Example",
+           "--track", "--json", "--pr", "53", "--branch", "refs/heads/fix/x"]
+    for name in ("wp-a", "alt", "alt-2"):
+        assert dispatch.main([*cmd, "--work", name]) == 0
+        brief = json.loads(capsys.readouterr().out)
+        assert brief["review_scope"] == {"pr": 53, "branch": "fix/x"}
+        if name == "wp-a":
+            log = ["log", "--from-brief", brief["brief_id"], "--verdict", "pass", "--subject-pass", "yes"]
+            with pytest.raises(SystemExit, match="不可改寫"):
+                dispatch.main([*log, "--pr", "54"])
+            assert dispatch.main(log) == 0
+            capsys.readouterr()
+            row = dispatch.read_log(dispatch.log_path(state))[0][0]
+            assert (row["pr"], row["branch"], row["work_id"]) == (53, "fix/x", "wp-a")
+    with pytest.raises(SystemExit, match=r"PR #53.*3 輪"):
+        dispatch.main([*cmd, "--work", "new-name"])
+    assert len(dispatch.list_pending(state)) == 2
+    with pytest.raises(SystemExit, match="PR 編號一致"):
+        dispatch.main([*cmd, "--work", "pr54-next"])
