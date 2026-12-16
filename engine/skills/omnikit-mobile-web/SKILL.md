@@ -5,7 +5,15 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
 
 # 行動端與 WebApp 工程底線
 
-只在改前端（CSS、Vue、React、HTML）、手機版、PWA 或包成桌面 App 的 WebApp 時適用；其他工作略過這份。來源：OmniKeep 在 iOS Safari／WebKit 反覆踩到的雷（2026-11-24 調研）。專案規則另有規定時照專案。
+## 動工前先核對設計
+
+先讀專案規則、`DESIGN.md` 或已定案規格。小修及已有明確定案的工作直接沿用，不重問。新設計或改版仍需選擇時，先做 2–3 版靜態 HTML，透過下方畫廊供使用者挑選或混搭，再依定案改產品程式碼。記下選項、版本與 `decision.decided_at`，動工前及交付前重讀原決定，遇改選立即停下。
+
+## 交付證據
+
+- 對照定案核對主色色碼、字型與字級、間距基準、圓角半徑、陰影或外框數值，不符即修。外部參考只取參數，不複製品牌或受保護資產。
+- 在桌機與手機（390×844）實際點擊主按鈕，核對回饋、捲動、鍵盤與彈窗遮擋。逐張檢查同版關鍵狀態截圖有無裁切或溢位，附尺寸、瀏覽器及檔案路徑。仍須跑下方 WebKit 巡檢。
+- 核對交付頁可從正常入口到達，附實際執行版本的 commit SHA、服務埠與新版是否已生效。未部署或未驗項逐項註明。
 
 ## 版面與觸控底線
 
@@ -16,24 +24,9 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
 - **防止 iOS 自動放大**：手機（`< 768px`）的輸入框字級在 `@layer` 之外強制 `>= 16px`，避免 `.text-sm` 之類蓋掉後 iOS 自動放大。
 - **iOS 獨立 PWA 狀態列**：不用 `black-translucent`；頂部統一吃 `--safe-top`，在 `@supports (-webkit-touch-callout: none)` 加 `@media (display-mode: standalone)` 裡補純色緩衝，避開 iOS 26／27 的系統漸層模糊帶。
 
-## 互動彈出層選型與三坑（2026-11-28 補強）
+## 互動保護
 
-- **依打擾程度選對元件**：
-  - `Tooltip`：補充說明（手機無 hover，關鍵資訊不可只藏在裡面）。
-  - `Toast`：2 秒自動消失，只報一般成功或無須處置的操作結果、不放按鈕、文案簡短；關鍵操作失敗或系統異常改用 `Alert`。
-  - `Alert`：頂部橫幅提醒但不攔截操作（用於關鍵失敗或狀態異常時，須具語意配色與關閉按鈕）；避免同時掛超過兩條。
-  - `Popconfirm`：貼在觸發按鈕旁的輕量確認，適合高頻後台操作。
-  - `Drawer`：側滑面板，適合需對照底層清單的檢視或長表單編輯。
-  - `Modal`：全頁攔截，只用於不可逆刪除、付款、未存檔離開等高風險動作。
-- **三個必避的 UX 坑**：
-  1. 填寫表單的彈窗／抽屜禁止點暗幕背景直接關閉（防誤觸掉資料）。
-  2. 能「撤銷（Undo）」的動作不跳二次確認弹窗。
-  3. 確認按鈕寫具體動作（如「刪除專案」「繼續編輯」），禁止只寫「是／否」。
-
-## 風格對齊與 5 值量化驗收（Refero 參考法）
-
-- 做 UI 前優先鎖定專案的 `DESIGN.md` 或明確設計規格，不用「像某品牌」等模糊口號。
-- 交付驗收時對照 **5 個具體數值**（主色色碼、字體與字級、間距基準、圓角半徑、陰影或 1px 外框），不符即改；外部網站風格規則檔僅作參數參考，嚴禁複製品牌圖片、標誌或受版權保護資產。
+關鍵資訊不可只靠 hover。成功提示不放操作，關鍵失敗用可關閉的警示。表單彈窗或抽屜不可點遮罩直接關閉。可撤銷操作不重複確認，高風險操作遵守確認規則，按鈕寫明具體動作。
 
 ## 交付前驗證與確定性工具
 
@@ -53,7 +46,7 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
   1. 掃描產出清單：`uv run ~/.omnikit/current/scripts/cockpit.py preview init "<pack 目錄>" --title "<標題>" --viewport phone|desktop [--baseline <基準版 id>] [--allow-google-fonts]`
   2. 確認掛載狀態：`uv run ~/.omnikit/current/scripts/cockpit.py preview list --pending`
   3. 同步等使用者在 Cockpit 拍板：`uv run ~/.omnikit/current/scripts/cockpit.py preview wait <project> <pack> --json`（收到拍板印 JSON 退出 0，逾時退出 124）；事後讀取用 `preview decision <project> <pack> --json`。
-  4. 依拍板改完後標記結案：`uv run ~/.omnikit/current/scripts/cockpit.py preview resolve <project> <pack> --expected-decided-at "<decided_at>"`（必填處理前讀到的 `decision.decided_at`，可另加 `--expected-rev <rev>`；若因使用者改選遭拒，立即停下重讀最新決策，不得改帶新時間戳強行結案）；重產新版再挑則重跑 `preview init` 或 `preview reopen <project> <pack>`。
+  4. 僅在允許結案且已驗收時標記結案，整頓暫停期間禁止自動結案：`uv run ~/.omnikit/current/scripts/cockpit.py preview resolve <project> <pack> --expected-decided-at "<decided_at>"`（必填處理前讀到的 `decision.decided_at`，可另加 `--expected-rev <rev>`；若因使用者改選遭拒，立即停下重讀最新決策，不得改帶新時間戳強行結案）；重產新版再挑則重跑 `preview init` 或 `preview reopen <project> <pack>`。
 - **沙盒與離線邊界**：Cockpit 單埠 `:3780` 以 `CSP: sandbox`（無 `allow-same-origin`、`connect-src 'none'`）託管預覽，預設純離線零外連；同包相對路徑 JS／CSS／圖片／SVG 皆正常載入，僅在樣品確實需載入 Google Fonts 時才加 `--allow-google-fonts`。
 
 ## 錯誤恢復
