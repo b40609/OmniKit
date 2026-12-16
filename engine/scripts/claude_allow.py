@@ -64,6 +64,7 @@ DIRECT_EVENTS = frozenset({"PreToolUse", "PostToolUse", "Stop", "SubagentStop", 
 # （依 Claude Code hooks 文件，async hook 的 systemMessage 延後於下輪交模型而非即時畫面，過程紀錄於 home_watch.log）
 ASYNC_HOOKS = frozenset({("SessionStart", WATCH)})
 STATUSLINE_SCRIPT = "dispatch.py"
+DEFAULT_OUTPUT_STYLE = "Concise"
 GRANT = "uv run engine/scripts/sync.py approvals --grant <名稱>"
 LATEST = "Claude 的權限規則、hook 與狀態列已是最新。"
 
@@ -235,6 +236,170 @@ def remove_statusline(settings: dict, entry: dict | None = None) -> bool:
     return True
 
 
+def _unwrap_scalar_str(raw: object) -> str | None:
+    if isinstance(raw, list) and len(raw) == 1:
+        raw = raw[0]
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+def _unwrap_dict(raw: object) -> dict | None:
+    if isinstance(raw, list) and len(raw) == 1:
+        raw = raw[0]
+    return raw if isinstance(raw, dict) else None
+
+
+def sync_output_style(settings: dict, entry: dict, wanted: str | None) -> tuple[bool, str]:
+    """對帳 Claude Code settings.json 的頂層 outputStyle（官方區分大小寫，如 'Concise'）。
+    嚴格精準擁有權：
+    - 使用者原本就已顯式設定其他值（或事後手改離開 OmniKit 記錄值）時，絕不覆蓋並釋放擁有權；
+    - 使用者原本就自己設了同名值且未經 OmniKit 記錄時，不搶佔擁有權（卸載時不誤刪）；
+    - wanted 為 None（開關關閉）時，僅在現值等於 OmniKit 記錄值才安全移除。"""
+    target = wanted.strip() if isinstance(wanted, str) and wanted.strip() else None
+    prev_managed = _unwrap_scalar_str(entry.get("claude_output_style")) if isinstance(entry, dict) else None
+    has_key = "outputStyle" in settings
+    cur_raw = settings.get("outputStyle")
+    cur_empty = (not has_key) or cur_raw is None or (isinstance(cur_raw, str) and not cur_raw.strip())
+    cur = cur_raw.strip() if isinstance(cur_raw, str) and cur_raw.strip() else None
+
+    if target is not None:
+        if cur_empty:
+            settings["outputStyle"] = target
+            entry["claude_output_style"] = target
+            return True, "added"
+        if cur == target:
+            if prev_managed == target:
+                entry["claude_output_style"] = target
+            else:
+                entry.pop("claude_output_style", None)
+            return False, "unchanged"
+        if prev_managed is not None and cur == prev_managed:
+            settings["outputStyle"] = target
+            entry["claude_output_style"] = target
+            return True, "updated"
+        entry.pop("claude_output_style", None)
+        return False, "preserved_user"
+
+    if prev_managed is not None and cur == prev_managed:
+        settings.pop("outputStyle", None)
+        entry.pop("claude_output_style", None)
+        return True, "removed"
+    entry.pop("claude_output_style", None)
+    return False, "unchanged"
+
+
+def remove_output_style(settings: dict, entry: dict | None = None) -> bool:
+    """卸載時僅移除由 OmniKit 寫入且未被使用者修改的 outputStyle。"""
+    if not isinstance(entry, dict):
+        return False
+    prev_managed = _unwrap_scalar_str(entry.get("claude_output_style"))
+    if not prev_managed:
+        return False
+    cur_raw = settings.get("outputStyle")
+    if isinstance(cur_raw, str) and cur_raw.strip() == prev_managed:
+        settings.pop("outputStyle", None)
+        return True
+    return False
+
+
+def _extra_entry_for_path(extra: dict, path: Path) -> dict:
+    norm = os.path.normcase(str(path))
+    for k, v in extra.items():
+        if os.path.normcase(str(k)) == norm:
+            unwrapped = _unwrap_dict(v)
+            if unwrapped is not None:
+                extra[k] = unwrapped
+                return unwrapped
+    return extra.setdefault(str(path), {})
+
+
+def apply_output_styles(
+    settings_paths: list[Path],
+    record_path: Path | None,
+    wanted: str | None,
+    *,
+    check_only: bool = False,
+) -> list[str]:
+    """同步多個 Claude 設定目錄的 settings.json outputStyle（check_only=True 時純唯讀比對，零寫入）。"""
+    if not settings_paths:
+        return []
+    try:
+        record = load(record_path) if record_path else {}
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        return [f"警告：{record_path} 暫時無法讀取（{exc}），略過同步 Claude outputStyle 以避免覆蓋既有紀錄"]
+    if not isinstance(record, dict):
+        return [f"警告：{record_path} 頂層非 JSON 物件，略過同步 Claude outputStyle 以避免覆蓋既有紀錄"]
+    before = json.dumps(record, sort_keys=True)
+    extra = _unwrap_dict(record.get("claude_extra"))
+    if extra is not None:
+        record["claude_extra"] = extra
+    elif len(settings_paths) > 1:
+        extra = {}
+        record["claude_extra"] = extra
+
+    diffs: list[str] = []
+    try:
+        for idx, spath in enumerate(settings_paths):
+            is_primary = idx == 0
+            if not spath.exists() and (not wanted or not spath.parent.is_dir()):
+                if not wanted and not check_only:
+                    if is_primary:
+                        record.pop("claude_output_style", None)
+                    elif isinstance(extra, dict):
+                        norm = os.path.normcase(str(spath))
+                        for k, v in list(extra.items()):
+                            if os.path.normcase(str(k)) == norm:
+                                unwrapped = _unwrap_dict(v)
+                                if unwrapped is not None:
+                                    unwrapped.pop("claude_output_style", None)
+                                    extra[k] = unwrapped
+                continue
+            if is_primary:
+                entry = record
+            else:
+                assert isinstance(extra, dict)
+                entry = _extra_entry_for_path(extra, spath)
+            try:
+                settings = load(spath)
+            except ValueError:
+                diffs.append(f"警告：{spath} 不是合法 JSON，略過同步 outputStyle")
+                continue
+            except (OSError, UnicodeDecodeError) as exc:
+                diffs.append(f"警告：{spath} 無法讀取（{exc}），略過同步 outputStyle")
+                continue
+            if not isinstance(settings, dict):
+                diffs.append(f"警告：{spath} 頂層非 JSON 物件，略過同步 outputStyle")
+                continue
+            sim_settings = dict(settings)
+            sim_entry = dict(entry)
+            changed, action = sync_output_style(sim_settings, sim_entry, wanted)
+            if not changed:
+                if not check_only:
+                    entry.clear()
+                    entry.update(sim_entry)
+                continue
+            if not check_only:
+                try:
+                    save(spath, sim_settings)
+                except OSError as exc:
+                    diffs.append(f"警告：{spath} 無法寫入 outputStyle（{exc}），已略過")
+                    continue
+                entry.clear()
+                entry.update(sim_entry)
+            if action in ("added", "updated"):
+                diffs.append(f"設定 Claude outputStyle={sim_settings['outputStyle']}：{spath}")
+            elif action == "removed":
+                diffs.append(f"移除 OmniKit 設定的 Claude outputStyle：{spath}")
+    finally:
+        if not check_only:
+            if "claude_extra" in record and isinstance(record["claude_extra"], dict):
+                record["claude_extra"] = {p: e for p, e in record["claude_extra"].items() if e}
+                if not record["claude_extra"]:
+                    del record["claude_extra"]
+            if record_path and json.dumps(record, sort_keys=True) != before:
+                save(record_path, record)
+    return diffs
+
+
 def add_hook(settings: dict, event: str, script: str, timeout: int, scripts_root: Path | None = None,
              exec_form: bool | None = None) -> bool:
     want = hook_entry(event, script, timeout, scripts_root=scripts_root, exec_form=exec_form)
@@ -312,8 +477,15 @@ def drop_deny(settings: dict, drop: set) -> None:
 
 
 def extra_entries(record: dict) -> dict:
-    extra = record.get("claude_extra")
-    return extra if isinstance(extra, dict) else {}
+    extra = _unwrap_dict(record.get("claude_extra"))
+    if not isinstance(extra, dict):
+        return {}
+    out = {}
+    for k, v in extra.items():
+        unwrapped = _unwrap_dict(v)
+        if unwrapped is not None:
+            out[k] = unwrapped
+    return out
 
 
 def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = ROOT) -> list:
@@ -339,12 +511,13 @@ def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = R
     scripts_to_rm = entry.get("claude_hooks") or SCRIPTS
     hook_removed = remove_hooks(settings, scripts_to_rm) if ("claude_hooks" in entry or not has_entry) else False
     sl_removed = remove_statusline(settings, entry) if ("claude_statusline" in entry or not has_entry) else False
+    style_removed = remove_output_style(settings, entry)
     lines = []
     if not has_deny_rec and deny:
         known = set(deny_rules(repo) + retired_deny_rules(repo))
         if any(r in known for r in deny):
             lines.append(f"保留未記錄目錄的 permissions.deny（{settings_path}），避免誤刪自訂安全規則；如須移除請手動檢視")
-    if not (removed or removed_deny or hook_removed or sl_removed):
+    if not (removed or removed_deny or hook_removed or sl_removed or style_removed):
         return lines
     if removed:
         drop_allow(settings, ours)
@@ -362,6 +535,8 @@ def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = R
         lines.append(f"已移除 OmniKit 的 hook（{settings_path}）")
     if sl_removed:
         lines.append(f"已還原或移除 OmniKit 的狀態列設定（{settings_path}）")
+    if style_removed:
+        lines.append(f"已移除 OmniKit 設定的 Claude outputStyle（{settings_path}）")
     return lines
 
 
@@ -384,6 +559,8 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
               deny_wanted: list = (), deny_retired: list = (), deny_optout: set = frozenset()):
     """套用現行權限（allow＋deny）＋墓碑移除＋狀態列；plugin_hooks=True 時移除舊版 settings.json 內的重複 OmniKit hooks。"""
     settings = load(settings_path)
+    if not isinstance(settings, dict):
+        raise TypeError(f"{settings_path} 頂層非 JSON 物件")
     perms = settings.get("permissions")
     if not isinstance(perms, dict):
         perms = {}
@@ -447,8 +624,19 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
 
 def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path = ROOT, git=edition.hooks_path,
           extra_settings=(), plugin_hooks: bool | set[str] = False, scripts_root: Path | None = None) -> list:
-    record = load(record_path) if record_path else {}
+    try:
+        record = load(record_path) if record_path else {}
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        return [f"警告：{record_path} 暫時無法讀取或非合法 JSON（{exc}），略過同步 Claude 權限與 hook"]
+    if not isinstance(record, dict):
+        return [f"警告：{record_path} 頂層非 JSON 物件，略過同步 Claude 權限與 hook"]
     before = json.dumps(record, sort_keys=True)
+    if "claude_extra" in record:
+        unwrapped_extra = _unwrap_dict(record.get("claude_extra"))
+        if unwrapped_extra is not None:
+            record["claude_extra"] = unwrapped_extra
+        else:
+            record.pop("claude_extra", None)
     allowed = edition.approver(state, repo, git)
     listed = rules(repo)
     retired = retired_rules(repo)
@@ -464,8 +652,11 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
         lines.append(f"免問核准：{'、'.join(pending)} 還沒問過你，Claude Code 的權限規則沒有加；要同意就執行 {GRANT}")
     targets = [(settings_path, record, "")]
     if extra_settings:
-        extra = record.setdefault("claude_extra", {})
-        targets += [(Path(p), extra.setdefault(str(p), {}), f"（{Path(p).parent}）") for p in extra_settings]
+        extra = _unwrap_dict(record.get("claude_extra"))
+        if extra is None:
+            extra = {}
+        record["claude_extra"] = extra
+        targets += [(Path(p), _extra_entry_for_path(extra, Path(p)), f"（{Path(p).parent}）") for p in extra_settings]
     changed = []
     for path, entry, where in targets:
         use_plug = (
@@ -473,10 +664,14 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
             if isinstance(plugin_hooks, set)
             else bool(plugin_hooks)
         )
-        added, withdrawn, deny_added, deny_withdrawn, hooked, statuslined = apply_one(
-            path, entry, listed, wanted, retired=retired, plugin_hooks=use_plug, scripts_root=scripts_root,
-            deny_wanted=deny_wanted, deny_retired=deny_retired, deny_optout=deny_optout,
-        )
+        try:
+            added, withdrawn, deny_added, deny_withdrawn, hooked, statuslined = apply_one(
+                path, entry, listed, wanted, retired=retired, plugin_hooks=use_plug, scripts_root=scripts_root,
+                deny_wanted=deny_wanted, deny_retired=deny_retired, deny_optout=deny_optout,
+            )
+        except (ValueError, TypeError, OSError, UnicodeDecodeError) as exc:
+            changed.append(f"警告：{path} 無法讀取或非合法 JSON（{exc}），略過同步 Claude 權限與 hook")
+            continue
         if withdrawn:
             changed.append(f"已拿掉沒有同意或已下架的 Claude 權限規則{where}：{', '.join(withdrawn)}")
         if added:
@@ -492,7 +687,7 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
                 changed.append(f"已註冊 OmniKit 的 hook（Stop 開新對話提醒與說做不到查證、SessionStart 設定目錄檢查、T3 MCP 斷線防護與戰情台前 3 名、PreToolUse／PostToolUse／Stop 確定性護欄、Stop／SubagentStop 完工宣稱檢查）{where}")
         if statuslined:
             changed.append(f"已接上 OmniKit 狀態列額度快照（dispatch.py statusline）{where}")
-    if "claude_extra" in record:
+    if "claude_extra" in record and isinstance(record["claude_extra"], dict):
         record["claude_extra"] = {p: e for p, e in record["claude_extra"].items() if e}
         if not record["claude_extra"]:
             del record["claude_extra"]

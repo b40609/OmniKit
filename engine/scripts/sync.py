@@ -964,6 +964,234 @@ def set_codex_approval_mode_toml(txt: str, name: str, mode: str | None) -> str:
     return res
 
 
+def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
+    """安全編輯 Codex config.toml 的頂層字串鍵（必須位於第一個 [table] header 之前）。
+    支援單雙引號鍵名與多行字串值；寫回前以 tomllib.loads 驗證語意嚴格等價，絕不把鍵錯插進子表或毀損原檔。"""
+    clean_txt = txt.lstrip("\ufeff")
+    orig_doc = tomllib.loads(clean_txt) if clean_txt.strip() else {}
+    esc = re.escape(key)
+    key_re = re.compile(rf"""^\s*(?:{esc}|"{esc}"|'{esc}')\s*=""")
+    norm_txt = clean_txt.replace("\r\n", "\n").removesuffix("\n")
+    lines = norm_txt.split("\n") if norm_txt else []
+    out: list[str] = []
+    in_top = True
+    replaced = False
+    inserted = False
+    skipping_val = False
+    ml_delim: str | None = None
+
+    for line in lines:
+        if skipping_val:
+            ml_delim = _advance_toml_multiline_state(line, ml_delim)
+            if ml_delim is None:
+                skipping_val = False
+            continue
+        if in_top and ml_delim is None:
+            tpath = _parse_toml_table_path(line)
+            if tpath is not None:
+                if value is not None and not replaced and not inserted:
+                    out.append(f"{key} = {json.dumps(value)}")
+                    out.append("")
+                    inserted = True
+                in_top = False
+                out.append(line)
+                ml_delim = _advance_toml_multiline_state(line, ml_delim)
+                continue
+            if key_re.match(line):
+                ml_delim = _advance_toml_multiline_state(line, ml_delim)
+                if ml_delim is not None:
+                    skipping_val = True
+                if value is not None and not replaced:
+                    out.append(f"{key} = {json.dumps(value)}")
+                    replaced = True
+                continue
+        out.append(line)
+        ml_delim = _advance_toml_multiline_state(line, ml_delim)
+
+    if value is not None and not replaced and not inserted:
+        out.append(f"{key} = {json.dumps(value)}")
+
+    if value is None:
+        while out and not out[0].strip():
+            out.pop(0)
+        while out and not out[-1].strip():
+            out.pop()
+
+    res = ("\n".join(out) + "\n") if out else ""
+    after_doc = tomllib.loads(res) if res.strip() else {}
+    expected_doc = dict(orig_doc)
+    if value is None:
+        expected_doc.pop(key, None)
+    else:
+        expected_doc[key] = value
+    if after_doc != expected_doc:
+        raise ValueError(f"Codex config.toml 頂層鍵「{key}」編輯後語意驗證不一致，已中止寫入")
+    return res
+
+
+def sync_codex_model_verbosity(
+    codex_dirs: list[Path],
+    record_path: Path | None,
+    wanted: str | None,
+    *,
+    check_only: bool = False,
+) -> list[str]:
+    """對帳 Codex config.toml 頂層 model_verbosity（官方 schema 驗證鍵：'low'|'medium'|'high'）。
+    絕不覆蓋使用者顯式自訂值，不呼叫 codex CLI（對 T3 authOverlay shadow 目錄完全安全）。"""
+    if not codex_dirs:
+        return []
+    try:
+        record = claude_allow.load(record_path) if record_path else {}
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        return [f"警告：{record_path} 暫時無法讀取（{exc}），略過同步 Codex model_verbosity 以避免覆蓋既有紀錄"]
+    if not isinstance(record, dict):
+        return [f"警告：{record_path} 頂層非 JSON 物件，略過同步 Codex model_verbosity 以避免覆蓋既有紀錄"]
+    before = json.dumps(record, sort_keys=True)
+    raw_map = record.get("codex_model_verbosity")
+    if isinstance(raw_map, list) and len(raw_map) == 1 and isinstance(raw_map[0], dict):
+        raw_map = raw_map[0]
+    rec_map: dict[str, str] = {}
+    if isinstance(raw_map, dict):
+        for rk, rv in raw_map.items():
+            if isinstance(rv, list) and len(rv) == 1:
+                rv = rv[0]
+            if isinstance(rv, str) and rv.strip():
+                rec_map[str(rk)] = rv.strip()
+
+    target = wanted.strip().lower() if isinstance(wanted, str) and wanted.strip() else None
+    diffs: list[str] = []
+    try:
+        for cdir in codex_dirs:
+            cfg_path = cdir / "config.toml"
+            norm_key = os.path.normcase(str(homes.canonical(cfg_path)))
+            if not cfg_path.exists() and (not target or not cdir.is_dir()):
+                if target is None and not check_only:
+                    rec_map.pop(norm_key, None)
+                continue
+            prev_raw = rec_map.get(norm_key)
+            prev_managed = prev_raw.strip().lower() if isinstance(prev_raw, str) and prev_raw.strip() else None
+            if cfg_path.exists():
+                if not cfg_path.is_file():
+                    diffs.append(f"警告：{cfg_path} 不是一般檔案，略過同步 model_verbosity")
+                    continue
+                try:
+                    txt, nl = codex_hooks.read(cfg_path)
+                    doc = tomllib.loads(txt.lstrip("\ufeff")) if txt.strip() else {}
+                except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+                    diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 model_verbosity")
+                    continue
+            else:
+                txt, nl, doc = "", "\n", {}
+            has_key = "model_verbosity" in doc
+            cur_raw = doc.get("model_verbosity")
+            cur_empty = (not has_key) or (isinstance(cur_raw, str) and not cur_raw.strip())
+            cur = cur_raw.strip().lower() if isinstance(cur_raw, str) and cur_raw.strip() else None
+
+            new_val: str | None = None
+            action: str | None = None
+            pending_owner: tuple[str, str | None] | None = None
+            if target is not None:
+                if cur_empty:
+                    new_val = target
+                    action = "set"
+                    pending_owner = ("set", target)
+                elif cur == target:
+                    if prev_managed == target:
+                        pending_owner = ("set", target)
+                    else:
+                        pending_owner = ("pop", None)
+                elif prev_managed is not None and cur == prev_managed:
+                    new_val = target
+                    action = "set"
+                    pending_owner = ("set", target)
+                else:
+                    pending_owner = ("pop", None)
+            else:
+                if prev_managed is not None and cur == prev_managed:
+                    new_val = None
+                    action = "remove"
+                    pending_owner = ("pop", None)
+                else:
+                    pending_owner = ("pop", None)
+
+            if action is None:
+                if not check_only and pending_owner is not None:
+                    if pending_owner[0] == "set" and pending_owner[1] is not None:
+                        rec_map[norm_key] = pending_owner[1]
+                    else:
+                        rec_map.pop(norm_key, None)
+                continue
+            try:
+                new_txt = set_codex_top_level_key_toml(txt, "model_verbosity", new_val)
+            except (tomllib.TOMLDecodeError, ValueError) as exc:
+                diffs.append(f"警告：{cfg_path} 無法安全更新 model_verbosity（{exc}），已略過")
+                continue
+            if not check_only:
+                try:
+                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                    codex_hooks.write(cfg_path, new_txt, nl)
+                except OSError as exc:
+                    diffs.append(f"警告：{cfg_path} 無法寫入 model_verbosity（{exc}），已略過")
+                    continue
+                if pending_owner is not None:
+                    if pending_owner[0] == "set" and pending_owner[1] is not None:
+                        rec_map[norm_key] = pending_owner[1]
+                    else:
+                        rec_map.pop(norm_key, None)
+            if action == "set":
+                diffs.append(f"設定 Codex model_verbosity={new_val}：{cfg_path}")
+            else:
+                diffs.append(f"移除 OmniKit 設定的 Codex model_verbosity：{cfg_path}")
+    finally:
+        if not check_only:
+            if rec_map:
+                record["codex_model_verbosity"] = rec_map
+            else:
+                record.pop("codex_model_verbosity", None)
+            if record_path and json.dumps(record, sort_keys=True) != before:
+                claude_allow.save(record_path, record)
+    return diffs
+
+
+def sync_native_output_budget(
+    env: Env,
+    agents: list[str],
+    claude_dirs: list[Path],
+    codex_dirs: list[Path],
+    *,
+    check_only: bool = False,
+) -> list[str]:
+    """對接三家原生精簡輸出設定（僅寫入經一手官方規格查證確實存在之鍵，絕不覆蓋使用者自訂）：
+    - Claude Code：~/.claude/settings.json（及多帳號目錄）之 outputStyle（官方區分大小寫，預設 'Concise'）。
+    - Codex：~/.codex/config.toml（及多帳號目錄）頂層 model_verbosity（官方 schema 驗證鍵，預設 'low'）。
+    - Antigravity：經一手核對 https://antigravity.google/docs/cli/reference.md，其 settings.json 無模型文字精簡鍵
+      （verbosity 僅控制終端工具呼叫顯示折疊），精簡輸出完全透過編譯規則 ~/.gemini/AGENTS.md 生效，絕不寫未查證設定。"""
+    import kit as kit_mod
+
+    ob = kit_mod.output_budget_settings(env.state, environ=env.environ)
+    record_path = env.state / "install-record.json"
+    diffs: list[str] = []
+    if "claude-code" in agents:
+        diffs.extend(
+            claude_allow.apply_output_styles(
+                [d / "settings.json" for d in claude_dirs],
+                record_path,
+                ob["claude_output_style"],
+                check_only=check_only,
+            )
+        )
+    if "codex" in agents:
+        diffs.extend(
+            sync_codex_model_verbosity(
+                codex_dirs,
+                record_path,
+                ob["codex_model_verbosity"],
+                check_only=check_only,
+            )
+        )
+    return diffs
+
+
 def _parse_toml_table_path(line: str) -> tuple[str, ...] | None:
     """用 tomllib 解析單行 TOML table header（如 [plugins."a@b"]），回傳鍵路徑 tuple；非合法 header 回傳 None。"""
     s = line.lstrip()
@@ -1155,8 +1383,12 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                     )
             # 對帳並就地更新／撤回 default_tools_approval_mode（經 tomllib 驗證）
             if cfg_path.is_file():
-                txt, nl = codex_hooks.read(cfg_path)
-                doc = tomllib.loads(txt) if txt.strip() else {}
+                try:
+                    txt, nl = codex_hooks.read(cfg_path)
+                    doc = tomllib.loads(txt) if txt.strip() else {}
+                except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+                    diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 Codex MCP／hook")
+                    continue
                 changed_toml = False
                 for name in managed_approval_servers:
                     want_mode = wanted[name].get("default_tools_approval_mode")
@@ -1169,12 +1401,20 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                             txt = set_codex_approval_mode_toml(txt, name, want_mode)
                             changed_toml = True
                 if changed_toml and not check_only:
-                    codex_hooks.write(cfg_path, txt, nl)
+                    try:
+                        codex_hooks.write(cfg_path, txt, nl)
+                    except OSError as exc:
+                        diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 免問核准欄位（{exc}），已略過")
+                        continue
         else:
             # 離線無 codex CLI 備案：檢查無重複表格後更新受管區塊
-            txt, nl = codex_hooks.read(cfg_path)
-            outside = CODEX_MCP_BLOCK.sub("", txt)
-            out_doc = tomllib.loads(outside) if outside.strip() else {}
+            try:
+                txt, nl = codex_hooks.read(cfg_path)
+                outside = CODEX_MCP_BLOCK.sub("", txt)
+                out_doc = tomllib.loads(outside) if outside.strip() else {}
+            except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+                diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 Codex MCP／hook")
+                continue
             existing_outside = set((out_doc.get("mcp_servers") or {}).keys())
             lines_b = [CODEX_MCP_BEGIN]
             for name, spec in wanted.items():
@@ -1194,13 +1434,20 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
             if new_txt != txt:
                 diffs.append(f"更新 Codex config.toml MCP 設定：{cfg_path}")
                 if not check_only:
-                    tomllib.loads(new_txt)
-                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-                    codex_hooks.write(cfg_path, new_txt, nl)
+                    try:
+                        tomllib.loads(new_txt)
+                        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                        codex_hooks.write(cfg_path, new_txt, nl)
+                    except (tomllib.TOMLDecodeError, OSError) as exc:
+                        diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 設定（{exc}），已略過")
+                        continue
         if not check_only:
             ns = argparse.Namespace(config=cfg_path, record=env.state / "install-record.json", uninstall=False)
             cdir.mkdir(parents=True, exist_ok=True)
-            codex_hooks.apply(ns)
+            try:
+                codex_hooks.apply(ns)
+            except (tomllib.TOMLDecodeError, ValueError, OSError, UnicodeDecodeError) as exc:
+                diffs.append(f"警告：{cfg_path} 無法套用 Codex hook（{exc}），已略過")
     return diffs
 
 
@@ -1756,6 +2003,9 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     if do_mcp:
         diffs.extend(sync_mem_command_and_indexes(env, target_root, check_only=check_only))
 
+    if do_rules:
+        diffs.extend(sync_native_output_budget(env, agents, claude_dirs, codex_dirs, check_only=check_only))
+
     if "antigravity" in agents and homes.t3_base_dir(env.home, env.environ).is_dir():
         diffs.extend(refresh_t3_rule_copies(env.home, check_only=check_only, environ=env.environ))
 
@@ -1916,6 +2166,23 @@ def disconnect(env: Env) -> list[str]:
     removed_shims = omnikit_mem.remove_shims(env.state)
     if removed_shims:
         lines.append(f"已移除 omnikit-mem 啟動檔：{'、'.join(removed_shims)}")
+
+    lines.extend(
+        claude_allow.apply_output_styles(
+            [d / "settings.json" for d in claude_dirs],
+            env.state / "install-record.json",
+            None,
+            check_only=False,
+        )
+    )
+    lines.extend(
+        sync_codex_model_verbosity(
+            codex_dirs,
+            env.state / "install-record.json",
+            None,
+            check_only=False,
+        )
+    )
 
     for fname in ("config.json", "agents.json"):
         p = env.state / fname

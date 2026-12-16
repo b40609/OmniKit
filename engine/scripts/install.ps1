@@ -183,11 +183,11 @@ function Add-InstallRecord($key, $values) {
   $record = @{}
   if (Test-Path $RecordFile) {
     $json = [IO.File]::ReadAllText($RecordFile, [Text.Encoding]::UTF8) | ConvertFrom-Json
-    foreach ($p in $json.PSObject.Properties) { $record[$p.Name] = @($p.Value) }
+    foreach ($p in $json.PSObject.Properties) { $record[$p.Name] = $p.Value }
   }
   $record[$key] = @(@($record[$key]) + @($values) | Where-Object { $_ } | Select-Object -Unique)
   New-Item -ItemType Directory -Force -Path (Split-Path $RecordFile) | Out-Null
-  [IO.File]::WriteAllText($RecordFile, (ConvertTo-Json -InputObject $record -Depth 3), (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllText($RecordFile, (ConvertTo-Json -InputObject $record -Depth 6), (New-Object Text.UTF8Encoding($false)))
 }
 
 # 下載 release zip，SHA256 相符才把指定的執行檔放進 $dest；$dest 是這次新建的就記進安裝紀錄

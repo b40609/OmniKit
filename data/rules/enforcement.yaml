@@ -108,6 +108,15 @@ clauses:
       - {kind: test, path: tests/test_anti_rot_harness.py::test_defense1_anchors_extraction_secrets_redaction_and_zero_repo_pollution}
     reason: 壓縮時注入同義錨點；是否真的重讀原檔仍靠模型。
 
+  - id: baseline-output-budget
+    file: data/rules/baseline.md
+    match: 輸出預算：日常回覆
+    coverage: partial
+    enforced_by:
+      - {kind: script, path: engine/scripts/sync.py::sync_native_output_budget}
+      - {kind: test, path: tests/test_output_budget_phase_a.py::test_baseline_output_budget_rules_and_budget_ratchet}
+    reason: Phase A 由 sync.py 同步 Claude outputStyle 與 Codex model_verbosity 原生精簡設定，並透過編譯規則涵蓋 Antigravity；Phase B 另加 Stop 確定性輸出預算守衛。
+
   - id: baseline-verify-before-denial
     file: data/rules/baseline.md
     match: 「做不到、沒有工具、要你手動做、還不能」是要查證的主張
