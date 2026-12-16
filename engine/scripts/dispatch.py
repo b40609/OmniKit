@@ -1791,21 +1791,20 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
     others = configured - {drv}
     if not others:
         return {**base, "author_driver": drv, "reason": "只有一家模型，本來就沒有跨家第二意見"}
-    burn_ids = [c["instance"] for c in lst]
-    burn_buckets: dict[str, set[str]] = {}
     if drv == "antigravity":
         import account_pool as _ap
-        for c in lst:
-            if c.get("bucket") is not None:
-                burn_buckets.setdefault(c["instance"], set()).add(c["bucket"])
 
-    def _matches_burn(iid, model_name):
-        if iid not in burn_ids:
-            return False
-        if drv != "antigravity" or iid not in burn_buckets:
+    def _burn_bucket_matches(bucket, model_name):
+        if drv != "antigravity" or bucket is None:
             return True
         m_bkt = _ap.bucket_of("antigravity", model_name)
-        return any(b == m_bkt or (b in ("argon", "carbon") and m_bkt == "gemini") for b in burn_buckets[iid])
+        return bucket == m_bkt or (bucket in ("argon", "carbon") and m_bkt == "gemini")
+
+    def _burn_rank(iid, model_name):
+        for idx, c in enumerate(lst):
+            if c["instance"] == iid and _burn_bucket_matches(c.get("bucket"), model_name):
+                return idx
+        return None
 
     swaps = []
     for author_cls, rv in (cfg.get("same_vendor") or {}).items():
@@ -1819,13 +1818,13 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
                 continue
             inst = [i for i in instances_for(pol, mine, rc, agent)
                     if i not in (depleted or {}) and (not judge or judge(i, model)[0])]
-            if inst and any(_matches_burn(i, model) for i in inst):
+            if inst and any(_burn_rank(i, model) is not None for i in inst):
                 break
             inst = []
         else:
             continue
         orig = list(inst)
-        inst.sort(key=lambda i: (0, burn_ids.index(i)) if i in burn_ids else (1, orig.index(i)))
+        inst.sort(key=lambda i: (0, r) if (r := _burn_rank(i, model)) is not None else (1, orig.index(i)))
         unverified = ([i for i in inst if i != "native" and (i, model) not in verified]
                       if verified is not None and rcls.get("opt_in") else [])
         if unverified:
@@ -4264,17 +4263,16 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
         inst_map = (mine or {}).get("instances") or {}
 
         def _agy_bucket_usable(iid, bucket):
-            if bucket is None:
-                return True
             spec = inst_map.get(iid) or {}
             for cname in spec.get("classes") or ():
                 cspec = classes.get(cname) or {}
                 model = cspec.get("model") if cspec.get("driver") == "antigravity" else None
                 if not model:
                     continue
-                m_bkt = account_pool.bucket_of("antigravity", model)
-                if m_bkt != bucket and not (bucket in ("argon", "carbon") and m_bkt == "gemini"):
-                    continue
+                if bucket is not None:
+                    m_bkt = account_pool.bucket_of("antigravity", model)
+                    if m_bkt != bucket and not (bucket in ("argon", "carbon") and m_bkt == "gemini"):
+                        continue
                 if model_note and model_note(model):
                     continue
                 if extra_judge(iid, model)[0]:

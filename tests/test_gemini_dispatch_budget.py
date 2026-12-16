@@ -236,3 +236,78 @@ def test_annotate_isolates_synthetic_t3_and_explicit_home_from_host(isolated):
     }), encoding="utf-8")
     add("ag_main", 80, five=80, classes=["gemini-carbon"])
     assert accounts.annotate(pol, mine, ROOT / "data", box / ".omnikit", home=box, pool_doc={"accounts": {}})[1]("ag_main", "gemini-4-carbon")[0] is False
+
+
+def test_burn_ranking_matches_target_model_bucket_first(isolated):
+    state, pol, mine, add = isolated
+    home = state.parent
+    now = datetime.now(UTC)
+    mine["exclude_models"] = []
+    (home / "cl_a").mkdir()
+    add("ag_author", 80, hours=144, five=80, classes=["gemini-pro"])
+    add("ag_a", 80, hours=144, five=80, classes=["gemini-carbon", "antigravity-opus"])
+    add("ag_c", 80, hours=144, five=80, classes=["gemini-carbon", "antigravity-opus"])
+    add("ag_b", 80, hours=144, five=80, classes=["gemini-carbon"])
+
+    def add_3p(iid, hours):
+        cache = home / ".t3/caches" / f"{iid}.json"
+        doc = json.loads(cache.read_text(encoding="utf-8"))
+        doc["usageLimits"]["windows"].append(
+            {"id": "3p-weekly", "usedPercent": 20, "resetsAt": (now + timedelta(hours=hours)).isoformat()})
+        cache.write_text(json.dumps(doc), encoding="utf-8")
+
+    def sync_claude():
+        mine["instances"]["cl_a"] = {"driver": "claudeAgent", "owner": "self", "tos_ack": "ok",
+                                     "config_dir": str(home / "cl_a"), "classes": ["claude-opus", "claude-sonnet"]}
+        settings = json.loads((home / ".t3/userdata/settings.json").read_text(encoding="utf-8"))
+        settings["providerInstances"]["cl_a"] = {"driver": "claudeAgent", "enabled": True}
+        (home / ".t3/userdata/settings.json").write_text(json.dumps(settings), encoding="utf-8")
+
+    def pick_extra():
+        sync_claude()
+        lv = dispatch.live_view(pol, mine, ROOT / "data", state, "claude")
+        return dispatch.brief_pick(pol, mine, lv["table"], lv["burn"], "verify", "gemini-pro")["review"].get("burn_extra")
+
+    add_3p("ag_a", 10)
+    add_3p("ag_c", 10)
+    assert not pick_extra()
+    add("ag_b", 80, hours=20, five=80, classes=["gemini-carbon"])
+    assert pick_extra()["instances"][0] == "ag_b"
+    add("ag_a", 80, hours=30, five=80, classes=["gemini-carbon", "antigravity-opus"])
+    add_3p("ag_a", 2)
+    assert pick_extra()["instances"][:2] == ["ag_b", "ag_a"]
+
+
+def test_burn_without_snapshot_checks_registered_model_usability(isolated):
+    state, pol, mine, add = isolated
+    home = state.parent
+    now = datetime.now(UTC)
+    mine["exclude_models"] = []
+    (home / "cl_a").mkdir()
+    add("ag_force", 80, hours=144, five=80, classes=["gemini-carbon"])
+    mine["instances"]["cl_a"] = {"driver": "claudeAgent", "owner": "self", "tos_ack": "ok",
+                                 "config_dir": str(home / "cl_a"), "classes": ["claude-opus", "claude-sonnet"]}
+    mine["instances"]["cx_a"] = {"driver": "codex", "owner": "self", "tos_ack": "ok",
+                                 "classes": ["codex-astra", "codex-sol"]}
+    settings = json.loads((home / ".t3/userdata/settings.json").read_text(encoding="utf-8"))
+    settings["providerInstances"]["cl_a"] = {"driver": "claudeAgent", "enabled": True}
+    settings["providerInstances"]["cx_a"] = {"driver": "codex", "enabled": True}
+    (home / ".t3/userdata/settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    (home / ".t3/caches/ag_force.json").write_text(json.dumps({"models": [{"id": "gemini-4-carbon"}]}), encoding="utf-8")
+    valid = dispatch.live_view(pol, mine, ROOT / "data", state, "claude", forced_burn=["ag_force"])["burn"]
+    assert valid["triggered"] and valid["expiring"]["antigravity"][0]["bucket"] is None
+    (home / ".t3/caches/ag_force.json").write_text(json.dumps({"models": [{"id": "gemini-4-hydrogen"}]}), encoding="utf-8")
+    spec = mine["instances"]["ag_force"]
+    for vendor in ("cl_a", "cx_a"):
+        for iid in ("cl_a", "cx_a"):
+            wid = "seven_day" if iid == "cl_a" else "secondary"
+            hrs = 10 if iid == vendor else 144
+            (home / f".t3/caches/{iid}.json").write_text(json.dumps({"usageLimits": {
+                "checkedAt": now.isoformat(),
+                "windows": [{"id": wid, "kind": "weekly", "usedPercent": 40,
+                             "resetsAt": (now + timedelta(hours=hrs)).isoformat()}]}}), encoding="utf-8")
+        for tag in ("control", "forced", "subscription"):
+            spec["access_ends"] = (now + timedelta(hours=8 if tag == "subscription" else 144)).isoformat()
+            lv = dispatch.live_view(pol, mine, ROOT / "data", state, "claude",
+                                    forced_burn=["ag_force"] if tag == "forced" else [])
+            assert lv["burn"]["triggered"] is True and "antigravity" not in lv["burn"]["expiring"]
