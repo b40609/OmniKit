@@ -422,21 +422,42 @@ def _extract_wont_do_items(text: str) -> list[str]:
     return out
 
 
+def _task_head_norm(body: str) -> str:
+    """抽出單條項目的首句主題正規化文字（不含尾端括號備註或箭頭後補充）。"""
+    head = re.split(r"(?:->|→|[。：:（(])", str(body or ""), maxsplit=1)[0]
+    return _norm_task_text(head)
+
+
 def _task_match_keys(body: str) -> list[str]:
     """為單條未勾選項目建立比對鍵：完整正規化字串＋具足夠鑑別度（>= 6 字）的完整首句主題（不暴力截斷防長句碰撞）。"""
     full = _norm_task_text(body)
     if not full:
         return []
     keys = [full]
-    head = re.split(r"(?:->|→|[。：:（(])", body, maxsplit=1)[0]
-    head_norm = _norm_task_text(head)
+    head_norm = _task_head_norm(body)
     if len(head_norm) >= 6 and head_norm not in keys:
         keys.append(head_norm)
     return keys
 
 
-def _collect_archive_checkbox_norms(proj_dir: Path) -> list[str]:
-    """唯讀收集專案 archive/*.md 中所有 checkbox 條目之正規化文字（略過 symlink 與超量檔案）。"""
+def _matches_task_pool(keys: list[str], pool: list[tuple[str, str]]) -> bool:
+    """比對舊條目比對鍵是否存在於候選池（full_norm, head_norm）：
+    - 長鍵（>= 6 字）允許子字串匹配；
+    - 短鍵（< 6 字）要求完整相等或首句主題完全相等，防短詞誤配無關長句。"""
+    full = keys[0]
+    for cand_full, cand_head in pool:
+        for k in keys:
+            if k == cand_full or (cand_head and k == cand_head):
+                return True
+            if len(k) >= 6 and k in cand_full:
+                return True
+        if len(cand_full) >= 8 and len(cand_full) * 10 >= len(full) * 6 and cand_full in full:
+            return True
+    return False
+
+
+def _collect_archive_checkbox_norms(proj_dir: Path) -> list[tuple[str, str]]:
+    """唯讀收集專案 archive/*.md 中所有 checkbox 條目之 (full_norm, head_norm)（略過 symlink 與超量檔案）。"""
     arch_dir = proj_dir / "archive"
     if not arch_dir.is_dir() or arch_dir.is_symlink():
         return []
@@ -444,7 +465,7 @@ def _collect_archive_checkbox_norms(proj_dir: Path) -> list[str]:
         base_resolved = arch_dir.resolve()
     except OSError:
         return []
-    norms: list[str] = []
+    norms: list[tuple[str, str]] = []
     read_bytes = 0
     for f in sorted(arch_dir.glob("*.md")):
         if f.is_symlink() or not f.is_file():
@@ -464,7 +485,7 @@ def _collect_archive_checkbox_norms(proj_dir: Path) -> list[str]:
         for item in (*u_items, *c_items):
             n = _norm_task_text(item)
             if n:
-                norms.append(n)
+                norms.append((n, _task_head_norm(item)))
     return norms
 
 
@@ -490,31 +511,21 @@ def check_dropped_unchecked(
             new_txt = fp.read_bytes().decode("utf-8-sig", errors="replace")
     new_u, new_c = _extract_checkbox_items(new_txt)
     new_wont = _extract_wont_do_items(new_txt)
-    new_pool = [_norm_task_text(x) for x in (*new_u, *new_c, *new_wont) if _norm_task_text(x)]
+    new_pool = [(_norm_task_text(x), _task_head_norm(x)) for x in (*new_u, *new_c, *new_wont) if _norm_task_text(x)]
 
     pid = rel.split("/", 1)[0]
-    arch_pool: list[str] | None = None
+    arch_pool: list[tuple[str, str]] | None = None
     used_archive = False
     dropped: list[str] = []
     for old_body in old_unchecked:
         keys = _task_match_keys(old_body)
         if not keys:
             continue
-        in_new = any(
-            any(k in cand for k in keys)
-            or (len(cand) >= 8 and len(cand) * 10 >= len(keys[0]) * 6 and cand in keys[0])
-            for cand in new_pool
-        )
-        if in_new:
+        if _matches_task_pool(keys, new_pool):
             continue
         if arch_pool is None:
             arch_pool = _collect_archive_checkbox_norms(sdir / pid)
-        in_arch = any(
-            any(k in ac for k in keys)
-            or (len(ac) >= 8 and len(ac) * 10 >= len(keys[0]) * 6 and ac in keys[0])
-            for ac in arch_pool
-        )
-        if in_arch:
+        if _matches_task_pool(keys, arch_pool):
             used_archive = True
             continue
         dropped.append(old_body)
