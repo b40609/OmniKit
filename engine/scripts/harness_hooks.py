@@ -4209,7 +4209,10 @@ def handle(data: dict, runner=None, env=None):
                 import anti_rot
                 recovery = anti_rot.probe_pretool_recovery(raw_data, env=env)
                 if recovery:
-                    rule_tag = "agy-compaction-pretool" if agy else "handoff-pretool-recovery"
+                    if agy and recovery.startswith("【紅燈"):
+                        rule_tag = "agy-waterline-red"
+                    else:
+                        rule_tag = "agy-compaction-pretool" if agy else "handoff-pretool-recovery"
                     record_tripwire(rule_tag, sid, agy, env)
                     if agy:
                         return {"decision": "allow", "reason": recovery}
@@ -4305,8 +4308,13 @@ def handle(data: dict, runner=None, env=None):
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
                 import anti_rot
+                stop_ack = {}
                 guard_msg, rule_id = anti_rot.evaluate_stop_guards(
-                    raw_data, edited_py_files=list(ed_map.keys()), env=env
+                    raw_data,
+                    edited_py_files=list(ed_map.keys()),
+                    commit_waterline=(not use_once_guard),
+                    ack_out=stop_ack,
+                    env=env,
                 )
                 if guard_msg:
                     already_ar, ar_gen = (
@@ -4315,6 +4323,8 @@ def handle(data: dict, runner=None, env=None):
                     if (not already_ar) and (
                         (not use_once_guard) or _claim_stop_gate(sid, "anti-rot", tr_path, env, expected_gen=ar_gen)
                     ):
+                        if use_once_guard and stop_ack:
+                            anti_rot.commit_stop_guard_ack(raw_data, stop_ack, env=env)
                         record_tripwire(rule_id or "anti-rot-stop", sid, agy, env)
                         return {"decision": "continue" if agy else "block", "reason": guard_msg}
                 else:
