@@ -236,6 +236,18 @@ def remove_statusline(settings: dict, entry: dict | None = None) -> bool:
     return True
 
 
+def _unwrap_scalar_str(raw: object) -> str | None:
+    if isinstance(raw, list) and len(raw) == 1:
+        raw = raw[0]
+    return raw.strip() if isinstance(raw, str) and raw.strip() else None
+
+
+def _unwrap_dict(raw: object) -> dict | None:
+    if isinstance(raw, list) and len(raw) == 1:
+        raw = raw[0]
+    return raw if isinstance(raw, dict) else None
+
+
 def sync_output_style(settings: dict, entry: dict, wanted: str | None) -> tuple[bool, str]:
     """對帳 Claude Code settings.json 的頂層 outputStyle（官方區分大小寫，如 'Concise'）。
     嚴格精準擁有權：
@@ -243,8 +255,7 @@ def sync_output_style(settings: dict, entry: dict, wanted: str | None) -> tuple[
     - 使用者原本就自己設了同名值且未經 OmniKit 記錄時，不搶佔擁有權（卸載時不誤刪）；
     - wanted 為 None（開關關閉）時，僅在現值等於 OmniKit 記錄值才安全移除。"""
     target = wanted.strip() if isinstance(wanted, str) and wanted.strip() else None
-    prev_raw = entry.get("claude_output_style") if isinstance(entry, dict) else None
-    prev_managed = prev_raw.strip() if isinstance(prev_raw, str) and prev_raw.strip() else None
+    prev_managed = _unwrap_scalar_str(entry.get("claude_output_style")) if isinstance(entry, dict) else None
     has_key = "outputStyle" in settings
     cur_raw = settings.get("outputStyle")
     cur_empty = (not has_key) or cur_raw is None or (isinstance(cur_raw, str) and not cur_raw.strip())
@@ -280,8 +291,7 @@ def remove_output_style(settings: dict, entry: dict | None = None) -> bool:
     """卸載時僅移除由 OmniKit 寫入且未被使用者修改的 outputStyle。"""
     if not isinstance(entry, dict):
         return False
-    prev_raw = entry.get("claude_output_style")
-    prev_managed = prev_raw.strip() if isinstance(prev_raw, str) and prev_raw.strip() else None
+    prev_managed = _unwrap_scalar_str(entry.get("claude_output_style"))
     if not prev_managed:
         return False
     cur_raw = settings.get("outputStyle")
@@ -294,8 +304,11 @@ def remove_output_style(settings: dict, entry: dict | None = None) -> bool:
 def _extra_entry_for_path(extra: dict, path: Path) -> dict:
     norm = os.path.normcase(str(path))
     for k, v in extra.items():
-        if os.path.normcase(str(k)) == norm and isinstance(v, dict):
-            return v
+        if os.path.normcase(str(k)) == norm:
+            unwrapped = _unwrap_dict(v)
+            if unwrapped is not None:
+                extra[k] = unwrapped
+                return unwrapped
     return extra.setdefault(str(path), {})
 
 
@@ -311,55 +324,68 @@ def apply_output_styles(
         return []
     try:
         record = load(record_path) if record_path else {}
-    except ValueError:
+    except (ValueError, OSError, UnicodeDecodeError):
         record = {}
     if not isinstance(record, dict):
         record = {}
     before = json.dumps(record, sort_keys=True)
-    extra = record.setdefault("claude_extra", {}) if len(settings_paths) > 1 else record.get("claude_extra")
-    if len(settings_paths) > 1 and not isinstance(extra, dict):
+    extra = _unwrap_dict(record.get("claude_extra"))
+    if extra is not None:
+        record["claude_extra"] = extra
+    elif len(settings_paths) > 1:
         extra = {}
         record["claude_extra"] = extra
 
     diffs: list[str] = []
-    for idx, spath in enumerate(settings_paths):
-        is_primary = idx == 0
-        if not spath.exists() and (not wanted or not spath.parent.is_dir()):
-            continue
-        if is_primary:
-            entry = record
-        else:
-            assert isinstance(extra, dict)
-            entry = _extra_entry_for_path(extra, spath)
-        try:
-            settings = load(spath)
-        except ValueError:
-            diffs.append(f"警告：{spath} 不是合法 JSON，略過同步 outputStyle")
-            continue
-        if not isinstance(settings, dict):
-            diffs.append(f"警告：{spath} 頂層非 JSON 物件，略過同步 outputStyle")
-            continue
-        sim_settings = dict(settings) if check_only else settings
-        sim_entry = dict(entry) if check_only else entry
-        changed, action = sync_output_style(sim_settings, sim_entry, wanted)
-        if not changed:
-            continue
-        if action in ("added", "updated"):
-            diffs.append(f"設定 Claude outputStyle={sim_settings['outputStyle']}：{spath}")
-        elif action == "removed":
-            diffs.append(f"移除 OmniKit 設定的 Claude outputStyle：{spath}")
+    try:
+        for idx, spath in enumerate(settings_paths):
+            is_primary = idx == 0
+            if not spath.exists() and (not wanted or not spath.parent.is_dir()):
+                continue
+            if is_primary:
+                entry = record
+            else:
+                assert isinstance(extra, dict)
+                entry = _extra_entry_for_path(extra, spath)
+            try:
+                settings = load(spath)
+            except ValueError:
+                diffs.append(f"警告：{spath} 不是合法 JSON，略過同步 outputStyle")
+                continue
+            except (OSError, UnicodeDecodeError) as exc:
+                diffs.append(f"警告：{spath} 無法讀取（{exc}），略過同步 outputStyle")
+                continue
+            if not isinstance(settings, dict):
+                diffs.append(f"警告：{spath} 頂層非 JSON 物件，略過同步 outputStyle")
+                continue
+            sim_settings = dict(settings)
+            sim_entry = dict(entry)
+            changed, action = sync_output_style(sim_settings, sim_entry, wanted)
+            if not changed:
+                if not check_only:
+                    entry.clear()
+                    entry.update(sim_entry)
+                continue
+            if not check_only:
+                try:
+                    save(spath, sim_settings)
+                except OSError as exc:
+                    diffs.append(f"警告：{spath} 無法寫入 outputStyle（{exc}），已略過")
+                    continue
+                entry.clear()
+                entry.update(sim_entry)
+            if action in ("added", "updated"):
+                diffs.append(f"設定 Claude outputStyle={sim_settings['outputStyle']}：{spath}")
+            elif action == "removed":
+                diffs.append(f"移除 OmniKit 設定的 Claude outputStyle：{spath}")
+    finally:
         if not check_only:
-            if sim_settings:
-                save(spath, sim_settings)
-            elif spath.exists():
-                spath.unlink()
-    if not check_only:
-        if "claude_extra" in record and isinstance(record["claude_extra"], dict):
-            record["claude_extra"] = {p: e for p, e in record["claude_extra"].items() if e}
-            if not record["claude_extra"]:
-                del record["claude_extra"]
-        if record_path and json.dumps(record, sort_keys=True) != before:
-            save(record_path, record)
+            if "claude_extra" in record and isinstance(record["claude_extra"], dict):
+                record["claude_extra"] = {p: e for p, e in record["claude_extra"].items() if e}
+                if not record["claude_extra"]:
+                    del record["claude_extra"]
+            if record_path and json.dumps(record, sort_keys=True) != before:
+                save(record_path, record)
     return diffs
 
 

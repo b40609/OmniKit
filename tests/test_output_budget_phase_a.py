@@ -336,3 +336,123 @@ def test_three_agent_end_to_end_sync_and_disconnect_with_isolated_environ(tmp_pa
     assert "outputStyle" not in claude_after
     codex_after = tomllib.loads((home / ".codex" / "config.toml").read_text(encoding="utf-8"))
     assert "model_verbosity" not in codex_after
+
+
+def test_r1_install_record_preserves_types_and_defensive_unwrap(tmp_path: Path):
+    """R1 缺陷 1 回歸：install.ps1 Add-InstallRecord 不把非陣列鍵包成陣列；舊版已被包成陣列的帳本亦能防禦性解包撤回。"""
+    ps1 = (ROOT / "engine" / "scripts" / "install.ps1").read_text(encoding="utf-8")
+    assert "$record[$p.Name] = $p.Value" in ps1
+    assert "$record[$p.Name] = @($p.Value)" not in ps1
+
+    # 模擬舊版 install.ps1 已將字串與物件包成單元素陣列的 install-record.json
+    c_dir = tmp_path / ".claude"
+    x_dir = tmp_path / ".codex"
+    c_dir.mkdir()
+    x_dir.mkdir()
+    c_cfg = c_dir / "settings.json"
+    x_cfg = x_dir / "config.toml"
+    rec = tmp_path / "install-record.json"
+
+    claude_allow.apply_output_styles([c_cfg], rec, "Concise")
+    sync.sync_codex_model_verbosity([x_dir], rec, "low")
+
+    raw_rec = claude_allow.load(rec)
+    raw_rec["claude_output_style"] = [raw_rec["claude_output_style"]]
+    raw_rec["codex_model_verbosity"] = [raw_rec["codex_model_verbosity"]]
+    claude_allow.save(rec, raw_rec)
+
+    d_c = claude_allow.apply_output_styles([c_cfg], rec, None)
+    d_x = sync.sync_codex_model_verbosity([x_dir], rec, None)
+    assert d_c and d_x
+    assert "outputStyle" not in claude_allow.load(c_cfg)
+    assert "model_verbosity" not in tomllib.loads(x_cfg.read_text(encoding="utf-8"))
+
+
+def test_r1_codex_u2028_and_write_failure_no_false_ownership(tmp_path: Path, monkeypatch):
+    """R1 缺陷 2 回歸：TOML 含 U+2028 合法換行外字元正常編輯；編輯失敗絕不誤記擁有權。"""
+    cdir = tmp_path / ".codex"
+    cdir.mkdir()
+    cfg = cdir / "config.toml"
+    rec = tmp_path / "install-record.json"
+    cfg.write_text('developer_instructions = "one\u2028two"\n', encoding="utf-8")
+
+    # 1. 正常編輯含 U+2028 的合法 TOML 不報錯且保留原值
+    diffs = sync.sync_codex_model_verbosity([cdir], rec, "low")
+    assert any("model_verbosity=low" in d for d in diffs), diffs
+    doc = tomllib.loads(cfg.read_text(encoding="utf-8"))
+    assert doc["model_verbosity"] == "low"
+    assert doc["developer_instructions"] == "one\u2028two"
+
+    # 2. 編輯階段拋出 ValueError 時絕不記錄擁有權，後續使用者自設同值不會被關閉開關誤刪
+    cdir2 = tmp_path / ".codex2"
+    cdir2.mkdir()
+    cfg2 = cdir2 / "config.toml"
+    rec2 = tmp_path / "install-record-2.json"
+    cfg2.write_text('model = "gpt-5"\n', encoding="utf-8")
+
+    def boom(*_args, **_kwargs):
+        raise ValueError("simulated semantic mismatch")
+
+    monkeypatch.setattr(sync, "set_codex_top_level_key_toml", boom)
+    diffs_fail = sync.sync_codex_model_verbosity([cdir2], rec2, "low")
+    assert any("已略過" in d for d in diffs_fail)
+    assert not rec2.exists() or "codex_model_verbosity" not in claude_allow.load(rec2)
+
+    monkeypatch.undo()
+    cfg2.write_text('model_verbosity = "low"\nmodel = "gpt-5"\n', encoding="utf-8")
+    diffs_off = sync.sync_codex_model_verbosity([cdir2], rec2, None)
+    assert diffs_off == []
+    assert tomllib.loads(cfg2.read_text(encoding="utf-8")).get("model_verbosity") == "low"
+
+
+def test_r1_multi_dir_partial_failure_preserves_first_ownership(tmp_path: Path):
+    """R1 缺陷 3 回歸：多目錄中途遇到壞檔或目錄型 settings.json 不中斷且保留第一個目錄擁有權。"""
+    # Codex：第二個目錄 config.toml 是非法 UTF-8 位元組
+    x1 = tmp_path / ".codex1"
+    x2 = tmp_path / ".codex2"
+    x1.mkdir()
+    x2.mkdir()
+    (x2 / "config.toml").write_bytes(b"\xff\xfe")
+    rec_x = tmp_path / "rec_x.json"
+
+    diffs_x = sync.sync_codex_model_verbosity([x1, x2], rec_x, "low")
+    assert any("model_verbosity=low" in d for d in diffs_x)
+    assert any("警告" in d for d in diffs_x)
+    # 修復第二個目錄後關閉開關，第一個目錄必須能正確撤回
+    (x2 / "config.toml").write_text("", encoding="utf-8")
+    sync.sync_codex_model_verbosity([x1, x2], rec_x, None)
+    assert "model_verbosity" not in tomllib.loads((x1 / "config.toml").read_text(encoding="utf-8"))
+
+    # Claude：第二個目錄 settings.json 是資料夾（讀取拋 PermissionError / IsADirectoryError）
+    c1 = tmp_path / ".claude1"
+    c2 = tmp_path / ".claude2"
+    c1.mkdir()
+    c2.mkdir()
+    (c2 / "settings.json").mkdir()
+    rec_c = tmp_path / "rec_c.json"
+
+    diffs_c = claude_allow.apply_output_styles([c1 / "settings.json", c2 / "settings.json"], rec_c, "Concise")
+    assert any("outputStyle=Concise" in d for d in diffs_c)
+    assert any("警告" in d for d in diffs_c)
+    (c2 / "settings.json").rmdir()
+    claude_allow.apply_output_styles([c1 / "settings.json", c2 / "settings.json"], rec_c, None)
+    assert "outputStyle" not in claude_allow.load(c1 / "settings.json")
+
+
+def test_r1_claude_empty_settings_preserved_and_verify_done_check_compat(tmp_path: Path):
+    """R1 缺陷 4 & 5 回歸：空 {} 設定檔關閉開關後保留不刪；omnikit-verify 明訂 done_check=block 相容流程。"""
+    cdir = tmp_path / ".claude"
+    cdir.mkdir()
+    cfg = cdir / "settings.json"
+    rec = tmp_path / "rec.json"
+    cfg.write_text("{}\n", encoding="utf-8")
+
+    claude_allow.apply_output_styles([cfg], rec, "Concise")
+    assert claude_allow.load(cfg).get("outputStyle") == "Concise"
+    claude_allow.apply_output_styles([cfg], rec, None)
+    assert cfg.exists()
+    assert claude_allow.load(cfg) == {}
+
+    verify_skill = (ROOT / "engine" / "skills" / "omnikit-verify" / "SKILL.md").read_text(encoding="utf-8")
+    assert "OMNIKIT_DONE_CHECK=block" in verify_skill
+    assert "no-receipt" in verify_skill

@@ -971,7 +971,8 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
     orig_doc = tomllib.loads(clean_txt) if clean_txt.strip() else {}
     esc = re.escape(key)
     key_re = re.compile(rf"""^\s*(?:{esc}|"{esc}"|'{esc}')\s*=""")
-    lines = clean_txt.splitlines()
+    norm_txt = clean_txt.replace("\r\n", "\n").removesuffix("\n")
+    lines = norm_txt.split("\n") if norm_txt else []
     out: list[str] = []
     in_top = True
     replaced = False
@@ -1041,90 +1042,112 @@ def sync_codex_model_verbosity(
         return []
     try:
         record = claude_allow.load(record_path) if record_path else {}
-    except ValueError:
+    except (ValueError, OSError, UnicodeDecodeError):
         record = {}
     if not isinstance(record, dict):
         record = {}
     before = json.dumps(record, sort_keys=True)
     raw_map = record.get("codex_model_verbosity")
-    rec_map: dict[str, str] = dict(raw_map) if isinstance(raw_map, dict) else {}
+    if isinstance(raw_map, list) and len(raw_map) == 1 and isinstance(raw_map[0], dict):
+        raw_map = raw_map[0]
+    rec_map: dict[str, str] = {}
+    if isinstance(raw_map, dict):
+        for rk, rv in raw_map.items():
+            if isinstance(rv, list) and len(rv) == 1:
+                rv = rv[0]
+            if isinstance(rv, str) and rv.strip():
+                rec_map[str(rk)] = rv.strip()
 
     target = wanted.strip().lower() if isinstance(wanted, str) and wanted.strip() else None
     diffs: list[str] = []
-    for cdir in codex_dirs:
-        cfg_path = cdir / "config.toml"
-        if not cfg_path.exists() and (not target or not cdir.is_dir()):
-            continue
-        norm_key = os.path.normcase(str(homes.canonical(cfg_path)))
-        prev_raw = rec_map.get(norm_key)
-        prev_managed = prev_raw.strip().lower() if isinstance(prev_raw, str) and prev_raw.strip() else None
-        if cfg_path.is_file():
-            txt, nl = codex_hooks.read(cfg_path)
-            try:
-                doc = tomllib.loads(txt.lstrip("\ufeff")) if txt.strip() else {}
-            except tomllib.TOMLDecodeError as exc:
-                diffs.append(f"警告：{cfg_path} TOML 語法錯誤（{exc}），略過同步 model_verbosity")
+    try:
+        for cdir in codex_dirs:
+            cfg_path = cdir / "config.toml"
+            if not cfg_path.exists() and (not target or not cdir.is_dir()):
                 continue
-        else:
-            txt, nl, doc = "", "\n", {}
-        has_key = "model_verbosity" in doc
-        cur_raw = doc.get("model_verbosity")
-        cur_empty = (not has_key) or (isinstance(cur_raw, str) and not cur_raw.strip())
-        cur = cur_raw.strip().lower() if isinstance(cur_raw, str) and cur_raw.strip() else None
+            norm_key = os.path.normcase(str(homes.canonical(cfg_path)))
+            prev_raw = rec_map.get(norm_key)
+            prev_managed = prev_raw.strip().lower() if isinstance(prev_raw, str) and prev_raw.strip() else None
+            if cfg_path.exists():
+                if not cfg_path.is_file():
+                    diffs.append(f"警告：{cfg_path} 不是一般檔案，略過同步 model_verbosity")
+                    continue
+                try:
+                    txt, nl = codex_hooks.read(cfg_path)
+                    doc = tomllib.loads(txt.lstrip("\ufeff")) if txt.strip() else {}
+                except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+                    diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 model_verbosity")
+                    continue
+            else:
+                txt, nl, doc = "", "\n", {}
+            has_key = "model_verbosity" in doc
+            cur_raw = doc.get("model_verbosity")
+            cur_empty = (not has_key) or (isinstance(cur_raw, str) and not cur_raw.strip())
+            cur = cur_raw.strip().lower() if isinstance(cur_raw, str) and cur_raw.strip() else None
 
-        new_val: str | None = None
-        action: str | None = None
-        if target is not None:
-            if cur_empty:
-                new_val = target
-                action = "set"
-                if not check_only:
-                    rec_map[norm_key] = target
-            elif cur == target:
-                if not check_only:
+            new_val: str | None = None
+            action: str | None = None
+            pending_owner: tuple[str, str | None] | None = None
+            if target is not None:
+                if cur_empty:
+                    new_val = target
+                    action = "set"
+                    pending_owner = ("set", target)
+                elif cur == target:
                     if prev_managed == target:
-                        rec_map[norm_key] = target
+                        pending_owner = ("set", target)
+                    else:
+                        pending_owner = ("pop", None)
+                elif prev_managed is not None and cur == prev_managed:
+                    new_val = target
+                    action = "set"
+                    pending_owner = ("set", target)
+                else:
+                    pending_owner = ("pop", None)
+            else:
+                if prev_managed is not None and cur == prev_managed:
+                    new_val = None
+                    action = "remove"
+                    pending_owner = ("pop", None)
+                else:
+                    pending_owner = ("pop", None)
+
+            if action is None:
+                if not check_only and pending_owner is not None:
+                    if pending_owner[0] == "set" and pending_owner[1] is not None:
+                        rec_map[norm_key] = pending_owner[1]
                     else:
                         rec_map.pop(norm_key, None)
-            elif prev_managed is not None and cur == prev_managed:
-                new_val = target
-                action = "set"
-                if not check_only:
-                    rec_map[norm_key] = target
+                continue
+            try:
+                new_txt = set_codex_top_level_key_toml(txt, "model_verbosity", new_val)
+            except (tomllib.TOMLDecodeError, ValueError) as exc:
+                diffs.append(f"警告：{cfg_path} 無法安全更新 model_verbosity（{exc}），已略過")
+                continue
+            if not check_only:
+                try:
+                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                    codex_hooks.write(cfg_path, new_txt, nl)
+                except OSError as exc:
+                    diffs.append(f"警告：{cfg_path} 無法寫入 model_verbosity（{exc}），已略過")
+                    continue
+                if pending_owner is not None:
+                    if pending_owner[0] == "set" and pending_owner[1] is not None:
+                        rec_map[norm_key] = pending_owner[1]
+                    else:
+                        rec_map.pop(norm_key, None)
+            if action == "set":
+                diffs.append(f"設定 Codex model_verbosity={new_val}：{cfg_path}")
             else:
-                if not check_only:
-                    rec_map.pop(norm_key, None)
-        else:
-            if prev_managed is not None and cur == prev_managed:
-                new_val = None
-                action = "remove"
-                if not check_only:
-                    rec_map.pop(norm_key, None)
-            elif not check_only:
-                rec_map.pop(norm_key, None)
-
-        if action is None:
-            continue
-        try:
-            new_txt = set_codex_top_level_key_toml(txt, "model_verbosity", new_val)
-        except (tomllib.TOMLDecodeError, ValueError) as exc:
-            diffs.append(f"警告：{cfg_path} 無法安全更新 model_verbosity（{exc}），已略過")
-            continue
-        if action == "set":
-            diffs.append(f"設定 Codex model_verbosity={new_val}：{cfg_path}")
-        else:
-            diffs.append(f"移除 OmniKit 設定的 Codex model_verbosity：{cfg_path}")
+                diffs.append(f"移除 OmniKit 設定的 Codex model_verbosity：{cfg_path}")
+    finally:
         if not check_only:
-            cfg_path.parent.mkdir(parents=True, exist_ok=True)
-            codex_hooks.write(cfg_path, new_txt, nl)
-
-    if not check_only:
-        if rec_map:
-            record["codex_model_verbosity"] = rec_map
-        else:
-            record.pop("codex_model_verbosity", None)
-        if record_path and json.dumps(record, sort_keys=True) != before:
-            claude_allow.save(record_path, record)
+            if rec_map:
+                record["codex_model_verbosity"] = rec_map
+            else:
+                record.pop("codex_model_verbosity", None)
+            if record_path and json.dumps(record, sort_keys=True) != before:
+                claude_allow.save(record_path, record)
     return diffs
 
 
