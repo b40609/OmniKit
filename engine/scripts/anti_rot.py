@@ -46,6 +46,7 @@ MAX_INJECT_BYTES = 1200
 MAX_SESSION_START_JSON_BYTES = 1600
 MAX_USER_PROMPTS = 80
 MAX_ENTITY_BINDINGS = 60
+MAX_SAFETY_DECISIONS = 12
 PROMPT_PREVIEW_CHARS = 200
 
 YELLOW_TURNS = 300
@@ -128,6 +129,16 @@ _ADD_META_RE = re.compile(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>\
 _SETTINGS_CHG_RE = re.compile(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>\s*", re.IGNORECASE)
 _T3_RELAY_LINE_RE = re.compile(r"^\s*\[T3 Code:.*?sent this message,\s*not the user\.\]\s*", re.IGNORECASE | re.MULTILINE)
 _T3_FEEDBACK_TAIL_RE = re.compile(r"`t3_feedback` reports are wanted and cheap\.[\s\S]*$", re.IGNORECASE)
+_DELEGATED_TASK_NODE_RE = re.compile(
+    r"(?:^|\n)\s*Delegated task node:\S+[^\n]*?\bin child thread\s+\S+\s*"
+    r"\[(?:completed|failed|cancelled|interrupted|timed_out|waiting|running)\]:[\s\S]*?"
+    r"(?=\n\s*Delegated task node:\S+|\Z)",
+    re.IGNORECASE,
+)
+_SAFETY_DECISION_RE = re.compile(
+    r"(?:嚴禁|禁止|不可|不得|不要|別再|請勿|定案|拍板|決議|確認保留|不自動|不刪|不合併|不解凍|不部署|先確認|必須先問|紅線|安全底線)"
+)
+_PURE_QUESTION_RE = re.compile(r"(?:要不要|是否|能不能|可否|好不好|嗎[?？]?)\s*[?？]?\s*$")
 _USER_REQ_OUTER_OPEN_RE = re.compile(r"\A\s*<(?:USER_REQUEST|user_request)>\s*")
 _USER_REQ_OUTER_CLOSE_RE = re.compile(r"\s*</(?:USER_REQUEST|user_request)>\s*\Z")
 _MEM_SENTINEL_RE = re.compile(r"⟦omnikit-mem[^\n]*⟧[\s\S]*?⟦/omnikit-mem⟧")
@@ -265,6 +276,7 @@ def clean_user_prompt(raw: str) -> str:
     s = _USER_REQ_OUTER_CLOSE_RE.sub("", s)
     s = _T3_RELAY_LINE_RE.sub("", s)
     s = _T3_FEEDBACK_TAIL_RE.sub("", s)
+    s = _DELEGATED_TASK_NODE_RE.sub("", s)
     if _STANDALONE_AGENTS_MD_HEAD_RE.match(s):
         return ""
     # 過濾疑似整行貼上 .env 機密賦值的行
@@ -364,6 +376,7 @@ def empty_anchors(session_id: str) -> dict[str, Any]:
         "head_sig": "",
         "user_prompts": [],
         "verbatim_prompts": [],
+        "safety_decisions": [],
         "entity_bindings": [],
         "touched_projects": [],
         "cross_project": False,
@@ -437,7 +450,7 @@ def load_anchors(
     if not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA_VERSION:
         return empty_anchors(session_id)
     base = empty_anchors(session_id)
-    for k in ("updated_at", "transcript_path", "read_offset", "head_sig", "user_prompts", "verbatim_prompts", "entity_bindings", "touched_projects", "cross_project"):
+    for k in ("updated_at", "transcript_path", "read_offset", "head_sig", "user_prompts", "verbatim_prompts", "safety_decisions", "entity_bindings", "touched_projects", "cross_project"):
         if k in doc and isinstance(doc[k], type(base[k])):
             base[k] = doc[k]
     if isinstance(doc.get("metrics"), dict):
@@ -505,12 +518,12 @@ def waterline_notice(metrics: dict[str, Any], *, agent: str = "claude") -> str:
     if lvl == "red":
         return (
             f"【紅燈高失真區：{turns} 步 / {kb} KB / 已壓縮 {comp} 次】"
-            f"嚴禁於本對話再開新大工作包；完成眼前收尾後請立即執行 {cmd} 交接切新對話。"
+            f"嚴禁於本對話再開新大工作包；完成眼前收尾後請立即更新 NOW.md 並主動產出交接檔（{cmd}）切換新對話。"
         )
     if lvl == "yellow":
         return (
             f"【黃燈預警區：{turns} 步 / {kb} KB / 已壓縮 {comp} 次】"
-            f"完成當前子目標後建議落盤狀態並以 {cmd} 準備交接。"
+            f"完成當前子目標後請主動更新 NOW.md、起草交接檔並於回覆末附新對話接手句（{cmd}）。"
         )
     return ""
 
@@ -980,7 +993,30 @@ def _record_user_prompt(
             vlist.append(verbatim)
             if len(vlist) > 40:
                 doc["verbatim_prompts"] = [vlist[0], *vlist[-39:]]
+    for sd_item in _extract_safety_decisions(cleaned):
+        slist: list[str] = doc.setdefault("safety_decisions", [])
+        if sd_item not in slist:
+            slist.append(sd_item)
+            if len(slist) > MAX_SAFETY_DECISIONS:
+                doc["safety_decisions"] = [*slist[:2], *slist[-(MAX_SAFETY_DECISIONS - 2) :]]
     _scan_prompt_for_registered_projects(cleaned, reg_projects, doc["touched_projects"])
+
+
+def _extract_safety_decisions(cleaned: str) -> list[str]:
+    """從淨化後的使用者原話抽取安全紅線與拍板定案短句（排除純問句，嚴守遮罩紅線）。"""
+    out: list[str] = []
+    for raw_seg in re.split(r"[\n。；;]+", cleaned):
+        seg = " ".join(raw_seg.split()).strip(" -*•")
+        if len(seg) < 6:
+            continue
+        if seg.endswith(("?", "？")) or _PURE_QUESTION_RE.search(seg):
+            continue
+        if not _SAFETY_DECISION_RE.search(seg):
+            continue
+        safe_seg = redact_sensitive(seg)[:120].strip()
+        if safe_seg and safe_seg != "[REDACTED]" and safe_seg not in out:
+            out.append(safe_seg)
+    return out
 
 
 def _record_file_touch(
@@ -1501,10 +1537,18 @@ def render_six_checks(
         tag = "W" if b.get("op") == "write" else "R"
         binding_lines.append(f"  - [{tag}] {ent} -> {p_short}")
 
+    safety_lines: list[str] = []
+    for sd in list(doc.get("safety_decisions") or [])[-3:]:
+        sd_txt = str(sd or "").strip()[:95]
+        if sd_txt:
+            safety_lines.append(f"  - {sd_txt}")
+
     core_lines = [header, rule_ccr, rule_scope, rule_wl]
     optional_sections: list[tuple[str, list[str]]] = []
     if prompt_lines:
         optional_sections.append((prompt_sec_title, prompt_lines))
+    if safety_lines:
+        optional_sections.append(("4b.[安全與定案錨點]", safety_lines))
     if binding_lines:
         optional_sections.append(("5.[實體↔檔案綁定]", binding_lines))
 
@@ -1631,7 +1675,10 @@ def probe_pretool_recovery(
     acked_h = int(doc["hook_state"].get("pretool_acked_handoff") or 0)
     need_comp = meta["is_agy"] and comp > acked_c
     need_handoff = hc > acked_h
-    if need_comp or need_handoff:
+    cur_wl = evaluate_waterline(doc["metrics"])
+    prev_wl = str(doc["hook_state"].get("notified_waterline") or "green")
+    need_agy_red_wl = meta["is_agy"] and cur_wl == "red" and WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0)
+    if need_comp or need_handoff or need_agy_red_wl:
         with _anchors_lock(meta["session_id"], env=env, state_dir=sdir, home=home):
             doc = load_anchors(meta["session_id"], env=env, state_dir=sdir, home=home)
             comp = int(doc["metrics"].get("compaction_count") or 0)
@@ -1640,14 +1687,23 @@ def probe_pretool_recovery(
             acked_h = int(doc["hook_state"].get("pretool_acked_handoff") or 0)
             need_comp = meta["is_agy"] and comp > acked_c
             need_handoff = hc > acked_h
+            cur_wl = evaluate_waterline(doc["metrics"])
+            prev_wl = str(doc["hook_state"].get("notified_waterline") or "green")
+            need_agy_red_wl = meta["is_agy"] and cur_wl == "red" and WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0)
             if need_comp or need_handoff:
                 if need_comp:
                     doc["hook_state"]["pretool_acked_compaction"] = comp
                 if need_handoff:
                     doc["hook_state"]["pretool_acked_handoff"] = hc
+                if meta["is_agy"] and WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0):
+                    doc["hook_state"]["notified_waterline"] = cur_wl
                 save_anchors(doc, env=env, state_dir=sdir, home=home)
                 trig = "compact" if need_comp else "handoff"
                 return render_six_checks(doc, agent=meta["provider"], trigger=trig)
+            if need_agy_red_wl:
+                doc["hook_state"]["notified_waterline"] = "red"
+                save_anchors(doc, env=env, state_dir=sdir, home=home)
+                return waterline_notice(doc["metrics"], agent="agy")
     return None
 
 
@@ -1761,6 +1817,10 @@ def evaluate_stop_guards(
         if meta["is_agy"] and comp > stop_acked:
             doc["hook_state"]["stop_acked_compaction"] = comp
             doc["hook_state"]["pretool_acked_compaction"] = max(int(doc["hook_state"].get("pretool_acked_compaction") or 0), comp)
+            cur_wl_c = evaluate_waterline(doc["metrics"])
+            prev_wl_c = str(doc["hook_state"].get("notified_waterline") or "green")
+            if WATERLINE_RANK.get(cur_wl_c, 0) > WATERLINE_RANK.get(prev_wl_c, 0):
+                doc["hook_state"]["notified_waterline"] = cur_wl_c
             save_anchors(doc, env=env, state_dir=sdir, home=home)
             recovery = render_six_checks(doc, agent="agy", trigger="compact")
             return f"OmniKit 防壓縮失真護欄（偵測到第 {comp} 次上下文壓縮，請核對後再收尾，僅提醒這一次）：\n{recovery}", "agy-compaction-recovery"
@@ -1823,6 +1883,15 @@ def evaluate_stop_guards(
                     )
                     return msg, "cross-project-scope"
                 doc["hook_state"]["acked_written_projects"] = list(doc["hook_state"].get("written_projects") or [])
+
+        # 3. 防線 4（Antigravity 主動交接水位閉環）：首次跨入黃燈／紅燈時於階段收尾一次性提醒模型主動起草交接
+        if meta["is_agy"]:
+            cur_wl = evaluate_waterline(doc["metrics"])
+            prev_wl = str(doc["hook_state"].get("notified_waterline") or "green")
+            if WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0):
+                doc["hook_state"]["notified_waterline"] = cur_wl
+                save_anchors(doc, env=env, state_dir=sdir, home=home)
+                return waterline_notice(doc["metrics"], agent="agy"), f"agy-waterline-{cur_wl}"
 
         save_anchors(doc, env=env, state_dir=sdir, home=home)
         return None, None

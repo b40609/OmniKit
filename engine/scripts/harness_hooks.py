@@ -4209,7 +4209,10 @@ def handle(data: dict, runner=None, env=None):
                 import anti_rot
                 recovery = anti_rot.probe_pretool_recovery(raw_data, env=env)
                 if recovery:
-                    rule_tag = "agy-compaction-pretool" if agy else "handoff-pretool-recovery"
+                    if agy and recovery.startswith("【紅燈"):
+                        rule_tag = "agy-waterline-red"
+                    else:
+                        rule_tag = "agy-compaction-pretool" if agy else "handoff-pretool-recovery"
                     record_tripwire(rule_tag, sid, agy, env)
                     if agy:
                         return {"decision": "allow", "reason": recovery}
