@@ -1776,7 +1776,24 @@ def gemini_budget(status, level, pending=()):
     return {"blocked": reason, "band": band, "pending": len(costs), "text": text}
 
 
-def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=None, candidates=None, level="verify"):
+def _gemini_pending_levels(pol, *, state=None, home=None, pending=None):
+    """統計各 Antigravity 實例在 gemini 桶中尚未結案的任務級別（與 dispatch._gemini_limits 口徑一致）。"""
+    import dispatch
+    import homes
+
+    if pending is None:
+        st_dir = Path(state) if state is not None else homes.state_dir_for(Path(home) if home is not None else Path.home())
+        pending = dispatch.list_pending(st_dir)
+    active = {}
+    classes = (pol or {}).get("model_classes") or {}
+    for row in pending or ():
+        model = row.get("model") or (classes.get(row.get("class")) or {}).get("model")
+        if str(model or "").startswith("gemini-"):
+            active.setdefault(row.get("instance"), []).append(row.get("level"))
+    return active
+
+
+def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=None, candidates=None, level="verify", pending=()):
     """顯示視圖（quota_view_data）與接手計畫（failover_plan）共用的 Antigravity 模型桶派工資格判定。
     正交回傳：quota_state（僅額度面）與 dispatch_allowed（自動派工資格，含帳號／桶阻斷與額度見底）。"""
     iid = row["id"]
@@ -1789,7 +1806,7 @@ def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=N
     auto_ok = bool(row.get("auto", (False,))[0])
     # 僅自動帳號套用保留門檻；預設以 verify 評估整個桶是否仍可承接重要任務，避免 5–15% 保留區誤判整桶停派或剔除手動帳號。
     if bucket_key == "gemini" and auto_ok and not blk and q_state != "known_exhausted":
-        reserve = gemini_budget(bstat, level)["blocked"]
+        reserve = gemini_budget(bstat, level, pending)["blocked"]
         if reserve:
             suffix = f"（{bstat['text']}）" if bstat and bstat.get("text") else ""
             blk, why, code = True, reserve + suffix, "quota_reserve"
@@ -1804,7 +1821,8 @@ def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=N
     }
 
 
-def select_agy_instances(rows, mine, state_doc, *, bucket="gemini", now=None, home=None, shared=None, fresh_sec=None):
+def select_agy_instances(rows, mine, state_doc, *, bucket="gemini", now=None, home=None, shared=None, fresh_sec=None,
+                         pending_by_instance=None):
     """Antigravity 同一額度桶的實例依 weekly-first 排序（N06：2026-12-04 預設 Pro 自動實例連撞 Gemini 額度後補上）。
     只在工作包邊界給排序，不中途換；不探測供應商，只讀 effective_agy_quota（DeskCat 優先，否則 agy /usage 與 T3 快取取較新者）。
     - 冷卻中（is_blocked，含 T3 拒絕投影）、額度見底（_agy_bucket_status.exhausted）、不能自動派的：不列入 ordered；
@@ -1837,7 +1855,7 @@ def select_agy_instances(rows, mine, state_doc, *, bucket="gemini", now=None, ho
         ends_first = fresh and end is not None and end > now_dt and (w_reset is None or end < w_reset)
         eff_reset = (end if ends_first else w_reset) if fresh else None
         exhausted = bool(st and st["exhausted"])
-        reserve = gemini_budget(st, "verify")["blocked"] if bucket == "gemini" else ""
+        reserve = gemini_budget(st, "verify", (pending_by_instance or {}).get(iid, ()))["blocked"] if bucket == "gemini" else ""
         eligible = auto_ok and not blk and not exhausted and not reserve
         expiring = bool(eligible and fresh and eff_reset and eff_reset > now_dt
                         and (eff_reset - now_dt).total_seconds() < EXPIRING_SOON_SEC
@@ -1878,7 +1896,7 @@ def select_agy_instances(rows, mine, state_doc, *, bucket="gemini", now=None, ho
             "reason": f"策略 weekly-first（{bucket} 桶）：{best['instance']}（{best['why']}）", "candidates": cands}
 
 
-def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=None, home=None):
+def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=None, home=None, pending=None):
     """計算額度用完的接手順序（提案第四節 D1/D2）。
     purpose: 'general'、'cross_review_claude'（審 Claude 寫的東西時跳過換成 Claude）或 'cross_review_gemini'（審 Gemini 寫的東西時跳過換回 Gemini）。"""
     now_dt = utc_now(now)
@@ -1896,13 +1914,14 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
     # Step 1–2：自動派工 Antigravity 實例的兩個桶（Gemini Models → Claude & GPT 桶 Opus；agy 1.5.16 起 Argon 已併入 Gemini 大桶）
     import accounts
     rates = accounts.rates_index(Path(home) / ".t3" / "userdata" if home is not None else None)
+    pend_map = _gemini_pending_levels(pol, home=home, pending=pending) if auto_agy else {}
     for r in auto_agy:
         iid = r["id"]
         aq = effective_agy_quota((state_doc or {}).get("accounts", {}).get(iid), iid, home)
         # 1. Gemini Models 桶（Neon、Hydrogen、Carbon、Orchestrator）
         models = _agy_dispatch_models(pol, mine, iid, state_doc, now_dt, rates, home=home)
         g_models, opus_models = models["gemini"], models["3p"]
-        ev_g = _agy_bucket_dispatch_eval(r, state_doc, aq, "gemini", now_dt, candidates=g_models)
+        ev_g = _agy_bucket_dispatch_eval(r, state_doc, aq, "gemini", now_dt, candidates=g_models, pending=pend_map.get(iid, ()))
         bstat = ev_g["bucket_status"]
         if cross_review_gemini:
             steps.append({"step": 1, "stage": "antigravity_gemini", "instance": iid, "bucket": "gemini",
@@ -2131,7 +2150,7 @@ def send_notification(alerts, mode="hook", *, env=None, runner=None, poster=None
 
 # ---------- 文字格式化 ----------
 
-def quota_view_data(state, pol, mine, rows, home=None, now=None):
+def quota_view_data(state, pol, mine, rows, home=None, now=None, *, pending=None):
     """整理所有 Claude、Codex（GPT）與 Antigravity 實例的整合額度與狀態視圖。"""
     now_dt = utc_now(now)
     doc = load_dispatch_state(state, home=home, now=now_dt)
@@ -2150,6 +2169,7 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
     excluded_3p = _is_3p_excluded(mine)
     agy_rows = []
     shared_agy = deskcat_agy_snapshot(home)
+    pend_map = _gemini_pending_levels(pol, state=state, home=home, pending=pending) if any(r.get("driver") == "antigravity" for r in rows) else {}
     for r in rows:
         if r.get("driver") != "antigravity":
             continue
@@ -2162,7 +2182,7 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
         models = _agy_dispatch_models(pol, mine, iid, doc, now_dt, rates, home=home)
         for bk in ("gemini", "argon", "3p"):
             ev = _agy_bucket_dispatch_eval(r, doc, aq, bk, now_dt, model=("claude-opus-5-5" if bk == "3p" else None),
-                                           candidates=models[bk])
+                                           candidates=models[bk], pending=pend_map.get(iid, ()) if bk == "gemini" else ())
             ev_by_bucket[bk] = ev
             bs = ev["bucket_status"]
             if bs or ev["blocked"]:

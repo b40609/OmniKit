@@ -160,3 +160,79 @@ def test_stopped_expiring_gemini_does_not_trigger_burn_on_healthy_account(isolat
                                  "classes": ["claude-opus", "claude-sonnet"]}
     lv = dispatch.live_view(pol, mine, ROOT / "data", state, "claude")
     assert lv["burn"]["triggered"] is False
+
+
+def test_pending_reservation_syncs_across_failover_quota_view_and_selection(isolated):
+    state, pol, mine, add = isolated
+    home = state.parent
+    add("ag_12", 12, five=12, classes=["gemini-carbon"], models=["GEMINI-4-CARBON"])
+    first = dispatch.brief_pick(pol, mine, dispatch.live_view(pol, mine, ROOT / "data", state, "claude")["table"],
+                                None, "verify", "claude-opus")["review"]
+    assert first["instance"] == "ag_12"
+    dispatch.write_pending(state, {"review": first, "task": "verify", "level": "verify", "work_id": "sample"})
+    lv = dispatch.live_view(pol, mine, ROOT / "data", state, "claude")
+    assert dispatch.brief_pick(pol, mine, lv["table"], lv["burn"], "verify", "claude-opus")["review"].get("instance") is None
+    assert "ag_12" not in lv["agy_selection"]["gemini"]["ordered"]
+    for purpose in ("general", "cross_review_claude"):
+        fp = pool.failover_plan(pol, mine, lv["rows"], {"accounts": {}}, [], purpose=purpose, home=home)
+        assert next(s["status"] for s in fp["steps"] if s["stage"] == "antigravity_gemini") == "skipped"
+    assert pool.quota_view_data(state, pol, mine, lv["rows"], home=home)["antigravity"][0]["dispatch_allowed"] is False
+
+
+def test_burn_excludes_unregistered_3p_and_whitelist_mismatched_buckets(isolated):
+    state, pol, mine, add = isolated
+    home = state.parent
+    now = datetime.now(UTC)
+    mine["exclude_models"] = []
+    mine["instances"]["cx_a"] = {"driver": "codex", "owner": "self", "tos_ack": "ok",
+                                 "classes": ["codex-astra", "codex-sol"]}
+    (home / ".t3/caches/cx_a.json").write_text(json.dumps({"usageLimits": {"checkedAt": now.isoformat(), "windows": [
+        {"id": "secondary", "kind": "weekly", "usedPercent": 40,
+         "resetsAt": (now + timedelta(hours=10)).isoformat()}]}}), encoding="utf-8")
+    add("ag_healthy", 80, hours=144, five=80)
+    add("ag_low", 21, hours=10, five=3)
+    cache = home / ".t3/caches/ag_low.json"
+    doc = json.loads(cache.read_text(encoding="utf-8"))
+    doc["usageLimits"]["windows"].append({"id": "3p-weekly", "usedPercent": 20,
+                                          "resetsAt": (now + timedelta(hours=10)).isoformat()})
+    cache.write_text(json.dumps(doc), encoding="utf-8")
+    settings = json.loads((home / ".t3/userdata/settings.json").read_text(encoding="utf-8"))
+    settings["providerInstances"]["cx_a"] = {"driver": "codex", "enabled": True}
+    (home / ".t3/userdata/settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    lv = dispatch.live_view(pol, mine, ROOT / "data", state, "claude")
+    assert lv["burn"]["triggered"] is True and "antigravity" not in lv["burn"]["expiring"]
+    add("ag_low", 21, hours=10, five=80, models=["gemini-4-hydrogen"])
+    settings = json.loads((home / ".t3/userdata/settings.json").read_text(encoding="utf-8"))
+    settings["providerInstances"]["cx_a"] = {"driver": "codex", "enabled": True}
+    (home / ".t3/userdata/settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    lv2 = dispatch.live_view(pol, mine, ROOT / "data", state, "claude")
+    assert lv2["burn"]["triggered"] is True and "antigravity" not in lv2["burn"]["expiring"]
+
+
+def test_annotate_isolates_synthetic_t3_and_explicit_home_from_host(isolated):
+    import accounts
+
+    state, pol, mine, add = isolated
+    home = state.parent
+    now = datetime.now(UTC)
+    add("ag_main", 0, five=80, classes=["gemini-carbon"])
+    box = home.parent / "sandbox"
+    (box / ".t3/userdata").mkdir(parents=True)
+    (box / ".t3/caches").mkdir(parents=True)
+    (box / ".t3/userdata/settings.json").write_text(
+        json.dumps({"providerInstances": {"ag_main": {"driver": "antigravity", "enabled": True}}}), encoding="utf-8")
+    (box / ".t3/caches/ag_main.json").write_text(json.dumps({
+        "models": [{"id": "gemini-4-carbon"}],
+        "usageLimits": {"checkedAt": now.isoformat(), "windows": [
+            {"id": "gemini-weekly", "usedPercent": 20, "resetsAt": (now + timedelta(days=3)).isoformat()}]},
+    }), encoding="utf-8")
+    t3 = accounts.t3_instances(box / ".t3/userdata")
+    assert accounts.annotate(pol, mine, ROOT / "data", box / ".omnikit", t3=t3, pool_doc={"accounts": {}})[1]("ag_main", "gemini-4-carbon")[0] is True
+    assert accounts.annotate(pol, mine, ROOT / "data", box / ".omnikit", home=box, pool_doc={"accounts": {}})[1]("ag_main", "gemini-4-carbon")[0] is True
+    (box / ".t3/caches/ag_main.json").write_text(json.dumps({
+        "models": [{"id": "gemini-4-carbon"}],
+        "usageLimits": {"checkedAt": now.isoformat(), "windows": [
+            {"id": "gemini-weekly", "usedPercent": 100, "resetsAt": (now + timedelta(days=3)).isoformat()}]},
+    }), encoding="utf-8")
+    add("ag_main", 80, five=80, classes=["gemini-carbon"])
+    assert accounts.annotate(pol, mine, ROOT / "data", box / ".omnikit", home=box, pool_doc={"accounts": {}})[1]("ag_main", "gemini-4-carbon")[0] is False

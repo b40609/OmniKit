@@ -1792,6 +1792,21 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
     if not others:
         return {**base, "author_driver": drv, "reason": "只有一家模型，本來就沒有跨家第二意見"}
     burn_ids = [c["instance"] for c in lst]
+    burn_buckets: dict[str, set[str]] = {}
+    if drv == "antigravity":
+        import account_pool as _ap
+        for c in lst:
+            if c.get("bucket") is not None:
+                burn_buckets.setdefault(c["instance"], set()).add(c["bucket"])
+
+    def _matches_burn(iid, model_name):
+        if iid not in burn_ids:
+            return False
+        if drv != "antigravity" or iid not in burn_buckets:
+            return True
+        m_bkt = _ap.bucket_of("antigravity", model_name)
+        return any(b == m_bkt or (b in ("argon", "carbon") and m_bkt == "gemini") for b in burn_buckets[iid])
+
     swaps = []
     for author_cls, rv in (cfg.get("same_vendor") or {}).items():
         a = pol["model_classes"].get(author_cls) or {}
@@ -1804,8 +1819,9 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
                 continue
             inst = [i for i in instances_for(pol, mine, rc, agent)
                     if i not in (depleted or {}) and (not judge or judge(i, model)[0])]
-            if inst:
+            if inst and any(_matches_burn(i, model) for i in inst):
                 break
+            inst = []
         else:
             continue
         orig = list(inst)
@@ -4201,6 +4217,8 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     x_th = pol["usage_signal"].get("codex_weekly_threshold_pct", th)
     x_quotas = account_pool.codex_quotas(state, rows, mine, x_th, state_doc=pdoc)
     x_sel = account_pool.select_claude_instance(rows, mine, x_quotas, pdoc, driver="codex")
+    pends = list_pending(state)
+    pend_map = account_pool._gemini_pending_levels(pol, pending=pends)
     # Antigravity（N06）：同類別多個實例時依該類別的額度桶排 weekly-first（快到期先燒、冷卻與見底跳過、舊快取排後）
     a_sel, orders = {}, {"codex": x_sel.get("ordered")}
     if any(r.get("driver") == "antigravity" for r in rows):
@@ -4212,9 +4230,12 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
             if bkt not in account_pool.AGY_QUOTA_BUCKETS:
                 continue
             if bkt not in a_sel:
-                a_sel[bkt] = account_pool.select_agy_instances(rows, mine, pdoc, bucket=bkt, shared=shared_agy)
+                a_sel[bkt] = account_pool.select_agy_instances(
+                    rows, mine, pdoc, bucket=bkt, shared=shared_agy,
+                    pending_by_instance=pend_map if bkt == "gemini" else None,
+                )
             orders[cname] = a_sel[bkt]["ordered"]
-    plan = account_pool.failover_plan(pol, mine, rows, pdoc, c_quotas)
+    plan = account_pool.failover_plan(pol, mine, rows, pdoc, c_quotas, pending=pends)
     alerts = account_pool.pending_alerts(pdoc, rows)
     u = weekly_usage(state, th)  # 這段對話自己（native）的狀態列快照
     per_inst = {q["instance"]: instance_usage(q, th) for q in c_quotas}
@@ -4223,29 +4244,48 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
         per_inst["native"] = u
     verified = verified_pairs(state)
     depleted = account_pool.depleted_instances(c_sel, x_sel)  # 5 小時或每週額度已見底：主路由與審查都不派
-    limits = _gemini_limits(pol, a_sel["gemini"], list_pending(state)) if "gemini" in a_sel else {}
+    limits = _gemini_limits(pol, a_sel["gemini"], pends) if "gemini" in a_sel else {}
     table = resolved(pol, mine, agent, judge, model_note, claude_order=c_sel.get("ordered"),
                      verified=verified, usage=per_inst, orders=orders, depleted=depleted, gemini_limits=limits)
     sob = pol.get("second_opinion_burn") or {}
     cands = account_pool.burn_candidates(rows, mine, c_quotas + x_quotas, pdoc, within_hours=sob.get("within_hours"),
                                          min_remaining_pct=sob.get("min_weekly_remaining_pct", 20), forced=list(forced_burn or []))
-    if cands.get("antigravity") and limits.get("medium"):
-        # 排除受雙視窗或待結預留阻斷的快到期實例，避免假觸發去燒未到期帳號或誤殺他家改判。
-        kept = [
-            c for c in cands["antigravity"]
-            if c.get("bucket") not in ("gemini", "argon", "carbon")
-            or not limits["medium"].get(c["instance"], {}).get("blocked")
-        ]
-        if kept:
-            cands["antigravity"] = kept
-        else:
-            cands.pop("antigravity", None)
+
     def extra_judge(iid, model):
         if model.startswith("gemini-"):
             reason = limits.get("medium", {}).get(iid, {}).get("blocked")
             if reason:
                 return False, reason
         return judge(iid, model)
+
+    if cands.get("antigravity"):
+        # 僅保留該實例在到期桶實際至少有一個可派模型的候選（涵蓋登記、排除、T3 模型白名單與雙視窗／待結預留）。
+        classes = pol.get("model_classes") or {}
+        inst_map = (mine or {}).get("instances") or {}
+
+        def _agy_bucket_usable(iid, bucket):
+            if bucket is None:
+                return True
+            spec = inst_map.get(iid) or {}
+            for cname in spec.get("classes") or ():
+                cspec = classes.get(cname) or {}
+                model = cspec.get("model") if cspec.get("driver") == "antigravity" else None
+                if not model:
+                    continue
+                m_bkt = account_pool.bucket_of("antigravity", model)
+                if m_bkt != bucket and not (bucket in ("argon", "carbon") and m_bkt == "gemini"):
+                    continue
+                if model_note and model_note(model):
+                    continue
+                if extra_judge(iid, model)[0]:
+                    return True
+            return False
+
+        kept = [c for c in cands["antigravity"] if _agy_bucket_usable(c["instance"], c.get("bucket"))]
+        if kept:
+            cands["antigravity"] = kept
+        else:
+            cands.pop("antigravity", None)
 
     burn = burn_decision(pol, mine, cands, agent, extra_judge, model_note, verified, depleted=depleted)
     manual = manual_candidates(rows, pdoc)

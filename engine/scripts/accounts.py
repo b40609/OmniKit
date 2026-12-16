@@ -1379,18 +1379,26 @@ def _driver_for_native_model(pol, model):
 def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None, *, home=None):
     """回傳 (名冊, 判斷函式, 模型過濾函式)。判斷函式 (實例, 模型) → (能不能自動派, 原因)。"""
     import account_pool
-    t3_map = t3_instances() if t3 is None else t3
-    t3_def_sel = t3_default_selection() if t3 is None else None
+    import homes
+
+    home_p = Path(home) if home is not None else None
+    t3_ud = homes.t3_userdata_dir(home_p) if home_p is not None else None
+    isolated_synthetic = t3 is not None and home_p is None
+    t3_map = t3_instances(t3_ud) if t3 is None else t3
+    t3_def_sel = t3_default_selection(t3_ud) if t3 is None else None
     t3_def_id = (t3_def_sel["explicit_id"] or t3_def_sel["provider"]) if t3_def_sel else None
     eff_pol = _effective_pol_or_default(pol, data=data, state=state)
     rows = registry(t3_map, mine, load_terms(data), pol=eff_pol)
     reg = by_id(rows)
-    rates = rates_index() if rates is None else rates
+    rates = ({} if isolated_synthetic else rates_index(t3_ud)) if rates is None else rates
     matrix = load_matrix(state)
     avail = {iid: list(rec.get("models") or {}) for iid, rec in matrix.items()}
     roles_all = role_models(pol)
-    pdoc = account_pool.load_dispatch_state(state) if pool_doc is None else pool_doc
-    shared_agy = account_pool.deskcat_agy_snapshot() if any(r["driver"] == "antigravity" for r in rows) else {}
+    if pool_doc is None:
+        pdoc = account_pool.load_state(state) if isolated_synthetic else account_pool.load_dispatch_state(state, home=home_p)
+    else:
+        pdoc = pool_doc
+    shared_agy = {} if isolated_synthetic else (account_pool.deskcat_agy_snapshot(home_p) if any(r["driver"] == "antigravity" for r in rows) else {})
     catalogs = {}
 
     def judge(iid, model):
@@ -1452,14 +1460,18 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None, *, home
         if blk:
             return False, bwhy
         if r["driver"] == "antigravity":
-            observed = account_pool.effective_agy_quota(pdoc["accounts"].get(iid), iid, shared=shared_agy)
+            if isolated_synthetic:
+                acc_rec = (pdoc.get("accounts") or {}).get(iid)
+                observed = acc_rec.get("quota") if isinstance(acc_rec, dict) and isinstance(acc_rec.get("quota"), dict) else None
+            else:
+                observed = account_pool.effective_agy_quota((pdoc.get("accounts") or {}).get(iid), iid, home=home_p, shared=shared_agy)
             bucket = account_pool.bucket_of("antigravity", model)
             status = account_pool._agy_bucket_status(observed, bucket, account_pool.utc_now(None))
             if status and status["exhausted"]:
                 return False, f"{bucket} 額度已用盡，{status['text']}"
-            if bucket == "gemini" and (t3 is None or home is not None):
+            if bucket == "gemini" and not isolated_synthetic:
                 if iid not in catalogs:
-                    catalogs[iid] = cached_model_ids(iid, home=home)
+                    catalogs[iid] = cached_model_ids(iid, home=home_p)
                 if catalogs[iid] and norm(model) not in catalogs[iid]:
                     return False, "T3 模型清單未列出此模型"
         st, mwhy = model_status(model, avail.get(iid), mine, rates, role_models(pol, r["driver"]), driver=r["driver"])
