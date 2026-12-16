@@ -227,6 +227,7 @@ def _parse_git_index_bytes(raw, sha256):
     for _ in range(nentries):
         if pos + 62 > limit:
             return invalid
+        mode = struct.unpack(">I", raw[pos + 24 : pos + 28])[0]
         oid_hex = raw[pos + 40 : pos + 60].hex()
         flags = struct.unpack(">H", raw[pos + 60 : pos + 62])[0]
         name_start = pos + 64 if (version >= 3 and (flags & 0x4000)) else pos + 62
@@ -250,7 +251,8 @@ def _parse_git_index_bytes(raw, sha256):
             pos = pos + (((nul - pos) // 8) + 1) * 8
             if pos > limit:
                 return invalid
-        oids.add(oid_hex)
+        if (mode & 0o170000) != 0o160000:
+            oids.add(oid_hex)
     return {"kind": "t3_idx", "valid": True, "oids": sorted(oids), "sha256": sha256}
 
 
@@ -335,7 +337,8 @@ def _parse_git_object_bytes(raw_compressed, sha256, kind, expected_oid=None):
             name_b = body[sp + 1 : nul]
             if not mode_b or any(b < 48 or b > 55 for b in mode_b) or b"/" in name_b:
                 return invalid
-            refs.add(body[nul + 1 : nul + 21].hex())
+            if int(mode_b.decode("ascii"), 8) != 0o160000:
+                refs.add(body[nul + 1 : nul + 21].hex())
             pos = nul + 21
     return {
         "kind": kind,
@@ -758,33 +761,50 @@ def compare(before, after, allow=(), defaults=None):
             for item, path_abs, path_k in raw_unallowed
         ]
         protected_git_dirs = {gkey for _, role, gkey, _ in classified if role == "git_protected"}
-        seed_oids_by_git = {}
-        added_obj_refs_by_git = {}
+        added_objs_by_git = {}
         for _, role, gkey, gm in classified:
-            if role == "t3_marker" and gm:
-                seeds = seed_oids_by_git.setdefault(gkey, set())
-                if gm["kind"] == "t3_ref":
-                    seeds.add(gm["oid"])
-                elif gm["kind"] in ("t3_idx", "t3_idx_meta"):
-                    seeds.update(gm.get("oids") or ())
-            elif role == "t3_obj_cand" and gm:
-                added_obj_refs_by_git.setdefault(gkey, {})[gm["oid"]] = gm.get("refs") or ()
+            if role == "t3_obj_cand" and gm:
+                added_objs_by_git.setdefault(gkey, {})[gm["oid"]] = (
+                    gm.get("obj_type"),
+                    gm.get("refs") or (),
+                )
+        seed_oids_by_git = {}
+        rejected_marker_idxs = set()
+        for idx, (_, role, gkey, gm) in enumerate(classified):
+            if role != "t3_marker" or not gm:
+                continue
+            added_objs = added_objs_by_git.get(gkey, {})
+            seeds = seed_oids_by_git.setdefault(gkey, set())
+            if gm["kind"] == "t3_ref":
+                seeds.add(gm["oid"])
+            elif gm["kind"] == "t3_idx":
+                for oid in gm.get("oids") or ():
+                    info = added_objs.get(oid)
+                    if info is None or info[0] == "blob":
+                        seeds.add(oid)
+            elif gm["kind"] == "t3_idx_meta":
+                meta_oids = gm.get("oids") or ()
+                if any((oid in added_objs and added_objs[oid][0] != "tree") for oid in meta_oids):
+                    rejected_marker_idxs.add(idx)
+                else:
+                    seeds.update(meta_oids)
         reachable_by_git = {}
         for gkey, seeds in seed_oids_by_git.items():
             if gkey in protected_git_dirs or not seeds:
                 continue
             reachable = set(seeds)
             queue = list(seeds)
-            obj_refs = added_obj_refs_by_git.get(gkey, {})
+            added_objs = added_objs_by_git.get(gkey, {})
             while queue:
                 cur = queue.pop()
-                for child in obj_refs.get(cur, ()):
+                info = added_objs.get(cur)
+                for child in (info[1] if info else ()):
                     if child not in reachable:
                         reachable.add(child)
                         queue.append(child)
             reachable_by_git[gkey] = reachable
-        for item, role, gkey, gm in classified:
-            if role in ("t3_marker", "t3_marker_del") or (
+        for idx, (item, role, gkey, gm) in enumerate(classified):
+            if (role == "t3_marker" and idx not in rejected_marker_idxs) or role == "t3_marker_del" or (
                 role == "t3_obj_cand"
                 and gm is not None
                 and gkey not in protected_git_dirs

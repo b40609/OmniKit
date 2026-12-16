@@ -863,3 +863,128 @@ def test_r2_hardening_index_reachability_invalid_delete_and_offline_snapshot_tam
     assert fg.exit_code(r_off_ok) == 0 and len(r_off_ok["checkpoint_allowed"]) == 4 and r_off_ok["unallowed"] == []
 
 
+def test_r3_hardening_gitlink_mode_and_meta_tree_object_type(tmp_path):
+    """PR #104 R3 審查 2 項邊界 P1 回歸：160000 gitlink 不展開子模組物件（本身合法仍放行），meta.json 的 tree 須為 tree 物件（指向新增 blob 時雙雙拒絕，離線線上一致）。"""
+    import hashlib
+    import struct
+    sys.path.insert(0, str(SCRIPT.parent))
+    import fs_guard as fg
+
+    def make_dirc_with_mode(entries: list[tuple[int, str, str]]) -> bytes:
+        buf = bytearray(b"DIRC" + struct.pack(">II", 2, len(entries)))
+        for mode, name, oid_hex in entries:
+            nb = name.encode("utf-8")
+            head = struct.pack(">10I", 0, 0, 0, 0, 0, 0, mode, 0, 0, 0)
+            entry = head + bytes.fromhex(oid_hex) + struct.pack(">H", min(len(nb), 0xFFF)) + nb + b"\x00"
+            buf.extend(entry + b"\x00" * ((8 - (len(entry) % 8)) % 8))
+        buf.extend(hashlib.sha1(buf).digest())
+        return bytes(buf)
+
+    # 1a. 正例：gitlink (160000) 存在於 tree 與 DIRC index 且無額外子模組物件 -> 合法放行 (exit 0)
+    repo_gl_ok = _make_git_layout(tmp_path / "gl_ok")
+    snap_gl_ok_b = fg.take_snapshot([repo_gl_ok])
+    sub_oid = "9" * 40
+    outer_t = _write_loose_obj(repo_gl_ok / ".git", "tree", b"160000 sub\x00" + bytes.fromhex(sub_oid))
+    outer_c = _write_loose_obj(repo_gl_ok / ".git", "commit", f"tree {outer_t}\n\ngl\n".encode("ascii"))
+    cp_ok = repo_gl_ok / ".git" / "refs" / "t3" / "orchestration-v2" / "checkpoints" / "gl" / "1"
+    cp_ok.parent.mkdir(parents=True, exist_ok=True)
+    cp_ok.write_text(outer_c + "\n", encoding="utf-8")
+    idir_ok = repo_gl_ok / ".git" / "t3-checkpoint-indexes" / "12345678-abcd-4567-89ab-0123456789ab"
+    idir_ok.mkdir(parents=True, exist_ok=True)
+    (idir_ok / f"index.{outer_t}").write_bytes(make_dirc_with_mode([(0o160000, "sub", sub_oid)]))
+    (idir_ok / "meta.json").write_text(json.dumps({"tree": outer_t}), encoding="utf-8")
+    snap_gl_ok_a = fg.take_snapshot([repo_gl_ok], prev=snap_gl_ok_b)
+    r_gl_ok = fg.compare(snap_gl_ok_b, snap_gl_ok_a)
+    assert fg.exit_code(r_gl_ok) == 0 and r_gl_ok["unallowed"] == [] and len(r_gl_ok["checkpoint_allowed"]) == 5
+
+    # 1b. 反例：tree 與 index 僅含 160000 gitlink，同物件庫塞入子模組 commit/tree/blob -> 3 顆子模組物件必列 unallowed 並 exit 3（線上＋離線）
+    repo_gl = _make_git_layout(tmp_path / "gl_bad")
+    snap_gl_b = fg.take_snapshot([repo_gl])
+    sub_b = _write_loose_obj(repo_gl / ".git", "blob", b"sub-blob\n")
+    sub_t = _write_loose_obj(repo_gl / ".git", "tree", b"100644 entry\x00" + bytes.fromhex(sub_b))
+    sub_c = _write_loose_obj(repo_gl / ".git", "commit", f"tree {sub_t}\n\nsub\n".encode("ascii"))
+    out_t = _write_loose_obj(repo_gl / ".git", "tree", b"160000 entry\x00" + bytes.fromhex(sub_c))
+    out_c = _write_loose_obj(repo_gl / ".git", "commit", f"tree {out_t}\n\nmain\n".encode("ascii"))
+    cp = repo_gl / ".git" / "refs" / "t3" / "orchestration-v2" / "checkpoints" / "gl" / "1"
+    cp.parent.mkdir(parents=True, exist_ok=True)
+    cp.write_text(out_c + "\n", encoding="utf-8")
+    idir = repo_gl / ".git" / "t3-checkpoint-indexes" / "12345678-abcd-4567-89ab-0123456789ab"
+    idir.mkdir(parents=True, exist_ok=True)
+    (idir / f"index.{out_t}").write_bytes(make_dirc_with_mode([(0o160000, "entry", sub_c)]))
+    (idir / "meta.json").write_text(json.dumps({"tree": out_t}), encoding="utf-8")
+    snap_gl_a = fg.take_snapshot([repo_gl], prev=snap_gl_b)
+    expected_sub_rels = {
+        f".git/objects/{oid[:2]}/{oid[2:]}" for oid in (sub_b, sub_t, sub_c)
+    }
+    r_gl = fg.compare(snap_gl_b, snap_gl_a)
+    assert fg.exit_code(r_gl) == 3
+    assert {c["rel"] for c in r_gl["unallowed"]} == expected_sub_rels
+    assert len(r_gl["checkpoint_allowed"]) == 5
+    # 離線比對一致
+    shutil.rmtree(repo_gl)
+    r_gl_off = fg.compare(snap_gl_b, snap_gl_a)
+    assert fg.exit_code(r_gl_off) == 3 and {c["rel"] for c in r_gl_off["unallowed"]} == expected_sub_rels
+
+    # 1c. 反例：僅用含 160000 條目的 DIRC index，不得放行同庫新增的子模組物件
+    repo_idx = _make_git_layout(tmp_path / "gl_idx_only")
+    snap_idx_b = fg.take_snapshot([repo_idx])
+    sb2 = _write_loose_obj(repo_idx / ".git", "blob", b"idx-sub\n")
+    st2 = _write_loose_obj(repo_idx / ".git", "tree", b"100644 entry\x00" + bytes.fromhex(sb2))
+    sc2 = _write_loose_obj(repo_idx / ".git", "commit", f"tree {st2}\n\nsub2\n".encode("ascii"))
+    idir2 = repo_idx / ".git" / "t3-checkpoint-indexes" / "12345678-abcd-4567-89ab-0123456789ab"
+    idir2.mkdir(parents=True, exist_ok=True)
+    (idir2 / f"index.{'1' * 40}").write_bytes(make_dirc_with_mode([(0o160000, "entry", sc2)]))
+    snap_idx_a = fg.take_snapshot([repo_idx], prev=snap_idx_b)
+    r_idx = fg.compare(snap_idx_b, snap_idx_a)
+    assert fg.exit_code(r_idx) == 3 and len(r_idx["unallowed"]) == 3 and len(r_idx["checkpoint_allowed"]) == 1
+
+    # 2a. 反例：meta.json 的 tree 指向新增 blob -> meta.json 與 blob 雙雙拒絕（線上＋離線）
+    repo_mb = _make_git_layout(tmp_path / "meta_blob")
+    snap_mb_b = fg.take_snapshot([repo_mb])
+    extra_b = _write_loose_obj(repo_mb / ".git", "blob", b"extra-blob\n")
+    idir_mb = repo_mb / ".git" / "t3-checkpoint-indexes" / "12345678-abcd-4567-89ab-0123456789ab"
+    idir_mb.mkdir(parents=True, exist_ok=True)
+    (idir_mb / "meta.json").write_text(json.dumps({"tree": extra_b}), encoding="utf-8")
+    snap_mb_a = fg.take_snapshot([repo_mb], prev=snap_mb_b)
+    r_mb = fg.compare(snap_mb_b, snap_mb_a)
+    assert fg.exit_code(r_mb) == 3 and len(r_mb["unallowed"]) == 2 and r_mb["checkpoint_allowed"] == []
+    shutil.rmtree(repo_mb)
+    r_mb_off = fg.compare(snap_mb_b, snap_mb_a)
+    assert fg.exit_code(r_mb_off) == 3 and len(r_mb_off["unallowed"]) == 2 and r_mb_off["checkpoint_allowed"] == []
+
+    # 2b. 反例：正常 ref/index/鏈 混入無關 blob + 指向該 blob 的錯誤 meta.json -> 正常 5 筆放行，錯誤 meta.json 與 blob 雙雙拒攔
+    repo_mix = _make_git_layout(tmp_path / "meta_mix")
+    snap_mix_b = fg.take_snapshot([repo_mix])
+    ok_b = _write_loose_obj(repo_mix / ".git", "blob", b"ok\n")
+    ok_t = _write_loose_obj(repo_mix / ".git", "tree", b"100644 a.txt\x00" + bytes.fromhex(ok_b))
+    ok_c = _write_loose_obj(repo_mix / ".git", "commit", f"tree {ok_t}\n\nok\n".encode("ascii"))
+    bad_b = _write_loose_obj(repo_mix / ".git", "blob", b"unrelated\n")
+    cp_m = repo_mix / ".git" / "refs" / "t3" / "orchestration-v2" / "checkpoints" / "m" / "1"
+    cp_m.parent.mkdir(parents=True, exist_ok=True)
+    cp_m.write_text(ok_c + "\n", encoding="utf-8")
+    idir_m = repo_mix / ".git" / "t3-checkpoint-indexes" / "12345678-abcd-4567-89ab-0123456789ab"
+    idir_m.mkdir(parents=True, exist_ok=True)
+    (idir_m / f"index.{ok_t}").write_bytes(make_dirc_with_mode([(0o100644, "a.txt", ok_b)]))
+    (idir_m / "meta.json").write_text(json.dumps({"tree": bad_b}), encoding="utf-8")
+    snap_mix_a = fg.take_snapshot([repo_mix], prev=snap_mix_b)
+    r_mix = fg.compare(snap_mix_b, snap_mix_a)
+    assert fg.exit_code(r_mix) == 3 and len(r_mix["checkpoint_allowed"]) == 5
+    assert {c["rel"] for c in r_mix["unallowed"]} == {
+        f".git/objects/{bad_b[:2]}/{bad_b[2:]}",
+        ".git/t3-checkpoint-indexes/12345678-abcd-4567-89ab-0123456789ab/meta.json",
+    }
+
+    # 2c. 正例：meta.json 指向新增合法 tree 與其 blob -> 全數放行
+    repo_mt = _make_git_layout(tmp_path / "meta_tree_ok")
+    snap_mt_b = fg.take_snapshot([repo_mt])
+    tb = _write_loose_obj(repo_mt / ".git", "blob", b"valid-meta-blob\n")
+    tt = _write_loose_obj(repo_mt / ".git", "tree", b"100644 f.txt\x00" + bytes.fromhex(tb))
+    idir_mt = repo_mt / ".git" / "t3-checkpoint-indexes" / "12345678-abcd-4567-89ab-0123456789ab"
+    idir_mt.mkdir(parents=True, exist_ok=True)
+    (idir_mt / "meta.json").write_text(json.dumps({"tree": tt}), encoding="utf-8")
+    snap_mt_a = fg.take_snapshot([repo_mt], prev=snap_mt_b)
+    r_mt = fg.compare(snap_mt_b, snap_mt_a)
+    assert fg.exit_code(r_mt) == 0 and len(r_mt["checkpoint_allowed"]) == 3 and r_mt["unallowed"] == []
+
+
+
