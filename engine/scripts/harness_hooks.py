@@ -4308,10 +4308,12 @@ def handle(data: dict, runner=None, env=None):
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
                 import anti_rot
+                stop_ack = {}
                 guard_msg, rule_id = anti_rot.evaluate_stop_guards(
                     raw_data,
                     edited_py_files=list(ed_map.keys()),
                     commit_waterline=(not use_once_guard),
+                    ack_out=stop_ack,
                     env=env,
                 )
                 if guard_msg:
@@ -4321,11 +4323,8 @@ def handle(data: dict, runner=None, env=None):
                     if (not already_ar) and (
                         (not use_once_guard) or _claim_stop_gate(sid, "anti-rot", tr_path, env, expected_gen=ar_gen)
                     ):
-                        if use_once_guard and rule_id:
-                            if rule_id.startswith("agy-waterline-"):
-                                anti_rot.mark_waterline_notified(raw_data, rule_id.removeprefix("agy-waterline-"), env=env)
-                            elif rule_id == "agy-compaction-recovery":
-                                anti_rot.mark_waterline_notified(raw_data, None, env=env)
+                        if use_once_guard and stop_ack:
+                            anti_rot.commit_stop_guard_ack(raw_data, stop_ack, env=env)
                         record_tripwire(rule_id or "anti-rot-stop", sid, agy, env)
                         return {"decision": "continue" if agy else "block", "reason": guard_msg}
                 else:

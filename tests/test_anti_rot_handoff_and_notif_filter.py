@@ -357,3 +357,193 @@ def test_r1_review_regressions_token_mask_multiblock_stop_gate_and_linear_perf(
     assert any("定案禁止部署正式環境" in sd for sd in doc_cl["safety_decisions"])
 
 
+def test_r2_review_regressions_mask_codex_blocks_deferred_acks_and_overlap_waterline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR #108 R2 四項 P1 回歸：JSON／多段前綴／全形符號遮罩與舊檔讀回、Codex 規則塊不吞禁令、同輪黃燈後壓縮／換手延後核銷、交疊 Stop 精準單調核銷不吞紅燈。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    home, state, proj, env = _setup_iso_env(tmp_path, monkeypatch)
+
+    # P1-A：JSON 鍵值、4 段以上前綴、全形驚嘆號／逗號／括號密碼、全形等號與帶點鍵名皆徹底遮罩，不落盤也不於換手回灌
+    marker = "DUMMY" + ("X" * 18)
+    cases = [
+        ("r2-json", "前" * 400 + "。禁止印出" + json.dumps({"token": marker})),
+        ("r2-prefix", "前" * 400 + f"。禁止印出CI_A_B_C_TOKEN={marker}"),
+        ("r2-punct", f"禁止印出 password=YYYY！{marker}"),
+        ("r2-comma", f"禁止印出 password=YYYY，{marker}"),
+        ("r2-paren", f"禁止印出 password=YYYY){marker}"),
+        ("r2-dotkey", "前" * 400 + "。禁止印出" + json.dumps({"app.token": marker})),
+        ("r2-fullwidth-eq", f"禁止印出 TOKEN2＝{marker}"),
+        ("r2-unclosed", f'禁止印出 "token": "{marker}'),
+    ]
+    for sid, raw in cases:
+        d = anti_rot.empty_anchors(sid)
+        anti_rot._record_user_prompt(d, raw, "", [])
+        saved = anti_rot.save_anchors(d, env=env, state_dir=state, home=home)
+        assert saved is not None
+        assert marker not in saved.read_text(encoding="utf-8"), sid
+        rendered = anti_rot.render_six_checks(
+            anti_rot.load_anchors(sid, env=env, state_dir=state, home=home), trigger="handoff"
+        )
+        assert marker not in rendered, sid
+
+    # 經真實 harness_hooks.handle 換手（ag_a -> ag_b）亦絕不落盤或回傳合成敏感值
+    for sid, raw in cases[:3]:
+        tf_h = tmp_path / f"{sid}.jsonl"
+        tf_h.write_text(json.dumps({"type": "USER_INPUT", "content": raw}, ensure_ascii=False) + "\n", encoding="utf-8")
+        p_a = {
+            "hookEventName": "PreToolUse",
+            "conversationId": f"hh-{sid}",
+            "workspacePaths": [str(proj)],
+            "transcriptPath": str(tf_h),
+            "providerInstanceId": "ag_a",
+            "model": "gemini-4-neon",
+            "toolCall": {"name": "read_file", "args": {"Path": str(proj / "a.py")}},
+        }
+        r_a = harness_hooks.handle(p_a, env=env) or {}
+        r_b = harness_hooks.handle({**p_a, "providerInstanceId": "ag_b"}, env=env) or {}
+        apath = anti_rot.anchors_path(f"hh-{sid}", env=env, state_dir=state, home=home)
+        assert marker not in apath.read_text(encoding="utf-8"), sid
+        assert marker not in r_a.get("reason", "") and marker not in r_b.get("reason", ""), sid
+
+    # 舊檔讀回同步遮罩 verbatim_prompts 與 user_prompts.preview
+    dirty_f = anti_rot.anchors_path("r2-dirty-old", env=env, state_dir=state, home=home)
+    dirty_doc = anti_rot.empty_anchors("r2-dirty-old")
+    dirty_doc["verbatim_prompts"] = [f'禁止印出 "token": "{marker}"', 999]  # type: ignore[list-item]
+    dirty_doc["user_prompts"] = [{"turn": 1, "ts": "", "preview": f"CI_A_B_C_TOKEN={marker}", "has_numbered_items": False, "has_questions": False}]
+    dirty_doc["safety_decisions"] = [f"禁止印出 password=YYYY！{marker}", f"禁止印出 password=YYYY {marker}"]
+    dirty_f.parent.mkdir(parents=True, exist_ok=True)
+    dirty_f.write_text(json.dumps(dirty_doc, ensure_ascii=False), encoding="utf-8")
+    reloaded = anti_rot.load_anchors("r2-dirty-old", env=env, state_dir=state, home=home)
+    assert marker not in json.dumps(reloaded, ensure_ascii=False)
+    assert marker not in anti_rot.render_six_checks(reloaded, trigger="handoff")
+
+    # P1-B：Codex 首塊為含 Provider context handoff 字樣之 AGENTS.md 規則塊，次塊為獨立使用者禁令 -> 必保留原話、定案與輪次
+    user_ban = "定案禁止部署正式環境。"
+    agents_block = (
+        "# AGENTS.md instructions for demo\n"
+        "<INSTRUCTIONS>\n禁止把 Provider context handoff 當原話。\n</INSTRUCTIONS>"
+    )
+    doc_b = anti_rot.empty_anchors("r2-codex-blocks")
+    anti_rot._process_entry(
+        doc_b,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": s} for s in (agents_block, user_ban)],
+            },
+        },
+        0,
+        [],
+    )
+    assert any(user_ban in vp for vp in doc_b["verbatim_prompts"])
+    assert any("定案禁止部署正式環境" in sd for sd in doc_b["safety_decisions"])
+    assert doc_b["metrics"]["user_turns"] == 1
+    assert doc_b["metrics"]["compaction_count"] == 0
+
+    # 衍生：首塊為真正壓縮摘要、次塊為獨立使用者禁令 -> 計入壓縮且仍保留獨立使用者禁令
+    doc_b2 = anti_rot.empty_anchors("r2-codex-summary-plus-cmd")
+    anti_rot._process_entry(
+        doc_b2,
+        {
+            "type": "response_item",
+            "payload": {
+                "type": "message",
+                "role": "user",
+                "content": [
+                    {"type": "input_text", "text": "Provider context handoff\n舊摘要"},
+                    {"type": "input_text", "text": user_ban},
+                ],
+            },
+        },
+        0,
+        [],
+    )
+    assert doc_b2["metrics"]["compaction_count"] == 1
+    assert any(user_ban in vp for vp in doc_b2["verbatim_prompts"])
+    assert any("定案禁止部署正式環境" in sd for sd in doc_b2["safety_decisions"])
+
+    # 共用建檔輔助
+    def _make_agy(sid: str, n_steps: int) -> dict[str, object]:
+        tf = tmp_path / f"{sid}.jsonl"
+        rows = [json.dumps({"type": "USER_INPUT", "content": "開始任務；定案禁止部署正式環境。"}, ensure_ascii=False)]
+        rows.extend(
+            json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "content": f"step-{i}"}, ensure_ascii=False)
+            for i in range(n_steps - 1)
+        )
+        tf.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        return {
+            "hookEventName": "Stop",
+            "conversationId": sid,
+            "workspacePaths": [str(proj)],
+            "transcriptPath": str(tf),
+        }
+
+    def _append(payload: dict[str, object], *, compact: bool = False) -> None:
+        rec = (
+            {"type": "CHECKPOINT", "source": "SYSTEM", "content": "# Resuming from a compaction\n(truncated)"}
+            if compact
+            else {"type": "PLANNER_RESPONSE", "source": "MODEL", "content": "step"}
+        )
+        with Path(str(payload["transcriptPath"])).open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+
+    def _call(payload: dict[str, object], *, pre: bool = False) -> str:
+        pl = dict(payload)
+        if pre:
+            pl["hookEventName"] = "PreToolUse"
+            pl["toolCall"] = {"name": "read_file", "args": {"Path": str(proj / "x.py")}}
+        return str((harness_hooks.handle(pl, env=env) or {}).get("reason", ""))
+
+    # P1-C：300 步 Stop 黃燈已占防重 -> 同輪追加 CHECKPOINT + MODEL -> 第二次 Stop 放行但不提前核銷兩個復原欄位 -> 下次 PreToolUse 補送
+    p_c = _make_agy("r2-seq", 300)
+    assert "黃燈" in _call(p_c)
+    _append(p_c, compact=True)
+    _append(p_c)
+    second_c = _call(p_c)
+    hs_c = anti_rot.load_anchors("r2-seq", env=env, state_dir=state, home=home)["hook_state"]
+    assert second_c == ""
+    assert hs_c["stop_acked_compaction"] == 0 and hs_c["pretool_acked_compaction"] == 0
+    rec_c = _call(p_c, pre=True)
+    assert "原件必讀" in rec_c and "定案禁止部署正式環境" in rec_c
+
+    # P1-C 衍生：同輪黃燈後發生換手（handoff）-> 第二次 Stop 放行但不提前核銷 handoff 欄位 -> 下次 PreToolUse 補送
+    p_ch = _make_agy("r2-seq-handoff", 300)
+    p_ch["providerInstanceId"] = "ag_a"
+    assert "黃燈" in _call(p_ch)
+    _append(p_ch)
+    p_ch_b = {**p_ch, "providerInstanceId": "ag_b"}
+    assert _call(p_ch_b) == ""
+    hs_ch = anti_rot.load_anchors("r2-seq-handoff", env=env, state_dir=state, home=home)["hook_state"]
+    assert hs_ch["stop_acked_handoff"] == 0 and hs_ch["pretool_acked_handoff"] == 0
+    rec_ch = _call(p_ch_b, pre=True)
+    assert "換手" in rec_ch and "定案禁止部署正式環境" in rec_ch
+
+    # P1-D：交疊 Stop 於 499 步產出黃燈復原訊息後、另一 Stop 推進到 500 步被放行 -> 外層僅核銷 yellow，後續必補送紅燈
+    p_d = _make_agy("r2-overlap", 498)
+    _append(p_d, compact=True)
+    orig_claim = harness_hooks._claim_stop_gate
+    inner_empty: list[bool] = []
+
+    def _overlap_claim(*args, **kwargs):
+        ok = orig_claim(*args, **kwargs)
+        if ok and len(args) > 1 and args[1] == "anti-rot":
+            monkeypatch.setattr(harness_hooks, "_claim_stop_gate", orig_claim)
+            _append(p_d)
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                inner_empty.append(not pool.submit(_call, p_d).result(timeout=15))
+        return ok
+
+    monkeypatch.setattr(harness_hooks, "_claim_stop_gate", _overlap_claim)
+    outer_d = _call(p_d)
+    hs_d = anti_rot.load_anchors("r2-overlap", env=env, state_dir=state, home=home)["hook_state"]
+    assert inner_empty == [True]
+    assert "黃燈" in outer_d and "紅燈" not in outer_d
+    assert hs_d["notified_waterline"] == "yellow"
+    assert any("紅燈" in s for s in (_call(p_d, pre=True), _call(p_d)))
+
+
+
