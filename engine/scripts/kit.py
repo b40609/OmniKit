@@ -108,6 +108,18 @@ MANUAL_INSTALL_HINTS: dict[str, str] = {
 }
 
 
+CODEX_VALID_VERBOSITIES = frozenset({"low", "medium", "high"})
+OUTPUT_BUDGET_MODES = frozenset({"off", "log", "enforce"})
+DEFAULT_OUTPUT_BUDGET: dict[str, Any] = {
+    "native_concise": True,
+    "claude_output_style": "Concise",
+    "codex_model_verbosity": "low",
+    "mode": "log",
+}
+_OFF_TOKENS = frozenset({"0", "off", "false", "no", "none"})
+_ON_TOKENS = frozenset({"1", "on", "true", "yes"})
+
+
 def normalize_done_check(val: Any) -> str:
     """正規化 done_check 設定值（處理 YAML 無引號 off 被讀成 False 的情況，預設為 log）。"""
     if val is False:
@@ -120,6 +132,107 @@ def normalize_done_check(val: Any) -> str:
     if s == "block":
         return "block"
     return "log"
+
+
+def _normalize_output_budget_mode(val: Any) -> str:
+    if val is False:
+        return "off"
+    if val is True or val is None:
+        return "log"
+    s = str(val).strip().lower()
+    if s in ("0", "off", "false", "no"):
+        return "off"
+    if s in ("enforce", "block"):
+        return "enforce"
+    return "log"
+
+
+def _normalize_optional_style(val: Any, default: str | None) -> str | None:
+    if val is None or val is False:
+        return None
+    if val is True:
+        return default
+    s = str(val).strip()
+    if not s or s.lower() in _OFF_TOKENS:
+        return None
+    return s
+
+
+def _normalize_codex_verbosity(val: Any, default: str | None) -> str | None:
+    raw = _normalize_optional_style(val, default)
+    if raw is None:
+        return None
+    low = raw.lower()
+    return low if low in CODEX_VALID_VERBOSITIES else None
+
+
+def normalize_output_budget(val: Any) -> dict[str, Any]:
+    """正規化 kit.yaml 中 profile.output_budget 設定，確保非法值絕不會寫入三家原生設定檔。"""
+    if val is False or (isinstance(val, str) and val.strip().lower() in _OFF_TOKENS):
+        return {
+            "native_concise": False,
+            "claude_output_style": None,
+            "codex_model_verbosity": None,
+            "mode": "off",
+        }
+    if not isinstance(val, dict):
+        return dict(DEFAULT_OUTPUT_BUDGET)
+    raw_nc = val.get("native_concise", DEFAULT_OUTPUT_BUDGET["native_concise"])
+    if isinstance(raw_nc, bool):
+        native_concise = raw_nc
+    elif isinstance(raw_nc, str):
+        low = raw_nc.strip().lower()
+        native_concise = low not in _OFF_TOKENS
+    else:
+        native_concise = bool(raw_nc) if raw_nc is not None else True
+    claude_style = (
+        _normalize_optional_style(val["claude_output_style"], DEFAULT_OUTPUT_BUDGET["claude_output_style"])
+        if "claude_output_style" in val
+        else DEFAULT_OUTPUT_BUDGET["claude_output_style"]
+    )
+    codex_verb = (
+        _normalize_codex_verbosity(val["codex_model_verbosity"], DEFAULT_OUTPUT_BUDGET["codex_model_verbosity"])
+        if "codex_model_verbosity" in val
+        else DEFAULT_OUTPUT_BUDGET["codex_model_verbosity"]
+    )
+    mode = _normalize_output_budget_mode(val.get("mode", DEFAULT_OUTPUT_BUDGET["mode"]))
+    return {
+        "native_concise": native_concise,
+        "claude_output_style": claude_style,
+        "codex_model_verbosity": codex_verb,
+        "mode": mode,
+    }
+
+
+def output_budget_settings(state: Path | None = None, *, environ: dict[str, str] | None = None) -> dict[str, Any]:
+    """純讀取目前 active_profile 的輸出預算有效設定（支援環境變數覆寫，零副作用不寫檔）。
+    回傳欄位：native_concise、claude_output_style、codex_model_verbosity、mode。
+    當 native_concise 為 False 時，claude_output_style 與 codex_model_verbosity 有效值一律為 None。"""
+    doc = load(state)
+    act = str(doc.get("active_profile") or "default")
+    pspec = (doc.get("profiles") or {}).get(act) or {}
+    cfg = normalize_output_budget(pspec.get("output_budget"))
+    env = os.environ if environ is None else environ
+    if "OMNIKIT_NATIVE_CONCISE" in env:
+        raw_nc = str(env["OMNIKIT_NATIVE_CONCISE"]).strip().lower()
+        if raw_nc in _OFF_TOKENS:
+            cfg["native_concise"] = False
+        elif raw_nc in _ON_TOKENS:
+            cfg["native_concise"] = True
+    if "OMNIKIT_CLAUDE_OUTPUT_STYLE" in env:
+        cfg["claude_output_style"] = _normalize_optional_style(
+            env["OMNIKIT_CLAUDE_OUTPUT_STYLE"], DEFAULT_OUTPUT_BUDGET["claude_output_style"]
+        )
+    if "OMNIKIT_CODEX_MODEL_VERBOSITY" in env:
+        cfg["codex_model_verbosity"] = _normalize_codex_verbosity(
+            env["OMNIKIT_CODEX_MODEL_VERBOSITY"], DEFAULT_OUTPUT_BUDGET["codex_model_verbosity"]
+        )
+    if "OMNIKIT_OUTPUT_BUDGET" in env:
+        cfg["mode"] = _normalize_output_budget_mode(env["OMNIKIT_OUTPUT_BUDGET"])
+    if not cfg["native_concise"]:
+        cfg["claude_output_style"] = None
+        cfg["codex_model_verbosity"] = None
+    return cfg
 
 
 def normalize_agent_ids(works_with: list[str] | None) -> list[str]:
@@ -226,6 +339,7 @@ def default_profile_spec() -> dict[str, Any]:
         "preset": ["fullstack-app"],
         "tools": {tid: {"tier": "resident"} for tid in DEFAULT_ENABLED_TOOLS},
         "done_check": "log",
+        "output_budget": dict(DEFAULT_OUTPUT_BUDGET),
         "overrides": {},
         "notes": "",
     }
@@ -288,6 +402,7 @@ def load(state: Path | None = None) -> dict[str, Any]:
         if not isinstance(pspec.get("tools"), dict):
             pspec["tools"] = {tid: {"tier": "resident"} for tid in DEFAULT_ENABLED_TOOLS}
         pspec["done_check"] = normalize_done_check(pspec.get("done_check", "log"))
+        pspec["output_budget"] = normalize_output_budget(pspec.get("output_budget"))
         pspec.setdefault("overrides", {})
         pspec.setdefault("notes", "")
 
@@ -374,6 +489,12 @@ def _patch_in_lock(
                 target_p["tools"] = merged_t
             elif k == "done_check":
                 target_p["done_check"] = normalize_done_check(v)
+            elif k == "output_budget":
+                if isinstance(v, dict):
+                    merged_ob = {**normalize_output_budget(target_p.get("output_budget")), **v}
+                    target_p["output_budget"] = normalize_output_budget(merged_ob)
+                else:
+                    target_p["output_budget"] = normalize_output_budget(v)
             else:
                 target_p[k] = copy.deepcopy(v)
     if machine_patch:
