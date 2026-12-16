@@ -456,3 +456,81 @@ def test_r1_claude_empty_settings_preserved_and_verify_done_check_compat(tmp_pat
     verify_skill = (ROOT / "engine" / "skills" / "omnikit-verify" / "SKILL.md").read_text(encoding="utf-8")
     assert "OMNIKIT_DONE_CHECK=block" in verify_skill
     assert "no-receipt" in verify_skill
+
+
+def test_r2_record_read_error_does_not_clobber_and_missing_file_clears_ownership(tmp_path: Path, monkeypatch):
+    """R2 缺陷 3 & 4 回歸：帳本暫時讀取失敗絕不以空物件覆蓋既有紀錄；設定檔不在時關閉開關仍釋放擁有權。"""
+    cdir = tmp_path / ".claude"
+    xdir = tmp_path / ".codex"
+    cdir.mkdir()
+    xdir.mkdir()
+    s = cdir / "settings.json"
+    f = xdir / "config.toml"
+    r = tmp_path / "install-record.json"
+
+    # 1. 帳本讀取失敗（模擬 PermissionError）不得覆蓋既有 paths 欄位
+    claude_allow.save(r, {"paths": ["example"]})
+    orig_load = claude_allow.load
+
+    def fail_record_load(p: Path):
+        if Path(p) == r:
+            raise PermissionError("locked by antivirus")
+        return orig_load(p)
+
+    monkeypatch.setattr(claude_allow, "load", fail_record_load)
+    d_x = sync.sync_codex_model_verbosity([xdir], r, "low")
+    d_c = claude_allow.apply_output_styles([s], r, "Concise")
+    assert any("暫時無法讀取" in d for d in d_x)
+    assert any("暫時無法讀取" in d for d in d_c)
+    monkeypatch.undo()
+    assert orig_load(r).get("paths") == ["example"]
+
+    # 2. 關閉開關時即使設定檔暫時不存在，也要釋放擁有權，避免使用者重建同值後被誤刪
+    claude_allow.apply_output_styles([s], r, "Concise")
+    sync.sync_codex_model_verbosity([xdir], r, "low")
+    s.rename(cdir / "old.json")
+    f.rename(xdir / "old.toml")
+    claude_allow.apply_output_styles([s], r, None)
+    sync.sync_codex_model_verbosity([xdir], r, None)
+
+    claude_allow.save(s, {"outputStyle": "Concise"})
+    f.write_text('model_verbosity = "low"\n', encoding="utf-8")
+    claude_allow.apply_output_styles([s], r, None)
+    sync.sync_codex_model_verbosity([xdir], r, None)
+    assert claude_allow.load(s).get("outputStyle") == "Concise"
+    assert tomllib.loads(f.read_text(encoding="utf-8")).get("model_verbosity") == "low"
+
+
+def test_r2_full_sync_tolerates_legacy_wrapped_extra_and_corrupt_sibling(tmp_path: Path):
+    """R2 缺陷 1 & 2 回歸：完整 run_sync 遇舊版陣列包裹 claude_extra 或同胞目錄非法 UTF-8 不崩潰且正常同步其他目錄。"""
+    for case in ("legacy", "claude-code", "codex"):
+        h = tmp_path / case
+        iso_env = homes.isolated_environ(h)
+        repo = h / "repo"
+        _seed_mini_repo(repo)
+        c, x, e, b = h / ".claude", h / ".codex", h / "extra", h / ".omnikit"
+        r = b / "install-record.json"
+        for d in (c, x, e):
+            d.mkdir(parents=True, exist_ok=True)
+        iso_env["CODEX_HOME" if case == "codex" else "CLAUDE_CONFIG_DIR"] = str(e)
+        if case == "legacy":
+            claude_allow.save(r, {"claude_extra": [{str(e / "settings.json"): {"claude_output_style": "Concise"}}]})
+        elif case == "codex":
+            (x / "config.toml").write_bytes(b"\xff\xfe")
+        else:
+            (c / "settings.json").write_bytes(b"\xff\xfe")
+
+        obj = sync.Env(home=h, repo=repo, state=b, which=lambda n: None, environ=iso_env)
+        rc, _ = sync.run_sync(
+            obj,
+            profile="default",
+            agents_override=["codex" if case == "codex" else "claude-code"],
+            take_over=True,
+            do_skills=False,
+            do_user_plugins=False,
+        )
+        assert rc == 0, f"case={case} failed"
+        if case == "codex":
+            assert tomllib.loads((e / "config.toml").read_text(encoding="utf-8")).get("model_verbosity") == "low"
+        else:
+            assert claude_allow.load(e / "settings.json").get("outputStyle") == "Concise"

@@ -1042,10 +1042,10 @@ def sync_codex_model_verbosity(
         return []
     try:
         record = claude_allow.load(record_path) if record_path else {}
-    except (ValueError, OSError, UnicodeDecodeError):
-        record = {}
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        return [f"警告：{record_path} 暫時無法讀取（{exc}），略過同步 Codex model_verbosity 以避免覆蓋既有紀錄"]
     if not isinstance(record, dict):
-        record = {}
+        return [f"警告：{record_path} 頂層非 JSON 物件，略過同步 Codex model_verbosity 以避免覆蓋既有紀錄"]
     before = json.dumps(record, sort_keys=True)
     raw_map = record.get("codex_model_verbosity")
     if isinstance(raw_map, list) and len(raw_map) == 1 and isinstance(raw_map[0], dict):
@@ -1063,9 +1063,11 @@ def sync_codex_model_verbosity(
     try:
         for cdir in codex_dirs:
             cfg_path = cdir / "config.toml"
-            if not cfg_path.exists() and (not target or not cdir.is_dir()):
-                continue
             norm_key = os.path.normcase(str(homes.canonical(cfg_path)))
+            if not cfg_path.exists() and (not target or not cdir.is_dir()):
+                if target is None and not check_only:
+                    rec_map.pop(norm_key, None)
+                continue
             prev_raw = rec_map.get(norm_key)
             prev_managed = prev_raw.strip().lower() if isinstance(prev_raw, str) and prev_raw.strip() else None
             if cfg_path.exists():
@@ -1381,8 +1383,12 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                     )
             # 對帳並就地更新／撤回 default_tools_approval_mode（經 tomllib 驗證）
             if cfg_path.is_file():
-                txt, nl = codex_hooks.read(cfg_path)
-                doc = tomllib.loads(txt) if txt.strip() else {}
+                try:
+                    txt, nl = codex_hooks.read(cfg_path)
+                    doc = tomllib.loads(txt) if txt.strip() else {}
+                except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+                    diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 Codex MCP／hook")
+                    continue
                 changed_toml = False
                 for name in managed_approval_servers:
                     want_mode = wanted[name].get("default_tools_approval_mode")
@@ -1398,9 +1404,13 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                     codex_hooks.write(cfg_path, txt, nl)
         else:
             # 離線無 codex CLI 備案：檢查無重複表格後更新受管區塊
-            txt, nl = codex_hooks.read(cfg_path)
-            outside = CODEX_MCP_BLOCK.sub("", txt)
-            out_doc = tomllib.loads(outside) if outside.strip() else {}
+            try:
+                txt, nl = codex_hooks.read(cfg_path)
+                outside = CODEX_MCP_BLOCK.sub("", txt)
+                out_doc = tomllib.loads(outside) if outside.strip() else {}
+            except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+                diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 Codex MCP／hook")
+                continue
             existing_outside = set((out_doc.get("mcp_servers") or {}).keys())
             lines_b = [CODEX_MCP_BEGIN]
             for name, spec in wanted.items():
@@ -1426,7 +1436,10 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
         if not check_only:
             ns = argparse.Namespace(config=cfg_path, record=env.state / "install-record.json", uninstall=False)
             cdir.mkdir(parents=True, exist_ok=True)
-            codex_hooks.apply(ns)
+            try:
+                codex_hooks.apply(ns)
+            except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+                diffs.append(f"警告：{cfg_path} 無法套用 Codex hook（{exc}），已略過")
     return diffs
 
 

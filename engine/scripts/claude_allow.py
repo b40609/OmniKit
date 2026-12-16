@@ -324,10 +324,10 @@ def apply_output_styles(
         return []
     try:
         record = load(record_path) if record_path else {}
-    except (ValueError, OSError, UnicodeDecodeError):
-        record = {}
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        return [f"警告：{record_path} 暫時無法讀取（{exc}），略過同步 Claude outputStyle 以避免覆蓋既有紀錄"]
     if not isinstance(record, dict):
-        record = {}
+        return [f"警告：{record_path} 頂層非 JSON 物件，略過同步 Claude outputStyle 以避免覆蓋既有紀錄"]
     before = json.dumps(record, sort_keys=True)
     extra = _unwrap_dict(record.get("claude_extra"))
     if extra is not None:
@@ -341,6 +341,17 @@ def apply_output_styles(
         for idx, spath in enumerate(settings_paths):
             is_primary = idx == 0
             if not spath.exists() and (not wanted or not spath.parent.is_dir()):
+                if not wanted and not check_only:
+                    if is_primary:
+                        record.pop("claude_output_style", None)
+                    elif isinstance(extra, dict):
+                        norm = os.path.normcase(str(spath))
+                        for k, v in list(extra.items()):
+                            if os.path.normcase(str(k)) == norm:
+                                unwrapped = _unwrap_dict(v)
+                                if unwrapped is not None:
+                                    unwrapped.pop("claude_output_style", None)
+                                    extra[k] = unwrapped
                 continue
             if is_primary:
                 entry = record
@@ -466,8 +477,15 @@ def drop_deny(settings: dict, drop: set) -> None:
 
 
 def extra_entries(record: dict) -> dict:
-    extra = record.get("claude_extra")
-    return extra if isinstance(extra, dict) else {}
+    extra = _unwrap_dict(record.get("claude_extra"))
+    if not isinstance(extra, dict):
+        return {}
+    out = {}
+    for k, v in extra.items():
+        unwrapped = _unwrap_dict(v)
+        if unwrapped is not None:
+            out[k] = unwrapped
+    return out
 
 
 def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = ROOT) -> list:
@@ -621,8 +639,11 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
         lines.append(f"免問核准：{'、'.join(pending)} 還沒問過你，Claude Code 的權限規則沒有加；要同意就執行 {GRANT}")
     targets = [(settings_path, record, "")]
     if extra_settings:
-        extra = record.setdefault("claude_extra", {})
-        targets += [(Path(p), extra.setdefault(str(p), {}), f"（{Path(p).parent}）") for p in extra_settings]
+        extra = _unwrap_dict(record.get("claude_extra"))
+        if extra is None:
+            extra = {}
+        record["claude_extra"] = extra
+        targets += [(Path(p), _extra_entry_for_path(extra, Path(p)), f"（{Path(p).parent}）") for p in extra_settings]
     changed = []
     for path, entry, where in targets:
         use_plug = (
@@ -630,10 +651,14 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
             if isinstance(plugin_hooks, set)
             else bool(plugin_hooks)
         )
-        added, withdrawn, deny_added, deny_withdrawn, hooked, statuslined = apply_one(
-            path, entry, listed, wanted, retired=retired, plugin_hooks=use_plug, scripts_root=scripts_root,
-            deny_wanted=deny_wanted, deny_retired=deny_retired, deny_optout=deny_optout,
-        )
+        try:
+            added, withdrawn, deny_added, deny_withdrawn, hooked, statuslined = apply_one(
+                path, entry, listed, wanted, retired=retired, plugin_hooks=use_plug, scripts_root=scripts_root,
+                deny_wanted=deny_wanted, deny_retired=deny_retired, deny_optout=deny_optout,
+            )
+        except (ValueError, OSError, UnicodeDecodeError) as exc:
+            changed.append(f"警告：{path} 無法讀取或非合法 JSON（{exc}），略過同步 Claude 權限與 hook")
+            continue
         if withdrawn:
             changed.append(f"已拿掉沒有同意或已下架的 Claude 權限規則{where}：{', '.join(withdrawn)}")
         if added:
