@@ -318,3 +318,112 @@ def test_codex_wiring_and_cli_fail_open_and_stdlib(tmp_path: Path) -> None:
     err_log = state / "harness" / "hook-errors.jsonl"
     assert err_log.is_file()
     assert "JSONDecodeError" in err_log.read_text(encoding="utf-8")
+
+
+def test_r1_codex_current_turn_reply_and_no_stale_task_complete(tmp_path: Path) -> None:
+    """R1 缺陷 1 回歸：前輪已有 task_complete、本輪僅有 response_item 時，必須量測本輪而非前輪。"""
+    home, _, env = _iso(tmp_path, "r1_cdx")
+    tr = home / "tr.jsonl"
+    long_msg = "\n".join(f"x{i}" for i in range(20))
+    _write_jsonl(tr, [
+        {"type": "session_meta"},
+        {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": "ok"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "next"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": long_msg}},
+    ])
+    d = {"hook_event_name": "Stop", "session_id": "s1", "transcript_path": str(tr)}
+    assert output_budget.evaluate_stop(d, env=env)["metrics"]["prose_lines"] == 20
+
+    # 反向：前輪 20 行、本輪 1 行，不得誤判為 20 行
+    _write_jsonl(tr, [
+        {"type": "session_meta"},
+        {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": long_msg}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "next"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": "ok"}},
+    ])
+    assert output_budget.evaluate_stop(d, env=env)["metrics"]["prose_lines"] == 1
+
+    # 新一輪尚未有 assistant 回覆時，不得沿用前輪回覆
+    _write_jsonl(tr, [
+        {"type": "session_meta"},
+        {"type": "event_msg", "payload": {"type": "task_complete", "last_agent_message": long_msg}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "next"}},
+    ])
+    assert output_budget.evaluate_stop(d, env=env)["should_block"] is False
+
+
+def test_r1_once_guard_idempotent_concurrent_and_turn_counting(tmp_path: Path) -> None:
+    """R1 缺陷 2 & 3 回歸：同回合 3 次必 [T, F, F]、並發必僅 1 次 True、Claude tool_result 不加回合、Antigravity USER_INPUT 正確加回合。"""
+    from concurrent.futures import ThreadPoolExecutor
+
+    home, _, env = _iso(tmp_path, "r1_guard", OMNIKIT_OUTPUT_BUDGET="enforce")
+    long_msg = "\n".join(f"x{i}" for i in range(20))
+    tr = home / "tr.jsonl"
+    _write_jsonl(tr, [
+        {"type": "session_meta"},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "check"}},
+    ])
+    d = {"hook_event_name": "Stop", "session_id": "example", "transcript_path": str(tr), "last_assistant_message": long_msg}
+    assert [bool(output_budget.handle(d, env=env)) for _ in range(3)] == [True, False, False]
+
+    # 並發 6 執行緒同時呼叫，同一回合只能有 1 次阻擋
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        results = list(pool.map(lambda _: bool(output_budget.handle({**d, "session_id": "race"}, env=env)), range(6)))
+    assert results.count(True) == 1
+
+    # 跨新回合（新增 user 訊息）再次允許阻擋一次
+    _write_jsonl(tr, [
+        {"type": "session_meta"},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "check"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "check2"}},
+    ])
+    assert [bool(output_budget.handle(d, env=env)) for _ in range(2)] == [True, False]
+
+    # Claude：同回合穿插多個 tool_result 不算新回合，只擋第一次
+    cl_tr = home / "cl.jsonl"
+    _write_jsonl(cl_tr, [{"type": "user", "message": {"content": "check"}}])
+    cl_d = {"hook_event_name": "Stop", "session_id": "cl-r1", "transcript_path": str(cl_tr), "last_assistant_message": long_msg}
+    cl_hits: list[bool] = []
+    for _ in range(3):
+        cl_hits.append(bool(harness_hooks.handle(cl_d, env=env)))
+        with cl_tr.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "user", "message": {"content": [{"type": "tool_result", "content": "ok"}]}}) + "\n")
+    assert cl_hits == [True, False, False]
+
+    # Antigravity：三個不同 USER_INPUT 回合皆各擋一次
+    agy_tr = home / "agy.jsonl"
+    agy_d = {"hookEventName": "Stop", "conversationId": "agy-r1", "transcriptPath": str(agy_tr)}
+    agy_decisions: list[str | None] = []
+    for i in range(3):
+        with agy_tr.open("a", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "USER_INPUT", "source": "USER", "content": f"check {i}"}) + "\n")
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "content": long_msg}) + "\n")
+        res = harness_hooks.handle(agy_d, env=env)
+        agy_decisions.append(res.get("decision") if isinstance(res, dict) else None)
+    assert agy_decisions == ["continue", "continue", "continue"]
+
+
+def test_r1_nested_flow_mapping_negation_and_markdown_edge_cases() -> None:
+    """R1 缺陷 4、5、6 回歸：巢狀 flow mapping 不外洩、遠距否定不豁免、引用圍欄與跨行 code span 精準解析。"""
+    # 4. 巢狀 flow mapping
+    parsed = output_budget._parse_kit_output_budget(
+        "profiles:\n  default:\n    output_budget: {mode: off, nested: {x: 1, mode: enforce, y: 1}}\n"
+    )
+    assert parsed.get("mode") == "off"
+
+    # 5. 遠距否定句與子句邊界
+    long_msg = "\n".join(f"x{i}" for i in range(20))
+    for u in ("不要太詳細", "Please do not explain in detail", "no need for a detailed walkthrough", "avoid verbose output"):
+        assert output_budget.analyze_reply(long_msg, user_text=u)["exempt_reason"] is None, u
+    for u in ("不要用表格，但請逐條詳細說明", "不用精簡，請完整寫出"):
+        assert output_budget.analyze_reply(long_msg, user_text=u)["exempt_reason"] == "user-requested-detail", u
+
+    # 6. 引用區塊圍欄與跨行 code span
+    quoted_fence = "> ~~~\n" + "> x\n" * 20 + "> ~~~"
+    assert output_budget.analyze_reply(quoted_fence)["violations"] == []
+
+    multiline_cmd = "``curl\n`https://example.com`\n-o out``"
+    assert output_budget.analyze_reply(multiline_cmd)["violations"] == []
+
+    multiline_bare_url = "`\nhttps://example.com\n`"
+    assert "backticked-link" in output_budget.analyze_reply(multiline_bare_url)["violations"]

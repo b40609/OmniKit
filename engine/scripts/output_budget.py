@@ -39,7 +39,6 @@ import json
 import os
 import re
 import sys
-import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,6 +48,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import file_lock
 import transcript_parser
 
 OFF_TOKENS = frozenset({"0", "off", "false", "no", "none"})
@@ -66,8 +66,8 @@ MIN_BOUND = 1
 MAX_LINES_CAP = 500
 MAX_CHARS_CAP = 100_000
 
+_BQ_LAYER_RE = re.compile(r"^ {0,3}> ?")
 _FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
-_INLINE_CODE_RE = re.compile(r"(`+)(.+?)\1")
 _BARE_LINK_RE = re.compile(
     r"^(?:(?:https?|file|t3-thread)://\S+|\[[^\]\n]+\]\([^)\n]+\))$",
     re.IGNORECASE,
@@ -81,18 +81,23 @@ _REPORT_LINK_RE = re.compile(
     r"(?:file://\S+|\[[^\]\n]+\]\([^)\n]*\.(?:md|html|htm|txt|pdf|json|csv|yaml|yml)(?:#[^)\n]*)?\))",
     re.IGNORECASE,
 )
-_USER_DETAIL_RE = re.compile(
-    r"(?:"
-    r"(?<!不要)(?<!不用)(?<!別)(?<!勿)(?<!不必)(?<!無須)(?<!無需)(?<!不需要)"
+_FORCE_DETAIL_RE = re.compile(
+    r"(?:不用精簡|不要精簡|別精簡|不必精簡|不要縮寫|不要省略|不要太精簡|"
+    r"(?<![A-Za-z])(?:don't|do not)\s+(?:summarize|abbreviate|be brief)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+_DETAIL_KEYWORD_RE = re.compile(
     r"(?:詳細|詳述|詳解|展開說明|展開講|請展開|幫我展開|完整說明|完整報告|完整列出|"
     r"逐條|逐行|逐項|逐一說明|一步一步|手把手|教學|教程|寫報告|寫一份報告|撰寫報告|"
-    r"深入分析|深入說明|長文|全文列出|完整版)"
-    r"|不用精簡|不要精簡|別精簡|不必精簡|不要縮寫|不要省略"
-    r"|(?<![A-Za-z])(?<!not )(?<!no )(?<!don't )(?<!do not )"
-    r"(?:in detail|detailed|elaborate|step[- ]by[- ]step|walkthrough|tutorial|"
-    r"full report|write a report|comprehensive|exhaustive|deep dive|verbose|"
-    r"don't summarize|do not summarize|do not abbreviate)(?![A-Za-z])"
-    r")",
+    r"深入分析|深入說明|長文|全文列出|完整版|"
+    r"(?<![A-Za-z])(?:in detail|detailed|elaborate|step[- ]by[- ]step|walkthrough|tutorial|"
+    r"full report|write a report|comprehensive|exhaustive|deep dive|verbose)(?![A-Za-z]))",
+    re.IGNORECASE,
+)
+_CLAUSE_BREAK_RE = re.compile(r"[。！？!?\n；;，,]+")
+_NEGATION_RE = re.compile(
+    r"(?:不要|不用|不必|無須|無需|不需要|不需|別|勿|切勿|請勿|免得|盡量不|盡量別|無須過|"
+    r"(?<![A-Za-z])(?:do\s+not|don't|does\s+not|doesn't|did\s+not|didn't|not|never|no\s+need(?:\s+to|\s+for)?|avoid|skip|without)(?![A-Za-z]))",
     re.IGNORECASE,
 )
 _HOOK_STOP_PREFIX = "Stop hook blocked termination:"
@@ -147,6 +152,80 @@ def _parse_int_bound(raw: Any, default: int, *, minimum: int = MIN_BOUND, maximu
     except ValueError:
         return default
     return max(minimum, min(maximum, val))
+
+
+def _split_top_level_flow(inner: str) -> list[str]:
+    """依巢狀深度與引號切分 YAML flow mapping 頂層逗號分隔項，絕不把巢狀 `{...}`／`[...]` 鍵洩漏到外層。"""
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    quote: str | None = None
+    i, n = 0, len(inner)
+    while i < n:
+        ch = inner[i]
+        if quote == "'":
+            buf.append(ch)
+            if ch == "'":
+                if i + 1 < n and inner[i + 1] == "'":
+                    buf.append("'")
+                    i += 2
+                    continue
+                quote = None
+            i += 1
+            continue
+        if quote == '"':
+            buf.append(ch)
+            if ch == "\\" and i + 1 < n:
+                buf.append(inner[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+        elif ch in ("{", "["):
+            depth += 1
+            buf.append(ch)
+        elif ch in ("}", "]"):
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == "," and depth == 0:
+            parts.append("".join(buf))
+            buf.clear()
+        else:
+            buf.append(ch)
+        i += 1
+    if buf:
+        parts.append("".join(buf))
+    return parts
+
+
+def _split_top_level_kv(item: str) -> tuple[str, str] | None:
+    quote: str | None = None
+    i, n = 0, len(item)
+    while i < n:
+        ch = item[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < n and item[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == ":":
+            return item[:i], item[i + 1:]
+        i += 1
+    return None
 
 
 def _parse_kit_output_budget(txt: str) -> dict[str, Any]:
@@ -209,16 +288,20 @@ def _parse_kit_output_budget(txt: str) -> dict[str, Any]:
                 rest = stripped[len("output_budget:"):].strip()
                 if not rest:
                     in_ob = True
-                elif rest.startswith("{") and rest.endswith("}"):
-                    inner = rest[1:-1]
-                    for part in inner.split(","):
-                        if ":" not in part:
-                            continue
-                        k, v = part.split(":", 1)
-                        k = k.strip().strip("'\"")
-                        v = v.strip().strip("'\"")
-                        if k in ("mode", "max_lines", "max_chars"):
-                            out[k] = v
+                elif rest.startswith("{"):
+                    if rest.endswith("}"):
+                        inner = rest[1:-1]
+                        for part in _split_top_level_flow(inner):
+                            kv = _split_top_level_kv(part)
+                            if kv is None:
+                                continue
+                            k = kv[0].strip().strip("'\"")
+                            v_raw = kv[1].strip()
+                            if not v_raw or v_raw[0] in ("{", "["):
+                                continue
+                            v = v_raw.strip("'\"")
+                            if k in ("mode", "max_lines", "max_chars"):
+                                out[k] = v
                 else:
                     out["mode"] = rest.strip("'\"")
             continue
@@ -271,29 +354,49 @@ def config_of(env: dict[str, str] | os._Environ[str] | None = None) -> dict[str,
     return {"mode": mode, "max_lines": max_lines, "max_chars": max_chars, "kit_done_check": str(kit_cfg.get("done_check") or "")}
 
 
+def _strip_blockquote_layers(line: str, max_layers: int | None = None) -> tuple[int, str]:
+    depth = 0
+    rest = line
+    while max_layers is None or depth < max_layers:
+        m = _BQ_LAYER_RE.match(rest)
+        if not m:
+            break
+        depth += 1
+        rest = rest[m.end():]
+    return depth, rest
+
+
 def strip_fenced_code_blocks(text: str) -> tuple[str, int]:
-    """依 CommonMark 規則移除 fenced code block，回傳 (純散文, 區塊數)。"""
+    """依 CommonMark 規則移除 fenced code block（含 blockquote 內圍欄），回傳 (純散文, 區塊數)。"""
     cleaned = transcript_parser.strip_injected_sentinels(text or "")
     lines = _split_lines_strict(cleaned)
     out: list[str] = []
     close_re: re.Pattern[str] | None = None
+    fence_bq_depth = 0
     blocks = 0
     for ln in lines:
-        if close_re is None:
-            m = _FENCE_OPEN_RE.match(ln)
-            if m:
-                marker = m.group(1)
-                info = m.group(2)
-                # CommonMark：反引號圍欄的 info string 不得包含反引號
-                if marker[0] == "`" and "`" in info:
-                    out.append(ln)
-                    continue
-                close_re = re.compile(rf"^ {{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t]*$")
-                blocks += 1
+        if close_re is not None:
+            cur_depth, after_bq = _strip_blockquote_layers(ln, max_layers=fence_bq_depth)
+            if cur_depth >= fence_bq_depth:
+                if close_re.match(after_bq):
+                    close_re = None
                 continue
-            out.append(ln)
-        elif close_re.match(ln):
+            # 離開外層 blockquote：依 CommonMark 自動關閉圍欄並繼續處理本行
             close_re = None
+        bq_depth, body = _strip_blockquote_layers(ln)
+        m = _FENCE_OPEN_RE.match(body)
+        if m:
+            marker = m.group(1)
+            info = m.group(2)
+            # CommonMark：反引號圍欄的 info string 不得包含反引號
+            if marker[0] == "`" and "`" in info:
+                out.append(ln)
+                continue
+            close_re = re.compile(rf"^ {{0,3}}{re.escape(marker[0])}{{{len(marker)},}}[ \t]*$")
+            fence_bq_depth = bq_depth
+            blocks += 1
+            continue
+        out.append(ln)
     return "\n".join(out), blocks
 
 
@@ -337,29 +440,73 @@ def _detect_wide_tables(prose_lines_all: list[str], *, max_cols: int, ignore_don
     return max_found, flagged
 
 
+def _iter_code_spans(text: str) -> list[str]:
+    """依 CommonMark 規則解析行內（含跨行、多反引號嚴格等長匹配）code span 內容。"""
+    spans: list[str] = []
+    i, n = 0, len(text)
+    while i < n:
+        if text[i] != "`":
+            i += 1
+            continue
+        j = i
+        while j < n and text[j] == "`":
+            j += 1
+        open_len = j - i
+        k = j
+        found_end: int | None = None
+        while k < n:
+            if text[k] != "`":
+                k += 1
+                continue
+            m = k
+            while m < n and text[m] == "`":
+                m += 1
+            if m - k == open_len:
+                found_end = m
+                raw_span = text[j:k].replace("\n", " ")
+                if len(raw_span) >= 2 and raw_span[0] == " " and raw_span[-1] == " " and raw_span.strip(" "):
+                    raw_span = raw_span[1:-1]
+                spans.append(raw_span)
+                break
+            k = m
+        i = found_end if found_end is not None else j
+    return spans
+
+
 def _count_backticked_links(prose: str) -> int:
     count = 0
-    for m in _INLINE_CODE_RE.finditer(prose):
-        inner = m.group(2).strip()
+    for span in _iter_code_spans(prose):
+        inner = span.strip()
         if _BARE_LINK_RE.match(inner):
             count += 1
     return count
 
 
-def _last_user_message(raw_data: dict[str, Any], norm: dict[str, Any], is_agy: bool) -> str:
-    for key in ("last_user_message", "user_message", "user_prompt", "prompt"):
-        val = raw_data.get(key)
-        if isinstance(val, str) and val.strip():
-            return val.strip()
-    tr_path = norm.get("agy_transcript") if is_agy else norm.get("transcript_path")
-    if not tr_path:
-        tr_path = raw_data.get("transcript_path") or raw_data.get("transcriptPath") or ""
+def _user_requested_detail(user_text: str) -> bool:
+    """判定使用者是否明確要求詳述／展開，並排除同子句否定前綴（如「不要太詳細」「do not explain in detail」）。"""
+    if not user_text:
+        return False
+    if _FORCE_DETAIL_RE.search(user_text):
+        return True
+    for m in _DETAIL_KEYWORD_RE.finditer(user_text):
+        before = user_text[:m.start()]
+        clauses = _CLAUSE_BREAK_RE.split(before)
+        clause_prefix = clauses[-1] if clauses else before
+        if not _NEGATION_RE.search(clause_prefix[-48:]):
+            return True
+    return False
+
+
+def _load_entries(tr_path: str) -> list[dict[str, Any]]:
     if not tr_path or not Path(tr_path).is_file():
-        return ""
+        return []
     try:
-        entries = transcript_parser.read_jsonl(tr_path)
+        return transcript_parser.read_jsonl(tr_path)
     except OSError:
-        return ""
+        return []
+
+
+def _last_user_from_entries(entries: list[dict[str, Any]]) -> str:
     last_u = ""
     for item in transcript_parser.iter_content(entries, exclude_injected=True):
         if item.get("role") != "user":
@@ -373,21 +520,53 @@ def _last_user_message(raw_data: dict[str, Any], norm: dict[str, Any], is_agy: b
     return last_u
 
 
-def _detect_provider(raw_data: dict[str, Any], is_agy: bool, tr_path: str) -> str:
+def _last_assistant_from_entries(entries: list[dict[str, Any]]) -> str:
+    """按時間順序取最後一則有效 user 之後的最新 assistant 回覆（避免 Codex 沿用前輪 task_complete）。"""
+    last_a = ""
+    for item in transcript_parser.iter_content(entries, exclude_injected=True):
+        role = item.get("role")
+        txt = (item.get("text") or "").strip()
+        if role == "user":
+            if txt and not _SYSTEM_MSG_WRAP_RE.match(txt) and not (_HOOK_STOP_PREFIX in txt and len(txt.splitlines()) <= 15):
+                last_a = ""
+        elif role == "assistant" and txt:
+            last_a = item["text"]
+    return last_a
+
+
+def _user_turn_count_from_entries(entries: list[dict[str, Any]]) -> int:
+    count = 0
+    for item in transcript_parser.iter_content(entries, exclude_injected=True):
+        if item.get("role") != "user":
+            continue
+        txt = (item.get("text") or "").strip()
+        if not txt or _SYSTEM_MSG_WRAP_RE.match(txt):
+            continue
+        if _HOOK_STOP_PREFIX in txt and len(txt.splitlines()) <= 15:
+            continue
+        count += 1
+    return count
+
+
+def _last_user_message(raw_data: dict[str, Any], entries: list[dict[str, Any]]) -> str:
+    for key in ("last_user_message", "user_message", "user_prompt", "prompt"):
+        val = raw_data.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return _last_user_from_entries(entries)
+
+
+def _detect_provider(raw_data: dict[str, Any], is_agy: bool, entries: list[dict[str, Any]]) -> str:
     if is_agy:
         return "antigravity"
     if "turn_id" in raw_data or "codex_session_id" in raw_data:
         return "codex"
-    if tr_path and Path(tr_path).is_file():
-        try:
-            entries = transcript_parser.read_jsonl(tr_path)
-            prov = transcript_parser.detect_provider(entries)
-            if prov == "agy":
-                return "antigravity"
-            if prov in ("claude", "codex"):
-                return prov
-        except OSError:
-            pass
+    if entries:
+        prov = transcript_parser.detect_provider(entries)
+        if prov == "agy":
+            return "antigravity"
+        if prov in ("claude", "codex"):
+            return prov
     if "permission_mode" in raw_data or "hook_event_name" in raw_data:
         return "claude"
     return "unknown"
@@ -442,7 +621,7 @@ def analyze_reply(
 
     exempt_reason: str | None = None
     if violations:
-        if user_text and _USER_DETAIL_RE.search(user_text):
+        if user_text and _user_requested_detail(user_text):
             exempt_reason = "user-requested-detail"
         elif _REPORT_CUE_RE.search(prose) and _REPORT_LINK_RE.search(prose):
             non_link_lines = sum(
@@ -575,20 +754,23 @@ def evaluate_stop(
         or (raw_data.get("transcriptPath") if isinstance(raw_data, dict) else "")
         or ""
     )
-    text = reply_text if isinstance(reply_text, str) else transcript_parser.last_assistant_reply(raw_data)
-    if (not text or not text.strip()) and tr_path and Path(tr_path).is_file():
-        # Codex Stop 時若尚未寫入 task_complete，從 iter_content 回退取最後一則 assistant 訊息
-        try:
-            entries = transcript_parser.read_jsonl(tr_path)
-            for item in transcript_parser.iter_content(entries, exclude_injected=True):
-                if item.get("role") == "assistant" and (item.get("text") or "").strip():
-                    text = item["text"]
-        except OSError:
-            pass
+    entries = _load_entries(tr_path) if tr_path else []
+    provider = _detect_provider(raw_data if isinstance(raw_data, dict) else {}, is_agy, entries)
+    explicit_reply = reply_text if (isinstance(reply_text, str) and reply_text.strip()) else None
+    if explicit_reply is None and isinstance(raw_data, dict):
+        lam = raw_data.get("last_assistant_message")
+        if isinstance(lam, str) and lam.strip():
+            explicit_reply = lam
+    if explicit_reply is not None:
+        text = explicit_reply
+    elif entries:
+        text = _last_assistant_from_entries(entries)
+    else:
+        text = ""
     if not text or not text.strip():
         return {
             "mode": cfg["mode"],
-            "provider": "antigravity" if is_agy else "unknown",
+            "provider": provider,
             "should_block": False,
             "reason": "",
             "should_log": False,
@@ -596,10 +778,11 @@ def evaluate_stop(
             "metrics": {},
             "session_id": sid,
             "is_agy": is_agy,
+            "user_turns": _user_turn_count_from_entries(entries) if entries else None,
         }
 
-    provider = _detect_provider(raw_data if isinstance(raw_data, dict) else {}, is_agy, tr_path)
-    user_text = _last_user_message(raw_data if isinstance(raw_data, dict) else {}, norm, is_agy)
+    user_text = _last_user_message(raw_data if isinstance(raw_data, dict) else {}, entries)
+    user_turns = _user_turn_count_from_entries(entries) if entries else None
     metrics = analyze_reply(
         text,
         user_text=user_text,
@@ -624,6 +807,7 @@ def evaluate_stop(
             "metrics": metrics,
             "session_id": sid,
             "is_agy": is_agy,
+            "user_turns": user_turns,
         }
 
     if exempt:
@@ -637,6 +821,7 @@ def evaluate_stop(
             "metrics": metrics,
             "session_id": sid,
             "is_agy": is_agy,
+            "user_turns": user_turns,
         }
 
     should_block = cfg["mode"] == "enforce"
@@ -651,6 +836,7 @@ def evaluate_stop(
         "metrics": metrics,
         "session_id": sid,
         "is_agy": is_agy,
+        "user_turns": user_turns,
     }
 
 
@@ -658,66 +844,77 @@ def _guard_file(sid: str, env: dict[str, str] | os._Environ[str] | None) -> Path
     return _state_dir(env) / "harness" / f"output-budget-guard-{_session_hash(sid)}.json"
 
 
+def _guard_lock_file(sid: str, env: dict[str, str] | os._Environ[str] | None) -> Path:
+    return _state_dir(env) / "harness" / f"output-budget-guard-{_session_hash(sid)}.lock"
+
+
 def _user_turn_count(tr_path: str) -> int | None:
     if not tr_path or not Path(tr_path).is_file():
         return None
-    try:
-        entries = transcript_parser.read_jsonl(tr_path)
-    except OSError:
-        return None
-    return sum(
-        1
-        for item in transcript_parser.iter_content(entries, exclude_injected=True)
-        if item.get("role") == "user" and _HOOK_STOP_PREFIX not in (item.get("text") or "")
-    )
+    return _user_turn_count_from_entries(_load_entries(tr_path))
 
 
-def _clear_guard(sid: str, env: dict[str, str] | os._Environ[str] | None) -> None:
+def clear_guard(sid: str, env: dict[str, str] | os._Environ[str] | None = None) -> None:
+    """清除指定 session 的輸出預算單次防重狀態（收到顯式 stop_hook_active／continuationActive 旗標時呼叫）。"""
     if not sid:
         return
     try:
-        _guard_file(sid, env).unlink(missing_ok=True)
-    except OSError:
+        lf = _guard_lock_file(sid, env)
+        with file_lock.reentrant_file_lock(lf, timeout=5.0):
+            _guard_file(sid, env).unlink(missing_ok=True)
+    except (OSError, TimeoutError):
         return
 
 
-def _consume_once_guard(sid: str, tr_path: str, env: dict[str, str] | os._Environ[str] | None) -> bool:
-    """獨立模式（如 Codex）的單次防重：回傳 True 表示本次允許攔截，False 表示同回合已攔過一次。"""
+_clear_guard = clear_guard
+
+
+def consume_once_guard(
+    sid: str,
+    tr_path: str = "",
+    env: dict[str, str] | os._Environ[str] | None = None,
+    *,
+    turns: int | None = None,
+) -> bool:
+    """跨行程／跨執行緒互斥的同回合單次防重：回傳 True 表示本次允許攔截，False 表示本回合已攔過。
+
+    - 有 transcript 時以精準 user turn 數（不含 Claude tool_result、含 Antigravity USER_INPUT）區分回合；
+      同一回合無論重試 2 次、3 次或更多次皆維持 blocked=True 並放行，不刪除防重檔。
+      使用者發送新訊息使 user_turns 遞增後即自動進入新回合並允許再次攔截一次。
+    - 無 transcript 時以 GUARD_TTL_SECONDS 視窗區分同回合，並於視窗內保留 blocked=True。
+    - 無 session_id 時保守回傳 False（不攔截），杜絕死循環。
+    """
     if not sid:
-        return False  # 無 session_id 無法追蹤狀態時保守放行，杜絕死循環
-    gf = _guard_file(sid, env)
-    now_ts = time.time()
-    turns = _user_turn_count(tr_path)
-    try:
-        if gf.is_file():
-            doc = json.loads(gf.read_text(encoding="utf-8-sig"))
-            if isinstance(doc, dict) and doc.get("blocked"):
-                prev_ts = float(doc.get("ts") or 0.0)
-                prev_turns = doc.get("user_turns")
-                same_turn = (
-                    (turns == prev_turns)
-                    if isinstance(turns, int) and isinstance(prev_turns, int)
-                    else (now_ts - prev_ts) < GUARD_TTL_SECONDS
-                )
-                if same_turn and (now_ts - prev_ts) < GUARD_TTL_SECONDS:
-                    gf.unlink(missing_ok=True)
-                    return False
-        gf.parent.mkdir(parents=True, exist_ok=True)
-        payload: dict[str, Any] = {"blocked": True, "ts": now_ts}
-        if isinstance(turns, int):
-            payload["user_turns"] = turns
-        fd, tmp_name = tempfile.mkstemp(prefix=".ob-guard-", dir=str(gf.parent))
-        tmp = Path(tmp_name)
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                f.write(json.dumps(payload))
-            os.replace(tmp, gf)
-        except OSError:
-            tmp.unlink(missing_ok=True)
-            raise
-    except (OSError, ValueError):
         return False
-    return True
+    cur_turns = turns if turns is not None else _user_turn_count(tr_path)
+    now_ts = time.time()
+    gf = _guard_file(sid, env)
+    lf = _guard_lock_file(sid, env)
+    try:
+        with file_lock.reentrant_file_lock(lf, timeout=5.0):
+            if gf.is_file():
+                try:
+                    doc = json.loads(gf.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    doc = None
+                if isinstance(doc, dict) and doc.get("blocked"):
+                    prev_ts = float(doc.get("ts") or 0.0)
+                    prev_turns = doc.get("user_turns")
+                    if isinstance(cur_turns, int) and isinstance(prev_turns, int):
+                        if cur_turns == prev_turns:
+                            return False
+                    elif (now_ts - prev_ts) < GUARD_TTL_SECONDS:
+                        return False
+            payload: dict[str, Any] = {"blocked": True, "ts": now_ts}
+            if isinstance(cur_turns, int):
+                payload["user_turns"] = cur_turns
+            file_lock.atomic_write_text(gf, json.dumps(payload), encoding="utf-8")
+            return True
+    except (OSError, ValueError, TimeoutError):
+        return False
+
+
+_consume_once_guard = consume_once_guard
 
 
 def handle(
@@ -756,7 +953,6 @@ def handle(
         return {} if is_agy else None
 
     if not res["should_block"]:
-        _clear_guard(sid, env)
         if res["should_log"]:
             write_metric(
                 provider=res["provider"],
@@ -768,7 +964,7 @@ def handle(
             )
         return {} if is_agy else None
 
-    can_block = explicit_flag or _consume_once_guard(sid, tr_path, env)
+    can_block = explicit_flag or consume_once_guard(sid, tr_path, env, turns=res.get("user_turns"))
     if can_block:
         write_metric(
             provider=res["provider"],
@@ -828,6 +1024,8 @@ def main() -> int:
 
 
 def selftest() -> int:
+    import tempfile
+
     fails: list[str] = []
 
     def ok(label: str, cond: bool) -> None:

@@ -4322,15 +4322,17 @@ def handle(data: dict, runner=None, env=None):
             except Exception as exc:  # noqa: BLE001
                 record_hook_error("harness_hooks:stop_antirot", exc, env)
 
-        # 輸出預算確定性守衛（Phase B）：預設 log 僅落盤純指標（禁寫原文）；enforce 經單次防重最多擋一次
+        # 輸出預算確定性守衛（Phase B）：預設 log 僅落盤純指標（禁寫原文）；enforce 經 output_budget 統一單次防重最多擋一次
         if reply_for_sec or tr_path:
             try:
                 scripts_dir_str = str(Path(__file__).resolve().parent)
                 if scripts_dir_str not in sys.path:
                     sys.path.insert(0, scripts_dir_str)
                 import output_budget
+                if explicit_flag and sid:
+                    output_budget.clear_guard(sid, env)
                 ob_res = output_budget.evaluate_stop(
-                    raw_data, reply_text=reply_for_sec if reply_for_sec else None, env=env
+                    raw_data, reply_text=reply_for_sec if (isinstance(raw_data.get("last_assistant_message"), str) and raw_data["last_assistant_message"].strip()) else None, env=env
                 )
                 if ob_res["mode"] != "off":
                     if ob_res["should_block"]:
@@ -4341,13 +4343,10 @@ def handle(data: dict, runner=None, env=None):
                                     session_id=sid, metrics=ob_res["metrics"], env=env,
                                 )
                         else:
-                            already_ob, ob_gen = (
-                                _begin_stop_gate(sid, "output-budget", tr_path, env) if use_once_guard else (False, 0)
+                            can_block = explicit_flag or output_budget.consume_once_guard(
+                                sid, tr_path, env, turns=ob_res.get("user_turns")
                             )
-                            if (not already_ob) and (
-                                (not use_once_guard)
-                                or _claim_stop_gate(sid, "output-budget", tr_path, env, expected_gen=ob_gen)
-                            ):
+                            if can_block:
                                 if ob_res["should_log"]:
                                     output_budget.write_metric(
                                         provider=ob_res["provider"], mode=ob_res["mode"], action="blocked",
@@ -4360,13 +4359,11 @@ def handle(data: dict, runner=None, env=None):
                                     provider=ob_res["provider"], mode=ob_res["mode"], action="skipped_active",
                                     session_id=sid, metrics=ob_res["metrics"], env=env,
                                 )
-                    else:
-                        _clear_stop_gate(sid, "output-budget", env)
-                        if ob_res["should_log"]:
-                            output_budget.write_metric(
-                                provider=ob_res["provider"], mode=ob_res["mode"], action=ob_res["default_action"],
-                                session_id=sid, metrics=ob_res["metrics"], env=env,
-                            )
+                    elif ob_res["should_log"]:
+                        output_budget.write_metric(
+                            provider=ob_res["provider"], mode=ob_res["mode"], action=ob_res["default_action"],
+                            session_id=sid, metrics=ob_res["metrics"], env=env,
+                        )
             except Exception as exc:  # noqa: BLE001
                 record_hook_error("harness_hooks:stop_output_budget", exc, env)
         return {} if agy else None
