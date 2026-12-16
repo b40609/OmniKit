@@ -65,7 +65,7 @@ import t3_privacy
 OK, WARN, FAIL, UNKNOWN = "ok", "warn", "fail", "unknown"
 MARK = {OK: "✓", WARN: "！", FAIL: "✗", UNKNOWN: "？"}
 CODEX_SCRIPTS = (claude_allow.NUDGE, claude_allow.CLAIM, claude_allow.T3W, claude_allow.DONE, claude_allow.ANTIROT,
-                 claude_allow.MEM, claude_allow.MEMC, claude_allow.HARNESS)
+                 claude_allow.MEM, claude_allow.MEMC, claude_allow.HARNESS, claude_allow.OUTPUT_BUDGET)
 QUOTED_EXE_RE = re.compile(r'^(?:call\s+)?"([^"]+)"')
 
 

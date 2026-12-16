@@ -45,6 +45,7 @@ from claude_allow import (
     MEM,
     MEMC,
     NUDGE,
+    OUTPUT_BUDGET,
     RECORD,
     ROOT,
     T3W,
@@ -55,10 +56,10 @@ from claude_allow import (
 )
 from fsretry import flaky, retry  # 防毒短暫鎖住檔案時等一下再試（FR-34）
 
-SCRIPTS = (NUDGE, CLAIM, T3W, DONE, ANTIROT, MEM, MEMC, HARNESS)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
+SCRIPTS = (NUDGE, CLAIM, T3W, DONE, ANTIROT, MEM, MEMC, HARNESS, OUTPUT_BUDGET)  # OmniKit 在 Codex 註冊的 hook，照這個順序寫（新的加在後面，舊設定不用重排）
 EVENTS = {NUDGE: "Stop", CLAIM: "Stop", T3W: "SessionStart", DONE: "Stop", ANTIROT: "PreCompact", MEM: "Stop", MEMC: "PreCompact",
-          HARNESS: "PreToolUse"}
-TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15, ANTIROT: 10, MEM: 10, MEMC: 10, HARNESS: 10}
+          HARNESS: "PreToolUse", OUTPUT_BUDGET: "Stop"}
+TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15, ANTIROT: 10, MEM: 10, MEMC: 10, HARNESS: 10, OUTPUT_BUDGET: 10}
 # Codex 的 matcher 是對 tool_name 的 regex：Bash 涵蓋 shell 與 unified exec（exec_command），apply_patch 是改檔／刪檔
 MATCHERS = {HARNESS: "^(?:Bash|apply_patch)$"}
 MARKS = {script: f"# OmniKit：{HOOK_NAMES[script]}（install.ps1 加入、uninstall.ps1 移除）" for script in SCRIPTS}
