@@ -2,6 +2,7 @@
 import json
 import subprocess
 import sys
+import tempfile
 from argparse import Namespace
 from pathlib import Path
 
@@ -56,21 +57,74 @@ def test_mixed_scope_cannot_restart_rounds():
         dispatch.enforce_review_circuit_breaker({}, rows, task="verify", project="Example")
 
 
+@pytest.mark.parametrize("new_ref", [None, "fix/new"])
+def test_work_links_branch_history_to_pr(new_ref):
+    rows = [review("a", branch="fix/x"), review("a", pr=53, branch=new_ref),
+            review("pr53-r3", pr=53, branch=new_ref)]
+    for work, scope in [("pr53-r4", {}), ("renamed", {"branch": "fix/x"}), ("a", {})]:
+        assert dispatch.count_work_reviews({}, rows, work_id=work, project="example", **scope) == 3
+    with pytest.raises(SystemExit, match="防繞過"):
+        dispatch.enforce_review_circuit_breaker({}, rows, task="verify", project="Example")
+
+
+def test_reused_branch_never_sums_distinct_prs():
+    rows = [review("a", branch="fix/x", pr=53)] * 2 + [review("b", branch="fix/x", pr=54)]
+    assert dispatch.count_work_reviews({}, rows, work_id="new", project="example", branch="fix/x") < 3
+    assert dispatch.count_work_reviews({}, rows, work_id="new", project="example", branch="fix/x", pr=55) == 0
+
+
+@pytest.mark.parametrize(("key", "value"), [("project", "Other"), ("work", "decoy"),
+                                           ("role", "author"), ("origin", "eval")])
+def test_review_cannot_be_reclassified_even_without_pr(key, value):
+    pending = dict(review("a"), target="review")
+    with pytest.raises(SystemExit, match="不可改寫"):
+        dispatch.apply_pending(Namespace(**{key: value}), pending)
+
+
+def test_equivalent_scope_is_accepted():
+    pending = dict(review("a"), target="review", pr=53, branch="fix/x")
+    args = Namespace(pr="#53", branch="refs/heads/fix/x", project="example")
+    dispatch.apply_pending(args, pending)
+    assert args.review_scope == {"pr": 53, "branch": "fix/x"}
+
+
+def test_legacy_pending_allows_filling_work_project_but_locks_scope_and_unscoped():
+    legacy = {"task": "code-small", "role": "reviewer"}
+    args = Namespace(work="demo-1", project="Demo", role=None, origin="field")
+    dispatch.apply_pending(args, legacy)
+    assert (args.work, args.project, args.role) == ("demo-1", "Demo", "reviewer")
+    for key, value in (("role", "author"), ("origin", "eval"), ("pr", "99"), ("branch", "fix/x")):
+        with pytest.raises(SystemExit, match="不可改寫"):
+            dispatch.apply_pending(Namespace(**{key: value}), legacy)
+    unscoped = {"task": "verify", "role": "reviewer", "project": "Example",
+                "work_id": dispatch.UNSCOPED_REVIEW_WORK_ID}
+    with pytest.raises(SystemExit, match="不可改寫"):
+        dispatch.apply_pending(Namespace(work="decoy"), unscoped)
+
+
 def test_auto_branch_and_inflight_scope(tmp_path, monkeypatch):
-    env = homes.isolated_environ(tmp_path / "home")
-    for key in homes.CONFIG_ENV_VARS:
-        monkeypatch.delenv(key, raising=False)
-    for key in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
-        monkeypatch.setenv(key, env[key])
-    repo = tmp_path / "Example"
-    subprocess.run(["git", "init", "-q", "-b", "main", str(repo)], check=True, env=env)
-    monkeypatch.chdir(repo)
-    args = Namespace(work="another", pr=None, branch=None)
-    assert dispatch._review_scope(args, "Example") == {}
-    subprocess.run(["git", "symbolic-ref", "HEAD", "refs/heads/fix/x"], check=True, env=env)
-    assert dispatch._review_scope(args, "other") == {}
-    scope = dispatch._review_scope(args, "example")
-    assert scope == {"branch": "fix/x"}
+    with tempfile.TemporaryDirectory(prefix="rs") as short_dir:
+        root = Path(short_dir)
+        env = homes.isolated_environ(root / "h")
+        for key in homes.CONFIG_ENV_VARS:
+            monkeypatch.delenv(key, raising=False)
+        for key in ("HOME", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+            monkeypatch.setenv(key, env[key])
+        repo = root / "Example"
+        repo.mkdir()
+        subprocess.run(["git", "-c", "core.longpaths=true", "init", "-q", "--template=", "-b", "main"],
+                       cwd=repo, check=True, env=env)
+        subprocess.run(["git", "-c", "core.longpaths=true", "config", "core.longpaths", "true"],
+                       cwd=repo, check=True, env=env)
+        with monkeypatch.context() as mp:
+            mp.chdir(repo)
+            args = Namespace(work="another", pr=None, branch=None)
+            assert dispatch._review_scope(args, "Example") == {}
+            subprocess.run(["git", "-c", "core.longpaths=true", "symbolic-ref", "HEAD", "refs/heads/fix/x"],
+                           check=True, env=env)
+            assert dispatch._review_scope(args, "other") == {}
+            scope = dispatch._review_scope(args, "example")
+            assert scope == {"branch": "fix/x"}
     monkeypatch.setattr(dispatch, "_INFLIGHT_REVIEWS", {("example", "original", 53, "fix/x"): 1})
     with pytest.raises(SystemExit, match="分支 fix/x"):
         dispatch.enforce_review_circuit_breaker({}, [review("old", branch="fix/x")] * 2,

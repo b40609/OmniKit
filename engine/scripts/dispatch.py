@@ -4084,33 +4084,65 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None, w
         if _norm_project_key(inf_proj) == target_proj and n_inf > 0:
             norm_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(inf_wid) else inf_wid
             add(norm_wid, {"pr": inf_pr, "branch": inf_branch}, n_inf)
-    # 開 PR 前的純分支輪次也要保留。兩邊都有編號時以編號為準，不混入同分支的另一張 PR。
-    # 有些輪次只有 PR，有些只有分支。用同時記了兩者的紀錄銜接，避免省略其中一欄就少算。
-    pr_refs: dict[int, set[str]] = {}
-    branch_counts: dict[str, int] = {}
-    pr_counts: dict[int, int] = {}
-    for _, number, ref, n in reviews:
+    # 先用分支與具名工作包串起開 PR 前的紀錄。已知 PR 是邊界，不能經重用分支把多張 PR 相加。
+    def aliases(wid, ref):
+        if wid != UNSCOPED_REVIEW_WORK_ID:
+            yield ("work", wid)
+        if ref:
+            yield ("branch", ref)
+
+    before = {}
+    numbered = {}
+    for idx, (wid, number, ref, _) in enumerate(reviews):
         if number:
-            pr_counts[number] = pr_counts.get(number, 0) + n
-            if ref:
-                pr_refs.setdefault(number, set()).add(ref)
-        elif ref:
-            branch_counts[ref] = branch_counts.get(ref, 0) + n
-    numbers = {target_pr} if target_pr else {p for p, refs in pr_refs.items() if target_branch in refs}
-    refs = {ref for p in numbers for ref in pr_refs.get(p, ())}
-    if target_branch:
-        refs.add(target_branch)
-    matched = sum(n for wid, number, ref, n in reviews
-                  if wid == target_work or number in numbers or (not number and ref in refs))
+            numbered.setdefault(number, set()).add(idx)
+        else:
+            for key in aliases(wid, ref):
+                before.setdefault(key, set()).add(idx)
+
+    def expand(indices, keys=()):
+        seen = set(indices)
+        todo = list(keys)
+        for idx in indices:
+            wid, _, ref, _ = reviews[idx]
+            todo.extend(aliases(wid, ref))
+        linked = set()
+        while todo:
+            key = todo.pop()
+            if key in linked:
+                continue
+            linked.add(key)
+            for idx in before.get(key, ()):
+                if idx not in seen:
+                    seen.add(idx)
+                    wid, _, ref, _ = reviews[idx]
+                    todo.extend(aliases(wid, ref))
+        return seen, linked
+
+    def total(indices):
+        return sum(reviews[i][3] for i in indices)
+
+    requested = set(aliases(target_work, target_branch))
+    initial, _ = expand((), requested)
+    matched = max(counts.get(target_work, 0), total(initial))
+    for number, indices in numbered.items():
+        group, linked = expand(indices)
+        if number == target_pr or (not target_pr and requested & linked):
+            # 無 PR 時取各可能 PR 的最大值，避免不同 PR 的 2+1 輪誤判為 3 輪。
+            matched = max(matched, total(group | initial))
+        if target_work == UNSCOPED_REVIEW_WORK_ID:
+            key = f"PR #{number}"
+            counts[key] = max(counts.get(key, 0), total(group))
+    if target_work == UNSCOPED_REVIEW_WORK_ID:
+        remaining = set(before)
+        while remaining:
+            key = remaining.pop()
+            group, linked = expand((), [key])
+            remaining.difference_update(linked)
+            label = key[1] if key[0] == "work" else f"分支 {key[1]}"
+            counts[label] = max(counts.get(label, 0), total(group))
     if matched:
         counts[target_work] = matched
-    if target_work == UNSCOPED_REVIEW_WORK_ID:
-        for number, n in pr_counts.items():
-            key = f"PR #{number}"
-            counts[key] = max(counts.get(key, 0), n + sum(branch_counts.get(ref, 0) for ref in pr_refs.get(number, ())))
-        for ref, n in branch_counts.items():
-            key = f"分支 {ref}"
-            counts[key] = max(counts.get(key, 0), n)
     return counts
 
 
@@ -5036,12 +5068,24 @@ def apply_pending(args, pending, pol=None, now=None, *, mine=None):
     if getattr(args, "project", None) is None and isinstance(pending.get("project"), str) and pending["project"]:
         args.project = pending["project"]
     args.review_scope = {k: pending[k] for k in ("pr", "branch") if pending.get(k)}
-    if args.review_scope:
-        for key in ("pr", "branch", "work", "project"):
+    if (args.review_scope or pending.get("role") in ("reviewer", "judge")
+            or pending.get("target") == "review" or pending.get("task") == "verify"):
+        bound = {"work": pending.get("work_id"), "project": pending.get("project"),
+                 "role": pending.get("role") or "reviewer", "origin": pending.get("origin") or "field",
+                 "pr": pending.get("pr"), "branch": pending.get("branch")}
+        normalize = {"pr": lambda v: _review_pr(None, v), "branch": _review_branch,
+                     "project": _norm_project_key, "work": str.strip}
+        for key, original in bound.items():
             value = getattr(args, key, None)
-            original = pending.get("work_id" if key == "work" else key)
-            if value is not None and str(value) != str(original):
+            norm = normalize.get(key, str)
+            # 舊版 pending 可能未寫 work_id／project，允許結案補填；pr／branch 與已綁定欄位一律不可改寫或憑空塞入。
+            if value is not None and (
+                (original is not None and norm(value) != norm(original))
+                or (original is None and key in ("pr", "branch"))
+            ):
                 raise SystemExit(f"--from-brief 不可改寫審查綁定 --{key}")
+            if original is not None:
+                setattr(args, key, original)
     # 降檔閘：類別與思考程度都跟 brief 分到的一樣才沿用標記；改了就不算這一臂（免得錯記污染對照）
     if (getattr(args, "effort_trial", None) is None and isinstance(pending.get("effort_trial"), str)
             and getattr(args, "cls", None) == pending_cls and getattr(args, "thinking", None) == pending.get("thinking")):
