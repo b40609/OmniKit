@@ -366,8 +366,8 @@ def cached_model_ids(iid, *, home=None, environ=None):
     import homes
 
     home_p = Path(home) if home is not None else Path.home()
-    env = os.environ if environ is None else environ
-    t3_base = homes.t3_base_dir(home_p, env)
+    # 維持 environ=None 透傳，保留 homes.t3_base_dir 對非真實家目錄的沙盒防穿透保護。
+    t3_base = homes.t3_base_dir(home_p, environ)
     vis_norm: set[str] = set()
     if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
         cache_file = t3_base / "caches" / f"{iid}.json"
@@ -1376,7 +1376,7 @@ def _driver_for_native_model(pol, model):
     return None
 
 
-def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
+def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None, *, home=None):
     """回傳 (名冊, 判斷函式, 模型過濾函式)。判斷函式 (實例, 模型) → (能不能自動派, 原因)。"""
     import account_pool
     t3_map = t3_instances() if t3 is None else t3
@@ -1457,9 +1457,9 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
             status = account_pool._agy_bucket_status(observed, bucket, account_pool.utc_now(None))
             if status and status["exhausted"]:
                 return False, f"{bucket} 額度已用盡，{status['text']}"
-            if bucket == "gemini":
+            if bucket == "gemini" and (t3 is None or home is not None):
                 if iid not in catalogs:
-                    catalogs[iid] = cached_model_ids(iid)
+                    catalogs[iid] = cached_model_ids(iid, home=home)
                 if catalogs[iid] and norm(model) not in catalogs[iid]:
                     return False, "T3 模型清單未列出此模型"
         st, mwhy = model_status(model, avail.get(iid), mine, rates, role_models(pol, r["driver"]), driver=r["driver"])

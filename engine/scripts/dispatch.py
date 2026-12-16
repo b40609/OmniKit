@@ -4229,6 +4229,17 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     sob = pol.get("second_opinion_burn") or {}
     cands = account_pool.burn_candidates(rows, mine, c_quotas + x_quotas, pdoc, within_hours=sob.get("within_hours"),
                                          min_remaining_pct=sob.get("min_weekly_remaining_pct", 20), forced=list(forced_burn or []))
+    if cands.get("antigravity") and limits.get("medium"):
+        # 排除受雙視窗或待結預留阻斷的快到期實例，避免假觸發去燒未到期帳號或誤殺他家改判。
+        kept = [
+            c for c in cands["antigravity"]
+            if c.get("bucket") not in ("gemini", "argon", "carbon")
+            or not limits["medium"].get(c["instance"], {}).get("blocked")
+        ]
+        if kept:
+            cands["antigravity"] = kept
+        else:
+            cands.pop("antigravity", None)
     def extra_judge(iid, model):
         if model.startswith("gemini-"):
             reason = limits.get("medium", {}).get(iid, {}).get("blocked")

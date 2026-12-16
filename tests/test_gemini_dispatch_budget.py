@@ -107,3 +107,56 @@ def test_reserve_blocks_routine_not_important_and_no_cross_bucket_charge(isolate
               {"model": "gemini-4-neon", "instance": "ag_other", "level": "verify"}]
     item = dispatch._gemini_limits(pol, v["agy_selection"]["gemini"], others)["verify"]["ag_main"]
     assert item["pending"] == 0 and not item["blocked"]
+
+
+def test_stale_cache_without_reset_is_unknown_not_blocked():
+    now = datetime(2026, 12, 17, tzinfo=UTC)
+    aq = {"source": "t3_cache", "fetched_at": pool.iso_utc(now - timedelta(hours=30)),
+          "buckets": {"gemini": {"weekly_remaining_pct": 2.0}}}
+    ev = pool._agy_bucket_dispatch_eval({"id": "ag_main", "driver": "antigravity", "auto": (True, "ok")},
+                                        {"accounts": {}}, aq, "gemini", now)
+    assert ev["quota_state"] == "unknown" and ev["dispatch_allowed"] is True and not ev["blocked"]
+    aq_known = {"source": "t3_cache", "fetched_at": pool.iso_utc(now - timedelta(hours=30)),
+                "buckets": {"gemini": {"weekly_remaining_pct": 2.0,
+                                       "weekly_resets_at": pool.iso_utc(now + timedelta(days=2))}}}
+    ev_known = pool._agy_bucket_dispatch_eval({"id": "ag_main", "driver": "antigravity", "auto": (True, "ok")},
+                                              {"accounts": {}}, aq_known, "gemini", now)
+    assert ev_known["blocked"] is True and ev_known["dispatch_allowed"] is False
+
+
+def test_failover_matches_brief_reserve_whitelist_and_manual_account(isolated):
+    import accounts
+
+    state, pol, mine, add = isolated
+    home = state.parent
+    add("ag_12", 12, five=80, classes=["gemini-carbon"])
+    add("ag_wrong", 99, five=99, classes=["gemini-carbon"], models=["gemini-4-hydrogen"])
+    add("ag_manual", 12, five=80, classes=[])
+    rows = accounts.registry(accounts.t3_instances(home / ".t3/userdata"), mine, accounts.load_terms(ROOT / "data"), pol=pol)
+    fp = pool.failover_plan(pol, mine, rows, {"accounts": {}}, [], purpose="cross_review_claude", home=home)
+    by_id = {s["instance"]: s for s in fp["steps"] if s.get("stage") == "antigravity_gemini"}
+    assert by_id["ag_12"]["status"] == "available" and by_id["ag_wrong"]["status"] == "skipped"
+    manual_step = next(s for s in fp["steps"] if s.get("stage") == "prompt_manual_switch")
+    assert next(m for m in manual_step["manual_accounts"] if m["instance"] == "ag_manual")["blocked"] is False
+
+
+def test_cached_model_ids_ignores_host_t3code_home_for_sandbox(tmp_path, monkeypatch):
+    import accounts
+
+    host_t3 = tmp_path / "host_t3"
+    (host_t3 / "caches").mkdir(parents=True)
+    (host_t3 / "caches/ag_main.json").write_text(json.dumps({"models": [{"id": "gemini-host-leaked"}]}), encoding="utf-8")
+    sandbox = tmp_path / "sandbox"
+    (sandbox / ".t3/caches").mkdir(parents=True)
+    monkeypatch.setenv("T3CODE_HOME", str(host_t3))
+    assert accounts.cached_model_ids("ag_main", home=sandbox) == set()
+
+
+def test_stopped_expiring_gemini_does_not_trigger_burn_on_healthy_account(isolated):
+    state, pol, mine, add = isolated
+    add("ag_low", 21, hours=10, five=3)
+    add("ag_healthy", 90, hours=144, five=90)
+    mine["instances"]["cl_a"] = {"driver": "claudeAgent", "owner": "self", "tos_ack": "ok",
+                                 "classes": ["claude-opus", "claude-sonnet"]}
+    lv = dispatch.live_view(pol, mine, ROOT / "data", state, "claude")
+    assert lv["burn"]["triggered"] is False

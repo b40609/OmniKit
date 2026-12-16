@@ -1725,12 +1725,17 @@ def _agy_registered_buckets(pol, mine, iid, rates):
     return buckets
 
 
-def _agy_dispatch_models(pol, mine, iid, state_doc, now_dt, rates):
+def _agy_dispatch_models(pol, mine, iid, state_doc, now_dt, rates, *, home=None):
+    import accounts
+
     reg = _agy_registered_buckets(pol, mine, iid, rates)
-    return {
-        bk: [m for m in ms if not is_blocked(state_doc, iid, driver="antigravity", model=m, now=now_dt)[0]]
-        for bk, ms in reg.items()
-    }
+    catalog = accounts.cached_model_ids(iid, home=home) if reg.get("gemini") else set()
+    out = {}
+    for bk, ms in reg.items():
+        if bk == "gemini" and catalog:
+            ms = [m for m in ms if accounts.norm(m) in catalog]
+        out[bk] = [m for m in ms if not is_blocked(state_doc, iid, driver="antigravity", model=m, now=now_dt)[0]]
+    return out
 
 
 GEMINI_IMPORTANT = frozenset({"high", "higher", "verify", "architecture"})
@@ -1748,9 +1753,12 @@ def gemini_budget(status, level, pending=()):
     remaining = []
     parts = []
     reason = ""
+    stale = bool(st.get("stale"))
     for i, (key, label) in enumerate((("weekly", "週"), ("five_hour", "5h"))):
         raw = st.get(f"{key}_remaining_pct")
-        if raw is None or st.get(f"{key}_reset_passed"):
+        reset_known = parse_ts(st.get(f"{key}_resets_at")) is not None
+        # 過期快照缺 resets_at 時無法判斷是否已重置，維持未知以免永久鎖死（與 _agy_bucket_status 一致）。
+        if raw is None or st.get(f"{key}_reset_passed") or (stale and not reset_known):
             parts.append(f"{label}未知")
             continue
         left = raw - sum(cost[i] for cost in costs)
@@ -1768,7 +1776,7 @@ def gemini_budget(status, level, pending=()):
     return {"blocked": reason, "band": band, "pending": len(costs), "text": text}
 
 
-def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=None, candidates=None):
+def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=None, candidates=None, level="verify"):
     """顯示視圖（quota_view_data）與接手計畫（failover_plan）共用的 Antigravity 模型桶派工資格判定。
     正交回傳：quota_state（僅額度面）與 dispatch_allowed（自動派工資格，含帳號／桶阻斷與額度見底）。"""
     iid = row["id"]
@@ -1778,11 +1786,13 @@ def _agy_bucket_dispatch_eval(row, state_doc, aq, bucket_key, now_dt, *, model=N
         q_state = "known_exhausted"
     else:
         q_state = (bstat or {}).get("quota_state") or "unknown"
-    if bucket_key == "gemini" and not blk and q_state != "known_exhausted":
-        reserve = gemini_budget(bstat, "medium")["blocked"]
-        if reserve:
-            blk, why, code = True, reserve + "（" + bstat["text"] + "）", "quota_reserve"
     auto_ok = bool(row.get("auto", (False,))[0])
+    # 僅自動帳號套用保留門檻；預設以 verify 評估整個桶是否仍可承接重要任務，避免 5–15% 保留區誤判整桶停派或剔除手動帳號。
+    if bucket_key == "gemini" and auto_ok and not blk and q_state != "known_exhausted":
+        reserve = gemini_budget(bstat, level)["blocked"]
+        if reserve:
+            suffix = f"（{bstat['text']}）" if bstat and bstat.get("text") else ""
+            blk, why, code = True, reserve + suffix, "quota_reserve"
     dispatch_allowed = auto_ok and (candidates is None or bool(candidates)) and (not blk) and (not bool(bstat and bstat.get("exhausted")))
     return {
         "blocked": blk,
@@ -1890,7 +1900,7 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
         iid = r["id"]
         aq = effective_agy_quota((state_doc or {}).get("accounts", {}).get(iid), iid, home)
         # 1. Gemini Models 桶（Neon、Hydrogen、Carbon、Orchestrator）
-        models = _agy_dispatch_models(pol, mine, iid, state_doc, now_dt, rates)
+        models = _agy_dispatch_models(pol, mine, iid, state_doc, now_dt, rates, home=home)
         g_models, opus_models = models["gemini"], models["3p"]
         ev_g = _agy_bucket_dispatch_eval(r, state_doc, aq, "gemini", now_dt, candidates=g_models)
         bstat = ev_g["bucket_status"]
@@ -2149,7 +2159,7 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None):
         buckets = {}
         ev_by_bucket = {}
         reg_models = _agy_registered_buckets(pol, mine, iid, rates)
-        models = _agy_dispatch_models(pol, mine, iid, doc, now_dt, rates)
+        models = _agy_dispatch_models(pol, mine, iid, doc, now_dt, rates, home=home)
         for bk in ("gemini", "argon", "3p"):
             ev = _agy_bucket_dispatch_eval(r, doc, aq, bk, now_dt, model=("claude-opus-5-5" if bk == "3p" else None),
                                            candidates=models[bk])
