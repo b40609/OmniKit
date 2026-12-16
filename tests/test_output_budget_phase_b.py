@@ -475,3 +475,43 @@ def test_r2_legacy_codex_user_message_explicit_flag_off_noop_and_yaml_apostrophe
     assert output_budget._parse_kit_output_budget(s).get("mode") == "off"
     s2 = "profiles:\n  default:\n    output_budget: {a: 'quoted, {mode: enforce}', mode: off} # don't break\n"
     assert output_budget._parse_kit_output_budget(s2).get("mode") == "off"
+
+
+def test_r3_transient_transcript_read_error_and_yaml_space_apostrophe(tmp_path: Path, monkeypatch) -> None:
+    """R3 末輪回歸：transcript 暫時讀取失敗（PermissionError）不得重置回合為 0；YAML 空白後撇號（class of '24）不亂引號狀態。"""
+    home, state, env = _iso(tmp_path, "r3", OMNIKIT_OUTPUT_BUDGET="enforce", OMNIKIT_HARNESS="on")
+    p = home / "tr.jsonl"
+    _write_jsonl(p, [{"type": "user", "message": {"content": "check"}}])
+    long_msg = "x\n" * 20
+
+    for fn in (output_budget.handle, harness_hooks.handle):
+        d = {
+            "hook_event_name": "Stop",
+            "session_id": f"r3-{fn.__module__}",
+            "transcript_path": str(p),
+            "stop_hook_active": False,
+            "last_assistant_message": long_msg,
+        }
+        a = bool(fn(d, env=env))
+        monkeypatch.setattr(output_budget.transcript_parser, "read_jsonl", lambda *_a, **_k: (_ for _ in ()).throw(PermissionError("locked")))
+        b = bool(fn(d, env=env))
+        monkeypatch.undo()
+        c = bool(fn(d, env=env))
+        assert [a, b, c] == [True, False, False], fn.__module__
+
+    # 即使 transcript 被暫時截斷成 0 回合再恢復為 1 回合，也不重複攔截（1 -> 0 -> 1）
+    assert output_budget.consume_once_guard("r3-mono", env=env, turns=1) is True
+    assert output_budget.consume_once_guard("r3-mono", env=env, turns=0) is False
+    assert output_budget.consume_once_guard("r3-mono", env=env, turns=1) is False
+    assert output_budget.consume_once_guard("r3-mono", env=env, turns=2) is True
+
+    # YAML 空白後撇號（plain scalar `class of '24` 與 `class of '25`）
+    kit_file = state / "kit.yaml"
+    kit_file.parent.mkdir(parents=True, exist_ok=True)
+    kit_file.write_text(
+        "profiles:\n  default:\n    output_budget: {mode: off, a: class of '24, b: {c: class of '25, mode: enforce, d: 1}}\n",
+        encoding="utf-8",
+    )
+    env_yaml = {k: v for k, v in env.items() if k != "OMNIKIT_OUTPUT_BUDGET"}
+    assert output_budget.config_of(env_yaml)["mode"] == "off"
+    assert bool(output_budget.handle({"hook_event_name": "Stop", "session_id": "yaml", "stop_hook_active": False, "last_assistant_message": long_msg}, env=env_yaml)) is False

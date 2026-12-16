@@ -118,11 +118,9 @@ def _state_dir(env: dict[str, str] | os._Environ[str] | None = None) -> Path:
     return (Path(home) if home else Path.home()) / ".omnikit"
 
 
-_YAML_QUOTE_BOUNDARY = frozenset({" ", "\t", "{", "[", ",", ":"})
-
-
 def _strip_yaml_comment(line: str) -> str:
     quote: str | None = None
+    expect_scalar_start = True
     i, n = 0, len(line)
     while i < n:
         ch = line[i]
@@ -132,16 +130,25 @@ def _strip_yaml_comment(line: str) -> str:
                     i += 2
                     continue
                 quote = None
+                expect_scalar_start = False
         elif quote == '"':
             if ch == "\\" and i + 1 < n:
                 i += 2
                 continue
             if ch == '"':
                 quote = None
-        elif ch in ("'", '"') and (i == 0 or line[i - 1] in _YAML_QUOTE_BOUNDARY):
+                expect_scalar_start = False
+        elif expect_scalar_start and ch in ("'", '"'):
             quote = ch
+            expect_scalar_start = False
         elif ch == "#" and (i == 0 or line[i - 1].isspace()):
             return line[:i].rstrip()
+        elif ch in (" ", "\t"):
+            pass
+        elif ch in ("{", "[", ",", ":"):
+            expect_scalar_start = True
+        else:
+            expect_scalar_start = False
         i += 1
     return line.rstrip()
 
@@ -170,11 +177,12 @@ def _parse_int_bound(raw: Any, default: int, *, minimum: int = MIN_BOUND, maximu
 
 
 def _split_top_level_flow(inner: str) -> list[str]:
-    """依巢狀深度與引號切分 YAML flow mapping 頂層逗號分隔項，絕不把巢狀 `{...}`／`[...]` 鍵洩漏到外層。"""
+    """依巢狀深度與 YAML 1.2 引號規則切分 flow mapping 頂層逗號分隔項（僅在 token 首個非空白字元才啟用引號）。"""
     parts: list[str] = []
     buf: list[str] = []
     depth = 0
     quote: str | None = None
+    expect_scalar_start = True
     i, n = 0, len(inner)
     while i < n:
         ch = inner[i]
@@ -186,6 +194,7 @@ def _split_top_level_flow(inner: str) -> list[str]:
                     i += 2
                     continue
                 quote = None
+                expect_scalar_start = False
             i += 1
             continue
         if quote == '"':
@@ -196,21 +205,32 @@ def _split_top_level_flow(inner: str) -> list[str]:
                 continue
             if ch == '"':
                 quote = None
+                expect_scalar_start = False
             i += 1
             continue
-        if ch in ("'", '"') and (i == 0 or inner[i - 1] in _YAML_QUOTE_BOUNDARY):
+        if expect_scalar_start and ch in ("'", '"'):
             quote = ch
+            expect_scalar_start = False
             buf.append(ch)
         elif ch in ("{", "["):
             depth += 1
+            expect_scalar_start = True
             buf.append(ch)
         elif ch in ("}", "]"):
             depth = max(0, depth - 1)
+            expect_scalar_start = False
             buf.append(ch)
         elif ch == "," and depth == 0:
             parts.append("".join(buf))
             buf.clear()
+            expect_scalar_start = True
+        elif ch in (",", ":"):
+            expect_scalar_start = True
+            buf.append(ch)
+        elif ch in (" ", "\t"):
+            buf.append(ch)
         else:
+            expect_scalar_start = False
             buf.append(ch)
         i += 1
     if buf:
@@ -220,6 +240,7 @@ def _split_top_level_flow(inner: str) -> list[str]:
 
 def _split_top_level_kv(item: str) -> tuple[str, str] | None:
     quote: str | None = None
+    expect_scalar_start = True
     i, n = 0, len(item)
     while i < n:
         ch = item[i]
@@ -229,16 +250,23 @@ def _split_top_level_kv(item: str) -> tuple[str, str] | None:
                     i += 2
                     continue
                 quote = None
+                expect_scalar_start = False
         elif quote == '"':
             if ch == "\\" and i + 1 < n:
                 i += 2
                 continue
             if ch == '"':
                 quote = None
-        elif ch in ("'", '"') and (i == 0 or item[i - 1] in _YAML_QUOTE_BOUNDARY):
+                expect_scalar_start = False
+        elif expect_scalar_start and ch in ("'", '"'):
             quote = ch
+            expect_scalar_start = False
         elif ch == ":":
             return item[:i], item[i + 1:]
+        elif ch in (" ", "\t"):
+            pass
+        else:
+            expect_scalar_start = False
         i += 1
     return None
 
@@ -518,13 +546,18 @@ def _user_requested_detail(user_text: str) -> bool:
     return False
 
 
-def _load_entries(tr_path: str) -> list[dict[str, Any]]:
+def _load_entries_opt(tr_path: str) -> list[dict[str, Any]] | None:
+    """讀取 transcript JSONL；檔案不存在或讀取失敗（如 PermissionError）回傳 None（不與空檔 [] 混淆）。"""
     if not tr_path or not Path(tr_path).is_file():
-        return []
+        return None
     try:
         return transcript_parser.read_jsonl(tr_path)
     except OSError:
-        return []
+        return None
+
+
+def _load_entries(tr_path: str) -> list[dict[str, Any]]:
+    return _load_entries_opt(tr_path) or []
 
 
 def _is_valid_user_text(txt: str) -> bool:
@@ -821,10 +854,11 @@ def evaluate_stop(
         or (raw_data.get("transcriptPath") if isinstance(raw_data, dict) else "")
         or ""
     )
-    entries = _load_entries(tr_path) if tr_path else []
+    entries_opt = _load_entries_opt(tr_path) if tr_path else None
+    entries = entries_opt or []
     provider = _detect_provider(raw_data if isinstance(raw_data, dict) else {}, is_agy, entries)
     entry_last_u, entry_last_a, entry_turns = _summarize_entries(entries) if entries else ("", "", 0)
-    user_turns: int | None = entry_turns if entries else None
+    user_turns: int | None = entry_turns if entries_opt is not None and entries else None
     explicit_reply = reply_text if (isinstance(reply_text, str) and reply_text.strip()) else None
     if explicit_reply is None and isinstance(raw_data, dict):
         lam = raw_data.get("last_assistant_message")
@@ -920,9 +954,10 @@ def _guard_lock_file(sid: str, env: dict[str, str] | os._Environ[str] | None) ->
 
 
 def _user_turn_count(tr_path: str) -> int | None:
-    if not tr_path or not Path(tr_path).is_file():
+    entries = _load_entries_opt(tr_path)
+    if entries is None:
         return None
-    return _user_turn_count_from_entries(_load_entries(tr_path))
+    return _user_turn_count_from_entries(entries)
 
 
 def clear_guard(sid: str, env: dict[str, str] | os._Environ[str] | None = None) -> None:
@@ -972,7 +1007,7 @@ def consume_once_guard(
                     prev_ts = float(doc.get("ts") or 0.0)
                     prev_turns = doc.get("user_turns")
                     if isinstance(cur_turns, int) and isinstance(prev_turns, int):
-                        if cur_turns == prev_turns:
+                        if cur_turns <= prev_turns:
                             return False
                     elif (now_ts - prev_ts) < GUARD_TTL_SECONDS:
                         return False
