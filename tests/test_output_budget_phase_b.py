@@ -427,3 +427,51 @@ def test_r1_nested_flow_mapping_negation_and_markdown_edge_cases() -> None:
 
     multiline_bare_url = "`\nhttps://example.com\n`"
     assert "backticked-link" in output_budget.analyze_reply(multiline_bare_url)["violations"]
+
+
+def test_r2_legacy_codex_user_message_explicit_flag_off_noop_and_yaml_apostrophe(tmp_path: Path) -> None:
+    """R2 缺陷 1–4 回歸：舊版 Codex event_msg.user_message／task_started、stop_hook_active=False 不繞過單次防重、off 零寫檔、YAML 撇號不亂引號狀態。"""
+    home, _, env = _iso(tmp_path, "r2", OMNIKIT_OUTPUT_BUDGET="enforce", OMNIKIT_HARNESS="on")
+    tr = home / "example.jsonl"
+    d = {"hook_event_name": "Stop", "session_id": "example", "transcript_path": str(tr)}
+
+    def ev(kind: str, **kw: object) -> dict:
+        return {"type": "event_msg", "payload": {"type": kind, **kw}}
+
+    # 1. 舊版 Codex event_msg.user_message + task_started：不得沿用前輪回覆且 user_turns 正確為 2
+    _write_jsonl(tr, [
+        {"type": "session_meta"},
+        ev("user_message", message="first"),
+        ev("task_complete", last_agent_message="old\n" * 20),
+        ev("task_started", turn_id="t2"),
+        ev("user_message", message="next"),
+    ])
+    r = output_budget.evaluate_stop(d, env=env)
+    assert r["should_block"] is False
+    assert r["user_turns"] == 2
+    assert r["metrics"] == {}
+
+    # 混合 Codex（同回合同時有 response_item user 與 event_msg.user_message）：不重複計次
+    _write_jsonl(tr, [
+        {"type": "session_meta"},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": "same"}},
+        ev("user_message", message="same"),
+    ])
+    assert output_budget.evaluate_stop(d, env=env)["user_turns"] == 1
+
+    # 2 & 3. 顯式 stop_hook_active=False 仍受同回合單次防重保護；off 模式絕不刪除既存防重檔
+    _write_jsonl(tr, [{"type": "user", "message": {"content": "check"}}])
+    long_msg = "x\n" * 20
+    for fn in (output_budget.handle, harness_hooks.handle):
+        q = {**d, "session_id": f"sid-{fn.__module__}", "stop_hook_active": False, "last_assistant_message": long_msg}
+        assert [bool(fn(q, env=env)) for _ in range(3)] == [True, False, False]
+        guard = output_budget._guard_file(q["session_id"], env)
+        assert guard.exists()
+        fn(q, env={**env, "OMNIKIT_OUTPUT_BUDGET": "off"})
+        assert guard.exists()
+
+    # 4. YAML flow mapping 中未加引號純量的英文撇號不得破壞巢狀深度
+    s = "profiles:\n  default:\n    output_budget: {mode: off, a: don't, b: {c: won't, mode: enforce, d: 1}}\n"
+    assert output_budget._parse_kit_output_budget(s).get("mode") == "off"
+    s2 = "profiles:\n  default:\n    output_budget: {a: 'quoted, {mode: enforce}', mode: off} # don't break\n"
+    assert output_budget._parse_kit_output_budget(s2).get("mode") == "off"

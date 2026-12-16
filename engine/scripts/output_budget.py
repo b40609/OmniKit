@@ -118,16 +118,31 @@ def _state_dir(env: dict[str, str] | os._Environ[str] | None = None) -> Path:
     return (Path(home) if home else Path.home()) / ".omnikit"
 
 
+_YAML_QUOTE_BOUNDARY = frozenset({" ", "\t", "{", "[", ",", ":"})
+
+
 def _strip_yaml_comment(line: str) -> str:
     quote: str | None = None
-    for i, ch in enumerate(line):
-        if quote:
-            if ch == quote and (i == 0 or line[i - 1] != "\\"):
+    i, n = 0, len(line)
+    while i < n:
+        ch = line[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 2
+                    continue
                 quote = None
-        elif ch in ("'", '"'):
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        elif ch in ("'", '"') and (i == 0 or line[i - 1] in _YAML_QUOTE_BOUNDARY):
             quote = ch
         elif ch == "#" and (i == 0 or line[i - 1].isspace()):
             return line[:i].rstrip()
+        i += 1
     return line.rstrip()
 
 
@@ -183,7 +198,7 @@ def _split_top_level_flow(inner: str) -> list[str]:
                 quote = None
             i += 1
             continue
-        if ch in ("'", '"'):
+        if ch in ("'", '"') and (i == 0 or inner[i - 1] in _YAML_QUOTE_BOUNDARY):
             quote = ch
             buf.append(ch)
         elif ch in ("{", "["):
@@ -220,7 +235,7 @@ def _split_top_level_kv(item: str) -> tuple[str, str] | None:
                 continue
             if ch == '"':
                 quote = None
-        elif ch in ("'", '"'):
+        elif ch in ("'", '"') and (i == 0 or item[i - 1] in _YAML_QUOTE_BOUNDARY):
             quote = ch
         elif ch == ":":
             return item[:i], item[i + 1:]
@@ -320,8 +335,16 @@ def _parse_kit_output_budget(txt: str) -> dict[str, Any]:
 
 
 def config_of(env: dict[str, str] | os._Environ[str] | None = None) -> dict[str, Any]:
-    """讀取有效設定：mode（off|log|enforce）、max_lines、max_chars。"""
+    """讀取有效設定：mode（off|log|enforce）、max_lines、max_chars。
+    若環境變數已明確停用（OMNIKIT_HARNESS=off 或 OMNIKIT_OUTPUT_BUDGET=off），立即回傳 off 不讀磁碟。"""
     e = os.environ if env is None else env
+    if str(e.get("OMNIKIT_HARNESS", "")).strip().lower() in OFF_TOKENS:
+        return {"mode": "off", "max_lines": DEFAULT_MAX_PROSE_LINES, "max_chars": DEFAULT_MAX_PROSE_CHARS, "kit_done_check": ""}
+    env_mode_raw = str(e.get("OMNIKIT_OUTPUT_BUDGET", "")).strip()
+    env_mode = _normalize_mode(env_mode_raw) if env_mode_raw != "" else None
+    if env_mode == "off":
+        return {"mode": "off", "max_lines": DEFAULT_MAX_PROSE_LINES, "max_chars": DEFAULT_MAX_PROSE_CHARS, "kit_done_check": ""}
+
     kit_cfg: dict[str, Any] = {}
     try:
         kit_f = _state_dir(e) / "kit.yaml"
@@ -330,10 +353,8 @@ def config_of(env: dict[str, str] | os._Environ[str] | None = None) -> dict[str,
     except OSError:
         kit_cfg = {}
 
-    if str(e.get("OMNIKIT_HARNESS", "")).strip().lower() in OFF_TOKENS:
-        mode = "off"
-    elif "OMNIKIT_OUTPUT_BUDGET" in e and str(e.get("OMNIKIT_OUTPUT_BUDGET", "")).strip() != "":
-        mode = _normalize_mode(e.get("OMNIKIT_OUTPUT_BUDGET"))
+    if env_mode is not None:
+        mode = env_mode
     elif "mode" in kit_cfg:
         mode = _normalize_mode(kit_cfg["mode"])
     else:
@@ -506,46 +527,92 @@ def _load_entries(tr_path: str) -> list[dict[str, Any]]:
         return []
 
 
-def _last_user_from_entries(entries: list[dict[str, Any]]) -> str:
+def _is_valid_user_text(txt: str) -> bool:
+    s = txt.strip()
+    if not s or _SYSTEM_MSG_WRAP_RE.match(s):
+        return False
+    return not (_HOOK_STOP_PREFIX in s and len(s.splitlines()) <= 15)
+
+
+def _iter_turn_events(entries: list[dict[str, Any]]) -> list[tuple[str, str]]:
+    """抽出三家（含舊版 Codex event_msg.user_message／task_started／agent_message）的回合事件序列。
+    回傳元素為 ('user', text) | ('assistant', text) | ('turn_reset', '')。
+    若同回合在未有 assistant 回覆前同時出現 response_item(user) 與 event_msg.user_message（相同文字），
+    自動去重避免重複計次。"""
+    events: list[tuple[str, str]] = []
+    pending_user_norm: str | None = None
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        t = entry.get("type")
+        if t == "event_msg":
+            p = entry.get("payload")
+            if isinstance(p, dict):
+                pt = p.get("type")
+                if pt == "task_started":
+                    events.append(("turn_reset", ""))
+                    pending_user_norm = None
+                    continue
+                if pt == "user_message":
+                    raw_u = p.get("message") if isinstance(p.get("message"), str) else p.get("text")
+                    if isinstance(raw_u, str):
+                        cleaned_u = transcript_parser._clean_user_wrappers(
+                            transcript_parser.strip_injected_sentinels(raw_u)
+                        )
+                        if _is_valid_user_text(cleaned_u):
+                            norm_u = cleaned_u.strip()
+                            if norm_u != pending_user_norm:
+                                events.append(("user", norm_u))
+                                pending_user_norm = norm_u
+                    continue
+                if pt == "agent_message":
+                    raw_a = p.get("message") if isinstance(p.get("message"), str) else p.get("text")
+                    if isinstance(raw_a, str):
+                        cleaned_a = transcript_parser.strip_injected_sentinels(raw_a).strip()
+                        if cleaned_a:
+                            events.append(("assistant", cleaned_a))
+                            pending_user_norm = None
+                    continue
+        for item in transcript_parser.iter_content([entry], exclude_injected=True):
+            role = item.get("role")
+            txt = (item.get("text") or "").strip()
+            if role == "user":
+                if _is_valid_user_text(txt) and txt != pending_user_norm:
+                    events.append(("user", txt))
+                    pending_user_norm = txt
+            elif role == "assistant" and txt:
+                events.append(("assistant", item["text"]))
+                pending_user_norm = None
+    return events
+
+
+def _summarize_entries(entries: list[dict[str, Any]]) -> tuple[str, str, int]:
+    """一次掃描回傳 (最新有效 user 文字, 該輪最新 assistant 文字, 總有效 user 回合數)。"""
     last_u = ""
-    for item in transcript_parser.iter_content(entries, exclude_injected=True):
-        if item.get("role") != "user":
-            continue
-        txt = (item.get("text") or "").strip()
-        if not txt or _SYSTEM_MSG_WRAP_RE.match(txt):
-            continue
-        if _HOOK_STOP_PREFIX in txt and len(txt.splitlines()) <= 15:
-            continue
-        last_u = txt
-    return last_u
+    last_a = ""
+    turns = 0
+    for kind, txt in _iter_turn_events(entries):
+        if kind == "turn_reset":
+            last_a = ""
+        elif kind == "user":
+            last_u = txt
+            last_a = ""
+            turns += 1
+        elif kind == "assistant":
+            last_a = txt
+    return last_u, last_a, turns
+
+
+def _last_user_from_entries(entries: list[dict[str, Any]]) -> str:
+    return _summarize_entries(entries)[0]
 
 
 def _last_assistant_from_entries(entries: list[dict[str, Any]]) -> str:
-    """按時間順序取最後一則有效 user 之後的最新 assistant 回覆（避免 Codex 沿用前輪 task_complete）。"""
-    last_a = ""
-    for item in transcript_parser.iter_content(entries, exclude_injected=True):
-        role = item.get("role")
-        txt = (item.get("text") or "").strip()
-        if role == "user":
-            if txt and not _SYSTEM_MSG_WRAP_RE.match(txt) and not (_HOOK_STOP_PREFIX in txt and len(txt.splitlines()) <= 15):
-                last_a = ""
-        elif role == "assistant" and txt:
-            last_a = item["text"]
-    return last_a
+    return _summarize_entries(entries)[1]
 
 
 def _user_turn_count_from_entries(entries: list[dict[str, Any]]) -> int:
-    count = 0
-    for item in transcript_parser.iter_content(entries, exclude_injected=True):
-        if item.get("role") != "user":
-            continue
-        txt = (item.get("text") or "").strip()
-        if not txt or _SYSTEM_MSG_WRAP_RE.match(txt):
-            continue
-        if _HOOK_STOP_PREFIX in txt and len(txt.splitlines()) <= 15:
-            continue
-        count += 1
-    return count
+    return _summarize_entries(entries)[2]
 
 
 def _last_user_message(raw_data: dict[str, Any], entries: list[dict[str, Any]]) -> str:
@@ -756,17 +823,14 @@ def evaluate_stop(
     )
     entries = _load_entries(tr_path) if tr_path else []
     provider = _detect_provider(raw_data if isinstance(raw_data, dict) else {}, is_agy, entries)
+    entry_last_u, entry_last_a, entry_turns = _summarize_entries(entries) if entries else ("", "", 0)
+    user_turns: int | None = entry_turns if entries else None
     explicit_reply = reply_text if (isinstance(reply_text, str) and reply_text.strip()) else None
     if explicit_reply is None and isinstance(raw_data, dict):
         lam = raw_data.get("last_assistant_message")
         if isinstance(lam, str) and lam.strip():
             explicit_reply = lam
-    if explicit_reply is not None:
-        text = explicit_reply
-    elif entries:
-        text = _last_assistant_from_entries(entries)
-    else:
-        text = ""
+    text = explicit_reply if explicit_reply is not None else entry_last_a
     if not text or not text.strip():
         return {
             "mode": cfg["mode"],
@@ -778,11 +842,18 @@ def evaluate_stop(
             "metrics": {},
             "session_id": sid,
             "is_agy": is_agy,
-            "user_turns": _user_turn_count_from_entries(entries) if entries else None,
+            "user_turns": user_turns,
         }
 
-    user_text = _last_user_message(raw_data if isinstance(raw_data, dict) else {}, entries)
-    user_turns = _user_turn_count_from_entries(entries) if entries else None
+    user_text = ""
+    if isinstance(raw_data, dict):
+        for key in ("last_user_message", "user_message", "user_prompt", "prompt"):
+            val = raw_data.get(key)
+            if isinstance(val, str) and val.strip():
+                user_text = val.strip()
+                break
+    if not user_text:
+        user_text = entry_last_u
     metrics = analyze_reply(
         text,
         user_text=user_text,
@@ -937,16 +1008,14 @@ def handle(
     )
     if is_agy:
         active_flag = bool(raw.get("continuationActive") or raw.get("stopHookActive") or raw.get("stop_hook_active"))
-        explicit_flag = any(k in raw for k in ("continuationActive", "stopHookActive", "stop_hook_active"))
     else:
         active_flag = bool(raw.get("stop_hook_active"))
-        explicit_flag = "stop_hook_active" in raw
+
+    if config_of(env)["mode"] == "off":
+        return {} if is_agy else None
 
     if active_flag:
-        _clear_guard(sid, env)
         return {} if is_agy else None
-    if explicit_flag:
-        _clear_guard(sid, env)
 
     res = evaluate_stop(raw, env=env)
     if res["mode"] == "off":
@@ -964,7 +1033,7 @@ def handle(
             )
         return {} if is_agy else None
 
-    can_block = explicit_flag or consume_once_guard(sid, tr_path, env, turns=res.get("user_turns"))
+    can_block = consume_once_guard(sid, tr_path, env, turns=res.get("user_turns"))
     if can_block:
         write_metric(
             provider=res["provider"],

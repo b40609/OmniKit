@@ -4329,36 +4329,28 @@ def handle(data: dict, runner=None, env=None):
                 if scripts_dir_str not in sys.path:
                     sys.path.insert(0, scripts_dir_str)
                 import output_budget
-                if explicit_flag and sid:
-                    output_budget.clear_guard(sid, env)
                 ob_res = output_budget.evaluate_stop(
                     raw_data, reply_text=reply_for_sec if (isinstance(raw_data.get("last_assistant_message"), str) and raw_data["last_assistant_message"].strip()) else None, env=env
                 )
                 if ob_res["mode"] != "off":
                     if ob_res["should_block"]:
-                        if not sid and not explicit_flag:
+                        can_block = output_budget.consume_once_guard(
+                            sid, tr_path, env, turns=ob_res.get("user_turns")
+                        )
+                        if can_block:
                             if ob_res["should_log"]:
                                 output_budget.write_metric(
-                                    provider=ob_res["provider"], mode=ob_res["mode"], action="logged",
+                                    provider=ob_res["provider"], mode=ob_res["mode"], action="blocked",
                                     session_id=sid, metrics=ob_res["metrics"], env=env,
                                 )
-                        else:
-                            can_block = explicit_flag or output_budget.consume_once_guard(
-                                sid, tr_path, env, turns=ob_res.get("user_turns")
+                            record_tripwire("output-budget", sid, agy, env)
+                            return {"decision": "continue" if agy else "block", "reason": ob_res["reason"]}
+                        if ob_res["should_log"]:
+                            output_budget.write_metric(
+                                provider=ob_res["provider"], mode=ob_res["mode"],
+                                action="skipped_active" if sid else "logged",
+                                session_id=sid, metrics=ob_res["metrics"], env=env,
                             )
-                            if can_block:
-                                if ob_res["should_log"]:
-                                    output_budget.write_metric(
-                                        provider=ob_res["provider"], mode=ob_res["mode"], action="blocked",
-                                        session_id=sid, metrics=ob_res["metrics"], env=env,
-                                    )
-                                record_tripwire("output-budget", sid, agy, env)
-                                return {"decision": "continue" if agy else "block", "reason": ob_res["reason"]}
-                            if ob_res["should_log"]:
-                                output_budget.write_metric(
-                                    provider=ob_res["provider"], mode=ob_res["mode"], action="skipped_active",
-                                    session_id=sid, metrics=ob_res["metrics"], env=env,
-                                )
                     elif ob_res["should_log"]:
                         output_budget.write_metric(
                             provider=ob_res["provider"], mode=ob_res["mode"], action=ob_res["default_action"],
