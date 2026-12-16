@@ -688,9 +688,17 @@ def check_dropped_unchecked(
     return [body for body, _f, _c in pending], used_archive
 
 
-def _collect_dirty_status_paths(sdir: Path, *, extra_env: dict[str, str] | None = None) -> set[str]:
-    """收集整個狀態庫所有未提交／已暫存／已刪除／未追蹤檔案的標準化相對路徑（含 rename/copy 兩端）。"""
-    rc, out, _ = _run_git(sdir, ["status", "--porcelain=v1", "-z", "-uall"], extra_env=extra_env, strip_stdout=False)
+def _collect_dirty_status_paths(
+    sdir: Path,
+    *,
+    rel_paths: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> set[str]:
+    """收集狀態庫（或指定 `rel_paths` 範圍內）所有未提交／已暫存／已刪除／未追蹤檔案的標準化相對路徑（含 rename/copy 兩端）。"""
+    args = ["status", "--porcelain=v1", "-z", "-uall"]
+    if rel_paths:
+        args.extend(["--", *rel_paths])
+    rc, out, _ = _run_git(sdir, args, extra_env=extra_env, strip_stdout=False)
     dirty: set[str] = set()
     if rc != 0 or not out:
         return dirty
@@ -763,19 +771,78 @@ def _short_temp_root() -> Path:
     return Path(tempfile.gettempdir())
 
 
+def _untracked_disk_conflicts(
+    sdir: Path,
+    target_paths: set[str],
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> list[str]:
+    """檢查遠端異動路徑中，是否在本機磁碟已有未受版本控制之既有檔案（含被 .gitignore / .git/info/exclude 忽略的草稿）。"""
+    if not target_paths:
+        return []
+    rc, out, _ = _run_git(sdir, ["ls-files", "-z"], extra_env=extra_env, strip_stdout=False)
+    if rc != 0:
+        return sorted(target_paths)[:5]
+    tracked_raw = [p.replace("\\", "/").strip("/") for p in out.split("\0") if p.strip()]
+    tracked = {p.casefold() if os.name == "nt" else p for p in tracked_raw}
+    hits: list[str] = []
+    for p in sorted(target_paths):
+        key = p.casefold() if os.name == "nt" else p
+        if key in tracked:
+            continue
+        fp = sdir / p
+        if fp.exists() or fp.is_symlink():
+            hits.append(p)
+            continue
+        # 若任一父路徑在磁碟上已是非目錄檔案，也會發生寫入碰撞
+        cur = sdir
+        for part in p.split("/")[:-1]:
+            cur = cur / part
+            if cur.is_file() or cur.is_symlink():
+                hits.append(p)
+                break
+    return hits
+
+
+def _unsafe_target_paths(sdir: Path, target_paths: set[str]) -> list[str]:
+    """檢查目標路徑集合中是否包含穿越狀態庫或經由 symlink／Windows NTFS junction 越界之路徑。"""
+    return [p for p in sorted(target_paths) if _safe_rel_in_sdir(sdir, p) is None]
+
+
 def _integrate_behind_isolated(
     sdir: Path,
     *,
     extra_env: dict[str, str] | None = None,
 ) -> tuple[bool, str]:
-    """在 `behind > 0` 時安全整合遠端 `@{u}`，絕不破壞他案已暫存（index）版本、未暫存修改、刪除或未追蹤檔：
+    """在 `behind > 0` 時安全整合遠端 `@{u}`，絕不破壞他案已暫存（index）版本、未暫存修改、刪除、未追蹤或被忽略草稿，且絕不透過 junction 寫出狀態庫外：
     1. 若 index 已有未合併衝突立即中止；
-    2. 工作樹乾淨時直接 `git rebase @{u}`；
-    3. 有他案髒檔時，先比對遠端變更與本機髒檔是否重疊，重疊即原地中止零改動；
-    4. 不重疊時於隔離臨時 worktree 完成 rebase，再原子推進分支指標並只同步 `old_head..new_head` 異動檔。"""
+    2. 先計算遠端變更路徑，檢查越界（junction/symlink）、磁碟未受控／被忽略草稿碰撞與本機髒檔重疊；
+    3. 工作樹完全乾淨且無衝突時直接 `git rebase @{u}`；
+    4. 有他案髒檔且不重疊時，於隔離臨時 worktree 完成 rebase，套用前再次重讀最新髒檔／未合併索引／越界／被忽略草稿，再原子推進分支並完整同步含 `T` 型別變更之檔案。"""
     rc_u, out_u, _ = _run_git(sdir, ["ls-files", "-u"], extra_env=extra_env)
-    if rc_u == 0 and out_u.strip():
+    if rc_u != 0 or out_u.strip():
         return False, "已記錄本機歷史，但工作區存在未解決的合併衝突（unmerged index），未執行變基與推送"
+
+    rc_mb, mb_sha, err_mb = _run_git(sdir, ["merge-base", "HEAD", "@{u}"], extra_env=extra_env)
+    if rc_mb != 0 or not mb_sha.strip():
+        return False, f"已記錄本機歷史，但無法計算遠端共同祖先（未推送）：{err_mb}"
+    remote_paths = set(_git_diff_z_paths(sdir, mb_sha.strip(), "@{u}", extra_env=extra_env))
+
+    unsafe_remote = _unsafe_target_paths(sdir, remote_paths)
+    if unsafe_remote:
+        preview = "、".join(unsafe_remote[:5])
+        return (
+            False,
+            f"已記錄本機歷史，但遠端變更目標經過不安全或越界路徑（含符號連結／目錄接合點：{preview}），已安全中止變基且未推送",
+        )
+
+    ignored_conflicts = _untracked_disk_conflicts(sdir, remote_paths, extra_env=extra_env)
+    if ignored_conflicts:
+        preview = "、".join(ignored_conflicts[:5])
+        return (
+            False,
+            f"已記錄本機歷史，但遠端新增檔案與本機既有未追蹤／被忽略檔案重疊（{preview}），已保留原檔並中止變基與推送",
+        )
 
     dirty_paths = _collect_dirty_status_paths(sdir, extra_env=extra_env)
     if not dirty_paths:
@@ -785,14 +852,10 @@ def _integrate_behind_isolated(
                 _run_git(sdir, ["rebase", "--abort"], timeout=10, extra_env=extra_env)
             return False, f"已記錄本機歷史，但遠端同步衝突已自動中止 rebase（未推送）：{err_rb}"
         rc_u2, out_u2, _ = _run_git(sdir, ["ls-files", "-u"], extra_env=extra_env)
-        if rc_u2 == 0 and out_u2.strip():
+        if rc_u2 != 0 or out_u2.strip():
             return False, "已記錄本機歷史，但變基後仍存在未合併衝突，已中止推送"
         return True, ""
 
-    rc_mb, mb_sha, err_mb = _run_git(sdir, ["merge-base", "HEAD", "@{u}"], extra_env=extra_env)
-    if rc_mb != 0 or not mb_sha.strip():
-        return False, f"已記錄本機歷史，但無法計算遠端共同祖先（未推送）：{err_mb}"
-    remote_paths = set(_git_diff_z_paths(sdir, mb_sha.strip(), "@{u}", extra_env=extra_env))
     overlaps = _paths_overlap(remote_paths, dirty_paths)
     if overlaps:
         preview = "、".join(overlaps[:5])
@@ -836,15 +899,36 @@ def _integrate_behind_isolated(
         shutil.rmtree(tmp_root, ignore_errors=True)
         _run_git(sdir, ["worktree", "prune"], timeout=10, extra_env=extra_env)
 
-    upsert_files = _git_diff_z_paths(sdir, old_head, new_head, diff_filter="ACMR", extra_env=extra_env)
-    delete_files = _git_diff_z_paths(sdir, old_head, new_head, diff_filter="D", extra_env=extra_env)
+    # 納入 T（檔案類型變更，如一般檔 <-> symlink）：先在 delete_files 拆舊型別，再於 upsert_files 重建新型別
+    upsert_files = _git_diff_z_paths(sdir, old_head, new_head, diff_filter="ACMRT", extra_env=extra_env)
+    delete_files = _git_diff_z_paths(sdir, old_head, new_head, diff_filter="DT", extra_env=extra_env)
     tree_changed = set(upsert_files) | set(delete_files)
-    overlaps2 = _paths_overlap(tree_changed, dirty_paths)
+
+    # 套用前重新讀取最新本機狀態（防隔離變基期間外部並發編輯、新增未合併索引、junction 越界或被忽略草稿遭覆寫）
+    rc_uf, out_uf, _ = _run_git(sdir, ["ls-files", "-u"], extra_env=extra_env)
+    if rc_uf != 0 or out_uf.strip():
+        return False, "已記錄本機歷史，但變基期間出現未解決的合併衝突（unmerged index），已安全中止套用且未推送"
+    unsafe_changed = _unsafe_target_paths(sdir, tree_changed)
+    if unsafe_changed:
+        preview = "、".join(unsafe_changed[:5])
+        return (
+            False,
+            f"已記錄本機歷史，但變基目標經過不安全或越界路徑（含符號連結／目錄接合點：{preview}），已安全中止套用且未推送",
+        )
+    fresh_dirty = _collect_dirty_status_paths(sdir, extra_env=extra_env)
+    overlaps2 = _paths_overlap(tree_changed, dirty_paths | fresh_dirty)
     if overlaps2:
         preview = "、".join(overlaps2[:5])
         return (
             False,
-            f"已記錄本機歷史，但變基結果與他案未提交檔案重疊（{preview}），已安全中止套用且未推送（他案暫存與工作檔維持原樣）",
+            f"已記錄本機歷史，但變基結果與他案未提交檔案（含變基期間新增修改）重疊（{preview}），已安全中止套用且未推送（他案暫存與工作檔維持原樣）",
+        )
+    ignored_conflicts2 = _untracked_disk_conflicts(sdir, set(upsert_files), extra_env=extra_env)
+    if ignored_conflicts2:
+        preview = "、".join(ignored_conflicts2[:5])
+        return (
+            False,
+            f"已記錄本機歷史，但變基目標與本機既有未追蹤／被忽略檔案重疊（{preview}），已保留原檔並安全中止套用與推送",
         )
 
     rc_ur, _, err_ur = _run_git(sdir, ["update-ref", branch_ref, new_head, old_head], extra_env=extra_env)
@@ -852,7 +936,7 @@ def _integrate_behind_isolated(
         return False, f"已記錄本機歷史，但推進本機分支失敗（未推送）：{err_ur}"
 
     sync_err = ""
-    # 先移除遠端已刪／改名舊路徑，再寫出遠端新增／更新檔案（同時相容大小寫改名與 file↔dir 轉換），且一律啟用 --literal-pathspecs 防中括號檔名誤傷他案
+    # 先移除遠端已刪／改名舊路徑／型別變更舊檔，再寫出遠端新增／更新／新型別檔案（同時相容大小寫改名與 file↔dir 轉換），且一律啟用 --literal-pathspecs
     for i in range(0, len(delete_files), 50):
         batch = delete_files[i : i + 50]
         rc_rm, _, err_rm = _run_git(
@@ -878,6 +962,20 @@ def _integrate_behind_isolated(
             if rc_co != 0:
                 sync_err = err_co or "git checkout 失敗"
                 break
+    if not sync_err and tree_changed:
+        changed_list = sorted(tree_changed)
+        for i in range(0, len(changed_list), 50):
+            batch = changed_list[i : i + 50]
+            rc_chk, out_chk, _ = _run_git(
+                sdir,
+                ["diff", "--cached", "--name-only", "--", *batch],
+                timeout=15,
+                extra_env=extra_env,
+                literal_pathspecs=True,
+            )
+            if rc_chk != 0 or out_chk.strip():
+                sync_err = f"同步後索引與新 HEAD 仍不一致（{out_chk.strip()[:120]}）"
+                break
     if sync_err:
         _run_git(sdir, ["update-ref", branch_ref, old_head, new_head], extra_env=extra_env)
         for i in range(0, len(delete_files), 50):
@@ -886,7 +984,7 @@ def _integrate_behind_isolated(
         return False, f"已記錄本機歷史，但同步遠端檔案至工作樹失敗已回滾分支（未推送）：{sync_err}"
 
     rc_u3, out_u3, _ = _run_git(sdir, ["ls-files", "-u"], extra_env=extra_env)
-    if rc_u3 == 0 and out_u3.strip():
+    if rc_u3 != 0 or out_u3.strip():
         return False, "已記錄本機歷史，但索引區仍有未合併衝突，已中止推送"
     return True, ""
 
@@ -968,6 +1066,18 @@ def save_status(
                         "warnings": warnings,
                         "note": f"拒絕存取不安全或越界路徑（含符號連結／目錄接合點或跳出狀態庫）：{rp_s}",
                     }
+        # 全面檢查本次暫存範圍內的所有異動檔案（不限 NOW.md），任一經由 symlink／NTFS junction 越界即拒存（防 glob / all 繞過）
+        scoped_dirty = _collect_dirty_status_paths(sdir, rel_paths=rel_paths, extra_env=extra_env)
+        unsafe_scoped = _unsafe_target_paths(sdir, scoped_dirty)
+        if unsafe_scoped:
+            return {
+                "ok": False,
+                "committed": False,
+                "pushed": False,
+                "mode": info["mode"],
+                "warnings": warnings,
+                "note": f"拒絕存取不安全或越界路徑（含符號連結／目錄接合點或跳出狀態庫）：{'、'.join(unsafe_scoped[:5])}",
+            }
         cand_now_rels = _candidate_now_rels(sdir, rel_paths, extra_env)
         for rel in cand_now_rels:
             fp = _safe_rel_in_sdir(sdir, rel)

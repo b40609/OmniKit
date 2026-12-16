@@ -463,3 +463,133 @@ def test_r2_review_regressions_literal_pathspecs_pre_unmerged_renames_wontdo_and
                     assert not (sdir / "C" / "old.md").exists()
                     assert (sdir / "C" / "new.md").is_file()
                     assert _git(sdir, env, "status", "--porcelain", "--", "C") == ""
+
+
+def test_r3_review_regressions_junction_all_files_ignored_draft_typechange_and_concurrent_edit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """PR #109 R3 末輪四項 P1 回歸：接合點對非 NOW.md 之 glob／all／sync 全攔、變基期間並發修改不覆寫、被忽略草稿不覆寫、遠端檔案類型變更 T 乾淨同步。"""
+    with _short_work_dir(tmp_path) as work_dir:
+        def _git(cwd: Path, env: dict[str, str], *args: str) -> str:
+            return subprocess.check_output(
+                ["git", "-c", "core.longpaths=true", "-c", "user.name=Demo", "-c", "user.email=demo@example.com", *args],
+                cwd=str(cwd),
+                env=env,
+                encoding="utf-8",
+                errors="replace",
+                stderr=subprocess.STDOUT,
+            ).rstrip()
+
+        # P1-1：接合點對 glob / all / literal / sync 四組情境均絕不將外部檔案推送或覆寫
+        for case in ("glob", "all", "literal", "sync"):
+            sub = work_dir / f"r3a_{case}"
+            state, env = _iso_git_env(sub)
+            sdir = status_mod.status_dir(state)
+            bare, peer = sub / "remote.git", sub / "peer"
+            for rel, body in (("A/NOW.md", "baseA\n"), ("Demo/NOW.md", "base\n"), ("Demo/notes.md", "base\n")):
+                fp = sdir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(body, encoding="utf-8")
+            assert status_mod.init_status(state=state, extra_env=env)["ok"] is True
+            _git(sub, env, "init", "--bare", "-q", "-b", "main", "remote.git")
+            assert status_mod.bind_remote(os.path.relpath(bare, sdir), state=state, extra_env=env)["ok"] is True
+
+            other = sub / "other"
+            (sdir / "Demo").rename(other)
+            if os.name == "nt":
+                subprocess.run(
+                    ["cmd", "/d", "/c", "mklink", "/J", str(sdir / "Demo"), str(other)],
+                    cwd=str(sdir),
+                    env=env,
+                    capture_output=True,
+                    check=True,
+                )
+            else:
+                (sdir / "Demo").symlink_to(other, target_is_directory=True)
+            ext = other / "notes.md"
+            if case == "sync":
+                _git(sub, env, "clone", "-q", "remote.git", "peer")
+                (peer / "Demo" / "notes.md").write_text("REMOTE\n", encoding="utf-8")
+                _git(peer, env, "commit", "-qam", "peer")
+                _git(peer, env, "push", "-q")
+                (sdir / "A" / "NOW.md").write_text("localA\n", encoding="utf-8")
+                (sdir / "B").mkdir(parents=True, exist_ok=True)
+                (sdir / "B" / "draft.md").write_text("dirty\n", encoding="utf-8")
+            else:
+                ext.write_text("OUTSIDE\n", encoding="utf-8")
+            paths = {"glob": ["Demo/*.md"], "all": None, "literal": ["Demo/notes.md"], "sync": ["A/NOW.md"]}[case]
+            before_bytes = ext.read_bytes()
+            r = status_mod.save_status(state=state, rel_paths=paths, message="test", push=True, extra_env=env)
+            assert r["ok"] is False and r["pushed"] is False, (case, r)
+            assert _git(bare, env, "show", "main:Demo/notes.md") != "OUTSIDE"
+            assert ext.read_bytes() == before_bytes
+
+        # P1-2 / P1-3 / P1-4：被忽略草稿、遠端型別變更 T、變基期間外部並發編輯
+        for case in ("ignored", "type", "edit"):
+            sub = work_dir / f"r3b_{case}"
+            state, env = _iso_git_env(sub)
+            sdir = status_mod.status_dir(state)
+            bare, peer = sub / "remote.git", sub / "peer"
+            p = "C/old.md"
+            for rel, body in (("A/NOW.md", "baseA\n"), ("B/NOW.md", "baseB\n"), (p, "old\n"), ("C/new.md", "target\n")):
+                fp = sdir / rel
+                fp.parent.mkdir(parents=True, exist_ok=True)
+                fp.write_text(body, encoding="utf-8")
+            assert status_mod.init_status(state=state, extra_env=env)["ok"] is True
+            _git(sub, env, "init", "--bare", "-q", "-b", "main", "remote.git")
+            assert status_mod.bind_remote(os.path.relpath(bare, sdir), state=state, extra_env=env)["ok"] is True
+            _git(sub, env, "clone", "-q", "remote.git", "peer")
+
+            if case == "ignored":
+                excl_f = sdir / ".git" / "info" / "exclude"
+                excl_f.parent.mkdir(parents=True, exist_ok=True)
+                excl_f.write_bytes(b"B/draft.md\n")
+                (sdir / "B" / "draft.md").write_bytes(b"DRAFT\n")
+                (peer / "B" / "draft.md").write_bytes(b"REMOTE\n")
+            if case == "edit":
+                (peer / p).write_text("REMOTE\n", encoding="utf-8")
+            if case == "type":
+                link_f = sub / "link-text"
+                link_f.write_bytes(b"new.md")
+                oid = _git(peer, env, "hash-object", "-w", str(link_f))
+                _git(peer, env, "update-index", "--add", "--cacheinfo", f"120000,{oid},{p}")
+            else:
+                _git(peer, env, "add", "-A")
+            _git(peer, env, "commit", "-qm", "peer")
+            _git(peer, env, "push", "-q")
+
+            b = sdir / "B" / "NOW.md"
+            b.write_text("STAGED\n", encoding="utf-8")
+            _git(sdir, env, "add", "B/NOW.md")
+            b.write_text("LOCAL\n", encoding="utf-8")
+            (sdir / "A" / "NOW.md").write_text("localA\n", encoding="utf-8")
+
+            real_run_git = status_mod._run_git
+
+            def _wrap_run_git(repo, args, _real=real_run_git, _case=case, _sdir=sdir, _env=env, _p=p, **kw):
+                res_g = _real(repo, args, **kw)
+                if _case == "edit" and args[:2] == ["worktree", "add"] and res_g[0] == 0:
+                    (_sdir / _p).write_bytes(b"DURING REBASE\n")
+                    _git(_sdir, _env, "add", _p)
+                    (_sdir / _p).write_bytes(b"LOCAL DIRTY\n")
+                return res_g
+
+            monkeypatch.setattr(status_mod, "_run_git", _wrap_run_git)
+            r = status_mod.save_status(state=state, rel_paths=["A/NOW.md"], message="test", push=True, extra_env=env)
+            monkeypatch.setattr(status_mod, "_run_git", real_run_git)
+
+            assert _git(sdir, env, "show", ":B/NOW.md") == "STAGED"
+            assert b.read_text(encoding="utf-8").strip() == "LOCAL"
+            assert _git(sdir, env, "worktree", "list", "--porcelain").count("worktree ") == 1
+            if case == "ignored":
+                assert r["ok"] is False and r["pushed"] is False
+                assert (sdir / "B" / "draft.md").read_bytes() == b"DRAFT\n"
+            elif case == "edit":
+                assert r["ok"] is False and r["pushed"] is False
+                assert _git(sdir, env, "show", f":{p}") == "DURING REBASE"
+                assert (sdir / p).read_bytes() == b"LOCAL DIRTY\n"
+            elif case == "type":
+                assert r["ok"] is True and r["pushed"] is True
+                assert _git(sdir, env, "status", "--porcelain", "--", "C") == ""
+                assert "120000" in _git(sdir, env, "ls-files", "--stage", p)
+                assert "120000" in _git(bare, env, "ls-tree", "main", p)
