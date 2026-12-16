@@ -306,6 +306,9 @@ def test_rules_bridge_five_states(tmp_path: Path) -> None:
 
 def test_status_now_length_gate_and_archive_equivalence(tmp_path: Path) -> None:
     state, proj = _make_fake_project(tmp_path)
+    # 先將前置樣本的 Step 2 標為已完成，讓本測試純粹覆蓋 B5 長度閘而不觸發 PC-HIST-007 未勾選防丟守衛
+    init_now = state / "status" / "DemoProj" / "NOW.md"
+    init_now.write_text(init_now.read_text("utf-8").replace("- [ ] Step 2", "- [x] Step 2"), encoding="utf-8")
     status_mod.init_status(state=state)
     big_now = (
         f"# DemoProj 目前狀態\n- 更新時間：2026-12-02 12:00\n- 專案路徑：{proj}\n"

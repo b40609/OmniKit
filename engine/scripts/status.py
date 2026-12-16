@@ -40,8 +40,8 @@ from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import file_lock
-import statedir  # noqa: E402
-from fsretry import retry  # noqa: E402
+import statedir
+from fsretry import retry
 
 SAFE_PROJECT_ID = re.compile(r"^[\w.-]+$")
 WIN_RESERVED = frozenset(
@@ -60,6 +60,9 @@ _CHECKBOX_OPEN_RE = re.compile(r"^\s*[-*+]\s*\[\s\]\s+")
 _CHECKBOX_ANY_RE = re.compile(r"^\s*[-*+]\s*\[([ xX])\]\s*(.+?)\s*$")
 _BULLET_ANY_RE = re.compile(r"^\s*(?:[-*+]|\d+[.)])\s+(.+?)\s*$")
 _NOW_REL_RE = re.compile(r"^([^/\\]+)/NOW\.md$", re.IGNORECASE)
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_NORM_STRIP_RE = re.compile(r"[\s`*_~「」『』()（）\[\].,，。、：:；;！？!?—–\-]+")
+_ARCHIVE_READ_BUDGET_BYTES = 4 * 1024 * 1024
 
 
 def validate_project_id(project_id: str) -> str:
@@ -371,6 +374,153 @@ def _candidate_now_rels(sdir: Path, rel_paths: list[str] | None, extra_env: dict
     return list(dict.fromkeys(found))
 
 
+def _norm_task_text(text: str) -> str:
+    """正規化待辦項目文字以便跨標點／排版微調比對。"""
+    no_links = _MD_LINK_RE.sub(r"\1", str(text or ""))
+    return _NORM_STRIP_RE.sub("", no_links).casefold()
+
+
+_INITIAL_TEMPLATE_TASKS = frozenset({"盤點需求與建立第一階段完工步驟"})
+
+
+def _extract_checkbox_items(text: str) -> tuple[list[str], list[str]]:
+    """抽出 NOW.md 中所有非佔位的未勾選 [ ] 與已勾選 [x] 條目內文（排除初始模板預設佔位句）。"""
+    unchecked: list[str] = []
+    checked: list[str] = []
+    for ln in str(text or "").replace("\r\n", "\n").splitlines():
+        m = _CHECKBOX_ANY_RE.match(ln)
+        if not m:
+            continue
+        body = m.group(2).strip()
+        if _is_placeholder_item(body) or body in _INITIAL_TEMPLATE_TASKS:
+            continue
+        if m.group(1) == " ":
+            unchecked.append(body)
+        else:
+            checked.append(body)
+    return unchecked, checked
+
+
+def _extract_wont_do_items(text: str) -> list[str]:
+    """抽出 NOW.md『定了不做』區段中的非佔位項目（使用者否決改移入定了不做不算誤丟）。"""
+    out: list[str] = []
+    in_wont = False
+    for ln in str(text or "").replace("\r\n", "\n").splitlines():
+        hm = _H23_RE.match(ln)
+        if hm:
+            in_wont = _classify_now_heading(hm.group(2)) == "wont_do"
+            continue
+        if not in_wont:
+            continue
+        s = ln.strip()
+        if not s:
+            continue
+        cb = _CHECKBOX_ANY_RE.match(ln)
+        body = cb.group(2).strip() if cb else (_BULLET_ANY_RE.match(ln).group(1).strip() if _BULLET_ANY_RE.match(ln) else s)
+        if not _is_placeholder_item(body):
+            out.append(body)
+    return out
+
+
+def _task_match_keys(body: str) -> list[str]:
+    """為單條未勾選項目建立比對鍵：完整正規化字串＋具足夠鑑別度（>= 6 字）的完整首句主題（不暴力截斷防長句碰撞）。"""
+    full = _norm_task_text(body)
+    if not full:
+        return []
+    keys = [full]
+    head = re.split(r"(?:->|→|[。：:（(])", body, maxsplit=1)[0]
+    head_norm = _norm_task_text(head)
+    if len(head_norm) >= 6 and head_norm not in keys:
+        keys.append(head_norm)
+    return keys
+
+
+def _collect_archive_checkbox_norms(proj_dir: Path) -> list[str]:
+    """唯讀收集專案 archive/*.md 中所有 checkbox 條目之正規化文字（略過 symlink 與超量檔案）。"""
+    arch_dir = proj_dir / "archive"
+    if not arch_dir.is_dir() or arch_dir.is_symlink():
+        return []
+    try:
+        base_resolved = arch_dir.resolve()
+    except OSError:
+        return []
+    norms: list[str] = []
+    read_bytes = 0
+    for f in sorted(arch_dir.glob("*.md")):
+        if f.is_symlink() or not f.is_file():
+            continue
+        try:
+            rf = f.resolve()
+            if base_resolved not in rf.parents:
+                continue
+            sz = rf.stat().st_size
+            if sz <= 0 or read_bytes + sz > _ARCHIVE_READ_BUDGET_BYTES:
+                continue
+            txt = rf.read_bytes().decode("utf-8-sig", errors="replace")
+            read_bytes += sz
+        except OSError:
+            continue
+        u_items, c_items = _extract_checkbox_items(txt)
+        for item in (*u_items, *c_items):
+            n = _norm_task_text(item)
+            if n:
+                norms.append(n)
+    return norms
+
+
+def check_dropped_unchecked(
+    sdir: Path,
+    rel: str,
+    *,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[list[str], bool]:
+    """檢查新版 NOW.md 是否遺失上一版 HEAD 中的未勾選 `- [ ]` 項目。
+    回傳 `(dropped_items, used_archive)`：若條目保留於新版 [ ]/[x]、移入定了不做、或存在於 archive/*.md 即放行。"""
+    rc_old, old_txt, _ = _run_git(sdir, ["show", f"HEAD:{rel}"], extra_env=extra_env, strip_stdout=False)
+    if rc_old != 0 or not old_txt:
+        return [], False
+    old_unchecked, _ = _extract_checkbox_items(old_txt)
+    if not old_unchecked:
+        return [], False
+
+    fp = sdir / rel
+    new_txt = ""
+    if fp.is_file():
+        with contextlib.suppress(OSError):
+            new_txt = fp.read_bytes().decode("utf-8-sig", errors="replace")
+    new_u, new_c = _extract_checkbox_items(new_txt)
+    new_wont = _extract_wont_do_items(new_txt)
+    new_pool = [_norm_task_text(x) for x in (*new_u, *new_c, *new_wont) if _norm_task_text(x)]
+
+    pid = rel.split("/", 1)[0]
+    arch_pool: list[str] | None = None
+    used_archive = False
+    dropped: list[str] = []
+    for old_body in old_unchecked:
+        keys = _task_match_keys(old_body)
+        if not keys:
+            continue
+        in_new = any(
+            any(k in cand for k in keys)
+            or (len(cand) >= 8 and len(cand) * 10 >= len(keys[0]) * 6 and cand in keys[0])
+            for cand in new_pool
+        )
+        if in_new:
+            continue
+        if arch_pool is None:
+            arch_pool = _collect_archive_checkbox_norms(sdir / pid)
+        in_arch = any(
+            any(k in ac for k in keys)
+            or (len(ac) >= 8 and len(ac) * 10 >= len(keys[0]) * 6 and ac in keys[0])
+            for ac in arch_pool
+        )
+        if in_arch:
+            used_archive = True
+            continue
+        dropped.append(old_body)
+    return dropped, used_archive
+
+
 def save_status(
     *,
     state: Path | None = None,
@@ -379,6 +529,8 @@ def save_status(
     push: bool = False,
     allow_oversize: bool = False,
     oversize_reason: str = "",
+    allow_drop_unchecked: bool = False,
+    drop_reason: str = "",
     extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     base_state = state if state is not None else statedir.state_dir()
@@ -398,18 +550,55 @@ def save_status(
                 "mode": info["mode"],
                 "note": f"狀態板鎖定檔殘留（{sdir / '.git' / 'index.lock'}），請確認無 git 執行後移除該鎖檔",
             }
-        # B5 硬閘：NOW.md 超過 6,144 B 預設拒絕 commit；僅 --allow-oversize 搭配 --reason 放行並留痕
+        # B5 硬閘：NOW.md 超過 6,144 B 預設拒絕 commit；PC-HIST-007 防丟守衛：禁止未歸檔直接刪除未勾選 - [ ] 條目
         warnings: list[str] = []
         oversize_hits: list[dict[str, Any]] = []
-        for rel in _candidate_now_rels(sdir, rel_paths, extra_env):
+        dropped_hits: list[dict[str, Any]] = []
+        cand_now_rels = _candidate_now_rels(sdir, rel_paths, extra_env)
+        for rel in cand_now_rels:
             fp = sdir / rel
-            if not fp.is_file():
-                continue
-            insp = inspect_now_file(fp)
-            if insp["long_lines"] > 0:
-                warnings.append(f"{rel} 有 {insp['long_lines']} 行超過 {NOW_MAX_LINE_CHARS} 字元")
-            if insp["over"]:
-                oversize_hits.append({"rel": rel, **insp})
+            if fp.is_file():
+                insp = inspect_now_file(fp)
+                if insp["long_lines"] > 0:
+                    warnings.append(f"{rel} 有 {insp['long_lines']} 行超過 {NOW_MAX_LINE_CHARS} 字元")
+                if insp["over"]:
+                    oversize_hits.append({"rel": rel, **insp})
+            dropped_items, used_arch = check_dropped_unchecked(sdir, rel, extra_env=extra_env)
+            if dropped_items:
+                dropped_hits.append({"rel": rel, "items": dropped_items})
+            elif used_arch and rel_paths:
+                pid = rel.split("/", 1)[0]
+                rc_ua, out_ua, _ = _run_git(
+                    sdir, ["status", "--porcelain=v1", "--untracked-files=all", "--", f"{pid}/archive"], extra_env=extra_env
+                )
+                if rc_ua == 0 and out_ua.strip() and not any(
+                    os.path.normpath(str(rp)).replace("\\", "/").startswith(f"{pid}/archive")
+                    or os.path.normpath(str(rp)).replace("\\", "/").strip("/") in (".", pid)
+                    for rp in rel_paths
+                ):
+                    warnings.append(f"提醒：{pid}/archive/ 有未提交歸檔檔，建議一併納入 status.py save 保留歷史")
+        if dropped_hits:
+            eff_drop_reason = str(drop_reason or oversize_reason or "").strip()
+            if not allow_drop_unchecked or not eff_drop_reason:
+                details = [
+                    f"{h['rel']} 遺失 {len(h['items'])} 項未勾選：" + "、".join(it[:60] for it in h["items"][:3])
+                    for h in dropped_hits
+                ]
+                return {
+                    "ok": False,
+                    "committed": False,
+                    "pushed": False,
+                    "mode": info["mode"],
+                    "dropped_unchecked": dropped_hits,
+                    "warnings": warnings,
+                    "note": "NOW.md 防丟守衛已拒絕 commit（上一版未勾選 `- [ ]` 未出現在新版或 archive/）："
+                    + "；".join(details)
+                    + "。請先執行 status.py now-archive --project <代號> 歸檔，或確認要捨棄時同時傳 --allow-drop-unchecked 與 --reason",
+                }
+            for h in dropped_hits:
+                warnings.append(
+                    f"已依 --allow-drop-unchecked 放行捨棄 {h['rel']} 之 {len(h['items'])} 項未勾選（理由：{eff_drop_reason}）"
+                )
         if oversize_hits:
             if not allow_oversize or not str(oversize_reason or "").strip():
                 details = []
@@ -519,22 +708,47 @@ def save_status(
                             except ValueError:
                                 pass
             if rc_up == 0 and not pushed and not push_failed:
-                rc_rb, _, err_rb = _run_git(sdir, ["pull", "--rebase"], timeout=20, extra_env=extra_env)
-                if rc_rb != 0:
-                    _run_git(sdir, ["rebase", "--abort"], timeout=10, extra_env=extra_env)
+                rc_f2, _, err_f2 = _run_git(sdir, ["fetch"], timeout=20, extra_env=extra_env)
+                if rc_f2 != 0:
                     push_failed = True
-                    if "conflict" in err_rb.lower() or "could not apply" in err_rb.lower():
-                        note = f"已記錄本機歷史，但遠端同步衝突已自動中止 rebase（未推送）：{err_rb}"
-                    else:
-                        note = f"已記錄本機歷史，但遠端同步（pull --rebase）失敗（未推送）：{err_rb}"
+                    note = f"已記錄本機歷史，但無法連線至遠端狀態庫（未推送）：{err_f2}"
                 else:
-                    rc_p, _, err_p = _run_git(sdir, ["push"], timeout=20, extra_env=extra_env)
-                    if rc_p == 0:
-                        pushed = True
-                        note = "已儲存並同步至遠端狀態庫" if committed else "已補推先前未同步的本機歷史至遠端狀態庫"
-                    else:
-                        push_failed = True
-                        note = f"已記錄本機歷史，但遠端推送未完成：{err_p}"
+                    rc_lr, out_lr, _ = _run_git(
+                        sdir, ["rev-list", "--left-right", "--count", "HEAD...@{u}"], extra_env=extra_env
+                    )
+                    ahead_n, behind_n = 1, 0
+                    if rc_lr == 0 and out_lr:
+                        parts_lr = out_lr.strip().split()
+                        if len(parts_lr) == 2:
+                            with contextlib.suppress(ValueError):
+                                ahead_n, behind_n = int(parts_lr[0]), int(parts_lr[1])
+                    if behind_n > 0:
+                        rc_rb, _, err_rb = _run_git(
+                            sdir, ["rebase", "--autostash", "@{u}"], timeout=20, extra_env=extra_env
+                        )
+                        if rc_rb != 0:
+                            in_rebase = (sdir / ".git" / "rebase-merge").exists() or (sdir / ".git" / "rebase-apply").exists()
+                            if in_rebase:
+                                _run_git(sdir, ["rebase", "--abort"], timeout=10, extra_env=extra_env)
+                            push_failed = True
+                            low_err = err_rb.lower()
+                            if (not in_rebase) and ("autostash" in low_err or "stash" in low_err or "conflict" in low_err):
+                                note = f"已記錄本機歷史並完成遠端變基，但還原他案未提交變更時發生衝突（已保留於 git stash，未推送，請檢視 git status）：{err_rb}"
+                            elif "conflict" in low_err or "could not apply" in low_err:
+                                note = f"已記錄本機歷史，但遠端同步衝突已自動中止 rebase（未推送）：{err_rb}"
+                            else:
+                                note = f"已記錄本機歷史，但遠端同步（rebase --autostash）失敗（未推送）：{err_rb}"
+                    if not push_failed:
+                        if ahead_n == 0 and behind_n == 0 and not committed:
+                            note = "內容無變更，本機已與遠端同步"
+                        else:
+                            rc_p, _, err_p = _run_git(sdir, ["push"], timeout=20, extra_env=extra_env)
+                            if rc_p == 0:
+                                pushed = True
+                                note = "已儲存並同步至遠端狀態庫" if committed else "已補推先前未同步的本機歷史至遠端狀態庫"
+                            else:
+                                push_failed = True
+                                note = f"已記錄本機歷史，但遠端推送未完成：{err_p}"
         return {"ok": not push_failed, "committed": committed, "pushed": pushed, "mode": info["mode"], "warnings": warnings, "note": note}
 
 
@@ -998,6 +1212,8 @@ def restore_project_now(
             state=base_state,
             message=f"status({pid}): 還原至版本 {clean_rev[:7]}",
             rel_paths=[rel],
+            allow_drop_unchecked=True,
+            drop_reason=f"restore 還原至版本 {clean_rev[:7]}",
             extra_env=extra_env,
         )
         if not save_res.get("ok"):
@@ -1177,7 +1393,8 @@ def main(argv: list[str] | None = None) -> int:
     p_save.add_argument("--path", dest="paths", action="append", default=None)
     p_save.add_argument("--push", action="store_true")
     p_save.add_argument("--allow-oversize", action="store_true", help="例外放行超過 6 KB 之 NOW.md（須配 --reason）")
-    p_save.add_argument("--reason", default="", help="搭配 --allow-oversize 使用之放行理由")
+    p_save.add_argument("--allow-drop-unchecked", action="store_true", help="例外放行移除未歸檔之未勾選 `- [ ]` 項目（須配 --reason）")
+    p_save.add_argument("--reason", default="", help="搭配 --allow-oversize 或 --allow-drop-unchecked 使用之放行理由")
     p_save.add_argument("--json", action="store_true")
 
     p_arch = sub.add_parser("now-archive", help="將過長 NOW.md 原樣歸檔至 archive/ 並產出 <= 6 KB 熱板")
@@ -1221,6 +1438,8 @@ def main(argv: list[str] | None = None) -> int:
             push=args.push,
             allow_oversize=args.allow_oversize,
             oversize_reason=args.reason,
+            allow_drop_unchecked=args.allow_drop_unchecked,
+            drop_reason=args.reason,
         )
     elif args.cmd == "now-archive":
         res = archive_project_now(args.project, state=st, dry_run=args.dry_run)
