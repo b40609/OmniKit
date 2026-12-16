@@ -73,6 +73,22 @@ def test_reused_branch_never_sums_distinct_prs():
     assert dispatch.count_work_reviews({}, rows, work_id="new", project="example", branch="fix/x", pr=55) == 0
 
 
+def test_reused_branch_isolates_pre_pr_records_owned_by_other_prs():
+    two_prs = [
+        review("wp-53", branch="fix/x"), review("wp-53", pr=53, branch="fix/x"),
+        review("wp-54", branch="fix/x"), review("wp-54", pr=54, branch="fix/x"),
+    ]
+    assert dispatch.count_work_reviews({}, two_prs, work_id="wp-53", project="Example", pr=53) == 2
+    assert dispatch.count_work_reviews({}, two_prs, work_id="wp-54", project="Example", pr=54) == 2
+    assert dispatch.count_work_reviews({}, two_prs, work_id="wp-new", project="Example", branch="fix/x") == 2
+    three_prs = two_prs + [review("wp-55", branch="fix/x"), review("wp-55", pr=55, branch="fix/x")]
+    assert dispatch.enforce_review_circuit_breaker({}, three_prs, task="verify", project="Example")["rounds_used"] == 0
+    finished = [review("wp-53", branch="fix/x")] * 2 + [review("wp-53", pr=53, branch="fix/x")]
+    assert dispatch.count_work_reviews({}, finished, work_id="wp-55", project="Example", pr=55, branch="fix/x") == 0
+    assert dispatch.count_work_reviews(
+        {}, finished + [review("wp-55", pr=55, branch="fix/x")], work_id="wp-55", project="Example", pr=55) == 1
+
+
 @pytest.mark.parametrize(("key", "value"), [("project", "Other"), ("work", "decoy"),
                                            ("role", "author"), ("origin", "eval")])
 def test_review_cannot_be_reclassified_even_without_pr(key, value):
@@ -100,6 +116,18 @@ def test_legacy_pending_allows_filling_work_project_but_locks_scope_and_unscoped
                 "work_id": dispatch.UNSCOPED_REVIEW_WORK_ID}
     with pytest.raises(SystemExit, match="不可改寫"):
         dispatch.apply_pending(Namespace(work="decoy"), unscoped)
+    with pytest.raises(SystemExit, match="不可改寫"):
+        dispatch.apply_pending(Namespace(work="pr999-decoy"), legacy)
+    scoped_no_work = {"task": "verify", "role": "reviewer", "project": "Example", "branch": "fix/x"}
+    for bad_work in ("demo-1", "pr999-decoy"):
+        with pytest.raises(SystemExit, match="不可改寫"):
+            dispatch.apply_pending(Namespace(work=bad_work), scoped_no_work)
+    pre_upgrade = {"task": "verify", "role": "reviewer", "work_id": "pr114-scope"}
+    ok_args = Namespace(pr="114")
+    dispatch.apply_pending(ok_args, pre_upgrade)
+    assert ok_args.work == "pr114-scope"
+    with pytest.raises(SystemExit, match="不可改寫"):
+        dispatch.apply_pending(Namespace(pr="999"), pre_upgrade)
 
 
 def test_auto_branch_and_inflight_scope(tmp_path, monkeypatch):
