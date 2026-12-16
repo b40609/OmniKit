@@ -1401,7 +1401,11 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                             txt = set_codex_approval_mode_toml(txt, name, want_mode)
                             changed_toml = True
                 if changed_toml and not check_only:
-                    codex_hooks.write(cfg_path, txt, nl)
+                    try:
+                        codex_hooks.write(cfg_path, txt, nl)
+                    except OSError as exc:
+                        diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 免問核准欄位（{exc}），已略過")
+                        continue
         else:
             # 離線無 codex CLI 備案：檢查無重複表格後更新受管區塊
             try:
@@ -1430,15 +1434,19 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
             if new_txt != txt:
                 diffs.append(f"更新 Codex config.toml MCP 設定：{cfg_path}")
                 if not check_only:
-                    tomllib.loads(new_txt)
-                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-                    codex_hooks.write(cfg_path, new_txt, nl)
+                    try:
+                        tomllib.loads(new_txt)
+                        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                        codex_hooks.write(cfg_path, new_txt, nl)
+                    except (tomllib.TOMLDecodeError, OSError) as exc:
+                        diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 設定（{exc}），已略過")
+                        continue
         if not check_only:
             ns = argparse.Namespace(config=cfg_path, record=env.state / "install-record.json", uninstall=False)
             cdir.mkdir(parents=True, exist_ok=True)
             try:
                 codex_hooks.apply(ns)
-            except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+            except (tomllib.TOMLDecodeError, ValueError, OSError, UnicodeDecodeError) as exc:
                 diffs.append(f"警告：{cfg_path} 無法套用 Codex hook（{exc}），已略過")
     return diffs
 

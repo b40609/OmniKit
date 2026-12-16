@@ -534,3 +534,55 @@ def test_r2_full_sync_tolerates_legacy_wrapped_extra_and_corrupt_sibling(tmp_pat
             assert tomllib.loads((e / "config.toml").read_text(encoding="utf-8")).get("model_verbosity") == "low"
         else:
             assert claude_allow.load(e / "settings.json").get("outputStyle") == "Concise"
+
+
+def test_r3_defensive_sync_for_single_legacy_locked_list_and_corrupt_record(tmp_path: Path):
+    """R3 末輪防禦回歸：單帳號舊包裹 claude_extra、唯讀 Codex config.toml、頂層陣列 settings.json、損壞帳本皆不崩潰。"""
+    for case in ("legacy", "locked", "list", "record-c", "record-x"):
+        codex = case in ("locked", "record-x")
+        h = tmp_path / case
+        iso = homes.isolated_environ(h)
+        repo = h / "repo"
+        _seed_mini_repo(repo)
+        d = h / (".codex" if codex else ".claude")
+        e = h / "extra"
+        b = h / ".omnikit"
+        for p in (d, e, b):
+            p.mkdir(parents=True, exist_ok=True)
+        r = b / "install-record.json"
+        if case != "legacy":
+            iso["CODEX_HOME" if codex else "CLAUDE_CONFIG_DIR"] = str(e)
+        if case == "legacy":
+            claude_allow.save(r, {"claude_extra": [{str(e / "settings.json"): {"claude_output_style": "Concise"}}]})
+        locked_file = d / "config.toml"
+        if case == "locked":
+            locked_file.touch()
+            locked_file.chmod(0o444)
+        if case == "list":
+            (d / "settings.json").write_text("[]", encoding="utf-8")
+        if case.startswith("record"):
+            r.write_text("{", encoding="utf-8")
+
+        env = sync.Env(home=h, repo=repo, state=b, which=lambda n: None, environ=iso)
+        try:
+            rc, _ = sync.run_sync(
+                env,
+                profile="default",
+                agents_override=["codex" if codex else "claude-code"],
+                take_over=True,
+                do_skills=False,
+                do_user_plugins=False,
+            )
+            assert rc == 0, f"case={case} failed"
+            if case == "locked":
+                assert tomllib.loads((e / "config.toml").read_text(encoding="utf-8")).get("model_verbosity") == "low"
+            elif case == "list":
+                assert claude_allow.load(e / "settings.json").get("outputStyle") == "Concise"
+            elif case == "legacy":
+                assert claude_allow.load(d / "settings.json").get("outputStyle") == "Concise"
+            elif case.startswith("record"):
+                # 損壞帳本不得被覆蓋掉
+                assert r.read_text(encoding="utf-8") == "{"
+        finally:
+            if case == "locked" and locked_file.exists():
+                locked_file.chmod(0o666)

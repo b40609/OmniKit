@@ -559,6 +559,8 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
               deny_wanted: list = (), deny_retired: list = (), deny_optout: set = frozenset()):
     """套用現行權限（allow＋deny）＋墓碑移除＋狀態列；plugin_hooks=True 時移除舊版 settings.json 內的重複 OmniKit hooks。"""
     settings = load(settings_path)
+    if not isinstance(settings, dict):
+        raise TypeError(f"{settings_path} 頂層非 JSON 物件")
     perms = settings.get("permissions")
     if not isinstance(perms, dict):
         perms = {}
@@ -622,8 +624,19 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
 
 def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path = ROOT, git=edition.hooks_path,
           extra_settings=(), plugin_hooks: bool | set[str] = False, scripts_root: Path | None = None) -> list:
-    record = load(record_path) if record_path else {}
+    try:
+        record = load(record_path) if record_path else {}
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        return [f"警告：{record_path} 暫時無法讀取或非合法 JSON（{exc}），略過同步 Claude 權限與 hook"]
+    if not isinstance(record, dict):
+        return [f"警告：{record_path} 頂層非 JSON 物件，略過同步 Claude 權限與 hook"]
     before = json.dumps(record, sort_keys=True)
+    if "claude_extra" in record:
+        unwrapped_extra = _unwrap_dict(record.get("claude_extra"))
+        if unwrapped_extra is not None:
+            record["claude_extra"] = unwrapped_extra
+        else:
+            record.pop("claude_extra", None)
     allowed = edition.approver(state, repo, git)
     listed = rules(repo)
     retired = retired_rules(repo)
@@ -656,7 +669,7 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
                 path, entry, listed, wanted, retired=retired, plugin_hooks=use_plug, scripts_root=scripts_root,
                 deny_wanted=deny_wanted, deny_retired=deny_retired, deny_optout=deny_optout,
             )
-        except (ValueError, OSError, UnicodeDecodeError) as exc:
+        except (ValueError, TypeError, OSError, UnicodeDecodeError) as exc:
             changed.append(f"警告：{path} 無法讀取或非合法 JSON（{exc}），略過同步 Claude 權限與 hook")
             continue
         if withdrawn:
@@ -674,7 +687,7 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
                 changed.append(f"已註冊 OmniKit 的 hook（Stop 開新對話提醒與說做不到查證、SessionStart 設定目錄檢查、T3 MCP 斷線防護與戰情台前 3 名、PreToolUse／PostToolUse／Stop 確定性護欄、Stop／SubagentStop 完工宣稱檢查）{where}")
         if statuslined:
             changed.append(f"已接上 OmniKit 狀態列額度快照（dispatch.py statusline）{where}")
-    if "claude_extra" in record:
+    if "claude_extra" in record and isinstance(record["claude_extra"], dict):
         record["claude_extra"] = {p: e for p, e in record["claude_extra"].items() if e}
         if not record["claude_extra"]:
             del record["claude_extra"]
