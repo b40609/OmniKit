@@ -2386,7 +2386,7 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
     stmts: list[tuple[int, int]] = []
     pending: list[dict] = []
     # esc：引號外的 \' \"（字面引號）；ansi：$'…' 的範圍。後面的切段器不懂這兩種，_sh_main_text 會把它們中和掉
-    res = {"heredocs": heredocs, "comments": comments, "stmts": stmts, "complete": True, "procsub": False,
+    res = {"continuations": [], "substitutions": [], "heredocs": heredocs, "comments": comments, "stmts": stmts, "complete": True, "procsub": False,
            "esc": [], "ansi": []}
     sq_chars = _PS_SQ if ps else frozenset("'")
     dq_chars = _PS_DQ if ps else frozenset('"')
@@ -2428,6 +2428,8 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
     def pop() -> bool:
         """收掉一層；這層裡開的 heredoc 還沒讀到內文就收尾，bash 各版讀法不一，當看不懂。"""
         top = stack.pop()
+        if top["kind"] == "subst":
+            res["substitutions"].append((top["frame"]["sub_pos"] + 2, i))
         if any(h["ctx"] is top for h in pending):
             res["complete"] = False
             return False
@@ -2518,6 +2520,7 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             continue
         if ch == ("`" if ps else "\\"):
             if cmd.startswith("\n", i + 1) or cmd.startswith("\r\n", i + 1):  # 續行
+                res["continuations"].append(i)
                 i += 2 if cmd[i + 1] == "\n" else 3
                 continue
             if not ps and cmd[i + 1:i + 2] in ("'", '"'):
@@ -4103,6 +4106,10 @@ def normalize(data: dict):
     raw_edits = args.get("Edits") if isinstance(args.get("Edits"), list) else args.get("edits")
     name = call.get("name") or ""
     mapped_tool = AGY_TOOLS.get(name, name)
+    # T3 的模型與檔位是結構化欄位，不能只保留 AGY_ARGS 的字串。
+    for key in ("target", "modelSelection", "threads", "name", "arguments"):
+        if key in args:
+            inp[key] = args[key]
     if isinstance(raw_edits, list) and raw_edits:
         norm_edits = []
         for item in raw_edits:
@@ -4133,6 +4140,134 @@ def normalize(data: dict):
     return out, True
 
 
+def _gemini_requires_effort(model, levels) -> bool:
+    """T3 可把檔位寫入模型尾碼，或顯式傳 thought_level。互相矛盾時不猜覆蓋順序。"""
+    if not isinstance(model, str) or not model.lower().startswith("gemini-"):
+        return False
+    suffix = model.lower().rsplit("-", 1)[-1]
+    if suffix in ("low", "medium", "high", "xhigh", "minimal"):
+        levels = [*levels, suffix]
+    return not levels or levels[0] not in ("high", "xhigh") or any(v != levels[0] for v in levels)
+
+
+def _gemini_target_blocked(target) -> bool:
+    if not isinstance(target, dict):
+        return False
+    opts = target.get("options")
+    levels = []
+    if isinstance(opts, dict) and "thought_level" in opts:
+        levels.append(opts["thought_level"])
+    elif isinstance(opts, list):
+        levels = [o.get("value") for o in opts if isinstance(o, dict) and o.get("id") == "thought_level"]
+    return _gemini_requires_effort(target.get("model"), levels)
+
+
+def _gemini_command_blocked(cmd: str, depth: int = 0, tool: str = "Bash", shell: str | None = None) -> bool:
+    if depth > 6 or "t3" not in cmd.lower():
+        return False
+    # 只合併掃描器確認的續行。註解末尾與 Windows 路徑不可吞掉下一條指令。
+    ps_only = tool == "PowerShell" or shell == "ps"
+    modes = (True,) if ps_only else (False, True) if shell is None else (False,)
+    def join_lines(text, offsets, base=0):
+        if not offsets:
+            return text
+        return re.sub(r"[\\\x60]\r?\n", lambda m: "" if base + m.start() in offsets else m.group(), text)
+
+    joins = set()
+    for ps in modes:
+        scan = _sh_scan(cmd, ps=ps)
+        offsets = set(scan["continuations"])
+        if len(modes) > 1 and offsets:
+            # 不明外殼的行末路徑可能也是 Bash 續行，兩種解讀都檢查。
+            joined = join_lines(cmd, offsets)
+            if _gemini_in_view(_ps_view(joined) if ps else joined, depth):
+                return True
+        joins.update(pos for pos in offsets if len(modes) == 1 or not pos or cmd[pos - 1].isspace())
+        # 掃描器已列出每個 $() 範圍，連雙引號裡的管線也要獨立切段。
+        for start, end in scan["substitutions"]:
+            body = join_lines(cmd[start:end], offsets, start)
+            if _gemini_in_view(_ps_view(body) if ps else body, depth + 1):
+                return True
+    cmd = join_lines(cmd, joins)
+    if "gemini-" not in cmd.lower():
+        return False
+    if tool == "PowerShell" or shell == "ps":
+        return _gemini_in_view(_ps_view(cmd), depth)
+    views = dict.fromkeys(v for v, _ in _command_views(cmd, tool, shell))
+    return any(_gemini_in_view(view, depth) for view in views)
+
+
+def _gemini_in_view(cmd: str, depth: int) -> bool:
+    if depth > 6 or "t3" not in cmd.lower() or "gemini-" not in cmd.lower():
+        return False
+    for seg, _, start, _ in _split_shell_segments_spans(cmd):
+        # 區塊可跨過管線、分號和換行，必須用原指令的括號位置還原。
+        if any(_gemini_in_view(body, depth + 1) for body in _iter_brace_bodies(cmd, seg, start)):
+            return True
+        nested = _extract_nested_shell(cmd, seg, start)
+        if nested and _gemini_command_blocked(nested[1], depth + 1, *_NESTED_SHELL[nested[0]]):
+            return True
+        meta = _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))
+        toks = [v for v, _, _ in meta]
+        if not toks or _strip_exe_suffix(_exe_name(toks[0].lstrip("&")))[0] != "t3":
+            continue
+        args = iter(toks[1:])
+
+        def next_command(args):
+            for arg in args:
+                flag = arg.partition("=")[0]
+                if flag in ("--no-browser", "--lan", "--tailscale-serve", "--log-websocket-events",
+                            "--log-ws-events", "--auto-bootstrap-project-from-cwd"):
+                    continue
+                if flag not in ("--log-level", "--base-dir", "--port", "--host", "--mode", "--dev-url",
+                                "--bootstrap-fd", "--tailscale-serve-port"):
+                    return arg
+                if "=" not in arg:
+                    next(args, None)
+            return None
+
+        if next_command(args) != "thread" or next_command(args) not in ("start", "configure"):
+            continue
+        models, levels = [], []
+        for arg in args:
+            if arg == "--":
+                break
+            flag, eq, value = arg.partition("=")
+            if flag not in ("--model", "--option", "--title", "--provider", "--base-dir",
+                            "--worktree", "--branch", "--output-schema", "--log-level"):
+                continue
+            if not eq:
+                value = next(args, "")
+            if flag == "--model":
+                models.append(value)
+            elif flag == "--option" and value.partition("=")[0] == "thought_level":
+                levels.append(value.partition("=")[2])
+        if any(_gemini_requires_effort(m, levels) for m in models):
+            return True
+    return False
+
+
+def gemini_dispatch_blocked(tool: str, inp: dict, shell: str | None = None) -> bool:
+    """只檢查實際派工參數，不從任務說明或其他工具輸入猜測檔位。"""
+    def tool_name(raw):
+        return re.sub(r"^mcp_t3(?:[-_]code(?:_direct)?)?_", "", str(raw).rsplit("__", 1)[-1])
+
+    name = tool_name(tool)
+    if name == "tool_call" and isinstance(inp.get("arguments"), dict):
+        name, inp = tool_name(inp.get("name")), inp["arguments"]
+    if name == "delegate_task":
+        return _gemini_target_blocked(inp.get("target"))
+    if name in ("t3_thread_launch", "t3_thread_configure"):
+        return _gemini_target_blocked(inp.get("modelSelection"))
+    if name == "create_threads" and isinstance(inp.get("threads"), list):
+        return any(_gemini_target_blocked(t.get("target")) for t in inp["threads"] if isinstance(t, dict))
+    if name == "exec_command":
+        return _gemini_command_blocked(str(inp.get("cmd") or ""))
+    if tool in ("Bash", "PowerShell"):
+        return _gemini_command_blocked(_command_text(inp), tool=tool, shell=shell)
+    return False
+
+
 def handle(data: dict, runner=None, env=None):
     """回傳要印的 JSON（dict）或 None（放行、不印）。
     Antigravity 的 PostToolUse 只收空 JSON {}、不能把文字注入給模型：照樣記下改過的 .py，ruff 的問題留到 Stop 再擋。"""
@@ -4153,6 +4288,11 @@ def handle(data: dict, runner=None, env=None):
 
     if event == "PreToolUse":
         sid = data.get("session_id") or ""
+        platform = hook_platform(raw_data, agy, env)
+        shell = hook_shell(tool, platform)
+        if gemini_dispatch_blocked(tool, inp, shell):
+            record_tripwire("gemini-effort", sid, agy, env)
+            return deny("Gemini 派工須明確指定 thought_level 為 high 或 xhigh，並與模型尾碼一致。", agy)
         if tool in ("Bash", "PowerShell"):
             why = bypass_reason(_command_text(inp))
             if why:
@@ -4166,8 +4306,6 @@ def handle(data: dict, runner=None, env=None):
                 return deny(f"{why}（假綠燈）。請改成：Bash 先 `set -o pipefail`（或之後印 ${{PIPESTATUS[0]}}）、"
                             "把輸出寫檔再讀（pytest > out.txt 2>&1; tail out.txt）、或用測試框架原生的精簡旗標"
                             "（pytest -q --tb=short、vitest --reporter=dot）。使用者明確要放行時，請他設 OMNIKIT_PIPE_GUARD=allow。", agy)
-        platform = hook_platform(raw_data, agy, env)
-        shell = hook_shell(tool, platform)
         why = secret_read_reason(tool, inp, cwd=cwd or None, shell=shell)
         if why:
             record_tripwire("secret-read", sid, agy, env)

@@ -311,3 +311,163 @@ def test_burn_without_snapshot_checks_registered_model_usability(isolated):
             lv = dispatch.live_view(pol, mine, ROOT / "data", state, "claude",
                                     forced_burn=["ag_force"] if tag == "forced" else [])
             assert lv["burn"]["triggered"] is True and "antigravity" not in lv["burn"]["expiring"]
+
+def test_brief_audits_entire_inventory_on_failure(isolated, capsys):
+    state, _, mine, add = isolated
+    add("ag_low", 2)
+    add("ag_wrong", 91, models=["gemini-4-hydrogen"])
+    add("ag_manual", 99, classes=[])
+    add("ag_new", 100)
+    mine["instances"]["ag_new"].pop("owner")
+    add("ag_off", 100)
+    settings = state.parent / ".t3/userdata/settings.json"
+    doc = json.loads(settings.read_text(encoding="utf-8"))
+    doc["providerInstances"]["ag_off"]["enabled"] = False
+    del doc["providerInstances"]["ag_low"]
+    settings.write_text(json.dumps(doc), encoding="utf-8")
+    args = ["brief", "--agent", "codex", "--task", "verify", "--author-class", "codex",
+            "--project", "Example", "--work", "example"]
+    with pytest.raises(SystemExit) as exc:
+        dispatch.main([*args, "--track"])
+    error = str(exc.value)
+    assert all(iid in error for iid in mine["instances"])
+    assert "停用" in error and "移除" in error and "owner: self" in error
+    assert "manual_only" in error and "模型清單" in error and "重置" in error
+    assert not dispatch.list_pending(state)
+    capsys.readouterr()
+    assert dispatch.main([*args, "--json"]) == 0
+    audit = json.loads(capsys.readouterr().out)["account_audit"]
+    assert {r["instance"] for r in audit} == set(mine["instances"])
+
+
+def test_specialist_preserves_capacity_but_respects_expiry_and_load(isolated):
+    state, pol, mine, add = isolated
+    add("ag_multi", 90, hours=60)
+    add("ag_only", 85, hours=84, classes=["gemini-carbon"])
+
+    def pick():
+        live = dispatch.live_view(pol, mine, ROOT / "data", state, "codex")
+        return dispatch.brief_pick(pol, mine, live["table"], live["burn"], "verify", "codex")["review"]
+
+    assert pick()["instance"] == "ag_only"
+    add("ag_multi", 90, hours=1)
+    assert pick()["instance"] == "ag_multi"
+    dispatch.write_pending(state, {"task": "verify", "level": "verify", "review": pick(), "work_id": "example"})
+    assert pick()["instance"] == "ag_only"
+
+
+def test_expired_login_cannot_win_with_full_quota(isolated):
+    state, pol, mine, add = isolated
+    add("ag_expired", 100, hours=1)
+    add("ag_ok", 50)
+    pool.record_error(state, "ag_expired", "auth_expired", driver="antigravity")
+    live = dispatch.live_view(pol, mine, ROOT / "data", state, "codex")
+    options = []
+    b = dispatch.brief_pick(pol, mine, live["table"], live["burn"], "verify", "codex", audit_options=options)
+    assert b["review"]["instances"] == ["ag_ok"]
+    audit = dispatch.account_audit(live, options, b["review"])
+    assert "auth_expired" in next(r["reason"] for r in audit if r["instance"] == "ag_expired")
+
+
+def test_floor_preserves_account_blocks(isolated):
+    state, pol, mine, add = isolated
+    add("ag_low", 2)
+    add("ag_exp", 90)
+    pool.record_error(state, "ag_exp", "auth_expired", driver="antigravity")
+    live = dispatch.live_view(pol, mine, ROOT / "data", state, "codex")
+    options = []
+    b = dispatch.brief_pick(pol, mine, live["table"], live["burn"], "verify", audit_options=options)
+    assert b["floor_blocked"]
+    rows = dispatch.account_audit(live, options, {}, b["floor_blocked"])
+    reasons = {r["instance"]: r["reason"] for r in rows}
+    assert "5%" in reasons["ag_low"]
+    assert "auth_expired" in reasons["ag_exp"]
+    assert all("候選" not in reason for reason in reasons.values())
+
+
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_cross_family_blocked_standby(isolated, agent):
+    state, _, mine, _ = isolated
+    home = state.parent
+    (home / ".claude").mkdir()
+    cfg = home / ".claude-opus"
+    cfg.mkdir()
+    mine.clear()
+    base = {"driver": "claudeAgent", "owner": "self", "tos_ack": "ok"}
+    mine.update(opt_in_classes=["claude-fable"], instances={
+        "claudeAgent": dict(base, classes=["claude-fable"]),
+        "cl_opus": dict(base, classes=["claude-opus"], config_dir=str(cfg))})
+    settings = {"providerInstances": {"cl_opus": {
+        "driver": "claudeAgent", "enabled": True, "config": {"homePath": str(cfg)}}}}
+    (home / ".t3/userdata/settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    pool.record_error(state, "cl_opus", "auth_expired", driver="claudeAgent")
+    with pytest.raises(SystemExit) as exc:
+        dispatch.main(["brief", "--agent", agent, "--task", "major-change", "--author-class", "codex",
+                       "--project", "Example", "--work", "blocked-standby", "--track"])
+    assert "auth_expired" in str(exc.value) and "已有 claude-fable" not in str(exc.value)
+
+
+def test_audit_matches_blocked_compiled_class():
+    row = {"id": "ag_main", "driver": "antigravity", "owner": "self", "auto": (True, ""),
+           "classes": ["gemini-carbon"]}
+    option = {"class": "auto:carbon", "model": "gemini-4-carbon", "instances": [], "skip": True,
+              "blocked": [{"instance": "ag_main", "why": "auth_expired"}]}
+    audit = dispatch.account_audit({"rows": [row]}, [option], {})
+    assert audit[0]["reason"] == "auto:carbon auth_expired"
+
+
+def test_capacity_counts_only_usable_gemini_models(isolated):
+    state, pol, mine, add = isolated
+    add("ag_late", 90, hours=96, classes=["gemini-carbon"])
+    add("ag_early", 90, hours=60, classes=["gemini-carbon", "antigravity-opus"])
+    add("ag_limited", 90, hours=70, models=["gemini-4-carbon"])
+    live = dispatch.live_view(pol, mine, ROOT / "data", state, "codex")
+    brief = dispatch.brief_pick(pol, mine, live["table"], live["burn"], "verify", "codex")
+    assert brief["review"]["instances"] == ["ag_early", "ag_limited", "ag_late"]
+
+
+def test_audit_respects_bucket_expiration_and_actual_eligibility():
+    base = {"auto": (True, ""), "enabled": True, "owner": "self"}
+    cl = dict(base, id="claudeAgent", driver="claudeAgent", classes=["claude-opus"], in_t3=False)
+    ag = dict(base, id="ag_main", driver="antigravity", classes=["antigravity-opus"])
+    past = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    live = {"rows": [cl, ag], "claude_quotas": [
+        {"instance": "claudeAgent", "weekly_remaining_pct": 0, "weekly_resets_at": past,
+         "five_hour_remaining_pct": 0, "status": "stale"}],
+        "agy_selection": {k: {"candidates": [{"instance": "ag_main", "bucket_status": {"weekly_remaining_pct": pct}}]}
+                          for k, pct in [("3p", 0), ("gemini", 100)]}}
+    options = [{"class": "claude-opus", "model": "claude-opus-5-5", "instances": ["claudeAgent"], "skip": False},
+               {"class": "antigravity-opus", "model": "claude-opus-5-5", "instances": [], "skip": True,
+                "standby": {"instances": ["ag_main"]}, "superseded": "claude-opus"}]
+    a, b = dispatch.account_audit(live, options, {"instance": "claudeAgent", "class": "claude-opus"})
+    assert "已選" in a["reason"] and a["weekly"].startswith("未知") and a["five_hour"].startswith("未知")
+    assert b["bucket"] == "3p" and b["weekly"].startswith("0%") and "候選" not in b["reason"]
+    assert all(r["reason"] == "停派" for r in dispatch.account_audit(live, options, {}, {"headline": "停派"}))
+    assert len(dispatch.audit_message("沒有路由", [a, b] * 100).encode()) <= dispatch.BRIEF_MAX_BYTES
+
+
+@pytest.mark.parametrize("task", ["docs", "readonly"])
+def test_no_review_policy_does_not_blame_accounts(isolated, capsys, task):
+    _, _, _, add = isolated
+    add("ag_main", 85)
+    args = ["brief", "--task", task, "--author-class", "codex", "--work", "example", "--project", "Example"]
+    assert dispatch.main(args) == 0
+    message = capsys.readouterr().out.rstrip()
+    assert "無符合本次任務" not in message and len(message.encode()) <= dispatch.BRIEF_MAX_BYTES
+    assert dispatch.main([*args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["account_audit"] == []
+
+
+def test_compiled_empty_review_still_audits_inventory(isolated, capsys):
+    import routing_compiler
+
+    state, pol, mine, add = isolated
+    add("ag_fast", 90, classes=["gemini-fast"])
+    add("ag_manual", 90, classes=[])
+    routing_compiler.bootstrap(ROOT / "data", state, pol=pol, mine=mine)
+    assert dispatch.main(["brief", "--agent", "codex", "--task", "verify", "--author-class", "codex",
+                          "--project", "Example", "--work", "empty-plan", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert not result["review"].get("class")
+    assert not result["review"].get("policy_missing")
+    assert {r["instance"] for r in result["account_audit"]} >= {"ag_fast", "ag_manual"}

@@ -147,29 +147,52 @@ def t3_instances(home=None):
 
 def unregistered_profiles():
     """比對獨立設定目錄與 T3 名冊。只看目錄名稱，絕不由舊快取推論登入、額度或授權。"""
+    import account_pool
+
     home = t3_home()
-    registered = t3_instances(home)
-    if registered is None:
-        return None
     found = {}
     try:
+        try:
+            (home / "settings.json").stat()
+        except FileNotFoundError:
+            registered = {}
+        else:
+            registered = t3_instances(home)
+            if registered is None:
+                return None
+
+        names = set(registered)
         for path in (home.parent / "caches").glob("antigravity_*.json"):
-            iid = path.stem
-            if iid in registered or not re.fullmatch(r"antigravity_[A-Za-z0-9_.-]+", iid):
-                continue
-            key = hashlib.sha256(iid.encode()).hexdigest()
-            if (home / "providers" / "antigravity" / key / "usage-home").is_dir():
-                found[iid] = ["T3"]
-        # 自訂 T3 根目錄不能混入其他使用者環境的 DeskCat 資料。
-        if os.environ.get("APPDATA") and not os.environ.get("T3CODE_HOME"):
-            root = Path(os.environ["APPDATA"]) / "t3-deskcat" / "agy-profiles"
+            if re.fullmatch(r"antigravity_[A-Za-z0-9_.-]+", path.stem):
+                names.add(path.stem)
+        if not os.environ.get("T3CODE_HOME"):
+            root = account_pool.deskcat_config_dir() / "agy-profiles"
+            # DeskCat 會把前綴轉成小寫，但雜湊使用原始大小寫。
+            known = {hashlib.sha256(("ag:" + iid).encode()).hexdigest()[:10]: iid for iid in names}
             for path in root.glob("antigravity_*-*"):
-                iid, _, suffix = path.name.rpartition("-")
-                if iid in registered or not re.fullmatch(r"antigravity_[a-z0-9_.-]+", iid):
+                prefix, _, suffix = path.name.rpartition("-")
+                if not re.fullmatch(r"antigravity_[A-Za-z0-9_.-]+", prefix) or not path.is_dir():
                     continue
+                iid = known.get(suffix, prefix)
                 digest = hashlib.sha256(("ag:" + iid).encode()).hexdigest()
-                if suffix == digest[:10] and path.is_dir():
-                    found.setdefault(iid, []).append("DeskCat")
+                if suffix == digest[:10] and prefix.lower() == iid.lower().rstrip(".")[:48]:
+                    names.add(iid)
+                    if iid not in registered:
+                        found[iid] = ["DeskCat"]
+                elif re.fullmatch(r"[0-9a-f]{10}", suffix) and suffix not in known:
+                    # 僅存小寫或截短前綴時，無法從雜湊還原原始實例名。
+                    found[f"未識別目錄-{suffix}"] = ["DeskCat"]
+
+        # 快取檔名只協助還原實例名稱。沒有對應名稱的目錄仍要列出，不能拿來派工。
+        by_hash = {hashlib.sha256(iid.encode()).hexdigest(): iid for iid in names}
+        root = home / "providers" / "antigravity"
+        for path in root.glob("*/usage-home"):
+            key = path.parent.name
+            if not re.fullmatch(r"[0-9a-f]{64}", key) or not path.is_dir():
+                continue
+            iid = by_hash.get(key, f"未識別目錄-{key[:12]}")
+            if iid not in registered:
+                found.setdefault(iid, []).insert(0, "T3")
     except OSError:
         return None
     return dict(sorted(found.items()))

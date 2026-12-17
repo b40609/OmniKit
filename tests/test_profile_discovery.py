@@ -42,3 +42,23 @@ def test_profile_sources_and_registration(tmp_path):
         assert dispatch.profile_notice({}) == ""
         os.environ["T3CODE_HOME"] = str(home.parent)
         assert accounts.unregistered_profiles() == {"antigravity_both": ["T3"], "antigravity_t3": ["T3"]}
+
+
+def test_missing_settings_and_cache_without_host_appdata(tmp_path):
+    home = tmp_path / "isolated"
+    with patch.dict(os.environ, homes.isolated_environ(home), clear=True):
+        assert accounts.unregistered_profiles() == {}
+        os.environ["APPDATA"] = str(tmp_path / "outside")
+        for base, iid in ((tmp_path / "outside", "antigravity_outside"), (home / ".config", "antigravity_Work")):
+            suffix = hashlib.sha256(("ag:" + iid).encode()).hexdigest()[:10]
+            (base / "t3-deskcat" / "agy-profiles" / (iid + "-" + suffix)).mkdir(parents=True)
+        assert accounts.unregistered_profiles() == {"antigravity_Work": ["DeskCat"]}
+        del os.environ["APPDATA"]
+        key = hashlib.sha256(b"antigravity_unknown").hexdigest()
+        (accounts.t3_home() / "providers" / "antigravity" / key / "usage-home").mkdir(parents=True)
+        assert accounts.unregistered_profiles() == {"antigravity_Work": ["DeskCat"],
+                                                    "未識別目錄-" + key[:12]: ["T3"]}
+        suffix = hashlib.sha256(b"ag:antigravity_Mixed").hexdigest()[:10]
+        desk = home / ".config" / "t3-deskcat" / "agy-profiles"
+        (desk / ("antigravity_mixed-" + suffix)).mkdir()
+        assert accounts.unregistered_profiles()["未識別目錄-" + suffix] == ["DeskCat"]
