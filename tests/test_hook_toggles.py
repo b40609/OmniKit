@@ -133,11 +133,10 @@ def test_warroom_hook_kit_toggle_across_claude_codex_and_antigravity(tmp_path: P
     now = datetime.now(UTC)
     home = tmp_path / "home"
     state = home / ".omnikit"
-    # 專案目錄放在 tmp_path 外的模擬（用隔離 TEMP 讓 tmp_path 不被 mem_gate 視為系統 TEMP）
+    # 專案路徑須位於系統暫存目錄（Windows TEMP 與 Linux /tmp）之外，使用不存在於磁碟的虛擬路徑（同 warroom_hook.selftest）
     fake_tmp = tmp_path / "isolated-tmp"
     fake_tmp.mkdir(parents=True)
-    proj = home / "workspace" / "demo-proj"
-    proj.mkdir(parents=True)
+    proj = Path.home() / "omnikit-hook-toggles-demo-proj"
     _write_snapshot(state, proj, now)
     now_md = state / "status" / "Demo" / "NOW.md"
     now_md.parent.mkdir(parents=True, exist_ok=True)
@@ -148,6 +147,7 @@ def test_warroom_hook_kit_toggle_across_claude_codex_and_antigravity(tmp_path: P
         "OMNIKIT_STATE_DIR": str(state),
         "TEMP": str(fake_tmp),
         "TMP": str(fake_tmp),
+        "TMPDIR": str(fake_tmp),
     }
 
     # 預設（無 kit.yaml）：三家皆有戰情輸出
