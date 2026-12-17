@@ -750,6 +750,10 @@ def check(
             hints=r.hints,
         )
     r.triggered = r.label or bool(r.done_paths) or (bool(fg_hits) and bool((message or "").strip()))
+    if cwd and (r.triggered or claims_done_plain or (
+        not has_non_done_status and re.search(r"全部.{0,20}(?:接通|接上|實作)", stripped_msg)
+    )) and (Path(cwd) / "ACCEPTANCE.json").is_file():
+        r.hints.append(("decision-evidence", "另跑 acceptance.py verify 核對決策與實測，回執無法證明操作結果"))
     if not r.triggered:
         return r
     if fg_hits:
@@ -1207,7 +1211,12 @@ def handle(data: dict, env=None, runner=None):
     r, agy, mode, event = ev.result, ev.agy, ev.mode, ev.event
     allow = {} if agy else None
     _capture_papercuts_best_effort(data, env, agy=agy, event=event)
-    if r is None or not r.triggered:
+    if r is None:
+        return allow
+    if not r.triggered:
+        for rule, _ in r.hints:
+            if rule == "decision-evidence":
+                record_tripwire(rule, ev.session_id, agy, mode, event, env)
         return allow
     for rule, _ in r.problems + r.hints:
         record_tripwire(rule, ev.session_id, agy, mode, event, env)
@@ -1237,7 +1246,8 @@ def main() -> int:
 
 def describe(r: Result) -> list:
     if not r.triggered:
-        return ["判斷：沒有完工宣稱，不檢查"]
+        return (["判斷：未觸發回執檢查"] + [f"  提示 {k}：{v}" for k, v in r.hints]
+                if r.hints else ["判斷：沒有完工宣稱，不檢查"])
     lines = [f"判斷：{'有缺口（擋下模式會擋）' if r.problems else '通過'}"
              + (f"；回執在 {r.receipt_from}" if r.receipt_from else "")]
     lines += [f"  缺口 {rule}：{text}" for rule, text in r.problems]

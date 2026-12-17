@@ -55,6 +55,12 @@ disable-model-invocation: true
 3. Claude 桌面版：直接開新對話接手，簡報裡寫交接檔路徑。其他介面：給使用者一句可以貼進新對話的起始 prompt：「讀 <交接檔路徑> 接著做」。
 4. 收尾記憶：`omnikit-mem summary "<一到三句：做了什麼、結論、沒做完的>"`；這場找到的根因各記一條 `omnikit-mem pitfall "<根因>"`。下一場開場會自動帶入這句摘要（盲審與評測對話不寫）。
 
+## 決策繼承（有 ACCEPTANCE.json 或交接指向私有清單時）
+
+- 交接前逐條保留目的、定案、原件行號、附件、取代關係、狀態與實測範圍。記下清單位置、受測目錄、baseline、version 與未驗項。首次用 `uv run engine/scripts/acceptance.py resume` 盤點，`compared=false` 不能當成歷史核對。
+- 接手、換模型或壓縮後先重讀原件及附件，另寫本次讀取紀錄，跑 `uv run engine/scripts/acceptance.py resume --baseline <交接指紋> --review read.json`。核對 active、retired 及改選，缺件或指紋異動先查原決定，不用重算新指紋掩蓋差異。只讓明確改選的子項失效。既有定案不重問。
+- 私有清單加 `--manifest <清單> --project <受測目錄>`。詳見 [格式與驗收範例](../omnikit-verify/references/acceptance.md)。不啟用背景工作。
+
 ## 接手
 
 1. 先跑 `status.py sync`（專案有遠端也同步專案 repo），讀 `~/.omnikit/status/<專案代號>/NOW.md`。
