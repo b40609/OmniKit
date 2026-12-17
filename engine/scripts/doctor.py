@@ -253,12 +253,33 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
     if "antigravity" in agents:
         sj = env.home / ".gemini" / "config" / "skills.json"
         want_p = sync.agy_posix_skills_path(src_root)
-        doc = sync.read_json_nobom(sj) if sj.is_file() else {}
-        matched = next((e for e in (doc.get("entries") or []) if isinstance(e, dict) and e.get("path") == want_p), None)
-        if matched is not None and set(matched.get("exclude") or []) == skipped:
+
+        def _has_wanted_entry(sj_path: Path) -> bool:
+            if not sj_path.is_file():
+                return False
+            try:
+                s_doc = sync.read_json_nobom(sj_path)
+            except (OSError, ValueError):
+                return False
+            if not isinstance(s_doc, dict):
+                return False
+            m_entry = next((e for e in (s_doc.get("entries") or []) if isinstance(e, dict) and e.get("path") == want_p), None)
+            return m_entry is not None and set(m_entry.get("exclude") or []) == skipped
+
+        gem_ok = _has_wanted_entry(sj)
+        t3_profiles_sk, t3_err_sk = homes.t3_antigravity_profiles(env.home, env.environ)
+        unsynced_t3 = [
+            f.instance
+            for f in ([] if t3_err_sk else t3_profiles_sk)
+            if f.path.is_dir() and not _has_wanted_entry(f.path / "config" / "skills.json")
+        ]
+        if gem_ok and not unsynced_t3:
             out.append(row("skills", "Antigravity", "config/skills.json", OK, f"參照 {want_p}"))
-        else:
+        elif not gem_ok:
             out.append(row("skills", "Antigravity", "config/skills.json", FAIL, f"未正確參照 {want_p}：跑 sync.py sync"))
+        else:
+            inst_preview = "、".join(unsynced_t3[:5]) + (f" 等 {len(unsynced_t3)} 個" if len(unsynced_t3) > 5 else "")
+            out.append(row("skills", "Antigravity", "config/skills.json", FAIL, f"T3 實例未同步參照 {want_p}（{inst_preview}）：跑 sync.py sync"))
         ag_dups = _find_duplicate_skill_names(env.home / ".gemini" / "config" / "skills")
         if ag_dups:
             desc = "；".join(f"{nm}（{', '.join(dirs)}）" for nm, dirs in ag_dups[:5])
