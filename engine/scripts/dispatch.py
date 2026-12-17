@@ -1678,7 +1678,9 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                 breadth = 0
                 if band == 0 and not budget.get("expiring") and i != "native":
                     spec = ((mine or {}).get("instances") or {}).get(i, {})
-                    breadth = len(set(validated_instance_classes(pol, spec.get("classes"), driver=cls["driver"])))
+                    registered = validated_instance_classes(pol, spec.get("classes"), driver=cls["driver"])
+                    breadth = len({pol["model_classes"][key]["model"] for key in registered
+                                   if pol["model_classes"][key]["model"].startswith("gemini-") and i in usable(key)})
                 return band, budget.get("pending", 0), breadth
 
             inst.sort(key=capacity_key)
@@ -4640,18 +4642,21 @@ def effective_policy(pol, state=None):
     return eff
 
 
-def account_audit(live, options, picked):
+def account_audit(live, options, picked, floor=None):
     """沿用同一次選路快照與適用選項，逐帳列出兩個視窗和排除原因，不重新探測。"""
     import account_pool
 
     quotas = {q["instance"]: q for key in ("codex_quotas", "claude_quotas") for q in live.get(key, ())}
-    gemini = live.get("agy_selection", {}).get("gemini", {})
-    quotas.update({c["instance"]: c.get("bucket_status") or {} for c in gemini.get("candidates", ())})
+    now = datetime.now(UTC)
+    agy = {(c["instance"], bucket): c.get("bucket_status") or {}
+           for bucket, selection in live.get("agy_selection", {}).items()
+           for c in selection.get("candidates", ())}
 
     def window(q, key):
         reset = account_pool.parse_ts(q.get(key + "_resets_at"))
         pct = q.get(key + "_remaining_pct")
-        if q.get(key + "_reset_passed") or (q.get("stale") and not reset):
+        if (q.get(key + "_reset_passed") or (reset and reset <= now)
+                or q.get("status") in ("stale", "reset_passed", "expired") or q.get("stale")):
             pct = None
         value = "未知" if pct is None else f"{pct:g}%"
         return value + (" 重置 " + reset.astimezone().isoformat(timespec="minutes") if reset else " 重置未知")
@@ -4659,35 +4664,57 @@ def account_audit(live, options, picked):
     result = []
     for row in live.get("rows", ()):
         iid = row["id"]
-        q = quotas.get(iid, {})
-        reasons = []
-        if row.get("in_t3") is False:
-            reasons.append("T3 未連接或實例已移除")
-        elif row.get("enabled") is False:
-            reasons.append("T3 已停用")
-        elif row.get("driver") == "antigravity" and row.get("owner") != "self":
-            reasons.append("未登記本人持有 owner: self")
-        elif not row["auto"][0]:
-            reasons.append(row["auto"][1])
+        driver = row["driver"]
+        relevant = [o for o in options if o["class"] in row["classes"] or iid in o.get("instances", ())]
+        if driver == "antigravity":
+            buckets = {account_pool.bucket_of(driver, o["model"]) for o in relevant}
+            if not buckets:
+                buckets = {"3p" if c == "antigravity-opus" else "gemini" for c in row["classes"]} or {"gemini"}
         else:
-            for o in options:
-                standby = o.get("standby") or {}
-                blocked = [*o.get("blocked", ()), *standby.get("blocked", ())]
-                why = next((b["why"] for b in blocked if b["instance"] == iid), None)
-                if iid in o["instances"] or iid in standby.get("instances", ()):
-                    why = "已選" if iid == picked.get("instance") and o["class"] == picked.get("class") else "候選"
-                elif o["class"] in row["classes"] and not why:
-                    why = o.get("filtered") or "政策未採用"
-                if why:
-                    reasons.append(f"{o['class']} {why}")
-        if not reasons:
-            allowed = "、".join(row["classes"]) or "無"
-            reasons.append(f"無符合本次任務及授權的模型（登記類別 {allowed}）")
-        reason = "、".join(dict.fromkeys(reasons))
-        result.append({"instance": iid, "classes": row["classes"], "reason": reason,
-                       "weekly": window(q, "weekly"), "five_hour": window(q, "five_hour"),
-                       "bucket": "Gemini" if row["driver"] == "antigravity" else row["driver"]})
+            buckets = {driver}
+        for bucket in sorted(buckets):
+            q = agy.get((iid, bucket), {}) if driver == "antigravity" else quotas.get(iid, {})
+            reasons = []
+            if iid == picked.get("instance") and any(o["class"] == picked.get("class") for o in relevant
+                    if driver != "antigravity" or account_pool.bucket_of(driver, o["model"]) == bucket):
+                reasons.append(f"{picked['class']} 已選")
+            elif row.get("in_t3") is False and iid != "claudeAgent":
+                reasons.append("T3 未連接或實例已移除")
+            elif row.get("enabled") is False:
+                reasons.append("T3 已停用")
+            elif driver == "antigravity" and row.get("owner") != "self":
+                reasons.append("未登記本人持有 owner: self")
+            elif not row["auto"][0]:
+                reasons.append(row["auto"][1])
+            elif floor:
+                reasons.append(floor["headline"])
+            else:
+                for o in relevant:
+                    if driver == "antigravity" and account_pool.bucket_of(driver, o["model"]) != bucket:
+                        continue
+                    why = next((b["why"] for b in o.get("blocked", ()) if b["instance"] == iid), None)
+                    if o["skip"]:
+                        why = why or _skip_reason(o)
+                    elif iid in o["instances"]:
+                        why = "候選"
+                    if why:
+                        reasons.append(f"{o['class']} {why}")
+            if not reasons:
+                allowed = "、".join(row["classes"]) or "無"
+                reasons.append(f"無符合本次任務及授權的模型（登記類別 {allowed}）")
+            result.append({"instance": iid, "classes": row["classes"], "reason": "、".join(dict.fromkeys(reasons)),
+                           "weekly": window(q, "weekly"), "five_hour": window(q, "five_hour"),
+                           "bucket": "Gemini" if bucket == "gemini" else bucket})
     return result
+
+
+def audit_message(text, rows):
+    detail = account_audit_text(rows)
+    full = text + "\n" + detail
+    if len(full.encode()) <= BRIEF_MAX_BYTES:
+        return full
+    hint = f"\n已核對 {len(rows)} 筆額度，完整原因與重置時間見 --json（不加 --track）"
+    return text + hint if len((text + hint).encode()) <= BRIEF_MAX_BYTES else text
 
 
 def account_audit_text(rows):
@@ -4734,7 +4761,7 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
         has_second_opinion = any(o["kind"] == "second_opinion" and takes(o) for o in lv["options"])
         if not has_second_opinion:
             review = {"source": "none", "author_class": author_class,
-                      "why": "這一級政策沒有設第二意見審查"}
+                      "policy_missing": True, "why": "這一級政策沒有設第二意見審查"}
         else:
             swap = next((s for s in (burn or {}).get("swaps") or []
                          if (burn or {}).get("triggered") and s.get("author_class") == author_class), None)
@@ -4784,7 +4811,7 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                 return _family_ok(o) and (not o["skip"] or _standby(o) is not None)
 
             if audit_options is not None:
-                audit_options.extend(o for o in lv["options"] if _family_ok(o))
+                audit_options.extend((_standby(o) if o["skip"] else None) or o for o in lv["options"] if _family_ok(o))
             cross = next((o for o in lv["options"] if _cross_eligible(o)), None)
             if cross is not None and cross["skip"]:
                 cross = _standby(cross)
@@ -5639,14 +5666,16 @@ def main(argv=None):
                           "refactor_checklist": refactor_checklist(args.desc), "work_id": args.work, "project": project,
                           "review_breaker": breaker, "review_scope": review_scope, "test_tampering_alert": tamper_alert})
                 picked = (b.get("review") if args.author_class else b.get("primary")) or {}
-                b["account_audit"] = account_audit(live, audit_options, picked)
+                no_policy = picked.get("policy_missing")
+                floor = None if args.author_class else b.get("floor_blocked")
+                b["account_audit"] = [] if no_policy else account_audit(live, audit_options, picked, floor)
                 if args.track:
                     try:
                         b["brief_id"], path = write_pending(state, b)
                     except SystemExit as exc:
                         if picked.get("class") or not b["account_audit"]:
                             raise
-                        raise SystemExit(f"{exc}\n" + account_audit_text(b["account_audit"])) from None
+                        raise SystemExit(audit_message(str(exc), b["account_audit"])) from None
                     b["pending_file"] = str(path)
                     if is_rev_req and path is not None and not Path(path).is_file():
                         with _BREAKER_LOCK:
@@ -5672,7 +5701,7 @@ def main(argv=None):
                             _INFLIGHT_REVIEWS[reserved_slot] = rem
         text = brief_text(b, runner=_runner())
         if not picked.get("class") and b["account_audit"]:
-            text += "\n" + account_audit_text(b["account_audit"])
+            text = audit_message(text, b["account_audit"])
         b["text_bytes"] = len(text.encode("utf-8"))
         print(json.dumps(b, ensure_ascii=False, indent=2) if args.json else text)
         return 0

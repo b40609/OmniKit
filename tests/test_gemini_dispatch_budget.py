@@ -367,3 +367,45 @@ def test_expired_login_cannot_win_with_full_quota(isolated):
     assert b["review"]["instances"] == ["ag_ok"]
     audit = dispatch.account_audit(live, options, b["review"])
     assert "auth_expired" in next(r["reason"] for r in audit if r["instance"] == "ag_expired")
+
+
+def test_capacity_counts_only_usable_gemini_models(isolated):
+    state, pol, mine, add = isolated
+    add("ag_late", 90, hours=96, classes=["gemini-carbon"])
+    add("ag_early", 90, hours=60, classes=["gemini-carbon", "antigravity-opus"])
+    add("ag_limited", 90, hours=70, models=["gemini-4-carbon"])
+    live = dispatch.live_view(pol, mine, ROOT / "data", state, "codex")
+    brief = dispatch.brief_pick(pol, mine, live["table"], live["burn"], "verify", "codex")
+    assert brief["review"]["instances"] == ["ag_early", "ag_limited", "ag_late"]
+
+
+def test_audit_respects_bucket_expiration_and_actual_eligibility():
+    base = {"auto": (True, ""), "enabled": True, "owner": "self"}
+    cl = dict(base, id="claudeAgent", driver="claudeAgent", classes=["claude-opus"], in_t3=False)
+    ag = dict(base, id="ag_main", driver="antigravity", classes=["antigravity-opus"])
+    past = (datetime.now(UTC) - timedelta(days=1)).isoformat()
+    live = {"rows": [cl, ag], "claude_quotas": [
+        {"instance": "claudeAgent", "weekly_remaining_pct": 0, "weekly_resets_at": past,
+         "five_hour_remaining_pct": 0, "status": "stale"}],
+        "agy_selection": {k: {"candidates": [{"instance": "ag_main", "bucket_status": {"weekly_remaining_pct": pct}}]}
+                          for k, pct in [("3p", 0), ("gemini", 100)]}}
+    options = [{"class": "claude-opus", "model": "claude-opus-5-5", "instances": ["claudeAgent"], "skip": False},
+               {"class": "antigravity-opus", "model": "claude-opus-5-5", "instances": [], "skip": True,
+                "standby": {"instances": ["ag_main"]}, "superseded": "claude-opus"}]
+    a, b = dispatch.account_audit(live, options, {"instance": "claudeAgent", "class": "claude-opus"})
+    assert "已選" in a["reason"] and a["weekly"].startswith("未知") and a["five_hour"].startswith("未知")
+    assert b["bucket"] == "3p" and b["weekly"].startswith("0%") and "候選" not in b["reason"]
+    assert all(r["reason"] == "停派" for r in dispatch.account_audit(live, options, {}, {"headline": "停派"}))
+    assert len(dispatch.audit_message("沒有路由", [a, b] * 100).encode()) <= dispatch.BRIEF_MAX_BYTES
+
+
+@pytest.mark.parametrize("task", ["docs", "readonly"])
+def test_no_review_policy_does_not_blame_accounts(isolated, capsys, task):
+    _, _, _, add = isolated
+    add("ag_main", 85)
+    args = ["brief", "--task", task, "--author-class", "codex", "--work", "example", "--project", "Example"]
+    assert dispatch.main(args) == 0
+    message = capsys.readouterr().out.rstrip()
+    assert "無符合本次任務" not in message and len(message.encode()) <= dispatch.BRIEF_MAX_BYTES
+    assert dispatch.main([*args, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["account_audit"] == []
