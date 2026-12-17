@@ -27,6 +27,10 @@ import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
 MAX_BYTES = 600
 MAX_AGE_H = 24.0
 OFF_VALUES = frozenset({"0", "off", "false", "no", "none"})
@@ -34,13 +38,22 @@ ON_VALUES = frozenset({"1", "on", "true", "yes"})
 KIND_LABEL = {"needs_me": "輪到你", "harvestable": "可收割", "running": "在跑", "sick": "病態"}
 
 
+def _ensure_scripts_path() -> None:
+    if _SCRIPTS_DIR not in sys.path:
+        sys.path.insert(0, _SCRIPTS_DIR)
+
+
 def state_dir(env: dict[str, str] | None = None) -> Path:
     e = os.environ if env is None else env
-    raw = (e.get("OMNIKIT_STATE_DIR") or e.get("OMNIKIT_STATE") or "").strip()
+    raw = str(e.get("OMNIKIT_STATE_DIR") or "").strip()
     if raw:
         return Path(raw)
-    home = (e.get("USERPROFILE") or e.get("HOME") or "").strip()
-    return (Path(home) if home else Path.home()) / ".omnikit"
+    keys = ("USERPROFILE", "HOME") if os.name == "nt" else ("HOME", "USERPROFILE")
+    for k in keys:
+        val = str(e.get(k) or "").strip()
+        if val:
+            return Path(val) / ".omnikit"
+    return Path.home() / ".omnikit"
 
 
 def is_enabled(state_dir_path: Path | None = None, *, env: dict[str, str] | None = None) -> bool:
@@ -57,19 +70,14 @@ def is_enabled(state_dir_path: Path | None = None, *, env: dict[str, str] | None
     if raw_flag in ON_VALUES:
         return True
     sdir = state_dir_path if state_dir_path is not None else state_dir(e)
-    kit_f = sdir / "kit.yaml"
-    if kit_f.is_file():
-        try:
-            here = str(Path(__file__).resolve().parent)
-            if here not in sys.path:
-                sys.path.insert(0, here)
-            import output_budget
+    try:
+        _ensure_scripts_path()
+        import output_budget
 
-            parsed = output_budget.parse_kit_profile_hooks(kit_f.read_text(encoding="utf-8-sig", errors="replace"))
-            if parsed.get("warroom_hook") is False:
-                return False
-        except OSError:
-            pass
+        if output_budget.read_kit_profile_hooks(sdir).get("warroom_hook") is False:
+            return False
+    except OSError:
+        pass
     return True
 
 
@@ -113,6 +121,7 @@ def project_for_cwd(
         return None
     # 直接匹配與 linked worktree 都由同一組 G1–G7 判定，隔離檢查失敗時靜默。
     try:
+        _ensure_scripts_path()
         import mem_gate
 
         projects = [p for p in doc.get("projects") or [] if isinstance(p, dict) and p.get("id") and p.get("path")]
@@ -235,7 +244,7 @@ def decide_context(
     e = os.environ if env is None else env
     if state_dir_override is not None:
         sdir = state_dir_override
-    elif (e.get("OMNIKIT_STATE_DIR") or e.get("OMNIKIT_STATE") or "").strip():
+    elif str(e.get("OMNIKIT_STATE_DIR") or "").strip():
         sdir = state_dir(e)
     elif home is not None:
         sdir = Path(home) / ".omnikit"

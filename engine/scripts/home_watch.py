@@ -47,16 +47,13 @@ def is_enabled(state: Path = STATE, environ: dict[str, str] | None = None) -> bo
         return False
     if raw_flag in ON_VALUES:
         return True
-    kit_f = Path(state) / "kit.yaml"
-    if kit_f.is_file():
-        try:
-            import output_budget
+    try:
+        import output_budget
 
-            parsed = output_budget.parse_kit_profile_hooks(kit_f.read_text(encoding="utf-8-sig", errors="replace"))
-            if parsed.get("home_watch") is False:
-                return False
-        except OSError:
-            pass
+        if output_budget.read_kit_profile_hooks(Path(state)).get("home_watch") is False:
+            return False
+    except OSError:
+        pass
     return True
 
 

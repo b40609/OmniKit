@@ -1242,7 +1242,8 @@ def _ver_tuple(raw: str) -> tuple[int, ...]:
 
 
 def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | None = None,
-                  claude_dirs: list[Path] | None = None, head_rev: str | None = None) -> list[dict]:
+                  claude_dirs: list[Path] | None = None, head_rev: str | None = None,
+                  environ: dict[str, str] | None = None) -> list[dict]:
     """M1 第 0 層入口：驗證 warroom_hook.py 的定義與實際安裝狀態、snapshot.json 結構與 schema v2、掉 pin 主線。"""
     out = []
     wired = any(script == claude_allow.WARROOM and event == "SessionStart" for event, script, _ in claude_allow.HOOKS)
@@ -1254,8 +1255,15 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
         if inst_ok:
             import warroom_hook as _wh_mod
 
-            if not _wh_mod.is_enabled(state, env={}):
+            eff_env = os.environ if environ is None else environ
+            file_on = _wh_mod.is_enabled(state, env={})
+            eff_on = _wh_mod.is_enabled(state, env=eff_env)
+            if not file_on and not eff_on:
                 inst_detail = f"{inst_detail}（已於 kit.yaml 設為關閉，開場靜默）"
+            elif not file_on and eff_on:
+                inst_detail = f"{inst_detail}（kit.yaml 設為關閉，但目前受環境變數 OMNIKIT_WARROOM_HOOK 覆寫為啟用）"
+            elif file_on and not eff_on:
+                inst_detail = f"{inst_detail}（目前受環境變數設為關閉，開場靜默）"
         out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）",
                        OK if inst_ok else WARN, inst_detail))
     snap = state / "cockpit" / "snapshot.json"

@@ -281,7 +281,21 @@ def _unquote_yaml_scalar(raw: str) -> str:
     return s
 
 
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+
+
+def _is_unquoted_yaml_null(raw: str) -> bool:
+    s = raw.strip()
+    if not s:
+        return True
+    if len(s) >= 2 and ((s[0] == "'" and s[-1] == "'") or (s[0] == '"' and s[-1] == '"')):
+        return False
+    return s.lower() in ("null", "~")
+
+
 def _parse_hook_bool(raw: str) -> bool | None:
+    if _is_unquoted_yaml_null(raw):
+        return None
     val = _unquote_yaml_scalar(raw).strip().lower()
     if not val:
         return None
@@ -292,12 +306,85 @@ def _parse_hook_bool(raw: str) -> bool | None:
     return None
 
 
-def parse_kit_profile_hooks(txt: str) -> dict[str, bool]:
-    """純標準庫解析 kit.yaml 中 active_profile.hooks（支援縮排區塊、純量 off／false 與單行 flow mapping）。
+def _parse_hooks_value(rest: str) -> dict[str, bool]:
+    """解析單行 hooks 值（純量布林或 flow mapping）；非合法值回空 dict。"""
+    s = rest.strip()
+    if not s or s.startswith("["):
+        return {}
+    if s.startswith("{"):
+        if not s.endswith("}"):
+            return {}
+        res: dict[str, bool] = {}
+        for part in _split_top_level_flow(s[1:-1]):
+            fkv = _split_top_level_kv(part)
+            if fkv is None:
+                continue
+            fk = _unquote_yaml_scalar(fkv[0])
+            if fk not in ("warroom_hook", "home_watch"):
+                continue
+            fv = fkv[1].strip()
+            if not fv or fv[0] in ("{", "["):
+                res.pop(fk, None)
+                continue
+            parsed_b = _parse_hook_bool(fv)
+            if parsed_b is None:
+                res.pop(fk, None)
+            else:
+                res[fk] = parsed_b
+        return res
+    parsed_all = _parse_hook_bool(s)
+    if parsed_all is not None:
+        return {"warroom_hook": parsed_all, "home_watch": parsed_all}
+    return {}
+
+
+def _parse_hooks_from_profile_flow(prof_flow: str) -> dict[str, bool]:
+    """解析 profile 本身為單行 flow mapping（如 demo: {hooks: {warroom_hook: false}}）時的 hooks 設定。"""
+    s = prof_flow.strip()
+    if not (s.startswith("{") and s.endswith("}")):
+        return {}
+    res: dict[str, bool] = {}
+    for part in _split_top_level_flow(s[1:-1]):
+        kv = _split_top_level_kv(part)
+        if kv is None or _unquote_yaml_scalar(kv[0]) != "hooks":
+            continue
+        res = _parse_hooks_value(kv[1])
+    return res
+
+
+def _legacy_profile_name(state_dir: Path) -> str:
+    """對齊 profiles.chosen(state)：讀取 profile.json 中的合法 profile 名稱，無效時回傳 default。"""
+    pf = Path(state_dir) / "profile.json"
+    if not pf.is_file():
+        return "default"
+    try:
+        doc = json.loads(pf.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return "default"
+    name = doc.get("profile") if isinstance(doc, dict) else None
+    return name if isinstance(name, str) and _PROFILE_NAME_RE.match(name) else "default"
+
+
+def read_kit_profile_hooks(state_dir: Path) -> dict[str, bool]:
+    """純標準庫從狀態目錄讀取 active_profile.hooks（無 active_profile 時對齊 kit.load 退回 profile.json）。"""
+    sdir = Path(state_dir)
+    kit_f = sdir / "kit.yaml"
+    if not kit_f.is_file():
+        return {}
+    try:
+        txt = kit_f.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return {}
+    return parse_kit_profile_hooks(txt, default_active=_legacy_profile_name(sdir))
+
+
+def parse_kit_profile_hooks(txt: str, *, default_active: str = "default") -> dict[str, bool]:
+    """純標準庫解析 kit.yaml 中 active_profile.hooks（支援引號鍵、縮排區塊、純量 off／false 與單行 flow mapping）。
     僅回傳明確設定且合法的 warroom_hook／home_watch 布林值；未設或非法值由呼叫端維持預設 True。"""
     txt = txt.lstrip("\ufeff")
     lines = _split_lines_strict(txt)
-    active = "default"
+    fallback_active = (default_active or "default").strip() or "default"
+    active = fallback_active
     for line in lines:
         if line.startswith("\t"):
             continue
@@ -309,8 +396,11 @@ def parse_kit_profile_hooks(txt: str) -> dict[str, bool]:
         kv = _split_top_level_kv(clean.strip())
         if kv is None or _unquote_yaml_scalar(kv[0]) != "active_profile":
             continue
-        cand = _unquote_yaml_scalar(kv[1]).strip()
-        active = "default" if (not cand or cand.lower() in ("null", "~")) else cand
+        if _is_unquoted_yaml_null(kv[1]):
+            active = fallback_active
+        else:
+            cand = _unquote_yaml_scalar(kv[1]).strip()
+            active = cand if cand else fallback_active
 
     in_profiles = False
     prof_indent: int | None = None
@@ -329,21 +419,44 @@ def parse_kit_profile_hooks(txt: str) -> dict[str, bool]:
         indent = len(clean) - len(clean.lstrip(" "))
         stripped = clean.strip()
         if indent == 0:
-            in_profiles = stripped == "profiles:"
+            in_profiles = in_target_prof = in_hooks = False
             prof_indent = field_indent = hooks_indent = None
-            in_target_prof = in_hooks = False
+            kv = _split_top_level_kv(stripped)
+            if kv is not None and _unquote_yaml_scalar(kv[0]) == "profiles":
+                out.clear()
+                prest_top = kv[1].strip()
+                if not prest_top:
+                    in_profiles = True
+                elif prest_top.startswith("{") and prest_top.endswith("}"):
+                    for part in _split_top_level_flow(prest_top[1:-1]):
+                        pkv_top = _split_top_level_kv(part)
+                        if pkv_top is not None and _unquote_yaml_scalar(pkv_top[0]) == active:
+                            out = _parse_hooks_from_profile_flow(pkv_top[1])
             continue
         if not in_profiles:
             continue
         if prof_indent is None:
             prof_indent = indent
-        if indent == prof_indent and stripped.endswith(":"):
-            pname = _unquote_yaml_scalar(stripped[:-1])
-            in_target_prof = pname == active
-            if in_target_prof:
-                out.clear()
+        if indent == prof_indent:
             field_indent = hooks_indent = None
             in_hooks = False
+            pkv = _split_top_level_kv(stripped)
+            if pkv is None:
+                in_target_prof = False
+                continue
+            pname = _unquote_yaml_scalar(pkv[0])
+            prest = pkv[1].strip()
+            if pname == active:
+                out.clear()
+                if not prest:
+                    in_target_prof = True
+                elif prest.startswith("{") and prest.endswith("}"):
+                    out = _parse_hooks_from_profile_flow(prest)
+                    in_target_prof = False
+                else:
+                    in_target_prof = False
+            else:
+                in_target_prof = False
             continue
         if indent <= prof_indent or not in_target_prof:
             if indent <= prof_indent:
@@ -362,26 +475,8 @@ def parse_kit_profile_hooks(txt: str) -> dict[str, bool]:
             rest = kv[1].strip()
             if not rest:
                 in_hooks = True
-            elif rest.startswith("{"):
-                if rest.endswith("}"):
-                    for part in _split_top_level_flow(rest[1:-1]):
-                        fkv = _split_top_level_kv(part)
-                        if fkv is None:
-                            continue
-                        fk = _unquote_yaml_scalar(fkv[0])
-                        fv = fkv[1].strip()
-                        if fk not in ("warroom_hook", "home_watch") or not fv or fv[0] in ("{", "["):
-                            continue
-                        parsed_b = _parse_hook_bool(fv)
-                        if parsed_b is not None:
-                            out[fk] = parsed_b
-            elif rest.startswith("["):
-                continue
             else:
-                parsed_all = _parse_hook_bool(rest)
-                if parsed_all is not None:
-                    out["warroom_hook"] = parsed_all
-                    out["home_watch"] = parsed_all
+                out.update(_parse_hooks_value(rest))
             continue
         if in_hooks and indent > field_indent:
             if hooks_indent is None:
@@ -392,11 +487,16 @@ def parse_kit_profile_hooks(txt: str) -> dict[str, bool]:
             if hkv is None:
                 continue
             hk = _unquote_yaml_scalar(hkv[0])
+            if hk not in ("warroom_hook", "home_watch"):
+                continue
             hv = hkv[1].strip()
-            if hk not in ("warroom_hook", "home_watch") or not hv or hv[0] in ("{", "["):
+            if not hv or hv[0] in ("{", "["):
+                out.pop(hk, None)
                 continue
             parsed_b = _parse_hook_bool(hv)
-            if parsed_b is not None:
+            if parsed_b is None:
+                out.pop(hk, None)
+            else:
                 out[hk] = parsed_b
     return out
 

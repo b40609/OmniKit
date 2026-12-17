@@ -284,6 +284,39 @@ def normalize_hooks(val: Any) -> dict[str, bool]:
     }
 
 
+def _merge_hooks_for_storage(existing: Any, patch_val: Any = None, *, has_patch: bool = False) -> dict[str, Any]:
+    """保留既有與補丁中的未知 hooks 鍵，僅將已知鍵正規化為布林值，避免寫回時丟失未知欄位。"""
+    known = normalize_hooks(existing)
+    unknowns: dict[str, Any] = {}
+    if isinstance(existing, dict):
+        for k, v in existing.items():
+            if k not in DEFAULT_HOOKS:
+                unknowns[k] = copy.deepcopy(v)
+    if not has_patch:
+        out: dict[str, Any] = {}
+        if isinstance(existing, dict):
+            for k, v in existing.items():
+                out[k] = known[k] if k in DEFAULT_HOOKS else copy.deepcopy(v)
+        for k, v in known.items():
+            out.setdefault(k, v)
+        return out
+    if isinstance(patch_val, dict):
+        out = {}
+        if isinstance(existing, dict):
+            for k, v in existing.items():
+                out[k] = known[k] if k in DEFAULT_HOOKS else copy.deepcopy(v)
+        for k, v in known.items():
+            out.setdefault(k, v)
+        for k, v in patch_val.items():
+            if k in DEFAULT_HOOKS:
+                out[k] = _normalize_hook_flag(v, DEFAULT_HOOKS[k])
+            else:
+                out[k] = copy.deepcopy(v)
+        return out
+    patched_known = normalize_hooks(patch_val)
+    return {**unknowns, **patched_known}
+
+
 def hook_toggles(state: Path | None = None, *, environ: dict[str, str] | None = None) -> dict[str, bool]:
     """純讀取目前 active_profile 的 hook 啟停設定（環境變數優先於 kit.yaml，零寫入）。"""
     doc = load(state)
@@ -455,7 +488,8 @@ def load(state: Path | None = None) -> dict[str, Any]:
     merged = copy.deepcopy(parsed)
     merged.setdefault("schema", SCHEMA_VERSION)
     merged.setdefault("rev", 0)
-    merged.setdefault("active_profile", legacy_prof)
+    if not merged.get("active_profile"):
+        merged["active_profile"] = legacy_prof
     merged.setdefault("onboarding_completed", merged["active_profile"] != "default")
     if not isinstance(merged.get("profiles"), dict):
         merged["profiles"] = {}
@@ -469,7 +503,7 @@ def load(state: Path | None = None) -> dict[str, Any]:
             pspec["tools"] = {tid: {"tier": "resident"} for tid in DEFAULT_ENABLED_TOOLS}
         pspec["done_check"] = normalize_done_check(pspec.get("done_check", "log"))
         pspec["output_budget"] = normalize_output_budget(pspec.get("output_budget"))
-        pspec["hooks"] = normalize_hooks(pspec.get("hooks"))
+        pspec["hooks"] = _merge_hooks_for_storage(pspec.get("hooks"))
         pspec.setdefault("overrides", {})
         pspec.setdefault("notes", "")
 
@@ -563,11 +597,7 @@ def _patch_in_lock(
                 else:
                     target_p["output_budget"] = normalize_output_budget(v)
             elif k == "hooks":
-                if isinstance(v, dict):
-                    merged_h = {**normalize_hooks(target_p.get("hooks")), **v}
-                    target_p["hooks"] = normalize_hooks(merged_h)
-                else:
-                    target_p["hooks"] = normalize_hooks(v)
+                target_p["hooks"] = _merge_hooks_for_storage(target_p.get("hooks"), v, has_patch=True)
             else:
                 target_p[k] = copy.deepcopy(v)
     if machine_patch:
