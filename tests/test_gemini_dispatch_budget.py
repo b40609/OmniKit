@@ -311,3 +311,59 @@ def test_burn_without_snapshot_checks_registered_model_usability(isolated):
             lv = dispatch.live_view(pol, mine, ROOT / "data", state, "claude",
                                     forced_burn=["ag_force"] if tag == "forced" else [])
             assert lv["burn"]["triggered"] is True and "antigravity" not in lv["burn"]["expiring"]
+
+def test_brief_audits_entire_inventory_on_failure(isolated, capsys):
+    state, _, mine, add = isolated
+    add("ag_low", 2)
+    add("ag_wrong", 91, models=["gemini-4-hydrogen"])
+    add("ag_manual", 99, classes=[])
+    add("ag_new", 100)
+    mine["instances"]["ag_new"].pop("owner")
+    add("ag_off", 100)
+    settings = state.parent / ".t3/userdata/settings.json"
+    doc = json.loads(settings.read_text(encoding="utf-8"))
+    doc["providerInstances"]["ag_off"]["enabled"] = False
+    del doc["providerInstances"]["ag_low"]
+    settings.write_text(json.dumps(doc), encoding="utf-8")
+    args = ["brief", "--agent", "codex", "--task", "verify", "--author-class", "codex",
+            "--project", "Example", "--work", "example"]
+    with pytest.raises(SystemExit) as exc:
+        dispatch.main([*args, "--track"])
+    error = str(exc.value)
+    assert all(iid in error for iid in mine["instances"])
+    assert "停用" in error and "移除" in error and "owner: self" in error
+    assert "manual_only" in error and "模型清單" in error and "重置" in error
+    assert not dispatch.list_pending(state)
+    capsys.readouterr()
+    assert dispatch.main([*args, "--json"]) == 0
+    audit = json.loads(capsys.readouterr().out)["account_audit"]
+    assert {r["instance"] for r in audit} == set(mine["instances"])
+
+
+def test_specialist_preserves_capacity_but_respects_expiry_and_load(isolated):
+    state, pol, mine, add = isolated
+    add("ag_multi", 90, hours=60)
+    add("ag_only", 85, hours=84, classes=["gemini-carbon"])
+
+    def pick():
+        live = dispatch.live_view(pol, mine, ROOT / "data", state, "codex")
+        return dispatch.brief_pick(pol, mine, live["table"], live["burn"], "verify", "codex")["review"]
+
+    assert pick()["instance"] == "ag_only"
+    add("ag_multi", 90, hours=1)
+    assert pick()["instance"] == "ag_multi"
+    dispatch.write_pending(state, {"task": "verify", "level": "verify", "review": pick(), "work_id": "example"})
+    assert pick()["instance"] == "ag_only"
+
+
+def test_expired_login_cannot_win_with_full_quota(isolated):
+    state, pol, mine, add = isolated
+    add("ag_expired", 100, hours=1)
+    add("ag_ok", 50)
+    pool.record_error(state, "ag_expired", "auth_expired", driver="antigravity")
+    live = dispatch.live_view(pol, mine, ROOT / "data", state, "codex")
+    options = []
+    b = dispatch.brief_pick(pol, mine, live["table"], live["burn"], "verify", "codex", audit_options=options)
+    assert b["review"]["instances"] == ["ag_ok"]
+    audit = dispatch.account_audit(live, options, b["review"])
+    assert "auth_expired" in next(r["reason"] for r in audit if r["instance"] == "ag_expired")
