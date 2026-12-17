@@ -39,6 +39,8 @@ uv run scripts/run.py show
   - Codex（GPT）額度來源（2026-11-30 起）：讀 T3 供應商快取 `~/.t3/caches/<實例 id>.json` 的 `usageLimits.windows`（`kind: session` 當 5 小時窗、`kind: weekly` 當週窗；只讀 windows 的數字與時間，不讀 auth 欄位）。週用量 >= `usage_signal.codex_weekly_threshold_pct`（80%）時，掛 `usage_gate` 的 GPT 審查選項自動跳過；多個 Codex 實例也照 `weekly-first` 排序（黏著狀態跟 Claude 分開記）。沒有窗口的實例（例如分享來的帳號）顯示「未知」。
   - 選號 `weekly-first`：距每週重置不到 48 小時、還沒用完的帳號最優先（快過期的額度先燒完，壓過 5 分鐘防震盪）；其次才照最快重置、剩餘額度與防震盪挑。
   - `failover [--purpose cross_review_claude|cross_review_gemini]`：依 `on_exhausted` 與即時狀態印出接手順序（跨家審查時自動跳過換回與作者同一家的步驟）。
+  - Gemini 自動選號先過授權與模型檢查。週與 5 小時各自扣掉同帳號 Gemini 待結任務的預留量，取較低者。剩餘 <= 5% 停派，> 5% 至 15% 僅保留給 high、higher、verify、architecture，> 15% 至 30% 優先讓給充足帳號，> 30% 正常。同一級先看待結工作量，再按重置時間排。已重置的舊數字不計，未知餘額排後，不能推斷尚有全額。
+  - 預估值僅用於選路。重要任務每筆預留週 3、5 小時 9 個百分點，其他每筆預留週 1、5 小時 3 個百分點。低於本次預估用量不派。實際消耗以新快照為準。沒有合格人選時停下，禁止自行改帳號權限、降檔或自審。
   - `select-claude [--persist]`：依策略（預設 `weekly-first`＋5 分鐘冷卻＋5 個百分點防震盪）在工作包邊界挑 Claude 實例。
   - `record-error`／`record-ok`／`pause`／`unpause`／`clear`／`alerts`：記錯誤或成功、手動暫停、清除狀態、檢視或發送通知（`validation_required`、`auth_expired`、`tos_banned` 也會由 `session_nudge.py` 在主線第一回合顯示一行提醒）。
 - 帳號或模型異動一律走下節。舊 `probe-plan` 仍可盤點既有模型，會略過政策的 `probe_classes`，不要照整批清單逐一試跑。

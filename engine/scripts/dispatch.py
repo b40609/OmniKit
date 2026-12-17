@@ -1611,7 +1611,7 @@ def verified_pairs(state):
 
 
 def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_order=None, verified=None, usage=None,
-             orders=None, depleted=None):
+             orders=None, depleted=None, gemini_limits=None):
     """每一級的選項，加上可以用的實例；沒有實例的標 skip。
     judge（accounts.annotate 給的）：(實例, 模型) → (能不能自動派, 原因)；不能派的實例移到 blocked 並附原因。
     model_note：模型被淘汰過濾時回原因（整個選項跳過）。
@@ -1636,13 +1636,18 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
     if AGENT_DRIVER.get(agent):
         configured_drivers.add(AGENT_DRIVER[agent])
 
+    def budget_for(model, iid):
+        if gemini_limits and model.startswith("gemini-"):
+            return gemini_limits.get(level, {}).get(iid, {})
+        return {}
+
     def usable(cls_name):
         """這個類別在 judge 與模型淘汰過濾之後還剩的實例（判斷 fallback_for 的主選項是不是真的能用）。"""
         model = pol["model_classes"][cls_name]["model"]
         if model_note and model_note(model):
             return []
         got = [i for i in instances_for(pol, mine, cls_name, agent) if i not in (depleted or {})]
-        return [i for i in got if judge(i, model)[0]] if judge else got
+        return [i for i in got if not budget_for(model, i).get("blocked") and (not judge or judge(i, model)[0])]
 
     def candidates(o, cls):
         """這個選項可以派的實例（依額度策略排序，過 judge、已見底、usage_gate、未實測），回 (實例, 不派的, 未實測)。"""
@@ -1658,6 +1663,15 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
             verdicts = [(i, *judge(i, cls["model"])) for i in inst]
             inst = [i for i, ok, _ in verdicts if ok]
             blocked = [{"instance": i, "why": why} for i, ok, why in verdicts if not ok]
+        if gemini_limits and cls["model"].startswith("gemini-"):
+            limits = {i: budget_for(cls["model"], i) for i in inst}
+            for i, item in limits.items():
+                if item.get("blocked"):
+                    blocked.append({"instance": i, "why": item["blocked"] + "，" + item["text"],
+                                    "quota_reserve": True})
+            inst = [i for i in inst if not limits[i].get("blocked")]
+            # 穩定排序，同等額度與負載沿用原本的重置優先順序。
+            inst.sort(key=lambda i: (limits[i].get("band", 3), limits[i].get("pending", 0)))
         if depleted and inst:  # 額度已見底（5 小時或每週 100%）：主路由、備援、審查一律不派
             gone = [i for i in inst if i in depleted]
             blocked += [{"instance": i, "why": depleted[i]} for i in gone]
@@ -1708,6 +1722,8 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                     standby = {**standby, "instances": []}
                 th, th_why = effective_thinking(pol, o["class"], o["thinking"], level, kind, mine)
                 rows.append({"kind": kind, "class": o["class"], "model": cls["model"], "thinking": th,
+                             "quota": {i: budget_for(cls["model"], i) for i in
+                                       (inst or (standby or {}).get("instances", [])) if budget_for(cls["model"], i)},
                              "policy_thinking": o["thinking"], "thinking_name": thinking_option(cls["driver"]),
                              "options": dispatch_options(cls, mine, inst), "author_families": o.get("author_families"),
                              "thinking_why": th_why, "when": o.get("when"), "tasks": o.get("tasks"),
@@ -1775,7 +1791,21 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
     others = configured - {drv}
     if not others:
         return {**base, "author_driver": drv, "reason": "只有一家模型，本來就沒有跨家第二意見"}
-    burn_ids = [c["instance"] for c in lst]
+    if drv == "antigravity":
+        import account_pool as _ap
+
+    def _burn_bucket_matches(bucket, model_name):
+        if drv != "antigravity" or bucket is None:
+            return True
+        m_bkt = _ap.bucket_of("antigravity", model_name)
+        return bucket == m_bkt or (bucket in ("argon", "carbon") and m_bkt == "gemini")
+
+    def _burn_rank(iid, model_name):
+        for idx, c in enumerate(lst):
+            if c["instance"] == iid and _burn_bucket_matches(c.get("bucket"), model_name):
+                return idx
+        return None
+
     swaps = []
     for author_cls, rv in (cfg.get("same_vendor") or {}).items():
         a = pol["model_classes"].get(author_cls) or {}
@@ -1788,12 +1818,13 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
                 continue
             inst = [i for i in instances_for(pol, mine, rc, agent)
                     if i not in (depleted or {}) and (not judge or judge(i, model)[0])]
-            if inst:
+            if inst and any(_burn_rank(i, model) is not None for i in inst):
                 break
+            inst = []
         else:
             continue
         orig = list(inst)
-        inst.sort(key=lambda i: (0, burn_ids.index(i)) if i in burn_ids else (1, orig.index(i)))
+        inst.sort(key=lambda i: (0, r) if (r := _burn_rank(i, model)) is not None else (1, orig.index(i)))
         unverified = ([i for i in inst if i != "native" and (i, model) not in verified]
                       if verified is not None and rcls.get("opt_in") else [])
         if unverified:
@@ -4290,6 +4321,28 @@ def brief_block_assignments(pol, mine, rows=(), pendings=(), work_id=None, *, pr
     return out
 
 
+def _gemini_limits(pol, selection, pending):
+    """同帳同桶的未結案工作一併預留，別的供應商和第三方桶分開。"""
+    import account_pool
+
+    active = {}
+    for row in pending:
+        model = row.get("model") or (pol["model_classes"].get(row.get("class")) or {}).get("model")
+        if str(model or "").startswith("gemini-"):
+            active.setdefault(row.get("instance"), []).append(row.get("level"))
+    limits = {}
+    for level in pol["levels"]:
+        limits[level] = {}
+        for c in selection.get("candidates", ()):
+            iid = c["instance"]
+            item = account_pool.gemini_budget(c.get("bucket_status"), level, active.get(iid, ()))
+            if not c["fresh"]:
+                item["band"] = 3
+                item["text"] += "，快照待更新"
+            limits[level][iid] = item
+    return limits
+
+
 def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     """show 與 brief 共用的即時分派資料：帳號名冊、額度、依策略排好的實例、分派表與第二意見改判。只讀不寫。"""
     import account_pool
@@ -4306,6 +4359,8 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     x_th = pol["usage_signal"].get("codex_weekly_threshold_pct", th)
     x_quotas = account_pool.codex_quotas(state, rows, mine, x_th, state_doc=pdoc)
     x_sel = account_pool.select_claude_instance(rows, mine, x_quotas, pdoc, driver="codex")
+    pends = list_pending(state)
+    pend_map = account_pool._gemini_pending_levels(pol, pending=pends)
     # Antigravity（N06）：同類別多個實例時依該類別的額度桶排 weekly-first（快到期先燒、冷卻與見底跳過、舊快取排後）
     a_sel, orders = {}, {"codex": x_sel.get("ordered")}
     if any(r.get("driver") == "antigravity" for r in rows):
@@ -4317,9 +4372,12 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
             if bkt not in account_pool.AGY_QUOTA_BUCKETS:
                 continue
             if bkt not in a_sel:
-                a_sel[bkt] = account_pool.select_agy_instances(rows, mine, pdoc, bucket=bkt, shared=shared_agy)
+                a_sel[bkt] = account_pool.select_agy_instances(
+                    rows, mine, pdoc, bucket=bkt, shared=shared_agy,
+                    pending_by_instance=pend_map if bkt == "gemini" else None,
+                )
             orders[cname] = a_sel[bkt]["ordered"]
-    plan = account_pool.failover_plan(pol, mine, rows, pdoc, c_quotas)
+    plan = account_pool.failover_plan(pol, mine, rows, pdoc, c_quotas, pending=pends)
     alerts = account_pool.pending_alerts(pdoc, rows)
     u = weekly_usage(state, th)  # 這段對話自己（native）的狀態列快照
     per_inst = {q["instance"]: instance_usage(q, th) for q in c_quotas}
@@ -4328,12 +4386,49 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
         per_inst["native"] = u
     verified = verified_pairs(state)
     depleted = account_pool.depleted_instances(c_sel, x_sel)  # 5 小時或每週額度已見底：主路由與審查都不派
+    limits = _gemini_limits(pol, a_sel["gemini"], pends) if "gemini" in a_sel else {}
     table = resolved(pol, mine, agent, judge, model_note, claude_order=c_sel.get("ordered"),
-                     verified=verified, usage=per_inst, orders=orders, depleted=depleted)
+                     verified=verified, usage=per_inst, orders=orders, depleted=depleted, gemini_limits=limits)
     sob = pol.get("second_opinion_burn") or {}
     cands = account_pool.burn_candidates(rows, mine, c_quotas + x_quotas, pdoc, within_hours=sob.get("within_hours"),
                                          min_remaining_pct=sob.get("min_weekly_remaining_pct", 20), forced=list(forced_burn or []))
-    burn = burn_decision(pol, mine, cands, agent, judge, model_note, verified, depleted=depleted)
+
+    def extra_judge(iid, model):
+        if model.startswith("gemini-"):
+            reason = limits.get("medium", {}).get(iid, {}).get("blocked")
+            if reason:
+                return False, reason
+        return judge(iid, model)
+
+    if cands.get("antigravity"):
+        # 僅保留該實例在到期桶實際至少有一個可派模型的候選（涵蓋登記、排除、T3 模型白名單與雙視窗／待結預留）。
+        classes = pol.get("model_classes") or {}
+        inst_map = (mine or {}).get("instances") or {}
+
+        def _agy_bucket_usable(iid, bucket):
+            spec = inst_map.get(iid) or {}
+            for cname in spec.get("classes") or ():
+                cspec = classes.get(cname) or {}
+                model = cspec.get("model") if cspec.get("driver") == "antigravity" else None
+                if not model:
+                    continue
+                if bucket is not None:
+                    m_bkt = account_pool.bucket_of("antigravity", model)
+                    if m_bkt != bucket and not (bucket in ("argon", "carbon") and m_bkt == "gemini"):
+                        continue
+                if model_note and model_note(model):
+                    continue
+                if extra_judge(iid, model)[0]:
+                    return True
+            return False
+
+        kept = [c for c in cands["antigravity"] if _agy_bucket_usable(c["instance"], c.get("bucket"))]
+        if kept:
+            cands["antigravity"] = kept
+        else:
+            cands.pop("antigravity", None)
+
+    burn = burn_decision(pol, mine, cands, agent, extra_judge, model_note, verified, depleted=depleted)
     manual = manual_candidates(rows, pdoc)
     return {"rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas, "manual": manual,
             "claude_selection": c_sel, "codex_quotas": x_quotas, "codex_selection": x_sel, "codex_threshold": x_th,
@@ -4363,6 +4458,7 @@ def _brief_option(pol, mine, o):
     insts = list(o.get("instances") or [])
     chans = brief_channels(pol, mine, drv, insts[0] if insts else None)
     return {"kind": o.get("kind"), "class": o["class"], "model": o["model"], "driver": drv,
+            "quota": (o.get("quota") or {}).get(insts[0]) if insts else None,
             "thinking_name": o["thinking_name"], "thinking": o["thinking"],
             "options": dispatch_options(pol["model_classes"][o["class"]], mine, insts),
             "instance": insts[0] if insts else None, "instances": insts, "unverified": list(o.get("unverified") or []),
@@ -4730,6 +4826,8 @@ def _brief_line(head, o, channels=True):
     inst += f"（另有 {'、'.join(more)}）" if more else ""
     inst += "（未實測，先小量探測）" if o["instance"] in (o.get("unverified") or []) else ""
     line = f"{head}：{o['class']}（{o['model']}）{o['thinking_name']} {o['thinking']}{options_text(o)}；實例 {inst}"
+    if o.get("quota"):
+        line += f"（{o['quota']['text']}）"
     return line + (f"；管道 {' > '.join(o['channels'])}" if channels else "")
 
 
@@ -5404,7 +5502,6 @@ def main(argv=None):
             ap.error("個人設定有誤，請先執行 check")
         return model_roster.run(args, eff_pol, mine or {}, data, state)
     if args.cmd == "brief":
-        live = live_view(eff_pol, mine, data, state, args.agent, args.burn)
         project = args.project or project_name()
         is_rev_req = bool(args.author_class) or args.task == "verify"
         review_scope = _review_scope(args, project) if is_rev_req else {}
@@ -5414,13 +5511,22 @@ def main(argv=None):
             or active_brief_trials(eff_pol, mine)
         )
         reserved_slot = None
-        if args.track and is_rev_req and write_pending is _ORIG_WRITE_PENDING:
+        # 沒有 Gemini 自動帳號時，普通派工維持只寫 pending 的契約。
+        has_gemini_pool = any(
+            isinstance(sp, dict) and sp.get("driver") == "antigravity"
+            and is_auto_eligible_scope(sp.get("usage_scope"))
+            and any(str(k).startswith("gemini-") for k in (sp.get("classes") or ()))
+            for sp in ((mine or {}).get("instances") or {}).values()
+        )
+        if args.track and (is_rev_req or has_gemini_pool) and write_pending is _ORIG_WRITE_PENDING:
             lock_ctx = _file_breaker_lock(state, create=True)
         elif is_rev_req:
             lock_ctx = _file_breaker_lock(state, create=False)
         else:
             lock_ctx = contextlib.nullcontext()
         with lock_ctx:
+            # 在同一把鎖內讀取待結工作與新增預留，避免並行 brief 重複使用餘額。
+            live = live_view(eff_pol, mine, data, state, args.agent, args.burn)
             if args.track and is_rev_req:
                 with _BREAKER_LOCK:
                     disk_pends = list(list_pending(state))
@@ -5462,6 +5568,12 @@ def main(argv=None):
                           "refactor_checklist": refactor_checklist(args.desc), "work_id": args.work, "project": project,
                           "review_breaker": breaker, "review_scope": review_scope, "test_tampering_alert": tamper_alert})
                 if args.track:
+                    picked = b.get("review") if is_rev_req and args.author_class else b.get("primary")
+                    if not (picked or {}).get("class"):
+                        reasons = [x["why"] for o in live["table"][b["level"]]["options"]
+                                   for x in o.get("blocked", ()) if x.get("quota_reserve")]
+                        if reasons:
+                            raise SystemExit("無可自動派工路由，未建立追蹤：" + reasons[0])
                     b["brief_id"], path = write_pending(state, b)
                     b["pending_file"] = str(path)
                     if is_rev_req and path is not None and not Path(path).is_file():
