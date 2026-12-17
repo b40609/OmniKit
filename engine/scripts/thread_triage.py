@@ -106,7 +106,14 @@ def _is_subagent_t3_row(row: dict[str, Any]) -> bool:
 
 def _extract_t3_rows(doc: Any) -> list[dict[str, Any]]:
     if isinstance(doc, list):
-        return [x for x in doc if isinstance(x, dict)]
+        rows = []
+        for item in doc:
+            if isinstance(item, dict):
+                if isinstance(item.get("thread"), dict):
+                    rows.extend(_extract_t3_rows(item))
+                else:
+                    rows.append(item)
+        return rows
     if isinstance(doc, dict):
         if isinstance(doc.get("thread"), dict):
             row = dict(doc["thread"])
@@ -118,7 +125,7 @@ def _extract_t3_rows(doc: Any) -> list[dict[str, Any]]:
         for key in ("threads", "candidates", "items", "data"):
             val = doc.get(key)
             if isinstance(val, list):
-                return [x for x in val if isinstance(x, dict)]
+                return _extract_t3_rows(val)
         if doc.get("threadId"):
             return [doc]
     return []
@@ -193,8 +200,9 @@ def gemini_execution_findings(row: dict[str, Any]) -> list[str]:
         model = run.get("executedModel") or run.get("executed_model")
         if not isinstance(model, str) or not model.lower().startswith("gemini-"):
             requested = run.get("requestedModel") or run.get("model")
-            # 頂層清單只有選用的模型時，不憑它推論歷次實跑。已完成的 run 缺證據才列待查。
-            if (run.get("status") == "completed" and (run is not row or not runs)
+            # 頂層清單只有選用的模型時，不憑它推論歷次實跑。已結束的 run 缺證據才列待查。
+            if (run.get("status") in ("completed", "interrupted", "failed", "cancelled", "rolled_back")
+                    and (run is not row or not runs)
                     and isinstance(requested, str) and requested.lower().startswith("gemini-")):
                 findings.append("gemini_effort_unverified")
             continue

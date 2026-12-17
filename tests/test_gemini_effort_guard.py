@@ -15,8 +15,8 @@ def env(tmp_path):
     return homes.isolated_environ(tmp_path, base={})
 
 
-def check(env, name, **inputs):
-    out = hooks.handle({"hook_event_name": "PreToolUse", "tool_name": name,
+def check(env, tool, **inputs):
+    out = hooks.handle({"hook_event_name": "PreToolUse", "tool_name": tool,
                         "tool_input": inputs, "session_id": "example"}, env=env)
     if out is None:
         return False
@@ -125,3 +125,38 @@ def test_audit_preserves_existing_risk():
     assert result["tier"] == "extreme"
     assert result["settled_on_failure"] and result["abnormal_exit"]
     assert "gemini_effort_below_high" in result["reasons"]
+
+
+def test_single_separator_and_deferred(env):
+    target = {"model": "gemini-4-neon"}
+    event = {"hookEventName": "PreToolUse", "toolCall": {
+        "name": "mcp_t3-code_delegate_task", "args": {"target": target}}}
+    assert hooks.handle(event, env=env)["decision"] == "deny"
+    event["toolCall"] = {"name": "mcp_t3-code_tool_call", "args": {
+        "name": "t3_thread_launch", "arguments": {"modelSelection": target}}}
+    assert hooks.handle(event, env=env)["decision"] == "deny"
+    assert check(env, "mcp__t3_code__tool_call", name="t3_thread_configure", arguments={"modelSelection": target})
+    assert not check(env, "mcp_other_delegate_task", target=target)
+
+
+@pytest.mark.parametrize("cmd", [
+    "t3 --base-dir C:/tmp/t3 thread start --model gemini-4-neon . test",
+    "t3 thread --log-level error start --model gemini-4-neon . test",
+    "t3 thread configure example --model gemini-4-neon",
+    "if ($false) { Write-Output skip } else { t3 thread start --model gemini-4-neon . test }",
+])
+def test_cli_branches(env, cmd):
+    assert check(env, "PowerShell", command=cmd)
+
+
+def test_configure(env):
+    assert check(env, "mcp__t3_code__t3_thread_configure", modelSelection={"model": "gemini-4-neon"})
+    assert not check(env, "t3_thread_configure", modelSelection={"model": "gemini-4-neon-high"})
+
+
+def test_batch_ended_runs():
+    batch = [{"thread": {"threadId": status}, "recentRuns": [{"model": "gemini-4-neon", "status": status}]}
+             for status in ("interrupted", "failed", "running")]
+    for doc in (batch, {"data": batch}):
+        rows = triage.parse_t3_threads(doc)
+        assert [r["gemini_execution_findings"] for r in rows] == [["gemini_effort_unverified"]] * 2 + [[]]

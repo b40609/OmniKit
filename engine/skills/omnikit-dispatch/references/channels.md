@@ -9,9 +9,9 @@
 
 ## Gemini 派工檔位與實跑核對
 
-Gemini 在 `target.options.thought_level` 或 `modelSelection.options` 指定 `high` 或 `xhigh`。CLI 用 `--option thought_level=high` 或明確的模型尾碼，兩者並用時必須一致。收到 PreToolUse 的 `harness_hooks.py` 會拒絕缺漏、過低或矛盾的檔位。現行 Codex／Claude 的 matcher 未涵蓋 T3 MCP 派工事件，直接呼叫 `delegate_task` 仍須由主控檢查參數。
+Gemini 在 `target.options.thought_level` 或 `modelSelection.options` 指定 `high` 或 `xhigh`。CLI 用 `--option thought_level=high` 或明確的模型尾碼，兩者並用時必須一致。收到 PreToolUse 的 `harness_hooks.py` 會拒絕缺漏、過低或矛盾的檔位。現行 Codex／Claude／Antigravity 的 matcher 未涵蓋 T3 MCP 派工事件，直接呼叫 `delegate_task` 仍須由主控檢查參數。
 
-收件時逐次比對 `executedModel`。離線查核可將含 `thread` 和 `recentRuns` 的 T3 JSON 傳給 `uv run engine/scripts/thread_triage.py --t3-json - --include-subagents`。低於 high 與完成後缺乏檔位證據分開列示。只含對話標題和狀態的清單不足以證明實跑檔位。
+收件時逐次比對 `executedModel`。離線查核可將含 `thread` 和 `recentRuns` 的 T3 JSON 傳給 `uv run engine/scripts/thread_triage.py --t3-json - --include-subagents`。低於 high 與回合結束後缺乏檔位證據分開列示。只含對話標題和狀態的清單不足以證明實跑檔位。
 
 ## 派給 Antigravity 的模型：照使用者的 visibility 偏好選管道
 

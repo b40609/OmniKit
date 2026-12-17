@@ -4104,7 +4104,7 @@ def normalize(data: dict):
     name = call.get("name") or ""
     mapped_tool = AGY_TOOLS.get(name, name)
     # T3 的模型與檔位是結構化欄位，不能只保留 AGY_ARGS 的字串。
-    for key in ("target", "modelSelection", "threads"):
+    for key in ("target", "modelSelection", "threads", "name", "arguments"):
         if key in args:
             inp[key] = args[key]
     if isinstance(raw_edits, list) and raw_edits:
@@ -4163,6 +4163,11 @@ def _gemini_command_blocked(cmd: str, depth: int = 0) -> bool:
     if depth > 6 or "t3" not in cmd.lower() or "gemini-" not in cmd.lower():
         return False
     for seg, _, start, _ in _split_shell_segments_spans(cmd):
+        bodies = _iter_control_block_bodies(seg, start)
+        if bodies:
+            if any(_gemini_command_blocked(body, depth + 1) for body, _ in bodies):
+                return True
+            continue
         nested = _extract_nested_shell(cmd, seg, start)
         if nested and _gemini_command_blocked(nested[1], depth + 1):
             return True
@@ -4171,12 +4176,16 @@ def _gemini_command_blocked(cmd: str, depth: int = 0) -> bool:
         if not toks or _strip_exe_suffix(_exe_name(toks[0].lstrip("&")))[0] != "t3":
             continue
         args = iter(toks[1:])
-        subcommand = next(args, "")
-        while subcommand.partition("=")[0] == "--log-level":
-            if "=" not in subcommand:
-                next(args, None)
-            subcommand = next(args, "")
-        if subcommand != "thread" or next(args, None) != "start":
+
+        def next_command(args):
+            for arg in args:
+                if arg.partition("=")[0] not in ("--log-level", "--base-dir"):
+                    return arg
+                if "=" not in arg:
+                    next(args, None)
+            return None
+
+        if next_command(args) != "thread" or next_command(args) not in ("start", "configure"):
             continue
         models, levels = [], []
         for arg in args:
@@ -4199,10 +4208,15 @@ def _gemini_command_blocked(cmd: str, depth: int = 0) -> bool:
 
 def gemini_dispatch_blocked(tool: str, inp: dict) -> bool:
     """只檢查實際派工參數，不從任務說明或其他工具輸入猜測檔位。"""
-    name = str(tool).rsplit("__", 1)[-1]
+    def tool_name(raw):
+        return re.sub(r"^mcp_t3(?:[-_]code(?:_direct)?)?_", "", str(raw).rsplit("__", 1)[-1])
+
+    name = tool_name(tool)
+    if name == "tool_call" and isinstance(inp.get("arguments"), dict):
+        name, inp = tool_name(inp.get("name")), inp["arguments"]
     if name == "delegate_task":
         return _gemini_target_blocked(inp.get("target"))
-    if name in ("t3_thread_launch", "t3_thread_send"):
+    if name in ("t3_thread_launch", "t3_thread_configure"):
         return _gemini_target_blocked(inp.get("modelSelection"))
     if name == "create_threads" and isinstance(inp.get("threads"), list):
         return any(_gemini_target_blocked(t.get("target")) for t in inp["threads"] if isinstance(t, dict))
