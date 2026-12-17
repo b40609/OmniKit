@@ -4,6 +4,15 @@
 
 建立任何新評測或啟動 > 5 次 LLM 呼叫前，先執行 `omnikit-mem search "評測" -p OmniKit` 與確認本機官方 `claude plugin eval` 可用狀態。
 
+## Phase 4 評測時機
+
+以下兩項只在有實際需求、使用者明確要求評測時啟動，不排定週期或到期日。
+
+- 盲選遇到現有截圖流程無法呈現的交付物時，保留可重現的樣本，再評估是否要為 `blind.py` 增加 `artifact/render` 支援。現有網頁盲選沿用下方流程。
+- `omnikit-research` 精簡後出現漏查、引用失準或用量回升時，以該案例和精簡前版本做隔離消融，記錄品質、位元組數與耗時，沿用下方校準和額度限制。
+
+舊 `model_eval` 八題與 `SkillEvaluator` 對決已退役。既有 `skill_eval` 和 `recall_bench` 流程維持原狀。
+
 ## 一、內建與外部 Skill 消融評測（Uber×Anthropic 四環漏斗，D-20261203-01）
 
 評測 OmniKit 內建或外部 Skill 是否有實際增益時，嚴禁手寫 3 行閱讀理解題盲跑多臂，一律依下列四關由便宜到昂貴執行（腳本：`scripts/skill_eval.py` 與 `engine/scripts/papercut.py`）：

@@ -3,18 +3,18 @@ name: deja-vu
 kind: cli
 slots:
 - memory
-status: trial
+status: retired
 url: https://github.com/vshulcz/deja-vu
 works_with:
 - claude
 - codex
 - antigravity
-decided_at: '2026-11-27'
-trial_until: '2026-12-11'
-reason: 2026-11-27 第 1–2 層隔離評測（v0.25.1，commit c6763b7）與跨家複審（0 P0／2 P1／4 P2，有條件支持）確認零 LLM 呼叫、零第三方相依、跨 agent 接手（M1）實測成立；採純按需 CLI 模式試用兩週至 2026-12-11，加嚴跨專案與首次索引護欄，不裝 hooks、不掛 user scope MCP。
+decided_at: '2026-12-16'
+reason: 試用期間未用於跨對話接手，既有記憶工具已涵蓋此需求，停止推薦。退場只變更名冊，保留本機程式、索引與環境設定。
 sources:
 - Awesome-Agent-Harness
 notes: >-
+  以下為試用期間的歷史紀錄，退場後不執行安裝、索引或清理。
   ★1,680，MIT，v0.25.1（commit c6763b7），Go 單檔零相依，官方 release 具 SHA-256 與 SLSA provenance。
   2026-11-27 隔離評測（2026-11-27-deja-vu-engram-eval.md）與跨家複審（2026-11-27-deja-vu-engram-eval-跨家複審.md）結論：
   (1) 固定環境變數：DEJA_OFFLINE=1、DEJA_EMBED=off、DEJA_NO_UPDATE_NOTICE=1、DEJA_NO_AUTO_INDEX=1（防版本查詢、防本機嵌入探測、防背景自動重建索引；依 v0.25.1 internal/index/manual.go 核實，非 DEJA_MANUAL_INDEX）；
