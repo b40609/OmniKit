@@ -839,7 +839,8 @@ def test_review_fixes_brief_track_review_and_override_guards(isolated_state: Pat
     """跨家審查 P1-1 + P2-5：--author-class --track 寫審查路由、覆寫 --channel native／跨 driver 不殘留舊實例、7 天孤檔清理、極長實例保護。"""
     use_sample_profile(isolated_state)
     # 1. brief --task verify --author-class claude-fable --track 應追蹤審查路由 gemini-carbon，而非 primary claude-opus
-    got = json.loads(run_main(capsys, "brief", "--task", "verify", "--author-class", "claude-fable", "--track", "--json"))
+    got = json.loads(run_main(capsys, "brief", "--task", "verify", "--author-class", "claude-fable",
+                              "--project", "OmniKit", "--track", "--json"))
     CREATED_BRIEF_IDS.add(got["brief_id"])
     assert got["primary"]["class"] == "claude-opus" and got["review"]["class"] == "gemini-carbon"
     pfile = Path(got["pending_file"])
@@ -851,7 +852,8 @@ def test_review_fixes_brief_track_review_and_override_guards(isolated_state: Pat
         "gemini-carbon", "gemini-4-carbon", "reviewer", "delegate_task", "antigravity_main", False, True)
 
     # 2. 非 verify 任務（如 synthesis）帶 --author-class --track 也記為 reviewer；無可派審查者加 --track 明確報錯不寫 pending
-    syn = json.loads(run_main(capsys, "brief", "--task", "synthesis", "--author-class", "claude-fable", "--track", "--json"))
+    syn = json.loads(run_main(capsys, "brief", "--task", "synthesis", "--author-class", "claude-fable",
+                              "--project", "OmniKit", "--track", "--json"))
     CREATED_BRIEF_IDS.add(syn["brief_id"])
     syn_rec = log_record(capsys, "--from-brief", syn["brief_id"], "--verdict", "pass", "--subject-pass", "no", "--dry-run")
     assert (syn_rec["task"], syn_rec["role"], syn_rec["class"], syn_rec["instance"]) == (

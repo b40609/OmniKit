@@ -2397,6 +2397,7 @@ def make_record(pol, args, version, profile, project, now=None, *, mine=None):
         "judged_thinking": judged_thinking,
         "duration_sec": duration_sec,
         "work_id": work_id,
+        **getattr(args, "review_scope", {}),
         "eval_ref": eval_ref,
         "inferred": inferred,
         "effort_trial": effort_trial,
@@ -3924,7 +3925,7 @@ def test_tampering_alert_for(project_dir=None):
 
 UNSCOPED_REVIEW_WORK_ID = "__unscoped__"
 _BREAKER_LOCK = threading.Lock()
-_INFLIGHT_REVIEWS: dict[tuple[str, str], int] = {}
+_INFLIGHT_REVIEWS: dict[tuple[str, str, int | None, str | None], int] = {}
 _MEMORY_TRACKED_REVIEWS: dict[int, list[dict]] = {}
 
 
@@ -4023,12 +4024,59 @@ def _is_unscoped_work_id(work_id) -> bool:
     return (not wid) or (wid.casefold() == UNSCOPED_REVIEW_WORK_ID.casefold())
 
 
-def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -> dict[str, int]:
+def _review_pr(work_id, pr=None):
+    """相容舊工作包 pr53-fix、PR-53、PR #53，不把日期或一般數字當 PR。"""
+    if pr is not None:
+        match = re.fullmatch(r"#?([0-9]{1,12})", str(pr).strip())
+    else:
+        match = re.match(r"(?i)^pr[ #_-]*([0-9]{1,12})(?![0-9a-z])", str(work_id or "").strip())
+    if not match:
+        return None
+    return int(match[1]) or None
+
+
+def _review_branch(branch):
+    return str(branch or "").strip().removeprefix("refs/heads/") or None
+
+
+def _review_scope(args, project):
+    """只在本專案的工作分支自動綁定，主幹、detached HEAD 和跨專案用明示值。"""
+    pr = _review_pr(args.work, args.pr)
+    if args.pr is not None and (not pr or _review_pr(args.work) not in (None, pr)):
+        raise SystemExit("--pr 須為正整數且與 --work 中的 PR 編號一致")
+    branch = _review_branch(args.branch)
+    if args.branch is not None and not branch:
+        raise SystemExit("--branch 不可為空")
+    if not branch and _norm_project_key(project) == _norm_project_key(project_name()):
+        try:
+            r = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+                               capture_output=True, text=True, encoding="utf-8", timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+            raise SystemExit("無法辨識審查分支，請明示 --branch") from exc
+        if r.returncode == 0 and r.stdout.strip() not in {"main", "master", "trunk"}:
+            branch = _review_branch(r.stdout)
+    return {k: v for k, v in (("pr", pr), ("branch", branch)) if v is not None}
+
+
+def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None, work_id=None,
+                                   pr=None, branch=None) -> dict[str, int]:
     """彙總單一專案下各具名 work_id（以及斷路器上線後顯式標記為 __unscoped__ 之未指定工作包）已完成或進行中之實質審查輪數。
     - 嚴格隔離專案：缺 project 的歷史紀錄不跨專案計入具名專案；具名專案名採 casefold 正規化（防 Windows 大小寫繞過）。
     - 不回溯納管歷史上 work_id 為空的舊審查紀錄（僅計入具名 work_id、字面 __unscoped__ 與進行中 pending）。"""
     target_proj = _norm_project_key(project)
     counts: dict[str, int] = {}
+    target_pr = _review_pr(work_id, pr)
+    target_branch = _review_branch(branch)
+    target_work = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(work_id) else str(work_id).strip()
+    reviews = []
+
+    def add(wid, record, n=1, *, committed=True):
+        raw_pr = record.get("pr") if record.get("pr") is not None else record.get("pr_number")
+        number = _review_pr(wid, raw_pr)
+        ref = _review_branch(record.get("branch"))
+        counts[wid] = counts.get(wid, 0) + n
+        reviews.append((wid, number, ref, n, committed))
+
     for raw in rows or ():
         if not isinstance(raw, dict):
             continue
@@ -4048,7 +4096,7 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -
             continue  # 歷史斷路器上線前無 work_id 之舊紀錄不歸入 __unscoped__，避免誤攔新任務
         if r_wid.casefold() == UNSCOPED_REVIEW_WORK_ID.casefold():
             r_wid = UNSCOPED_REVIEW_WORK_ID
-        counts[r_wid] = counts.get(r_wid, 0) + 1
+        add(r_wid, p)
     seen_bids: set[str] = set()
     for pd in pendings or ():
         if not isinstance(pd, dict):
@@ -4063,24 +4111,114 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -
                 continue
             raw_wid = str(pd.get("work_id") or "").strip()
             r_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(raw_wid) else raw_wid
-            counts[r_wid] = counts.get(r_wid, 0) + 1
-    for (inf_proj, inf_wid), n_inf in _INFLIGHT_REVIEWS.items():
+            add(r_wid, pd, committed=False)
+    for (inf_proj, inf_wid, inf_pr, inf_branch), n_inf in _INFLIGHT_REVIEWS.items():
         if _norm_project_key(inf_proj) == target_proj and n_inf > 0:
             norm_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(inf_wid) else inf_wid
-            counts[norm_wid] = counts.get(norm_wid, 0) + n_inf
+            add(norm_wid, {"pr": inf_pr, "branch": inf_branch}, n_inf, committed=False)
+    # 先用分支與具名工作包串起開 PR 前的紀錄。已知 PR 是邊界，不能經重用分支把多張 PR 相加。
+    def aliases(wid, ref):
+        if wid != UNSCOPED_REVIEW_WORK_ID:
+            yield ("work", wid)
+        if ref:
+            yield ("branch", ref)
+
+    before = {}
+    numbered = {}
+    work_committed: dict[str, list[tuple[int, int, str | None]]] = {}
+    branch_committed: dict[str, list[tuple[int, int]]] = {}
+    for idx, (wid, number, ref, _, committed) in enumerate(reviews):
+        if number:
+            numbered.setdefault(number, set()).add(idx)
+            if committed:
+                if wid != UNSCOPED_REVIEW_WORK_ID:
+                    work_committed.setdefault(wid, []).append((idx, number, ref))
+                if ref:
+                    branch_committed.setdefault(ref, []).append((idx, number))
+        else:
+            for key in aliases(wid, ref):
+                before.setdefault(key, set()).add(idx)
+
+    # 僅以已完成（非 pending）之具名 work_id 紀錄建立排他歸屬，且保留先前已在原分支認領的 PR，避免跨 PR 重用倒扣輪數。
+    owners_by_idx: dict[int, set[int]] = {}
+    for idx, (wid, number, ref, _, _) in enumerate(reviews):
+        if number:
+            continue
+        hits = work_committed.get(wid)
+        if not hits:
+            continue
+        owners = {num for _, num, _ in hits}
+        if ref:
+            b_hits = branch_committed.get(ref, ())
+            first_after = min((j for j, _, _ in hits if j > idx), default=None)
+            if first_after is not None:
+                owners.update(num for j, num in b_hits if idx < j < first_after)
+            if not any(hr in (None, ref) for _, _, hr in hits):
+                owners.update(num for j, num in b_hits if j < idx)
+        owners_by_idx[idx] = owners
+
+    def expand(indices, keys=(), *, pr=None):
+        seen = set(indices)
+        todo = list(keys)
+        for idx in indices:
+            wid, _, ref, _, _ = reviews[idx]
+            todo.extend(aliases(wid, ref))
+        linked = set()
+        while todo:
+            key = todo.pop()
+            if key in linked:
+                continue
+            linked.add(key)
+            for idx in before.get(key, ()):
+                if idx not in seen:
+                    owners = owners_by_idx.get(idx)
+                    # 已明確歸屬其他 PR 的開 PR 前紀錄，不得經重用分支跨 PR 吸納。
+                    if owners and (pr is None or pr not in owners):
+                        continue
+                    seen.add(idx)
+                    wid, _, ref, _, _ = reviews[idx]
+                    todo.extend(aliases(wid, ref))
+        return seen, linked
+
+    def total(indices):
+        return sum(reviews[i][3] for i in indices)
+
+    requested = set(aliases(target_work, target_branch))
+    initial, _ = expand((), requested, pr=target_pr)
+    matched = max(counts.get(target_work, 0), total(initial))
+    for number, indices in numbered.items():
+        group, linked = expand(indices, pr=number)
+        if number == target_pr or (not target_pr and requested & linked):
+            # 無 PR 時取各可能 PR 的最大值，避免不同 PR 的 2+1 輪誤判為 3 輪。
+            init_for_pr = initial if number == target_pr else expand((), requested, pr=number)[0]
+            matched = max(matched, total(group | init_for_pr))
+        if target_work == UNSCOPED_REVIEW_WORK_ID:
+            key = f"PR #{number}"
+            counts[key] = max(counts.get(key, 0), total(group))
+    if target_work == UNSCOPED_REVIEW_WORK_ID:
+        remaining = set(before)
+        while remaining:
+            key = remaining.pop()
+            group, linked = expand((), [key], pr=None)
+            remaining.difference_update(linked)
+            if group:
+                label = key[1] if key[0] == "work" else f"分支 {key[1]}"
+                counts[label] = max(counts.get(label, 0), total(group))
+    if matched:
+        counts[target_work] = matched
     return counts
 
 
-def count_work_reviews(pol, rows=(), pendings=(), work_id=None, *, project=None):
-    """計算同一 (project, work_id) 已完成或進行中的實質審查輪數：
+def count_work_reviews(pol, rows=(), pendings=(), work_id=None, *, project=None, pr=None, branch=None):
+    """計算專案內工作包、PR 或分支已完成或進行中的實質審查輪數：
     排除撞額度、逾時或 skipped 等未產出審查結論的基礎設施失敗，避免冤枉扣減 3 輪配額。"""
     eff_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(work_id) else str(work_id or "").strip()
-    counts = _collect_project_review_counts(pol, rows, pendings, project=project)
+    counts = _collect_project_review_counts(pol, rows, pendings, project=project, work_id=work_id, pr=pr, branch=branch)
     return counts.get(eff_wid, 0)
 
 
 def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_class=None,
-                                   work_id=None, project=None, force_reason=None):
+                                   work_id=None, project=None, force_reason=None, pr=None, branch=None):
     """跨家審查硬上限斷路器（預設 3 輪）：第 4 次派發審查直接硬攔截停機交由使用者拍板；
     同時封鎖『同專案已有工作包滿額時省略 --work 或傳保留哨兵 __unscoped__ 偷渡繞過』與未帶 --work 連刷超過上限。"""
     is_rev = bool(author_class) or task == "verify"
@@ -4089,7 +4227,7 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
     rcb = (pol or {}).get("review_circuit_breaker") or {}
     max_rounds = int(rcb.get("max_rounds") or MAX_REVIEW_ROUNDS_DEFAULT)
     reason_clean = str(force_reason or "").strip()
-    counts = _collect_project_review_counts(pol, rows, pendings, project=project)
+    counts = _collect_project_review_counts(pol, rows, pendings, project=project, work_id=work_id, pr=pr, branch=branch)
     wid_clean = str(work_id or "").strip()
     unscoped = _is_unscoped_work_id(wid_clean)
 
@@ -4110,6 +4248,11 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
         display_wid = wid_clean
 
     done_n = counts.get(eff_wid, 0)
+    number = _review_pr(work_id, pr)
+    if number:
+        display_wid += f"（PR #{number}）"
+    elif branch:
+        display_wid += f"（分支 {branch}）"
     if done_n < max_rounds:
         return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1,
                 "forced_by": None, "effective_work_id": eff_wid}
@@ -4919,6 +5062,7 @@ def write_pending(state, b, now=None):
         doc["origin"] = "probe"
     if role:
         doc["role"] = role
+        doc.update(b.get("review_scope", {}))
     if picked.get("effort_trial"):
         doc["effort_trial"] = picked["effort_trial"]
     if picked.get("trial"):
@@ -5053,6 +5197,34 @@ def apply_pending(args, pending, pol=None, now=None, *, mine=None):
         args.work = pending["work_id"]
     if getattr(args, "project", None) is None and isinstance(pending.get("project"), str) and pending["project"]:
         args.project = pending["project"]
+    raw_pending_pr = pending.get("pr") if pending.get("pr") is not None else pending.get("pr_number")
+    norm_pr = _review_pr(None, raw_pending_pr)
+    norm_branch = _review_branch(pending.get("branch"))
+    args.review_scope = {k: v for k, v in (("pr", norm_pr), ("branch", norm_branch)) if v is not None}
+    if (args.review_scope or pending.get("role") in ("reviewer", "judge")
+            or pending.get("target") == "review" or pending.get("task") == "verify"):
+        bound_pr = _review_pr(pending.get("work_id"), norm_pr)
+        bound = {"work": pending.get("work_id"), "project": pending.get("project"),
+                 "role": pending.get("role") or "reviewer", "origin": pending.get("origin") or "field",
+                 "pr": bound_pr, "branch": norm_branch}
+        normalize = {"pr": lambda v: _review_pr(None, v), "branch": _review_branch,
+                     "project": _norm_project_key, "work": str.strip}
+        for key, original in bound.items():
+            value = getattr(args, key, None)
+            norm = normalize.get(key, str)
+            # 僅無 scope 之舊版 pending 允許補填缺漏的 work／project；含 pr／branch 或已綁定欄位一律不可改寫。
+            allow_fill = key == "project" or (key == "work" and not args.review_scope)
+            if value is not None and (
+                (original is not None and norm(value) != norm(original))
+                or (original is None and not allow_fill)
+            ):
+                raise SystemExit(f"--from-brief 不可改寫審查綁定 --{key}")
+            if original is not None:
+                setattr(args, key, original)
+        if bound["work"] is None and getattr(args, "work", None) is not None:
+            inferred_pr = _review_pr(args.work)
+            if inferred_pr is not None and inferred_pr != bound_pr:
+                raise SystemExit("--from-brief 不可改寫審查綁定 --work")
     # 降檔閘：類別與思考程度都跟 brief 分到的一樣才沿用標記；改了就不算這一臂（免得錯記污染對照）
     if (getattr(args, "effort_trial", None) is None and isinstance(pending.get("effort_trial"), str)
             and getattr(args, "cls", None) == pending_cls and getattr(args, "thinking", None) == pending.get("thinking")):
@@ -5133,6 +5305,8 @@ def main(argv=None):
     p.add_argument("--agent", choices=list(AGENT_DRIVER), default="claude")
     p.add_argument("--author-class", help="被審物的作者類別或家族名（claude、gemini、codex／gpt）：加印對應的跨家審查選項（審查者一律跟作者不同家）")
     p.add_argument("--work", default=None, help="工作包 ID：降檔閘同一個工作包沿用同一臂；--track 時寫進 pending、log 自動帶入")
+    p.add_argument("--pr", help="被審 PR 編號，同專案同 PR 共用審查輪次")
+    p.add_argument("--branch", help="被審分支，未指定時取本專案目前工作分支")
     p.add_argument("--project", help="專案名稱，預設取目前 repo；從其他專案分派時可指定")
     p.add_argument("--burn", action="append", default=[], metavar="實例",
                    help="使用者明說要燒的實例（可重複），同 show --burn")
@@ -5176,6 +5350,8 @@ def main(argv=None):
     p.add_argument("--defect", choices=DEFECT_KINDS, default=None, help="模型缺陷分類")
     p.add_argument("--duration-sec", type=float, default=None, help="本次委派耗時（秒）")
     p.add_argument("--work", default=None, help="同一工作包／對照實驗叢集 ID")
+    p.add_argument("--pr", help="直接記帳的被審 PR 編號")
+    p.add_argument("--branch", help="直接記帳的被審分支")
     p.add_argument("--effort-trial", default=None, help="降檔閘名稱（共用層 trials 裡 kind: effort 的）：brief 印了哪一臂就帶這個")
     p.add_argument("--review-findings", type=int, default=None, help="跨家審查確認的 P0／P1 數（降檔閘的真缺陷指標，選填）")
     p.add_argument("--trial", default=None,
@@ -5328,12 +5504,13 @@ def main(argv=None):
     if args.cmd == "brief":
         project = args.project or project_name()
         is_rev_req = bool(args.author_class) or args.task == "verify"
+        review_scope = _review_scope(args, project) if is_rev_req else {}
         need_hist = bool(
             is_rev_req
             or active_effort_trials(eff_pol, mine)
             or active_brief_trials(eff_pol, mine)
         )
-        reserved_slot: tuple[str, str] | None = None
+        reserved_slot = None
         # 沒有 Gemini 自動帳號時，普通派工維持只寫 pending 的契約。
         has_gemini_pool = any(
             isinstance(sp, dict) and sp.get("driver") == "antigravity"
@@ -5358,12 +5535,12 @@ def main(argv=None):
                     pend_rows = disk_pends + mem_pends
                     breaker = enforce_review_circuit_breaker(
                         eff_pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
-                        work_id=args.work, project=project, force_reason=args.force_review,
+                        work_id=args.work, project=project, force_reason=args.force_review, **review_scope,
                     )
                     eff_w = (breaker or {}).get("effective_work_id") or (
                         UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(args.work) else str(args.work or "").strip()
                     )
-                    reserved_slot = (_norm_project_key(project), eff_w)
+                    reserved_slot = (_norm_project_key(project), eff_w, review_scope.get("pr"), review_scope.get("branch"))
                     _INFLIGHT_REVIEWS[reserved_slot] = _INFLIGHT_REVIEWS.get(reserved_slot, 0) + 1
             else:
                 with _BREAKER_LOCK:
@@ -5373,7 +5550,7 @@ def main(argv=None):
                     pend_rows = (disk_pends + mem_pends) if need_hist else ()
                     breaker = enforce_review_circuit_breaker(
                         eff_pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
-                        work_id=args.work, project=project, force_reason=args.force_review,
+                        work_id=args.work, project=project, force_reason=args.force_review, **review_scope,
                     )
             try:
                 effort = None
@@ -5389,7 +5566,7 @@ def main(argv=None):
                 tamper_alert = test_tampering_alert_for(target_pdir) if (is_rev_req and target_pdir is not None) else None
                 b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,
                           "refactor_checklist": refactor_checklist(args.desc), "work_id": args.work, "project": project,
-                          "review_breaker": breaker, "test_tampering_alert": tamper_alert})
+                          "review_breaker": breaker, "review_scope": review_scope, "test_tampering_alert": tamper_alert})
                 if args.track:
                     picked = b.get("review") if is_rev_req and args.author_class else b.get("primary")
                     if not (picked or {}).get("class"):
@@ -5408,6 +5585,7 @@ def main(argv=None):
                                 "target": "review",
                                 "task": args.task,
                                 "project": project,
+                                **review_scope,
                                 "work_id": (breaker or {}).get("effective_work_id") or args.work,
                             })
                             if len(_MEMORY_TRACKED_REVIEWS) > 32:
@@ -5459,6 +5637,8 @@ def main(argv=None):
             if args.from_brief:
                 pending, pending_file = read_pending(state, args.from_brief)
                 apply_pending(args, pending, pol=pol, mine=mine)
+            elif args.task == "verify" or args.role in ("reviewer", "judge"):
+                args.review_scope = _review_scope(args, args.project or project_name())
             missing = [flag for flag, key in (("--task", "task"), ("--class", "cls"), ("--thinking", "thinking"))
                        if not getattr(args, key, None)]
             if missing:  # 這三個原本是 argparse 的 required；有 --from-brief 時可以由 pending 補，所以改在這裡檢查
