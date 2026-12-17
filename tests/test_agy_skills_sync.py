@@ -161,3 +161,147 @@ def test_agy_skills_syncs_all_t3_instances_and_doctor_detects_missing_or_stale(t
     assert json.loads((dir_corrupt / "config" / "skills.json").read_text(encoding="utf-8")) == {
         "entries": [{"path": "~/keep-custom"}]
     }
+
+
+def _make_single_t3_case(base: Path, name: str):
+    h = base / name
+    repo, state = h / "repo", h / "state"
+    _seed_repo(repo)
+    edition.set_edition(state, "dev")
+    (state / "config.json").parent.mkdir(parents=True, exist_ok=True)
+    (state / "config.json").write_text(json.dumps({"dev_link": True, "profile": "default"}), encoding="utf-8")
+    t3_settings = h / ".t3" / "userdata" / "settings.json"
+    t3_settings.parent.mkdir(parents=True, exist_ok=True)
+    t3_settings.write_text(
+        json.dumps({"providerInstances": {"ag_main": {"driver": "antigravity"}}}),
+        encoding="utf-8",
+    )
+    iso_env = homes.isolated_environ(h)
+    env = sync.Env(home=h, repo=repo, state=state, which=lambda _: None, environ=iso_env)
+    p = homes.t3_antigravity_dir(h, "ag_main", iso_env)
+    (p / "config").mkdir(parents=True, exist_ok=True)
+    (h / ".gemini" / "config").mkdir(parents=True, exist_ok=True)
+    root = repo / "engine" / "skills"
+    want = {"path": sync.agy_posix_skills_path(root)}
+    can = h / ".gemini" / "config" / "skills.json"
+    dst = p / "config" / "skills.json"
+    rec = p / sync.T3_RULE_RECORD
+    can.write_text(json.dumps({"entries": [want]}), encoding="utf-8")
+    return h, p, env, can, dst, rec, want, root
+
+
+def test_agy_skills_preserves_third_party_engine_skills_and_hand_edits(tmp_path: Path) -> None:
+    # R1 P1-A：第三方 */engine/skills 路徑不得被誤判為 OmniKit，無紀錄實例自訂 exclude 不得被整檔覆寫或新建紀錄
+    h_a, p_a, env_a, can_a, dst_a, rec_a, want_a, _ = _make_single_t3_case(tmp_path, "case_a")
+    team = {"path": "C:/team/engine/skills"}
+    can_a.write_text(json.dumps({"entries": [team, want_a]}), encoding="utf-8")
+    dst_a.write_text(json.dumps({"entries": [{**team, "exclude": ["private"]}, want_a]}), encoding="utf-8")
+
+    assert sync.t3_rule_copy_state(p_a, h_a / ".gemini") == ([], ["config/skills.json"])
+    rc_a, _ = sync.run_sync(
+        env_a, agents_override=["antigravity"], do_mcp=False, do_rules=False, do_user_plugins=False
+    )
+    assert rc_a == 0
+    assert json.loads(dst_a.read_text(encoding="utf-8"))["entries"][0] == {
+        "path": "C:/team/engine/skills",
+        "exclude": ["private"],
+    }
+    assert not rec_a.exists()
+
+    # R1 P1-B：實例已手改（stuck），disconnect 移除 OmniKit 後不可把手改內容寫入同步紀錄讓下次 refresh 覆寫
+    h_b, p_b, env_b, can_b, dst_b, rec_b, want_b, _ = _make_single_t3_case(tmp_path, "case_b")
+    can_b.write_text(json.dumps({"entries": [{"path": "~/shared"}, want_b]}), encoding="utf-8")
+    dst_b.write_text(json.dumps({"entries": [{"path": "~/local"}, want_b]}), encoding="utf-8")
+    rec_b.write_text(json.dumps({"config/skills.json": can_b.read_text(encoding="utf-8")}), encoding="utf-8")
+
+    assert sync.t3_rule_copy_state(p_b, h_b / ".gemini") == ([], ["config/skills.json"])
+    sync.disconnect(env_b)
+    assert [e["path"] for e in json.loads(dst_b.read_text(encoding="utf-8"))["entries"]] == ["~/local"]
+    assert sync.t3_rule_copy_state(p_b, h_b / ".gemini") == ([], ["config/skills.json"])
+    sync.refresh_t3_rule_copies(h_b, environ=env_b.environ)
+    assert [e["path"] for e in json.loads(dst_b.read_text(encoding="utf-8"))["entries"]] == ["~/local"]
+
+
+def test_agy_skills_per_instance_legacy_guard_and_pending_refresh_order(tmp_path: Path) -> None:
+    # R1 P1-C：實例 JSON 損毀遷移失敗時，不得刪除該實例原有的舊版 skill 複製品
+    _, p_c, env_c, _, dst_c, _, _, root_c = _make_single_t3_case(tmp_path, "case_c")
+    dst_c.write_bytes(b"{bad")
+    legacy_c = p_c / "config" / "skills" / "omnikit-handoff"
+    legacy_c.mkdir(parents=True, exist_ok=True)
+    (legacy_c / "SKILL.md").write_bytes((root_c / "omnikit-handoff" / "SKILL.md").read_bytes())
+    (legacy_c / sync.LEGACY_MARKER).write_text("{}", encoding="utf-8")
+    (legacy_c / sync.LEGACY_MARKER).write_text(
+        json.dumps({"hash": sync._tree_hash(legacy_c)}), encoding="utf-8"
+    )
+
+    rc_c, _ = sync.run_sync(
+        env_c, agents_override=["antigravity"], do_mcp=False, do_rules=False, do_user_plugins=False
+    )
+    assert rc_c == 0
+    assert dst_c.read_bytes() == b"{bad"
+    assert (legacy_c / "SKILL.md").is_file()
+    assert doctor.check_skills(env_c, ["antigravity"], [], [])[0]["status"] == doctor.FAIL
+
+    # R1 P2-D：實例仍完全等於 .t3-rule-copies.json 舊紀錄時，run_sync 優先隨本尊刷新（含非 OmniKit 變更），不卡成 stuck
+    h_d, p_d, env_d, can_d, dst_d, rec_d, want_d, _ = _make_single_t3_case(tmp_path, "case_d")
+    legacy_want_p = ("/" + want_d["path"]) if not want_d["path"].startswith("/") else (want_d["path"] + "/")
+    can_d.write_text(json.dumps({"entries": [{"path": "~/new"}, want_d]}), encoding="utf-8")
+    dst_d.write_text(json.dumps({"entries": [{"path": "~/old"}, {"path": legacy_want_p}]}), encoding="utf-8")
+    rec_d.write_text(json.dumps({"config/skills.json": dst_d.read_text(encoding="utf-8")}), encoding="utf-8")
+
+    assert sync.t3_rule_copy_state(p_d, h_d / ".gemini") == (["config/skills.json"], [])
+    rc_chk_d, _ = sync.run_sync(
+        env_d,
+        agents_override=["antigravity"],
+        do_mcp=False,
+        do_rules=False,
+        do_user_plugins=False,
+        check_only=True,
+    )
+    assert rc_chk_d == 1
+    rc_d, _ = sync.run_sync(
+        env_d, agents_override=["antigravity"], do_mcp=False, do_rules=False, do_user_plugins=False
+    )
+    assert rc_d == 0
+    assert sync.t3_rule_copy_state(p_d, h_d / ".gemini") == ([], [])
+    assert [e["path"] for e in json.loads(dst_d.read_text(encoding="utf-8"))["entries"]] == ["~/new", want_d["path"]]
+    assert doctor.check_skills(env_d, ["antigravity"], [], [])[0]["status"] == doctor.OK
+
+
+def test_agy_skills_malformed_schema_and_unmanaged_disconnect_safety(tmp_path: Path) -> None:
+    import scan
+
+    # R1 P1-E：entries 非陣列時略過更新與清理並警告，不得當空陣列清空原有內容
+    _, _, env_e, _, dst_e, _, _, _ = _make_single_t3_case(tmp_path, "case_e")
+    dst_e.write_text(json.dumps({"entries": {"path": "~/local"}}), encoding="utf-8")
+    rc_e, notes_e = sync.run_sync(
+        env_e, agents_override=["antigravity"], do_mcp=False, do_rules=False, do_user_plugins=False
+    )
+    assert rc_e == 0
+    assert any("警告" in n for n in notes_e)
+    assert json.loads(dst_e.read_text(encoding="utf-8"))["entries"] == {"path": "~/local"}
+    dc_notes_e = sync.disconnect(env_e)
+    assert any("警告" in n for n in dc_notes_e)
+    assert json.loads(dst_e.read_text(encoding="utf-8"))["entries"] == {"path": "~/local"}
+
+    # R1 P2-F：entries 或 exclude 欄位型別異常時，doctor 與 scan 皆不拋 TypeError，並回報 FAIL
+    h_f, _, env_f, can_f, dst_f, _, want_f, _ = _make_single_t3_case(tmp_path, "case_f")
+    for bad_entries in (1, [{**want_f, "exclude": [{}]}], [{**want_f, "exclude": 123}]):
+        dst_f.write_text(json.dumps({"entries": bad_entries}), encoding="utf-8")
+        assert doctor.check_skills(env_f, ["antigravity"], [], [])[0]["status"] == doctor.FAIL
+        can_f.write_text(json.dumps({"entries": bad_entries}), encoding="utf-8")
+        assert scan.antigravity_skills_from_manifest(h_f) in ([], ["omnikit-handoff", "omnikit-setup"])
+        can_f.write_text(json.dumps({"entries": [want_f]}), encoding="utf-8")
+
+    # R1 P1-G：未受管設定在 disconnect 時不得被刪除；含 inherits=False 或自訂頂層欄位時移除 OmniKit 後仍保留檔案
+    _, _, env_g, _, dst_g, _, want_g, _ = _make_single_t3_case(tmp_path, "case_g")
+    unmanaged_doc = {"entries": [], "inherits": False, "custom": True}
+    dst_g.write_text(json.dumps(unmanaged_doc), encoding="utf-8")
+    sync.disconnect(env_g)
+    assert dst_g.is_file()
+    assert json.loads(dst_g.read_text(encoding="utf-8")) == unmanaged_doc
+
+    dst_g.write_text(json.dumps({"entries": [want_g], "inherits": False, "custom": True}), encoding="utf-8")
+    sync.disconnect(env_g)
+    assert dst_g.is_file()
+    assert json.loads(dst_g.read_text(encoding="utf-8")) == unmanaged_doc

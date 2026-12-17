@@ -263,8 +263,25 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
                 return False
             if not isinstance(s_doc, dict):
                 return False
-            m_entry = next((e for e in (s_doc.get("entries") or []) if isinstance(e, dict) and e.get("path") == want_p), None)
-            return m_entry is not None and set(m_entry.get("exclude") or []) == skipped
+            entries_raw = s_doc.get("entries")
+            if not isinstance(entries_raw, list):
+                return False
+            our_entries = [
+                e
+                for e in entries_raw
+                if isinstance(e, dict)
+                and (e.get("path") == want_p or sync._is_our_agy_skills_entry(e.get("path"), env))
+            ]
+            if len(our_entries) != 1 or our_entries[0].get("path") != want_p:
+                return False
+            excl_raw = our_entries[0].get("exclude")
+            if excl_raw is None:
+                excl_set: set[str] = set()
+            elif isinstance(excl_raw, list) and all(isinstance(x, str) for x in excl_raw):
+                excl_set = set(excl_raw)
+            else:
+                return False
+            return excl_set == skipped
 
         gem_ok = _has_wanted_entry(sj)
         t3_profiles_sk, t3_err_sk = homes.t3_antigravity_profiles(env.home, env.environ)
@@ -2087,9 +2104,13 @@ def _scan_gemini_skills_all(gem_dir: Path, *, seen_real: set[str] | None = None)
                 for entry in sdoc["entries"]:
                     if not isinstance(entry, dict):
                         continue
-                    p = _parse_agy_posix_path(entry.get("path", ""))
+                    raw_p = entry.get("path")
+                    if not isinstance(raw_p, str):
+                        continue
+                    p = _parse_agy_posix_path(raw_p)
                     if p is not None and p.is_dir():
-                        excl = {str(x) for x in (entry.get("exclude") or []) if isinstance(x, str)}
+                        raw_excl = entry.get("exclude")
+                        excl = {x for x in raw_excl if isinstance(x, str)} if isinstance(raw_excl, list) else set()
                         roots.append((p, excl))
         except (OSError, ValueError):
             pass
