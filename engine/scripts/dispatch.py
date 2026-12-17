@@ -4665,7 +4665,9 @@ def account_audit(live, options, picked, floor=None):
     for row in live.get("rows", ()):
         iid = row["id"]
         driver = row["driver"]
-        relevant = [o for o in options if o["class"] in row["classes"] or iid in o.get("instances", ())]
+        # 編譯計畫的 auto: 類別可能只在阻斷清單留下實例對應。
+        relevant = [o for o in options if o["class"] in row["classes"] or iid in o.get("instances", ())
+                    or any(b["instance"] == iid for b in o.get("blocked", ()))]
         if driver == "antigravity":
             buckets = {account_pool.bucket_of(driver, o["model"]) for o in relevant}
             if not buckets:
@@ -4686,16 +4688,17 @@ def account_audit(live, options, picked, floor=None):
                 reasons.append("未登記本人持有 owner: self")
             elif not row["auto"][0]:
                 reasons.append(row["auto"][1])
-            elif floor:
-                reasons.append(floor["headline"])
             else:
                 for o in relevant:
                     if driver == "antigravity" and account_pool.bucket_of(driver, o["model"]) != bucket:
                         continue
                     why = next((b["why"] for b in o.get("blocked", ()) if b["instance"] == iid), None)
-                    if o["skip"]:
-                        why = why or _skip_reason(o)
-                    elif iid in o["instances"]:
+                    if not why and floor:
+                        reasons.append(floor["headline"])
+                        continue
+                    if not why and o["skip"]:
+                        why = _skip_reason(o)
+                    elif not why and iid in o["instances"]:
                         why = "候選"
                     if why:
                         reasons.append(f"{o['class']} {why}")
@@ -4799,19 +4802,22 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                             return False
                 return True
 
-            def _standby(o):
+            def _standby(o, *, audit=False):
                 """主選項只審特定家族（例如 Fable 只審 Gemini）而作者不在其中時，被它取代的備援（Opus xhigh）照樣能用。"""
                 sb = o.get("standby") or {}
-                if o.get("superseded") and o.get("superseded_for") and fam not in o["superseded_for"] and sb.get("instances"):
-                    return {**o, "instances": list(sb["instances"]), "unverified": list(sb.get("unverified") or []),
-                            "blocked": list(sb.get("blocked") or []), "skip": False}
+                if (o.get("superseded") and o.get("superseded_for") and fam not in o["superseded_for"]
+                        and (sb.get("instances") or (audit and sb))):
+                    return {**o, "instances": list(sb.get("instances") or []), "unverified": list(sb.get("unverified") or []),
+                            "blocked": list(sb.get("blocked") or []), "skip": not sb.get("instances"),
+                            "superseded": None}
                 return None
 
             def _cross_eligible(o):
                 return _family_ok(o) and (not o["skip"] or _standby(o) is not None)
 
             if audit_options is not None:
-                audit_options.extend((_standby(o) if o["skip"] else None) or o for o in lv["options"] if _family_ok(o))
+                audit_options.extend((_standby(o, audit=True) if o["skip"] else None) or o
+                                     for o in lv["options"] if _family_ok(o))
             cross = next((o for o in lv["options"] if _cross_eligible(o)), None)
             if cross is not None and cross["skip"]:
                 cross = _standby(cross)

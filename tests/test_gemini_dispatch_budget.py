@@ -369,6 +369,52 @@ def test_expired_login_cannot_win_with_full_quota(isolated):
     assert "auth_expired" in next(r["reason"] for r in audit if r["instance"] == "ag_expired")
 
 
+def test_floor_preserves_account_blocks(isolated):
+    state, pol, mine, add = isolated
+    add("ag_low", 2)
+    add("ag_exp", 90)
+    pool.record_error(state, "ag_exp", "auth_expired", driver="antigravity")
+    live = dispatch.live_view(pol, mine, ROOT / "data", state, "codex")
+    options = []
+    b = dispatch.brief_pick(pol, mine, live["table"], live["burn"], "verify", audit_options=options)
+    assert b["floor_blocked"]
+    rows = dispatch.account_audit(live, options, {}, b["floor_blocked"])
+    reasons = {r["instance"]: r["reason"] for r in rows}
+    assert "5%" in reasons["ag_low"]
+    assert "auth_expired" in reasons["ag_exp"]
+    assert all("候選" not in reason for reason in reasons.values())
+
+
+def test_cross_family_blocked_standby(isolated):
+    state, _, mine, _ = isolated
+    home = state.parent
+    (home / ".claude").mkdir()
+    cfg = home / ".claude-opus"
+    cfg.mkdir()
+    mine.clear()
+    base = {"driver": "claudeAgent", "owner": "self", "tos_ack": "ok"}
+    mine.update(opt_in_classes=["claude-fable"], instances={
+        "claudeAgent": dict(base, classes=["claude-fable"]),
+        "cl_opus": dict(base, classes=["claude-opus"], config_dir=str(cfg))})
+    settings = {"providerInstances": {"cl_opus": {
+        "driver": "claudeAgent", "enabled": True, "config": {"homePath": str(cfg)}}}}
+    (home / ".t3/userdata/settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    pool.record_error(state, "cl_opus", "auth_expired", driver="claudeAgent")
+    with pytest.raises(SystemExit) as exc:
+        dispatch.main(["brief", "--agent", "codex", "--task", "major-change", "--author-class", "codex",
+                       "--project", "Example", "--work", "blocked-standby", "--track"])
+    assert "auth_expired" in str(exc.value) and "已有 claude-fable" not in str(exc.value)
+
+
+def test_audit_matches_blocked_compiled_class():
+    row = {"id": "ag_main", "driver": "antigravity", "owner": "self", "auto": (True, ""),
+           "classes": ["gemini-carbon"]}
+    option = {"class": "auto:carbon", "model": "gemini-4-carbon", "instances": [], "skip": True,
+              "blocked": [{"instance": "ag_main", "why": "auth_expired"}]}
+    audit = dispatch.account_audit({"rows": [row]}, [option], {})
+    assert audit[0]["reason"] == "auto:carbon auth_expired"
+
+
 def test_capacity_counts_only_usable_gemini_models(isolated):
     state, pol, mine, add = isolated
     add("ag_late", 90, hours=96, classes=["gemini-carbon"])
