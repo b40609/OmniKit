@@ -32,8 +32,8 @@ import tomllib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import profiles  # noqa: E402  這台選的 profile
-import validate  # noqa: E402  讀模組檔
+import profiles  # 這台選的 profile
+import validate  # 讀模組檔
 
 # OmniKit 接得上的 agent（sync.py 會設定的）；其他的只回報有沒有裝
 SUPPORTED = {"claude-code", "codex", "antigravity"}
@@ -72,7 +72,7 @@ GENERIC_USERS = {"user", "admin", "administrator", "owner", "pc", "default"}
 def run_version(path, *args):
     """執行指令拿版本，回傳（第一行輸出, 錯誤）。"""
     try:
-        r = subprocess.run([str(path), *(args or ("--version",))], capture_output=True, text=True,
+        r = subprocess.run([str(path), *(args or ("--version",))], check=False, capture_output=True, text=True,
                            encoding="utf-8", errors="replace", timeout=15)
     except (OSError, subprocess.TimeoutExpired) as e:
         return None, str(e).rstrip("。")
@@ -128,11 +128,14 @@ def antigravity_skills_from_manifest(home):
     except (OSError, ValueError):
         return []
     found = set()
-    for entry in (doc.get("entries") or []) if isinstance(doc, dict) else []:
-        if not isinstance(entry, dict) or not entry.get("path"):
+    entries_raw = doc.get("entries") if isinstance(doc, dict) else None
+    for entry in entries_raw if isinstance(entries_raw, list) else []:
+        raw_p = entry.get("path") if isinstance(entry, dict) else None
+        if not isinstance(raw_p, str) or not raw_p.strip():
             continue
-        excluded = {str(x) for x in (entry.get("exclude") or [])}
-        for name in names_in(_win_json_path(entry["path"])):
+        raw_excl = entry.get("exclude")
+        excluded = {x for x in raw_excl if isinstance(x, str)} if isinstance(raw_excl, list) else set()
+        for name in names_in(_win_json_path(raw_p)):
             if name not in excluded:
                 found.add(name)
     return sorted(found)

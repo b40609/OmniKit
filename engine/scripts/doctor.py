@@ -253,12 +253,49 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
     if "antigravity" in agents:
         sj = env.home / ".gemini" / "config" / "skills.json"
         want_p = sync.agy_posix_skills_path(src_root)
-        doc = sync.read_json_nobom(sj) if sj.is_file() else {}
-        matched = next((e for e in (doc.get("entries") or []) if isinstance(e, dict) and e.get("path") == want_p), None)
-        if matched is not None and set(matched.get("exclude") or []) == skipped:
+
+        def _has_wanted_entry(sj_path: Path, guard_root: Path | None = None) -> bool:
+            if guard_root is not None and sync._has_link_under_root(sj_path, guard_root):
+                return False
+            if sync.is_link(sj_path) or not sj_path.is_file():
+                return False
+            try:
+                s_doc = sync.read_json_nobom(sj_path)
+            except (OSError, ValueError):
+                return False
+            if not sync._is_valid_agy_skills_doc(s_doc):
+                return False
+            entries_raw = s_doc.get("entries")
+            if not isinstance(entries_raw, list):
+                return False
+            our_entries = [
+                e
+                for e in entries_raw
+                if isinstance(e, dict)
+                and (e.get("path") == want_p or sync._is_our_agy_skills_entry(e.get("path"), env))
+            ]
+            if len(our_entries) != 1 or our_entries[0].get("path") != want_p:
+                return False
+            excl_raw = our_entries[0].get("exclude")
+            excl_set = set(excl_raw) if isinstance(excl_raw, list) else set()
+            return excl_set == skipped
+
+        gem_ok = _has_wanted_entry(sj)
+        t3_profiles_sk, t3_err_sk = homes.t3_declared_antigravity_profiles(env.home, env.environ)
+        unsynced_t3 = [
+            f.instance
+            for f in ([] if t3_err_sk else t3_profiles_sk)
+            if f.path.is_dir()
+            and not sync.is_link(f.path)
+            and not _has_wanted_entry(f.path / "config" / "skills.json", f.path)
+        ]
+        if gem_ok and not unsynced_t3:
             out.append(row("skills", "Antigravity", "config/skills.json", OK, f"參照 {want_p}"))
-        else:
+        elif not gem_ok:
             out.append(row("skills", "Antigravity", "config/skills.json", FAIL, f"未正確參照 {want_p}：跑 sync.py sync"))
+        else:
+            inst_preview = "、".join(unsynced_t3[:5]) + (f" 等 {len(unsynced_t3)} 個" if len(unsynced_t3) > 5 else "")
+            out.append(row("skills", "Antigravity", "config/skills.json", FAIL, f"T3 實例未同步參照 {want_p}（{inst_preview}）：跑 sync.py sync"))
         ag_dups = _find_duplicate_skill_names(env.home / ".gemini" / "config" / "skills")
         if ag_dups:
             desc = "；".join(f"{nm}（{', '.join(dirs)}）" for nm, dirs in ag_dups[:5])
@@ -2066,9 +2103,13 @@ def _scan_gemini_skills_all(gem_dir: Path, *, seen_real: set[str] | None = None)
                 for entry in sdoc["entries"]:
                     if not isinstance(entry, dict):
                         continue
-                    p = _parse_agy_posix_path(entry.get("path", ""))
+                    raw_p = entry.get("path")
+                    if not isinstance(raw_p, str):
+                        continue
+                    p = _parse_agy_posix_path(raw_p)
                     if p is not None and p.is_dir():
-                        excl = {str(x) for x in (entry.get("exclude") or []) if isinstance(x, str)}
+                        raw_excl = entry.get("exclude")
+                        excl = {x for x in raw_excl if isinstance(x, str)} if isinstance(raw_excl, list) else set()
                         roots.append((p, excl))
         except (OSError, ValueError):
             pass
