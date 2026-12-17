@@ -403,3 +403,49 @@ def test_agy_skills_unmanaged_suffix_and_non_instance_backup_isolation(tmp_path:
     sync.disconnect(env_k)
     assert backup_named.is_file() and backup_named.read_bytes() == init_named
     assert backup_hex.is_file() and backup_hex.read_bytes() == init_hex
+
+
+def test_agy_skills_member_validation_and_intermediate_config_junction_guard(tmp_path: Path) -> None:
+    # R3 P1-L：本尊含異常第三方項目（如 exclude=123）時，提前刷新不得覆寫有效實例或刪舊技能，且 doctor 回報 FAIL
+    _, p_l, env_l, can_l, dst_l, rec_l, want_l, root_l = _make_single_t3_case(tmp_path, "case_l")
+    valid_l = json.dumps({"entries": [{"path": "~/valid"}, want_l]}).encode("utf-8")
+    dst_l.write_bytes(valid_l)
+    rec_l.write_text(json.dumps({"config/skills.json": valid_l.decode("utf-8")}), encoding="utf-8")
+    can_l.write_text(json.dumps({"entries": [{"path": "~/team", "exclude": 123}, want_l]}), encoding="utf-8")
+
+    leg_l = p_l / "config" / "skills" / "omnikit-handoff"
+    leg_l.mkdir(parents=True, exist_ok=True)
+    (leg_l / "SKILL.md").write_bytes((root_l / "omnikit-handoff" / "SKILL.md").read_bytes())
+    (leg_l / sync.LEGACY_MARKER).write_text("{}", encoding="utf-8")
+    (leg_l / sync.LEGACY_MARKER).write_text(
+        json.dumps({"hash": sync._tree_hash(leg_l)}), encoding="utf-8"
+    )
+
+    rc_l, _ = sync.run_sync(
+        env_l, agents_override=["antigravity"], do_mcp=False, do_rules=False, do_user_plugins=False
+    )
+    assert rc_l == 0
+    assert dst_l.read_bytes() == valid_l
+    assert json.loads(rec_l.read_text(encoding="utf-8"))["config/skills.json"] == valid_l.decode("utf-8")
+    assert (leg_l / "SKILL.md").is_file()
+    assert doctor.check_skills(env_l, ["antigravity"], [], [])[0]["status"] == doctor.FAIL
+
+    # R3 P1-M：實例下層 config 為 junction 指向外部備份時，run_sync 與 disconnect 均不得穿透改寫或刪除外部備份
+    h_m, p_m, env_m, _, _, _, want_m, _ = _make_single_t3_case(tmp_path, "case_m")
+    backup_m = h_m / "backup-2026"
+    (p_m / "config").rename(backup_m)
+    sync.make_dir_link(backup_m, p_m / "config")
+    outside_m = backup_m / "skills.json"
+    legacy_want_m = ("/" + want_m["path"]) if not want_m["path"].startswith("/") else (want_m["path"] + "/")
+    outside_m.write_text(json.dumps({"entries": [{"path": legacy_want_m}]}), encoding="utf-8")
+    init_m = outside_m.read_bytes()
+
+    rc_m, _ = sync.run_sync(
+        env_m, agents_override=["antigravity"], do_mcp=False, do_rules=False, do_user_plugins=False
+    )
+    assert rc_m == 0
+    assert outside_m.read_bytes() == init_m
+    assert doctor.check_skills(env_m, ["antigravity"], [], [])[0]["status"] == doctor.FAIL
+
+    sync.disconnect(env_m)
+    assert outside_m.is_file() and outside_m.read_bytes() == init_m

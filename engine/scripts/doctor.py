@@ -254,14 +254,16 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
         sj = env.home / ".gemini" / "config" / "skills.json"
         want_p = sync.agy_posix_skills_path(src_root)
 
-        def _has_wanted_entry(sj_path: Path) -> bool:
+        def _has_wanted_entry(sj_path: Path, guard_root: Path | None = None) -> bool:
+            if guard_root is not None and sync._has_link_under_root(sj_path, guard_root):
+                return False
             if sync.is_link(sj_path) or not sj_path.is_file():
                 return False
             try:
                 s_doc = sync.read_json_nobom(sj_path)
             except (OSError, ValueError):
                 return False
-            if not isinstance(s_doc, dict):
+            if not sync._is_valid_agy_skills_doc(s_doc):
                 return False
             entries_raw = s_doc.get("entries")
             if not isinstance(entries_raw, list):
@@ -275,12 +277,7 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
             if len(our_entries) != 1 or our_entries[0].get("path") != want_p:
                 return False
             excl_raw = our_entries[0].get("exclude")
-            if excl_raw is None:
-                excl_set: set[str] = set()
-            elif isinstance(excl_raw, list) and all(isinstance(x, str) for x in excl_raw):
-                excl_set = set(excl_raw)
-            else:
-                return False
+            excl_set = set(excl_raw) if isinstance(excl_raw, list) else set()
             return excl_set == skipped
 
         gem_ok = _has_wanted_entry(sj)
@@ -288,7 +285,9 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
         unsynced_t3 = [
             f.instance
             for f in ([] if t3_err_sk else t3_profiles_sk)
-            if f.path.is_dir() and not sync.is_link(f.path) and not _has_wanted_entry(f.path / "config" / "skills.json")
+            if f.path.is_dir()
+            and not sync.is_link(f.path)
+            and not _has_wanted_entry(f.path / "config" / "skills.json", f.path)
         ]
         if gem_ok and not unsynced_t3:
             out.append(row("skills", "Antigravity", "config/skills.json", OK, f"參照 {want_p}"))

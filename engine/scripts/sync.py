@@ -588,13 +588,23 @@ def _agy_skills_local_path(raw: str) -> Path | None:
         return None
 
 
-def _is_valid_agy_skills_doc_bytes(raw: bytes) -> bool:
-    if not raw.strip():
-        return False
+def _has_link_under_root(target: Path, root: Path) -> bool:
+    """檢查從 root 到 target 的每一層路徑是否含 symlink／junction，防止中間目錄連結（如 config junction）穿透改刪外部檔案。"""
+    cur = root
+    if os.path.lexists(cur) and is_link(cur):
+        return True
     try:
-        doc = json.loads(raw.decode("utf-8-sig"))
-    except (UnicodeDecodeError, ValueError):
-        return False
+        rel_parts = target.relative_to(root).parts
+    except ValueError:
+        return os.path.lexists(target) and is_link(target)
+    for part in rel_parts:
+        cur = cur / part
+        if os.path.lexists(cur) and is_link(cur):
+            return True
+    return False
+
+
+def _is_valid_agy_skills_doc(doc: object) -> bool:
     if not isinstance(doc, dict):
         return False
     if "entries" not in doc:
@@ -612,6 +622,16 @@ def _is_valid_agy_skills_doc_bytes(raw: bytes) -> bool:
         ):
             return False
     return True
+
+
+def _is_valid_agy_skills_doc_bytes(raw: bytes) -> bool:
+    if not raw.strip():
+        return False
+    try:
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return _is_valid_agy_skills_doc(doc)
 
 
 def _looks_like_omnikit_skills_checkout(raw_path: str) -> bool:
@@ -667,8 +687,12 @@ def _sync_single_agy_skills_file(
     *,
     check_only: bool,
     managed_roots: tuple[Path, ...] = (),
+    guard_root: Path | None = None,
 ) -> tuple[list[str], bool]:
     diffs: list[str] = []
+    if guard_root is not None and _has_link_under_root(sj, guard_root):
+        diffs.append(f"警告：{sj} 路徑含目錄連結或符號連結，略過更新以避免跨出實例邊界")
+        return diffs, False
     if os.path.lexists(sj) and (is_link(sj) or sj.is_dir()):
         diffs.append(f"警告：{sj} 為目錄或連結，略過更新以避免覆寫")
         return diffs, False
@@ -685,8 +709,8 @@ def _sync_single_agy_skills_file(
             if not isinstance(loaded, dict):
                 diffs.append(f"警告：{sj} 頂層非 JSON 物件，略過更新以避免覆寫")
                 return diffs, False
-            if "entries" in loaded and not isinstance(loaded["entries"], list):
-                diffs.append(f"警告：{sj} entries 欄位非陣列，略過更新以避免覆寫")
+            if not _is_valid_agy_skills_doc(loaded):
+                diffs.append(f"警告：{sj} entries 結構或成員欄位型別異常，略過更新以避免覆寫")
                 return diffs, False
             doc = loaded
             has_valid_file = True
@@ -705,10 +729,12 @@ def _sync_single_agy_skills_file(
 
 
 def _is_unmodified_t3_skills_copy(pdir: Path) -> bool:
-    """實例 config/skills.json 是否存在且位元組仍完全等於 .t3-rule-copies.json 舊紀錄（代表實例未曾手改）。"""
+    """實例 config/skills.json 是否存在、無中間層連結穿透，且位元組仍完全等於 .t3-rule-copies.json 舊紀錄。"""
     rec_p = pdir / T3_RULE_RECORD
     inst_sj = pdir / "config" / "skills.json"
-    if not (rec_p.is_file() and inst_sj.is_file() and not is_link(inst_sj)):
+    if _has_link_under_root(inst_sj, pdir) or is_link(rec_p):
+        return False
+    if not (rec_p.is_file() and inst_sj.is_file()):
         return False
     try:
         record = read_json_nobom(rec_p)
@@ -776,20 +802,26 @@ def sync_antigravity_skills(
     legacy_dirs: list[Path] = [env.home / ".gemini" / "config" / "skills"] if c_ok else []
     for f in t3_targets:
         inst_sj = f.path / "config" / "skills.json"
+        if _has_link_under_root(inst_sj, f.path):
+            diffs.append(f"警告：{inst_sj} 路徑含目錄連結或符號連結，略過更新以避免跨出實例邊界")
+            continue
         if c_ok and _is_unmodified_t3_skills_copy(f.path):
-            # 實例仍完全等於 .t3-rule-copies.json 舊紀錄且本尊有效：優先隨本尊刷新，避免先局部改寫導致誤判 stuck（修 R1 P2-D）
+            # 實例仍完全等於 .t3-rule-copies.json 舊紀錄且本尊有效：優先隨本尊刷新，避免先局部改寫導致誤判 stuck（修 R1 P2-D / R3 P1-L）
             i_ok = True
             if check_only:
                 if c_diffs or (canonical_sj.is_file() and inst_sj.read_bytes() != canonical_sj.read_bytes()):
                     diffs.append(f"更新 T3（{f.instance}）skills.json：{want_path}")
             elif canonical_sj.is_file():
                 can_b = canonical_sj.read_bytes()
-                if inst_sj.read_bytes() != can_b:
-                    diffs.append(f"更新 T3（{f.instance}）skills.json：{want_path}")
-                    tmp = inst_sj.with_name(inst_sj.name + ".omnikit-tmp")
-                    retry(tmp.write_bytes, can_b)
-                    retry(os.replace, tmp, inst_sj)
-                _sync_t3_record_skills_entry(f.path, canonical_sj)
+                if not _is_valid_agy_skills_doc_bytes(can_b):
+                    i_ok = False
+                else:
+                    if inst_sj.read_bytes() != can_b:
+                        diffs.append(f"更新 T3（{f.instance}）skills.json：{want_path}")
+                        tmp = inst_sj.with_name(inst_sj.name + ".omnikit-tmp")
+                        retry(tmp.write_bytes, can_b)
+                        retry(os.replace, tmp, inst_sj)
+                    _sync_t3_record_skills_entry(f.path, canonical_sj)
         else:
             i_diffs, i_ok = _sync_single_agy_skills_file(
                 inst_sj,
@@ -799,14 +831,15 @@ def sync_antigravity_skills(
                 env,
                 check_only=check_only,
                 managed_roots=managed_roots,
+                guard_root=f.path,
             )
             diffs.extend(i_diffs)
             if not check_only and c_ok and i_ok:
                 _sync_t3_record_skills_entry(f.path, canonical_sj)
-        # 僅在本尊與該實例皆有效時才清理該實例舊版複製品，防止本尊異常時兩條載入途徑同時失效（修 R2 P1-H）
+        # 僅在本尊與該實例皆有效且無連結穿透時才清理該實例舊版複製品（修 R2 P1-H / R3 P1-L / R3 P1-M）
         if c_ok and i_ok:
             cand_legacy = f.path / "config" / "skills"
-            if cand_legacy.is_dir() and not is_link(cand_legacy):
+            if cand_legacy.is_dir() and not _has_link_under_root(cand_legacy, f.path):
                 legacy_dirs.append(cand_legacy)
 
     for legacy_dir in legacy_dirs:
@@ -2076,7 +2109,7 @@ def t3_rule_copy_state(pdir: Path, canonical: Path, *, environ=None) -> tuple[li
         src_f, dst_f = canonical / rel, pdir / rel
         if not (src_f.is_file() and dst_f.is_file()):
             continue
-        if rel == "config/skills.json" and (is_link(src_f) or is_link(dst_f)):
+        if rel == "config/skills.json" and (is_link(src_f) or _has_link_under_root(dst_f, pdir)):
             continue
         dst_b = dst_f.read_bytes()
         src_b = src_f.read_bytes()
@@ -2125,7 +2158,7 @@ def refresh_t3_rule_copies(home: Path, check_only: bool = False, environ=None) -
         record_changed = False
         refreshed_rels: list[str] = []
         for rel in pending:
-            if rel == "config/skills.json" and (is_link(pdir / rel) or (pdir / rel).is_dir()):
+            if rel == "config/skills.json" and (_has_link_under_root(pdir / rel, pdir) or (pdir / rel).is_dir()):
                 continue
             raw = (canonical / rel).read_bytes()
             if rel == "config/skills.json" and not _is_valid_agy_skills_doc_bytes(raw):
@@ -2423,6 +2456,8 @@ def disconnect(env: Env) -> list[str]:
         *[(f.path / "config" / "skills.json", f"T3（{f.instance}）skills.json", f.path) for f in t3_inst_dirs],
     ]
     for sj, sj_label, inst_root in sj_targets:
+        if inst_root is not None and _has_link_under_root(sj, inst_root):
+            continue
         if is_link(sj) or not sj.is_file():
             continue
         raw_sj = sj.read_bytes()
