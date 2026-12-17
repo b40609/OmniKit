@@ -6,7 +6,8 @@
 
 功能：
 - 不發任何 LLM 請求（USD 0）、不寫鎖任何資料庫，純離線掃描：
-  1. `--t3-json <檔案>`（或 `-` 讀 stdin）：解析 `t3 thread list --json` 輸出或候選清單 JSON；
+  1. `--t3-json <檔案>`（或 `-` 讀 stdin）：解析對話清單或單筆 T3 回覆。
+     查派工加 `--include-subagents`，提供含 recentRuns[].executedModel 的資料，以實跑檔位為準。
   2. `--scan-local` / `--transcripts-dir <目錄>`：串流掃描本機三家（Claude Code / Codex / Antigravity）對話紀錄 JSONL，
      自動統計步數（`turns` / `items`）、位元組（`transcript_bytes`）、壓縮次數（`compaction_count`）與異常結束狀態。
 - 高風險分級（`tier`）：
@@ -107,10 +108,19 @@ def _extract_t3_rows(doc: Any) -> list[dict[str, Any]]:
     if isinstance(doc, list):
         return [x for x in doc if isinstance(x, dict)]
     if isinstance(doc, dict):
+        if isinstance(doc.get("thread"), dict):
+            row = dict(doc["thread"])
+            if "recentRuns" in doc:
+                row["recentRuns"] = doc["recentRuns"]
+            return [row]
+        if doc.get("threadId") and ("recentRuns" in doc or "executedModel" in doc):
+            return [doc]
         for key in ("threads", "candidates", "items", "data"):
             val = doc.get(key)
             if isinstance(val, list):
                 return [x for x in val if isinstance(x, dict)]
+        if doc.get("threadId"):
+            return [doc]
     return []
 
 
@@ -173,6 +183,29 @@ def detect_done_unsettled_24h(row: dict[str, Any], *, now: datetime | None = Non
     return (ref - upd).total_seconds() >= 24 * 3600
 
 
+def gemini_execution_findings(row: dict[str, Any]) -> list[str]:
+    """逐次檢查實跑模型，不把請求的檔位當成執行證據，也不輸出原始模型字串。"""
+    runs = row.get("recentRuns") or row.get("recent_runs") or []
+    findings = []
+    for run in [row, *(runs if isinstance(runs, list) else [])]:
+        if not isinstance(run, dict):
+            continue
+        model = run.get("executedModel") or run.get("executed_model")
+        if not isinstance(model, str) or not model.lower().startswith("gemini-"):
+            requested = run.get("requestedModel") or run.get("model")
+            # 頂層清單只有選用的模型時，不憑它推論歷次實跑。已完成的 run 缺證據才列待查。
+            if (run.get("status") == "completed" and (run is not row or not runs)
+                    and isinstance(requested, str) and requested.lower().startswith("gemini-")):
+                findings.append("gemini_effort_unverified")
+            continue
+        level = model.lower().rsplit("-", 1)[-1]
+        if level in ("minimal", "low", "medium"):
+            findings.append("gemini_effort_below_high")
+        elif level not in ("high", "xhigh"):
+            findings.append("gemini_effort_unverified")
+    return list(dict.fromkeys(findings))
+
+
 def parse_t3_threads(
     doc: Any,
     *,
@@ -203,6 +236,11 @@ def parse_t3_threads(
         extra_reasons: list[str] = []
         sof = detect_settled_on_failure(r)
         du24 = detect_done_unsettled_24h(r, now=now)
+        findings = gemini_execution_findings(r)
+        if findings:
+            extra_reasons.extend(findings)
+            if tier in ("low", "medium"):
+                tier = "high"
         if sof:
             extra_reasons.append("settled_on_failure")
             if tier in ("low", "medium"):
@@ -226,6 +264,7 @@ def parse_t3_threads(
             "compaction_count": comp,
             "status": status,
             "abnormal_exit": is_abn,
+            "gemini_execution_findings": findings,
             "settled_on_failure": sof,
             "done_unsettled_24h": du24,
             "updated_at": updated,
@@ -497,6 +536,8 @@ def build_triage_report(
         "generated_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "total_scanned": len(records),
         "summary": {
+            "gemini_effort_below_high": sum("gemini_effort_below_high" in r.get("reasons", []) for r in records),
+            "gemini_effort_unverified": sum("gemini_effort_unverified" in r.get("reasons", []) for r in records),
             "extreme": tier_counts["extreme"],
             "high": tier_counts["high"],
             "abnormal_exit": abnormal_count,
@@ -522,6 +563,8 @@ def format_human_report(report: dict[str, Any]) -> str:
         f"- 風險分佈：極高風險（extreme）{s['extreme']} 條｜高風險（high）{s['high']} 條｜異常收場（abnormal_exit）{s['abnormal_exit']} 條｜中風險 {s['medium']} 條｜健康免審 {s['low']} 條",
         f"- 納入精準漏斗候選：{s['selected_for_audit']} / {s['high_risk_total']} 條（切為 {s['batch_count']} 個審計批次）",
     ]
+    if s.get("gemini_effort_below_high") or s.get("gemini_effort_unverified"):
+        lines.append(f"- Gemini 實跑低於 high {s['gemini_effort_below_high']} 條，檔位待查 {s['gemini_effort_unverified']} 條")
     if report["high_risk_by_project"]:
         proj_str = "、".join(f"{k} {v}" for k, v in list(report["high_risk_by_project"].items())[:8])
         lines.append(f"- 高風險專案分佈：{proj_str}")
@@ -529,6 +572,8 @@ def format_human_report(report: dict[str, Any]) -> str:
         lines.append(f"\n[Batch {b['batch']}]（{b['count']} 條｜涵蓋專案：{'、'.join(b['projects'][:5])}）")
         for it in b["items"]:
             abn = " [異常中斷]" if it.get("abnormal_exit") else ""
+            if it.get("gemini_execution_findings"):
+                abn += " [" + ", ".join(it["gemini_execution_findings"]) + "]"
             comp = f" / 壓縮 {it['compaction_count']} 次" if it.get("compaction_count") else ""
             lines.append(
                 f"  - [{it['tier']}{abn}] {it['project']}｜{it['items']} items{comp}｜{it['title']} ({it['id']})"
@@ -644,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
     sys.stderr.reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(description="OmniKit 歷史對話高風險漏斗探針（USD 0 純離線）")
     parser.add_argument("action", nargs="?", choices=("scan", "triage", "settle-guard"), help="選填子指令（預設直接執行漏斗分級）")
-    parser.add_argument("--t3-json", default="", help="讀取 T3 thread list JSON 檔（傳 `-` 代表從 stdin 讀取）")
+    parser.add_argument("--t3-json", default="", help="讀取 T3 對話清單或含 recentRuns 的單筆 JSON，查派工請加 --include-subagents（傳 `-` 代表從 stdin 讀取）")
     parser.add_argument("--thread-json", default="", help="settle-guard 用：單條對話 JSON 檔")
     parser.add_argument("--schedules-json", default="", help="settle-guard 用：排程清單 JSON 檔（選填）")
     parser.add_argument("--transcripts-dir", action="append", default=[], help="指定要掃描的對話紀錄目錄（可重複指定）")

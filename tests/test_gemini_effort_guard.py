@@ -1,0 +1,127 @@
+"""PC-HIST-029：只餵 Hook 與 T3 的合成事件，不呼叫宿主或派出任務。"""
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "engine" / "scripts"))
+import harness_hooks as hooks
+import homes
+import thread_triage as triage
+
+
+@pytest.fixture
+def env(tmp_path):
+    return homes.isolated_environ(tmp_path, base={})
+
+
+def check(env, name, **inputs):
+    out = hooks.handle({"hook_event_name": "PreToolUse", "tool_name": name,
+                        "tool_input": inputs, "session_id": "example"}, env=env)
+    if out is None:
+        return False
+    decision = out["hookSpecificOutput"]
+    assert decision["permissionDecision"] == "deny"
+    assert "Gemini" in decision["permissionDecisionReason"]
+    return True
+
+
+@pytest.mark.parametrize("level", [None, "", "low", "medium", "minimal", True, {}, "high", "xhigh"])
+def test_target(env, level):
+    target = {"model": "gemini-4-neon", "options": {"reasoningEffort": "high"}}
+    if level is not None:
+        target["options"]["thought_level"] = level
+    blocked = level not in ("high", "xhigh")
+    assert check(env, "mcp__t3_code_direct__delegate_task", target=target, task="thought_level=high") == blocked
+    assert check(env, "mcp__t3_code__t3_thread_launch", modelSelection=target) == blocked
+    assert check(env, "create_threads", threads=[{"target": {"model": "example"}}, {"target": target}]) == blocked
+
+
+def test_suffix_and_legacy_list(env):
+    high = [{"id": "thought_level", "value": "high"}]
+    assert check(env, "delegate_task", target={"model": "gemini-4-neon-medium", "options": high})
+    assert check(env, "delegate_task", target={"model": "gemini-4-neon", "options": high + [
+        {"id": "thought_level", "value": "medium"}]})
+    assert not check(env, "delegate_task", target={"model": "gemini-4-neon", "options": high})
+    assert not check(env, "delegate_task", target={"model": "gemini-4-neon-xhigh"})
+    assert not check(env, "delegate_task", task="Gemini", target={"model": "example"})
+    assert not check(env, "delegate_task", task="Gemini")
+    assert not check(env, "unrelated", target={"model": "gemini-4-neon"})
+
+
+@pytest.mark.parametrize("cmd", [
+    "t3 thread start --model gemini-4-neon . test",
+    "t3 --log-level error thread start --model gemini-4-neon . test",
+    "t3 thread start --model=gemini-4-neon . test # --option thought_level=high",
+    "t3 thread start --model gemini-4-neon . '--option thought_level=high'",
+    "t3 thread start --model gemini-4-neon -- . --option=thought_level=high",
+    "t3 thread start --model gemini-4-neon --option thought_level=medium . test",
+    "t3 thread start --model gemini-4-neon-high --option thought_level=low . test",
+    "t3 thread start --model gemini-4-neon . test; echo --option thought_level=high",
+    "env X=1 t3 thread start --model=gemini-4-neon-medium . test",
+    'pwsh -Command "t3 thread start --model gemini-4-neon . test"',
+    r'& "C:\Program Files\t3.cmd" thread start --model gemini-4-neon . test',
+])
+def test_shell_denied(env, cmd):
+    assert check(env, "Bash", command=cmd)
+    assert check(env, "exec_command", cmd=cmd)
+
+
+@pytest.mark.parametrize("cmd", [
+    "t3 thread start --model gemini-4-neon --option thought_level=high . test",
+    "t3 thread start --model=gemini-4-neon --option=thought_level=xhigh . test",
+    "t3 thread start --model gemini-4-neon-xhigh . test",
+    "t3 thread start --model example . 'gemini-4-neon'",
+    "echo 't3 thread start --model gemini-4-neon . test'",
+    "t3 thread list --json",
+])
+def test_shell_allowed(env, cmd):
+    assert not check(env, "PowerShell", command=cmd)
+
+
+def test_antigravity_and_argv(env):
+    cmd = ["t3", "thread", "start", "--model", "gemini-4-neon", ".", "test"]
+    assert check(env, "Bash", command=cmd)
+    for name, args in [("delegate_task", {"target": {"model": "gemini-4-neon"}}),
+                       ("run_command", {"CommandLine": " ".join(cmd)})]:
+        event = {"hookEventName": "PreToolUse", "toolCall": {"name": name, "args": args}}
+        assert hooks.handle(event, env=env)["decision"] == "deny"
+        assert hooks.handle({**event, "hookEventName": "PostToolUse"}, env=env) == {}
+
+
+def test_actual_run_audit():
+    doc = {"thread": {"threadId": "example", "parentThreadId": "parent"}, "recentRuns": [
+        {"model": "gemini-4-neon-high", "executedModel": "gemini-4-neon-medium"},
+        {"executedModel": "gemini-4-neon-low"},
+        {"executedModel": "gemini-4-neon"},
+        {"executedModel": "gemini-4-neon-xhigh"},
+    ]}
+    assert not triage.parse_t3_threads(doc)
+    rows = triage.parse_t3_threads(doc, include_subagents=True)
+    assert rows[0]["tier"] == "high"
+    assert rows[0]["gemini_execution_findings"] == ["gemini_effort_below_high", "gemini_effort_unverified"]
+    report = triage.build_triage_report(rows)
+    assert report["summary"]["gemini_effort_below_high"] == 1
+    assert report["summary"]["gemini_effort_unverified"] == 1
+    assert "gemini_effort_below_high" in triage.format_human_report(report)
+    assert "gemini-4-neon" not in str(report)
+
+
+def test_missing_execution_and_unrelated_models():
+    rows = triage.parse_t3_threads({"threads": [
+        {"threadId": "a", "recentRuns": [{"status": "completed", "model": "gemini-4-neon-high"}]},
+        {"threadId": "b", "recentRuns": [{"status": "running", "model": "gemini-4-neon"}]},
+        {"threadId": "c", "executedModel": "gemini-4-neon-high"},
+        {"threadId": "d", "executedModel": "example-medium"},
+    ]})
+    assert [r["gemini_execution_findings"] for r in rows] == [["gemini_effort_unverified"], [], [], []]
+    assert triage.parse_t3_threads({"threadId": "e", "executed_model": "gemini-4-neon-low"})[0]["tier"] == "high"
+
+
+def test_audit_preserves_existing_risk():
+    row = {"threadId": "example", "items": [], "compactionCount": 2, "settled": True,
+           "recentRuns": [{"status": "failed", "executedModel": "gemini-4-neon-medium"}]}
+    result = triage.parse_t3_threads(row)[0]
+    assert result["tier"] == "extreme"
+    assert result["settled_on_failure"] and result["abnormal_exit"]
+    assert "gemini_effort_below_high" in result["reasons"]

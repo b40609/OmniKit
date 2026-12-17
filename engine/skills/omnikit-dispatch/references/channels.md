@@ -7,6 +7,12 @@
 
 重大架構盲審（`architecture`）與工具評測子對話必須隔離跨對話記憶注入：用 `t3_project_list` 查得「No project」（`~/.t3/scratch`）的 `projectId`，傳給 `create_threads` / `t3_thread_launch` 或 `t3 thread start <No-project-id>` 開立獨立 Scratch 對話並將證據直接放入訊息（主控不跨目錄寫檔），或指定無記憶外掛實例；勿僅靠任務首行文字標記（`claude-mem` 會經 `SessionStart` 與 `PreToolUse:Read` 雙通道注入）。
 
+## Gemini 派工檔位與實跑核對
+
+Gemini 在 `target.options.thought_level` 或 `modelSelection.options` 指定 `high` 或 `xhigh`。CLI 用 `--option thought_level=high` 或明確的模型尾碼，兩者並用時必須一致。收到 PreToolUse 的 `harness_hooks.py` 會拒絕缺漏、過低或矛盾的檔位。現行 Codex／Claude 的 matcher 未涵蓋 T3 MCP 派工事件，直接呼叫 `delegate_task` 仍須由主控檢查參數。
+
+收件時逐次比對 `executedModel`。離線查核可將含 `thread` 和 `recentRuns` 的 T3 JSON 傳給 `uv run engine/scripts/thread_triage.py --t3-json - --include-subagents`。低於 high 與完成後缺乏檔位證據分開列示。只含對話標題和狀態的清單不足以證明實跑檔位。
+
 ## 派給 Antigravity 的模型：照使用者的 visibility 偏好選管道
 
 選到的類別是 Antigravity 的（gemini-pro、gemini-fast、gemini-carbon、gemini-orchestrator、antigravity-opus）時，管道照使用者 profile `dispatch.md` 的 `visibility`（沒寫用 `dispatch-policy.md` 的 `visibility.default`）。`show` 會印出這個使用者的偏好、該用的管道順序與退路。

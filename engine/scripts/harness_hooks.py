@@ -4103,6 +4103,10 @@ def normalize(data: dict):
     raw_edits = args.get("Edits") if isinstance(args.get("Edits"), list) else args.get("edits")
     name = call.get("name") or ""
     mapped_tool = AGY_TOOLS.get(name, name)
+    # T3 的模型與檔位是結構化欄位，不能只保留 AGY_ARGS 的字串。
+    for key in ("target", "modelSelection", "threads"):
+        if key in args:
+            inp[key] = args[key]
     if isinstance(raw_edits, list) and raw_edits:
         norm_edits = []
         for item in raw_edits:
@@ -4133,6 +4137,82 @@ def normalize(data: dict):
     return out, True
 
 
+def _gemini_requires_effort(model, levels) -> bool:
+    """T3 可把檔位寫入模型尾碼，或顯式傳 thought_level。互相矛盾時不猜覆蓋順序。"""
+    if not isinstance(model, str) or not model.lower().startswith("gemini-"):
+        return False
+    suffix = model.lower().rsplit("-", 1)[-1]
+    if suffix in ("low", "medium", "high", "xhigh", "minimal"):
+        levels = [*levels, suffix]
+    return not levels or levels[0] not in ("high", "xhigh") or any(v != levels[0] for v in levels)
+
+
+def _gemini_target_blocked(target) -> bool:
+    if not isinstance(target, dict):
+        return False
+    opts = target.get("options")
+    levels = []
+    if isinstance(opts, dict) and "thought_level" in opts:
+        levels.append(opts["thought_level"])
+    elif isinstance(opts, list):
+        levels = [o.get("value") for o in opts if isinstance(o, dict) and o.get("id") == "thought_level"]
+    return _gemini_requires_effort(target.get("model"), levels)
+
+
+def _gemini_command_blocked(cmd: str, depth: int = 0) -> bool:
+    if depth > 6 or "t3" not in cmd.lower() or "gemini-" not in cmd.lower():
+        return False
+    for seg, _, start, _ in _split_shell_segments_spans(cmd):
+        nested = _extract_nested_shell(cmd, seg, start)
+        if nested and _gemini_command_blocked(nested[1], depth + 1):
+            return True
+        meta = _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))
+        toks = [v for v, _, _ in meta]
+        if not toks or _strip_exe_suffix(_exe_name(toks[0].lstrip("&")))[0] != "t3":
+            continue
+        args = iter(toks[1:])
+        subcommand = next(args, "")
+        while subcommand.partition("=")[0] == "--log-level":
+            if "=" not in subcommand:
+                next(args, None)
+            subcommand = next(args, "")
+        if subcommand != "thread" or next(args, None) != "start":
+            continue
+        models, levels = [], []
+        for arg in args:
+            if arg == "--":
+                break
+            flag, eq, value = arg.partition("=")
+            if flag not in ("--model", "--option", "--title", "--provider", "--base-dir",
+                            "--worktree", "--branch", "--output-schema", "--log-level"):
+                continue
+            if not eq:
+                value = next(args, "")
+            if flag == "--model":
+                models.append(value)
+            elif flag == "--option" and value.partition("=")[0] == "thought_level":
+                levels.append(value.partition("=")[2])
+        if any(_gemini_requires_effort(m, levels) for m in models):
+            return True
+    return False
+
+
+def gemini_dispatch_blocked(tool: str, inp: dict) -> bool:
+    """只檢查實際派工參數，不從任務說明或其他工具輸入猜測檔位。"""
+    name = str(tool).rsplit("__", 1)[-1]
+    if name == "delegate_task":
+        return _gemini_target_blocked(inp.get("target"))
+    if name in ("t3_thread_launch", "t3_thread_send"):
+        return _gemini_target_blocked(inp.get("modelSelection"))
+    if name == "create_threads" and isinstance(inp.get("threads"), list):
+        return any(_gemini_target_blocked(t.get("target")) for t in inp["threads"] if isinstance(t, dict))
+    if name == "exec_command":
+        return _gemini_command_blocked(str(inp.get("cmd") or ""))
+    if tool in ("Bash", "PowerShell"):
+        return _gemini_command_blocked(_command_text(inp))
+    return False
+
+
 def handle(data: dict, runner=None, env=None):
     """回傳要印的 JSON（dict）或 None（放行、不印）。
     Antigravity 的 PostToolUse 只收空 JSON {}、不能把文字注入給模型：照樣記下改過的 .py，ruff 的問題留到 Stop 再擋。"""
@@ -4153,6 +4233,9 @@ def handle(data: dict, runner=None, env=None):
 
     if event == "PreToolUse":
         sid = data.get("session_id") or ""
+        if gemini_dispatch_blocked(tool, inp):
+            record_tripwire("gemini-effort", sid, agy, env)
+            return deny("Gemini 派工須明確指定 thought_level 為 high 或 xhigh，並與模型尾碼一致。", agy)
         if tool in ("Bash", "PowerShell"):
             why = bypass_reason(_command_text(inp))
             if why:
