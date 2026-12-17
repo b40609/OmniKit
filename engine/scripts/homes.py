@@ -299,8 +299,23 @@ def t3_codex_shadow_conflicts(shared, shadow):
     return sorted(conflicts)
 
 
+def t3_declared_antigravity_profiles(home, environ=None, reader=None):
+    """僅回傳於 T3 settings.json（含內建預設 antigravity）明確宣告之 Antigravity 實例，排除未宣告目錄與備份資料夾。"""
+    t3_root = t3_base_dir(home, environ)
+    if not t3_root.is_dir() or not t3_initialized(home, environ):
+        return [], None
+    out = []
+    for iid, inst in t3_instances(home, environ, reader).items():
+        if isinstance(inst, dict) and inst.get("driver") == "antigravity":
+            d = t3_antigravity_dir(home, iid, environ)
+            out.append(Found("antigravity", d, f"T3 Code 的 {iid} 實例", False, str(iid)))
+    if not out:
+        return [], f"偵測到 {t3_root}，但列舉不到任何已宣告的 Antigravity 實例（T3 設定損毀或未啟用）"
+    return out, None
+
+
 def t3_antigravity_profiles(home, environ=None, reader=None):
-    """列舉 T3 的 Antigravity 實例目錄：結合 providers/antigravity/* 實體目錄與 settings.json 宣告。
+    """列舉 T3 的 Antigravity 實例目錄：結合 providers/antigravity/<sha256> 實體目錄與 settings.json 宣告。
     回傳 (實例 Found 串列, 錯誤訊息或 None)。若 ~/.t3 已初始化但列舉出 0 個實例則回傳錯誤不沉默。"""
     t3_root = t3_base_dir(home, environ)
     if not t3_root.is_dir() or not t3_initialized(home, environ):
@@ -318,11 +333,12 @@ def t3_antigravity_profiles(home, environ=None, reader=None):
             if not child.is_dir():
                 continue
             k = child.name.lower()
-            seen.add(k)
             if k in by_hash:
+                seen.add(k)
                 iid, _, src = by_hash[k]
                 out.append(Found("antigravity", child, src, False, iid))
-            else:
+            elif re.fullmatch(r"[0-9a-f]{64}", k):
+                seen.add(k)
                 out.append(Found("antigravity", child, f"T3 Code 實例目錄 {child.name[:12]}", False, child.name))
     for k, (iid, d, src) in by_hash.items():
         if k not in seen:

@@ -255,7 +255,7 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
         want_p = sync.agy_posix_skills_path(src_root)
 
         def _has_wanted_entry(sj_path: Path) -> bool:
-            if not sj_path.is_file():
+            if sync.is_link(sj_path) or not sj_path.is_file():
                 return False
             try:
                 s_doc = sync.read_json_nobom(sj_path)
@@ -284,11 +284,11 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
             return excl_set == skipped
 
         gem_ok = _has_wanted_entry(sj)
-        t3_profiles_sk, t3_err_sk = homes.t3_antigravity_profiles(env.home, env.environ)
+        t3_profiles_sk, t3_err_sk = homes.t3_declared_antigravity_profiles(env.home, env.environ)
         unsynced_t3 = [
             f.instance
             for f in ([] if t3_err_sk else t3_profiles_sk)
-            if f.path.is_dir() and not _has_wanted_entry(f.path / "config" / "skills.json")
+            if f.path.is_dir() and not sync.is_link(f.path) and not _has_wanted_entry(f.path / "config" / "skills.json")
         ]
         if gem_ok and not unsynced_t3:
             out.append(row("skills", "Antigravity", "config/skills.json", OK, f"參照 {want_p}"))

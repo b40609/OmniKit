@@ -305,3 +305,101 @@ def test_agy_skills_malformed_schema_and_unmanaged_disconnect_safety(tmp_path: P
     sync.disconnect(env_g)
     assert dst_g.is_file()
     assert json.loads(dst_g.read_text(encoding="utf-8")) == unmanaged_doc
+
+
+def test_agy_skills_corrupt_canonical_and_hashless_legacy_edit_protection(tmp_path: Path) -> None:
+    # R2 P1-H / H2：本尊 JSON 損毀或 entries 為物件時，不得覆寫有效實例或刪除實例舊技能複製品
+    for idx, bad_can_bytes in enumerate((b"{bad", json.dumps({"entries": {"path": "~/broken"}}).encode("utf-8"))):
+        _, p_h, env_h, can_h, dst_h, rec_h, want_h, root_h = _make_single_t3_case(tmp_path, f"case_h_{idx}")
+        valid_dst = json.dumps({"entries": [{"path": "~/valid"}, want_h]}).encode("utf-8")
+        dst_h.write_bytes(valid_dst)
+        rec_h.write_text(json.dumps({"config/skills.json": valid_dst.decode("utf-8")}), encoding="utf-8")
+        can_h.write_bytes(bad_can_bytes)
+
+        leg_d = p_h / "config" / "skills" / "omnikit-handoff"
+        leg_d.mkdir(parents=True, exist_ok=True)
+        (leg_d / "SKILL.md").write_bytes((root_h / "omnikit-handoff" / "SKILL.md").read_bytes())
+        (leg_d / sync.LEGACY_MARKER).write_text("{}", encoding="utf-8")
+        (leg_d / sync.LEGACY_MARKER).write_text(
+            json.dumps({"hash": sync._tree_hash(leg_d)}), encoding="utf-8"
+        )
+
+        rc_h, _ = sync.run_sync(
+            env_h, agents_override=["antigravity"], do_mcp=False, do_rules=False, do_user_plugins=False
+        )
+        assert rc_h == 0
+        assert dst_h.read_bytes() == valid_dst
+        assert json.loads(rec_h.read_text(encoding="utf-8"))["config/skills.json"] == valid_dst.decode("utf-8")
+        assert (leg_d / "SKILL.md").is_file()
+        assert doctor.check_skills(env_h, ["antigravity"], [], [])[0]["status"] == doctor.FAIL
+
+    # R2 P1-I：.omnikit.json 缺少雜湊且 SKILL.md 含實例手改內容時，必須保留不得誤刪，且 --check 不假報未清理
+    _, p_i, env_i, _, _, _, _, root_i = _make_single_t3_case(tmp_path, "case_i")
+    leg_i = p_i / "config" / "skills" / "omnikit-handoff"
+    leg_i.mkdir(parents=True, exist_ok=True)
+    (leg_i / sync.LEGACY_MARKER).write_text("{}", encoding="utf-8")
+    edited_bytes = (root_i / "omnikit-handoff" / "SKILL.md").read_bytes() + b"\nlocal edits only\n"
+    (leg_i / "SKILL.md").write_bytes(edited_bytes)
+
+    rc_i, _ = sync.run_sync(
+        env_i, agents_override=["antigravity"], do_mcp=False, do_rules=False, do_user_plugins=False
+    )
+    assert rc_i == 0
+    assert (leg_i / "SKILL.md").is_file()
+    assert (leg_i / "SKILL.md").read_bytes() == edited_bytes
+    rc_i_chk, _ = sync.run_sync(
+        env_i,
+        agents_override=["antigravity"],
+        do_mcp=False,
+        do_rules=False,
+        do_user_plugins=False,
+        check_only=True,
+    )
+    assert rc_i_chk == 0
+
+
+def test_agy_skills_unmanaged_suffix_and_non_instance_backup_isolation(tmp_path: Path) -> None:
+    import hashlib
+
+    # R2 P1-J：路徑尾碼恰為 /.omnikit/current/engine/skills（甚至內含獨立 fork 結構）但非本次受管根目錄時，必須完整保留
+    h_j, p_j, env_j, _, dst_j, rec_j, want_j, _ = _make_single_t3_case(tmp_path, "case_j")
+    team_dir = h_j / "team" / ".omnikit" / "current" / "engine" / "skills"
+    (team_dir / "custom-skill").mkdir(parents=True)
+    (team_dir / "custom-skill" / "SKILL.md").write_text("team skill\n", encoding="utf-8")
+    _seed_repo(h_j / "team" / "other-fork")
+    fork_dir = h_j / "team" / "other-fork" / "engine" / "skills"
+    other_1 = {"path": team_dir.as_posix(), "exclude": ["custom-skill"]}
+    other_2 = {"path": fork_dir.as_posix(), "exclude": ["omnikit-setup"]}
+    dst_j.write_text(json.dumps({"entries": [other_1, other_2, want_j]}), encoding="utf-8")
+
+    assert sync.t3_rule_copy_state(p_j, h_j / ".gemini") == ([], ["config/skills.json"])
+    assert not rec_j.exists()
+    rc_j, _ = sync.run_sync(
+        env_j, agents_override=["antigravity"], do_mcp=False, do_rules=False, do_user_plugins=False
+    )
+    assert rc_j == 0
+    after_entries_j = json.loads(dst_j.read_text(encoding="utf-8"))["entries"]
+    assert other_1 in after_entries_j and other_2 in after_entries_j
+
+    # R2 P1-K：providers/antigravity 下非宣告的備份目錄（無論一般名稱或 64-hex 未宣告目錄）均不受同步寫入或 disconnect 刪除影響
+    _, p_k, env_k, _, _, _, want_k, _ = _make_single_t3_case(tmp_path, "case_k")
+    legacy_want_k = ("/" + want_k["path"]) if not want_k["path"].startswith("/") else (want_k["path"] + "/")
+    backup_named = p_k.parent / "backup-2026" / "config" / "skills.json"
+    backup_hex = p_k.parent / hashlib.sha256(b"unlisted_backup").hexdigest() / "config" / "skills.json"
+    for bp in (backup_named, backup_hex):
+        bp.parent.mkdir(parents=True, exist_ok=True)
+        bp.write_text(json.dumps({"entries": [{"path": legacy_want_k}]}), encoding="utf-8")
+    init_named = backup_named.read_bytes()
+    init_hex = backup_hex.read_bytes()
+
+    rc_k, _ = sync.run_sync(
+        env_k, agents_override=["antigravity"], do_mcp=False, do_rules=False, do_user_plugins=False
+    )
+    assert rc_k == 0
+    assert backup_named.read_bytes() == init_named
+    assert backup_hex.read_bytes() == init_hex
+    assert doctor.check_skills(env_k, ["antigravity"], [], [])[0]["status"] == doctor.OK
+
+    sync.disconnect(env_k)
+    assert backup_named.is_file() and backup_named.read_bytes() == init_named
+    assert backup_hex.is_file() and backup_hex.read_bytes() == init_hex
