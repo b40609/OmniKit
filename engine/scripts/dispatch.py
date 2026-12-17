@@ -4360,6 +4360,23 @@ def _gemini_limits(pol, selection, pending):
     return limits
 
 
+def profile_notice(profiles):
+    if profiles is None:
+        return "無法核對 T3 名冊與本機設定目錄，請勿判定所有帳號額度耗盡。"
+    if profiles:
+        return ("T3 未登記的本機設定目錄（不派工，登入、額度與授權待核對）：" +
+                "、".join(f"{iid} ({'/'.join(sources)})" for iid, sources in profiles.items()))
+    return ""
+
+
+def _profile_notice_short(profiles):
+    if profiles is None:
+        return profile_notice(None)
+    if profiles:
+        return f"T3 未登記的本機設定目錄共 {len(profiles)} 個（不派工，完整清單見 --json）"
+    return ""
+
+
 def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     """show 與 brief 共用的即時分派資料：帳號名冊、額度、依策略排好的實例、分派表與第二意見改判。只讀不寫。"""
     import account_pool
@@ -4369,6 +4386,9 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     pdoc = account_pool.load_dispatch_state(state)
     rows, judge, model_note = accounts.annotate(pol, mine, data, state, pool_doc=pdoc)
     filtered, hints = accounts.filtered_summary(pol, mine, state, accounts.rates_index())
+    profiles = accounts.unregistered_profiles()
+    if notice := profile_notice(profiles):
+        hints = [*hints, notice]
     th = pol["usage_signal"]["claude_weekly_threshold_pct"]
     c_quotas = account_pool.claude_quotas(state, rows, mine, th)
     c_sel = account_pool.select_claude_instance(rows, mine, c_quotas, pdoc)
@@ -4447,7 +4467,7 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
 
     burn = burn_decision(pol, mine, cands, agent, extra_judge, model_note, verified, depleted=depleted)
     manual = manual_candidates(rows, pdoc)
-    return {"rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas, "manual": manual,
+    return {"unregistered_profiles": profiles, "rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas, "manual": manual,
             "claude_selection": c_sel, "codex_quotas": x_quotas, "codex_selection": x_sel, "codex_threshold": x_th,
             "agy_selection": a_sel,
             "failover": plan, "alerts": alerts, "usage": u, "usage_by_instance": per_inst, "depleted": depleted,
@@ -4719,13 +4739,32 @@ def account_audit(live, options, picked, floor=None):
     return result
 
 
-def audit_message(text, rows):
-    detail = account_audit_text(rows)
-    full = text + "\n" + detail
-    if len(full.encode()) <= BRIEF_MAX_BYTES:
-        return full
-    hint = f"\n已核對 {len(rows)} 筆額度，完整原因與重置時間見 --json（不加 --track）"
-    return text + hint if len((text + hint).encode()) <= BRIEF_MAX_BYTES else text
+def audit_message(text, rows, extra="", extra_short=""):
+    detail = account_audit_text(rows) if rows else ""
+    hint = f"已核對 {len(rows)} 筆額度，完整原因與重置時間見 --json（不加 --track）" if rows else ""
+    short = extra_short or extra
+    candidates = []
+    if detail and extra:
+        candidates.append(f"{detail}\n{extra}")
+    if detail and short and short != extra:
+        candidates.append(f"{detail}\n{short}")
+    if hint and extra:
+        candidates.append(f"{hint}\n{extra}")
+    if hint and short and short != extra:
+        candidates.append(f"{hint}\n{short}")
+    if detail:
+        candidates.append(detail)
+    if extra:
+        candidates.append(extra)
+    if short and short != extra:
+        candidates.append(short)
+    if hint:
+        candidates.append(hint)
+    for suffix in candidates:
+        full = f"{text}\n{suffix}"
+        if len(full.encode("utf-8")) <= BRIEF_MAX_BYTES:
+            return full
+    return text
 
 
 def account_audit_text(rows):
@@ -5677,6 +5716,8 @@ def main(argv=None):
                 b = brief_pick(eff_pol, mine, live["table"], live["burn"], args.task, args.author_class,
                                manual=live.get("manual"), effort=effort, brief_blocks=bblocks,
                                override_floor=args.override_floor, data=data, state=state, audit_options=audit_options)
+                if "unregistered_profiles" in live:
+                    b["unregistered_profiles"] = live["unregistered_profiles"]
                 target_pdir = _resolve_brief_project_dir(state, project) if is_rev_req else None
                 tamper_alert = test_tampering_alert_for(target_pdir) if (is_rev_req and target_pdir is not None) else None
                 b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,
@@ -5686,13 +5727,16 @@ def main(argv=None):
                 no_policy = picked.get("policy_missing")
                 floor = None if args.author_class else b.get("floor_blocked")
                 b["account_audit"] = [] if no_policy else account_audit(live, audit_options, picked, floor)
+                unreg = b.get("unregistered_profiles", {})
+                prof_notice = "" if no_policy else profile_notice(unreg)
+                prof_short = "" if no_policy else _profile_notice_short(unreg)
                 if args.track:
                     try:
                         b["brief_id"], path = write_pending(state, b)
                     except SystemExit as exc:
-                        if picked.get("class") or not b["account_audit"]:
+                        if picked.get("class") or no_policy or (not b["account_audit"] and not prof_notice):
                             raise
-                        raise SystemExit(audit_message(str(exc), b["account_audit"])) from None
+                        raise SystemExit(audit_message(str(exc), b["account_audit"], prof_notice, prof_short)) from None
                     b["pending_file"] = str(path)
                     if is_rev_req and path is not None and not Path(path).is_file():
                         with _BREAKER_LOCK:
@@ -5717,8 +5761,8 @@ def main(argv=None):
                         else:
                             _INFLIGHT_REVIEWS[reserved_slot] = rem
         text = brief_text(b, runner=_runner())
-        if not picked.get("class") and b["account_audit"]:
-            text = audit_message(text, b["account_audit"])
+        if not picked.get("class") and not no_policy and (b["account_audit"] or prof_notice):
+            text = audit_message(text, b["account_audit"], prof_notice, prof_short)
         b["text_bytes"] = len(text.encode("utf-8"))
         print(json.dumps(b, ensure_ascii=False, indent=2) if args.json else text)
         return 0
@@ -5743,7 +5787,8 @@ def main(argv=None):
                           "claude_quotas": c_quotas, "claude_selection": c_sel,
                           "codex_quotas": live.get("codex_quotas"), "codex_selection": x_sel,
                           "levels": table, "channels": pol.get("channels"), "accounts": rows,
-                          "filtered_models": filtered, "model_hints": hints, "failover": plan,
+                          "filtered_models": filtered, "model_hints": hints,
+                          "unregistered_profiles": live.get("unregistered_profiles"), "failover": plan,
                           "alerts": alerts, "visibility": visibility(pol, mine),
                           "thinking_preference": (mine or {}).get("thinking_preference"),
                           "on_exhausted": (mine or {}).get("on_exhausted")}, ensure_ascii=False, indent=2)
