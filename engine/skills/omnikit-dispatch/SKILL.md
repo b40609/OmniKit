@@ -17,11 +17,12 @@ description: 明確要求派子任務、子代理或開子對話（delegate_task
 ## 2. 派之前：跑 `brief` 與斷路器
 
 ```
-uv run scripts/run.py brief --task <任務類型> --track [--author-class <類別或家族>] [--work <工作包>] [--project <專案>] [--desc "<說明>"]
+uv run scripts/run.py brief --task <任務類型> --track [--author-class <類別或家族>] [--work <工作包>] [--project <專案>] [--pr <編號>] [--branch <分支>] [--desc "<說明>"]
 ```
 
 - **每次實際派工（含指定路由）都先跑 `brief --task <任務類型> --track`**（勿先讀整張 `show`）；未指定路由照主路由派，條件不符才用備援，不自派 `brief` 未列模型；已指定條件若無法滿足即停下回報。僅純討論（第 1 節）才不跑 `brief`。
 - **異家審查與 3 輪硬斷路器**：帶 `--author-class`（類別或家族名）與 `--work <工作包>`，同一工作包硬上限 3 輪（第 4 輪硬停交使用者拍板）；無異家不自審，手動帳號先問，印「同家降級」須寫明非跨家。
+- 審查附被審分支與已有的 PR，換名或推版沿用原工作包。
 - **顯式檔位與檢核**：原樣附 `--desc` 檢核表與外部證偽判準，顯式寫級別與思考程度（`effort`／`thought_level`／`reasoningEffort`＋當次 `serviceTier`）；`max`／`ultra`／`persistent` 僅使用者指定時用。
 - **隔離與門檻**：盲審與評測必隔離記憶（`references/channels.md`）；新開 L1+ 調研／新閘門／新規則必寫可量結果與量法，寫不出不派；個人層啟用試行時照樣板帶旗標，勿自改設定。
 
