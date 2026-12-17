@@ -212,3 +212,21 @@ def test_audit_paginated_list():
              {"threads": [{"id": "d", "executedModel": "gemini-4-neon-high"}]}]
     rows = triage.parse_t3_threads(pages)
     assert [r["gemini_execution_findings"] for r in rows] == [["gemini_effort_below_high"], []]
+
+
+@pytest.mark.parametrize("cmd,shell", [
+    ("# note \x60\nt3 thread start --model gemini-4-neon . test", "ps"),
+    ("# C:\\repo\\\nt3 thread start --model gemini-4-neon . test", None),
+    ("t3 thread start . test --model gemini-4-neon --title C:\\repo\\\nWrite-Output --option thought_level=high", None),
+    ("t3 thread start --title foo" + "\\" * 3 + "\n --model gemini-4-neon . test", "sh"),
+    ('$tid = "$(Get-Content brief.md -Raw | t3 thread start . - --model gemini-4-neon)"', "ps"),
+    ('tid="$(cd repo && t3 thread start . test --model gemini-4-neon)"', "sh"),
+    ('$tid = "$(Set-Location .; t3 thread start . test --model gemini-4-neon)"', "ps"),
+])
+def test_real_shell_boundaries(cmd, shell):
+    assert hooks._gemini_command_blocked(cmd, shell=shell)
+    assert not hooks._gemini_command_blocked(cmd.replace("gemini-4-neon", "gemini-4-neon-high"), shell=shell)
+
+
+def test_literal_substitution_is_data():
+    assert not hooks._gemini_command_blocked("echo '$(cat msg | t3 thread start --model gemini-4-neon)'")

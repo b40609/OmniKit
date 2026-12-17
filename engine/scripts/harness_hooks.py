@@ -2386,7 +2386,7 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
     stmts: list[tuple[int, int]] = []
     pending: list[dict] = []
     # esc：引號外的 \' \"（字面引號）；ansi：$'…' 的範圍。後面的切段器不懂這兩種，_sh_main_text 會把它們中和掉
-    res = {"heredocs": heredocs, "comments": comments, "stmts": stmts, "complete": True, "procsub": False,
+    res = {"continuations": [], "substitutions": [], "heredocs": heredocs, "comments": comments, "stmts": stmts, "complete": True, "procsub": False,
            "esc": [], "ansi": []}
     sq_chars = _PS_SQ if ps else frozenset("'")
     dq_chars = _PS_DQ if ps else frozenset('"')
@@ -2428,6 +2428,8 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
     def pop() -> bool:
         """收掉一層；這層裡開的 heredoc 還沒讀到內文就收尾，bash 各版讀法不一，當看不懂。"""
         top = stack.pop()
+        if top["kind"] == "subst":
+            res["substitutions"].append((top["frame"]["sub_pos"] + 2, i))
         if any(h["ctx"] is top for h in pending):
             res["complete"] = False
             return False
@@ -2518,6 +2520,7 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             continue
         if ch == ("`" if ps else "\\"):
             if cmd.startswith("\n", i + 1) or cmd.startswith("\r\n", i + 1):  # 續行
+                res["continuations"].append(i)
                 i += 2 if cmd[i + 1] == "\n" else 3
                 continue
             if not ps and cmd[i + 1:i + 2] in ("'", '"'):
@@ -4162,11 +4165,30 @@ def _gemini_target_blocked(target) -> bool:
 def _gemini_command_blocked(cmd: str, depth: int = 0, tool: str = "Bash", shell: str | None = None) -> bool:
     if depth > 6 or "t3" not in cmd.lower():
         return False
-    # 在切段前合併續行，避免把同一筆派工的 --model 和 --option 分開。
-    if tool != "PowerShell" and shell != "ps":
-        cmd = re.sub(r"(?<!\\)\\\r?\n", "", cmd)
-    if _maybe_powershell(tool, shell):
-        cmd = re.sub(r"(?<!\x60)\x60\r?\n", "", cmd)
+    # 只合併掃描器確認的續行。註解末尾與 Windows 路徑不可吞掉下一條指令。
+    ps_only = tool == "PowerShell" or shell == "ps"
+    modes = (True,) if ps_only else (False, True) if shell is None else (False,)
+    def join_lines(text, offsets, base=0):
+        if not offsets:
+            return text
+        return re.sub(r"[\\\x60]\r?\n", lambda m: "" if base + m.start() in offsets else m.group(), text)
+
+    joins = set()
+    for ps in modes:
+        scan = _sh_scan(cmd, ps=ps)
+        offsets = set(scan["continuations"])
+        if len(modes) > 1 and offsets:
+            # 不明外殼的行末路徑可能也是 Bash 續行，兩種解讀都檢查。
+            joined = join_lines(cmd, offsets)
+            if _gemini_in_view(_ps_view(joined) if ps else joined, depth):
+                return True
+        joins.update(pos for pos in offsets if len(modes) == 1 or not pos or cmd[pos - 1].isspace())
+        # 掃描器已列出每個 $() 範圍，連雙引號裡的管線也要獨立切段。
+        for start, end in scan["substitutions"]:
+            body = join_lines(cmd[start:end], offsets, start)
+            if _gemini_in_view(_ps_view(body) if ps else body, depth + 1):
+                return True
+    cmd = join_lines(cmd, joins)
     if "gemini-" not in cmd.lower():
         return False
     if tool == "PowerShell" or shell == "ps":
