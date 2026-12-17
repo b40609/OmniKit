@@ -385,7 +385,8 @@ def test_floor_preserves_account_blocks(isolated):
     assert all("候選" not in reason for reason in reasons.values())
 
 
-def test_cross_family_blocked_standby(isolated):
+@pytest.mark.parametrize("agent", ["codex", "claude"])
+def test_cross_family_blocked_standby(isolated, agent):
     state, _, mine, _ = isolated
     home = state.parent
     (home / ".claude").mkdir()
@@ -401,7 +402,7 @@ def test_cross_family_blocked_standby(isolated):
     (home / ".t3/userdata/settings.json").write_text(json.dumps(settings), encoding="utf-8")
     pool.record_error(state, "cl_opus", "auth_expired", driver="claudeAgent")
     with pytest.raises(SystemExit) as exc:
-        dispatch.main(["brief", "--agent", "codex", "--task", "major-change", "--author-class", "codex",
+        dispatch.main(["brief", "--agent", agent, "--task", "major-change", "--author-class", "codex",
                        "--project", "Example", "--work", "blocked-standby", "--track"])
     assert "auth_expired" in str(exc.value) and "已有 claude-fable" not in str(exc.value)
 
@@ -455,3 +456,18 @@ def test_no_review_policy_does_not_blame_accounts(isolated, capsys, task):
     assert "無符合本次任務" not in message and len(message.encode()) <= dispatch.BRIEF_MAX_BYTES
     assert dispatch.main([*args, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["account_audit"] == []
+
+
+def test_compiled_empty_review_still_audits_inventory(isolated, capsys):
+    import routing_compiler
+
+    state, pol, mine, add = isolated
+    add("ag_fast", 90, classes=["gemini-fast"])
+    add("ag_manual", 90, classes=[])
+    routing_compiler.bootstrap(ROOT / "data", state, pol=pol, mine=mine)
+    assert dispatch.main(["brief", "--agent", "codex", "--task", "verify", "--author-class", "codex",
+                          "--project", "Example", "--work", "empty-plan", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert not result["review"].get("class")
+    assert not result["review"].get("policy_missing")
+    assert {r["instance"] for r in result["account_audit"]} >= {"ag_fast", "ag_manual"}

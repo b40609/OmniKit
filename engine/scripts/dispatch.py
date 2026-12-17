@@ -1723,12 +1723,16 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                         superseded_for = sorted({f for x in prim for f in x["author_families"]})
                 opt_in_missing = not opted_in(pol, mine, o["class"])
                 inst, blocked, unverified = [], [], []
-                if not single_vendor_skip:
-                    if not superseded:
-                        inst, blocked, unverified = candidates(o, cls)
-                    elif superseded_for:
-                        s_inst, s_blocked, s_unv = candidates(o, cls)
-                        standby = {"instances": s_inst, "blocked": s_blocked, "unverified": s_unv}
+                # 單一供應商仍要查明阻斷原因，但不可產生可派實例或啟用備援。
+                if not superseded:
+                    inst, blocked, unverified = candidates(o, cls)
+                    if single_vendor_skip:
+                        inst, unverified = [], []
+                elif superseded_for:
+                    s_inst, s_blocked, s_unv = candidates(o, cls)
+                    if single_vendor_skip:
+                        s_inst, s_unv = [], []
+                    standby = {"instances": s_inst, "blocked": s_blocked, "unverified": s_unv}
                 filtered = model_note(cls["model"]) if model_note else ""
                 if filtered and standby:
                     standby = {**standby, "instances": []}
@@ -4482,6 +4486,8 @@ def _brief_option(pol, mine, o):
 def _skip_reason(o):
     if o.get("filtered"):
         return f"已過濾：{o['filtered']}"
+    if o.get("single_vendor_skip"):
+        return "單一供應商無跨家對象，跳過"
     if o.get("superseded"):
         return f"已有 {o['superseded']}"
     if o.get("blocked"):
@@ -4636,6 +4642,8 @@ def effective_policy(pol, state=None):
             valid_revs = [o for o in raw_revs if isinstance(o, dict) and o.get("class") in eff_classes]
             # P2-4：原計畫非空卻全因類別改名被篩空時，保留靜態 second_opinion 免靜默關閉審查
             if valid_revs or not raw_revs:
+                if not raw_revs:
+                    lv_cp["unfilled_reviews"] = lv_cp.get("second_opinion") or []
                 lv_cp["second_opinion"] = valid_revs
         eff_levels[lv_name] = lv_cp
     eff["levels"] = eff_levels
@@ -4762,7 +4770,10 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
     review = None
     if author_class:
         has_second_opinion = any(o["kind"] == "second_opinion" and takes(o) for o in lv["options"])
-        if not has_second_opinion:
+        if not has_second_opinion and any(takes(o) for o in pol["levels"][level].get("unfilled_reviews", [])):
+            review = {"source": "none", "author_class": author_class,
+                      "why": "編譯計畫沒有符合本級條件的審查候選"}
+        elif not has_second_opinion:
             review = {"source": "none", "author_class": author_class,
                       "policy_missing": True, "why": "這一級政策沒有設第二意見審查"}
         else:
