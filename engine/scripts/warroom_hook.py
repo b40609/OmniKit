@@ -29,14 +29,48 @@ from pathlib import Path
 
 MAX_BYTES = 600
 MAX_AGE_H = 24.0
-OFF_VALUES = frozenset({"0", "off", "false", "no"})
+OFF_VALUES = frozenset({"0", "off", "false", "no", "none"})
+ON_VALUES = frozenset({"1", "on", "true", "yes"})
 KIND_LABEL = {"needs_me": "輪到你", "harvestable": "可收割", "running": "在跑", "sick": "病態"}
 
 
 def state_dir(env: dict[str, str] | None = None) -> Path:
     e = os.environ if env is None else env
-    raw = e.get("OMNIKIT_STATE_DIR", "").strip()
-    return Path(raw) if raw else Path.home() / ".omnikit"
+    raw = (e.get("OMNIKIT_STATE_DIR") or e.get("OMNIKIT_STATE") or "").strip()
+    if raw:
+        return Path(raw)
+    home = (e.get("USERPROFILE") or e.get("HOME") or "").strip()
+    return (Path(home) if home else Path.home()) / ".omnikit"
+
+
+def is_enabled(state_dir_path: Path | None = None, *, env: dict[str, str] | None = None) -> bool:
+    """判定 warroom_hook 是否啟用（隔離旗標 > OMNIKIT_WARROOM_HOOK > kit.yaml active_profile.hooks.warroom_hook > 預設 True）。"""
+    e = os.environ if env is None else env
+    if (e.get("OMNIKIT_MEM", "").strip().lower() in OFF_VALUES
+            or e.get("OMNIKIT_BLIND", "").strip()
+            or e.get("OMNIKIT_EVAL_ISOLATED", "").strip()
+            or e.get("OMNIKIT_NO_NOTIFY")):
+        return False
+    raw_flag = str(e.get("OMNIKIT_WARROOM_HOOK", "") or "").strip().lower()
+    if raw_flag in OFF_VALUES:
+        return False
+    if raw_flag in ON_VALUES:
+        return True
+    sdir = state_dir_path if state_dir_path is not None else state_dir(e)
+    kit_f = sdir / "kit.yaml"
+    if kit_f.is_file():
+        try:
+            here = str(Path(__file__).resolve().parent)
+            if here not in sys.path:
+                sys.path.insert(0, here)
+            import output_budget
+
+            parsed = output_budget.parse_kit_profile_hooks(kit_f.read_text(encoding="utf-8-sig", errors="replace"))
+            if parsed.get("warroom_hook") is False:
+                return False
+        except OSError:
+            pass
+    return True
 
 
 def _parse(ts: str | None) -> datetime | None:
@@ -199,11 +233,15 @@ def decide_context(
 ) -> str:
     """回傳純文字戰情＋本案大局里程碑摘要（供 Claude warroom_hook、Codex t3_watch、Antigravity mem_hook 共用）；靜默時回空字串。"""
     e = os.environ if env is None else env
-    if (e.get("OMNIKIT_WARROOM_HOOK", "").strip().lower() in OFF_VALUES
-            or e.get("OMNIKIT_MEM", "").strip().lower() in OFF_VALUES
-            or e.get("OMNIKIT_BLIND", "").strip()
-            or e.get("OMNIKIT_EVAL_ISOLATED", "").strip()
-            or e.get("OMNIKIT_NO_NOTIFY")):
+    if state_dir_override is not None:
+        sdir = state_dir_override
+    elif (e.get("OMNIKIT_STATE_DIR") or e.get("OMNIKIT_STATE") or "").strip():
+        sdir = state_dir(e)
+    elif home is not None:
+        sdir = Path(home) / ".omnikit"
+    else:
+        sdir = state_dir(e)
+    if not is_enabled(sdir, env=e):
         return ""
     if isinstance(stdin_or_payload, dict):
         payload = stdin_or_payload
@@ -219,7 +257,6 @@ def decide_context(
     cwd = _payload_cwd(payload)
     if not cwd or "\N{REPLACEMENT CHARACTER}" in cwd:
         return ""
-    sdir = state_dir_override if state_dir_override is not None else state_dir(e)
     path = sdir / "cockpit" / "snapshot.json"
     if not path.is_file():
         return ""
@@ -331,6 +368,12 @@ def selftest() -> int:
         snap.write_text('{"schema_version": 2, "attention_qu', encoding="utf-8")
         ok("快照損毀：靜默", decide(stdin, env=env, now=now) == "")
         ok("stdin 不是 JSON：靜默", decide("not json", env=env, now=now) == "")
+        snap.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        (st / "kit.yaml").write_text("active_profile: default\nprofiles:\n  default:\n    hooks:\n      warroom_hook: false\n", encoding="utf-8")
+        ok("kit.yaml hooks.warroom_hook=false：靜默", decide(stdin, env=env, now=now) == "")
+        ok("OMNIKIT_WARROOM_HOOK=on 覆蓋 kit.yaml 關閉", bool(decide(stdin, env={**env, "OMNIKIT_WARROOM_HOOK": "on"}, now=now)))
+        ok("OMNIKIT_BLIND=1 壓過 OMNIKIT_WARROOM_HOOK=on 保持靜默",
+           decide(stdin, env={**env, "OMNIKIT_WARROOM_HOOK": "on", "OMNIKIT_BLIND": "1"}, now=now) == "")
     print("warroom_hook.py selftest：" + ("全部通過" if not fails else f"{len(fails)} 項失敗"))
     return 1 if fails else 0
 

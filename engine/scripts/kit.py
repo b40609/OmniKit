@@ -116,6 +116,10 @@ DEFAULT_OUTPUT_BUDGET: dict[str, Any] = {
     "codex_model_verbosity": "low",
     "mode": "log",
 }
+DEFAULT_HOOKS: dict[str, bool] = {
+    "warroom_hook": True,
+    "home_watch": True,
+}
 _OFF_TOKENS = frozenset({"0", "off", "false", "no", "none"})
 _ON_TOKENS = frozenset({"1", "on", "true", "yes"})
 
@@ -235,6 +239,67 @@ def output_budget_settings(state: Path | None = None, *, environ: dict[str, str]
     return cfg
 
 
+def _normalize_hook_flag(val: Any, default: bool = True) -> bool:
+    if val is None:
+        return default
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        if val == 0:
+            return False
+        if val == 1:
+            return True
+        return default
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in _OFF_TOKENS:
+            return False
+        if low in _ON_TOKENS:
+            return True
+    return default
+
+
+def normalize_hooks(val: Any) -> dict[str, bool]:
+    """正規化 kit.yaml 中 profile.hooks 開關（warroom_hook／home_watch），支援純量 off／false／0 簡寫。"""
+    if isinstance(val, bool):
+        return {k: val for k in DEFAULT_HOOKS}
+    if isinstance(val, int):
+        if val == 0:
+            return {k: False for k in DEFAULT_HOOKS}
+        if val == 1:
+            return {k: True for k in DEFAULT_HOOKS}
+        return dict(DEFAULT_HOOKS)
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in _OFF_TOKENS:
+            return {k: False for k in DEFAULT_HOOKS}
+        if low in _ON_TOKENS:
+            return {k: True for k in DEFAULT_HOOKS}
+        return dict(DEFAULT_HOOKS)
+    if not isinstance(val, dict):
+        return dict(DEFAULT_HOOKS)
+    return {
+        k: _normalize_hook_flag(val.get(k), default)
+        for k, default in DEFAULT_HOOKS.items()
+    }
+
+
+def hook_toggles(state: Path | None = None, *, environ: dict[str, str] | None = None) -> dict[str, bool]:
+    """純讀取目前 active_profile 的 hook 啟停設定（環境變數優先於 kit.yaml，零寫入）。"""
+    doc = load(state)
+    act = str(doc.get("active_profile") or "default")
+    pspec = (doc.get("profiles") or {}).get(act) or {}
+    cfg = normalize_hooks(pspec.get("hooks"))
+    env = os.environ if environ is None else environ
+    for key, env_name in (("warroom_hook", "OMNIKIT_WARROOM_HOOK"), ("home_watch", "OMNIKIT_HOME_WATCH")):
+        raw = str(env.get(env_name, "") or "").strip().lower()
+        if raw in _OFF_TOKENS:
+            cfg[key] = False
+        elif raw in _ON_TOKENS:
+            cfg[key] = True
+    return cfg
+
+
 def normalize_agent_ids(works_with: list[str] | None) -> list[str]:
     """將工具卡的 works_with（如 claude）統一對齊為 installed_agents 代號（claude-code、codex、antigravity），修 P0-1。"""
     mapping = {
@@ -340,6 +405,7 @@ def default_profile_spec() -> dict[str, Any]:
         "tools": {tid: {"tier": "resident"} for tid in DEFAULT_ENABLED_TOOLS},
         "done_check": "log",
         "output_budget": dict(DEFAULT_OUTPUT_BUDGET),
+        "hooks": dict(DEFAULT_HOOKS),
         "overrides": {},
         "notes": "",
     }
@@ -403,6 +469,7 @@ def load(state: Path | None = None) -> dict[str, Any]:
             pspec["tools"] = {tid: {"tier": "resident"} for tid in DEFAULT_ENABLED_TOOLS}
         pspec["done_check"] = normalize_done_check(pspec.get("done_check", "log"))
         pspec["output_budget"] = normalize_output_budget(pspec.get("output_budget"))
+        pspec["hooks"] = normalize_hooks(pspec.get("hooks"))
         pspec.setdefault("overrides", {})
         pspec.setdefault("notes", "")
 
@@ -495,6 +562,12 @@ def _patch_in_lock(
                     target_p["output_budget"] = normalize_output_budget(merged_ob)
                 else:
                     target_p["output_budget"] = normalize_output_budget(v)
+            elif k == "hooks":
+                if isinstance(v, dict):
+                    merged_h = {**normalize_hooks(target_p.get("hooks")), **v}
+                    target_p["hooks"] = normalize_hooks(merged_h)
+                else:
+                    target_p["hooks"] = normalize_hooks(v)
             else:
                 target_p[k] = copy.deepcopy(v)
     if machine_patch:
@@ -1597,6 +1670,17 @@ def selftest() -> int:
         except RevConflictError:
             conflict = True
         check("patch() expected_rev 過期時拋出 RevConflictError 樂觀鎖保護", conflict)
+
+        # 2b. hooks 局部更新與環境變數覆蓋
+        patch(state, profile_patch={"hooks": {"warroom_hook": False}})
+        h1 = hook_toggles(state, environ={})
+        patch(state, profile_patch={"hooks": {"home_watch": False}})
+        h2 = hook_toggles(state, environ={})
+        h3 = hook_toggles(state, environ={"OMNIKIT_WARROOM_HOOK": "on", "OMNIKIT_HOME_WATCH": "invalid"})
+        check("kit.yaml hooks 支援局部合併關閉與環境變數覆蓋",
+              h1 == {"warroom_hook": False, "home_watch": True}
+              and h2 == {"warroom_hook": False, "home_watch": False}
+              and h3 == {"warroom_hook": True, "home_watch": False})
 
         # 3. 三方漂移偵測與暫緩／採用
         claude_md = home / ".claude" / "CLAUDE.md"

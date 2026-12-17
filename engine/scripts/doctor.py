@@ -1251,6 +1251,11 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
                        "claude_allow.HOOKS 沒有 warroom_hook.py"))
     else:
         inst_ok, inst_detail = _warroom_hook_installed(state, env=env, claude_dirs=claude_dirs)
+        if inst_ok:
+            import warroom_hook as _wh_mod
+
+            if not _wh_mod.is_enabled(state, env={}):
+                inst_detail = f"{inst_detail}（已於 kit.yaml 設為關閉，開場靜默）"
         out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）",
                        OK if inst_ok else WARN, inst_detail))
     snap = state / "cockpit" / "snapshot.json"
