@@ -160,3 +160,55 @@ def test_batch_ended_runs():
     for doc in (batch, {"data": batch}):
         rows = triage.parse_t3_threads(doc)
         assert [r["gemini_execution_findings"] for r in rows] == [["gemini_effort_unverified"]] * 2 + [[]]
+
+
+@pytest.mark.parametrize("tool,cmd", [
+    ("PowerShell", "if ($false) { echo skip } else { t3 thread start --model gemini-4-neon . test | Out-Null }"),
+    ("PowerShell", "try { t3 thread show example | Out-Null } catch { t3 thread start --model gemini-4-neon . test }"),
+    ("PowerShell", "1..2 | ForEach-Object { t3 thread start --model gemini-4-neon . $_ }"),
+    ("PowerShell", "1..2 | % { t3 thread start --model gemini-4-neon . $_; echo done }"),
+    ("Bash", "t3 thread start \\\n --model gemini-4-neon . test"),
+    ("PowerShell", "t3 thread start \x60\r\n --model gemini-4-neon . test"),
+    ("PowerShell", r't3 thread start "C:\repo\" "test" --model gemini-4-neon'),
+    ("PowerShell", "t3 --port 3773 thread start --model gemini-4-neon . test"),
+    ("Bash", "t3 --host=localhost --lan thread --no-browser configure example --model gemini-4-neon"),
+])
+def test_compound_cli(env, tool, cmd):
+    assert check(env, tool, command=cmd)
+    assert check(env, "exec_command", cmd=cmd)
+    valid = cmd.replace("gemini-4-neon", "gemini-4-neon --option thought_level=high")
+    assert not check(env, tool, command=valid)
+    assert not check(env, "exec_command", cmd=valid)
+
+
+def test_cli_examples_are_data(env):
+    assert not check(env, "PowerShell", command="echo '{ t3 thread start --model gemini-4-neon . test }'")
+    assert not check(env, "Bash", command="cat <<'EOF'\nt3 thread start --model gemini-4-neon . test\nEOF")
+
+
+def test_cli_continued_effort(env):
+    for tool, marker in (("PowerShell", "\x60"), ("Bash", "\\")):
+        cmd = f"t3 thread start --model gemini-4-neon {marker}\n --option thought_level=high . test"
+        assert not check(env, tool, command=cmd)
+        assert not check(env, "exec_command", cmd=cmd)
+        assert check(env, tool, command=cmd.replace("high", "low"))
+
+
+def test_audit_single_thread_with_messages_and_missing_execution():
+    row = {"threadId": "a", "items": [{"id": "message"}], "status": "completed", "model": "gemini-4-neon"}
+    rows = triage.parse_t3_threads(row)
+    assert [r["gemini_execution_findings"] for r in rows] == [["gemini_effort_unverified"]]
+
+
+def test_audit_snake_case_read():
+    run = {"executed_model": "gemini-4-neon-low"}
+    for doc in ({"thread": {"threadId": "b"}, "recent_runs": [run]},
+                {"threadId": "b", "items": [], "recent_runs": [run]}):
+        assert triage.parse_t3_threads(doc)[0]["gemini_execution_findings"] == ["gemini_effort_below_high"]
+
+
+def test_audit_paginated_list():
+    pages = [{"id": "page", "threads": [{"threadId": "c", "executedModel": "gemini-4-neon-low"}]},
+             {"threads": [{"id": "d", "executedModel": "gemini-4-neon-high"}]}]
+    rows = triage.parse_t3_threads(pages)
+    assert [r["gemini_execution_findings"] for r in rows] == [["gemini_effort_below_high"], []]

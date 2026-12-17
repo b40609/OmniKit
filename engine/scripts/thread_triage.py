@@ -106,28 +106,24 @@ def _is_subagent_t3_row(row: dict[str, Any]) -> bool:
 
 def _extract_t3_rows(doc: Any) -> list[dict[str, Any]]:
     if isinstance(doc, list):
-        rows = []
-        for item in doc:
-            if isinstance(item, dict):
-                if isinstance(item.get("thread"), dict):
-                    rows.extend(_extract_t3_rows(item))
-                else:
-                    rows.append(item)
-        return rows
+        return [row for item in doc for row in _extract_t3_rows(item)]
     if isinstance(doc, dict):
         if isinstance(doc.get("thread"), dict):
             row = dict(doc["thread"])
-            if "recentRuns" in doc:
-                row["recentRuns"] = doc["recentRuns"]
+            if "recentRuns" in doc or "recent_runs" in doc:
+                row["recentRuns"] = doc.get("recentRuns") or doc.get("recent_runs") or []
             return [row]
-        if doc.get("threadId") and ("recentRuns" in doc or "executedModel" in doc):
+        # 單筆對話的 items 是訊息。分頁也可能有自己的 id，先辨識明確的清單容器。
+        if doc.get("threadId"):
             return [doc]
-        for key in ("threads", "candidates", "items", "data"):
+        for key in ("threads", "candidates", "data"):
             val = doc.get(key)
             if isinstance(val, list):
                 return _extract_t3_rows(val)
-        if doc.get("threadId"):
+        if doc.get("id"):
             return [doc]
+        if isinstance(doc.get("items"), list):
+            return _extract_t3_rows(doc["items"])
     return []
 
 

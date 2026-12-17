@@ -4159,17 +4159,31 @@ def _gemini_target_blocked(target) -> bool:
     return _gemini_requires_effort(target.get("model"), levels)
 
 
-def _gemini_command_blocked(cmd: str, depth: int = 0) -> bool:
+def _gemini_command_blocked(cmd: str, depth: int = 0, tool: str = "Bash", shell: str | None = None) -> bool:
+    if depth > 6 or "t3" not in cmd.lower():
+        return False
+    # 在切段前合併續行，避免把同一筆派工的 --model 和 --option 分開。
+    if tool != "PowerShell" and shell != "ps":
+        cmd = re.sub(r"(?<!\\)\\\r?\n", "", cmd)
+    if _maybe_powershell(tool, shell):
+        cmd = re.sub(r"(?<!\x60)\x60\r?\n", "", cmd)
+    if "gemini-" not in cmd.lower():
+        return False
+    if tool == "PowerShell" or shell == "ps":
+        return _gemini_in_view(_ps_view(cmd), depth)
+    views = dict.fromkeys(v for v, _ in _command_views(cmd, tool, shell))
+    return any(_gemini_in_view(view, depth) for view in views)
+
+
+def _gemini_in_view(cmd: str, depth: int) -> bool:
     if depth > 6 or "t3" not in cmd.lower() or "gemini-" not in cmd.lower():
         return False
     for seg, _, start, _ in _split_shell_segments_spans(cmd):
-        bodies = _iter_control_block_bodies(seg, start)
-        if bodies:
-            if any(_gemini_command_blocked(body, depth + 1) for body, _ in bodies):
-                return True
-            continue
+        # 區塊可跨過管線、分號和換行，必須用原指令的括號位置還原。
+        if any(_gemini_in_view(body, depth + 1) for body in _iter_brace_bodies(cmd, seg, start)):
+            return True
         nested = _extract_nested_shell(cmd, seg, start)
-        if nested and _gemini_command_blocked(nested[1], depth + 1):
+        if nested and _gemini_command_blocked(nested[1], depth + 1, *_NESTED_SHELL[nested[0]]):
             return True
         meta = _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))
         toks = [v for v, _, _ in meta]
@@ -4179,7 +4193,12 @@ def _gemini_command_blocked(cmd: str, depth: int = 0) -> bool:
 
         def next_command(args):
             for arg in args:
-                if arg.partition("=")[0] not in ("--log-level", "--base-dir"):
+                flag = arg.partition("=")[0]
+                if flag in ("--no-browser", "--lan", "--tailscale-serve", "--log-websocket-events",
+                            "--log-ws-events", "--auto-bootstrap-project-from-cwd"):
+                    continue
+                if flag not in ("--log-level", "--base-dir", "--port", "--host", "--mode", "--dev-url",
+                                "--bootstrap-fd", "--tailscale-serve-port"):
                     return arg
                 if "=" not in arg:
                     next(args, None)
@@ -4206,7 +4225,7 @@ def _gemini_command_blocked(cmd: str, depth: int = 0) -> bool:
     return False
 
 
-def gemini_dispatch_blocked(tool: str, inp: dict) -> bool:
+def gemini_dispatch_blocked(tool: str, inp: dict, shell: str | None = None) -> bool:
     """只檢查實際派工參數，不從任務說明或其他工具輸入猜測檔位。"""
     def tool_name(raw):
         return re.sub(r"^mcp_t3(?:[-_]code(?:_direct)?)?_", "", str(raw).rsplit("__", 1)[-1])
@@ -4223,7 +4242,7 @@ def gemini_dispatch_blocked(tool: str, inp: dict) -> bool:
     if name == "exec_command":
         return _gemini_command_blocked(str(inp.get("cmd") or ""))
     if tool in ("Bash", "PowerShell"):
-        return _gemini_command_blocked(_command_text(inp))
+        return _gemini_command_blocked(_command_text(inp), tool=tool, shell=shell)
     return False
 
 
@@ -4247,7 +4266,9 @@ def handle(data: dict, runner=None, env=None):
 
     if event == "PreToolUse":
         sid = data.get("session_id") or ""
-        if gemini_dispatch_blocked(tool, inp):
+        platform = hook_platform(raw_data, agy, env)
+        shell = hook_shell(tool, platform)
+        if gemini_dispatch_blocked(tool, inp, shell):
             record_tripwire("gemini-effort", sid, agy, env)
             return deny("Gemini 派工須明確指定 thought_level 為 high 或 xhigh，並與模型尾碼一致。", agy)
         if tool in ("Bash", "PowerShell"):
@@ -4263,8 +4284,6 @@ def handle(data: dict, runner=None, env=None):
                 return deny(f"{why}（假綠燈）。請改成：Bash 先 `set -o pipefail`（或之後印 ${{PIPESTATUS[0]}}）、"
                             "把輸出寫檔再讀（pytest > out.txt 2>&1; tail out.txt）、或用測試框架原生的精簡旗標"
                             "（pytest -q --tb=short、vitest --reporter=dot）。使用者明確要放行時，請他設 OMNIKIT_PIPE_GUARD=allow。", agy)
-        platform = hook_platform(raw_data, agy, env)
-        shell = hook_shell(tool, platform)
         why = secret_read_reason(tool, inp, cwd=cwd or None, shell=shell)
         if why:
             record_tripwire("secret-read", sid, agy, env)
