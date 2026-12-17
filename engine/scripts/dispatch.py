@@ -4343,6 +4343,15 @@ def _gemini_limits(pol, selection, pending):
     return limits
 
 
+def profile_notice(profiles):
+    if profiles is None:
+        return "無法核對 T3 名冊與本機設定目錄，請勿判定所有帳號額度耗盡。"
+    if profiles:
+        return ("T3 未登記的本機設定目錄（不派工，登入、額度與授權待核對）：" +
+                "、".join(f"{iid} ({'/'.join(sources)})" for iid, sources in profiles.items()))
+    return ""
+
+
 def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     """show 與 brief 共用的即時分派資料：帳號名冊、額度、依策略排好的實例、分派表與第二意見改判。只讀不寫。"""
     import account_pool
@@ -4352,6 +4361,9 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     pdoc = account_pool.load_dispatch_state(state)
     rows, judge, model_note = accounts.annotate(pol, mine, data, state, pool_doc=pdoc)
     filtered, hints = accounts.filtered_summary(pol, mine, state, accounts.rates_index())
+    profiles = accounts.unregistered_profiles()
+    if notice := profile_notice(profiles):
+        hints = [*hints, notice]
     th = pol["usage_signal"]["claude_weekly_threshold_pct"]
     c_quotas = account_pool.claude_quotas(state, rows, mine, th)
     c_sel = account_pool.select_claude_instance(rows, mine, c_quotas, pdoc)
@@ -4430,7 +4442,7 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
 
     burn = burn_decision(pol, mine, cands, agent, extra_judge, model_note, verified, depleted=depleted)
     manual = manual_candidates(rows, pdoc)
-    return {"rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas, "manual": manual,
+    return {"unregistered_profiles": profiles, "rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas, "manual": manual,
             "claude_selection": c_sel, "codex_quotas": x_quotas, "codex_selection": x_sel, "codex_threshold": x_th,
             "agy_selection": a_sel,
             "failover": plan, "alerts": alerts, "usage": u, "usage_by_instance": per_inst, "depleted": depleted,
@@ -5562,6 +5574,11 @@ def main(argv=None):
                 b = brief_pick(eff_pol, mine, live["table"], live["burn"], args.task, args.author_class,
                                manual=live.get("manual"), effort=effort, brief_blocks=bblocks,
                                override_floor=args.override_floor, data=data, state=state)
+                if "unregistered_profiles" in live:
+                    b["unregistered_profiles"] = live["unregistered_profiles"]
+                    route = (b.get("review") if args.author_class else b.get("primary")) or {}
+                    if not route.get("class") and (notice := profile_notice(b["unregistered_profiles"])):
+                        print(notice, file=sys.stderr)
                 target_pdir = _resolve_brief_project_dir(state, project) if is_rev_req else None
                 tamper_alert = test_tampering_alert_for(target_pdir) if (is_rev_req and target_pdir is not None) else None
                 b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,

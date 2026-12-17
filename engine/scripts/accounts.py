@@ -145,6 +145,36 @@ def t3_instances(home=None):
     return out
 
 
+def unregistered_profiles():
+    """比對獨立設定目錄與 T3 名冊。只看目錄名稱，絕不由舊快取推論登入、額度或授權。"""
+    home = t3_home()
+    registered = t3_instances(home)
+    if registered is None:
+        return None
+    found = {}
+    try:
+        for path in (home.parent / "caches").glob("antigravity_*.json"):
+            iid = path.stem
+            if iid in registered or not re.fullmatch(r"antigravity_[A-Za-z0-9_.-]+", iid):
+                continue
+            key = hashlib.sha256(iid.encode()).hexdigest()
+            if (home / "providers" / "antigravity" / key / "usage-home").is_dir():
+                found[iid] = ["T3"]
+        # 自訂 T3 根目錄不能混入其他使用者環境的 DeskCat 資料。
+        if os.environ.get("APPDATA") and not os.environ.get("T3CODE_HOME"):
+            root = Path(os.environ["APPDATA"]) / "t3-deskcat" / "agy-profiles"
+            for path in root.glob("antigravity_*-*"):
+                iid, _, suffix = path.name.rpartition("-")
+                if iid in registered or not re.fullmatch(r"antigravity_[a-z0-9_.-]+", iid):
+                    continue
+                digest = hashlib.sha256(("ag:" + iid).encode()).hexdigest()
+                if suffix == digest[:10] and path.is_dir():
+                    found.setdefault(iid, []).append("DeskCat")
+    except OSError:
+        return None
+    return dict(sorted(found.items()))
+
+
 def terms_path(data):
     return Path(data) / "rules" / "provider-terms.md"
 
