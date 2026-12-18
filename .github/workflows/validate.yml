@@ -75,6 +75,7 @@ jobs:
       - run: uv run engine/scripts/hook_python.py --selftest
       - run: uv run engine/scripts/hook_bench.py --selftest
       - run: uv run engine/scripts/anti_rot.py --selftest
+      - run: uv run engine/scripts/acceptance.py --selftest
       - run: uv run engine/scripts/thread_triage.py --selftest
       # 規則分層（安全底線 + 分派共用層 + profile）的自我測試
       - run: uv run engine/scripts/profiles.py --selftest

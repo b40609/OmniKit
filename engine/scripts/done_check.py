@@ -716,6 +716,28 @@ def _test_tamper_hints(cwd: str, only_files: set[str] | None) -> list[tuple[str,
     )]
 
 
+def has_acceptance(cwd, env):
+    root = Path(cwd)
+    raw = env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")
+    state = Path(raw) if raw else Path.home() / ".omnikit"
+    # Only inspect filenames. Private evidence can live outside a public checkout.
+    try:
+        for path in (root, *root.parents):
+            if (path / "ACCEPTANCE.json").is_file():
+                return True
+            if (path / ".git").exists() or path == root:
+                private = state / "status" / path.name
+                if (private / "ACCEPTANCE.json").is_file() or any(
+                    p.is_file() for p in private.glob("acceptance-*/ACCEPTANCE.json")
+                ):
+                    return True
+            if (path / ".git").exists():
+                break
+    except OSError:
+        return False
+    return False
+
+
 def check(
     message: str,
     cwd: str | None = None,
@@ -729,6 +751,7 @@ def check(
     session_committed: bool = False,
     last_code_write: float | None = None,
     track_writes: bool = False,
+    env=None,
 ) -> Result:
     stripped_msg = strip_fences(message or "")
     has_non_done_status = bool(NON_DONE_LABEL_LINE.search(stripped_msg)) and not bool(LABEL_LINE.search(stripped_msg))
@@ -750,6 +773,10 @@ def check(
             hints=r.hints,
         )
     r.triggered = r.label or bool(r.done_paths) or (bool(fg_hits) and bool((message or "").strip()))
+    if cwd and (r.triggered or claims_done_plain or (
+        not has_non_done_status and re.search(r"全部.{0,20}(?:接通|接上|實作)|已(?:正式)?(?:上線|部署|接通)|可以開始使用", stripped_msg)
+    )) and has_acceptance(cwd, os.environ if env is None else env):
+        r.hints.append(("decision-evidence", "acceptance.py verify 只核對所列案例。正式可用須另跑 release，列出未驗項"))
     if not r.triggered:
         return r
     if fg_hits:
@@ -1186,6 +1213,7 @@ def evaluate(data: dict, env=None, runner=None) -> Evaluation:
         session_committed=scan.committed,
         last_code_write=scan.last_code_write,
         track_writes=scan.sees_writes,
+        env=env,
     )
     return ev
 
@@ -1207,7 +1235,12 @@ def handle(data: dict, env=None, runner=None):
     r, agy, mode, event = ev.result, ev.agy, ev.mode, ev.event
     allow = {} if agy else None
     _capture_papercuts_best_effort(data, env, agy=agy, event=event)
-    if r is None or not r.triggered:
+    if r is None:
+        return allow
+    if not r.triggered:
+        for rule, _ in r.hints:
+            if rule == "decision-evidence":
+                record_tripwire(rule, ev.session_id, agy, mode, event, env)
         return allow
     for rule, _ in r.problems + r.hints:
         record_tripwire(rule, ev.session_id, agy, mode, event, env)
@@ -1237,7 +1270,8 @@ def main() -> int:
 
 def describe(r: Result) -> list:
     if not r.triggered:
-        return ["判斷：沒有完工宣稱，不檢查"]
+        return (["判斷：未觸發回執檢查"] + [f"  提示 {k}：{v}" for k, v in r.hints]
+                if r.hints else ["判斷：沒有完工宣稱，不檢查"])
     lines = [f"判斷：{'有缺口（擋下模式會擋）' if r.problems else '通過'}"
              + (f"；回執在 {r.receipt_from}" if r.receipt_from else "")]
     lines += [f"  缺口 {rule}：{text}" for rule, text in r.problems]

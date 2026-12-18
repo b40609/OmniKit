@@ -381,6 +381,7 @@ def record_papercut(
     repro: str = "",
     session_id: str = "",
     untrusted: bool = False,
+    correction: bool = False,
     now: datetime | None = None,
 ) -> dict[str, Any]:
     """記錄一筆 papercut（經四道護欄、去重、配額上限與回歸重開狀態機）。"""
@@ -392,6 +393,8 @@ def record_papercut(
 
     clean_summary = sanitize_text(summary, limit=280)
     clean_repro = sanitize_text(repro, limit=400)
+    if correction and (signal != "manual" or untrusted or not clean_repro):
+        return {"ok": False, "error": "本人糾正只接受可信手動紀錄，需附重現線索"}
     clean_session = sanitize_text(session_id, limit=80)
     if not clean_summary:
         return {"ok": False, "rejected_reason": "empty_summary", "error": "summary 不可為空"}
@@ -464,6 +467,10 @@ def record_papercut(
             else:
                 action = "updated"
 
+        if correction:
+            existing["correction"] = True
+        if existing.get("correction") and existing["status"] in ("open", "expired"):
+            existing["status"] = "ready_for_triage"
         save_state(state, doc, now=now_dt)
         append_event(state, {
             "ts": ts,
@@ -486,6 +493,11 @@ def resolve_papercut(
     commit: str,
     case_id: str = "",
     note: str = "",
+    project: Path | None = None,
+    probe: Path | None = None,
+    manifest: Path | None = None,
+    report: Path | None = None,
+    baseline: str = "",
     now: datetime | None = None,
 ) -> dict[str, Any]:
     clean_sha = sanitize_text(commit, limit=64)
@@ -500,6 +512,27 @@ def resolve_papercut(
             return {"ok": False, "error": f"找不到 papercut：{pc_id}"}
         now_dt = utc_now(now)
         ts = iso_utc(now_dt)
+        if item.get("correction"):
+            if (not manifest or not report or not baseline or not probe
+                    or not item.get("promoted_case") or not Path(item["promoted_case"]).is_file()
+                    or (case_id and case_id != item["promoted_case"])
+                    or item.get("resolved_commit") == clean_sha):
+                return {"ok": False, "error": "本人糾正需附決策清單、指紋及修正前後實測"}
+            import acceptance
+            try:
+                plan = acceptance.prepare(manifest, project)
+                evidence = acceptance.read(report)
+                affected = [key for key, row in plan[0].items()
+                            if any(c.get("correction") == pc_id for c in row["cases"].values())]
+                if (not affected or plan[2] != baseline or evidence.get("commit") != clean_sha
+                        or acceptance.verify(manifest, project, plan, affected, probe, evidence)):
+                    return {"ok": False, "error": "未通過對應修補版本的回歸驗收"}
+            except acceptance.ERRORS as exc:
+                return {"ok": False, "error": f"回歸資料錯誤 {exc}"}
+            item["before_commit"] = evidence["beforeCommit"]
+            item["verified_baseline"] = baseline
+            item["verified_version"] = plan[3]
+            item["verified_decisions"] = affected
         item["status"] = "resolved"
         item["resolved_commit"] = clean_sha
         item["resolved_at"] = ts
@@ -1450,6 +1483,7 @@ def main(argv: list[str] | None = None) -> int:
     p_log.add_argument("--summary", required=True, help="問題一句話摘要")
     p_log.add_argument("--signal", default="manual", choices=VALID_SIGNALS)
     p_log.add_argument("--repro", default="", help="重現指令或觀察線索")
+    p_log.add_argument("--correction-out", type=Path, help="本人明確糾正，立即在指定目錄產生回歸題")
     p_log.add_argument("--session", default="", help="來源 session id")
     p_log.add_argument("--untrusted", action="store_true", help="標記來源含未信外部上下文")
     p_log.add_argument("--json", action="store_true")
@@ -1472,6 +1506,11 @@ def main(argv: list[str] | None = None) -> int:
     p_res.add_argument("id", help="PC-xxxxxxxxxxxx")
     p_res.add_argument("--commit", required=True, help="修補 commit SHA")
     p_res.add_argument("--case", default="", help="關聯回歸考題 ID 或路徑")
+    p_res.add_argument("--manifest", type=Path)
+    p_res.add_argument("--project", type=Path)
+    p_res.add_argument("--probe", type=Path)
+    p_res.add_argument("--report", type=Path)
+    p_res.add_argument("--baseline", default="")
     p_res.add_argument("--note", default="", help="結案備註")
     p_res.add_argument("--json", action="store_true")
 
@@ -1503,7 +1542,19 @@ def main(argv: list[str] | None = None) -> int:
             repro=args.repro,
             session_id=args.session,
             untrusted=args.untrusted,
+            correction=args.correction_out is not None,
         )
+        if res["ok"] and args.correction_out:
+            pc_id = res["item"]["id"]
+            if not res["item"].get("promoted_case"):
+                try:
+                    promoted = promote_papercut(st, pc_id, out_dir=args.correction_out)
+                except OSError as exc:
+                    promoted = {"ok": False, "error": str(exc)}
+                if promoted["ok"]:
+                    res["item"]["promoted_case"] = promoted["case_path"]
+                else:
+                    res = {"ok": False, "error": f"{pc_id} 已記錄，產題失敗 {promoted['error']}"}
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif res["ok"]:
@@ -1550,7 +1601,9 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if res["ok"] else 2
 
     if args.cmd == "resolve":
-        res = resolve_papercut(st, args.id, commit=args.commit, case_id=args.case, note=args.note)
+        res = resolve_papercut(st, args.id, commit=args.commit, case_id=args.case, note=args.note,
+                               manifest=args.manifest, report=args.report, baseline=args.baseline,
+                               project=args.project, probe=args.probe)
         if args.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         elif res["ok"]:
