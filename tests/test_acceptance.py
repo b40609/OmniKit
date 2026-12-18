@@ -126,7 +126,7 @@ def test_explicit_correction_requires_before_and_after(project):
 
 def commits(root):
     def git(*args):
-        return subprocess.check_output(["git", "-c", "user.name=example", "-c", "user.email=test@example.invalid",
+        return subprocess.check_output(["git", "-c", "core.longpaths=true", "-c", "user.name=example", "-c", "user.email=test@example.invalid",
                                         "-c", "commit.gpgsign=false", *args], cwd=root).decode().strip()
 
     git("init", "-q")
@@ -205,3 +205,71 @@ def test_recovery_budget(trigger):
            "user_prompts": [{"turn": 1, "preview": "測試" * 1000}]}
     prompt = anti_rot.render_six_checks(doc, trigger=trigger)
     assert "acceptance.py resume" in prompt and len(prompt.encode()) <= 1200
+
+
+def test_private_manifest_reminds_without_blocking(tmp_path, monkeypatch):
+    for key, value in homes.isolated_environ(tmp_path, {}).items():
+        monkeypatch.setenv(key, value)
+    root = tmp_path / "example"
+    (root / ".git").mkdir(parents=True)
+    (root / "src").mkdir()
+    state = tmp_path / "state"
+    path = state / "status/example/acceptance-1/ACCEPTANCE.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("not read", encoding="utf-8")
+    result = done_check.check("已正式上線，可以開始使用", cwd=str(root / "src"),
+                              env={"OMNIKIT_STATE_DIR": str(state)})
+    assert not result.triggered and any("release" in hint for _, hint in result.hints)
+
+
+def test_partial_is_not_release(project, capsys):
+    root = project.parent
+    commits(root)
+    args = ["--manifest", str(project), "--baseline", acceptance.prepare(project)[2],
+            "--probe", str(root / "measure.py")]
+    part = ["--only", "retry"]
+    record = write(root / "read.json", review(project))
+    assert acceptance.main(["observe", *args, *part, "--review", str(record)]) == 0
+    proof = write(root / "proof.json", acceptance.parse(capsys.readouterr().out))
+    args.extend(["--report", str(proof)])
+    assert acceptance.main(["verify", *args, *part]) == 0
+    output = capsys.readouterr().out
+    assert "1/4" in output and "未驗正式" in output and "navigation add first" in output
+    assert acceptance.main(["release", *args, *part]) == 2
+    assert acceptance.main(["release", *args]) == 1
+    assert "first 缺正式" in capsys.readouterr().out
+
+
+def test_live_requires_matching_deployment_source_and_outcome(project, capsys):
+    root = project.parent
+    old, new = commits(root)
+    doc = acceptance.read(project)
+    doc["decisions"] = [doc["decisions"][3]]
+    doc["liveChecks"] = {"retry": ["receipt"]}
+    live = root / "live.py"
+    args = ["--manifest", str(project), "--probe", str(root / "measure.py")]
+
+    def run(result, expected, pin=None):
+        live.write_text("import pathlib,sys,json\nassert not pathlib.Path('app.js').exists()\n"
+                        "assert json.load(sys.stdin)==['retry']\n"
+                        f"print({json.dumps(result)!r})\n", encoding="utf-8")
+        doc["liveProbeSha256"] = pin or acceptance.sha(live.read_bytes())
+        plan = acceptance.prepare(write(project, doc))
+        proof = acceptance.observe(project, None, plan, ["retry"], root / "measure.py")
+        proof["review"] = review(project)
+        assert acceptance.main(["release", *args, "--baseline", plan[2], "--live-probe", str(live),
+                                "--commit", new, "--report", str(write(root / "proof.json", proof))]) == expected
+        assert ("正式全案驗收通過" in capsys.readouterr().out) == (expected == 0)
+
+    fields = {"source": True, "receipt": True, "outcome": True}
+    good = {"commit": new, "observations": {"retry": fields}}
+    run(good, 0)
+    run(good, 2, doc["probeSha256"])
+    run(good, 2, "0" * 64)
+    run({**good, "commit": old}, 2)
+    run({**good, "observations": {}}, 2)
+    for field in fields:
+        run({"commit": new, "observations": {"retry": {**fields, field: False}}}, 1)
+    run({"commit": new, "observations": {"retry": {**fields, "receipt": 1}}}, 1)
+    doc["decisions"][0].update(status="延後實作", reason="下一版")
+    run(good, 1)

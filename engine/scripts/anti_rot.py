@@ -1818,7 +1818,7 @@ def render_six_checks(
         rule_ccr = "1.[換手／續接原件必讀] 偵測到換帳號／換模型或前輪 failed 續接（handoff）：引用前段策略或修改『定了不做』前必先讀原檔附 file:line。"
     else:
         rule_ccr = "1.[原件必讀] 已壓縮：引用先前策略定義／調研結論／報告數據前必先讀原檔附 file:line，嚴禁憑摘要腦補。"
-    rule_ccr += " 有 ACCEPTANCE.json 先跑 acceptance.py resume --baseline 核對決策及附件。"
+    rule_ccr += " 含私有 ACCEPTANCE.json 先跑 acceptance.py resume --baseline，正式可用另驗 release。"
     projs = list(doc.get("touched_projects") or [])
     if len(projs) >= 2:
         rule_scope = f"2.[跨專案勾稽] 本對話跨 {'、'.join(projs[:5])}：收尾必逐一核對姐妹專案對位與邊界，禁偏廢單邊。"

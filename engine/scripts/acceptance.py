@@ -180,7 +180,7 @@ def review_sources(manifest, baseline, review):
 
 
 def git(root, *args):
-    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, check=True,
+    return subprocess.run(["git", "-c", "core.longpaths=true", "-C", str(root), *args], capture_output=True, check=True,
                           timeout=30).stdout
 
 
@@ -199,13 +199,14 @@ def revisions(root, inputs, commit, before):
     return previous
 
 
-def run_probe(probe, expected_hash, inputs, cases):
+def execute_probe(probe, expected_hash, inputs, cases):
     # No interpreter, arguments or file locations come from the manifest or report.
     require(probe and probe.suffix == ".py" and not probe.is_symlink()
             and sha(probe.read_bytes()) == expected_hash, "請明確指定已核對指紋的觀察程式")
     with TemporaryDirectory() as folder:
         root = Path(folder)
         target = root / "subject"
+        target.mkdir()
         for name, content in inputs.items():
             path = target / name
             path.parent.mkdir(parents=True, exist_ok=True)
@@ -216,12 +217,66 @@ def run_probe(probe, expected_hash, inputs, cases):
         result = subprocess.run([sys.executable, "-I", "-B", str(probe.resolve())],
                                 input=encode(sorted(cases)), cwd=target, env=env,
                                 capture_output=True, timeout=180, check=True)
-        values = parse(result.stdout)
-        require(values.keys() == cases.keys(), "觀察程式漏測或超出範圍")
-        for case, spec in cases.items():
-            require(values[case].keys() == {"kind", "observed"} and values[case]["kind"] == spec["kind"]
-                    and values[case]["observed"].keys() == spec["expect"].keys(), f"{case} 觀察格式不符")
-        return values
+        return parse(result.stdout)
+
+
+def run_probe(probe, expected_hash, inputs, cases):
+    values = execute_probe(probe, expected_hash, inputs, cases)
+    require(values.keys() == cases.keys(), "觀察程式漏測或超出範圍")
+    for case, spec in cases.items():
+        require(values[case].keys() == {"kind", "observed"} and values[case]["kind"] == spec["kind"]
+                and values[case]["observed"].keys() == spec["expect"].keys(), f"{case} 觀察格式不符")
+    return values
+
+
+def release_gaps(active, doc):
+    """正式驗收的項目依完整決策列舉，不能從回報的成功項目反推。"""
+    checks = doc.get("liveChecks", {})
+    require(isinstance(checks, dict) and checks.keys() <= active.keys(), "正式檢查含未知或取代項")
+    gaps = []
+    for key, row in active.items():
+        if row["status"] in {"已定案", "延後實作"}:
+            gaps.append(f"{key} {row['status']}")
+        names = checks.get(key)
+        if not (isinstance(names, list) and names and all(IDENT.fullmatch(n) for n in names)
+                and len(names) == len(set(names)) and not {"source", "outcome"}.intersection(names)):
+            gaps.append(f"{key} 缺正式驗收條件或條件重複")
+    return gaps
+
+
+def live_check(manifest, project, plan, probe, commit):
+    active = plan[0]
+    doc = read(manifest)
+    require(not release_gaps(active, doc), "正式驗收條件不完整")
+    pin = doc.get("liveProbeSha256")
+    require(pin and pin != doc.get("probeSha256"), "正式觀察程式須與隔離測試分開")
+    root = project.resolve() if project else manifest.resolve().parent
+
+    def check_checkout():
+        require(SHA.fullmatch(commit or "") and git(root, "rev-parse", "HEAD").decode().strip() == commit,
+                "正式驗收需目前 HEAD 完整 commit")
+        prefix = git(root, "rev-parse", "--show-prefix").decode().rstrip("\r\n")
+        for name, content in snapshot(root, doc["inputs"]).items():
+            require(git(root, "cat-file", "blob", f"{commit}:{prefix}{name}") == content,
+                    f"{name} 與提交不符")
+        require(prepare(manifest, project) == plan, "正式驗收期間決策或輸入變動")
+
+    check_checkout()
+    # Only decision IDs go to the separate, operator-reviewed observer. No local fixtures.
+    result = execute_probe(probe, pin, {}, active)
+    check_checkout()
+    require(result.keys() == {"commit", "observations"} and result["commit"] == commit,
+            "實際部署版本不符或缺正式觀察")
+    values = result["observations"]
+    require(values.keys() == active.keys(), "正式觀察漏項或超出範圍")
+    errors = []
+    for key, names in doc["liveChecks"].items():
+        item = values[key]
+        require(item.keys() == {"source", "outcome", *names}, f"{key} 正式觀察欄位不符")
+        for field, value in item.items():
+            if value is not True:
+                errors.append(f"{key}/{field} 正式觀察未通過")
+    return errors
 
 
 def observe(manifest, project, plan, selected, probe, commit=None, before=None):
@@ -267,7 +322,8 @@ def verify(manifest, project, plan, selected, probe, report):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("action", choices=["resume", "observe", "verify"])
+    ap.add_argument("action", choices=["resume", "observe", "verify", "release"])
+    ap.add_argument("--live-probe", type=Path, help="另行審閱並核對指紋的正式唯讀觀察程式")
     ap.add_argument("--manifest", type=Path, default=Path("ACCEPTANCE.json"))
     ap.add_argument("--project", type=Path, help="受測目錄，預設清單所在目錄")
     ap.add_argument("--baseline", help="原交接的 SHA-256。首次盤點才可省略")
@@ -281,6 +337,7 @@ def main(argv=None):
     try:
         plan = prepare(args.manifest, args.project)
         active, retired, baseline, version = plan
+        require(args.action == "release" or not args.live_probe, "正式觀察只用於 release")
         if args.baseline is not None or args.action != "resume":
             require(args.baseline == baseline, "決策或原件與交接指紋不符，請核對改選與漏項")
         if args.action == "resume":
@@ -302,9 +359,26 @@ def main(argv=None):
             report = observe(args.manifest, args.project, plan, selected, args.probe, args.commit, args.before)
             print(json.dumps({**report, "review": review}))
             return 0
-        require(args.report and not (args.review or args.commit or args.before), "請附完整實測 JSON")
+        release = args.action == "release"
+        if release:
+            require(not args.only, "正式全案驗收不接受 --only")
+            gaps = release_gaps(active, read(args.manifest))
+            if gaps:
+                print("正式驗收未通過，生效決策", len(active), "版本", version)
+                print(*gaps, sep="\n")
+                return 1
+        require(args.report and not (args.review or args.before) and (release or not args.commit),
+                "請附完整實測 JSON")
         errors = verify(args.manifest, args.project, plan, selected, args.probe, read(args.report))
         print("本次核對", " ".join(selected), "版本", version)
+        omitted = [key for key in active if key not in selected]
+        print(f"決策範圍 {len(selected)}/{len(active)}，已取代 {len(retired)}，未核對 {len(omitted)}", *omitted)
+        if not release:
+            print("僅核對所列案例，未驗正式可用性")
+        elif not errors:
+            errors = live_check(args.manifest, args.project, plan, args.live_probe, args.commit)
+            if not errors:
+                print("正式全案驗收通過", args.commit)
         for problem in errors:
             print(problem)
         return int(bool(errors))

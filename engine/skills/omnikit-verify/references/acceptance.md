@@ -1,5 +1,23 @@
 # 手動驗收範例
 
+## 正式可用性
+
+一般 `verify` 僅核對案例。即使所有合成測試通過，也要把正式來源、原生接入與使用者看到的結果分開驗證。聲稱全案正式可用時，用 `release` 先檢查全部有效決策，再重跑完整 verify 和獨立正式觀察。延後項、已定案尚未實作項、未驗的真人案例、缺正式條件或指定子集都無法通過。已部署可個別核實，局部試用需明列限制，不以全案驗收作為試用前提。
+
+在下方清單另加 `"liveChecks":{"D1":["uniqueReceipt"]}` 和 `"liveProbeSha256":"<另一支正式唯讀觀察程式的 SHA-256>"`。每項生效決策至少一個專屬檢查，另有保留欄位 source 和 outcome。核對條件後固定新指紋，重新產生本版完整案例證據。正式觀察程式在空目錄執行，輸入只有決策編號。自行從執行中的服務取得完整提交碼，對同一件已授權的操作查正式來源、唯一回執和使用者實得結果。輸出例如
+
+```json
+{"commit":"<實際部署的完整 SHA>","observations":{"D1":{"source":true,"uniqueReceipt":true,"outcome":true}}}
+```
+
+```powershell
+uv run "$(Join-Path $scripts acceptance.py)" release --baseline $pin --report proof.json --probe measure.py --live-probe live.py --commit $commit
+```
+
+每欄須為布林 true，提交須等於受測專案 HEAD，inputs 須與 Git 原始位元組一致。正式觀察程式由操作者獨立審閱並固定指紋。工具驗證一致性，無法識別說謊的觀察程式。勿用本機 HEAD 代填部署版本、以測試注入代替來源、以連線狀態代替完成回執。沒有已授權資料就記缺口，勿為取得證據自行發送或重試。清單與報告存於專案外時，帶上 `--manifest` 和 `--project`。
+
+## 案例核對
+
 在專案外保留私有清單、讀取紀錄及原件。先逐條對照原始提案和最後回覆。公開專案只放合成資料。下例以專案內合成檔示範，並假設 `$scripts` 指向開發版 engine/scripts。
 
 ```json

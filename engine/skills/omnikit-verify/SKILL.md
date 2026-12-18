@@ -17,6 +17,8 @@ description: 防假完工真機驗收：在宣告完成前抓出假綠燈（.ski
 
 交付前跑 `acceptance.py observe` 取得實測，再跑 `acceptance.py verify --baseline <交接指紋> --probe <已核對程式> --report proof.json`。附版本、決策編號、觀察值及未驗項。失敗不得宣稱通過。僅驗部分必列 `--only`。明確糾正用 `papercut.py log --correction-out` 建題，修正前後獨立重跑才結案。回執提醒不代替驗收。
 
+verify 成功限本次案例。交接指定的私有清單同樣適用。聲稱全案正式可用前，依範例另跑 `acceptance.py release`。列出實際部署版本、正式來源、使用者端結果和缺口。只有隔離測試、HTTP 成功、部分操作或已部署時，分別回報這些事實，保留未驗決策。未取得正式觀察授權時不得送單或修改資料。
+
 ## 驗收四步（依序執行，不能跳步）
 
 ### 1. 機械掃雷（抓假綠燈作弊與斷頭引用）

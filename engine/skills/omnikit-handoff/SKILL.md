@@ -57,6 +57,8 @@ disable-model-invocation: true
 
 ## 決策繼承（有 ACCEPTANCE.json 或交接指向私有清單時）
 
+- 分列隔離測試範圍、正式部署版本、`acceptance.py release` 結果與未驗決策。換版後重驗。未做正式觀察、只跑 verify 或只跑子集，均保留正式可用性待驗。
+
 - 交接前逐條保留目的、定案、原件行號、附件、取代關係、狀態與實測範圍。記下清單位置、受測目錄、baseline、version 與未驗項。首次用 `uv run engine/scripts/acceptance.py resume` 盤點，`compared=false` 不能當成歷史核對。
 - 接手、換模型或壓縮後先重讀原件及附件，另寫本次讀取紀錄，跑 `uv run engine/scripts/acceptance.py resume --baseline <交接指紋> --review read.json`。核對 active、retired 及改選，缺件或指紋異動先查原決定，不用重算新指紋掩蓋差異。只讓明確改選的子項失效。既有定案不重問。
 - 私有清單加 `--manifest <清單> --project <受測目錄>`。詳見 [格式與驗收範例](../omnikit-verify/references/acceptance.md)。不啟用背景工作。
