@@ -45,7 +45,7 @@ def _ensure_scripts_path() -> None:
 
 def state_dir(env: dict[str, str] | None = None) -> Path:
     e = os.environ if env is None else env
-    raw = str(e.get("OMNIKIT_STATE_DIR") or "").strip()
+    raw = e.get("OMNIKIT_STATE_DIR")
     if raw:
         return Path(raw)
     keys = ("USERPROFILE", "HOME") if os.name == "nt" else ("HOME", "USERPROFILE")
@@ -244,7 +244,7 @@ def decide_context(
     e = os.environ if env is None else env
     if state_dir_override is not None:
         sdir = state_dir_override
-    elif str(e.get("OMNIKIT_STATE_DIR") or "").strip():
+    elif e.get("OMNIKIT_STATE_DIR"):
         sdir = state_dir(e)
     elif home is not None:
         sdir = Path(home) / ".omnikit"

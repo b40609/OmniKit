@@ -520,6 +520,13 @@ def load(state: Path | None = None) -> dict[str, Any]:
     return merged
 
 
+class _NoAliasSafeDumper(yaml.SafeDumper):
+    """避免 PyYAML 在寫回共用 dict 時產生 &id001／*id001 錨點別名，確保純標準庫 hook 解析器穩定讀回。"""
+
+    def ignore_aliases(self, data: Any) -> bool:
+        return True
+
+
 def save_unlocked(state: Path, doc: dict[str, Any], *, expected_rev: int | None = None,
                   mirror_profile: bool = True) -> dict[str, Any]:
     """在已持有 kit_lock 的情況下寫入 kit.yaml 並鏡像更新 profile.json（保留未知鍵；原檔損壞時自動先備份 .bak）。"""
@@ -544,7 +551,9 @@ def save_unlocked(state: Path, doc: dict[str, Any], *, expected_rev: int | None 
     active = str(clean.get("active_profile") or "default").strip() or "default"
     clean["active_profile"] = active
 
-    dumped = KIT_HEADER + yaml.safe_dump(clean, allow_unicode=True, sort_keys=False, width=120)
+    dumped = KIT_HEADER + yaml.dump(
+        clean, Dumper=_NoAliasSafeDumper, allow_unicode=True, sort_keys=False, width=120
+    )
     _atomic_write_bytes(kp, dumped.replace("\r\n", "\n").encode("utf-8"))
 
     if mirror_profile:

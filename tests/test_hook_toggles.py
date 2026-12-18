@@ -406,3 +406,85 @@ def test_r1_subprocesses_do_not_inherit_host_hook_env_vars(tmp_path: Path) -> No
     with patch.dict(os.environ, {"OMNIKIT_HOME_WATCH": "on", "OMNIKIT_WARROOM_HOOK": "off"}):
         test_warroom_hook_kit_toggle_across_claude_codex_and_antigravity(tmp_path / "wh")
         test_home_watch_kit_toggle_zero_side_effects_and_cockpit_respects_it(tmp_path / "hw")
+
+
+def test_r2_anchors_multiline_root_flow_zero_and_leading_space_state_dir(tmp_path: Path) -> None:
+    now = datetime.now(UTC)
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    fake_tmp = tmp_path / "isolated-tmp"
+    fake_tmp.mkdir(parents=True)
+    proj = Path.home() / "omnikit-hook-toggles-r2-proj"
+    _write_snapshot(state, proj, now)
+    (state / "status" / "Demo").mkdir(parents=True, exist_ok=True)
+    (state / "status" / "Demo" / "NOW.md").write_text(f"# Demo\n- 專案路徑：{proj}\n", encoding="utf-8")
+    (home / ".claude").mkdir(parents=True)
+    (home / ".claude-extra").mkdir(parents=True)
+    t3 = home / ".t3" / "userdata" / "settings.json"
+    t3.parent.mkdir(parents=True)
+    t3.write_text(
+        json.dumps({"providerInstances": {"extra": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-extra"}}}}),
+        encoding="utf-8",
+    )
+    (state / "config.json").write_text(json.dumps({"agents": ["claude-code"]}), encoding="utf-8")
+    env = _clean_isolated_env(home, state, fake_tmp=fake_tmp)
+    claude_in = json.dumps({"hook_event_name": "SessionStart", "source": "startup", "cwd": str(proj)})
+
+    # A: YAML 錨點共用 profile 經 kit.patch 寫回後不輸出 &id001/*id001，三家與 Cockpit 全靜默
+    k = state / "kit.yaml"
+    k.write_text("active_profile: demo\nprofiles:\n  demo: &shared\n    hooks: true\n  spare: *shared\n", encoding="utf-8")
+    kit.patch(state, profile_patch={"hooks": False})
+    saved_txt = k.read_text(encoding="utf-8")
+    assert "&id" not in saved_txt and "*id" not in saved_txt
+    assert kit.hook_toggles(state, environ={}) == {"warroom_hook": False, "home_watch": False}
+    assert warroom_hook.is_enabled(state, env={}) is False
+    assert home_watch.is_enabled(state, {}) is False
+    assert warroom_hook.decide(claude_in, env=env, now=now) == ""
+    calls: list[list[str]] = []
+    app = cockpit_server.CockpitApp(
+        state_dir=state, home_dir=home, allowed_hosts=set(), home_watch_popen=lambda cmd, **kw: calls.append(list(cmd))
+    )
+    assert app._check_home_watch() is None and calls == [] and not list(state.glob("home_watch.*"))
+
+    # B: 手寫 YAML 錨點／別名、跨行 flow、整份文件 JSON/flow、0x0 整數零、active_profile: off 退回 profile.json
+    (state / "profile.json").write_text(json.dumps({"profile": "demo"}), encoding="utf-8")
+    b_cases = [
+        ("anchor-def", "active_profile: demo\nprofiles:\n  demo: &shared\n    hooks: false\n  spare: *shared\n"),
+        ("anchor-alias", "active_profile: spare\nprofiles:\n  demo: &shared\n    hooks: false\n  spare: *shared\n"),
+        ("multiline-flow", "active_profile: demo\nprofiles:\n  demo:\n    hooks: {warroom_hook: false,\n            home_watch: false}\n"),
+        ("root-json", json.dumps({"active_profile": "demo", "profiles": {"demo": {"hooks": False}}})),
+        ("root-yaml-flow", "{active_profile: demo, profiles: {demo: {hooks: false}}}"),
+        ("hex-zero", "active_profile: demo\nprofiles: {demo: {hooks: 0x0}}\n"),
+        ("default-off", "active_profile: off\nprofiles: {demo: {hooks: false}}\n"),
+    ]
+    for label, raw in b_cases:
+        k.write_text(raw, encoding="utf-8")
+        assert kit.hook_toggles(state, environ={}) == {"warroom_hook": False, "home_watch": False}, label
+        assert warroom_hook.is_enabled(state, env={}) is False, label
+        assert home_watch.is_enabled(state, {}) is False, label
+        assert warroom_hook.decide(claude_in, env=env, now=now) == "", label
+
+    # C: 相對路徑含前導空白之 OMNIKIT_STATE_DIR 五入口一致保留原值（不 strip() 變另一目錄）
+    import shutil
+
+    rel_root = tmp_path / "rel"
+    rel_root.mkdir()
+    for rel_name, enabled in (("state", True), (" state", False)):
+        folder = shutil.copytree(state, rel_root / rel_name)
+        kit.patch(folder, active_profile="demo", profile_patch={"hooks": enabled})
+
+    prev_cwd = Path.cwd()
+    os.chdir(rel_root)
+    try:
+        env_sp = _clean_isolated_env(home, rel_root / " state", fake_tmp=fake_tmp)
+        env_sp["OMNIKIT_STATE_DIR"] = " state"
+        with patch.dict(os.environ, env_sp, clear=True):
+            assert str(warroom_hook.state_dir()) == " state"
+            assert str(kit.statedir.state_dir()) == " state"
+            assert kit.hook_toggles() == {"warroom_hook": False, "home_watch": False}
+            assert warroom_hook.decide(claude_in, env=env_sp, now=now) == ""
+            assert t3_watch._warroom_for_codex(claude_in, env={**env_sp, "CODEX_THREAD_ID": "demo"}) == ""
+            assert mem_hook._warroom_for_agy({"cwd": str(proj)}, env=env_sp, home=home) is None
+            assert home_watch.is_enabled(home_watch.statedir.state_dir(env_sp), env_sp) is False
+    finally:
+        os.chdir(prev_cwd)
