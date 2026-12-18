@@ -91,6 +91,7 @@ jobs:
       - run: uv run engine/scripts/accounts.py check
       - run: uv run engine/scripts/accounts.py scan > /dev/null
       - run: uv run engine/scripts/account_pool.py --selftest
+      - run: uv run engine/scripts/notify.py --selftest
       - run: uv run engine/scripts/account_pool.py status > /dev/null
       - run: uv run engine/scripts/account_pool.py failover > /dev/null
       - run: uv run engine/scripts/cachescan.py --selftest

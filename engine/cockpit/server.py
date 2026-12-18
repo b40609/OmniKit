@@ -300,6 +300,9 @@ class CockpitApp:
         probe_system: probes.System | None = None,
         home_watch_popen: Callable[..., Any] | None = None,
         mem_env: dict[str, str] | None = None,
+        notify_runner: Callable[[str], bool] | None = None,
+        notify_poster: Callable[[str, bytes], bool] | None = None,
+        notify_env: dict[str, str] | None = None,
     ):
         self.state_dir = state_dir if state_dir is not None else collector.default_state_dir()
         self.data_dir = data_dir if data_dir is not None else (collector.ROOT / "data")
@@ -310,7 +313,18 @@ class CockpitApp:
         self.cli_runner = cli_runner
         self.home_watch_popen = home_watch_popen
         self._mem_env = dict(mem_env) if mem_env is not None else None
+        self.notify_runner = notify_runner
+        self.notify_poster = notify_poster
+        self._notify_env = dict(notify_env) if notify_env is not None else None
         self._last_home_watch: str | None = None
+        self._last_snapshot_doc: dict[str, Any] | None = None
+        self._doorbell_last: dict[str, Any] = {
+            "channels": ["desktop", "telegram"],
+            "last_sent_count": 0,
+            "last_deduped_count": 0,
+            "last_silenced": False,
+            "last_error": None,
+        }
         self.cache_ttl = cache_ttl
         found = tailnet_hosts() if allowed_hosts is None else allowed_hosts
         self.remote_hosts = {host_name(h) for h in found} - LOCAL_HOSTS
@@ -499,10 +513,56 @@ class CockpitApp:
         except Exception:  # noqa: BLE001  自動補接失敗不得拖垮背景巡檢與心跳
             return None
 
+    def _dispatch_doorbell(self, prev_snap: dict[str, Any] | None, curr_snap: dict[str, Any] | None) -> dict[str, Any] | None:
+        """W3 出口 1：比對前後兩次快照跳變，於背景巡檢送出 24h 去重門鈴通知（失敗絕不阻斷心跳）。"""
+        # 隔離測試家目錄下未顯式注入 notify mock／env 時一律靜默，防測試污染真實桌面或外網。
+        if self._is_isolated_home() and self.notify_runner is None and self.notify_poster is None and self._notify_env is None:
+            return None
+        try:
+            import kit as kit_mod  # type: ignore
+            import notify as notify_mod  # type: ignore
+
+            srv_cfg = (kit_mod.load(self.state_dir).get("machine") or {}).get("server") or {}
+            raw_ch = srv_cfg.get("doorbell_channels")
+            channels = (
+                [str(c).strip() for c in raw_ch if str(c).strip()]
+                if isinstance(raw_ch, list)
+                else list(notify_mod.DEFAULT_DOORBELL_CHANNELS)
+            )
+            port = int(srv_cfg.get("port") or 3780)
+            eff_env = dict(self._notify_env) if self._notify_env is not None else self.mem_env()
+            res = notify_mod.process_snapshot_doorbell(
+                self.state_dir,
+                prev_snap,
+                curr_snap,
+                channels=channels,
+                dashboard_base=f"http://127.0.0.1:{port}",
+                env=eff_env,
+                runner=self.notify_runner,
+                poster=self.notify_poster,
+            )
+            self._doorbell_last = {
+                "channels": list(res.get("channels") or channels),
+                "last_sent_count": int(res.get("sent") or 0),
+                "last_deduped_count": int(res.get("deduped") or 0),
+                "last_silenced": bool(res.get("silenced")),
+                "last_error": None,
+            }
+            return res
+        except Exception as exc:  # noqa: BLE001  門鈴推播失敗絕不得拖垮背景巡檢或阻斷心跳
+            self._doorbell_last = {
+                **self._doorbell_last,
+                "last_error": collector.sanitize(exc, 200),
+            }
+            return None
+
     def poll_once(self) -> dict[str, Any]:
-        """背景巡檢的一輪：掃描、發布完整 2.1 里程碑快照、順便補接新 T3 帳號，並更新自己的心跳。"""
+        """背景巡檢的一輪：掃描、發布完整 2.1 里程碑快照、觸發狀態跳變門鈴、補接新 T3 帳號，並更新自己的心跳。"""
         # 即使沒開網頁也要推進 W1 欄位與開發地圖快照；每輪只發布一份完整快照，失敗不續心跳。
+        prev_snap: dict[str, Any] | None = None
+        curr_snap: dict[str, Any] | None = None
         with self._overview_lock:
+            prev_snap = self._last_snapshot_doc if self._last_snapshot_doc is not None else collector.read_snapshot(self.state_dir)
             runtime = self.refresh_runtime(tick=True, persist=False)
             data = collector.collect_overview(
                 self.state_dir,
@@ -514,6 +574,10 @@ class CockpitApp:
                 tag_budget_s=1.0,
             )
             self._publish_overview(data, runtime)
+            curr_snap = collector.read_snapshot(self.state_dir)
+            if curr_snap is not None:
+                self._last_snapshot_doc = curr_snap
+        self._dispatch_doorbell(prev_snap, curr_snap)
         self._check_home_watch()
         self._write_poller_heartbeat(runtime)
         return runtime
@@ -594,6 +658,7 @@ class CockpitApp:
             "last_error": self.poller.last_error if self.poller else None,
             "snapshot_error": self._snapshot_error,
             "heartbeat": None,
+            "doorbell": dict(self._doorbell_last),
         }
         path = self.poller_heartbeat_path()
         if path.is_file():
