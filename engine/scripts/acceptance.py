@@ -180,21 +180,23 @@ def review_sources(manifest, baseline, review):
 
 
 def git(root, *args):
-    return subprocess.run(["git", "-c", "core.longpaths=true", "-C", str(root), *args], capture_output=True, check=True,
-                          timeout=30).stdout
+    return subprocess.run(
+        ["git", "-c", "core.longpaths=true", "-c", "core.quotepath=false", "-C", str(root), *args],
+        capture_output=True, check=True, timeout=30,
+    ).stdout
 
 
 def revisions(root, inputs, commit, before):
     require(SHA.fullmatch(commit or "") and SHA.fullmatch(before or "") and commit != before,
             "回歸需不同的修正前後完整 commit")
-    require(not git(root, "rev-parse", "--show-prefix").strip()
-            and git(root, "rev-parse", "HEAD").decode().strip() == commit, "需在修補版本根目錄重跑")
+    require(git(root, "rev-parse", "HEAD").decode().strip() == commit, "需在修補版本重跑")
+    prefix = git(root, "rev-parse", "--show-prefix").decode().rstrip("\r\n")
     git(root, "merge-base", "--is-ancestor", before, commit)
     previous = {}
     for name, content in inputs.items():
-        require(git(root, "cat-file", "blob", f"{commit}:{name}") == content,
+        require(git(root, "cat-file", "blob", f"{commit}:{prefix}{name}") == content,
                 f"{name} 與修補版本位元組不符")
-        previous[name] = git(root, "cat-file", "blob", f"{before}:{name}")
+        previous[name] = git(root, "cat-file", "blob", f"{before}:{prefix}{name}")
     require(previous != inputs, "修正前後受測檔一致")
     return previous
 

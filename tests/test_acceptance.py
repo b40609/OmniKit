@@ -273,3 +273,63 @@ def test_live_requires_matching_deployment_source_and_outcome(project, capsys):
     run({"commit": new, "observations": {"retry": {**fields, "receipt": 1}}}, 1)
     doc["decisions"][0].update(status="延後實作", reason="下一版")
     run(good, 1)
+
+
+def test_subdir_project_regression_and_non_ascii_prefix(tmp_path, monkeypatch):
+    for key, value in homes.isolated_environ(tmp_path, {}).items():
+        monkeypatch.setenv(key, value)
+    repo = tmp_path / "repo"
+    sub = repo / "子模組" / "app"
+    sub.mkdir(parents=True)
+    private = tmp_path / "private"
+    private.mkdir()
+    (private / "design.md").write_text("避免重複建立", encoding="utf-8")
+    probe = private / "measure.py"
+    probe.write_text(
+        "import json, pathlib\n"
+        "count = int(pathlib.Path('app.js').read_text().split()[-1])\n"
+        "print(json.dumps({'tasks': {'kind':'state','observed':{'count':count}}}))\n",
+        encoding="utf-8",
+    )
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "core.longpaths=true", "-c", "core.quotepath=false",
+             "-c", "user.name=example", "-c", "user.email=test@example.invalid",
+             "-c", "commit.gpgsign=false", *args],
+            cwd=repo,
+        ).decode().strip()
+
+    git("init", "-q")
+    ids = []
+    for n in (2, 1):
+        (sub / "app.js").write_text(f"const count = {n}", encoding="utf-8")
+        git("add", "子模組/app/app.js")
+        git("commit", "-qm", f"result {n}")
+        ids.append(git("rev-parse", "HEAD"))
+    old, new = ids
+    args = ["--state-dir", str(private), "log", "--surface", "script:example",
+            "--summary", "子目錄重送", "--repro", "連送兩次", "--correction-out", str(private / "cases")]
+    assert papercut.main(args) == 0
+    pc = papercut.list_papercuts(private)[0]["id"]
+    doc = {
+        "probeSha256": acceptance.sha(probe.read_bytes()),
+        "sources": ["design.md"],
+        "inputs": ["app.js"],
+        "decisions": [{
+            "id": "retry", "intent": "去重", "decision": "只存一筆",
+            "source": "design.md:1", "references": ["design.md"], "status": "待驗證",
+            "cases": {"tasks": {"kind": "state", "expect": {"count": 1}, "correction": pc}},
+        }],
+    }
+    manifest = write(private / "ACCEPTANCE.json", doc)
+    plan = acceptance.prepare(manifest, sub)
+    measured = acceptance.observe(manifest, sub, plan, ["retry"], probe, new, old)
+    measured["review"] = {
+        "baseline": plan[2],
+        "read": {"design.md": {"notes": "核對原件", "sha256": acceptance.sha((private / "design.md").read_bytes())}},
+    }
+    proof = write(private / "proof.json", measured)
+    assert papercut.resolve_papercut(
+        private, pc, commit=new, project=sub, baseline=plan[2], probe=probe, manifest=manifest, report=proof,
+    )["ok"]
