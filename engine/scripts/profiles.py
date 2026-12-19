@@ -146,6 +146,18 @@ def _git_main_checkout(repo_root: Path) -> Path | None:
     return None
 
 
+def _configured_data(state):
+    """從執行副本啟動時，健檢會把 data 還原為設定中的來源目錄。"""
+    if state is not None:
+        try:
+            raw = json.loads(text(state / "config.json")).get("repo")
+            if isinstance(raw, str) and raw.strip():
+                return Path(raw) / "data"
+        except (OSError, ValueError, AttributeError):
+            pass
+    return None
+
+
 def roots(data, state=None):
     """找 profile 的地方，依優先順序：repo 外（訪談產生的）、repo 裡（default 與維護者手寫的）、
     以及從獨立 git worktree 執行時主倉庫的 gitignored data/profiles。"""
@@ -155,17 +167,11 @@ def roots(data, state=None):
         main_prof = main_checkout / "data" / "profiles"
         if main_prof.is_dir() and main_prof not in out:
             out.append(main_prof)
-    if state is not None:
-        cfg_f = state / "config.json"
-        if cfg_f.is_file():
-            try:
-                raw_repo = json.loads(text(cfg_f)).get("repo")
-                if isinstance(raw_repo, str) and raw_repo.strip():
-                    cfg_prof = Path(raw_repo) / "data" / "profiles"
-                    if cfg_prof.is_dir() and cfg_prof not in out:
-                        out.append(cfg_prof)
-            except (OSError, ValueError, AttributeError):
-                pass
+    configured = _configured_data(state)
+    if configured is not None:
+        cfg_prof = configured / "profiles"
+        if cfg_prof.is_dir() and cfg_prof not in out:
+            out.append(cfg_prof)
     return out
 
 
@@ -417,7 +423,7 @@ def claude_block(data, state, name):
         state is not None
         and not _use_dev_link(state)
         and (state / "current" / "data" / "rules" / "baseline.md").is_file()
-        and (data == DATA or (state / "current" / "data") == data)
+        and data in (DATA, state / "current" / "data", _configured_data(state))
     )
     shared_src = (state / "current" / "data") if use_current else data
     files = shared_rules_files(shared_src) + personal_rules_files(data, state, name)
@@ -1033,6 +1039,22 @@ def selftest():
               len(imports) == 2 and not any(re.search(r"(?<!\\) ", line) for line in imports)
               and [line[1:].replace("\\ ", " ") for line in imports]
               == [p.resolve().as_posix() for p in rules_files(sdata, sstate, "amy")])
+
+        current_data = sstate / "current" / "data"
+        write(current_data / "rules" / "baseline.md", "# 底線\n")
+        config = sstate / "config.json"
+        write(config, json.dumps({"repo": str(sdata.parent)}))
+        current_import = import_line(current_data / "rules" / "baseline.md")
+        check("Claude 健檢：已登記來源共用執行副本，個人規則仍取自原設定",
+              claude_block(sdata, sstate, "amy").splitlines()[2:4]
+              == [current_import, import_line(sstate / "profiles" / "amy" / "AGENTS.md")])
+        other = tmp / "other" / "data"
+        write(other / "rules" / "baseline.md", "# 其他\n")
+        check("Claude 健檢：獨立資料目錄不借用執行副本",
+              import_line(other / "rules" / "baseline.md") in claude_block(other, sstate, "amy"))
+        write(config, json.dumps({"repo": str(sdata.parent), "dev_link": True}))
+        check("Claude 健檢：開發連結仍指向來源",
+              import_line(sdata / "rules" / "baseline.md") in claude_block(sdata, sstate, "amy"))
 
         # 子任務分派：共用層 data/rules/dispatch.md 有才接；個人層 dispatch.md 屬於查表設定，移出常駐載入規則（Step 1.3）
         write(sdata / "rules" / "dispatch.md", "# 分派共用\n")
