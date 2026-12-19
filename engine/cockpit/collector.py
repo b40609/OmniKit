@@ -3788,8 +3788,9 @@ def _collect_codex_status(home: Path | None = None) -> list[dict[str, Any]]:
         if not d.is_dir() and not (idx == 0 and has_cli):
             continue
         logged_in = (d / "auth.json").is_file()
-        trust_dir = d / ".hook-trust"
-        hooks_trusted = trust_dir.is_dir() and any(trust_dir.iterdir())
+        import doctor
+
+        hooks_trusted, _ = doctor._codex_toml_hooks_wired(d, all_scripts=True)
         has_rules = (d / "AGENTS.md").is_file()
         out.append({
             "id": "codex" if idx == 0 else d.name,
