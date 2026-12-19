@@ -271,6 +271,508 @@ def _split_top_level_kv(item: str) -> tuple[str, str] | None:
     return None
 
 
+def _unquote_yaml_scalar(raw: str) -> str:
+    s = raw.strip()
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        return s[1:-1].replace("''", "'")
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        inner = s[1:-1]
+        return re.sub(r'\\(["\\])', r"\1", inner)
+    return s
+
+
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
+_ANCHOR_PREFIX_RE = re.compile(r"^&([^\s,:\[\]{}]+)(?:\s+(.*))?$")
+_ALIAS_RE = re.compile(r"^\*([^\s,:\[\]{}]+)$")
+_YAML_FALSY_UNQUOTED = frozenset({"null", "~", "false", "off", "no", "n"})
+
+
+def _is_quoted_scalar(raw: str) -> bool:
+    s = raw.strip()
+    return len(s) >= 2 and ((s[0] == "'" and s[-1] == "'") or (s[0] == '"' and s[-1] == '"'))
+
+
+def _parse_yaml_int_zero_or_one(raw: str) -> int | None:
+    """解析未加引號之 YAML 整數字面量（含 0x0、0o0、0b0、00、-0、+0、0x1 等）；僅當值為 0 或 1 時回傳。"""
+    s = raw.strip()
+    if not s or _is_quoted_scalar(s):
+        return None
+    num_s = s.replace("_", "")
+    try:
+        if re.fullmatch(r"[+-]?0+", num_s):
+            iv = 0
+        elif re.fullmatch(r"[+-]?0[0-7]+", num_s):
+            iv = int(num_s, 8)
+        elif re.fullmatch(r"[+-]?(?:0[xX][0-9a-fA-F]+|0[oO][0-7]+|0[bB][01]+|[0-9]+)", num_s):
+            iv = int(num_s, 0)
+        else:
+            return None
+    except ValueError:
+        return None
+    return iv if iv in (0, 1) else None
+
+
+def _is_unquoted_yaml_null(raw: str) -> bool:
+    s = raw.strip()
+    if not s:
+        return True
+    if _is_quoted_scalar(s):
+        return False
+    return s.lower() in ("null", "~")
+
+
+def _is_unquoted_yaml_falsy_active(raw: str) -> bool:
+    """對齊 PyYAML + kit.load：未加引號之 null／~／false／off／no／n／0／0x0／0.0 在 YAML 1.1 中皆為 falsy，應退回 fallback_active。"""
+    s = raw.strip()
+    if not s:
+        return True
+    if _is_quoted_scalar(s):
+        return False
+    low = s.lower()
+    if low in _YAML_FALSY_UNQUOTED:
+        return True
+    if _parse_yaml_int_zero_or_one(s) == 0:
+        return True
+    return bool(re.fullmatch(r"[+-]?(?:0+\.0*|\.0+)(?:[eE][+-]?[0-9]+)?", s))
+
+
+def _parse_hook_bool(raw: str) -> bool | None:
+    if _is_unquoted_yaml_null(raw):
+        return None
+    iv = _parse_yaml_int_zero_or_one(raw)
+    if iv == 0:
+        return False
+    if iv == 1:
+        return True
+    val = _unquote_yaml_scalar(raw).strip().lower()
+    if not val:
+        return None
+    if val in OFF_TOKENS:
+        return False
+    if val in ON_TOKENS:
+        return True
+    return None
+
+
+def _strip_anchor_prefix(rest: str) -> tuple[str | None, str]:
+    s = rest.strip()
+    m = _ANCHOR_PREFIX_RE.match(s)
+    if not m:
+        return None, s
+    return m.group(1), (m.group(2) or "").strip()
+
+
+def _flow_brace_delta(text: str) -> int:
+    """計算單行（已去除註解）在單／雙引號外的大括號淨增量。"""
+    depth = 0
+    quote: str | None = None
+    i, n = 0, len(text)
+    while i < n:
+        ch = text[i]
+        if quote == "'":
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    i += 2
+                    continue
+                quote = None
+        elif quote == '"':
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                quote = None
+        elif ch in ("'", '"'):
+            quote = ch
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+        i += 1
+    return depth
+
+
+def _collect_balanced_flow(lines: list[str], start_idx: int, first_rest: str) -> tuple[str, int]:
+    """從 start_idx 收集跨行 flow mapping（以 { 開頭直到配對的 } 閉合），回傳（單行合併文字, 結束行索引）。"""
+    parts = [first_rest.strip()]
+    depth = _flow_brace_delta(parts[0])
+    idx = start_idx
+    while depth > 0 and idx + 1 < len(lines):
+        idx += 1
+        nxt = _strip_yaml_comment(lines[idx]).strip()
+        if not nxt:
+            continue
+        parts.append(nxt)
+        depth += _flow_brace_delta(nxt)
+    return " ".join(parts), idx
+
+
+def _parse_hooks_value(rest: str, hooks_anchors: dict[str, dict[str, bool]] | None = None) -> dict[str, bool]:
+    """解析單行（或已合併跨行）hooks 值（純量布林、flow mapping 或 *alias）；非合法值回空 dict。"""
+    anchor, s = _strip_anchor_prefix(rest)
+    if not s or s.startswith("["):
+        return {}
+    m_alias = _ALIAS_RE.match(s)
+    if m_alias:
+        res = dict((hooks_anchors or {}).get(m_alias.group(1), {}))
+        if anchor and hooks_anchors is not None:
+            hooks_anchors[anchor] = dict(res)
+        return res
+    if s.startswith("{"):
+        if not s.endswith("}"):
+            return {}
+        res: dict[str, bool] = {}
+        for part in _split_top_level_flow(s[1:-1]):
+            fkv = _split_top_level_kv(part)
+            if fkv is None:
+                continue
+            fk = _unquote_yaml_scalar(fkv[0])
+            if fk not in ("warroom_hook", "home_watch"):
+                continue
+            fv = fkv[1].strip()
+            if not fv or fv[0] in ("{", "["):
+                res.pop(fk, None)
+                continue
+            parsed_b = _parse_hook_bool(fv)
+            if parsed_b is None:
+                res.pop(fk, None)
+            else:
+                res[fk] = parsed_b
+        if anchor and hooks_anchors is not None:
+            hooks_anchors[anchor] = dict(res)
+        return res
+    parsed_all = _parse_hook_bool(s)
+    if parsed_all is not None:
+        res = {"warroom_hook": parsed_all, "home_watch": parsed_all}
+        if anchor and hooks_anchors is not None:
+            hooks_anchors[anchor] = dict(res)
+        return res
+    return {}
+
+
+def _parse_hooks_from_profile_flow(
+    prof_flow: str, hooks_anchors: dict[str, dict[str, bool]] | None = None
+) -> dict[str, bool]:
+    """解析 profile 本身為 flow mapping（如 demo: {hooks: {warroom_hook: false}}）時的 hooks 設定。"""
+    _, s = _strip_anchor_prefix(prof_flow)
+    if not (s.startswith("{") and s.endswith("}")):
+        return {}
+    res: dict[str, bool] = {}
+    for part in _split_top_level_flow(s[1:-1]):
+        kv = _split_top_level_kv(part)
+        if kv is None or _unquote_yaml_scalar(kv[0]) != "hooks":
+            continue
+        res = _parse_hooks_value(kv[1], hooks_anchors)
+    return res
+
+
+def _hooks_from_json_doc(doc: dict[str, Any], fallback_active: str) -> dict[str, bool]:
+    """解析 JSON 格式（合法 YAML 1.2 子集）kit.yaml 的 active_profile.hooks，對齊 kit.load 語意。"""
+    raw_act = doc.get("active_profile")
+    act = str(raw_act) if raw_act else fallback_active
+    profs = doc.get("profiles")
+    if not isinstance(profs, dict):
+        return {}
+    pspec = profs.get(act)
+    if not isinstance(pspec, dict) or "hooks" not in pspec:
+        return {}
+    val = pspec.get("hooks")
+    if isinstance(val, bool):
+        return {"warroom_hook": val, "home_watch": val}
+    if isinstance(val, int):
+        if val == 0:
+            return {"warroom_hook": False, "home_watch": False}
+        if val == 1:
+            return {"warroom_hook": True, "home_watch": True}
+        return {}
+    if isinstance(val, str):
+        low = val.strip().lower()
+        if low in OFF_TOKENS:
+            return {"warroom_hook": False, "home_watch": False}
+        if low in ON_TOKENS:
+            return {"warroom_hook": True, "home_watch": True}
+        return {}
+    if not isinstance(val, dict):
+        return {}
+    out: dict[str, bool] = {}
+    for k in ("warroom_hook", "home_watch"):
+        v = val.get(k)
+        if isinstance(v, bool):
+            out[k] = v
+        elif isinstance(v, int) and v in (0, 1):
+            out[k] = bool(v)
+        elif isinstance(v, str):
+            low = v.strip().lower()
+            if low in OFF_TOKENS:
+                out[k] = False
+            elif low in ON_TOKENS:
+                out[k] = True
+    return out
+
+
+def _legacy_profile_name(state_dir: Path) -> str:
+    """對齊 profiles.chosen(state)：讀取 profile.json 中的合法 profile 名稱，無效時回傳 default。"""
+    pf = Path(state_dir) / "profile.json"
+    if not pf.is_file():
+        return "default"
+    try:
+        doc = json.loads(pf.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return "default"
+    name = doc.get("profile") if isinstance(doc, dict) else None
+    return name if isinstance(name, str) and _PROFILE_NAME_RE.match(name) else "default"
+
+
+def read_kit_profile_hooks(state_dir: Path) -> dict[str, bool]:
+    """純標準庫從狀態目錄讀取 active_profile.hooks（無 active_profile 時對齊 kit.load 退回 profile.json）。"""
+    sdir = Path(state_dir)
+    kit_f = sdir / "kit.yaml"
+    if not kit_f.is_file():
+        return {}
+    try:
+        txt = kit_f.read_text(encoding="utf-8-sig", errors="replace")
+    except OSError:
+        return {}
+    return parse_kit_profile_hooks(txt, default_active=_legacy_profile_name(sdir))
+
+
+def parse_kit_profile_hooks(txt: str, *, default_active: str = "default") -> dict[str, bool]:
+    """純標準庫解析 kit.yaml 中 active_profile.hooks（支援引號鍵、縮排區塊、純量 off／false、跨行／根層 flow mapping 與 YAML 錨點別名）。
+    僅回傳明確設定且合法的 warroom_hook／home_watch 布林值；未設或非法值由呼叫端維持預設 True。"""
+    txt = txt.lstrip("\ufeff")
+    fallback_active = (default_active or "default").strip() or "default"
+    stripped_doc = txt.strip()
+    if stripped_doc.startswith("{"):
+        try:
+            jdoc = json.loads(stripped_doc)
+            if isinstance(jdoc, dict):
+                return _hooks_from_json_doc(jdoc, fallback_active)
+        except ValueError:
+            pass
+
+    lines = _split_lines_strict(txt)
+    # 處理整份文件為未加引號 YAML flow mapping（例如 {active_profile: demo, profiles: {demo: {hooks: false}}}）
+    first_nonempty = next(
+        (i for i, ln in enumerate(lines) if _strip_yaml_comment(ln).strip()),
+        None,
+    )
+    if first_nonempty is not None:
+        first_clean = _strip_yaml_comment(lines[first_nonempty]).strip()
+        if first_clean.startswith("{"):
+            combined, _ = _collect_balanced_flow(lines, first_nonempty, first_clean)
+            if combined.startswith("{") and combined.endswith("}"):
+                act = fallback_active
+                profs_raw: str | None = None
+                for part in _split_top_level_flow(combined[1:-1]):
+                    kv = _split_top_level_kv(part)
+                    if kv is None:
+                        continue
+                    kname = _unquote_yaml_scalar(kv[0])
+                    if kname == "active_profile":
+                        if _is_unquoted_yaml_falsy_active(kv[1]):
+                            act = fallback_active
+                        else:
+                            cand = _unquote_yaml_scalar(kv[1]).strip()
+                            act = cand if cand else fallback_active
+                    elif kname == "profiles":
+                        profs_raw = kv[1].strip()
+                if profs_raw and profs_raw.startswith("{") and profs_raw.endswith("}"):
+                    p_anchors: dict[str, dict[str, bool]] = {}
+                    h_anchors: dict[str, dict[str, bool]] = {}
+                    p_map: dict[str, dict[str, bool]] = {}
+                    for part in _split_top_level_flow(profs_raw[1:-1]):
+                        pkv = _split_top_level_kv(part)
+                        if pkv is None:
+                            continue
+                        pname = _unquote_yaml_scalar(pkv[0])
+                        pa, prest = _strip_anchor_prefix(pkv[1])
+                        m_al = _ALIAS_RE.match(prest)
+                        if m_al:
+                            ph = dict(p_anchors.get(m_al.group(1), {}))
+                        else:
+                            ph = _parse_hooks_from_profile_flow(prest, h_anchors)
+                        p_map[pname] = ph
+                        if pa:
+                            p_anchors[pa] = dict(ph)
+                    return dict(p_map.get(act, {}))
+                return {}
+
+    active = fallback_active
+    for line in lines:
+        if line.startswith("\t"):
+            continue
+        clean = _strip_yaml_comment(line)
+        if not clean.strip():
+            continue
+        if len(clean) - len(clean.lstrip(" ")) != 0:
+            continue
+        kv = _split_top_level_kv(clean.strip())
+        if kv is None or _unquote_yaml_scalar(kv[0]) != "active_profile":
+            continue
+        if _is_unquoted_yaml_falsy_active(kv[1]):
+            active = fallback_active
+        else:
+            cand = _unquote_yaml_scalar(kv[1]).strip()
+            active = cand if cand else fallback_active
+
+    profiles_hooks: dict[str, dict[str, bool]] = {}
+    profile_anchors: dict[str, dict[str, bool]] = {}
+    hooks_anchors: dict[str, dict[str, bool]] = {}
+
+    in_profiles = False
+    prof_indent: int | None = None
+    cur_prof: str | None = None
+    cur_prof_anchor: str | None = None
+    cur_prof_hooks: dict[str, bool] = {}
+    field_indent: int | None = None
+    in_hooks = False
+    cur_hooks_anchor: str | None = None
+    hooks_indent: int | None = None
+
+    def _flush_hooks_anchor() -> None:
+        nonlocal cur_hooks_anchor
+        if cur_hooks_anchor is not None:
+            hooks_anchors[cur_hooks_anchor] = dict(cur_prof_hooks)
+            cur_hooks_anchor = None
+
+    def _flush_profile() -> None:
+        nonlocal cur_prof, cur_prof_anchor, cur_prof_hooks, field_indent, in_hooks, hooks_indent
+        _flush_hooks_anchor()
+        if cur_prof is not None:
+            profiles_hooks[cur_prof] = dict(cur_prof_hooks)
+            if cur_prof_anchor is not None:
+                profile_anchors[cur_prof_anchor] = dict(cur_prof_hooks)
+        cur_prof = None
+        cur_prof_anchor = None
+        cur_prof_hooks = {}
+        field_indent = None
+        in_hooks = False
+        hooks_indent = None
+
+    idx = 0
+    n_lines = len(lines)
+    while idx < n_lines:
+        raw = lines[idx]
+        idx += 1
+        if raw.startswith("\t"):
+            continue
+        clean = _strip_yaml_comment(raw)
+        if not clean.strip():
+            continue
+        indent = len(clean) - len(clean.lstrip(" "))
+        stripped = clean.strip()
+        if indent == 0:
+            _flush_profile()
+            in_profiles = False
+            prof_indent = None
+            kv = _split_top_level_kv(stripped)
+            if kv is not None and _unquote_yaml_scalar(kv[0]) == "profiles":
+                profiles_hooks.clear()
+                _, prest_top = _strip_anchor_prefix(kv[1])
+                if not prest_top:
+                    in_profiles = True
+                elif prest_top.startswith("{"):
+                    flow_top, end_i = _collect_balanced_flow(lines, idx - 1, prest_top)
+                    idx = end_i + 1
+                    if flow_top.endswith("}"):
+                        for part in _split_top_level_flow(flow_top[1:-1]):
+                            pkv_top = _split_top_level_kv(part)
+                            if pkv_top is None:
+                                continue
+                            pname_top = _unquote_yaml_scalar(pkv_top[0])
+                            pa_top, pval_top = _strip_anchor_prefix(pkv_top[1])
+                            m_al_top = _ALIAS_RE.match(pval_top)
+                            if m_al_top:
+                                ph_top = dict(profile_anchors.get(m_al_top.group(1), {}))
+                            else:
+                                ph_top = _parse_hooks_from_profile_flow(pval_top, hooks_anchors)
+                            profiles_hooks[pname_top] = ph_top
+                            if pa_top:
+                                profile_anchors[pa_top] = dict(ph_top)
+            continue
+        if not in_profiles:
+            continue
+        if prof_indent is None:
+            prof_indent = indent
+        if indent == prof_indent:
+            _flush_profile()
+            pkv = _split_top_level_kv(stripped)
+            if pkv is None:
+                continue
+            pname = _unquote_yaml_scalar(pkv[0])
+            p_anchor, prest = _strip_anchor_prefix(pkv[1])
+            if not prest:
+                cur_prof = pname
+                cur_prof_anchor = p_anchor
+                cur_prof_hooks = {}
+            elif _ALIAS_RE.match(prest):
+                alias_key = _ALIAS_RE.match(prest).group(1)  # type: ignore[union-attr]
+                aliased = dict(profile_anchors.get(alias_key, {}))
+                profiles_hooks[pname] = aliased
+                if p_anchor:
+                    profile_anchors[p_anchor] = dict(aliased)
+            elif prest.startswith("{"):
+                flow_prof, end_i = _collect_balanced_flow(lines, idx - 1, prest)
+                idx = end_i + 1
+                parsed_p = _parse_hooks_from_profile_flow(flow_prof, hooks_anchors)
+                profiles_hooks[pname] = parsed_p
+                if p_anchor:
+                    profile_anchors[p_anchor] = dict(parsed_p)
+            else:
+                profiles_hooks[pname] = {}
+                if p_anchor:
+                    profile_anchors[p_anchor] = {}
+            continue
+        if indent <= prof_indent or cur_prof is None:
+            if indent <= prof_indent:
+                _flush_profile()
+            continue
+        if field_indent is None:
+            field_indent = indent
+        if indent == field_indent:
+            _flush_hooks_anchor()
+            in_hooks = False
+            hooks_indent = None
+            kv = _split_top_level_kv(stripped)
+            if kv is None or _unquote_yaml_scalar(kv[0]) != "hooks":
+                continue
+            cur_prof_hooks.clear()
+            h_anchor, rest = _strip_anchor_prefix(kv[1])
+            if not rest:
+                in_hooks = True
+                cur_hooks_anchor = h_anchor
+            elif rest.startswith("{"):
+                flow_h, end_i = _collect_balanced_flow(lines, idx - 1, rest)
+                idx = end_i + 1
+                cur_prof_hooks.update(_parse_hooks_value(flow_h, hooks_anchors))
+                if h_anchor:
+                    hooks_anchors[h_anchor] = dict(cur_prof_hooks)
+            else:
+                cur_prof_hooks.update(_parse_hooks_value(kv[1], hooks_anchors))
+            continue
+        if in_hooks and indent > field_indent:
+            if hooks_indent is None:
+                hooks_indent = indent
+            if indent != hooks_indent:
+                continue
+            hkv = _split_top_level_kv(stripped)
+            if hkv is None:
+                continue
+            hk = _unquote_yaml_scalar(hkv[0])
+            if hk not in ("warroom_hook", "home_watch"):
+                continue
+            hv = hkv[1].strip()
+            if not hv or hv[0] in ("{", "["):
+                cur_prof_hooks.pop(hk, None)
+                continue
+            parsed_b = _parse_hook_bool(hv)
+            if parsed_b is None:
+                cur_prof_hooks.pop(hk, None)
+            else:
+                cur_prof_hooks[hk] = parsed_b
+    _flush_profile()
+    return dict(profiles_hooks.get(active, {}))
+
+
 def _parse_kit_output_budget(txt: str) -> dict[str, Any]:
     """純標準庫解析 kit.yaml 中 active_profile.output_budget（支援縮排區塊、純量 off 與單行 flow mapping）。"""
     txt = txt.lstrip("\ufeff")
