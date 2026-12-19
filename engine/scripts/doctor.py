@@ -446,17 +446,14 @@ def check_permissions_and_hooks(env: sync.Env, agents: list[str], claude_dirs: l
             lbl = "Codex" if i == 0 else f"Codex（{d.name}）"
             toml_p = d / "config.toml"
             txt = toml_p.read_text(encoding="utf-8", errors="replace") if toml_p.is_file() else ""
-            missing_h = [claude_allow.HOOK_NAMES[s] for s in CODEX_SCRIPTS if not re.search(r"(?m)^command\s*=.*" + re.escape(s), txt)]
-            trust_dir = d / ".hook-trust"
-            trusted = trust_dir.is_dir() and any(trust_dir.iterdir())
-            if missing_h:
-                out.append(row("hook", lbl, "config.toml hooks", FAIL, f"缺少 {'、'.join(missing_h)}"))
-            elif env.runner is None and not trusted:
-                out.append(row("hook", lbl, "config.toml hooks", WARN,
-                               f"{len(CODEX_SCRIPTS)} 支 hook 已登記，但尚未在 Codex 輸入 /hooks 按信任（信任前不會觸發）"))
-            else:
-                out.append(row("hook", lbl, "config.toml hooks", OK,
-                               f"{len(CODEX_SCRIPTS)} 支 hook 皆已登記" + ("並已信任" if trusted else "")))
+            wired, detail = _codex_toml_hooks_wired(d, check_trust=False, all_scripts=True)
+            status = FAIL
+            if wired:
+                trusted, detail = _codex_toml_hooks_wired(d, all_scripts=True)
+                status = OK if trusted else WARN
+                if trusted:
+                    detail = f"{len(CODEX_SCRIPTS)} 支 hook 皆已登記並已信任"
+            out.append(row("hook", lbl, "config.toml hooks", status, detail))
             try:
                 tdoc = tomllib.loads(txt) if txt.strip() else {}
                 mcps = tdoc.get("mcp_servers") or {}
@@ -1425,8 +1422,8 @@ def _codex_state_for_handler(
     return None
 
 
-def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True) -> tuple[bool, str]:
-    """真實讀取 Codex config.toml，核對 [features].hooks、t3_watch/session_nudge 掛載、enabled 與 trusted_hash。"""
+def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True, all_scripts: bool = False) -> tuple[bool, str]:
+    """真實讀取 Codex config.toml，核對 [features].hooks、記憶或全套掛載、enabled 與 trusted_hash。"""
     toml_p = codex_dir / "config.toml"
     if not toml_p.is_file():
         return False, f"{codex_dir.name}/config.toml 不存在"
@@ -1448,12 +1445,12 @@ def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True) -> tup
         for gi, g in enumerate(groups):
             if not isinstance(g, dict):
                 continue
-            entries = g.get("hooks") if isinstance(g.get("hooks"), list) else [g]
+            entries = g.get("hooks") if isinstance(g.get("hooks"), list) else []
             for hi, h in enumerate(entries):
                 if not isinstance(h, dict):
                     continue
                 eff_cmd = _codex_effective_command(h)
-                if eff_cmd.strip() and script_name in eff_cmd:
+                if re.search(r"(?<![\w.-])" + re.escape(script_name) + r"(?![\w.-])", eff_cmd):
                     matches.append((gi, hi, g, h))
         return matches
 
@@ -1461,10 +1458,28 @@ def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True) -> tup
         ("SessionStart", "session_start", "t3_watch.py"),
         ("Stop", "stop", "session_nudge.py"),
     )
+    if all_scripts:
+        required = tuple(
+            (event, re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower(), script)
+            for script, event in sync.codex_hooks.EVENTS.items()
+        )
     missing: list[str] = []
     found_map: dict[str, tuple[str, list[tuple[int, int, dict, dict]]]] = {}
     for ev_name, ev_label, script_name in required:
         hits = _find_handlers(ev_name, script_name)
+        if hits:
+            if len(hits) != 1:
+                return False, f"{ev_name}:{script_name} 重複掛載"
+            gi, hi, group, handler = hits[0]
+            state = hooks_tbl.get("state")
+            entry = _codex_state_for_handler(state, toml_p, ev_label, gi, hi) if isinstance(state, dict) else None
+            if entry and entry.get("enabled") is False:
+                return False, f"{ev_name}:{script_name} 已停用"
+            if (handler.get("type") != "command"
+                    or handler.get("async", False) is not False
+                    or (ev_label in _CODEX_MATCHER_EVENTS
+                        and group.get("matcher") != sync.codex_hooks.MATCHERS.get(script_name))):
+                return False, f"{ev_name}:{script_name} 類型、同步執行或 matcher 不符"
         if not hits:
             missing.append(f"{ev_name}:{script_name}")
         else:
@@ -1631,7 +1646,7 @@ def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], 
         else:
             x_targets = codex_dirs or [env.home / ".codex"]
             for xdir in x_targets:
-                ok_x, why_x = _codex_toml_hooks_wired(xdir, check_trust=(env.runner is None))
+                ok_x, why_x = _codex_toml_hooks_wired(xdir)
                 if not ok_x:
                     missing_wire.append(f"Codex（{why_x}）")
     out.append(row("記憶核心", "", "三家 Hook 接線", OK if not missing_wire else WARN,
@@ -2661,6 +2676,19 @@ def selftest() -> int:
         # 補齊 fake runner 的 codex config.toml MCP 表格（因 fake list 一開始就回傳已存在）
         ctoml = home / ".codex" / "config.toml"
         ctoml.write_text(ctoml.read_text("utf-8") + '\n[mcp_servers.devtools]\ncommand = "cmd"\nargs = ["/c", "echo", "x"]\n', encoding="utf-8")
+
+        # 測試沙盒沒有 Codex 互動介面，依假設定中的實際事件與索引建立信任樣本。
+        sample = ctoml.read_text("utf-8")
+        for event, groups in tomllib.loads(sample)["hooks"].items():
+            if event == "state":
+                continue
+            label = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+            for gi, group in enumerate(groups):
+                for hi, handler in enumerate(group["hooks"]):
+                    key = json.dumps(f"{ctoml}:{label}:{gi}:{hi}")
+                    digest = _codex_hook_hash(label, group, handler)
+                    sample += f'\n[hooks.state.{key}]\ntrusted_hash = "{digest}"\n'
+        ctoml.write_text(sample, encoding="utf-8")
 
         rows = collect(env, lists=False, environ={})
         check("無帳本同步完成後 doctor 全部項目通過（含三方言 hook 端到端自測、實際執行檔與 T3 健康檢查）",

@@ -107,6 +107,46 @@ def run_browser_journey(base_url: str) -> dict[str, Any]:
             timeout=120000,
         )
 
+    def menu_state(page, opened: bool) -> None:
+        page.wait_for_function(
+            """open => {
+              const pop = document.querySelector('#more-popover');
+              return pop.hidden === !open && !!pop.getClientRects().length === open &&
+                document.querySelector('#more-btn').getAttribute('aria-expanded') === String(open);
+            }""", arg=opened, timeout=5000,
+        )
+
+        if opened:
+            page.evaluate("""() => {
+              for (const el of document.querySelectorAll('#more-popover, #more-popover [role=menuitem]')) {
+                const r = el.getBoundingClientRect();
+                if (!r.width || !r.height || r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight)
+                  throw Error('offscreen menu: ' + el.outerHTML.slice(0, 80));
+              }
+            }""")
+
+    def clipped_elements(page, panel):
+        return page.evaluate("""panel => [...document.querySelectorAll('header.topbar *, ' + panel + ' *')]
+          .filter(el => el.getClientRects().length && !el.closest('pre, [hidden], .visually-hidden')
+            && (el.getBoundingClientRect().left < -1.5 || el.getBoundingClientRect().right > innerWidth + 1.5))
+          .map(el => el.tagName + '#' + el.id + '.' + el.className)""", panel)
+
+    def mobile_menu(page) -> list[float]:
+        page.tap("#more-btn")
+        menu_state(page, True)
+        return page.evaluate("""() => {
+          const items = [...document.querySelectorAll('#more-popover [role=menuitem]')];
+          if (items.map(b => b.dataset.tab || b.dataset.view).join() !== 'devmap,settings,health,memory')
+            throw Error('missing navigation item');
+          return [...items, ...document.querySelectorAll('header button, header select')].map(el => {
+            const r = el.getBoundingClientRect();
+            if (!items.includes(el) && el.closest('[hidden]')) return null;
+            if (!r.width || r.left < 0 || r.right > innerWidth || r.top < 0 || r.bottom > innerHeight)
+              throw Error('offscreen navigation: ' + el.outerHTML.slice(0, 80));
+            return r.height;
+          }).filter(h => h !== null);
+        }""")
+
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         page = browser.new_context(viewport={"width": 1280, "height": 800}).new_page()
@@ -114,17 +154,25 @@ def run_browser_journey(base_url: str) -> dict[str, Any]:
         page.on("pageerror", lambda err: page_errors.append(str(err)))
         page.on("response", lambda r: bad_responses.append(f"{r.status} {r.url}") if r.status >= 400 and "/favicon" not in r.url else None)
         page.goto(base_url, wait_until="networkidle")
+        page.click("#more-btn")
+        menu_state(page, True)
         metrics["tabs"] = page.evaluate(
-            "() => Array.from(document.querySelectorAll('.desk-nav [data-tab]')).map(b => b.dataset.tab)"
+            "() => Array.from(document.querySelectorAll('#more-popover [data-tab]')).map(b => b.dataset.tab)"
         )
+        page.click("#more-btn")
+        menu_state(page, False)
         metrics["legacy_entries"] = page.evaluate(legacy_js)
         rendered = 0
-        desk_overflow = False
+        desk_overflow = bool(clipped_elements(page, "#view-devmap"))
         for tab_name in ("settings", "health", "memory"):
-            page.click(f'.desk-nav [data-tab="{tab_name}"]')
+            page.click("#more-btn")
+            menu_state(page, True)
+            page.click(f'#more-popover [data-tab="{tab_name}"]')
+            menu_state(page, False)
             wait_rendered(page, tab_name)
             rendered += 1
-            desk_overflow = desk_overflow or page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
+            desk_overflow |= bool(clipped_elements(page, f"#tab-{tab_name}"))
+            desk_overflow |= page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
         metrics["pages_rendered"] = rendered
         metrics["desktop_horizontal_overflow"] = bool(desk_overflow)
         browser.close()
@@ -141,16 +189,20 @@ def run_browser_journey(base_url: str) -> dict[str, Any]:
         wk_page.on("pageerror", lambda err: page_errors.append(f"[webkit] {err}"))
         wk_page.on("response", lambda r: bad_responses.append(f"[webkit] {r.status} {r.url}") if r.status >= 400 and "/favicon" not in r.url else None)
         wk_page.goto(base_url, wait_until="networkidle")
-        nav_heights = wk_page.evaluate(
-            "Array.from(document.querySelectorAll('.mobile-nav .mnav-btn')).map(b => b.getBoundingClientRect().height)"
-        )
-        metrics["mobile_nav_min_height"] = min(nav_heights) if nav_heights else 0
+        nav_heights = mobile_menu(wk_page)
+        wk_page.tap("#more-btn")
+        menu_state(wk_page, False)
         fonts: list[float] = []
-        buttons: list[float] = []
-        clipped: list[str] = []
+        buttons = wk_page.evaluate("""() => [...document.querySelectorAll('#view-devmap button')]
+          .filter(el => el.getClientRects().length).map(el => el.getBoundingClientRect().height)""")
+        if not buttons:
+            raise RuntimeError("No visible controls on the project map")
+        clipped = clipped_elements(wk_page, "#view-devmap")
         mobile_overflow = False
         for tab_name in ("settings", "health", "memory"):
-            wk_page.click(f'.mobile-nav [data-tab="{tab_name}"]')
+            nav_heights.extend(mobile_menu(wk_page))
+            wk_page.tap(f'#more-popover [data-tab="{tab_name}"]')
+            menu_state(wk_page, False)
             wait_rendered(wk_page, tab_name)
             panel = f"#tab-{tab_name}"
             fonts += wk_page.evaluate(
@@ -158,17 +210,17 @@ def run_browser_journey(base_url: str) -> dict[str, Any]:
                   .filter(el => el.offsetParent !== null).map(el => parseFloat(getComputedStyle(el).fontSize))"""
             )
             buttons += wk_page.evaluate(
-                f"""() => Array.from(document.querySelectorAll('{panel} .btn, {panel} .seg-btn'))
+                f"""() => Array.from(document.querySelectorAll('{panel} .btn, {panel} .seg-btn, {panel} button'))
                   .filter(el => el.offsetParent !== null).map(el => el.getBoundingClientRect().height)"""
             )
-            clipped += wk_page.evaluate(
-                f"""() => Array.from(document.querySelectorAll('{panel} *'))
-                  .filter(el => el.offsetParent !== null && !el.closest('pre') && el.getBoundingClientRect().right > window.innerWidth + 1.5)
-                  .map(el => el.tagName + (el.id ? '#' + el.id : ''))"""
-            )
+            clipped += clipped_elements(wk_page, panel)
             mobile_overflow = mobile_overflow or wk_page.evaluate("document.documentElement.scrollWidth > window.innerWidth")
-        metrics["mobile_min_input_font_px"] = min(fonts) if fonts else 16.0
-        metrics["mobile_button_min_height"] = min(buttons) if buttons else 44.0
+        nav_heights.extend(mobile_menu(wk_page))
+        wk_page.tap("#more-btn")
+        menu_state(wk_page, False)
+        metrics["mobile_nav_min_height"] = min(nav_heights)
+        metrics["mobile_min_input_font_px"] = min(fonts) if fonts else 0
+        metrics["mobile_button_min_height"] = min(buttons) if buttons else 0
         metrics["mobile_clipped_elements"] = clipped[:10]
         metrics["mobile_horizontal_overflow"] = bool(mobile_overflow or clipped)
         wk_browser.close()
@@ -411,7 +463,7 @@ def run_cleanroom(*, require_browser: bool = False) -> tuple[int, dict[str, Any]
                 )
                 check(
                     J4,
-                    "桌機與手機 WebKit 逐元素 0 裁切溢位，且手機輸入框 >= 16px、底部導覽與按鈕觸控目標 >= 44px",
+                    "桌機與手機 WebKit 逐元素 0 裁切溢位，且手機輸入框 >= 16px、更多選單與按鈕觸控目標 >= 44px",
                     not m["desktop_horizontal_overflow"]
                     and not m["mobile_horizontal_overflow"]
                     and m["mobile_min_input_font_px"] >= 16.0

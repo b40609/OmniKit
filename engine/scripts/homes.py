@@ -434,7 +434,8 @@ def isolated_environ(home, base=None):
     """給隔離家目錄跑同步或外部 CLI 的環境：家目錄與 AppData 換成 home 底下，拿掉指向真設定／狀態資料夾的變數。"""
     env = dict(os.environ if base is None else base)
     _pin_uv_dirs(env)
-    for var in CONFIG_ENV_VARS:
+    # 切換家目錄不能沿用父工作階段，否則 Claude 與 Codex 的 SessionStart 可能重複注入。
+    for var in (*CONFIG_ENV_VARS, "CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(var, None)
     home_path = Path(home)
     env["USERPROFILE"] = str(home_path)
@@ -593,6 +594,9 @@ def selftest():
             "HOME": str(h / "real_h"),
             "CLAUDE_CONFIG_DIR": str(h / "real_c"),
             "CODEX_HOME": str(h / "real_x"),
+            "CODEX_THREAD_ID": "example",
+            "CLAUDECODE": "1",
+            "CLAUDE_CODE_ENTRYPOINT": "cli",
             "T3CODE_HOME": str(h / "real_t3"),
             "OMNIKIT_STATE_DIR": str(h / "parent_state"),
             "OMNIKIT_STATE": str(h / "parent_state_legacy"),
@@ -602,6 +606,8 @@ def selftest():
             "PATH": "/usr/bin",
             "UV_CUSTOM_FLAG": "keep_me",
         })
+        check("隔離家目錄不繼承父工作階段",
+              not {"CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"}.intersection(iso))
         statedir.migrate(sb_sub / ".omnikit", environ=iso)
         check("B9-3 防護：isolated_environ 清除狀態／設定覆寫並隔離 AppData（保留 PATH 與 UV_*），statedir.migrate 不搬走宿主 omnikit",
               not (set(CONFIG_ENV_VARS) & set(iso))
