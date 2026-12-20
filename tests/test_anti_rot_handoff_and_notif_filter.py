@@ -813,6 +813,8 @@ def test_dispatch_ampersand_in_literal_is_not_a_command():
     r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 1>>out.log 2>&1',
     r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 2>"NUL"',
     r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" >"out.log"',
+    r'cmd /d /s /c "uv run engine/scripts/dispatch.py brief --task docs --track" <"engine\scripts"\harness_hooks.py',
+    r'cmd /d /s /c "uv run engine/scripts/dispatch.py brief --task docs --track" >"dir with space"\sub\"file 2".log 2>&1',
     'cmd /s /c "uv run engine/scripts/dispatch.py brief --task "docs" --track" 2>&1',
     'cmd /s /c "uv run engine/scripts/dispatch.py brief --task "docs" --track" 2>"NUL"',
     r'cmd /s /c "cd /d C:\repo & "C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --track" 2>&1',
@@ -830,11 +832,25 @@ def test_cmd_dispatch_r3_quote_and_caret_edges(cmd):
 def test_cmd_dispatch_redir_tail_is_linear_time():
     import time
 
+    class _FindProbe(str):
+        calls = 0
+
+        def find(self, *args):
+            self.calls += 1
+            return super().find(*args)
+
     base = r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track"'
+    inner_base = r'""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track"'
     for suffix in (">a2" * 200 + ">>NUL", ">a2" * 200 + " INVALID"):
         t0 = time.perf_counter()
         harness_hooks._starts_delegation("PowerShell", {"command": base + suffix}, "ps")
         assert (time.perf_counter() - t0) < 0.05
+    for q_suffix in ('>"a"' * 1000 + " INVALID", ' > "a" ' * 1000 + " INVALID"):
+        probe = _FindProbe(inner_base + q_suffix)
+        t0 = time.perf_counter()
+        harness_hooks._unwrap_cmd_inner(probe)
+        assert (time.perf_counter() - t0) < 0.05
+        assert probe.calls <= 2 * 1000 + 10, probe.calls
 
 
 def test_independent_delegation_wiring_preserves_old_gate(tmp_path, monkeypatch):

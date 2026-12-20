@@ -4275,14 +4275,27 @@ def _starts_delegation(tool: str, inp: dict, shell: str | None) -> bool:
     return _tracked_brief(cmd, tool, shell)
 
 
-def _is_cmd_outer_redir_tail(tail: str, start: int = 0) -> bool:
-    """線性掃描確認 tail[start:] 是否全由 cmd.exe／sh 外層重導向與空白組成，避免正規式指數回溯。"""
+def _is_cmd_outer_redir_tail(tail: str, start: int = 0, fail_at: set[int] | None = None) -> bool:
+    """線性掃描確認 tail[start:] 是否全由 cmd.exe／sh 外層重導向與空白組成，避免正規式回溯與平方級重掃。"""
     i, n = start, len(tail)
+    seen: list[int] = []
+
+    def fail() -> bool:
+        if fail_at is not None:
+            fail_at.update(seen)
+        return False
+
     while i < n:
+        raw_i = i
         while i < n and tail[i].isspace():
             i += 1
         if i >= n:
             return True
+        if fail_at is not None:
+            if raw_i in fail_at or i in fail_at:
+                return fail()
+            seen.append(raw_i)
+            seen.append(i)
         j = i
         while j < n and tail[j].isdigit():
             j += 1
@@ -4297,40 +4310,41 @@ def _is_cmd_outer_redir_tail(tail: str, start: int = 0) -> bool:
                     while k < n and tail[k].isdigit():
                         k += 1
                     if k < n and not tail[k].isspace() and tail[k] not in ("<", ">"):
-                        return False
+                        return fail()
                     i = k
                     continue
                 if k < n and tail[k] == "-":
                     k += 1
                     if k < n and not tail[k].isspace() and tail[k] not in ("<", ">"):
-                        return False
+                        return fail()
                     i = k
                     continue
                 if op == "<" or j > i + 1:
-                    return False
+                    return fail()
                 j += 1  # sh 無數字 fd 簡寫 >&file
         elif j == i and tail[i:i + 2] == "&>":
             j = i + 2
             if j < n and tail[j] == ">":
                 j += 1
         else:
-            return False
+            return fail()
         while j < n and tail[j].isspace():
             j += 1
         if j >= n:
-            return False
-        if tail[j] == '"':
-            close_q = tail.find('"', j + 1)
-            if close_q == -1:
-                return False
-            i = close_q + 1
-        else:
-            k = j
-            while k < n and not tail[k].isspace() and tail[k] not in '&|<>"':
+            return fail()
+        # 支援同一重導向路徑內相鄰的引號段與未引號段（如 <"engine\scripts"\harness_hooks.py）。
+        k = j
+        while k < n and not tail[k].isspace() and tail[k] not in "&|<>":
+            if tail[k] == '"':
+                close_q = tail.find('"', k + 1)
+                if close_q == -1:
+                    return fail()
+                k = close_q + 1
+            else:
                 k += 1
-            if k == j:
-                return False
-            i = k
+        if k == j:
+            return fail()
+        i = k
     return True
 
 
@@ -4341,8 +4355,9 @@ def _unwrap_cmd_inner(inner: str) -> str:
     first_end = inner.find('"', 1)
     if first_end == -1:
         return inner
+    fail_at: set[int] = set()
     # 形狀 1（含 E4）：首對引號後緊接純外層重導向（含 >>、2>"NUL"）即剝除，避免重導向檔名干擾。
-    if _is_cmd_outer_redir_tail(inner, first_end + 1):
+    if _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):
         return inner[1:first_end]
     # 形狀 2（F3／E3）：首對引號後接空白與其他參數（如 "uv" run ... --task "docs" 2>&1），保留原引號。
     if inner[1] != '"' and first_end + 1 < len(inner) and inner[first_end + 1].isspace():
@@ -4354,7 +4369,7 @@ def _unwrap_cmd_inner(inner: str) -> str:
     for i in range(1, len(inner)):
         if inner[i] != '"':
             continue
-        if not in_q and _is_cmd_outer_redir_tail(inner, i + 1):
+        if not in_q and _is_cmd_outer_redir_tail(inner, i + 1, fail_at):
             return inner[1:i]
         in_q = not in_q
     return inner
