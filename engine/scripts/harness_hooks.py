@@ -301,11 +301,17 @@ def _split_shell_segments_spans(cmd: str, *, dispatch: bool = False) -> list[tup
             flush(cmd[i:i + 2])
             i += 2
             continue
-        # 新派工另辨識單一 & 串接，保留重導向、跳脫和引號內的文字。
-        if dispatch and ch == "&" and (not i or cmd[i - 1] not in "<>^\\`") and cmd[i + 1:i + 2] != ">":
-            flush(ch)
-            i += 1
-            continue
+        # 新派工另辨識單一 & 串接（偶數個前導 ^ 代表字面 ^ 後仍為串接），保留重導向、跳脫和引號內的文字。
+        if dispatch and ch == "&" and cmd[i + 1:i + 2] != ">":
+            carets = 0
+            k = i - 1
+            while k >= 0 and cmd[k] == "^":
+                carets += 1
+                k -= 1
+            if carets % 2 == 0 and (not i or cmd[i - 1] not in "<>\\`"):
+                flush(ch)
+                i += 1
+                continue
         if ch in (";", "|", "\n", "`"):
             flush(ch)
             i += 1
@@ -4269,6 +4275,34 @@ def _starts_delegation(tool: str, inp: dict, shell: str | None) -> bool:
     return _tracked_brief(cmd, tool, shell)
 
 
+_CMD_REDIR_RE = re.compile(r"\s*(?:\d*[<>]|&>)")
+_CMD_OUTER_REDIR_TAIL_RE = re.compile(
+    r'(?:\s*(?:\d*[<>]|&>)\s*(?:"[^"]*"|[^\s&|<>]+)|\s*\d*>&\d+)*\s*'
+)
+
+
+def _unwrap_cmd_inner(inner: str) -> str:
+    """僅解開 cmd /c 外層真正包覆整個命令段的一對引號，避免貪婪配對誤剝參數或重導向引號。"""
+    if not inner.startswith('"'):
+        return inner
+    # cmd /c ""C:\Program Files\uv\uv.exe" run ..." [redirect]：外層引號包覆內層含引號指令。
+    if len(inner) > 2 and inner[1] == '"' and not inner[2].isspace() and inner[2] not in "<>&|":
+        in_q = False
+        chosen = None
+        for i in range(1, len(inner)):
+            if inner[i] != '"':
+                continue
+            if not in_q and _CMD_OUTER_REDIR_TAIL_RE.fullmatch(inner[i + 1:]):
+                chosen = i
+            in_q = not in_q
+        return inner[1:chosen] if chosen is not None else inner
+    # cmd /c "<cmd>" [redirect]：僅當首對引號後緊接重導向時剝除；後接一般參數則保留原引號。
+    end = inner.find('"', 1)
+    if end != -1 and _CMD_REDIR_RE.match(inner[end + 1:]):
+        return inner[1:end]
+    return inner
+
+
 def _tracked_brief(cmd: str, tool: str, shell: str | None, depth: int = 0) -> bool:
     if depth > 6 or "--track" not in cmd or "brief" not in cmd:
         return False
@@ -4277,16 +4311,13 @@ def _tracked_brief(cmd: str, tool: str, shell: str | None, depth: int = 0) -> bo
             nested = _extract_nested_shell(view, seg, start)
             if nested:
                 kind, inner = nested[:2]
-                # cmd /c "..." 2>&1 的重導向屬外層，僅解開命令那一對引號。
                 if kind == "cmd":
-                    outer = re.fullmatch(r'"(.*)"\s*(?:\d*[<>]|&>).*', inner, re.DOTALL)
-                    if outer:
-                        inner = outer[1]
+                    inner = _unwrap_cmd_inner(inner)
                 if _tracked_brief(inner, *_NESTED_SHELL[kind], depth + 1):
                     return True
             meta = _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))
             words = [v for v, _, _ in meta]
-            if not words or not any(w == "--track" or re.match(r"--track(?:[<>]|&>)", w) for w in words):
+            if not words or not any(w == "--track" or re.match(r"--track(?:\d*[<>]|&>)", w) for w in words):
                 continue
             exe = _strip_exe_suffix(_exe_name(words[0].lstrip("&")))[0]
             if exe not in ("uv", "py", "dispatch.py", "run.py") and not re.fullmatch(r"python(?:3(?:[.]\d+)?)?", exe):

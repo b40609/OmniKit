@@ -794,8 +794,29 @@ def test_cmd_dispatch_redirect_and_chain(cmd):
 def test_dispatch_ampersand_in_literal_is_not_a_command():
     for cmd in ('echo "log & uv run engine/scripts/dispatch.py brief --track"',
                 'cmd /c "echo log ^& uv run engine/scripts/dispatch.py brief --track" 2>&1',
-                'cmd /c "echo uv run engine/scripts/dispatch.py brief --track" > brief.txt'):
+                'cmd /c "echo uv run engine/scripts/dispatch.py brief --track" > brief.txt',
+                'cmd /c "echo ok" > "log & uv run engine/scripts/dispatch.py brief --track" 2>&1'):
         assert not harness_hooks._starts_delegation("Bash", {"command": cmd}, "sh")
+
+
+@pytest.mark.parametrize("cmd", [
+    'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track"2>&1',
+    'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track"1>brief.txt',
+    'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track"2>err.txt',
+    'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track"1> "brief.txt"',
+    r'cmd /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track"',
+    r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track"',
+    r'cmd /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" & echo ok',
+    r'cmd /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 2>&1',
+    'cmd /c "uv" run engine/scripts/dispatch.py brief --track --task "docs" 2>&1',
+    r'cmd /c "C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --track --task "docs" > brief.txt',
+    r'cmd /c ""echo ok" > "a.txt" & uv run engine/scripts/dispatch.py brief --track" 2>&1',
+    'cmd /c "echo ok ^^& uv run engine/scripts/dispatch.py brief --track"',
+])
+def test_cmd_dispatch_r3_quote_and_caret_edges(cmd):
+    for tool, shell in (("Bash", "sh"), ("PowerShell", "ps")):
+        assert harness_hooks._starts_delegation(tool, {"command": cmd}, shell)
+        assert not harness_hooks._starts_delegation(tool, {"command": cmd.replace("--track", "--json")}, shell)
 
 
 def test_independent_delegation_wiring_preserves_old_gate(tmp_path, monkeypatch):
