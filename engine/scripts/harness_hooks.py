@@ -4275,31 +4275,88 @@ def _starts_delegation(tool: str, inp: dict, shell: str | None) -> bool:
     return _tracked_brief(cmd, tool, shell)
 
 
-_CMD_REDIR_RE = re.compile(r"\s*(?:\d*[<>]|&>)")
-_CMD_OUTER_REDIR_TAIL_RE = re.compile(
-    r'(?:\s*(?:\d*[<>]|&>)\s*(?:"[^"]*"|[^\s&|<>]+)|\s*\d*>&\d+)*\s*'
-)
+def _is_cmd_outer_redir_tail(tail: str, start: int = 0) -> bool:
+    """線性掃描確認 tail[start:] 是否全由 cmd.exe／sh 外層重導向與空白組成，避免正規式指數回溯。"""
+    i, n = start, len(tail)
+    while i < n:
+        while i < n and tail[i].isspace():
+            i += 1
+        if i >= n:
+            return True
+        j = i
+        while j < n and tail[j].isdigit():
+            j += 1
+        if j < n and tail[j] in ("<", ">"):
+            op = tail[j]
+            j += 1
+            if op == ">" and j < n and tail[j] == ">":
+                j += 1
+            if j < n and tail[j] == "&":
+                k = j + 1
+                if k < n and tail[k].isdigit():
+                    while k < n and tail[k].isdigit():
+                        k += 1
+                    if k < n and not tail[k].isspace() and tail[k] not in ("<", ">"):
+                        return False
+                    i = k
+                    continue
+                if k < n and tail[k] == "-":
+                    k += 1
+                    if k < n and not tail[k].isspace() and tail[k] not in ("<", ">"):
+                        return False
+                    i = k
+                    continue
+                if op == "<" or j > i + 1:
+                    return False
+                j += 1  # sh 無數字 fd 簡寫 >&file
+        elif j == i and tail[i:i + 2] == "&>":
+            j = i + 2
+            if j < n and tail[j] == ">":
+                j += 1
+        else:
+            return False
+        while j < n and tail[j].isspace():
+            j += 1
+        if j >= n:
+            return False
+        if tail[j] == '"':
+            close_q = tail.find('"', j + 1)
+            if close_q == -1:
+                return False
+            i = close_q + 1
+        else:
+            k = j
+            while k < n and not tail[k].isspace() and tail[k] not in '&|<>"':
+                k += 1
+            if k == j:
+                return False
+            i = k
+    return True
 
 
 def _unwrap_cmd_inner(inner: str) -> str:
-    """僅解開 cmd /c 外層真正包覆整個命令段的一對引號，避免貪婪配對誤剝參數或重導向引號。"""
+    """僅解開 cmd /c 外層真正包覆整個命令段的一對引號，避免誤剝參數或重導向引號。"""
     if not inner.startswith('"'):
         return inner
-    # cmd /c ""C:\Program Files\uv\uv.exe" run ..." [redirect]：外層引號包覆內層含引號指令。
-    if len(inner) > 2 and inner[1] == '"' and not inner[2].isspace() and inner[2] not in "<>&|":
-        in_q = False
-        chosen = None
-        for i in range(1, len(inner)):
-            if inner[i] != '"':
-                continue
-            if not in_q and _CMD_OUTER_REDIR_TAIL_RE.fullmatch(inner[i + 1:]):
-                chosen = i
-            in_q = not in_q
-        return inner[1:chosen] if chosen is not None else inner
-    # cmd /c "<cmd>" [redirect]：僅當首對引號後緊接重導向時剝除；後接一般參數則保留原引號。
-    end = inner.find('"', 1)
-    if end != -1 and _CMD_REDIR_RE.match(inner[end + 1:]):
-        return inner[1:end]
+    first_end = inner.find('"', 1)
+    if first_end == -1:
+        return inner
+    # 形狀 1（含 E4）：首對引號後緊接純外層重導向（含 >>、2>"NUL"）即剝除，避免重導向檔名干擾。
+    if _is_cmd_outer_redir_tail(inner, first_end + 1):
+        return inner[1:first_end]
+    # 形狀 2（F3／E3）：首對引號後接空白與其他參數（如 "uv" run ... --task "docs" 2>&1），保留原引號。
+    if inner[1] != '"' and first_end + 1 < len(inner) and inner[first_end + 1].isspace():
+        return inner
+    if inner[1] == '"' and (len(inner) <= 2 or inner[2].isspace() or inner[2] in "<>&|"):
+        return inner
+    # 形狀 3（F2／B1／B2／B3）：外層引號包覆內層含引號指令；遇首個合法外層重導向尾綴即停。
+    in_q = False
+    for i in range(1, len(inner)):
+        if inner[i] != '"':
+            continue
+        if not in_q and _is_cmd_outer_redir_tail(inner, i + 1):
+            return inner[1:i]
+        in_q = not in_q
     return inner
 
 

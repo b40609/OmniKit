@@ -795,7 +795,8 @@ def test_dispatch_ampersand_in_literal_is_not_a_command():
     for cmd in ('echo "log & uv run engine/scripts/dispatch.py brief --track"',
                 'cmd /c "echo log ^& uv run engine/scripts/dispatch.py brief --track" 2>&1',
                 'cmd /c "echo uv run engine/scripts/dispatch.py brief --track" > brief.txt',
-                'cmd /c "echo ok" > "log & uv run engine/scripts/dispatch.py brief --track" 2>&1'):
+                'cmd /c "echo ok" > "log & uv run engine/scripts/dispatch.py brief --track" 2>&1',
+                'cmd /c "echo" "ok" > "log & uv run engine/scripts/dispatch.py brief --track" 2>&1'):
         assert not harness_hooks._starts_delegation("Bash", {"command": cmd}, "sh")
 
 
@@ -808,6 +809,13 @@ def test_dispatch_ampersand_in_literal_is_not_a_command():
     r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track"',
     r'cmd /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" & echo ok',
     r'cmd /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 2>&1',
+    r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 2>>NUL',
+    r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 1>>out.log 2>&1',
+    r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 2>"NUL"',
+    r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" >"out.log"',
+    'cmd /s /c "uv run engine/scripts/dispatch.py brief --task "docs" --track" 2>&1',
+    'cmd /s /c "uv run engine/scripts/dispatch.py brief --task "docs" --track" 2>"NUL"',
+    r'cmd /s /c "cd /d C:\repo & "C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --track" 2>&1',
     'cmd /c "uv" run engine/scripts/dispatch.py brief --track --task "docs" 2>&1',
     r'cmd /c "C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --track --task "docs" > brief.txt',
     r'cmd /c ""echo ok" > "a.txt" & uv run engine/scripts/dispatch.py brief --track" 2>&1',
@@ -817,6 +825,16 @@ def test_cmd_dispatch_r3_quote_and_caret_edges(cmd):
     for tool, shell in (("Bash", "sh"), ("PowerShell", "ps")):
         assert harness_hooks._starts_delegation(tool, {"command": cmd}, shell)
         assert not harness_hooks._starts_delegation(tool, {"command": cmd.replace("--track", "--json")}, shell)
+
+
+def test_cmd_dispatch_redir_tail_is_linear_time():
+    import time
+
+    base = r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track"'
+    for suffix in (">a2" * 200 + ">>NUL", ">a2" * 200 + " INVALID"):
+        t0 = time.perf_counter()
+        harness_hooks._starts_delegation("PowerShell", {"command": base + suffix}, "ps")
+        assert (time.perf_counter() - t0) < 0.05
 
 
 def test_independent_delegation_wiring_preserves_old_gate(tmp_path, monkeypatch):
