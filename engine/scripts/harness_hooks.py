@@ -4357,7 +4357,17 @@ def _unwrap_cmd_inner(inner: str) -> str:
         return inner
     fail_at: set[int] = set()
     # 形狀 1（含 E4）：首對引號後緊接純外層重導向（含 >>、2>"NUL"）即剝除，避免重導向檔名干擾。
-    if _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):
+    # cmd /s /c "echo "<foo" & next" 中，第一個內引號開啟參數。
+    # 若把它當結尾，混合路徑掃描會將後續命令吞進檔名。
+    # 只在緊接重導向、下一引號後有命令分隔符時改走形狀 3。
+    second_end = inner.find('"', first_end + 1)
+    nested_chain = (
+        second_end != -1
+        and inner[first_end - 1].isspace()
+        and re.match(r"[0-9]?[<>]", inner[first_end + 1:second_end])
+        and inner[second_end + 1:].lstrip().startswith(("&", "|"))
+    )
+    if not nested_chain and _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):
         return inner[1:first_end]
     # 形狀 2（F3／E3）：首對引號後接空白與其他參數（如 "uv" run ... --task "docs" 2>&1），保留原引號。
     if inner[1] != '"' and first_end + 1 < len(inner) and inner[first_end + 1].isspace():
@@ -4365,8 +4375,9 @@ def _unwrap_cmd_inner(inner: str) -> str:
     if inner[1] == '"' and (len(inner) <= 2 or inner[2].isspace() or inner[2] in "<>&|"):
         return inner
     # 形狀 3（F2／B1／B2／B3）：外層引號包覆內層含引號指令；遇首個合法外層重導向尾綴即停。
-    in_q = False
-    for i in range(1, len(inner)):
+    # 首個候選已判定，從第一個內引號之後繼續。
+    in_q = True
+    for i in range(first_end + 1, len(inner)):
         if inner[i] != '"':
             continue
         if not in_q and _is_cmd_outer_redir_tail(inner, i + 1, fail_at):

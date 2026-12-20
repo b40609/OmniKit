@@ -829,6 +829,18 @@ def test_cmd_dispatch_r3_quote_and_caret_edges(cmd):
         assert not harness_hooks._starts_delegation(tool, {"command": cmd.replace("--track", "--json")}, shell)
 
 
+@pytest.mark.parametrize("literal", ["<foo", "2>NUL", ">>out"])
+@pytest.mark.parametrize("separator", ["&", "&&", "|", "||"])
+def test_cmd_dispatch_after_quoted_redirection_literal(literal, separator):
+    dispatch = "uv run engine/scripts/dispatch.py brief --task docs --track"
+    cmd = f'cmd /d /s /c "echo "{literal}" {separator} {dispatch}" 2>&1'
+    for tool, shell in (("Bash", "sh"), ("PowerShell", "ps")):
+        assert harness_hooks._starts_delegation(tool, {"command": cmd}, shell)
+        for filename in (' >"log', ' >log"', '>log"'):
+            redirect = f'cmd /d /s /c "echo ok"{filename} {separator} {dispatch}" 2>&1'
+            assert not harness_hooks._starts_delegation(tool, {"command": redirect}, shell)
+
+
 def test_cmd_dispatch_redir_tail_is_linear_time():
     import time
 
