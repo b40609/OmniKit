@@ -767,6 +767,8 @@ def load_anchors(
                     row = dict(item)
                     if isinstance(row.get("preview"), str):
                         row["preview"] = redact_sensitive(row["preview"])
+                    if "resume" in row:
+                        row["resume"] = _safe_resume(row["resume"])
                     sanitized_up.append(row)
                 base[k] = sanitized_up
             else:
@@ -1302,6 +1304,8 @@ def _record_user_prompt(
         "has_numbered_items": has_num,
         "has_questions": has_q,
     }
+    # 必須在 preview / verbatim 截短前讀取已清洗的完整原話。
+    entry["resume"] = _resume_excerpts(cleaned)
     prompts: list[dict[str, Any]] = doc["user_prompts"]
     prompts.append(entry)
     if len(prompts) > MAX_USER_PROMPTS:
@@ -1329,7 +1333,7 @@ def _record_user_prompt(
     _scan_prompt_for_registered_projects(cleaned, reg_projects, doc["touched_projects"])
 
 
-def _sanitize_safety_decision_text(raw_seg: str) -> str:
+def _sanitize_safety_decision_text(raw_seg: str, *, limit: int | None = 120) -> str:
     """對單句安全定案執行機密遮罩；若含未成功遮罩、邊界不確定或疑似殘留密文之敏感賦值則整句拒收（P1-A）。"""
     s = str(raw_seg or "")
     for pat, repl in _REDACT_RES:
@@ -1346,7 +1350,46 @@ def _sanitize_safety_decision_text(raw_seg: str) -> str:
         residual = _NEXT_KV_START_RE.sub(" ", residual)
         if _UNMASKED_ASCII_SECRET_RESIDUAL_RE.search(residual):
             return ""
-    return safe_seg[:120].strip()
+    return safe_seg[:limit].strip()
+
+
+_RESUME_MARKERS = {
+    "choice": re.compile(r"改選|改用|改成|改為|改回|取消原案|撤回|最終選擇|定案採用"),
+    "pending": re.compile(r"未完|待辦|待處理|還沒完成|尚未完成|剩下要"),
+}
+
+
+def _safe_resume(value: Any) -> dict[str, str]:
+    if not isinstance(value, dict):
+        return {}
+    result = {}
+    for key, pattern in _RESUME_MARKERS.items():
+        text = value.get(key)
+        if isinstance(text, str):
+            safe = _sanitize_safety_decision_text(" ".join(text.split()))
+            if safe and pattern.search(safe):
+                result[key] = safe
+    return result
+
+
+def _resume_excerpts(cleaned: str) -> dict[str, str]:
+    """只保留各類最後一段原話供回查，不把節錄當成授權或待辦狀態。"""
+    result = {}
+    for part in re.split(r"[\n。；;！]+|(?<=[？?])", cleaned):
+        part = " ".join(part.split())
+        if not part or part.endswith(("?", "？")) or _LEADING_QUESTION_RE.match(part) or _PURE_QUESTION_RE.search(part):
+            continue
+        if not any(pattern.search(part) for pattern in _RESUME_MARKERS.values()):
+            continue
+        safe = _sanitize_safety_decision_text(part, limit=None)
+        for key, pattern in _RESUME_MARKERS.items():
+            last = None
+            for match in pattern.finditer(safe):
+                last = match
+            if last:
+                start = max(0, last.start() - 8)
+                result[key] = ("…" if start else "") + safe[start:start + 48] + ("…" if len(safe) > start + 48 else "")
+    return result
 
 
 def _extract_safety_decisions(cleaned: str) -> list[str]:
@@ -1913,6 +1956,19 @@ def render_six_checks(
 
     core_lines = [header, rule_ccr, rule_scope, rule_wl]
     optional_sections: list[tuple[str, list[str]]] = []
+    # 先留位置給最近的改選與未完事項，避免舊問句耗盡位元組預算。
+    recent = {}
+    for prompt in reversed(doc.get("user_prompts") or []):
+        # 舊錨點只剩預覽，沿用已保存文字，不重置壓縮計數或重播歷史。
+        excerpts = (_safe_resume(prompt["resume"]) if "resume" in prompt
+                    else _resume_excerpts(str(prompt.get("preview") or "")))
+        for key, text in excerpts.items():
+            recent.setdefault(key, f"  - P{prompt.get('turn')}: {text}")
+        if len(recent) == len(_RESUME_MARKERS):
+            break
+    if recent:
+        lines = list(dict.fromkeys(recent[k] for k in _RESUME_MARKERS if k in recent))
+        optional_sections.append(("[近期原話節錄，須回讀核對，非授權]", lines))
     if prompt_lines:
         optional_sections.append((prompt_sec_title, prompt_lines))
     if safety_lines:
