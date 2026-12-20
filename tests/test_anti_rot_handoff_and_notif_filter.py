@@ -757,3 +757,89 @@ def test_replay_origin_variants():
     wrapper = "<t3_code_instructions>" + "x" * 7000 + "</t3_code_instructions>"
     relay = '<user_request>[T3 Code: the agent in T3 thread "example" sent this message, not the user.]\n同意</user_request>'
     assert anti_rot.clean_user_prompt(wrapper + relay + human) == "維持暫停"
+
+
+@pytest.mark.parametrize("wrapper", ["mcp_t3-code_tool_call", "mcp_t3_code_direct_tool_call", "mcp__t3_code__tool_call"])
+def test_wrapped_delegation_scope(wrapper):
+    for method in ("create_threads", "delegate_task", "invoke_subagent"):
+        assert harness_hooks._starts_delegation(wrapper, {"name": method, "arguments": {}}, None)
+    assert not harness_hooks._starts_delegation(wrapper, {"name": "t3_thread_read", "arguments": {}}, None)
+
+
+@pytest.mark.parametrize("tool,shell,cmd", [
+    ("Bash", "sh", "bash -c 'uv run engine/scripts/dispatch.py brief --task docs --track'"),
+    ("PowerShell", "ps", 'pwsh -NoProfile -Command "uv run scripts/run.py brief --task docs --track"'),
+    ("Bash", "sh", 'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track"'),
+    ("Bash", "sh", "python3.12 engine/scripts/dispatch.py brief --task docs --track"),
+])
+def test_nested_dispatch_scope(tool, shell, cmd):
+    assert harness_hooks._starts_delegation(tool, {"command": cmd}, shell)
+    assert not harness_hooks._starts_delegation(tool, {"command": cmd.replace("--track", "--json")}, shell)
+
+
+
+@pytest.mark.parametrize("cmd", [
+    'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track" 2>&1',
+    'cmd /c "uv run engine/scripts/dispatch.py brief --track" > "brief report.txt"',
+    r'cmd /c "cd /d C:\repo & uv run engine/scripts/dispatch.py brief --track"',
+    r'cmd /d /s /c "cd /d C:\repo&uv run engine/scripts/dispatch.py brief --track" 2>&1',
+    'cmd /c "uv run engine/scripts/dispatch.py brief --track>brief.txt"',
+])
+def test_cmd_dispatch_redirect_and_chain(cmd):
+    for tool, shell in (("Bash", "sh"), ("PowerShell", "ps")):
+        assert harness_hooks._starts_delegation(tool, {"command": cmd}, shell)
+        assert not harness_hooks._starts_delegation(tool, {"command": cmd.replace("--track", "--json")}, shell)
+
+
+def test_dispatch_ampersand_in_literal_is_not_a_command():
+    for cmd in ('echo "log & uv run engine/scripts/dispatch.py brief --track"',
+                'cmd /c "echo log ^& uv run engine/scripts/dispatch.py brief --track" 2>&1',
+                'cmd /c "echo uv run engine/scripts/dispatch.py brief --track" > brief.txt'):
+        assert not harness_hooks._starts_delegation("Bash", {"command": cmd}, "sh")
+
+
+def test_independent_delegation_wiring_preserves_old_gate(tmp_path, monkeypatch):
+    import argparse
+    import re
+    import tomllib
+
+    import claude_allow
+    import codex_hooks
+    import doctor
+    import sync
+
+    home, state, _, env = _setup_iso_env(tmp_path, monkeypatch)
+    for key in ("HOME", "USERPROFILE", "OMNIKIT_STATE_DIR", "APPDATA", "LOCALAPPDATA"):
+        monkeypatch.setenv(key, env[key])
+    cfg = home / "config.toml"
+    cfg.write_text('model = "example"\n', encoding="utf-8")
+    ns = argparse.Namespace(config=cfg, record=state / "install-record.json", uninstall=False, include_delegation=True)
+    assert codex_hooks.apply(ns) == 0
+    first = cfg.read_bytes()
+    assert codex_hooks.apply(ns) == 0 and first == cfg.read_bytes()
+    assert doctor._codex_toml_hooks_wired(home, check_trust=False, all_scripts=True, expect_delegation=True)[0]
+    assert not doctor._codex_toml_hooks_wired(home, all_scripts=True)[0]
+    legacy = codex_hooks.remove(first.decode(), claude_allow.DELEGATION)
+    assert legacy
+    cfg.write_text(legacy, encoding="utf-8")
+    assert not doctor._codex_toml_hooks_wired(home, check_trust=False, all_scripts=True, expect_delegation=True)[0]
+    cfg.write_bytes(first)
+    codex = tomllib.loads(first.decode())["hooks"]["PreToolUse"]
+    _, hooks, _ = sync.claude_plugin_payloads(ROOT, {}, exec_form=False)
+    plugin = home / "plugin"
+    plugin.mkdir()
+    sync.write_agy_thin_plugin(plugin, ROOT, {})
+    agy = json.loads((plugin / "hooks.json").read_text(encoding="utf-8"))["omnikit-harness"]["PreToolUse"]
+    for groups, shell in [(codex, "Bash"), (hooks["PreToolUse"], "Bash"), (agy, "run_command")]:
+        def scripts(name, groups=groups):
+            return [h for g in groups if re.search(g["matcher"], name) for h in g["hooks"]]
+
+        assert len(scripts(shell)) == 1 and claude_allow.is_ours(scripts(shell)[0], claude_allow.HARNESS)
+        for name in ("Agent", "Task", "spawn_agent", "invoke_subagent", "delegate_task", "create_threads",
+                     "mcp__t3_code_direct__delegate_task", "mcp_t3-code_tool_call", "mcp__t3_code__tool_call"):
+            assert len(scripts(name)) == 1 and claude_allow.is_ours(scripts(name)[0], claude_allow.DELEGATION)
+        assert not scripts("mcp__t3_code__t3_thread_read")
+        assert not scripts("t3_thread_handoff")
+    ns.uninstall = True
+    assert codex_hooks.apply(ns) == 0
+    assert tomllib.loads(cfg.read_text(encoding="utf-8")) == {"model": "example"}

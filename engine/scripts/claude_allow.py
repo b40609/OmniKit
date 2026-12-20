@@ -25,6 +25,7 @@ import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import delegation_gate
 import edition
 import hook_python
 import profiles
@@ -42,21 +43,23 @@ MEM = "mem_hook.py"
 MEMC = "mem_compact_hook.py"  # 只給 Codex 用：codex_hooks 一支腳本對一個事件，壓縮前另用這支轉進 mem_hook
 ANTIROT = "anti_rot.py"
 HARNESS = "harness_hooks.py"
+DELEGATION = "delegation_gate.py"
 OUTPUT_BUDGET = "output_budget.py"  # 只給 Codex 用：codex_hooks 一支腳本對一個事件，Claude／Antigravity 由 harness_hooks.py Stop 呼叫
 DONE = "done_check.py"
 HOOKS = (("Stop", NUDGE, 10), ("SessionStart", WATCH, 15), ("Stop", CLAIM, 10), ("SessionStart", T3W, 30),
          ("SessionStart", WARROOM, 10), ("SessionStart", MEM, 10), ("Stop", MEM, 10),
          ("PreCompact", ANTIROT, 10), ("SessionStart", ANTIROT, 10),
          ("PreCompact", MEM, 10), ("PostCompact", MEM, 10),  # 壓縮前原文保底；壓縮後把 compact_summary 存成摘要（2.1.76 起）
-         ("PreToolUse", HARNESS, 10), ("PostToolUse", HARNESS, 20), ("Stop", HARNESS, 30),
+         ("PreToolUse", HARNESS, 10), ("PreToolUse", DELEGATION, 10), ("PostToolUse", HARNESS, 20), ("Stop", HARNESS, 30),
          ("Stop", DONE, 15), ("SubagentStop", DONE, 15))
 MATCHERS = {("PreToolUse", HARNESS): "Bash|PowerShell|Read|Grep|Edit|Write|MultiEdit",
+            ("PreToolUse", DELEGATION): delegation_gate.MATCHER,
             ("PostToolUse", HARNESS): "Edit|Write|MultiEdit",
             ("SessionStart", ANTIROT): "compact"}
 HOOK_NAMES = {NUDGE: "開新對話提醒", WATCH: "設定目錄檢查", CLAIM: "說做不到查證", T3W: "T3 MCP 斷線防護",
               WARROOM: "戰情台前 3 名", MEM: "跨對話記憶熱頭與增量索引", MEMC: "跨對話記憶壓縮前保底",
               ANTIROT: "防壓縮失真錨點與復原核對",
-              HARNESS: "確定性護欄", OUTPUT_BUDGET: "輸出預算守衛", DONE: "完工宣稱檢查"}
+              DELEGATION: "新派工護欄", HARNESS: "確定性護欄", OUTPUT_BUDGET: "輸出預算守衛", DONE: "完工宣稱檢查"}
 SCRIPTS = list(dict.fromkeys(script for _, script, _ in HOOKS))
 # 這些事件的 hook 直接用直譯器跑（exec form，見 hook_python.py）；SessionStart 照舊走 uv run：
 # home_watch 要在直譯器被移除時還能跑起來，在背景重跑 sync 修好其他 hook

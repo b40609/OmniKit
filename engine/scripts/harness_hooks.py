@@ -229,7 +229,7 @@ def _split_shell_segments_ops(cmd: str) -> list[tuple[str, str]]:
     return [(s, op) for s, op, _, _ in _split_shell_segments_spans(cmd)]
 
 
-def _split_shell_segments_spans(cmd: str) -> list[tuple[str, str, int, int]]:
+def _split_shell_segments_spans(cmd: str, *, dispatch: bool = False) -> list[tuple[str, str, int, int]]:
     """同 _split_shell_segments_ops，並回傳每段在 cmd 中的 (start, end) 索引，供逐段精準解析巢狀外殼與 PowerShell { ... } script block。"""
     segs: list[tuple[str, str, int, int]] = []
     buf: list[str] = []
@@ -300,6 +300,11 @@ def _split_shell_segments_spans(cmd: str) -> list[tuple[str, str, int, int]]:
         if cmd[i:i + 2] in ("&&", "||", "|&", "$("):
             flush(cmd[i:i + 2])
             i += 2
+            continue
+        # 新派工另辨識單一 & 串接，保留重導向、跳脫和引號內的文字。
+        if dispatch and ch == "&" and (not i or cmd[i - 1] not in "<>^\\`") and cmd[i + 1:i + 2] != ">":
+            flush(ch)
+            i += 1
             continue
         if ch in (";", "|", "\n", "`"):
             flush(ch)
@@ -4247,27 +4252,44 @@ def _gemini_in_view(cmd: str, depth: int) -> bool:
     return False
 
 
+def _dispatch_tool_name(raw: str) -> str:
+    return re.sub(r"^mcp_t3(?:[-_]code(?:_direct)?)?_", "", raw.rsplit("__", 1)[-1])
+
+
 def _starts_delegation(tool: str, inp: dict, shell: str | None) -> bool:
     """只攔新增子任務。交接開主線、讀取既有任務、記帳和收尾仍可執行。"""
-    name = tool.rsplit("__", 1)[-1]
+    name = _dispatch_tool_name(tool)
     if name == "tool_call":
-        name = str(inp.get("name") or "").rsplit("__", 1)[-1]
-    name = re.sub(r"^mcp_t3(?:[-_]code(?:_direct)?)?_", "", name)
-    if name in {"delegate_task", "spawn_agent", "create_threads", "Agent", "Task"}:
+        name = _dispatch_tool_name(str(inp.get("name") or ""))
+    if name in {"delegate_task", "spawn_agent", "invoke_subagent", "create_threads", "Agent", "Task"}:
         return True
     if tool not in ("Bash", "PowerShell", "exec_command"):
         return False
     cmd = str(inp.get("cmd") or "") if tool == "exec_command" else _command_text(inp)
-    if "--track" not in cmd or "brief" not in cmd:
+    return _tracked_brief(cmd, tool, shell)
+
+
+def _tracked_brief(cmd: str, tool: str, shell: str | None, depth: int = 0) -> bool:
+    if depth > 6 or "--track" not in cmd or "brief" not in cmd:
         return False
-    for view, _ in _command_views(cmd, tool, shell):
-        for seg in _split_shell_segments(view):
+    for view in dict.fromkeys(v for v, _ in _command_views(cmd, tool, shell)):
+        for seg, _, start, _ in _split_shell_segments_spans(view, dispatch=True):
+            nested = _extract_nested_shell(view, seg, start)
+            if nested:
+                kind, inner = nested[:2]
+                # cmd /c "..." 2>&1 的重導向屬外層，僅解開命令那一對引號。
+                if kind == "cmd":
+                    outer = re.fullmatch(r'"(.*)"\s*(?:\d*[<>]|&>).*', inner, re.DOTALL)
+                    if outer:
+                        inner = outer[1]
+                if _tracked_brief(inner, *_NESTED_SHELL[kind], depth + 1):
+                    return True
             meta = _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))
             words = [v for v, _, _ in meta]
-            if not words or "--track" not in words:
+            if not words or not any(w == "--track" or re.match(r"--track(?:[<>]|&>)", w) for w in words):
                 continue
             exe = _strip_exe_suffix(_exe_name(words[0].lstrip("&")))[0]
-            if exe not in ("uv", "python", "python3", "py", "dispatch.py", "run.py"):
+            if exe not in ("uv", "py", "dispatch.py", "run.py") and not re.fullmatch(r"python(?:3(?:[.]\d+)?)?", exe):
                 continue
             for idx, word in enumerate(words[:-1]):
                 path = word.replace(chr(92), "/").lower()
@@ -4281,12 +4303,9 @@ def _starts_delegation(tool: str, inp: dict, shell: str | None) -> bool:
 
 def gemini_dispatch_blocked(tool: str, inp: dict, shell: str | None = None) -> bool:
     """只檢查實際派工參數，不從任務說明或其他工具輸入猜測檔位。"""
-    def tool_name(raw):
-        return re.sub(r"^mcp_t3(?:[-_]code(?:_direct)?)?_", "", str(raw).rsplit("__", 1)[-1])
-
-    name = tool_name(tool)
+    name = _dispatch_tool_name(tool)
     if name == "tool_call" and isinstance(inp.get("arguments"), dict):
-        name, inp = tool_name(inp.get("name")), inp["arguments"]
+        name, inp = _dispatch_tool_name(str(inp.get("name") or "")), inp["arguments"]
     if name == "delegate_task":
         return _gemini_target_blocked(inp.get("target"))
     if name in ("t3_thread_launch", "t3_thread_configure"):
@@ -4582,7 +4601,7 @@ def record_hook_error(hook: str, exc: BaseException, env=None) -> None:
         return
 
 
-def main() -> int:
+def main(*, delegation_only: bool = False) -> int:
     try:
         if os.environ.get("OMNIKIT_HARNESS", "").lower() in OFF:
             return 0
@@ -4591,6 +4610,14 @@ def main() -> int:
             proc_cwd = os.getcwd()
             if _git_root_for(Path(proc_cwd)) is not None:
                 data = {**data, "cwd": proc_cwd}
+        if delegation_only:
+            event, agy = normalize(data)
+            if event.get("hook_event_name") != "PreToolUse" or not _starts_delegation(
+                event.get("tool_name") or "", event.get("tool_input") or {}, None
+            ):
+                if agy:
+                    print(json.dumps({"decision": "allow"}))
+                return 0
         out = handle(data)
         if out is not None:
             sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))

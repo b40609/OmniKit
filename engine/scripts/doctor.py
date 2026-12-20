@@ -446,13 +446,17 @@ def check_permissions_and_hooks(env: sync.Env, agents: list[str], claude_dirs: l
             lbl = "Codex" if i == 0 else f"Codex（{d.name}）"
             toml_p = d / "config.toml"
             txt = toml_p.read_text(encoding="utf-8", errors="replace") if toml_p.is_file() else ""
-            wired, detail = _codex_toml_hooks_wired(d, check_trust=False, all_scripts=True)
+            expect_delegation = claude_allow.DELEGATION in (rec_doc.get("codex_hooks") or [])
+            wired, detail = _codex_toml_hooks_wired(
+                d, check_trust=False, all_scripts=True, expect_delegation=expect_delegation,
+            )
             status = FAIL
             if wired:
                 trusted, detail = _codex_toml_hooks_wired(d, all_scripts=True)
                 status = OK if trusted else WARN
                 if trusted:
-                    detail = f"{len(CODEX_SCRIPTS)} 支 hook 皆已登記並已信任"
+                    extra = int(claude_allow.DELEGATION in txt)
+                    detail = f"{len(CODEX_SCRIPTS) + extra} 支 hook 皆已登記並已信任"
             out.append(row("hook", lbl, "config.toml hooks", status, detail))
             try:
                 tdoc = tomllib.loads(txt) if txt.strip() else {}
@@ -1422,7 +1426,9 @@ def _codex_state_for_handler(
     return None
 
 
-def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True, all_scripts: bool = False) -> tuple[bool, str]:
+def _codex_toml_hooks_wired(
+    codex_dir: Path, *, check_trust: bool = True, all_scripts: bool = False, expect_delegation: bool = False,
+) -> tuple[bool, str]:
     """真實讀取 Codex config.toml，核對 [features].hooks、記憶或全套掛載、enabled 與 trusted_hash。"""
     toml_p = codex_dir / "config.toml"
     if not toml_p.is_file():
@@ -1461,7 +1467,8 @@ def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True, all_sc
     if all_scripts:
         required = tuple(
             (event, re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower(), script)
-            for script, event in sync.codex_hooks.EVENTS.items()
+            for script, event in sync.codex_hooks.ALL_EVENTS.items()
+            if script in CODEX_SCRIPTS or expect_delegation or _find_handlers(event, script)
         )
     missing: list[str] = []
     found_map: dict[str, tuple[str, list[tuple[int, int, dict, dict]]]] = {}

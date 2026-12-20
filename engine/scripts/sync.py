@@ -1687,7 +1687,8 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                         diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 設定（{exc}），已略過")
                         continue
         if not check_only:
-            ns = argparse.Namespace(config=cfg_path, record=env.state / "install-record.json", uninstall=False)
+            ns = argparse.Namespace(config=cfg_path, record=env.state / "install-record.json", uninstall=False,
+                                    include_delegation=True)
             cdir.mkdir(parents=True, exist_ok=True)
             try:
                 codex_hooks.apply(ns)
@@ -1711,6 +1712,7 @@ def write_agy_thin_plugin(plugin_dir: Path, target_root: Path, servers: dict[str
     """在 config/plugins/omnikit/ 寫入 3 個薄宣告 JSON（指令加 call 前綴避開 Windows cmd /c 雙引號剝除問題）。"""
     diffs = []
     hcmd = agy_hook_command(target_root / "engine" / "scripts" / "harness_hooks.py")
+    gate_cmd = agy_hook_command(target_root / "engine" / "scripts" / claude_allow.DELEGATION)
     dcmd = agy_hook_command(target_root / "engine" / "scripts" / "done_check.py")
     mcmd = agy_hook_command(target_root / "engine" / "scripts" / "mem_hook.py")
     files = {
@@ -1718,7 +1720,9 @@ def write_agy_thin_plugin(plugin_dir: Path, target_root: Path, servers: dict[str
         "hooks.json": {
             "omnikit-harness": {
                 "PreToolUse": [{"matcher": "run_command|write_file|edit_file|read_file|view_file|grep_search",
-                                "hooks": [{"type": "command", "command": hcmd, "timeout": 10}]}],
+                                "hooks": [{"type": "command", "command": hcmd, "timeout": 10}]},
+                               {"matcher": claude_allow.MATCHERS[("PreToolUse", claude_allow.DELEGATION)],
+                                "hooks": [{"type": "command", "command": gate_cmd, "timeout": 10}]}],
                 "PostToolUse": [{"matcher": "write_file|edit_file",
                                  "hooks": [{"type": "command", "command": hcmd, "timeout": 20}]}],
                 "Stop": [{"type": "command", "command": hcmd, "timeout": 30}],
