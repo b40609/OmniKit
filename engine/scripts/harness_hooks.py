@@ -4247,6 +4247,38 @@ def _gemini_in_view(cmd: str, depth: int) -> bool:
     return False
 
 
+def _starts_delegation(tool: str, inp: dict, shell: str | None) -> bool:
+    """只攔新增子任務。交接開主線、讀取既有任務、記帳和收尾仍可執行。"""
+    name = tool.rsplit("__", 1)[-1]
+    if name == "tool_call":
+        name = str(inp.get("name") or "").rsplit("__", 1)[-1]
+    name = re.sub(r"^mcp_t3(?:[-_]code(?:_direct)?)?_", "", name)
+    if name in {"delegate_task", "spawn_agent", "create_threads", "Agent", "Task"}:
+        return True
+    if tool not in ("Bash", "PowerShell", "exec_command"):
+        return False
+    cmd = str(inp.get("cmd") or "") if tool == "exec_command" else _command_text(inp)
+    if "--track" not in cmd or "brief" not in cmd:
+        return False
+    for view, _ in _command_views(cmd, tool, shell):
+        for seg in _split_shell_segments(view):
+            meta = _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))
+            words = [v for v, _, _ in meta]
+            if not words or "--track" not in words:
+                continue
+            exe = _strip_exe_suffix(_exe_name(words[0].lstrip("&")))[0]
+            if exe not in ("uv", "python", "python3", "py", "dispatch.py", "run.py"):
+                continue
+            for idx, word in enumerate(words[:-1]):
+                path = word.replace(chr(92), "/").lower()
+                if words[idx + 1] == "brief" and (
+                    path.rsplit("/", 1)[-1] == "dispatch.py" or path.endswith("omnikit-dispatch/scripts/run.py")
+                    or path in ("run.py", "scripts/run.py", "./scripts/run.py")
+                ):
+                    return True
+    return False
+
+
 def gemini_dispatch_blocked(tool: str, inp: dict, shell: str | None = None) -> bool:
     """只檢查實際派工參數，不從任務說明或其他工具輸入猜測檔位。"""
     def tool_name(raw):
@@ -4334,6 +4366,16 @@ def handle(data: dict, runner=None, env=None):
                 record_tripwire("lint-relax", sid, agy, env)
                 return deny(f"這次修改在 {name} 一次新增 {n} 個 ignore／disable／skip 類項目，看起來是在關掉門禁規則。"
                             "請改程式碼讓檢查通過；使用者明確要放寬時，請他設 OMNIKIT_LINT_RELAX=allow。", agy)
+        if sid and _starts_delegation(tool, inp, shell):
+            try:
+                import anti_rot
+                allowed, _ = anti_rot.passes_blind_gate_for_compact(raw_data, env=env)
+                doc = anti_rot.sync_anchors_from_payload(raw_data, env=env) if allowed else None
+                if doc and anti_rot.evaluate_waterline(doc["metrics"]) == "red":
+                    record_tripwire("handoff-red-dispatch", sid, agy, env)
+                    return deny(anti_rot.waterline_notice(doc["metrics"], agent=platform), agy)
+            except Exception as exc:  # noqa: BLE001
+                record_hook_error("harness_hooks:handoff_red", exc, env)
         # 跟第二級用同一套判定（hook_platform）：Codex 的 PreToolUse 只認 deny 或空輸出，不能注入 additionalContext
         is_codex_payload = platform == "codex"
         has_handoff_meta = bool(
