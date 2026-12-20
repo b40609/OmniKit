@@ -35,10 +35,12 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+import delegation_gate
 import hook_python
 from claude_allow import (
     ANTIROT,
     CLAIM,
+    DELEGATION,
     DONE,
     HARNESS,
     HOOK_NAMES,
@@ -61,8 +63,11 @@ EVENTS = {NUDGE: "Stop", CLAIM: "Stop", T3W: "SessionStart", DONE: "Stop", ANTIR
           HARNESS: "PreToolUse", OUTPUT_BUDGET: "Stop"}
 TIMEOUTS = {NUDGE: 10, CLAIM: 10, T3W: 30, DONE: 15, ANTIROT: 10, MEM: 10, MEMC: 10, HARNESS: 10, OUTPUT_BUDGET: 10}
 # Codex 的 matcher 是對 tool_name 的 regex：Bash 涵蓋 shell 與 unified exec（exec_command），apply_patch 是改檔／刪檔
-MATCHERS = {HARNESS: "^(?:Bash|apply_patch)$"}
-MARKS = {script: f"# OmniKit：{HOOK_NAMES[script]}（install.ps1 加入、uninstall.ps1 移除）" for script in SCRIPTS}
+# 額外的派工群組獨立安裝和移除，不改舊有九支的 matcher 與信任索引。
+ALL_EVENTS = {**EVENTS, DELEGATION: "PreToolUse"}
+ALL_TIMEOUTS = {**TIMEOUTS, DELEGATION: 10}
+MATCHERS = {HARNESS: "^(?:Bash|apply_patch)$", DELEGATION: delegation_gate.MATCHER}
+MARKS = {script: f"# OmniKit：{HOOK_NAMES[script]}（install.ps1 加入、uninstall.ps1 移除）" for script in (*SCRIPTS, DELEGATION)}
 MARK = MARKS[NUDGE]
 
 
@@ -139,7 +144,7 @@ def stop_groups(doc: dict) -> list:
 def without(doc: dict, script: str = NUDGE) -> dict:
     """預期的移除結果：拿掉這支 hook，變空的 group、事件、hooks 一併拿掉。"""
     doc = copy.deepcopy(doc)
-    event = EVENTS[script]
+    event = ALL_EVENTS[script]
     groups = [{**g, "hooks": [h for h in g.get("hooks", []) if not is_ours(h, script)]}
               for g in event_groups(doc, event)]
     groups = [g for g in groups if g["hooks"]]
@@ -161,7 +166,7 @@ def checked(new: str, expected: dict) -> str:
 def add(text: str, command: str, script: str = NUDGE) -> str | None:
     """回傳改好的內容；已是最新就回傳 None。uv 不見了或 repo 換位置時，只換掉 command 那一行。"""
     doc = tomllib.loads(text)
-    event, timeout = EVENTS[script], TIMEOUTS[script]
+    event, timeout = ALL_EVENTS[script], ALL_TIMEOUTS[script]
     ours = [h for g in event_groups(doc, event) for h in g.get("hooks", []) if is_ours(h, script)]
     if ours and all(h.get("command") == command or still_valid(h.get("command", ""), command) for h in ours):
         return None
@@ -186,8 +191,8 @@ def add(text: str, command: str, script: str = NUDGE) -> str | None:
 def remove(text: str, script: str = NUDGE) -> str | None:
     """拿掉這支 hook 所在的 [[hooks.<事件>.hooks]] 表；group 因此變空就連 [[hooks.<事件>]] 標頭一起拿掉。"""
     doc = tomllib.loads(text)
-    group = group_line(EVENTS[script])
-    if not any(is_ours(h, script) for g in event_groups(doc, EVENTS[script]) for h in g.get("hooks", [])):
+    group = group_line(ALL_EVENTS[script])
+    if not any(is_ours(h, script) for g in event_groups(doc, ALL_EVENTS[script]) for h in g.get("hooks", [])):
         return None
     expected = without(doc, script)
     lines = text.split("\n")
@@ -338,6 +343,7 @@ def main() -> int:
     parser.add_argument("--config", type=Path, default=home / "config.toml")
     parser.add_argument("--record", type=Path, default=RECORD)
     parser.add_argument("--uninstall", action="store_true")
+    parser.add_argument("--include-delegation", action="store_true", help="一併安裝獨立的新派工護欄")
     args = parser.parse_args()
 
     try:
@@ -357,7 +363,7 @@ def apply(args: argparse.Namespace) -> int:
     if args.uninstall:
         recorded = record.get("codex_hooks") or []
         # 舊版的紀錄只有提醒 hook；認不得的內容也當成提醒 hook
-        wanted = [s for s in SCRIPTS if s in recorded] or ([NUDGE] if recorded else [])
+        wanted = [s for s in (*SCRIPTS, DELEGATION) if s in recorded] or ([NUDGE] if recorded else [])
         removed = []
         for script in wanted:
             new = remove(text, script)
@@ -378,7 +384,8 @@ def apply(args: argparse.Namespace) -> int:
         print("沒有 Codex 的設定資料夾，略過 Codex 的 hook。")
         return 0
     added = []
-    for script in SCRIPTS:
+    scripts = (*SCRIPTS, DELEGATION) if getattr(args, "include_delegation", False) else SCRIPTS
+    for script in scripts:
         new = add(text, codex_command(script), script)
         if new is not None:
             text = new

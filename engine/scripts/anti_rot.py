@@ -31,6 +31,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -509,6 +510,15 @@ def _strip_host_injected_blocks(text: str) -> str:
     return s
 
 
+def _nonhuman_source(record: dict[str, Any]) -> bool:
+    """僅採宿主的結構化來源，不從使用者自由文字推定身分。"""
+    return (
+        record.get("createdBy") in ("agent", "system")
+        or bool(record.get("senderThreadId"))
+        or str(record.get("messageId") or "").startswith("scheduled-task-message:")
+    )
+
+
 def _clean_single_prompt_chunk(chunk: str) -> str:
     """清洗單一獨立訊息區塊（剝除宿主系統標籤、派工通知、.env 賦值行並套用機密遮罩）。"""
     s = _strip_host_injected_blocks(chunk)
@@ -517,7 +527,8 @@ def _clean_single_prompt_chunk(chunk: str) -> str:
     s = _SYS_MSG_TAG_RE.sub("", s)
     s = _USER_REQ_OUTER_OPEN_RE.sub("", s)
     s = _USER_REQ_OUTER_CLOSE_RE.sub("", s)
-    s = _T3_RELAY_LINE_RE.sub("", s)
+    if _T3_RELAY_LINE_RE.match(s):
+        return ""  # 整個轉送區塊都來自代理，正文也不能充當授權
     s = _T3_FEEDBACK_TAIL_RE.sub("", s)
     s = _strip_delegated_task_notifications(s)
     if _STANDALONE_AGENTS_MD_HEAD_RE.match(s):
@@ -561,6 +572,8 @@ def _clean_user_content_blocks(content_blocks: Any, allowed_types: tuple[str, ..
     parts: list[str] = []
     for b in content_blocks:
         if not isinstance(b, dict) or b.get("type") not in allowed_types:
+            continue
+        if _nonhuman_source(b):
             continue
         raw_b = str(b.get("text") or "")
         if not raw_b.strip():
@@ -823,7 +836,7 @@ def waterline_notice(metrics: dict[str, Any], *, agent: str = "claude") -> str:
     if lvl == "red":
         return (
             f"【紅燈高失真區：{turns} 步 / {kb} KB / 已壓縮 {comp} 次】"
-            f"嚴禁於本對話再開新大工作包；完成眼前收尾後請立即更新 NOW.md 並主動產出交接檔（{cmd}）切換新對話。"
+            f"只做眼前收尾，禁止再開工作包或派工。請立即更新 NOW.md、產出交接檔並附新對話接手句（{cmd}）切換新對話。"
         )
     if lvl == "yellow":
         return (
@@ -1483,6 +1496,16 @@ def _process_entry(
     if added_steps > 0:
         doc["metrics"]["turns"] = int(doc["metrics"].get("turns") or 0) + added_steps
 
+    # 保留工具、壓縮和換手事件，只隔離非本人訊息的需求與決策。
+    if etype in ("user", "USER_INPUT", "user_message") or (
+        etype in ("response_item", "event_msg") and (ep.get("role") == "user" or ep.get("type") == "user_message")
+    ):
+        message = entry.get("message")
+        if _nonhuman_source(entry) or _nonhuman_source(ep) or (
+            isinstance(message, dict) and _nonhuman_source(message)
+        ):
+            return
+
     # 3. Claude Code User / Assistant
     if etype == "user" and not entry.get("isMeta") and not entry.get("isSidechain") and not entry.get("isCompactSummary"):
         msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
@@ -1734,7 +1757,7 @@ def sync_anchors_from_payload(
                             dirty = True
 
         # Antigravity lastUserInput 保底（若無 transcript 或尚未落盤首輪輸入）
-        if not doc["user_prompts"] and meta["last_user_input"]:
+        if not doc["user_prompts"] and meta["last_user_input"] and not _nonhuman_source(payload):
             _record_user_prompt(doc, meta["last_user_input"], "", reg_projects, cwd_proj=cwd_proj)
             dirty = True
 
@@ -2379,6 +2402,7 @@ def check_waterline_transition(
     payload: dict[str, Any],
     *,
     agent: str = "claude",
+    deliver: Callable[[str], None] | None = None,
     env: dict[str, str] | None = None,
     state_dir: Path | None = None,
     home: Path | None = None,
@@ -2398,9 +2422,14 @@ def check_waterline_transition(
         cur_wl = evaluate_waterline(doc["metrics"])
         prev_wl = str(doc["hook_state"].get("notified_waterline") or "green")
         if WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0):
+            notice = waterline_notice(doc["metrics"], agent=agent)
+            if deliver is None:
+                return notice  # 純查詢不能代表已通知
+            # 持鎖輸出，避免平行 Stop 重送。輸出失敗則保留下一輪重試。
+            deliver(notice)
             doc["hook_state"]["notified_waterline"] = cur_wl
             save_anchors(doc, env=env, state_dir=sdir, home=home)
-            return waterline_notice(doc["metrics"], agent=agent)
+            return notice
         return ""
 
 

@@ -20,7 +20,7 @@ t3-code 或 claude-desktop）中累積 >= 2 則使用者訊息之互動主線會
 2026-11-17 起不再附 notify.py 的工具通知（有更好的選擇、試用到期）：建議與週報已停用，notify.py 留著但沒有人叫。
 
 從 stdin 讀 hook 輸入，再讀 transcript_path 的 JSONL（Claude Code 的對話紀錄或 Codex 的 rollout，
-自動分辨）；有話要說就印 {"systemMessage": ...}。任何錯誤都安靜結束（exit 0），提醒壞掉不能干擾對話。
+自動分辨）；一般提醒使用 systemMessage，水位升級時以 Stop 的 block/reason 要求模型收尾。任何錯誤都安靜結束（exit 0），提醒壞掉不能干擾對話。
 
 註冊：install.ps1 經 claude_allow.py 寫進 ~/.claude/settings.json 的 hooks.Stop，
 經 codex_hooks.py 寫進 ~/.codex/config.toml 的 [[hooks.Stop]]。
@@ -364,17 +364,6 @@ def main() -> int:
         msgs += discovery_alerts(entries)
         msgs += notice(entries)
         try:
-            import anti_rot
-            wl_msg = anti_rot.check_waterline_transition(
-                {**data, "session_id": sid},
-                agent="codex" if is_codex(entries) else "claude",
-                state_dir=sdir,
-            )
-            if wl_msg and not any("壓縮" in m for m in msgs):
-                msgs.append(wl_msg)
-        except Exception:  # noqa: BLE001, S110  水位提醒失敗不得阻斷 Stop hook
-            pass
-        try:
             import transcript_parser
             reply = transcript_parser.last_message(data)
             if reply and ("考慮" in reply or "considered" in reply.lower()):
@@ -386,6 +375,35 @@ def main() -> int:
             pass
     except Exception:  # noqa: BLE001
         return 0
+    output_started = False
+
+    def deliver(reason: str) -> None:
+        nonlocal output_started
+        # Stop 的 reason 會傳回模型；systemMessage 同時保留給使用者。
+        output = {"decision": "block", "reason": reason,
+                  "systemMessage": "OmniKit：" + " ".join([*msgs, reason])}
+        output_started = True
+        print(json.dumps(output), flush=True)
+
+    try:
+        import anti_rot
+        codex = is_codex(entries)
+        if codex:
+            origin = (entries[0].get("payload") or {}) if entries else {}
+            source = origin.get("source")
+            child = "exec" in str(origin.get("originator", "")).lower() or (
+                isinstance(source, dict) and "subagent" in source
+            )
+        else:
+            child = is_claude_subagent(entries, [i for i, e in enumerate(entries) if is_prompt(e)])
+        if not child and anti_rot.check_waterline_transition(
+            {**data, "session_id": sid}, agent="codex" if codex else "claude",
+            state_dir=sdir, deliver=deliver,
+        ):
+            return 0
+    except Exception:  # noqa: BLE001  在輸出前失敗時仍保留一般提示
+        if output_started:
+            return 0
     if msgs:
         print(json.dumps({"systemMessage": "OmniKit：" + " ".join(msgs)}))
     return 0

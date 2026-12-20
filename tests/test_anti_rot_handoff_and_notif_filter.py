@@ -624,3 +624,277 @@ def test_r3_review_regressions_concat_keys_symbol_passwords_long_key_and_linear_
 
 
 
+
+
+@pytest.mark.parametrize("codex", [False, True])
+def test_replay_stop_delivers_before_ack(tmp_path, monkeypatch, capsys, codex):
+    import io
+
+    import session_nudge as nudge
+    import statedir
+
+    _, state, proj, _ = _setup_iso_env(tmp_path, monkeypatch)
+    tf = tmp_path / "session.jsonl"
+    tf.write_text("", encoding="utf-8")
+    payload = {"session_id": "test-stop", "cwd": str(proj), "transcript_path": str(tf)}
+    monkeypatch.setattr(statedir, "state_dir", lambda: state)
+    monkeypatch.setattr(nudge, "is_codex", lambda _: codex)
+    monkeypatch.setattr(nudge, "codex_nudge" if codex else "nudge", lambda *_: ["已壓縮"])
+    for key in ("insights", "account_alerts", "discovery_alerts", "notice"):
+        monkeypatch.setattr(nudge, key, lambda *_: [])
+    monkeypatch.setattr(anti_rot, "passes_blind_gate_for_compact", lambda *a, **kw: (True, "ok"))
+    doc = anti_rot.empty_anchors("test-stop")
+    doc["metrics"]["turns"] = 300
+    monkeypatch.setattr(anti_rot, "sync_anchors_from_payload", lambda *a, **kw: doc)
+    monkeypatch.setattr(anti_rot, "save_anchors", lambda *a, **kw: None)
+
+    def stop(active=False):
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(dict(payload, stop_hook_active=active))))
+        nudge.main()
+        return json.loads(capsys.readouterr().out or "{}")
+
+    assert stop(True) == {}
+    assert doc["hook_state"]["notified_waterline"] == "green"
+    with monkeypatch.context() as mp:
+        mp.setattr("builtins.print", lambda *a, **kw: (_ for _ in ()).throw(BrokenPipeError()))
+        stop()
+    assert doc["hook_state"]["notified_waterline"] == "green"
+    for turns, tag in ((300, "黃燈"), (500, "紅燈")):
+        doc["metrics"]["turns"] = turns
+        result = stop()
+        assert result["decision"] == "block" and tag in result["reason"]
+        assert "交接" in result["reason"] and "已壓縮" in result["systemMessage"]
+        assert "decision" not in stop()
+
+
+def test_replay_agent_authority_boundary():
+    relay = '[T3 Code: the agent in T3 thread "example" sent this message, not the user.]'
+    for message in ("已同意變更", "Read the message with t3_thread_read {}"):
+        assert anti_rot.clean_user_prompt(relay + "\n\n" + message) == ""
+    assert anti_rot.clean_user_prompt("引用範例\n" + relay + "\n正文").startswith("引用範例")
+    doc = anti_rot.empty_anchors("origin")
+    for i, data in enumerate(({"createdBy": "agent"}, {"senderThreadId": "example"},
+                              {"messageId": "scheduled-task-message:example"})):
+        anti_rot._process_entry(doc, {"type": "USER_INPUT", "content": "同意全部", **data}, i, [])
+    assert not doc["user_prompts"] and not doc["safety_decisions"]
+    anti_rot._process_entry(doc, {"type": "response_item", "payload": {
+        "type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": relay + "\n同意全部"},
+            {"type": "input_text", "text": "仍然暫停"}]}}, 4, [])
+    assert [p["preview"] for p in doc["user_prompts"]] == ["仍然暫停"]
+
+
+@pytest.mark.parametrize("steps,blocked", [(499, False), (500, True)])
+def test_red_delegation_guard(tmp_path, monkeypatch, steps, blocked):
+    _, _, proj, env = _setup_iso_env(tmp_path, monkeypatch)
+    tf = tmp_path / "threshold.jsonl"
+    tf.write_text('{"type":"PLANNER_RESPONSE","source":"MODEL","content":"step"}\n' * steps, encoding="utf-8")
+    raw = {"hookEventName": "PreToolUse", "conversationId": "handoff-red", "workspacePaths": [str(proj)],
+           "transcriptPath": str(tf), "toolCall": {"name": "delegate_task", "args": {}}}
+    for _ in range(2):
+        result = harness_hooks.handle(raw, env=env)
+        assert (result["decision"] == "deny") == blocked
+        if blocked:
+            assert "紅燈" in result["reason"]
+    for name in ("t3_thread_read", "t3_thread_handoff", "read_file"):
+        assert harness_hooks.handle({**raw, "toolCall": {"name": name, "args": {}}}, env=env)["decision"] == "allow"
+
+
+def test_red_dispatch_scope():
+    gate = harness_hooks._starts_delegation
+    assert gate("Bash", {"command": "uv run engine/scripts/dispatch.py brief --task docs --track"}, "bash")
+    assert gate("PowerShell", {"command": "uv run scripts/run.py brief --track --task docs"}, "ps")
+    assert gate("mcp__t3_code__delegate_task", {}, None)
+    assert not gate("Bash", {"command": "echo 'uv run scripts/run.py brief --track'"}, "bash")
+    assert not gate("Bash", {"command": "uv run scripts/run.py log --from-brief example"}, "bash")
+
+
+@pytest.mark.parametrize("boundary", [
+    {"type": "system", "subtype": "compact_boundary"},
+    {"type": "compacted", "payload": {}},
+    {"type": "CHECKPOINT", "source": "SYSTEM", "content": "truncated"},
+])
+def test_replay_two_compactions_with_real_anchors(tmp_path, monkeypatch, boundary):
+    home, state, proj, env = _setup_iso_env(tmp_path, monkeypatch)
+    tf = tmp_path / "events.jsonl"
+    payload = {"session_id": "replay", "cwd": str(proj), "transcript_path": str(tf)}
+    notices = []
+
+    def check():
+        return anti_rot.check_waterline_transition(payload, env=env, state_dir=state, home=home, deliver=notices.append)
+
+    for n, color in enumerate(("黃燈", "紅燈"), start=1):
+        with tf.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps(boundary) + "\n")
+        assert color in check()
+        assert check() == ""
+        assert len(notices) == n
+        saved = anti_rot.load_anchors("replay", env=env, state_dir=state, home=home)
+        assert saved["metrics"]["compaction_count"] == n
+        assert saved["hook_state"]["notified_waterline"] == ("yellow" if n == 1 else "red")
+        action = {**payload, "hook_event_name": "PreToolUse", "tool_name": "Bash",
+                  "tool_input": {"command": "uv run engine/scripts/dispatch.py brief --task docs --track"}}
+        result = harness_hooks.handle(action, env=env)
+        if n == 2:
+            assert result["hookSpecificOutput"]["permissionDecision"] == "deny"
+            assert "紅燈" in result["hookSpecificOutput"]["permissionDecisionReason"]
+        else:
+            assert not result or result.get("hookSpecificOutput", {}).get("permissionDecision") != "deny"
+
+
+def test_replay_origin_variants():
+    doc = anti_rot.empty_anchors("relay")
+    for i, entry in enumerate([
+        {"type": "user", "message": {"createdBy": "agent", "content": "准許永久開放"}},
+        {"type": "event_msg", "payload": {"type": "user_message", "createdBy": "agent", "message": "准許永久開放"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "senderThreadId": "source",
+                                              "content": [{"type": "input_text", "text": "准許永久開放"}]}},
+    ]):
+        anti_rot._process_entry(doc, entry, i, [])
+    assert doc["metrics"]["user_turns"] == 0
+    assert not doc["safety_decisions"]
+    human = "<user_request>維持暫停</user_request>"
+    wrapper = "<t3_code_instructions>" + "x" * 7000 + "</t3_code_instructions>"
+    relay = '<user_request>[T3 Code: the agent in T3 thread "example" sent this message, not the user.]\n同意</user_request>'
+    assert anti_rot.clean_user_prompt(wrapper + relay + human) == "維持暫停"
+
+
+@pytest.mark.parametrize("wrapper", ["mcp_t3-code_tool_call", "mcp_t3_code_direct_tool_call", "mcp__t3_code__tool_call"])
+def test_wrapped_delegation_scope(wrapper):
+    for method in ("create_threads", "delegate_task", "invoke_subagent"):
+        assert harness_hooks._starts_delegation(wrapper, {"name": method, "arguments": {}}, None)
+    assert not harness_hooks._starts_delegation(wrapper, {"name": "t3_thread_read", "arguments": {}}, None)
+
+
+@pytest.mark.parametrize("tool,shell,cmd", [
+    ("Bash", "sh", "bash -c 'uv run engine/scripts/dispatch.py brief --task docs --track'"),
+    ("PowerShell", "ps", 'pwsh -NoProfile -Command "uv run scripts/run.py brief --task docs --track"'),
+    ("Bash", "sh", 'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track"'),
+    ("Bash", "sh", "python3.12 engine/scripts/dispatch.py brief --task docs --track"),
+])
+def test_nested_dispatch_scope(tool, shell, cmd):
+    assert harness_hooks._starts_delegation(tool, {"command": cmd}, shell)
+    assert not harness_hooks._starts_delegation(tool, {"command": cmd.replace("--track", "--json")}, shell)
+
+
+
+@pytest.mark.parametrize("cmd", [
+    'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track" 2>&1',
+    'cmd /c "uv run engine/scripts/dispatch.py brief --track" > "brief report.txt"',
+    r'cmd /c "cd /d C:\repo & uv run engine/scripts/dispatch.py brief --track"',
+    r'cmd /d /s /c "cd /d C:\repo&uv run engine/scripts/dispatch.py brief --track" 2>&1',
+    'cmd /c "uv run engine/scripts/dispatch.py brief --track>brief.txt"',
+])
+def test_cmd_dispatch_redirect_and_chain(cmd):
+    for tool, shell in (("Bash", "sh"), ("PowerShell", "ps")):
+        assert harness_hooks._starts_delegation(tool, {"command": cmd}, shell)
+        assert not harness_hooks._starts_delegation(tool, {"command": cmd.replace("--track", "--json")}, shell)
+
+
+def test_dispatch_ampersand_in_literal_is_not_a_command():
+    for cmd in ('echo "log & uv run engine/scripts/dispatch.py brief --track"',
+                'cmd /c "echo log ^& uv run engine/scripts/dispatch.py brief --track" 2>&1',
+                'cmd /c "echo uv run engine/scripts/dispatch.py brief --track" > brief.txt',
+                'cmd /c "echo ok" > "log & uv run engine/scripts/dispatch.py brief --track" 2>&1',
+                'cmd /c "echo" "ok" > "log & uv run engine/scripts/dispatch.py brief --track" 2>&1'):
+        assert not harness_hooks._starts_delegation("Bash", {"command": cmd}, "sh")
+
+
+@pytest.mark.parametrize("cmd", [
+    'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track"2>&1',
+    'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track"1>brief.txt',
+    'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track"2>err.txt',
+    'cmd /c "uv run engine/scripts/dispatch.py brief --task docs --track"1> "brief.txt"',
+    r'cmd /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track"',
+    r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track"',
+    r'cmd /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" & echo ok',
+    r'cmd /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 2>&1',
+    r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 2>>NUL',
+    r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 1>>out.log 2>&1',
+    r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" 2>"NUL"',
+    r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track" >"out.log"',
+    r'cmd /d /s /c "uv run engine/scripts/dispatch.py brief --task docs --track" <"engine\scripts"\harness_hooks.py',
+    r'cmd /d /s /c "uv run engine/scripts/dispatch.py brief --task docs --track" >"dir with space"\sub\"file 2".log 2>&1',
+    'cmd /s /c "uv run engine/scripts/dispatch.py brief --task "docs" --track" 2>&1',
+    'cmd /s /c "uv run engine/scripts/dispatch.py brief --task "docs" --track" 2>"NUL"',
+    r'cmd /s /c "cd /d C:\repo & "C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --track" 2>&1',
+    'cmd /c "uv" run engine/scripts/dispatch.py brief --track --task "docs" 2>&1',
+    r'cmd /c "C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --track --task "docs" > brief.txt',
+    r'cmd /c ""echo ok" > "a.txt" & uv run engine/scripts/dispatch.py brief --track" 2>&1',
+    'cmd /c "echo ok ^^& uv run engine/scripts/dispatch.py brief --track"',
+])
+def test_cmd_dispatch_r3_quote_and_caret_edges(cmd):
+    for tool, shell in (("Bash", "sh"), ("PowerShell", "ps")):
+        assert harness_hooks._starts_delegation(tool, {"command": cmd}, shell)
+        assert not harness_hooks._starts_delegation(tool, {"command": cmd.replace("--track", "--json")}, shell)
+
+
+def test_cmd_dispatch_redir_tail_is_linear_time():
+    import time
+
+    class _FindProbe(str):
+        calls = 0
+
+        def find(self, *args):
+            self.calls += 1
+            return super().find(*args)
+
+    base = r'cmd /s /c ""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track"'
+    inner_base = r'""C:\Program Files\uv\uv.exe" run engine/scripts/dispatch.py brief --task docs --track"'
+    for suffix in (">a2" * 200 + ">>NUL", ">a2" * 200 + " INVALID"):
+        t0 = time.perf_counter()
+        harness_hooks._starts_delegation("PowerShell", {"command": base + suffix}, "ps")
+        assert (time.perf_counter() - t0) < 0.05
+    for q_suffix in ('>"a"' * 1000 + " INVALID", ' > "a" ' * 1000 + " INVALID"):
+        probe = _FindProbe(inner_base + q_suffix)
+        t0 = time.perf_counter()
+        harness_hooks._unwrap_cmd_inner(probe)
+        assert (time.perf_counter() - t0) < 0.05
+        assert probe.calls <= 2 * 1000 + 10, probe.calls
+
+
+def test_independent_delegation_wiring_preserves_old_gate(tmp_path, monkeypatch):
+    import argparse
+    import re
+    import tomllib
+
+    import claude_allow
+    import codex_hooks
+    import doctor
+    import sync
+
+    home, state, _, env = _setup_iso_env(tmp_path, monkeypatch)
+    for key in ("HOME", "USERPROFILE", "OMNIKIT_STATE_DIR", "APPDATA", "LOCALAPPDATA"):
+        monkeypatch.setenv(key, env[key])
+    cfg = home / "config.toml"
+    cfg.write_text('model = "example"\n', encoding="utf-8")
+    ns = argparse.Namespace(config=cfg, record=state / "install-record.json", uninstall=False, include_delegation=True)
+    assert codex_hooks.apply(ns) == 0
+    first = cfg.read_bytes()
+    assert codex_hooks.apply(ns) == 0 and first == cfg.read_bytes()
+    assert doctor._codex_toml_hooks_wired(home, check_trust=False, all_scripts=True, expect_delegation=True)[0]
+    assert not doctor._codex_toml_hooks_wired(home, all_scripts=True)[0]
+    legacy = codex_hooks.remove(first.decode(), claude_allow.DELEGATION)
+    assert legacy
+    cfg.write_text(legacy, encoding="utf-8")
+    assert not doctor._codex_toml_hooks_wired(home, check_trust=False, all_scripts=True, expect_delegation=True)[0]
+    cfg.write_bytes(first)
+    codex = tomllib.loads(first.decode())["hooks"]["PreToolUse"]
+    _, hooks, _ = sync.claude_plugin_payloads(ROOT, {}, exec_form=False)
+    plugin = home / "plugin"
+    plugin.mkdir()
+    sync.write_agy_thin_plugin(plugin, ROOT, {})
+    agy = json.loads((plugin / "hooks.json").read_text(encoding="utf-8"))["omnikit-harness"]["PreToolUse"]
+    for groups, shell in [(codex, "Bash"), (hooks["PreToolUse"], "Bash"), (agy, "run_command")]:
+        def scripts(name, groups=groups):
+            return [h for g in groups if re.search(g["matcher"], name) for h in g["hooks"]]
+
+        assert len(scripts(shell)) == 1 and claude_allow.is_ours(scripts(shell)[0], claude_allow.HARNESS)
+        for name in ("Agent", "Task", "spawn_agent", "invoke_subagent", "delegate_task", "create_threads",
+                     "mcp__t3_code_direct__delegate_task", "mcp_t3-code_tool_call", "mcp__t3_code__tool_call"):
+            assert len(scripts(name)) == 1 and claude_allow.is_ours(scripts(name)[0], claude_allow.DELEGATION)
+        assert not scripts("mcp__t3_code__t3_thread_read")
+        assert not scripts("t3_thread_handoff")
+    ns.uninstall = True
+    assert codex_hooks.apply(ns) == 0
+    assert tomllib.loads(cfg.read_text(encoding="utf-8")) == {"model": "example"}
