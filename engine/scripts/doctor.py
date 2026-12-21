@@ -55,12 +55,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import claude_allow
-import codex_app_paths
 import edition
+import extension_probes
 import homes
 import profiles
 import sync
-import t3_privacy
 
 OK, WARN, FAIL, UNKNOWN = "ok", "warn", "fail", "unknown"
 MARK = {OK: "✓", WARN: "！", FAIL: "✗", UNKNOWN: "？"}
@@ -523,8 +522,11 @@ def check_t3_health(home: Path, agents: list[str], environ: dict | None = None) 
 def check_codex_app_paths(codex_dirs: list[Path], environ: dict | None = None) -> list[dict]:
     """Codex App 自動更新後，Codex 設定（config.toml、plugin 快取 .mcp.json）還指著已移除的舊版安裝資料夾
     （node_repl／cua_repl MCP 會啟動失敗）。t3_watch 開對話時會自動修；這裡只檢查、不改檔。"""
+    cap_mod = extension_probes.try_import("codex_app_paths")
+    if cap_mod is None:
+        return []
     try:
-        stale, mentioned = codex_app_paths.inspect(codex_app_paths.target_files(codex_dirs))
+        stale, mentioned = cap_mod.inspect(cap_mod.target_files(codex_dirs))
     except OSError as e:
         return [row("MCP", "Codex", "Codex App 安裝路徑", UNKNOWN, f"讀不到 Codex 設定：{e}")]
     if not mentioned:
@@ -956,9 +958,12 @@ def check_t3_settlement_guard(home: Path, now: datetime | None = None, environ: 
 
 def check_t3_privacy(home: Path) -> list[dict]:
     """T3 隱私（選配）：只顯示現況與一行套用指令，不改任何東西。隔離家目錄時不讀真環境變數與登錄檔。"""
+    t3p = extension_probes.try_import("t3_privacy")
+    if t3p is None:
+        return []
     if home == homes.HOME:
-        return t3_privacy.check(home)
-    return t3_privacy.check(home, environ={}, layers={"程序": {}, "使用者": None})
+        return t3p.check(home)
+    return t3p.check(home, environ={}, layers={"程序": {}, "使用者": None})
 
 
 def check_hook_e2e_and_python(env: sync.Env, repo: Path) -> list[dict]:
@@ -1252,10 +1257,15 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
         out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）", FAIL,
                        "claude_allow.HOOKS 沒有 warroom_hook.py"))
     else:
+        _wh_mod = extension_probes.try_import("warroom_hook")
         inst_ok, inst_detail = _warroom_hook_installed(state, env=env, claude_dirs=claude_dirs)
+        if _wh_mod is None:
+            if not inst_ok:
+                return []
+            out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）",
+                           WARN, f"warroom_hook 模組缺席但 hook 仍已安裝（{inst_detail}）"))
+            return out
         if inst_ok:
-            import warroom_hook as _wh_mod
-
             eff_env = os.environ if environ is None else environ
             file_on = _wh_mod.is_enabled(state, env={})
             eff_on = _wh_mod.is_enabled(state, env=eff_env)
@@ -1842,7 +1852,9 @@ def fix_git_hooks_path(repo: Path, *, run=subprocess.run, state: Path | None = N
 
 def check_anti_rot_health(env: sync.Env, agents: list[str]) -> list[dict]:
     """Anti-Rot Harness v1 健康檢查：三家防壓縮失真 Hook 接線與盲審壓縮復原 0-byte 隔離金絲雀。"""
-    import anti_rot as anti_rot_mod
+    anti_rot_mod = extension_probes.try_import("anti_rot")
+    if anti_rot_mod is None:
+        return []
 
     out: list[dict] = []
     missing: list[str] = []
@@ -1977,7 +1989,9 @@ def check_hook_errors(state: Path, now: datetime | None = None) -> list[dict]:
 
 def check_papercuts(state: Path) -> list[dict]:
     """彙總 ~/.omnikit/harness/papercuts-state.json 的真實翻車與回歸重開狀態（純唯讀）。"""
-    import papercut
+    papercut = extension_probes.try_import("papercut")
+    if papercut is None:
+        return []
 
     st_file = papercut.state_path(state)
     if not st_file.is_file():
@@ -2491,32 +2505,33 @@ def check_startup_token_audit(
             except (OSError, ValueError):
                 pass
     import yaml as _yaml_mod
-    try:
-        import accounts as _acc_mod
-        import dispatch as _disp_mod
-        pname, _ = profiles.resolve(real_repo / "data", env.state)
-        pfolder = profiles.folder(real_repo / "data", env.state, pname)
-        mine_d = _disp_mod.personal(pfolder) if pfolder else None
-        if mine_d:
-            reg_rows = _acc_mod.registry(live_insts, mine_d, _acc_mod.load_terms(real_repo / "data"))
-            bad_insts = [
-                r["id"] for r in reg_rows
-                if r["registered"] and (
-                    (r["in_t3"] is False and r["id"] != "claudeAgent")
-                    or any("訂閱已到期" in p for p in r["problems"])
-                    or "訂閱已到期" in str((r.get("auto") or (None, ""))[1])
+    _acc_mod = extension_probes.try_import("accounts")
+    _disp_mod = extension_probes.try_import("dispatch")
+    if _acc_mod is not None and _disp_mod is not None:
+        try:
+            pname, _ = profiles.resolve(real_repo / "data", env.state)
+            pfolder = profiles.folder(real_repo / "data", env.state, pname)
+            mine_d = _disp_mod.personal(pfolder) if pfolder else None
+            if mine_d:
+                reg_rows = _acc_mod.registry(live_insts, mine_d, _acc_mod.load_terms(real_repo / "data"))
+                bad_insts = [
+                    r["id"] for r in reg_rows
+                    if r["registered"] and (
+                        (r["in_t3"] is False and r["id"] != "claudeAgent")
+                        or any("訂閱已到期" in p for p in r["problems"])
+                        or "訂閱已到期" in str((r.get("auto") or (None, ""))[1])
+                    )
+                ]
+                if bad_insts:
+                    bloat_notes.append(f"profile({pname})/dispatch.md 含已過期或不在 T3 之殭屍實例：{'、'.join(bad_insts[:4])}")
+                probe_hint, cache_errs = _acc_mod.unverified_probe_hint(
+                    env.state, real_repo / "data", home=env.home, mine=mine_d, environ=environ, t3=live_insts,
                 )
-            ]
-            if bad_insts:
-                bloat_notes.append(f"profile({pname})/dispatch.md 含已過期或不在 T3 之殭屍實例：{'、'.join(bad_insts[:4])}")
-            probe_hint, cache_errs = _acc_mod.unverified_probe_hint(
-                env.state, real_repo / "data", home=env.home, mine=mine_d, environ=environ, t3=live_insts,
-            )
-            bloat_notes.extend(cache_errs[:3])
-            if probe_hint:
-                out.append(row("開局預算審計", "", "環境模型發現與探測提示", OK, probe_hint))
-    except (OSError, ValueError, KeyError, AttributeError, TypeError, _yaml_mod.YAMLError, SystemExit):
-        pass
+                bloat_notes.extend(cache_errs[:3])
+                if probe_hint:
+                    out.append(row("開局預算審計", "", "環境模型發現與探測提示", OK, probe_hint))
+        except (OSError, ValueError, KeyError, AttributeError, TypeError, _yaml_mod.YAMLError, SystemExit):
+            pass
 
     claude_wt_dir = real_repo / ".claude" / "worktrees"
     if claude_wt_dir.is_dir():
@@ -2546,6 +2561,35 @@ def preflight(run=subprocess.run) -> list[dict]:
     return [row("安裝前", "", i["name"], OK if i["ok"] else FAIL) for i in items]
 
 
+T3_EXTENSION_PROBES = extension_probes.ProbeRegistry()
+T3_EXTENSION_PROBES.register("t3_health", lambda c: check_t3_health(c["env"].home, c["agents"], c["environ"]), group="t3")
+T3_EXTENSION_PROBES.register(
+    "t3_codex_shadow_isolation",
+    lambda c: check_t3_codex_shadow_isolation(c["env"].home, c["agents"], c["environ"]),
+    group="t3",
+)
+T3_EXTENSION_PROBES.register(
+    "codex_app_paths",
+    lambda c: check_codex_app_paths(c["codex_dirs"], c["environ"]) if "codex" in c["agents"] else [],
+    group="t3",
+)
+T3_EXTENSION_PROBES.register(
+    "t3_settlement_guard",
+    lambda c: check_t3_settlement_guard(c["env"].home, environ=c["environ"]),
+    group="t3",
+)
+T3_EXTENSION_PROBES.register("t3_privacy", lambda c: check_t3_privacy(c["env"].home), group="t3")
+
+EXTENSION_PROBES = extension_probes.ProbeRegistry()
+EXTENSION_PROBES.register("papercuts", lambda c: check_papercuts(c["env"].state), group="personal")
+EXTENSION_PROBES.register(
+    "warroom",
+    lambda c: check_warroom(c["env"].state, env=c["env"], claude_dirs=c["claude_dirs"], environ=c["environ"]),
+    group="personal",
+)
+EXTENSION_PROBES.register("anti_rot_health", lambda c: check_anti_rot_health(c["env"], c["agents"]), group="personal")
+
+
 def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess.run, environ: dict | None = None) -> list[dict]:
     import statedir
     environ = (None if env.home == homes.HOME else {}) if environ is None else environ
@@ -2572,13 +2616,19 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_project_bridges(env)
     rows += check_skills(env, agents, claude_dirs, codex_dirs)
     rows += check_permissions_and_hooks(env, agents, claude_dirs, codex_dirs)
-    rows += check_t3_health(env.home, agents, environ)
-    rows += check_t3_codex_shadow_isolation(env.home, agents, environ)
-    if "codex" in agents:
-        rows += check_codex_app_paths(codex_dirs, environ)
+    probe_ctx = {
+        "env": env,
+        "agents": agents,
+        "claude_dirs": claude_dirs,
+        "codex_dirs": codex_dirs,
+        "environ": environ,
+    }
+    rows += T3_EXTENSION_PROBES.run_all(
+        probe_ctx,
+        environ=environ,
+        error_row=lambda name, exc: row("擴充探針", "", name, UNKNOWN, f"探針異常（{type(exc).__name__}）：{str(exc)[:160]}"),
+    )
     rows += check_ephemeral_marketplaces(env.home, agents, claude_dirs, codex_dirs, environ)
-    rows += check_t3_settlement_guard(env.home, environ=environ)
-    rows += check_t3_privacy(env.home)
     rows += check_hook_e2e_and_python(env, sync.ROOT)
     real_repo = sync.resolve_real_repo(env.repo, env.state)
     rows += check_repo_invariants(real_repo)
@@ -2591,11 +2641,13 @@ def collect(env: sync.Env, lists: bool = True, pre: bool = False, run=subprocess
     rows += check_startup_token_audit(env, agents, claude_dirs, codex_dirs, environ)
     rows += check_tripwire_stats(env.state)
     rows += check_hook_errors(env.state)
-    rows += check_papercuts(env.state)
-    rows += check_warroom(env.state, env=env, claude_dirs=claude_dirs)
     rows += check_mem_health(env, agents, claude_dirs, codex_dirs)
     rows += check_mem_roundtrip(env, environ)
-    rows += check_anti_rot_health(env, agents)
+    rows += EXTENSION_PROBES.run_all(
+        probe_ctx,
+        environ=environ,
+        error_row=lambda name, exc: row("擴充探針", "", name, UNKNOWN, f"探針異常（{type(exc).__name__}）：{str(exc)[:160]}"),
+    )
     rows += state_rows
     if pre:
         rows += preflight(run)

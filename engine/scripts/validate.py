@@ -41,8 +41,8 @@ from collections import Counter
 from datetime import date as dt_date
 from pathlib import Path
 
-import dispatch  # 同目錄的 dispatch.py：子任務分派政策的檢查
 import dispositions  # 同目錄的 dispositions.py：工具決定帳的處置對照
+import extension_probes
 import omnikit_version  # 同目錄的 omnikit_version.py：單一版本號來源
 import profiles  # 同目錄的 profiles.py：這台選的 profile
 import yaml
@@ -2094,6 +2094,12 @@ def governance_status(data: Path, tools: dict | None = None, today: str | None =
 
 def check_dispatch(data, d=None):
     """子任務分派：共用層 data/rules/dispatch-policy.md，加上 profile 的 dispatch.md（有才檢查）。沒有共用層不算錯。"""
+    dispatch = extension_probes.try_import("dispatch")
+    if dispatch is None:
+        policy_file = Path(data) / "rules" / "dispatch-policy.md"
+        if extension_probes.is_core_only() or not policy_file.is_file():
+            return []
+        return [f"{show(policy_file)}: 找不到 dispatch.py 模組，無法驗證分派政策（若為 Core-only 模式請設 OMNIKIT_CORE_ONLY=1）"]
     try:
         pol = dispatch.policy(data)
         if pol is None:
