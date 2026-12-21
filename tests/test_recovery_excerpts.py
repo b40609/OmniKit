@@ -61,3 +61,39 @@ def test_legacy_anchor_uses_available_preview_without_replaying():
     text = anti_rot.render_six_checks(doc)
     assert "改選乙案" in text and "未完項目丙丁" in text
     assert "resume" not in doc["user_prompts"][0]
+
+
+@pytest.mark.parametrize("sep", ["?", "！", "!"])
+def test_legacy_mask_before_split(sep):
+    doc = anti_rot.empty_anchors("legacy")
+    marker = "DUMMY" + "X" * 18
+    doc["user_prompts"] = [{"turn": 1, "preview": f"未完資料 password=YYYY{sep}改選乙案_{marker}"}]
+    assert marker not in anti_rot.render_six_checks(doc)
+
+
+@pytest.mark.parametrize("suffix", ['token="example"', "password='example'", '{"api_key":"example"}',
+                                     "說" * 37 + " token=example"])
+def test_redacted_choice_survives_eviction(tmp_path, suffix):
+    doc = anti_rot.empty_anchors("long")
+    record(doc, "定案採用甲案。待辦事項一。")
+    record(doc, "文" * 4096 + "。改選乙案 " + suffix + "。未完項目丙丁。")
+    for i in range(90):
+        record(doc, f"繼續{i}")
+    home = tmp_path / "home"
+    opts = {"env": homes.isolated_environ(home), "state_dir": tmp_path / "state", "home": home}
+    anti_rot.save_anchors(doc, **opts)
+    text = anti_rot.render_six_checks(anti_rot.load_anchors("long", **opts))
+    assert "改選乙案" in text and "未完項目丙丁" in text
+    assert "example" not in text and len(text.encode()) <= 1200
+
+
+def test_safety_budget_before_excerpts():
+    doc = anti_rot.empty_anchors("limited")
+    doc["touched_projects"] = ["ProjAlpha", "ProjBeta"]
+    doc["metrics"].update(turns=510, handoff_count=1)
+    record(doc, "1. 初始任務？" + "背景說明" * 30)
+    record(doc, "文" * 400 + "。嚴禁刪除未備份分支與正式資料庫。")
+    record(doc, "文" * 4096 + "。改選乙案" + "說明" * 18 + "。未完項目" + "背景" * 12)
+    text = anti_rot.render_six_checks(doc, trigger="handoff")
+    assert "嚴禁刪除" in text and "改選乙案" in text and "未完項目" in text
+    assert len(text.encode()) <= 1200

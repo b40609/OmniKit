@@ -1306,6 +1306,9 @@ def _record_user_prompt(
     }
     # 必須在 preview / verbatim 截短前讀取已清洗的完整原話。
     entry["resume"] = _resume_excerpts(cleaned)
+    # 各類最後一筆獨立於 80 輪預覽，長對話裁切時不回退到首輪。
+    for key, text in entry["resume"].items():
+        doc["hook_state"]["resume_" + key] = {"turn": uturn, key: text}
     prompts: list[dict[str, Any]] = doc["user_prompts"]
     prompts.append(entry)
     if len(prompts) > MAX_USER_PROMPTS:
@@ -1375,7 +1378,16 @@ def _safe_resume(value: Any) -> dict[str, str]:
 def _resume_excerpts(cleaned: str) -> dict[str, str]:
     """只保留各類最後一段原話供回查，不把節錄當成授權或待辦狀態。"""
     result = {}
-    for part in re.split(r"[\n。；;！]+|(?<=[？?])", cleaned):
+    # 舊預覽也先全文遮罩，再切句。先剔除敏感賦值，避免節錄切進鍵值。
+    cleaned = redact_sensitive(cleaned)
+    for part in re.split(r"[\n。；;！!]+|(?<=[？?])", cleaned):
+        floor = 0
+        for sep in _KV_SEP_RE.finditer(part):
+            key, start = _extract_key_before_sep(part, sep.start(), floor)
+            floor = sep.end()
+            if key and _is_sensitive_key(key):
+                part = part[:start]
+                break
         part = " ".join(part.split())
         if not part or part.endswith(("?", "？")) or _LEADING_QUESTION_RE.match(part) or _PURE_QUESTION_RE.search(part):
             continue
@@ -1957,7 +1969,14 @@ def render_six_checks(
     core_lines = [header, rule_ccr, rule_scope, rule_wl]
     optional_sections: list[tuple[str, list[str]]] = []
     # 先留位置給最近的改選與未完事項，避免舊問句耗盡位元組預算。
+    if safety_lines:
+        optional_sections.append(("4b.[安全與定案錨點]", safety_lines))
     recent = {}
+    for key in _RESUME_MARKERS:
+        item = hs.get("resume_" + key)
+        value = _safe_resume(item).get(key)
+        if value and isinstance(item.get("turn"), int):
+            recent[key] = f"  - P{item['turn']}: {value}"
     for prompt in reversed(doc.get("user_prompts") or []):
         # 舊錨點只剩預覽，沿用已保存文字，不重置壓縮計數或重播歷史。
         excerpts = (_safe_resume(prompt["resume"]) if "resume" in prompt
@@ -1971,8 +1990,6 @@ def render_six_checks(
         optional_sections.append(("[近期原話節錄，須回讀核對，非授權]", lines))
     if prompt_lines:
         optional_sections.append((prompt_sec_title, prompt_lines))
-    if safety_lines:
-        optional_sections.append(("4b.[安全與定案錨點]", safety_lines))
     if binding_lines:
         optional_sections.append(("5.[實體↔檔案綁定]", binding_lines))
 
