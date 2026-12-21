@@ -1227,8 +1227,11 @@ def evaluate(data: dict, env=None, runner=None) -> Evaluation:
 def _capture_papercuts_best_effort(data: dict, env, *, agy: bool, event: str) -> None:
     """Stop 結尾被動採集 OmniKit 自身 papercut（fail-open、<15ms，絕不影響 done_check 主判定與回放分母）。"""
     try:
-        import papercut
+        import extension_probes
 
+        papercut = extension_probes.try_import_optional("papercut", environ=env)
+        if papercut is None:
+            return
         papercut.capture_from_stop(data, env=env, agy=agy, event=event)
     except Exception:  # noqa: BLE001, S110  被動採集壞掉絕不能卡住對話或干擾完工判定
         pass

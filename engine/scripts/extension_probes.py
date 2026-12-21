@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import importlib
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,7 +21,7 @@ CORE_ONLY_ENV = "OMNIKIT_CORE_ONLY"
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 
-def is_core_only(environ: dict[str, str] | None = None) -> bool:
+def is_core_only(environ: Mapping[str, str] | None = None) -> bool:
     env = os.environ if environ is None else environ
     raw = env.get(CORE_ONLY_ENV)
     if raw is None:
@@ -42,6 +42,13 @@ def try_import(module_name: str) -> Any | None:
         if missing and (missing == module_name or module_name.startswith(f"{missing}.")):
             return None
         raise
+
+
+def try_import_optional(module_name: str, *, environ: Mapping[str, str] | None = None) -> Any | None:
+    """統一的可選擴充包入口：在 OMNIKIT_CORE_ONLY=1 時直接跳過（零匯入成本）；否則委派 try_import。"""
+    if is_core_only(environ):
+        return None
+    return try_import(module_name)
 
 
 @dataclass(frozen=True)
@@ -78,7 +85,7 @@ class ProbeRegistry:
         self,
         ctx: dict[str, Any],
         *,
-        environ: dict[str, str] | None = None,
+        environ: Mapping[str, str] | None = None,
         error_row: Callable[[str, BaseException], dict[str, Any]] | None = None,
     ) -> list[dict[str, Any]]:
         if is_core_only(environ):

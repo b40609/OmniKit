@@ -1,0 +1,31 @@
+# OmniKit v3 個人擴充包（Personal Pack）宣告式清單
+# 單一真源對應：engine/scripts/packs_manifest.py（由 tests/test_personal_pack_boundary.py 鎖定 1 對 1 一致）
+schema: omnikit-pack/1
+name: personal
+description: 多帳號派工池、T3 多實例防護與個人工作流擴充包（可用 OMNIKIT_CORE_ONLY=1 整包停用）
+disable_env: OMNIKIT_CORE_ONLY
+
+units:
+  dispatch_pool:
+    atomic: true
+    note: 四向環狀耦合單元（dispatch <-> accounts <-> account_pool <-> routing_compiler）與其直接呼叫者，必須整組啟停
+    modules:
+      - dispatch
+      - accounts
+      - account_pool
+      - routing_compiler
+      - model_roster
+      - pool_setup
+  t3_multi_instance:
+    atomic: false
+    note: Windows T3 多實例隱私檢查、Codex App 安裝路徑與監看
+    modules:
+      - t3_privacy
+      - t3_watch
+      - codex_app_paths
+  personal_workflow:
+    atomic: false
+    note: 戰情台（Warroom）與 Papercut 翻車追蹤（Anti-Rot 屬 Core 選配，在 Core-only 模式下由 Hook 層停用）
+    modules:
+      - papercut
+      - warroom_hook

@@ -126,8 +126,11 @@ def _warroom_for_agy(
             return None
         h = home if home is not None else Path.home()
         sdir = state_dir if state_dir is not None else Path(e.get("OMNIKIT_STATE_DIR") or (h / ".omnikit"))
-        import warroom_hook
+        import extension_probes
 
+        warroom_hook = extension_probes.try_import_optional("warroom_hook", environ=e)
+        if warroom_hook is None:
+            return None
         ctx = warroom_hook.decide_context(payload, env=e, state_dir_override=sdir, home=h)
         return ctx.strip() if isinstance(ctx, str) and ctx.strip() else None
     except Exception:  # noqa: BLE001

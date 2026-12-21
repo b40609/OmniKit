@@ -4423,12 +4423,14 @@ def handle(data: dict, runner=None, env=None):
                             "請改程式碼讓檢查通過；使用者明確要放寬時，請他設 OMNIKIT_LINT_RELAX=allow。", agy)
         if sid and _starts_delegation(tool, inp, shell):
             try:
-                import anti_rot
-                allowed, _ = anti_rot.passes_blind_gate_for_compact(raw_data, env=env)
-                doc = anti_rot.sync_anchors_from_payload(raw_data, env=env) if allowed else None
-                if doc and anti_rot.evaluate_waterline(doc["metrics"]) == "red":
-                    record_tripwire("handoff-red-dispatch", sid, agy, env)
-                    return deny(anti_rot.waterline_notice(doc["metrics"], agent=platform), agy)
+                import extension_probes
+                anti_rot = extension_probes.try_import_optional("anti_rot", environ=env)
+                if anti_rot is not None:
+                    allowed, _ = anti_rot.passes_blind_gate_for_compact(raw_data, env=env)
+                    doc = anti_rot.sync_anchors_from_payload(raw_data, env=env) if allowed else None
+                    if doc and anti_rot.evaluate_waterline(doc["metrics"]) == "red":
+                        record_tripwire("handoff-red-dispatch", sid, agy, env)
+                        return deny(anti_rot.waterline_notice(doc["metrics"], agent=platform), agy)
             except Exception as exc:  # noqa: BLE001
                 record_hook_error("harness_hooks:handoff_red", exc, env)
         # 跟第二級用同一套判定（hook_platform）：Codex 的 PreToolUse 只認 deny 或空輸出，不能注入 additionalContext
@@ -4440,18 +4442,19 @@ def handle(data: dict, runner=None, env=None):
         )
         if not is_codex_payload and (data.get("transcript_path") or has_handoff_meta):
             try:
-                sys.path.insert(0, str(Path(__file__).resolve().parent))
-                import anti_rot
-                recovery = anti_rot.probe_pretool_recovery(raw_data, env=env)
-                if recovery:
-                    if agy and recovery.startswith("【紅燈"):
-                        rule_tag = "agy-waterline-red"
-                    else:
-                        rule_tag = "agy-compaction-pretool" if agy else "handoff-pretool-recovery"
-                    record_tripwire(rule_tag, sid, agy, env)
-                    if agy:
-                        return {"decision": "allow", "reason": recovery}
-                    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": recovery}}
+                import extension_probes
+                anti_rot = extension_probes.try_import_optional("anti_rot", environ=env)
+                if anti_rot is not None:
+                    recovery = anti_rot.probe_pretool_recovery(raw_data, env=env)
+                    if recovery:
+                        if agy and recovery.startswith("【紅燈"):
+                            rule_tag = "agy-waterline-red"
+                        else:
+                            rule_tag = "agy-compaction-pretool" if agy else "handoff-pretool-recovery"
+                        record_tripwire(rule_tag, sid, agy, env)
+                        if agy:
+                            return {"decision": "allow", "reason": recovery}
+                        return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "additionalContext": recovery}}
             except Exception as exc:  # noqa: BLE001
                 record_hook_error("harness_hooks:pretool_antirot", exc, env)
         return {"decision": "allow"} if agy else None
@@ -4541,29 +4544,30 @@ def handle(data: dict, runner=None, env=None):
 
         if sid and data.get("cwd") and (data.get("transcript_path") or ed_map):
             try:
-                sys.path.insert(0, str(Path(__file__).resolve().parent))
-                import anti_rot
-                stop_ack = {}
-                guard_msg, rule_id = anti_rot.evaluate_stop_guards(
-                    raw_data,
-                    edited_py_files=list(ed_map.keys()),
-                    commit_waterline=(not use_once_guard),
-                    ack_out=stop_ack,
-                    env=env,
-                )
-                if guard_msg:
-                    already_ar, ar_gen = (
-                        _begin_stop_gate(sid, "anti-rot", tr_path, env) if use_once_guard else (False, 0)
+                import extension_probes
+                anti_rot = extension_probes.try_import_optional("anti_rot", environ=env)
+                if anti_rot is not None:
+                    stop_ack = {}
+                    guard_msg, rule_id = anti_rot.evaluate_stop_guards(
+                        raw_data,
+                        edited_py_files=list(ed_map.keys()),
+                        commit_waterline=(not use_once_guard),
+                        ack_out=stop_ack,
+                        env=env,
                     )
-                    if (not already_ar) and (
-                        (not use_once_guard) or _claim_stop_gate(sid, "anti-rot", tr_path, env, expected_gen=ar_gen)
-                    ):
-                        if use_once_guard and stop_ack:
-                            anti_rot.commit_stop_guard_ack(raw_data, stop_ack, env=env)
-                        record_tripwire(rule_id or "anti-rot-stop", sid, agy, env)
-                        return {"decision": "continue" if agy else "block", "reason": guard_msg}
-                else:
-                    _clear_stop_gate(sid, "anti-rot", env)
+                    if guard_msg:
+                        already_ar, ar_gen = (
+                            _begin_stop_gate(sid, "anti-rot", tr_path, env) if use_once_guard else (False, 0)
+                        )
+                        if (not already_ar) and (
+                            (not use_once_guard) or _claim_stop_gate(sid, "anti-rot", tr_path, env, expected_gen=ar_gen)
+                        ):
+                            if use_once_guard and stop_ack:
+                                anti_rot.commit_stop_guard_ack(raw_data, stop_ack, env=env)
+                            record_tripwire(rule_id or "anti-rot-stop", sid, agy, env)
+                            return {"decision": "continue" if agy else "block", "reason": guard_msg}
+                    else:
+                        _clear_stop_gate(sid, "anti-rot", env)
             except Exception as exc:  # noqa: BLE001
                 record_hook_error("harness_hooks:stop_antirot", exc, env)
 

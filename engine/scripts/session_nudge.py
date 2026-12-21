@@ -296,7 +296,10 @@ def account_alerts(entries: list[dict], due=None) -> list[str]:
     try:
         if due is None:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
-            import account_pool
+            import extension_probes
+            account_pool = extension_probes.try_import_optional("account_pool")
+            if account_pool is None:
+                return []
             import statedir
             msg = account_pool.due_alert(statedir.STATE)
         else:
@@ -313,8 +316,11 @@ def discovery_alerts(entries: list[dict], check=None) -> list[str]:
     try:
         if check is None:
             sys.path.insert(0, str(Path(__file__).resolve().parent))
-            import accounts
-            import dispatch
+            import extension_probes
+            accounts = extension_probes.try_import_optional("accounts")
+            dispatch = extension_probes.try_import_optional("dispatch")
+            if accounts is None or dispatch is None:
+                return []
             import profiles
             import statedir
             sdir = statedir.STATE
@@ -386,21 +392,26 @@ def main() -> int:
         print(json.dumps(output), flush=True)
 
     try:
-        import anti_rot
-        codex = is_codex(entries)
-        if codex:
-            origin = (entries[0].get("payload") or {}) if entries else {}
-            source = origin.get("source")
-            child = "exec" in str(origin.get("originator", "")).lower() or (
-                isinstance(source, dict) and "subagent" in source
-            )
-        else:
-            child = is_claude_subagent(entries, [i for i, e in enumerate(entries) if is_prompt(e)])
-        if not child and anti_rot.check_waterline_transition(
-            {**data, "session_id": sid}, agent="codex" if codex else "claude",
-            state_dir=sdir, deliver=deliver,
-        ):
-            return 0
+        scripts_dir = str(Path(__file__).resolve().parent)
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import extension_probes
+        anti_rot = extension_probes.try_import_optional("anti_rot")
+        if anti_rot is not None:
+            codex = is_codex(entries)
+            if codex:
+                origin = (entries[0].get("payload") or {}) if entries else {}
+                source = origin.get("source")
+                child = "exec" in str(origin.get("originator", "")).lower() or (
+                    isinstance(source, dict) and "subagent" in source
+                )
+            else:
+                child = is_claude_subagent(entries, [i for i, e in enumerate(entries) if is_prompt(e)])
+            if not child and anti_rot.check_waterline_transition(
+                {**data, "session_id": sid}, agent="codex" if codex else "claude",
+                state_dir=sdir, deliver=deliver,
+            ):
+                return 0
     except Exception:  # noqa: BLE001  在輸出前失敗時仍保留一般提示
         if output_started:
             return 0
