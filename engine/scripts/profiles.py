@@ -617,7 +617,7 @@ def apply(data, state, paths=None, wanted=None, agents=None, take_over=False, sk
         for path, grab, old_copy in codex_targets:
             status, saved = connect_codex(path, content, grab, old_copy)
             if status == "skipped":
-                notes.append(f"{path} 的 OmniKit 區塊被拿掉了，沒有加回去；要接上請重跑 install.ps1")
+                notes.append(f"{path} 的 OmniKit 區塊被拿掉了，沒有加回去；要接上請跑 uv run engine/scripts/sync.py connect（Windows 亦可重跑 install.ps1）")
             else:
                 connected_codex.append(path)
             if saved:
@@ -633,7 +633,7 @@ def apply(data, state, paths=None, wanted=None, agents=None, take_over=False, sk
         if status != "skipped":
             done.append(NAMES["antigravity"])
         else:
-            notes.append(f"{paths['antigravity']} 的 OmniKit 區塊被拿掉了，沒有加回去；要接上請重跑 install.ps1")
+            notes.append(f"{paths['antigravity']} 的 OmniKit 區塊被拿掉了，沒有加回去；要接上請跑 uv run engine/scripts/sync.py connect（Windows 亦可重跑 install.ps1）")
         notes.extend(agy_notes)
     lines = [f"已套用 profile：{name}（{'、'.join(done) or '沒有 agent'}，開新的 session 才生效）", *notes]
     if fallback:

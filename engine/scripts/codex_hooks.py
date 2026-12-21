@@ -51,7 +51,6 @@ from claude_allow import (
     RECORD,
     ROOT,
     T3W,
-    hook_command,
     is_ours,
     load,
     save,
@@ -83,6 +82,7 @@ def group_line(event: str):
 
 GROUP = group_line("Stop")
 PARTS = re.compile(r'"([^"]+)" run --quiet --script "([^"]+)"')
+_PWSH_UV_PARTS = re.compile(r"& '((?:[^']|'')+)' run --quiet --script '((?:[^']|'')+)'")
 _SCRIPT_TOKEN = re.compile(r"run --quiet --script (\"[^\"]+\"|'(?:[^']|'')+'|\S+)")
 
 
@@ -114,18 +114,37 @@ def still_valid(old: str, new: str) -> bool:
         return Path(old_py).exists()
     if new_py:
         return False
-    o = PARTS.search(old)
-    return bool(o) and Path(o[1]).exists()
+    def _exe_ok(exe: str) -> bool:
+        return Path(exe).exists() or bool(shutil.which(exe))
+
+    if o := PARTS.search(old):
+        return _exe_ok(o[1])
+    if po := _PWSH_UV_PARTS.search(old):
+        return _exe_ok(po[1].replace("''", "'"))
+    if " run --quiet --script " in old and not old.lstrip().startswith("if ([System.IO.File]::Exists("):
+        try:
+            toks = shlex.split(old.split("||", 1)[-1].strip())
+            if len(toks) >= 2 and toks[1] == "run":
+                return _exe_ok(toks[0])
+        except ValueError:
+            return False
+    return False
+
+
+def _is_windows() -> bool:
+    return os.name == "nt"
 
 
 def codex_command(script: str, scripts_root: Path | None = None) -> str:
-    """Codex 的 hook 指令：能直接跑就用直譯器（指令內先檢查、不在就退回 uv run），否則照舊 `& uv run`。"""
+    """Codex 的 hook 指令：能直接跑就用直譯器（指令內先檢查、不在就退回 uv run），否則依平台回傳合法的 pwsh／sh uv 退回指令。"""
     path = (scripts_root or (ROOT / "engine" / "scripts")) / script
+    uv = Path(os.environ.get("UV") or shutil.which("uv") or "uv").as_posix()
     py = hook_python.python_for(path)
     if not py:
-        return "& " + hook_command(script, scripts_root=scripts_root)
-    uv = Path(os.environ.get("UV") or shutil.which("uv") or "uv").as_posix()
-    make = hook_python.pwsh_command if os.name == "nt" else hook_python.sh_command
+        if _is_windows():
+            return hook_python.pwsh_uv_command(uv, path.as_posix())
+        return hook_python.uv_command(uv, path.as_posix())
+    make = hook_python.pwsh_command if _is_windows() else hook_python.sh_command
     return make(py, uv, path.as_posix())
 
 

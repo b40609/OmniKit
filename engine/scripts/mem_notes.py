@@ -411,6 +411,121 @@ def _is_hook_injection(entry: Any) -> bool:
     return False
 
 
+def _loads_deep_json_iterative(line: str, max_depth: int = 4096) -> Any:
+    """迭代式 JSON 解析退路：僅供 json.loads 觸發 RecursionError 後呼叫（故純量 "null" 不會進入），於巢狀深度 1000..max_depth 安全解析；超過上限或語法錯誤回 None。"""
+    n = len(line)
+    i = 0
+    stack: list[Any] = []
+    keys: list[str | None] = []
+    types: list[str] = []
+    expect_key = False
+    expect_colon = False
+    expect_sep = False
+    dec = json.JSONDecoder()
+    root_done = False
+    root_val: Any = None
+
+    def _attach(val: Any) -> bool:
+        nonlocal root_done, root_val, expect_sep
+        if not stack:
+            root_val = val
+            root_done = True
+            return True
+        if types[-1] == "[":
+            stack[-1].append(val)
+        else:
+            k = keys[-1]
+            if k is None:
+                return False
+            stack[-1][k] = val
+            keys[-1] = None
+        expect_sep = True
+        return True
+
+    while i < n:
+        ch = line[i]
+        if ch in " \t\r\n":
+            i += 1
+            continue
+        if root_done:
+            return None
+        if expect_colon:
+            if ch != ":":
+                return None
+            expect_colon = False
+            i += 1
+            continue
+        if expect_sep:
+            if ch == ",":
+                expect_sep = False
+                if types[-1] == "{":
+                    expect_key = True
+                i += 1
+                continue
+            if (ch == "]" and types[-1] == "[") or (ch == "}" and types[-1] == "{"):
+                done = stack.pop()
+                types.pop()
+                keys.pop()
+                expect_sep = False
+                if not _attach(done):
+                    return None
+                i += 1
+                continue
+            return None
+        if expect_key:
+            if ch == "}" and not stack[-1]:
+                done = stack.pop()
+                types.pop()
+                keys.pop()
+                expect_key = False
+                if not _attach(done):
+                    return None
+                i += 1
+                continue
+            if ch != '"':
+                return None
+            try:
+                k, i = json.decoder.scanstring(line, i + 1)
+            except ValueError:
+                return None
+            keys[-1] = k
+            expect_key = False
+            expect_colon = True
+            continue
+        if ch == "[":
+            if len(stack) >= max_depth:
+                return None
+            stack.append([])
+            types.append("[")
+            keys.append(None)
+            i += 1
+            continue
+        if ch == "{":
+            if len(stack) >= max_depth:
+                return None
+            stack.append({})
+            types.append("{")
+            keys.append(None)
+            expect_key = True
+            i += 1
+            continue
+        if ch == "]" and stack and types[-1] == "[" and not stack[-1]:
+            done = stack.pop()
+            types.pop()
+            keys.pop()
+            if not _attach(done):
+                return None
+            i += 1
+            continue
+        try:
+            val, i = dec.raw_decode(line, i)
+        except (ValueError, RecursionError):
+            return None
+        if not _attach(val):
+            return None
+    return root_val if (root_done and not stack) else None
+
+
 def extract_start_injection(transcript_path: str | Path, project_id: str = "", *,
                             max_scan_bytes: int = START_INJECTION_SCAN_BYTES) -> str:
     """從這一場的 transcript 開頭找出開場注入的 ⟦omnikit-mem⟧ 區塊。
@@ -428,8 +543,12 @@ def extract_start_injection(transcript_path: str | Path, project_id: str = "", *
                 continue
             try:
                 entry = json.loads(line)
-            except (ValueError, RecursionError):
+            except ValueError:
                 continue
+            except RecursionError:
+                entry = _loads_deep_json_iterative(line)
+                if entry is None:
+                    continue
             if not _is_hook_injection(entry):
                 continue
             for text in _walk_strings(entry):

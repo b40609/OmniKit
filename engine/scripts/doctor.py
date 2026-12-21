@@ -129,7 +129,7 @@ def check_rules(env: sync.Env, agents: list[str], claude_dirs: list[Path], codex
         found = profiles.BLOCK.search(raw_text) if path.exists() else None
         size_b = len(raw_text.encode("utf-8"))
         if not found:
-            out.append(row("規則", lbl, path.name, FAIL, f"{path} 沒有 OmniKit 受管區塊：跑 uv run engine/scripts/sync.py sync"))
+            out.append(row("規則", lbl, path.name, FAIL, f"{path} 沒有 OmniKit 受管區塊：跑 uv run engine/scripts/sync.py connect"))
             continue
         if kind == "claude-code":
             want = profiles.claude_block(data, env.state, name)

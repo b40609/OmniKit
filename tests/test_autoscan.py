@@ -9,6 +9,7 @@
 """
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -854,7 +855,9 @@ def _r2_comparable(doc, md):
     for k in ("cpu", "gpus", "disk"):
         doc["system"].pop(k)
     doc["system"]["os"] = {k: doc["system"]["os"][k] for k in ("system", "arch")}
-    lines = [ln for ln in md.splitlines() if not ln.startswith(("- 產生時間", "- 電腦：", "- 這次讀了"))]
+    lines = [ln for ln in md.splitlines()
+             if not ln.startswith(("- 產生時間", "- 電腦：", "- 這次讀了"))
+             and not re.search(r"先清出磁碟空間（對話紀錄與 worktree 會越來越大）.*家目錄所在磁碟剩 \d+(?:\.\d+)? GB，低於 \d+ GB", ln)]
     return doc, lines
 
 

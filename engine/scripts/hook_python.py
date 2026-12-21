@@ -179,13 +179,23 @@ def claude_exec_ok(exe: str | None = None, environ=None) -> bool:
 
 
 def uv_command(uv: str, script: str) -> str:
-    """POSIX / Git Bash 退回寫法：腳本不存在時短路回 exit 0（fail-open，不回 exit 2 擋下工具）。"""
-    return f'[ ! -f "{script}" ] || "{uv}" run --quiet --script "{script}"'
+    """POSIX / Git Bash 退回寫法：以 shlex.quote 安全引用，腳本不存在時短路回 exit 0（fail-open）。"""
+    q_uv, q_script = shlex.quote(uv), shlex.quote(script)
+    return f"[ ! -f {q_script} ] || {q_uv} run --quiet --script {q_script}"
 
 
 def cmd_uv_command(uv: str, script: str) -> str:
     """Windows cmd /c 退回寫法：腳本不存在時安全降級回 exit 0（fail-open）。"""
     return f'if exist "{script}" call "{uv}" run --quiet --script "{script}"'
+
+
+def pwsh_uv_command(uv: str, script: str) -> str:
+    """Windows pwsh 退回寫法：腳本不存在時強制 exit 0（避免殘留舊 $LASTEXITCODE），否則原樣傳出結束碼。"""
+    return (
+        f"if ([System.IO.File]::Exists({_ps(script)})) "
+        f"{{ & {_ps(uv)} run --quiet --script {_ps(script)}; exit $LASTEXITCODE }} "
+        f"else {{ exit 0 }}"
+    )
 
 
 def direct_args(script: str) -> list[str]:

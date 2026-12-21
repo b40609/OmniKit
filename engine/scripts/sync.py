@@ -384,17 +384,77 @@ def ensure_current_clone(repo: Path, state: Path, dev: bool = False, check_only:
     return (cur, []) if r2.returncode == 0 else (real_repo, [f"警告：更新 {cur} 失敗，暫時直接參照 {real_repo}"])
 
 
+_WIN_APPDATA_NPM_RE = re.compile(r"^%APPDATA%[/\\]npm[/\\]node_modules[/\\](@[^/\\]+[/\\][^/\\]+|[^/\\]+)[/\\]", re.IGNORECASE)
+
+
+def _load_mcp_package_pins(root: Path) -> dict[str, str]:
+    """讀取 data/mcp/packages.txt 的固定版本清單，回傳 {套件名: 套件名@版本}。"""
+    path = root / "data" / "mcp" / "packages.txt"
+    if not path.is_file():
+        return {}
+    pins: dict[str, str] = {}
+    for raw in path.read_text(encoding="utf-8-sig").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        # 支援 scoped (@scope/pkg@1.2.3) 與一般套件 (pkg@1.2.3)
+        at = line.rfind("@")
+        if at > 0:
+            pins[line[:at]] = line
+        else:
+            pins[line] = line
+    return pins
+
+
+def adapt_mcp_spec_for_platform(
+    spec: dict,
+    *,
+    is_windows: bool | None = None,
+    pins: dict[str, str] | None = None,
+) -> dict:
+    """將 Windows 專用的 `cmd /c node %APPDATA%/npm/node_modules/<pkg>/...` 在 macOS/Linux 上自動轉為合法 POSIX 指令。"""
+    if is_windows is None:
+        is_windows = os.name == "nt"
+    if is_windows or not isinstance(spec, dict):
+        return spec
+    cmd = str(spec.get("command") or "").strip().lower().removesuffix(".exe")
+    args = spec.get("args")
+    if cmd != "cmd" or not isinstance(args, list) or len(args) < 3:
+        return spec
+    if str(args[0]).strip().lower() != "/c" or str(args[1]).strip().lower() != "node":
+        return spec
+    m = _WIN_APPDATA_NPM_RE.match(str(args[2]))
+    if not m:
+        return spec
+    pkg = m.group(1).replace("\\", "/")
+    extra = [str(a) for a in args[3:]]
+    out = dict(spec)
+    # 帶 @scope/ 的 npm 套件含路徑分隔字元，不可丟進 shutil.which 當相對路徑查詢
+    direct = None if "/" in pkg else shutil.which(pkg)
+    if direct:
+        out["command"] = direct
+        out["args"] = extra
+    else:
+        pinned = (pins or {}).get(pkg, pkg)
+        out["command"] = "npx"
+        out["args"] = ["-y", pinned, *extra]
+    return out
+
+
 def load_mcp_manifest_full(root: Path) -> tuple[dict[str, dict], set[str]]:
     path = root / "data" / "mcp" / "servers.yaml"
     if not path.is_file():
         return {}, set()
     doc = yaml.safe_load(path.read_text(encoding="utf-8-sig")) or {}
-    servers = doc.get("servers") or {}
+    raw_servers = doc.get("servers") or {}
     retired = {str(x) for x in (doc.get("retired") or []) if x}
-    for name, spec in servers.items():
+    pins = _load_mcp_package_pins(root)
+    servers: dict[str, dict] = {}
+    for name, spec in raw_servers.items():
         env_map = spec.get("env")
         if isinstance(env_map, dict) and any(str(v).strip() for v in env_map.values() if v is not None):
             raise SystemExit(f"MCP server「{name}」在 servers.yaml 寫了 env 值（違反無密鑰規範，請改由 server 自行讀環境變數）")
+        servers[name] = adapt_mcp_spec_for_platform(spec, pins=pins)
     return servers, retired
 
 
@@ -1232,13 +1292,15 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
                 skipping_val = False
             continue
         if in_top and ml_delim is None:
+            is_managed_begin = line.strip() == CODEX_MCP_BEGIN
             tpath = _parse_toml_table_path(line)
-            if tpath is not None:
+            if is_managed_begin or tpath is not None:
                 if value is not None and not replaced and not inserted:
                     out.append(f"{key} = {json.dumps(value)}")
                     out.append("")
                     inserted = True
-                in_top = False
+                if tpath is not None:
+                    in_top = False
                 out.append(line)
                 ml_delim = _advance_toml_multiline_state(line, ml_delim)
                 continue
@@ -1246,7 +1308,7 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
                 ml_delim = _advance_toml_multiline_state(line, ml_delim)
                 if ml_delim is not None:
                     skipping_val = True
-                if value is not None and not replaced:
+                if value is not None and not replaced and not inserted:
                     out.append(f"{key} = {json.dumps(value)}")
                     replaced = True
                 continue
@@ -2987,6 +3049,8 @@ def main(argv=None) -> int:
         parser.print_help()
         return 2
 
+    if is_readonly_check and rc != 0 and lines:
+        print("[DRY-RUN / --check] 唯讀飄移預覽（未寫入任何檔案）：", file=sys.stderr)
     for line in lines:
         print(line)
     return rc

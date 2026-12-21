@@ -189,3 +189,24 @@ def test_harness_allow_path_skips_heavy_imports():
             "print(','.join(m for m in ('shutil','subprocess','hashlib','tempfile') if m in sys.modules))")
     r = subprocess.run([PY, "-S", "-P", "-c", code], capture_output=True, text=True, check=False, timeout=60)
     assert r.returncode == 0 and r.stdout.strip() == "", r.stdout + r.stderr
+
+
+def test_codex_uv_fallback_uses_valid_platform_shell_syntax(monkeypatch):
+    """uv 退回模式：POSIX 不得帶 PowerShell 的 '& ' 前綴，Windows 必須使用合法 pwsh 語法。"""
+    monkeypatch.setattr(hp, "python_for", lambda *a, **kw: None)
+    monkeypatch.setenv("UV", "/usr/local/bin/uv")
+    monkeypatch.setattr(codex_hooks, "_is_windows", lambda: False)
+    posix_cmd = codex_hooks.codex_command(claude_allow.HARNESS)
+    assert not posix_cmd.startswith("& ")
+    assert posix_cmd.startswith("[ ! -f ") and "run --quiet --script" in posix_cmd
+    # 安全檢查：含 $(...)、反引號或雙引號的路徑不得觸發 POSIX shell 展開或語法錯誤
+    for tricky in ['/tmp/$(echo PWNED).py', '/tmp/`echo PWNED`.py', '/tmp/a"b.py']:
+        q_cmd = hp.uv_command("echo", tricky)
+        r = subprocess.run(["sh", "-c", q_cmd], capture_output=True, text=True, check=False)
+        assert r.returncode == 0 and "PWNED" not in r.stdout
+
+    monkeypatch.setattr(codex_hooks, "_is_windows", lambda: True)
+    win_cmd = codex_hooks.codex_command(claude_allow.HARNESS)
+    assert win_cmd.startswith("if ([System.IO.File]::Exists('")
+    assert "exit $LASTEXITCODE }" in win_cmd and "else { exit 0 }" in win_cmd
+    assert codex_hooks.script_of(win_cmd) is not None
