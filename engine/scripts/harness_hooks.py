@@ -4357,16 +4357,25 @@ def _unwrap_cmd_inner(inner: str) -> str:
         return inner
     fail_at: set[int] = set()
     # 形狀 1（含 E4）：首對引號後緊接純外層重導向（含 >>、2>"NUL"）即剝除，避免重導向檔名干擾。
-    # 逐對檢查引號間的字串，每段最多掃描兩次。遇歧義保留後續命令。
+    # 外層包裝內的跳脫引號不應改變參數配對。遇到疑似重導向參數，
+    # 掃描其後所有參數間的分隔符，避免把派工鏈吞入混合檔名。
     quotes = [m.start() for m in re.finditer('"', inner)]
     ambiguous = set()
-    for pos in range(1, len(quotes) - 2, 2):
-        left, right, stop = quotes[pos:pos + 3]
-        if left == first_end and not (inner[left - 1].isspace() or inner[left - 1] in ":="):
-            continue
-        if (re.match(r"(?:\d*[<>]|&>)", inner[left + 1:right].lstrip())
-                and re.search(r"[&|]", inner[right + 1:stop])):
+    last_chain = -1
+    for pos in range(len(quotes) - 2, 0, -1):
+        left, right = quotes[pos], quotes[pos + 1]
+        chunk = inner[left + 1:right]
+        if (last_chain > right and (left != first_end or inner[left - 1].isspace()
+                                   or inner[left - 1] in ":=,\\")
+                and re.match(r"(?:\d*[<>]|&>)", chunk.lstrip())):
             ambiguous.add(left)
+        if re.search(r"[&|]", chunk):
+            last_chain = right
+    if ambiguous and ('^"' in inner or '\\"' in inner):
+        # 只在歧義分支移除外框，以空格代替字面引號，避免誤配對。
+        for end in reversed(quotes[1:]):
+            if _is_cmd_outer_redir_tail(inner, end + 1, fail_at):
+                return inner[1:end].replace('^"', " ")
     if first_end not in ambiguous and _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):
         return inner[1:first_end]
     # 形狀 2（F3／E3）：首對引號後接空白與其他參數（如 "uv" run ... --task "docs" 2>&1），保留原引號。
@@ -4389,7 +4398,11 @@ def _unwrap_cmd_inner(inner: str) -> str:
 def _tracked_brief(cmd: str, tool: str, shell: str | None, depth: int = 0) -> bool:
     if depth > 6 or "--track" not in cmd or "brief" not in cmd:
         return False
-    for view in dict.fromkeys(v for v, _ in _command_views(cmd, tool, shell)):
+    views = dict.fromkeys(v for v, _ in _command_views(cmd, tool, shell))
+    # cmd 的字面引號可能在進入巢狀解析前就讓外層錯切，保留原始與解跳脫兩種視圖。
+    if '^"' in cmd and re.search(r"(?i)\bcmd(?:\.exe)?\b", cmd):
+        views[re.sub(r'(?<!\^)\^"', " ", cmd)] = None
+    for view in views:
         for seg, _, start, _ in _split_shell_segments_spans(view, dispatch=True):
             nested = _extract_nested_shell(view, seg, start)
             if nested:

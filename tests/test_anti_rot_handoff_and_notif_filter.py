@@ -923,3 +923,14 @@ def test_cmd_ambiguous_native_chain_keeps_dispatch(prefix):
         key = "cmd" if tool == "exec_command" else "command"
         assert harness_hooks._starts_delegation(tool, {key: cmd}, shell)
         assert not harness_hooks._starts_delegation(tool, {key: cmd.replace("--track", "--json")}, shell)
+
+
+@pytest.mark.parametrize("prefix", [
+    'echo "10>NUL" "bar"', 'echo "a" "10>NUL" "a b.txt"',
+    r'echo \">>NUL\"', 'echo,">>NUL"', 'echo ^" ">>NUL"',
+])
+def test_cmd_r2_native_dispatch(prefix):
+    cmd = f'cmd /d /s /c "{prefix} & uv run engine/scripts/dispatch.py brief --task docs --track" 2>&1'
+    for tool, shell in (("Bash", "sh"), ("PowerShell", "ps"), ("exec_command", None)):
+        key = "cmd" if tool == "exec_command" else "command"
+        assert harness_hooks._starts_delegation(tool, {key: cmd}, shell)
