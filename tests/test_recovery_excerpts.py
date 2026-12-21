@@ -97,3 +97,35 @@ def test_safety_budget_before_excerpts():
     text = anti_rot.render_six_checks(doc, trigger="handoff")
     assert "嚴禁刪除" in text and "改選乙案" in text and "未完項目" in text
     assert len(text.encode()) <= 1200
+
+
+@pytest.mark.parametrize("prefix", ['token="example"', 'token=none', 'token_budget=1200'])
+def test_mask_keeps_following_clauses(prefix):
+    doc = anti_rot.empty_anchors("demo")
+    record(doc, "文" * 4096 + "。" + prefix + "，改選乙案，未完項目丙丁。")
+    text = anti_rot.render_six_checks(doc)
+    assert "改選乙案" in text and "未完項目丙丁" in text and "example" not in text
+
+
+def test_r2_priority_and_mask():
+    doc = anti_rot.empty_anchors("demo")
+    doc["touched_projects"] = ["ProjAlpha", "ProjBeta"]
+    doc["metrics"].update(turns=510, handoff_count=1)
+    record(doc, "定案採用甲案" + "文" * 90)
+    record(doc, "不要修改外部介面" + "文" * 90)
+    record(doc, "文" * 400 + '。嚴禁刪除未備份分支 token="example"。')
+    record(doc, "文" * 4096 + "。改選乙案。未完項目丙丁。")
+    text = anti_rot.render_six_checks(doc, trigger="handoff")
+    assert "嚴禁刪除" in text and "乙案" in text and "丙丁" in text
+    assert "example" not in text and len(text.encode()) <= 1200
+
+
+def test_migrate_before_eviction():
+    doc = anti_rot.empty_anchors("demo")
+    doc["metrics"]["user_turns"] = 2
+    doc["user_prompts"] = [{"turn": 1, "preview": "定案採用甲案。"},
+                           {"turn": 2, "preview": "文" * 150 + "改選乙案。未完項目丙丁。"}]
+    for i in range(80):
+        record(doc, f"繼續{i}")
+    text = anti_rot.render_six_checks(doc)
+    assert "改選乙案" in text and "未完項目丙丁" in text

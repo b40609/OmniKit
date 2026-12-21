@@ -415,7 +415,7 @@ def _redact_kv_assignments(text: str) -> tuple[str, bool, bool]:
             scan_floor = max(scan_floor, val_end)
         else:
             raw_val = text[val_start:val_end]
-            if raw_val and raw_val.startswith("[REDACTED"):
+            if raw_val and re.fullmatch(r"""(["'`]?)\[REDACTED(?:_[A-Z]+)?\]\1""", raw_val):
                 found_kv = True
                 out.append(text[pos:val_end])
                 pos = val_end
@@ -1310,6 +1310,14 @@ def _record_user_prompt(
     for key, text in entry["resume"].items():
         doc["hook_state"]["resume_" + key] = {"turn": uturn, key: text}
     prompts: list[dict[str, Any]] = doc["user_prompts"]
+    # 舊版尚未獨立保存節錄，裁切前只補尚未記錄的類別。
+    if len(prompts) >= MAX_USER_PROMPTS and not doc["hook_state"].get("resume_migrated"):
+        for old in reversed(prompts):
+            old_items = (_safe_resume(old["resume"]) if "resume" in old
+                         else _resume_excerpts(str(old.get("preview") or "")))
+            for key, value in old_items.items():
+                doc["hook_state"].setdefault("resume_" + key, {"turn": old.get("turn"), key: value})
+        doc["hook_state"]["resume_migrated"] = True
     prompts.append(entry)
     if len(prompts) > MAX_USER_PROMPTS:
         # 永遠保留第 1 輪原始任務錨點，裁切中間舊輪次
@@ -1381,14 +1389,23 @@ def _resume_excerpts(cleaned: str) -> dict[str, str]:
     # 舊預覽也先全文遮罩，再切句。先剔除敏感賦值，避免節錄切進鍵值。
     cleaned = redact_sensitive(cleaned)
     for part in re.split(r"[\n。；;！!]+|(?<=[？?])", cleaned):
-        floor = 0
+        floor = cursor = 0
+        pieces = []
         for sep in _KV_SEP_RE.finditer(part):
+            if sep.start() < cursor:
+                continue
             key, start = _extract_key_before_sep(part, sep.start(), floor)
             floor = sep.end()
             if key and _is_sensitive_key(key):
-                part = part[:start]
-                break
-        part = " ".join(part.split())
+                value = sep.end()
+                while value < len(part) and part[value].isspace():
+                    value += 1
+                end, _, unsafe = _scan_kv_value_span(part, value)
+                pieces.append(part[cursor:start])
+                cursor = len(part) if unsafe else end
+                floor = cursor
+        pieces.append(part[cursor:])
+        part = " ".join(" ".join(pieces).split())
         if not part or part.endswith(("?", "？")) or _LEADING_QUESTION_RE.match(part) or _PURE_QUESTION_RE.search(part):
             continue
         if not any(pattern.search(part) for pattern in _RESUME_MARKERS.values()):
@@ -1970,7 +1987,7 @@ def render_six_checks(
     optional_sections: list[tuple[str, list[str]]] = []
     # 先留位置給最近的改選與未完事項，避免舊問句耗盡位元組預算。
     if safety_lines:
-        optional_sections.append(("4b.[安全與定案錨點]", safety_lines))
+        optional_sections.append(("4b.[安全與定案錨點]", safety_lines[-1:]))
     recent = {}
     for key in _RESUME_MARKERS:
         item = hs.get("resume_" + key)
@@ -1988,6 +2005,8 @@ def render_six_checks(
     if recent:
         lines = list(dict.fromkeys(recent[k] for k in _RESUME_MARKERS if k in recent))
         optional_sections.append(("[近期原話節錄，須回讀核對，非授權]", lines))
+    if len(safety_lines) > 1:
+        optional_sections.append(("[先前安全與定案]", safety_lines[-2::-1]))
     if prompt_lines:
         optional_sections.append((prompt_sec_title, prompt_lines))
     if binding_lines:
