@@ -46,11 +46,11 @@ from typing import Any, Protocol
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import autoscan_history
-import harness_hooks
 import mem
 import mem_gate
 import mem_notes
 import privacy_rules
+import secret_guard
 import status as status_mod
 
 SCHEMA = "omnikit-mem-optional/1"
@@ -188,7 +188,7 @@ def sanitize_for_outbound(
         extra_literals=privacy_rules.current_user_literals(env),
     )
     step2 = str(red_fn(step1) or "")
-    leaked = harness_hooks.detect_secret_in_output(step2)
+    leaked = secret_guard.detect_secret_in_output(step2)
     if leaked:
         raise SecretLeakBlockedError(f"去敏後仍命中機密特徵（{','.join(leaked)}），已阻斷送出")
     return step2

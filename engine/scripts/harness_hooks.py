@@ -64,6 +64,32 @@ import time
 from collections import Counter
 from itertools import pairwise
 
+_SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+from hook_telemetry import (
+    HOOK_ERROR_MSG_MAX,  # noqa: F401
+    HOOK_ERRORS_FILE,
+    HOOK_ERRORS_MAX_BYTES,  # noqa: F401
+    hook_errors_path,  # noqa: F401
+    record_hook_error,
+)
+from secret_guard import (
+    CODE_EXT,  # noqa: F401
+    GLOB_PROBES,  # noqa: F401
+    SAMPLE,  # noqa: F401
+    SECRET_DIR,
+    SECRET_NAME,  # noqa: F401
+    SENSITIVE_DOC_EXT,  # noqa: F401
+    SENSITIVE_TEXT_NAME,  # noqa: F401
+    _lazy_re,
+    _LazyPattern,  # noqa: F401
+    detect_secret_in_output,
+    is_secret_path,
+)
+from secret_guard import LEAKED_SECRET_RES as _STOP_SECRET_OUTPUT_RES  # noqa: F401
+from secret_guard import PLACEHOLDER_SECRET_RE as _STOP_SECRET_PLACEHOLDER_RE  # noqa: F401
+
 # ---------- WP-C：依事件延遲匯入 ----------
 # hook 每次都是新行程，模組匯入成本每次都付。常用放行路徑（PreToolUse 的 Bash、Read、Grep）用不到的
 # 標準庫（pathlib 連帶 fnmatch、glob、contextlib；threading、datetime、shlex）改成第一次用到才載入，
@@ -93,26 +119,7 @@ def _load_pathlib():
 Path = _LazyPath()
 
 
-class _LazyPattern:
-    """模組層正規式的延遲編譯替身：第一次用到 .search／.match… 才 re.compile，之後把編譯好的方法直接掛在實例上。"""
-
-    _ATTRS = ("search", "match", "fullmatch", "sub", "subn", "split", "findall", "finditer",
-              "pattern", "flags", "groups", "groupindex", "scanner")
-
-    def __init__(self, pattern, flags=0):
-        self._lazy_args = (pattern, flags)
-
-    def __getattr__(self, name):
-        if name.startswith("__") or name == "_lazy_args":
-            raise AttributeError(name)
-        compiled = re.compile(*self._lazy_args)
-        for attr in self._ATTRS:
-            setattr(self, attr, getattr(compiled, attr))
-        return getattr(compiled, name)
-
-
-def _lazy_re(pattern, flags=0) -> _LazyPattern:
-    return _LazyPattern(pattern, flags)
+# _LazyPattern 與 _lazy_re 單一真源位於 secret_guard.py（見檔頭匯入）
 
 
 def _lazy_contextmanager(func):
@@ -1701,33 +1708,7 @@ def pipe_mask_reason(cmd: str, shell: str = "bash", _depth: int = 0, _init_pipef
 
 # ---------- 2. 機密檔 ----------
 
-SAMPLE = _lazy_re(r"(?i)(?:^|[._-])(?:example|sample|template|dist|tmpl|defaults?|schema)(?:[._-]|$)")
-SECRET_NAME = _lazy_re(
-    r"(?i)^(?:[\w.-]*\.env(?:\.[\w-]+)*|[\w.-]+\.pem|[\w.-]+\.key|[\w.-]*\.secret(?:\.[\w-]+)*|[\w.-]*secrets?\.(?:json|ya?ml|toml)"
-    r"|cookies?[\w.-]*\.txt|id_(?:rsa|ed25519|ecdsa|dsa)|[\w.-]+\.p12|[\w.-]+\.pfx|\.netrc|\.pgpass|credentials(?:\.json)?"
-    r"|\.credentials\.json|auth\.json|(?:oauth[-_]?)?tokens?\.json|\.npmrc|\.pypirc|service[-_]account[\w.-]*\.json)$")
-# TAX-06 / F-04 / PC-HIST-025：非程式碼檔之明文敏感檔名（桌面密碼檔、帳密清單、API 金鑰檔等）
-SENSITIVE_TEXT_NAME = _lazy_re(
-    r"(?i)(?:^|[._\s-])(?:passwords?|passwd|secrets?|credentials?|api[_-]?keys?|private[_-]?keys?|access[_-]?keys?)(?:[._\s-]|$)"
-    r"|(?:密碼|帳密|帳號清單|金鑰|密鑰|私鑰|憑證|機密)"
-)
-# 在 shell token 掃描（require_path_shape=True）下，僅接受明確的非程式碼文件／設定副檔名白名單，
-# 防止 `secrets.token_hex`、`password.length`、`api_key.strip()`、`credential.helper` 等帶點程式識別字遭誤判為檔名。
-SENSITIVE_DOC_EXT = _lazy_re(
-    r"(?i)\.(?:txt|csv|tsv|xlsx?|docx?|pdf|json|ya?ml|toml|ini|cfg|conf|log|rtf|kdbx|key|bak|env|pem|p12|pfx|xml|plist|properties)$"
-)
-# Stop 輸出明文金鑰偵測（只回報類別，絕不回印金鑰明文）
-_STOP_SECRET_OUTPUT_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("AWS Access Key (AKIA...)", _lazy_re(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
-    ("OpenAI/Anthropic API Key (sk-...)", _lazy_re(r"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})")),
-    ("GitHub Token (ghp_/github_pat_...)", _lazy_re(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
-    ("Google API Key (AIza...)", _lazy_re(r"AIza[A-Za-z0-9_-]{30,}")),
-    ("Google OAuth Token (ya29....)", _lazy_re(r"ya29\.[A-Za-z0-9._-]{20,}")),
-    ("Private Key Block", _lazy_re(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")),
-)
-_STOP_SECRET_PLACEHOLDER_RE = _lazy_re(r"(?i)(?:redacted|placeholder|example|dummy|sample|your[_-]|xxx+|00000000|<[^>]+>)")
-# 依位置判斷的機密：T3 的帳號快取（OmniKit 自己的 account_pool 要讀它取 usageLimits，見 OWN_READERS）
-SECRET_DIR = _lazy_re(r"(?i)(?:^|[/\\])\.t3[/\\]caches[/\\][^/\\]+\.json$")
+# 機密檔與輸出金鑰常數已抽至 secret_guard.py 作為單一真源（見檔頭 re-export）
 # 這些 OmniKit 程式自己會讀 ~/.t3/caches，僅以本倉 account_pool.py 的正規實體路徑為唯一信任依據（不接受倉外同名或同尾路徑）
 _OWN_ACCOUNT_POOL_PATH_CACHE: list[str] = []
 # Python 3.13 起 Path.is_absolute()／Path.resolve() 就是 os.path.isabs()／os.path.realpath()（路徑接法同 os.path.join），
@@ -1854,64 +1835,16 @@ def _is_own_reader_command(toks: list[str], cwd: str | None = None) -> bool:
         return i < len(t) and _is_trusted_account_pool(t[i], cwd=eff_cwd)
     return _is_trusted_account_pool(t[0], cwd=eff_cwd)
 # glob 展開前的樣式（cat .env*、cat .en[v]）：拿來對這些常見機密檔名比對
-GLOB_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "server.pem", "server.key", ".npmrc", ".netrc")
 READ_VERBS = {"cat", "type", "get-content", "gc", "head", "tail", "less", "more", "bat", "batcat", "sed", "awk", "grep",
               "rg", "egrep", "fgrep", "findstr", "select-string", "sls", "nl", "od", "xxd", "hexdump", "strings", "base64",
               "openssl", "jq", "yq", "python", "python3", "py", "node", "iconv", "tac", "cut", "sort", "uniq", "diff",
               "scp", "curl", "wget", "source", "export", "dotenv"}
 # 不靠指令名、直接在程式碼裡讀檔：[IO.File]::ReadAllText、open(…)、readFileSync、read_text
 READ_API = _lazy_re(r"(?i)ReadAll(?:Text|Lines|Bytes)|OpenText|OpenRead|\bopen\(|readFileSync|read_text|read_bytes|Get-Content")
-CODE_EXT = _lazy_re(r"(?i)\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|svelte|go|rs|java|cs|rb|php|md|mdx|html|css|scss|sh|ps1)$")
 INNER_LITERAL = _lazy_re(r"[\"']([^\"']+)[\"']")
 
 
-def is_secret_path(path: str, *, require_path_shape: bool = False, allow_text_name: bool = True) -> bool:
-    raw = str(path or "").strip().strip("\"'‘’‚‛“”„")
-    if SECRET_DIR.search(raw):
-        return True
-    has_sep = "/" in raw or "\\" in raw
-    name = re.split(r"[/\\]", raw)[-1]
-    if not name or CODE_EXT.search(name):
-        return False
-    if any(c in name for c in "*?["):
-        literal = re.sub(r"\[[^\]]*\]|[*?]", "", name)
-        import fnmatch
-        return len(literal) >= 2 and any(fnmatch.fnmatchcase(p.lower(), name.lower()) for p in GLOB_PROBES)
-    if SAMPLE.search(name):
-        return False
-    if SECRET_NAME.match(name):
-        return True
-    if not allow_text_name:
-        return False
-    has_doc_ext = bool(SENSITIVE_DOC_EXT.search(name))
-    # TAX-06（防誤擋 grep password / rg secrets.token_hex / grep password.length）：在 shell token 掃描模式下，
-    # SENSITIVE_TEXT_NAME 僅對具備路徑分隔符或明確非程式碼文件副檔名白名單的參數生效，不擋程式識別字與搜尋關鍵字。
-    if require_path_shape and not (has_sep or has_doc_ext):
-        return False
-    stem = name.rsplit(".", 1)[0] if ("." in name and not name.startswith(".")) else name
-    return bool(SENSITIVE_TEXT_NAME.search(stem))
-
-
-def detect_secret_in_output(text: str) -> list[str]:
-    """掃描助手回覆是否含未遮罩高置信度明文金鑰（委派 anti_rot.detect_leaked_secrets 維持單一真源）；只回傳命中類別名稱，絕不回印原文。"""
-    s = str(text or "")
-    if not s:
-        return []
-    try:
-        scripts_dir = str(Path(__file__).resolve().parent)
-        if scripts_dir not in sys.path:
-            sys.path.insert(0, scripts_dir)
-        import anti_rot
-        return list(anti_rot.detect_leaked_secrets(s))
-    except Exception:  # noqa: BLE001
-        hits: list[str] = []
-        for label, pat in _STOP_SECRET_OUTPUT_RES:
-            for m in pat.finditer(s):
-                if _STOP_SECRET_PLACEHOLDER_RE.search(m.group(0)):
-                    continue
-                hits.append(label)
-                break
-        return hits
+# is_secret_path 與 detect_secret_in_output 已抽至 secret_guard.py（見檔頭 re-export）
 
 
 _SEARCH_CMDS = frozenset({"grep", "egrep", "fgrep", "rg", "findstr", "select-string", "sls"})
@@ -4674,34 +4607,7 @@ def handle(data: dict, runner=None, env=None):
     return None
 
 
-HOOK_ERRORS_FILE = "hook-errors.jsonl"
-HOOK_ERRORS_MAX_BYTES = 512 * 1024  # 記錄檔超過就不再追加（doctor 照樣讀得到），避免壞掉時無限長大
-HOOK_ERROR_MSG_MAX = 160
-_LONG_TOKEN = _lazy_re(r"[A-Za-z0-9_\-+/=.]{24,}")
-
-
-def hook_errors_path(env=None) -> Path:
-    env = os.environ if env is None else env
-    raw = env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")
-    return (Path(raw) if raw else Path.home() / ".omnikit") / "harness" / HOOK_ERRORS_FILE
-
-
-def record_hook_error(hook: str, exc: BaseException, env=None) -> None:
-    """hook 照樣 fail-open 回 0，但把這次靜默失效記一行（ts、hook、例外類型、截斷到 160 字的訊息），給 doctor 計數。
-    不記 stdin、指令或使用者訊息；訊息裡 24 字以上的長字串（可能是 token）一律遮掉。記錄本身失敗也安靜略過。"""
-    try:
-        p = hook_errors_path(env)
-        p.parent.mkdir(parents=True, exist_ok=True)
-        if p.is_file() and p.stat().st_size > HOOK_ERRORS_MAX_BYTES:
-            return
-        from datetime import UTC, datetime
-        msg = _LONG_TOKEN.sub("<redacted>", " ".join(str(exc).split()))[:HOOK_ERROR_MSG_MAX]
-        row = {"ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"), "hook": hook,
-               "exc_type": type(exc).__name__, "msg": msg}
-        with p.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
-    except Exception:  # noqa: BLE001  記錄失敗也不能卡住對話
-        return
+# hook_errors_path 與 record_hook_error 已抽至 hook_telemetry.py（見檔頭 re-export）
 
 
 def main(*, delegation_only: bool = False) -> int:

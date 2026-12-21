@@ -273,7 +273,7 @@ def main() -> int:
 def _record_hook_error(exc: BaseException) -> None:
     """跟 harness_hooks 共用同一個記錄檔與格式（<狀態目錄>/harness/hook-errors.jsonl）；只在出錯時才匯入，正常路徑零成本。"""
     try:
-        from harness_hooks import record_hook_error
+        from hook_telemetry import record_hook_error
         record_hook_error("claim_check", exc)
     except Exception:  # noqa: BLE001  記錄失敗也不能卡住對話
         return

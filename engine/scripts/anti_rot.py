@@ -81,16 +81,11 @@ _SENSITIVE_TOKEN_FILE_RE = re.compile(
 _CODE_NON_SECRET_EXT_RE = re.compile(
     r"(?i)\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|svelte|go|rs|java|cs|rb|php|md|mdx|html|css|scss|sh|ps1)$"
 )
-# 高置信度輸出金鑰外洩偵測（供 Stop hook 攔截未遮罩回覆，不回印內容）
-_LEAKED_SECRET_RES: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("AWS Access Key (AKIA...)", re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])")),
-    ("OpenAI/Anthropic API Key (sk-...)", re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20,})")),
-    ("GitHub Token (ghp_/github_pat_...)", re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{50,})")),
-    ("Google API Key (AIza...)", re.compile(r"AIza[A-Za-z0-9_-]{30,}")),
-    ("Google OAuth Token (ya29....)", re.compile(r"ya29\.[A-Za-z0-9._-]{20,}")),
-    ("Private Key Block", re.compile(r"-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----")),
-)
-_PLACEHOLDER_SECRET_RE = re.compile(r"(?i)(?:redacted|placeholder|example|dummy|sample|your[_-]|xxx+|00000000|<[^>]+>)")
+# 高置信度輸出金鑰外洩偵測（單一真源位於 secret_guard.py）
+from secret_guard import LEAKED_SECRET_RES as _LEAKED_SECRET_RES  # noqa: F401
+from secret_guard import PLACEHOLDER_SECRET_RE as _PLACEHOLDER_SECRET_RE  # noqa: F401
+from secret_guard import detect_leaked_secrets
+
 _SENSITIVE_WORD_IN_ENTITY_RE = re.compile(
     r"(?i)\b(?:api[_-]?key|apikey|secret|secrets|token|tokens|password|passwd|private[_-]?key|client[_-]?secret|bearer|credential)\b"
 )
@@ -261,20 +256,7 @@ def is_sensitive_path(path: str | Path | None) -> bool:
     return bool(_SENSITIVE_TOKEN_FILE_RE.search(name))
 
 
-def detect_leaked_secrets(text: str) -> list[str]:
-    """掃描模型輸出文字是否包含未遮罩之高置信度金鑰樣式；僅回傳命中的類別名稱，絕不回印明文金鑰。"""
-    s = str(text or "")
-    if not s:
-        return []
-    hits: list[str] = []
-    for label, pat in _LEAKED_SECRET_RES:
-        for m in pat.finditer(s):
-            token_val = m.group(0)
-            if _PLACEHOLDER_SECRET_RE.search(token_val):
-                continue
-            hits.append(label)
-            break
-    return hits
+
 
 
 def _is_sensitive_key(key: str) -> bool:
@@ -2653,8 +2635,8 @@ def main(argv: list[str] | None = None) -> int:
             sys.stdout.flush()
     except Exception as exc:  # noqa: BLE001  Hook 故障絕不阻斷對話，安靜記入 hook-errors.jsonl
         with contextlib.suppress(Exception):
-            import harness_hooks
-            harness_hooks.record_hook_error("anti_rot", exc)
+            import hook_telemetry
+            hook_telemetry.record_hook_error("anti_rot", exc)
         return 0
     return 0
 

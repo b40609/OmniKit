@@ -62,8 +62,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from claim_check import last_message, read_jsonl
-from transcript_parser import _agy_arg, _epoch, _parse_ts, normalize
+from transcript_parser import (
+    _agy_arg,
+    _epoch,
+    _parse_ts,
+    last_message,
+    normalize,
+    read_jsonl,
+)
 
 OFF = ("0", "off", "false", "no")
 GIT_TIMEOUT = 4  # 每個 git 指令的逾時（秒）；hook 本身的逾時在註冊時設 15 秒

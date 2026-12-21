@@ -27,9 +27,9 @@ from typing import Any
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import harness_hooks
 import mem_gate
 import privacy_rules
+import secret_guard
 import statedir
 import status as status_mod
 import transcript_parser
@@ -117,7 +117,7 @@ def is_excluded_path(path: str | Path) -> bool:
     norm = str(path).replace("\\", "/").lower()
     if "/.omnikit/harness/papercuts" in norm or "/harness/papercuts" in norm or norm.endswith("/tripwire-hits.jsonl"):
         return True
-    return harness_hooks.is_secret_path(str(path))
+    return secret_guard.is_secret_path(str(path))
 
 
 def _private_denylist_patterns(state_dir: Path | None = None, env: dict[str, str] | None = None) -> list[re.Pattern[str]]:
