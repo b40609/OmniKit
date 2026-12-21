@@ -4357,20 +4357,20 @@ def _unwrap_cmd_inner(inner: str) -> str:
         return inner
     fail_at: set[int] = set()
     # 形狀 1（含 E4）：首對引號後緊接純外層重導向（含 >>、2>"NUL"）即剝除，避免重導向檔名干擾。
-    # cmd /s /c "echo "<foo" & next" 中，第一個內引號開啟參數。
-    # 若把它當結尾，混合路徑掃描會將後續命令吞進檔名。
-    # 只在緊接重導向、下一引號後有命令分隔符時改走形狀 3。
-    second_end = inner.find('"', first_end + 1)
-    nested_chain = (
-        second_end != -1
-        and inner[first_end - 1].isspace()
-        and re.match(r"[0-9]?[<>]", inner[first_end + 1:second_end])
-        and inner[second_end + 1:].lstrip().startswith(("&", "|"))
-    )
-    if not nested_chain and _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):
+    # 逐對檢查引號間的字串，每段最多掃描兩次。遇歧義保留後續命令。
+    quotes = [m.start() for m in re.finditer('"', inner)]
+    ambiguous = set()
+    for pos in range(1, len(quotes) - 2, 2):
+        left, right, stop = quotes[pos:pos + 3]
+        if left == first_end and not (inner[left - 1].isspace() or inner[left - 1] in ":="):
+            continue
+        if (re.match(r"(?:\d*[<>]|&>)", inner[left + 1:right].lstrip())
+                and re.search(r"[&|]", inner[right + 1:stop])):
+            ambiguous.add(left)
+    if first_end not in ambiguous and _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):
         return inner[1:first_end]
     # 形狀 2（F3／E3）：首對引號後接空白與其他參數（如 "uv" run ... --task "docs" 2>&1），保留原引號。
-    if inner[1] != '"' and first_end + 1 < len(inner) and inner[first_end + 1].isspace():
+    if inner[1] != '"' and first_end + 1 < len(inner) and inner[first_end + 1].isspace() and first_end not in ambiguous:
         return inner
     if inner[1] == '"' and (len(inner) <= 2 or inner[2].isspace() or inner[2] in "<>&|"):
         return inner
@@ -4380,7 +4380,7 @@ def _unwrap_cmd_inner(inner: str) -> str:
     for i in range(first_end + 1, len(inner)):
         if inner[i] != '"':
             continue
-        if not in_q and _is_cmd_outer_redir_tail(inner, i + 1, fail_at):
+        if not in_q and i not in ambiguous and _is_cmd_outer_redir_tail(inner, i + 1, fail_at):
             return inner[1:i]
         in_q = not in_q
     return inner

@@ -910,3 +910,16 @@ def test_independent_delegation_wiring_preserves_old_gate(tmp_path, monkeypatch)
     ns.uninstall = True
     assert codex_hooks.apply(ns) == 0
     assert tomllib.loads(cfg.read_text(encoding="utf-8")) == {"model": "example"}
+
+
+@pytest.mark.parametrize("prefix", [
+    'echo ">>NUL" bar', 'echo "hello" ">>NUL"', 'echo " >>NUL"',
+    'findstr /c:">>NUL" NUL', 'echo "10>NUL"', 'echo ok "<example"',
+    'echo ok ">log"', 'echo "<"', 'echo ">"',
+])
+def test_cmd_ambiguous_native_chain_keeps_dispatch(prefix):
+    cmd = f'cmd /d /s /c "{prefix} & uv run engine/scripts/dispatch.py brief --task docs --track" 2>&1'
+    for tool, shell in (("Bash", "sh"), ("PowerShell", "ps"), ("exec_command", None)):
+        key = "cmd" if tool == "exec_command" else "command"
+        assert harness_hooks._starts_delegation(tool, {key: cmd}, shell)
+        assert not harness_hooks._starts_delegation(tool, {key: cmd.replace("--track", "--json")}, shell)
