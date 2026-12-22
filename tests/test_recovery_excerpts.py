@@ -129,3 +129,31 @@ def test_migrate_before_eviction():
         record(doc, f"繼續{i}")
     text = anti_rot.render_six_checks(doc)
     assert "改選乙案" in text and "未完項目丙丁" in text
+
+
+FAKE_LONG = "DUMMY0" + "Xy9" * 4
+FAKE_SHORT = "Dmy#7x"
+
+
+@pytest.mark.parametrize("fake", [FAKE_LONG, FAKE_SHORT, "Dmy7;Xy9", "Dmy7!Xy9", "Dmy7?Xy9"])
+@pytest.mark.parametrize("clause", [
+    "改選乙案 credentials: admin {}",
+    "改選乙案 憑證：demo / {}",
+    "改選乙案，password: Basic {}",
+    "credentials: admin {} 未完項目丙丁",
+    "改選乙案 {} credentials: admin",
+])
+def test_value_with_spaces_never_reaches_excerpt(tmp_path, clause, fake):
+    """值含空白時，敏感鍵後面的憑證不得經節錄落盤或注入；同訊息其他句子照常保留。"""
+    doc = anti_rot.empty_anchors("spaced")
+    record(doc, "文" * 400 + "。改回丁案。待辦戊己。" + clause.format(fake) + "。")
+    home = tmp_path / "home"
+    opts = {"env": homes.isolated_environ(home), "state_dir": tmp_path / "state", "home": home}
+    anti_rot.save_anchors(doc, **opts)
+    disk = "".join(f.read_text(encoding="utf-8") for f in (tmp_path / "state").rglob("*") if f.is_file())
+    saved = anti_rot.load_anchors("spaced", **opts)
+    text = anti_rot.render_six_checks(saved, trigger="handoff")
+    assert "改回丁案" in disk and "待辦戊己" in disk
+    assert "改回丁案" in text and "待辦戊己" in text
+    for leaked in (fake, "Xy9", "Dmy"):
+        assert leaked not in disk and leaked not in text

@@ -1364,6 +1364,7 @@ def _sanitize_safety_decision_text(raw_seg: str, *, limit: int | None = 120) -> 
     return safe_seg[:limit].strip()
 
 
+_REDACTED_MARK_RE = re.compile(r"\[REDACTED(?:_[A-Z]+)?\]")
 _RESUME_MARKERS = {
     "choice": re.compile(r"改選|改用|改成|改為|改回|取消原案|撤回|最終選擇|定案採用"),
     "pending": re.compile(r"未完|待辦|待處理|還沒完成|尚未完成|剩下要"),
@@ -1388,24 +1389,34 @@ def _resume_excerpts(cleaned: str) -> dict[str, str]:
     result = {}
     # 舊預覽也先全文遮罩，再切句。先剔除敏感賦值，避免節錄切進鍵值。
     cleaned = redact_sensitive(cleaned)
-    for part in re.split(r"[\n。；;！!]+|(?<=[？?])", cleaned):
+    parts: list[str] = []
+    for segment in re.split(r"[\n。；]+", cleaned):
         floor = cursor = 0
         pieces = []
-        for sep in _KV_SEP_RE.finditer(part):
+        has_sensitive_key = False
+        for sep in _KV_SEP_RE.finditer(segment):
             if sep.start() < cursor:
                 continue
-            key, start = _extract_key_before_sep(part, sep.start(), floor)
+            key, start = _extract_key_before_sep(segment, sep.start(), floor)
             floor = sep.end()
             if key and _is_sensitive_key(key):
+                has_sensitive_key = True
                 value = sep.end()
-                while value < len(part) and part[value].isspace():
+                while value < len(segment) and segment[value].isspace():
                     value += 1
-                end, _, unsafe = _scan_kv_value_span(part, value)
-                pieces.append(part[cursor:start])
-                cursor = len(part) if unsafe else end
+                end, _, unsafe = _scan_kv_value_span(segment, value)
+                pieces.append(segment[cursor:start])
+                cursor = len(segment) if unsafe else end
                 floor = cursor
-        pieces.append(part[cursor:])
-        part = " ".join(" ".join(pieces).split())
+        pieces.append(segment[cursor:])
+        rest = " ".join(pieces)
+        # 鍵值剔除後，清洗函式已看不到敏感鍵，須在此拒收。值可能含空白（如「credentials: admin <憑證>」），
+        # 同句仍有英數殘留就整句不留；憑證可能含 ; ! ?，所以先檢查再切成小句。
+        if has_sensitive_key and len(re.findall(r"[A-Za-z0-9]", _REDACTED_MARK_RE.sub(" ", rest))) >= 4:
+            continue
+        parts.extend(re.split(r"[;！!]+|(?<=[？?])", rest))
+    for part in parts:
+        part = " ".join(part.split())
         if not part or part.endswith(("?", "？")) or _LEADING_QUESTION_RE.match(part) or _PURE_QUESTION_RE.search(part):
             continue
         if not any(pattern.search(part) for pattern in _RESUME_MARKERS.values()):
