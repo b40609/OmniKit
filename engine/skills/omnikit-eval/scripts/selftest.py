@@ -218,7 +218,15 @@ def main():
         ("github.com/pbakaus/impeccable/tree/main/skill", "pbakaus/impeccable"),
         ("git@github.com:pbakaus/impeccable.git", "pbakaus/impeccable"),
         ("pbakaus/impeccable", "pbakaus/impeccable"),
+        ("https://github.com/a/b", "a/b"),
+        ("https://github.com/a/b/tree/main", "a/b"),
+        ("github.com/a/b.git", "a/b"),
+        ("git@github.com:a/b.git", "a/b"),
+        ("  a/b  ", "a/b"),
         ("github.com/owner", None),
+        ("www.github.com/owner", None),
+        ("https://gitlab.com/a/b", None),
+        ("a/b/c", None),
         ("WWW.GitHub.com/owner", None),
         ("https://example.com/x", None),
         ("example.com/x", None),
@@ -228,6 +236,20 @@ def main():
         ("https://github.com/owner/re.po?return_to=/foo", "owner/re.po"),
     ]:
         check(f"解析網址 {text}", layer0.parse_repo(text) == want)
+
+    check("名冊鍵：GitHub 網址一律轉小寫", layer0.repo_key("https://github.com/A/B.git") == "a/b")
+    check("名冊鍵：非 GitHub 網址回 None", layer0.repo_key("https://gitlab.com/a/b") is None)
+
+    # 手寫小名冊：預期值不受真實名冊增減影響
+    mini = {"tools": {"demo": {"id": "demo", "name": "Demo", "url": "https://github.com/acme/demo", "status": "rejected",
+                               "slots": [], "reason": "prompt evaluation"}}}
+    check("名冊比對（手寫名冊）：同 repo 命中", [h["id"] for h in layer0.roster_matches("acme/demo", mini)] == ["demo"])
+    check("名冊比對（手寫名冊）：不同 repo 不命中", layer0.roster_matches("other/thing", mini) == [])
+    near = layer0.similar_rejected("other/thing", "prompt evaluation helper", mini, history_path=False)
+    check("拒絕比對（手寫名冊）：用字相近命中，且相似度落在門檻附近",
+          [h["id"] for h in near] == ["demo"] and 0.15 <= near[0]["similarity"] < 0.9)
+    check("拒絕比對（手寫名冊）：用字無關不命中",
+          layer0.similar_rejected("other/thing", "cooking recipes", mini, history_path=False) == [])
 
     roster = _omnikit.roster()
     tools = list(roster["tools"].values())
@@ -250,12 +272,27 @@ def main():
           {c["rule"]: c["level"] for c in layer0.thresholds(stale, now)} == {"archived": "fail", "stale": "warn", "license": "warn", "adoption": "warn"})
     fresh = {"archived": False, "pushed_at": "2026-11-01T00:00:00Z", "license": "MIT", "stars": 900}
     check("門檻：健康的 repo 沒有警告", layer0.thresholds(fresh, now) == [])
+    for name, change, want in [
+        ("剛好 365 天沒更新不警告", {"pushed_at": (now - timedelta(days=365)).isoformat()}, []),
+        ("366 天沒更新才警告", {"pushed_at": (now - timedelta(days=366)).isoformat()}, ["stale"]),
+        ("沒有授權條款要警告", {"license": None}, ["license"]),
+        ("NOASSERTION 視同沒有授權條款", {"license": "NOASSERTION"}, ["license"]),
+        ("49 顆星要警告", {"stars": 49}, ["adoption"]),
+        ("50 顆星不警告", {"stars": 50}, []),
+    ]:
+        check(f"門檻：{name}", [c["rule"] for c in layer0.thresholds({**fresh, **change}, now)] == want)
 
     merged = layer0.summarize([
         {"path": "a", "findings": [{"severity": "MEDIUM", "rule": "NET", "where": "x.js"}] * 3},
         {"path": "b", "findings": [{"severity": "MEDIUM", "rule": "NET", "where": "x.js"}] * 2},
     ])
     check("掃描摘要：同一份 skill 重複標記只算一份", [(f["skills"], f["hits"]) for f in merged] == [(2, 5)])
+    ordered = layer0.summarize([
+        {"path": "a", "findings": [{"severity": "MEDIUM", "rule": "A", "where": "x.js"}, {"severity": "HIGH", "rule": "Z", "where": "x.js"}]},
+        {"path": "b", "findings": [{"severity": "MEDIUM", "rule": "A", "where": "x.js"}]},
+    ])
+    check("掃描摘要：合併後嚴重度高的在前",
+          [(f["severity"], f["skills"], f["hits"]) for f in ordered] == [("HIGH", 1, 1), ("MEDIUM", 2, 2)])
 
     import tempfile
     safe_scanner = lambda _p: {"max_severity": "SAFE", "findings": []}
