@@ -5,7 +5,7 @@
 
 職責：
 1. 統一提供三種通知管道（零第三方依賴，純標準庫）：
-   - desktop：Windows 桌面 Toast（PowerShell WinRT ToastText02，嚴格 XML/引號跳脫）
+   - desktop：Windows 桌面 Toast（PowerShell WinRT ToastText02；指令固定不變，文字只走環境變數）
    - telegram：Telegram Bot API sendMessage（僅由環境變數或本機私密檔讀取 token/chat_id，絕不落盤與印出原文）
    - webhook：HTTPS 或本機 127.0.0.1/localhost JSON Webhook
 2. 狀態跳變偵測（比對前後兩次 snapshot.json）：
@@ -47,17 +47,14 @@ try:
 except ImportError:
     _statedir = None
 
-try:
-    from fsretry import retry as _fs_retry  # type: ignore
-except ImportError:
-    def _fs_retry(fn, *args, **kwargs):
-        return fn(*args, **kwargs)
-
+import file_lock
 
 DEFAULT_COOLDOWN_S = 24 * 3600
 RETENTION_S = 7 * 24 * 3600
 PENDING_TTL_S = 24 * 3600
 RETRY_MAX_DELAY_S = 3600
+# 要蓋過別的行程正在送的那一批（每個管道最多等 10 秒）
+LOCK_TIMEOUT_S = 120.0
 DEFAULT_DOORBELL_CHANNELS = ("desktop", "telegram")
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
@@ -77,6 +74,24 @@ _SECRET_PATTERNS = (
     re.compile(r'(?i)(token|api_key|password|secret)["\']?\s*[:=]\s*["\']?[^\s"\',}]{6,}'),
 )
 
+# PowerShell 把彎引號（U+2018、U+2019、U+201A、U+201B）也當單引號，跳脫很容易漏；所以指令是常數，
+# 標題與內文一律由子行程的環境變數帶入，絕不拼進指令。CreateTextNode 會自己做 XML 轉義，這裡不能先轉。
+TOAST_TITLE_ENV = "OMNIKIT_TOAST_TITLE"
+TOAST_MESSAGE_ENV = "OMNIKIT_TOAST_MESSAGE"
+TOAST_BUILD_PS = (
+    "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
+    "$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
+    "[Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
+    "$t = $xml.GetElementsByTagName('text');"
+    f"$t.Item(0).AppendChild($xml.CreateTextNode([string]$env:{TOAST_TITLE_ENV})) > $null;"
+    f"$t.Item(1).AppendChild($xml.CreateTextNode([string]$env:{TOAST_MESSAGE_ENV})) > $null;"
+)
+TOAST_SHOW_PS = (
+    "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);"
+    "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OmniKit').Show($toast)"
+)
+
+# 測試用的替身：收到「標題\n內文」（兩段都已清成單行），也就是實際要顯示的原文
 DesktopRunner = Callable[[str], bool]
 HttpPoster = Callable[[str, bytes], bool]
 
@@ -199,17 +214,6 @@ def _safe_link(url: Any) -> str:
     return s if _SAFE_LINK_RE.match(s) else ""
 
 
-def _xml_ps_escape(text: str) -> str:
-    cleaned = _CTRL_RE.sub(" ", text)
-    return (
-        cleaned.replace("&", "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace('"', "&quot;")
-        .replace("'", "''")
-    )
-
-
 def _post_json(url: str, payload: bytes, *, user_agent: str = "omnikit-notify", timeout: float = 10.0) -> tuple[bool, str | None]:
     req = urllib.request.Request(
         url,
@@ -248,31 +252,22 @@ def send_desktop(
     if os.name != "nt" and runner is None:
         return {"sent": False, "mode": "desktop", "reason": "桌面 Toast 目前只在 Windows 實作", "skipped": True}
 
-    ps_title = _xml_ps_escape(_clean_line(title, limit=80) or "OmniKit 通知")
-    ps_msg = _xml_ps_escape(_clean_line(message, limit=240))
-    script = (
-        "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
-        "$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
-        "[Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
-        "$t = $xml.GetElementsByTagName('text');"
-        f"$t.Item(0).AppendChild($xml.CreateTextNode('{ps_title}')) > $null;"
-        f"$t.Item(1).AppendChild($xml.CreateTextNode('{ps_msg}')) > $null;"
-        "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);"
-        "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OmniKit').Show($toast)"
-    )
+    toast_title = _clean_line(title, limit=80) or "OmniKit 通知"
+    toast_msg = _clean_line(message, limit=240)
     if runner is not None:
         try:
-            ok = bool(runner(script))
+            ok = bool(runner(f"{toast_title}\n{toast_msg}"))
             return {"sent": ok, "mode": "desktop", "reason": None if ok else "桌面通知執行失敗"}
         except Exception as exc:  # noqa: BLE001
             return {"sent": False, "mode": "desktop", "reason": redact_secrets(exc)}
     try:
-        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        encoded = base64.b64encode((TOAST_BUILD_PS + TOAST_SHOW_PS).encode("utf-16-le")).decode("ascii")
         proc = subprocess.run(
             ["powershell", "-NoProfile", "-EncodedCommand", encoded],
             capture_output=True,
             timeout=10,
             check=False,
+            env={**os.environ, TOAST_TITLE_ENV: toast_title, TOAST_MESSAGE_ENV: toast_msg},
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         return {"sent": proc.returncode == 0, "mode": "desktop", "reason": None if proc.returncode == 0 else f"exit {proc.returncode}"}
@@ -445,6 +440,57 @@ def _event_fingerprint(project_id: str, event_kind: str, basis: str) -> str:
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
+def _event_base(proj: dict[str, Any], base: str) -> dict[str, Any]:
+    pid = str(proj["id"])
+    ms = proj.get("milestone") if isinstance(proj.get("milestone"), dict) else {}
+    return {
+        "project_id": pid,
+        "name": _clean_line(proj.get("name") or pid, limit=60),
+        "phase": _clean_line(ms.get("current_phase") or "", limit=60) or "進行中",
+        "link": _safe_link(proj.get("primary_t3_url")) or f"{base}/#devmap?project={pid}",
+    }
+
+
+def _urgent_event(proj: dict[str, Any], reasons: list[str], base: str) -> dict[str, Any]:
+    head = _event_base(proj, base)
+    focus = reasons or [head["phase"]]
+    summary = "；".join(focus[:2])
+    return {
+        **head,
+        "event_kind": "urgent_blocked",
+        "fingerprint": _event_fingerprint(head["project_id"], "urgent_blocked", "|".join(sorted(focus[:3]))),
+        "reason_kinds": [_reason_parts(r)[0] for r in focus],
+        "summary": summary,
+        "title": f"OmniKit 等你決定｜{head['name']}",
+        "message": f"[{head['phase']}] {summary}\n{head['link']}",
+    }
+
+
+def _milestone_event(proj: dict[str, Any], prev_done: int, base: str) -> dict[str, Any]:
+    head = _event_base(proj, base)
+    ms = proj["milestone"]
+    spec = str(ms.get("active_spec_id") or "")
+    done, total = int(ms["milestones_done"]), int(ms["milestones_total"])
+    pct = _int_or_none(ms.get("pct"))
+    if pct is None:
+        pct = max(0, min(100, round(done * 100 / total)))
+    completed = done >= total or pct >= 100
+    next_ms = _clean_line(ms.get("next_milestone") or "", limit=80)
+    tail = f" · 下一步：{next_ms}" if (next_ms and not completed) else ""
+    summary = f"進度 {prev_done} -> {done}/{total} ({pct}%){tail}"
+    return {
+        **head,
+        "event_kind": "milestone_advance",
+        "fingerprint": _event_fingerprint(head["project_id"], "milestone_advance", f"{spec}|{done}/{total}"),
+        "spec_id": spec,
+        "prev_done": prev_done,
+        "done": done,
+        "summary": summary,
+        "title": f"OmniKit 里程碑{'完成' if completed else '推進'}｜{head['name']}",
+        "message": f"[{head['phase']}] {summary}\n{head['link']}",
+    }
+
+
 def detect_snapshot_transitions(
     prev_snap: dict[str, Any] | None,
     curr_snap: dict[str, Any] | None,
@@ -471,11 +517,8 @@ def detect_snapshot_transitions(
         if not isinstance(curr, dict) or not curr.get("id"):
             continue
         pid = str(curr["id"])
-        name = _clean_line(curr.get("name") or pid, limit=60)
         prev = prev_by_id.get(pid.casefold())
         ms = curr.get("milestone") if isinstance(curr.get("milestone"), dict) else {}
-        phase = _clean_line(ms.get("current_phase") or "", limit=60) or "進行中"
-        link = _safe_link(curr.get("primary_t3_url")) or f"{base}/#devmap?project={pid}"
 
         # 1. 新進入高優卡關（urgent_blocked）或出現新的阻塞原因
         if _is_urgent_blocked(curr):
@@ -484,21 +527,7 @@ def detect_snapshot_transitions(
             prev_reasons = _norm_reasons((prev or {}).get("block_reasons")) if prev_urgent else []
             new_reasons = _new_reasons(curr_reasons, prev_reasons)
             if (not prev_urgent) or bool(new_reasons):
-                focus_reasons = new_reasons or curr_reasons or [phase]
-                summary = "；".join(focus_reasons[:2])
-                fp = _event_fingerprint(pid, "urgent_blocked", "|".join(sorted(focus_reasons[:3])))
-                events.append({
-                    "project_id": pid,
-                    "name": name,
-                    "event_kind": "urgent_blocked",
-                    "fingerprint": fp,
-                    "reason_kinds": [_reason_parts(r)[0] for r in focus_reasons],
-                    "phase": phase,
-                    "summary": summary,
-                    "link": link,
-                    "title": f"OmniKit 等你決定｜{name}",
-                    "message": f"[{phase}] {summary}\n{link}",
-                })
+                events.append(_urgent_event(curr, new_reasons or curr_reasons, base))
 
         # 2. 結構化里程碑向前推進（需要前一次存在同一專案基準，防首次建檔誤報）
         if prev is not None:
@@ -506,34 +535,11 @@ def detect_snapshot_transitions(
             c_done = _int_or_none(ms.get("milestones_done"))
             c_tot = _int_or_none(ms.get("milestones_total"))
             p_done = _int_or_none(prev_ms.get("milestones_done"))
-            p_tot = _int_or_none(prev_ms.get("milestones_total"))
             c_spec = str(ms.get("active_spec_id") or "")
             p_spec = str(prev_ms.get("active_spec_id") or "")
             same_track = (not c_spec and not p_spec) or (c_spec == p_spec)
             if same_track and c_done is not None and c_tot is not None and c_tot > 0 and p_done is not None and c_done > p_done:
-                c_pct = _int_or_none(ms.get("pct"))
-                if c_pct is None:
-                    c_pct = max(0, min(100, round(c_done * 100 / c_tot)))
-                p_pct = _int_or_none(prev_ms.get("pct"))
-                if p_pct is None and p_tot and p_tot > 0:
-                    p_pct = max(0, min(100, round(p_done * 100 / p_tot)))
-                completed = c_done >= c_tot or c_pct >= 100
-                next_ms = _clean_line(ms.get("next_milestone") or "", limit=80)
-                tail = f" · 下一步：{next_ms}" if (next_ms and not completed) else ""
-                fp = _event_fingerprint(pid, "milestone_advance", f"{c_spec}|{c_done}/{c_tot}")
-                title = f"OmniKit 里程碑完成｜{name}" if completed else f"OmniKit 里程碑推進｜{name}"
-                summary = f"進度 {p_done} -> {c_done}/{c_tot} ({c_pct}%){tail}"
-                events.append({
-                    "project_id": pid,
-                    "name": name,
-                    "event_kind": "milestone_advance",
-                    "fingerprint": fp,
-                    "phase": phase,
-                    "summary": summary,
-                    "link": link,
-                    "title": title,
-                    "message": f"[{phase}] {summary}\n{link}",
-                })
+                events.append(_milestone_event(curr, p_done, base))
 
     return events
 
@@ -569,17 +575,27 @@ def _load_pending(path: Path) -> dict[str, dict[str, Any]]:
     }
 
 
-def _still_relevant(ev: dict[str, Any], curr_snap: dict[str, Any]) -> bool:
-    """補發前再核對一次：卡關事件要專案此刻仍卡在同一種原因；里程碑推進是既成事實。"""
-    if ev["event_kind"] != "urgent_blocked":
-        return True
+def _refresh_event(ev: dict[str, Any], curr_snap: dict[str, Any], base: str, covered: set[str]) -> dict[str, Any] | None:
+    """補發前照現況重寫文字；事情已解決、已被更新的進度取代，或這一輪的新事件已講到（covered）就回 None。"""
     pid = ev["project_id"].casefold()
     proj = next((p for p in curr_snap.get("projects") or [] if isinstance(p, dict) and str(p.get("id") or "").casefold() == pid), None)
-    if not _is_urgent_blocked(proj):
-        return False
-    kinds = {_reason_parts(r)[0] for r in _norm_reasons(proj.get("block_reasons"))}
-    wanted = set(ev.get("reason_kinds") or [])
-    return not wanted or not kinds or bool(wanted & kinds)
+    if ev["event_kind"] == "urgent_blocked":
+        if not _is_urgent_blocked(proj):
+            return None
+        reasons = _norm_reasons(proj.get("block_reasons"))
+        if not reasons:
+            return None if covered else _urgent_event(proj, [], base)
+        wanted = set(ev.get("reason_kinds") or [])
+        left = [r for r in reasons if (not wanted or _reason_parts(r)[0] in wanted) and _reason_parts(r)[0] not in covered]
+        return _urgent_event(proj, left, base) if left else None
+    # 里程碑推進：同一份規格才比得出新舊；專案不在快照裡或已換下一份規格時，原本那句仍是事實，照舊送
+    ms = proj.get("milestone") if isinstance(proj, dict) and isinstance(proj.get("milestone"), dict) else {}
+    done, prev_done = _int_or_none(ms.get("milestones_done")), _int_or_none(ev.get("prev_done"))
+    if done is None or prev_done is None or str(ms.get("active_spec_id") or "") != str(ev.get("spec_id") or ""):
+        return ev
+    if done != _int_or_none(ev.get("done")) or (_int_or_none(ms.get("milestones_total")) or 0) <= 0:
+        return None
+    return _milestone_event(proj, prev_done, base)
 
 
 def _retry_delay_s(attempts: int) -> int:
@@ -600,11 +616,17 @@ def _load_doorbell_state(path: Path) -> dict[str, Any]:
 
 
 def _write_json_atomic(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    raw = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    tmp = path.parent / f".{path.name}.{os.getpid()}.tmp"
-    tmp.write_text(raw, encoding="utf-8")
-    _fs_retry(os.replace, tmp, path)
+    file_lock.atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+
+
+def _doorbell_lock(state_dir: Path):
+    """去重帳本與補發清單共用一把鎖（跨執行緒、跨行程）：讀、送、寫要一氣呵成，否則會重複響鈴或互蓋紀錄。"""
+    return file_lock.reentrant_file_lock(state_dir / "cockpit" / "doorbell.lock", timeout=LOCK_TIMEOUT_S)
+
+
+def normalize_channels(channels: Any) -> list[str]:
+    """管道名稱去空白、轉小寫後去重，保留原順序：["Desktop", "desktop"] 只響一次。"""
+    return list(dict.fromkeys(c for c in (str(raw).strip().lower() for raw in channels) if c))
 
 
 def dispatch_doorbell_events(
@@ -620,7 +642,7 @@ def dispatch_doorbell_events(
 ) -> dict[str, Any]:
     """對跳變事件套用 24h 去重冷卻並派送到啟用管道（僅於成功送出時寫入冷卻帳本）。"""
     e = os.environ if env is None else env
-    ch_list = [str(c).strip().lower() for c in channels if str(c).strip()]
+    ch_list = normalize_channels(channels)
     reason = silence_reason(e, state_dir)
     if reason is not None:
         return {
@@ -643,6 +665,22 @@ def dispatch_doorbell_events(
             "results": [],
         }
 
+    with _doorbell_lock(state_dir):
+        return _dispatch_locked(state_dir, events, ch_list, cooldown_s=cooldown_s, now=now, env=e, runner=runner, poster=poster)
+
+
+def _dispatch_locked(
+    state_dir: Path,
+    events: list[dict[str, Any]],
+    ch_list: list[str],
+    *,
+    cooldown_s: int,
+    now: datetime | None,
+    env: Any,
+    runner: DesktopRunner | None,
+    poster: HttpPoster | None,
+) -> dict[str, Any]:
+    e = env
     now_dt = _utc_now(now)
     path = doorbell_state_path(state_dir)
     ledger = _load_doorbell_state(path)
@@ -735,19 +773,45 @@ def process_snapshot_doorbell(
 ) -> dict[str, Any]:
     """一站式門鈴入口：比對快照跳變、補上先前送不出去的事件 → 24h 去重 → 推播啟用管道。"""
     events = detect_snapshot_transitions(prev_snap, curr_snap, dashboard_base=dashboard_base)
+    batch = {_event_key(ev): ev for ev in events}
+    with _doorbell_lock(state_dir):
+        return _process_locked(
+            state_dir, batch, curr_snap, base=dashboard_base.rstrip("/"),
+            channels=channels, cooldown_s=cooldown_s, now=now, env=env, runner=runner, poster=poster,
+        )
+
+
+def _process_locked(
+    state_dir: Path,
+    batch: dict[str, dict[str, Any]],
+    curr_snap: dict[str, Any] | None,
+    *,
+    base: str,
+    now: datetime | None,
+    **dispatch_kw: Any,
+) -> dict[str, Any]:
     now_dt = _utc_now(now)
     path = doorbell_pending_path(state_dir)
     loaded = _load_pending(path)
+    covered: dict[str, set[str]] = {}
+    for ev in batch.values():
+        covered.setdefault(ev["project_id"].casefold(), set()).update(ev.get("reason_kinds") or [])
+
     pending: dict[str, dict[str, Any]] = {}
     for key, rec in loaded.items():
         first = _parse_ts(rec.get("first_failed_at"))
         if first is None or (now_dt - first).total_seconds() > PENDING_TTL_S:
             continue
-        if isinstance(curr_snap, dict) and not _still_relevant(rec["event"], curr_snap):
-            continue
-        pending[key] = rec
+        if isinstance(curr_snap, dict):
+            ev = _refresh_event(rec["event"], curr_snap, base, covered.get(rec["event"]["project_id"].casefold(), set()))
+            if ev is None:
+                continue
+            key, rec = _event_key(ev), {**rec, "event": ev}
+        # 重寫後可能變成同一件事：留較晚才失敗的那筆，補發期限與間隔照它算
+        twin = pending.get(key)
+        if twin is None or first > (_parse_ts(twin.get("first_failed_at")) or first):
+            pending[key] = rec
 
-    batch = {_event_key(ev): ev for ev in events}
     if isinstance(curr_snap, dict):
         for key, rec in pending.items():
             last = _parse_ts(rec.get("last_failed_at"))
@@ -755,16 +819,7 @@ def process_snapshot_doorbell(
             if key not in batch and waited >= _retry_delay_s(_int_or_none(rec.get("attempts")) or 0):
                 batch[key] = rec["event"]
 
-    res = dispatch_doorbell_events(
-        state_dir,
-        list(batch.values()),
-        channels=channels,
-        cooldown_s=cooldown_s,
-        now=now,
-        env=env,
-        runner=runner,
-        poster=poster,
-    )
+    res = dispatch_doorbell_events(state_dir, list(batch.values()), now=now, **dispatch_kw)
 
     for item in res["results"]:
         key = item["key"]
@@ -802,9 +857,11 @@ def selftest() -> int:
         t0 = datetime(2026, 12, 15, 8, 0, 0, tzinfo=UTC)
 
         # 1. 三管道離線發送與安全護欄
-        seen_ps: list[str] = []
-        r_desk = send_desktop("OmniKit 測試", "A & B <tag> 'quote'", env={}, runner=lambda s: (seen_ps.append(s) or True))
-        ok("desktop Toast 跳脫 XML 與單引號", r_desk["sent"] and "&amp;" in seen_ps[0] and "&lt;tag&gt;" in seen_ps[0] and "''quote''" in seen_ps[0])
+        seen_toast: list[str] = []
+        r_desk = send_desktop("OmniKit 測試", "A & B <tag> 'q' \u2019); evil #", env={}, runner=lambda t: (seen_toast.append(t) or True))
+        ok("desktop Toast 文字原樣傳遞、不先轉義", r_desk["sent"] and seen_toast == ["OmniKit 測試\nA & B <tag> 'q' \u2019); evil #"])
+        ok("desktop 指令是常數，只從環境變數取文字",
+           f"$env:{TOAST_TITLE_ENV}" in TOAST_BUILD_PS and f"$env:{TOAST_MESSAGE_ENV}" in TOAST_BUILD_PS)
 
         seen_tg: list[tuple[str, bytes]] = []
         fake_tok = "123456789:" + "FAKE_SAMPLE_TOKEN_" + "000001"

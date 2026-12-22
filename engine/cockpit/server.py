@@ -515,8 +515,9 @@ class CockpitApp:
 
     def _dispatch_doorbell(self, prev_snap: dict[str, Any] | None, curr_snap: dict[str, Any] | None) -> dict[str, Any] | None:
         """W3 出口 1：比對前後兩次快照跳變，於背景巡檢送出 24h 去重門鈴通知（失敗絕不阻斷心跳）。"""
-        # 隔離測試家目錄下未顯式注入 notify mock／env 時一律靜默，防測試污染真實桌面或外網。
-        if self._is_isolated_home() and self.notify_runner is None and self.notify_poster is None and self._notify_env is None:
+        # 隔離測試家目錄：只開有注入替身的管道，也不讀宿主環境變數，防測試彈真桌面或用真憑證打外網。
+        iso = self._is_isolated_home()
+        if iso and self.notify_runner is None and self.notify_poster is None:
             return None
         try:
             import kit as kit_mod  # type: ignore
@@ -525,12 +526,17 @@ class CockpitApp:
             srv_cfg = (kit_mod.load(self.state_dir).get("machine") or {}).get("server") or {}
             raw_ch = srv_cfg.get("doorbell_channels")
             channels = (
-                [str(c).strip() for c in raw_ch if str(c).strip()]
+                notify_mod.normalize_channels(raw_ch)
                 if isinstance(raw_ch, list)
                 else list(notify_mod.DEFAULT_DOORBELL_CHANNELS)
             )
+            if iso:
+                channels = [c for c in channels if (self.notify_runner if c == "desktop" else self.notify_poster) is not None]
             port = int(srv_cfg.get("port") or 3780)
-            eff_env = dict(self._notify_env) if self._notify_env is not None else self.mem_env()
+            if self._notify_env is not None:
+                eff_env = dict(self._notify_env)
+            else:
+                eff_env = dict(self._mem_env or {}) if iso else self.mem_env()
             res = notify_mod.process_snapshot_doorbell(
                 self.state_dir,
                 prev_snap,

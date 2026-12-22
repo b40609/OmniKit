@@ -1,12 +1,18 @@
 """W3 出口 1：共用主動推播與門鈴通知模組（engine/scripts/notify.py）隔離回歸測試。"""
 from __future__ import annotations
 
+import base64
 import json
+import os
+import subprocess
 import sys
 import threading
+import time
+import xml.etree.ElementTree as ET
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -35,7 +41,11 @@ class _FakeSystem(probes.System):
         return []
 
 
-def test_desktop_toast_escapes_xml_quotes_and_control_chars() -> None:
+# 每一種 PowerShell 會當成單引號的字元，都試著提早結束字串、執行指令
+_HOSTILE = [f"{q}))>$null;Set-Content $env:OMNIKIT_TEST_MARKER pwned;#" for q in "'\u2018\u2019\u201a\u201b"]
+
+
+def test_desktop_toast_passes_raw_text_and_strips_control_chars() -> None:
     captured: list[str] = []
     res = notify.send_desktop(
         "OmniKit <標題> & '單引號'\n換行",
@@ -44,10 +54,54 @@ def test_desktop_toast_escapes_xml_quotes_and_control_chars() -> None:
         runner=lambda s: (captured.append(s) or True),
     )
     assert res == {"sent": True, "mode": "desktop", "reason": None}
-    ps = captured[0]
-    assert "&amp;" in ps and "&lt;tag&gt;" in ps and "&quot;雙引號&quot;" in ps
-    assert "''單引號''" in ps
-    assert "\n" not in ps and "\r" not in ps
+    # 原文不先轉義（CreateTextNode 會轉），每段都是單行
+    assert captured == ["OmniKit <標題> & '單引號' 換行\nA & B <tag> \"雙引號\" '單引號' 下一行"]
+
+
+def test_desktop_command_is_constant_and_text_only_travels_by_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        calls.append((args, kwargs["env"]))
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    monkeypatch.setattr(notify.subprocess, "run", fake_run)
+    if os.name != "nt":
+        monkeypatch.setattr(notify, "os", SimpleNamespace(name="nt", environ=os.environ))
+    for title, message in [("安全", "一般文字"), ("$(calc)", '`";calc;#'), *((h, h) for h in _HOSTILE)]:
+        assert notify.send_desktop(title, message, env={})["sent"] is True
+        args, child_env = calls[-1]
+        assert base64.b64decode(args[-1]).decode("utf-16-le") == notify.TOAST_BUILD_PS + notify.TOAST_SHOW_PS
+        assert child_env[notify.TOAST_TITLE_ENV] == title and child_env[notify.TOAST_MESSAGE_ENV] == message
+    assert len({tuple(args) for args, _ in calls}) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="WinRT Toast 只在 Windows")
+def test_real_powershell_neither_runs_text_nor_double_escapes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """真的跑 PowerShell 組出 Toast XML，但把顯示那段換成輸出 XML：不會彈通知。"""
+    marker = tmp_path / "marker.txt"
+    monkeypatch.setenv("OMNIKIT_TEST_MARKER", str(marker))
+    monkeypatch.setattr(
+        notify, "TOAST_SHOW_PS",
+        "[Console]::Out.Write([Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($xml.GetXml())))",
+    )
+    outs: list[bytes] = []
+    real_run = subprocess.run
+
+    def spy(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        assert "CreateToastNotifier" not in base64.b64decode(args[-1]).decode("utf-16-le")
+        proc = real_run(args, **{**kwargs, "timeout": 60})
+        outs.append(proc.stdout)
+        return proc
+
+    monkeypatch.setattr(notify.subprocess, "run", spy)
+    cases = [("A & B <tag> \"q\" 'x' 中文🔔", "$(Set-Content $env:OMNIKIT_TEST_MARKER pwned) &amp;")]
+    cases += [(h, f"{h} & <b>") for h in _HOSTILE]
+    for title, message in cases:
+        assert notify.send_desktop(title, message, env={})["sent"] is True
+        texts = [t.text for t in ET.fromstring(base64.b64decode(outs[-1]).decode("utf-8")).iter("text")]
+        assert texts == [title, message]
+    assert not marker.exists()
 
 
 def test_telegram_env_and_local_secret_file_with_token_redaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -392,3 +446,160 @@ def test_cockpit_poller_triggers_doorbell_and_survives_notify_errors(tmp_path: P
     assert runtime["generated_at"]
     assert app_err.poller_heartbeat_path().is_file()
     assert FAKE_TG_TOKEN not in json.dumps(app_err.poller_status(), ensure_ascii=False)
+
+
+def _pending(state_dir: Path) -> dict[str, Any]:
+    return json.loads(notify.doorbell_pending_path(state_dir).read_text(encoding="utf-8"))["pending"]
+
+
+def _ring(state_dir: Path, prev: dict[str, Any], curr: dict[str, Any], minutes: float, ok: bool, out: list[str], **kw: Any) -> dict[str, Any]:
+    t0 = datetime(2026, 12, 15, 8, 0, 0, tzinfo=UTC)
+    return notify.process_snapshot_doorbell(
+        state_dir, prev, curr, channels=kw.pop("channels", ["desktop"]), now=t0 + timedelta(minutes=minutes), env={},
+        runner=lambda s: (out.append(s) or ok), **kw,
+    )
+
+
+def test_retry_rewrites_blocked_text_from_current_snapshot(tmp_path: Path) -> None:
+    out: list[str] = []
+    three, two = _snap(["3 件等你決定", "PR 待審"]), _snap(["2 件等你決定"])
+    _ring(tmp_path, _snap(None), three, 0, False, out)
+    assert "3 件等你決定" in out[-1]
+    # 件數下降不算新事件，但補發要講現在的數字，已解決的原因也不再提
+    assert _ring(tmp_path, three, two, 1, True, out)["sent"] == 1
+    assert "2 件等你決定" in out[-1] and "3 件" not in out[-1] and "PR 待審" not in out[-1]
+    assert _pending(tmp_path) == {}
+    assert _ring(tmp_path, two, two, 2, True, out)["events"] == 0
+
+
+def test_retry_keeps_backoff_and_expiry_after_rewrite(tmp_path: Path) -> None:
+    out: list[str] = []
+    three, two = _snap(["3 件等你決定"]), _snap(["2 件等你決定"])
+    _ring(tmp_path, _snap(None), three, 0, False, out)
+    _ring(tmp_path, three, two, 1, False, out)
+    (rec,) = _pending(tmp_path).values()
+    assert rec["attempts"] == 2 and rec["first_failed_at"] == "2026-12-15T08:00:00Z"
+    _ring(tmp_path, two, two, 2, True, out)
+    assert len(out) == 2  # 換了文字也不重置間隔
+    assert _ring(tmp_path, two, two, 24 * 60 + 1, True, out)["events"] == 0 and _pending(tmp_path) == {}
+
+
+def test_new_event_replaces_pending_of_same_reason(tmp_path: Path) -> None:
+    out: list[str] = []
+    three, four = _snap(["3 件等你決定", "PR 待審"]), _snap(["4 件等你決定", "PR 待審"])
+    _ring(tmp_path, _snap(None), three, 0, False, out)
+    assert _ring(tmp_path, three, four, 1, True, out)["sent"] == 2
+    assert sum("4 件等你決定" in t for t in out[1:]) == 1 and sum("PR 待審" in t for t in out[1:]) == 1
+    assert not any("3 件" in t for t in out[1:])
+
+
+def test_retry_of_milestone_follows_current_progress(tmp_path: Path) -> None:
+    def retry(sub: str, curr: dict[str, Any], prev: dict[str, Any] | None = None) -> list[str]:
+        out: list[str] = []
+        _ring(tmp_path / sub, _snap(None, 1), _snap(None, 2), 0, False, out)
+        _ring(tmp_path / sub, prev or curr, curr, 1, True, out)
+        return out[1:]
+
+    same = _snap(None, 2)
+    same["projects"][0]["milestone"]["next_milestone"] = "新的下一步"
+    assert ["新的下一步" in t for t in retry("same", same)] == [True]
+    advanced = retry("advanced", _snap(None, 3), _snap(None, 2))  # 已有更新的進度事件，舊的不補
+    assert len(advanced) == 1 and "2 -> 3/3" in advanced[0]
+    assert retry("rolled-back", _snap(None, 1)) == []
+    other = _snap(None, 0)
+    other["projects"][0]["milestone"]["active_spec_id"] = "S-2"
+    assert ["1 -> 2/3" in t for t in retry("next-spec", other)] == [True]  # 換下一份規格：原本的推進仍是事實
+
+
+def test_channels_are_deduped_case_insensitively(tmp_path: Path) -> None:
+    out: list[str] = []
+    res = _ring(tmp_path, _snap(None), _snap(["1 件等你決定"]), 0, True, out, channels=["Desktop", " desktop ", "DESKTOP", ""])
+    assert res["channels"] == ["desktop"] and len(out) == 1
+    assert notify.normalize_channels(["Webhook", "desktop", "webhook"]) == ["webhook", "desktop"]
+
+
+def test_concurrent_doorbells_ring_once_and_lose_no_records(tmp_path: Path) -> None:
+    before, after = _snap(None), _snap(["1 件等你決定"])
+    rung: list[str] = []
+    errors: list[BaseException] = []
+    start = threading.Barrier(8)
+
+    def snap_for(i: int, snap: dict[str, Any]) -> dict[str, Any]:
+        doc = json.loads(json.dumps(snap))
+        doc["projects"][0]["id"] = doc["projects"][0]["name"] = f"P{i}"
+        return doc
+
+    def work(i: int) -> None:
+        def runner(text: str) -> bool:
+            time.sleep(0.02)
+            rung.append(text)
+            return True
+
+        try:
+            start.wait(10)
+            # 每條執行緒各送一件自己的事，再一起搶同一件事
+            for n in (i, 99):
+                notify.process_snapshot_doorbell(
+                    tmp_path, snap_for(n, before), snap_for(n, after), channels=["desktop"], env={}, runner=runner,
+                )
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=work, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(60)
+    assert errors == []
+    assert sum("P99" in t for t in rung) == 1 and len(rung) == 9
+    sent = json.loads(notify.doorbell_state_path(tmp_path).read_text(encoding="utf-8"))["sent"]
+    assert {rec["project_id"] for rec in sent.values()} == {f"P{i}" for i in range(8)} | {"P99"}
+    assert [p.name for p in (tmp_path / "cockpit").iterdir() if p.suffix == ".tmp"] == []
+
+
+def test_atomic_write_uses_unique_temp_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: list[str] = []
+    real = os.replace
+    monkeypatch.setattr(os, "replace", lambda src, dst: (seen.append(str(src)), real(src, dst))[1])
+    for n in range(3):
+        notify._write_json_atomic(tmp_path / "x.json", {"n": n})
+    assert len(set(seen)) == 3 and json.loads((tmp_path / "x.json").read_text(encoding="utf-8")) == {"n": 2}
+
+
+@pytest.mark.parametrize("inject", ["runner", "poster", "env", "runner+env"])
+def test_isolated_cockpit_never_uses_host_credentials_or_real_channels(
+    inject: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import kit
+
+    for var in ("CI", "OMNIKIT_NO_NOTIFY", "OMNIKIT_MEM", "OMNIKIT_BLIND_EVAL", "OMNIKIT_BLIND", "OMNIKIT_EVAL_ISOLATED"):
+        monkeypatch.delenv(var, raising=False)
+    host = {
+        "OMNIKIT_TELEGRAM_BOT_TOKEN": FAKE_TG_TOKEN,
+        "OMNIKIT_TELEGRAM_CHAT_ID": "1",
+        "OMNIKIT_NOTIFY_WEBHOOK_URL": "https://hooks.example.test/host",
+    }
+    for k, v in host.items():
+        monkeypatch.setenv(k, v)
+    real: list[str] = []
+    monkeypatch.setattr(notify, "_post_json", lambda url, *_a, **_k: (real.append(url), (True, None))[1])
+    monkeypatch.setattr(kit, "load", lambda _s: {"machine": {"server": {"doorbell_channels": ["Desktop", "desktop", "telegram", "webhook"]}}})
+
+    toasts: list[str] = []
+    posts: list[str] = []
+    kw: dict[str, Any] = {}
+    if "runner" in inject:
+        kw["notify_runner"] = lambda s: (toasts.append(s) or True)
+    if inject == "poster":
+        kw["notify_poster"] = lambda u, _b: (posts.append(u) or True)
+    if "env" in inject:
+        kw["notify_env"] = host  # 就算測試自己給了憑證，沒有替身也不准真的送
+    app = server.CockpitApp(
+        state_dir=tmp_path / "state", home_dir=tmp_path / "home", default_repo_root=None, t3_runner=lambda _p: [],
+        cache_ttl=0, allowed_hosts=set(), probe_system=_FakeSystem(), **kw,
+    )
+    monkeypatch.setattr(notify.subprocess, "run", lambda *_a, **_k: real.append("powershell"))
+    app._dispatch_doorbell(_snap(None), _snap(["1 件等你決定"]))
+    assert app._doorbell_last["last_error"] is None
+    assert real == [] and posts == []  # 沒給 notify_env 時，連替身都拿不到宿主憑證
+    assert len(toasts) == (1 if "runner" in inject else 0)
