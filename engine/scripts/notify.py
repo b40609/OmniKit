@@ -14,7 +14,8 @@
    - 自動忽略陳年擱置（stale_pending / active_deferred）與停泊雜訊
 3. 24 小時去重冷卻帳本（~/.omnikit/cockpit/doorbell-state.json）：
    - 同一 (project_id, event_kind, fingerprint) 24 小時內只推一次；全管道失敗時不鎖冷卻
-   - 遇 CI、OMNIKIT_NO_NOTIFY 或盲審／記憶隔離旗標自動靜默
+   - 全管道失敗的事件記進 doorbell-pending.json，之後的巡檢逐次拉長間隔補發；事情已解決或逾 24 小時就丟棄
+   - 遇 CI、OMNIKIT_NO_NOTIFY、「OmniKit 通知靜音」（notify/mute.json）或盲審／記憶隔離旗標自動靜默
 
 用法：
   uv run engine/scripts/notify.py --selftest
@@ -55,6 +56,8 @@ except ImportError:
 
 DEFAULT_COOLDOWN_S = 24 * 3600
 RETENTION_S = 7 * 24 * 3600
+PENDING_TTL_S = 24 * 3600
+RETRY_MAX_DELAY_S = 3600
 DEFAULT_DOORBELL_CHANNELS = ("desktop", "telegram")
 TELEGRAM_API_BASE = "https://api.telegram.org"
 
@@ -128,8 +131,17 @@ def _is_falsy_explicit(val: Any) -> bool:
     return s in ("0", "false", "no", "off")
 
 
-def silence_reason(env: dict[str, str] | None = None) -> str | None:
-    """檢查全域靜默與隔離旗標（CI、OMNIKIT_NO_NOTIFY、盲審／記憶隔離）。"""
+def _is_muted(state_dir: Path) -> bool:
+    """「OmniKit 通知靜音」：與 tips.py 共用 notify/mute.json 的 all。"""
+    try:
+        doc = json.loads((state_dir / "notify" / "mute.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return isinstance(doc, dict) and bool(doc.get("all"))
+
+
+def silence_reason(env: dict[str, str] | None = None, state_dir: Path | None = None) -> str | None:
+    """檢查全域靜默與隔離旗標（CI、OMNIKIT_NO_NOTIFY、通知靜音、盲審／記憶隔離）。"""
     e = os.environ if env is None else env
     ci_val = str(e.get("CI") or "").strip().lower()
     if ci_val and ci_val not in _FALSY:
@@ -138,6 +150,11 @@ def silence_reason(env: dict[str, str] | None = None) -> str | None:
         return "已設定 OMNIKIT_NO_NOTIFY 靜默"
     if _is_falsy_explicit(e.get("OMNIKIT_MEM")) or _is_truthy(e.get("OMNIKIT_BLIND_EVAL")):
         return "記憶／盲審隔離模式靜默"
+    # 與 mem_gate.py G1 同一套判定：這兩個旗標只要有值就算隔離
+    if any(str(e.get(k) or "").strip() for k in ("OMNIKIT_BLIND", "OMNIKIT_EVAL_ISOLATED")):
+        return "記憶／盲審隔離模式靜默"
+    if state_dir is not None and _is_muted(state_dir):
+        return "已開啟 OmniKit 通知靜音"
     return None
 
 
@@ -229,7 +246,7 @@ def send_desktop(
         if ci_val and ci_val not in _FALSY:
             return {"sent": False, "mode": "desktop", "reason": "CI 環境自動靜默"}
     if os.name != "nt" and runner is None:
-        return {"sent": False, "mode": "desktop", "reason": "桌面 Toast 目前只在 Windows 實作"}
+        return {"sent": False, "mode": "desktop", "reason": "桌面 Toast 目前只在 Windows 實作", "skipped": True}
 
     ps_title = _xml_ps_escape(_clean_line(title, limit=80) or "OmniKit 通知")
     ps_msg = _xml_ps_escape(_clean_line(message, limit=240))
@@ -285,9 +302,9 @@ def send_webhook(
     local_sec = _load_local_secrets(state_dir)
     url = str(e.get("OMNIKIT_NOTIFY_WEBHOOK_URL") or local_sec.get("webhook_url") or "").strip()
     if not url:
-        return {"sent": False, "mode": "webhook", "reason": "未設定環境變數 OMNIKIT_NOTIFY_WEBHOOK_URL"}
+        return {"sent": False, "mode": "webhook", "reason": "未設定環境變數 OMNIKIT_NOTIFY_WEBHOOK_URL", "skipped": True}
     if not _is_safe_webhook_url(url):
-        return {"sent": False, "mode": "webhook", "reason": "Webhook 網址必須是 https://（或本機 127.0.0.1）"}
+        return {"sent": False, "mode": "webhook", "reason": "Webhook 網址必須是 https://（或本機 127.0.0.1）", "skipped": True}
 
     body_doc: dict[str, Any] = {"title": _clean_line(title, limit=120), "message": _clean_line(message, limit=600), "count": int(count)}
     if extra:
@@ -325,7 +342,7 @@ def send_telegram(
     token = str(e.get("OMNIKIT_TELEGRAM_BOT_TOKEN") or local_sec.get("telegram_bot_token") or "").strip()
     chat_id = str(e.get("OMNIKIT_TELEGRAM_CHAT_ID") or local_sec.get("telegram_chat_id") or "").strip()
     if not token or not chat_id:
-        return {"sent": False, "mode": "telegram", "reason": "未設定 Telegram Bot Token 或 Chat ID"}
+        return {"sent": False, "mode": "telegram", "reason": "未設定 Telegram Bot Token 或 Chat ID", "skipped": True}
 
     text = f"{_clean_line(title, limit=120)}\n{str(message or '').strip()}"[:1200]
     url = f"{TELEGRAM_API_BASE}/bot{token}/sendMessage"
@@ -380,6 +397,32 @@ def _norm_reasons(raw: Any) -> list[str]:
         if txt and txt not in out:
             out.append(txt)
     return out[:6]
+
+
+_COUNTED_REASON_RE = re.compile(r"^(\d+) ([^：（]+)(.*)$")
+
+
+def _reason_parts(reason: str) -> tuple[str, int | None, str]:
+    """把「3 件等你決定」拆成（種類, 件數, 細節）；括號裡的補充說明會自己變動，不算細節。"""
+    m = _COUNTED_REASON_RE.match(reason)
+    if m is None:
+        return reason, None, ""
+    return m.group(2).strip(), int(m.group(1)), re.sub(r"（[^）]*）", "", m.group(3)).strip()
+
+
+def _new_reasons(curr: list[str], prev: list[str]) -> list[str]:
+    """真的多出來的阻塞原因：新種類、件數變多，或件數相同但換了對象。件數變少是有進展，不響鈴。"""
+    before = {kind: (count, detail) for kind, count, detail in map(_reason_parts, prev)}
+    out = []
+    for reason in curr:
+        kind, count, detail = _reason_parts(reason)
+        if kind not in before:
+            out.append(reason)
+            continue
+        old_count, old_detail = before[kind]
+        if count is not None and old_count is not None and (count > old_count or (count == old_count and detail != old_detail)):
+            out.append(reason)
+    return out
 
 
 def _is_urgent_blocked(proj: dict[str, Any] | None) -> bool:
@@ -438,8 +481,8 @@ def detect_snapshot_transitions(
         if _is_urgent_blocked(curr):
             curr_reasons = _norm_reasons(curr.get("block_reasons"))
             prev_urgent = _is_urgent_blocked(prev)
-            prev_reasons = set(_norm_reasons((prev or {}).get("block_reasons"))) if prev_urgent else set()
-            new_reasons = [r for r in curr_reasons if r not in prev_reasons]
+            prev_reasons = _norm_reasons((prev or {}).get("block_reasons")) if prev_urgent else []
+            new_reasons = _new_reasons(curr_reasons, prev_reasons)
             if (not prev_urgent) or bool(new_reasons):
                 focus_reasons = new_reasons or curr_reasons or [phase]
                 summary = "；".join(focus_reasons[:2])
@@ -449,6 +492,7 @@ def detect_snapshot_transitions(
                     "name": name,
                     "event_kind": "urgent_blocked",
                     "fingerprint": fp,
+                    "reason_kinds": [_reason_parts(r)[0] for r in focus_reasons],
                     "phase": phase,
                     "summary": summary,
                     "link": link,
@@ -501,6 +545,48 @@ def doorbell_state_path(state_dir: Path) -> Path:
     return state_dir / "cockpit" / "doorbell-state.json"
 
 
+def doorbell_pending_path(state_dir: Path) -> Path:
+    return state_dir / "cockpit" / "doorbell-pending.json"
+
+
+def _event_key(ev: dict[str, Any]) -> str:
+    return f"{ev['project_id']}|{ev['event_kind']}|{ev['fingerprint']}"
+
+
+def _load_pending(path: Path) -> dict[str, dict[str, Any]]:
+    try:
+        doc = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    items = doc.get("pending") if isinstance(doc, dict) else None
+    if not isinstance(items, dict):
+        return {}
+    need = ("project_id", "event_kind", "fingerprint", "title", "message", "link")
+    return {
+        k: rec
+        for k, rec in items.items()
+        if isinstance(rec, dict) and isinstance(rec.get("event"), dict) and all(isinstance(rec["event"].get(f), str) for f in need)
+    }
+
+
+def _still_relevant(ev: dict[str, Any], curr_snap: dict[str, Any]) -> bool:
+    """補發前再核對一次：卡關事件要專案此刻仍卡在同一種原因；里程碑推進是既成事實。"""
+    if ev["event_kind"] != "urgent_blocked":
+        return True
+    pid = ev["project_id"].casefold()
+    proj = next((p for p in curr_snap.get("projects") or [] if isinstance(p, dict) and str(p.get("id") or "").casefold() == pid), None)
+    if not _is_urgent_blocked(proj):
+        return False
+    kinds = {_reason_parts(r)[0] for r in _norm_reasons(proj.get("block_reasons"))}
+    wanted = set(ev.get("reason_kinds") or [])
+    return not wanted or not kinds or bool(wanted & kinds)
+
+
+def _retry_delay_s(attempts: int) -> int:
+    """第一次失敗後下一輪就補發，之後逐次加倍，最長一小時。"""
+    return 0 if attempts <= 1 else min(RETRY_MAX_DELAY_S, 60 * 2 ** min(attempts, 10))
+
+
 def _load_doorbell_state(path: Path) -> dict[str, Any]:
     if not path.is_file():
         return {"schema_version": 1, "sent": {}}
@@ -535,7 +621,7 @@ def dispatch_doorbell_events(
     """對跳變事件套用 24h 去重冷卻並派送到啟用管道（僅於成功送出時寫入冷卻帳本）。"""
     e = os.environ if env is None else env
     ch_list = [str(c).strip().lower() for c in channels if str(c).strip()]
-    reason = silence_reason(e)
+    reason = silence_reason(e, state_dir)
     if reason is not None:
         return {
             "silenced": True,
@@ -576,7 +662,7 @@ def dispatch_doorbell_events(
     results: list[dict[str, Any]] = []
 
     for ev in events:
-        key = f"{ev['project_id']}|{ev['event_kind']}|{ev['fingerprint']}"
+        key = _event_key(ev)
         prev_rec = sent_map.get(key)
         prev_ts = _parse_ts(prev_rec.get("ts") if isinstance(prev_rec, dict) else prev_rec)
         if prev_ts is not None and 0 <= (now_dt - prev_ts).total_seconds() < cooldown_s:
@@ -602,7 +688,7 @@ def dispatch_doorbell_events(
                     poster=poster,
                 )
             else:
-                r = {"sent": False, "mode": ch, "reason": f"不支援的通知模式：{ch}"}
+                r = {"sent": False, "mode": ch, "reason": f"不支援的通知模式：{ch}", "skipped": True}
             ch_outcomes.append(r)
             if r.get("sent"):
                 delivered.append(ch)
@@ -647,11 +733,31 @@ def process_snapshot_doorbell(
     runner: DesktopRunner | None = None,
     poster: HttpPoster | None = None,
 ) -> dict[str, Any]:
-    """一站式門鈴入口：比對快照跳變 → 24h 去重 → 推播啟用管道。"""
+    """一站式門鈴入口：比對快照跳變、補上先前送不出去的事件 → 24h 去重 → 推播啟用管道。"""
     events = detect_snapshot_transitions(prev_snap, curr_snap, dashboard_base=dashboard_base)
-    return dispatch_doorbell_events(
+    now_dt = _utc_now(now)
+    path = doorbell_pending_path(state_dir)
+    loaded = _load_pending(path)
+    pending: dict[str, dict[str, Any]] = {}
+    for key, rec in loaded.items():
+        first = _parse_ts(rec.get("first_failed_at"))
+        if first is None or (now_dt - first).total_seconds() > PENDING_TTL_S:
+            continue
+        if isinstance(curr_snap, dict) and not _still_relevant(rec["event"], curr_snap):
+            continue
+        pending[key] = rec
+
+    batch = {_event_key(ev): ev for ev in events}
+    if isinstance(curr_snap, dict):
+        for key, rec in pending.items():
+            last = _parse_ts(rec.get("last_failed_at"))
+            waited = (now_dt - last).total_seconds() if last is not None else RETRY_MAX_DELAY_S
+            if key not in batch and waited >= _retry_delay_s(_int_or_none(rec.get("attempts")) or 0):
+                batch[key] = rec["event"]
+
+    res = dispatch_doorbell_events(
         state_dir,
-        events,
+        list(batch.values()),
         channels=channels,
         cooldown_s=cooldown_s,
         now=now,
@@ -659,6 +765,23 @@ def process_snapshot_doorbell(
         runner=runner,
         poster=poster,
     )
+
+    for item in res["results"]:
+        key = item["key"]
+        # 沒設定或不支援的管道重試也不會成功，只有真的試過而失敗的才排補發
+        if item["status"] != "not_sent" or all(o.get("skipped") for o in item["outcomes"]):
+            pending.pop(key, None)
+            continue
+        old = pending.get(key) or {}
+        pending[key] = {
+            "event": batch[key],
+            "attempts": (_int_or_none(old.get("attempts")) or 0) + 1,
+            "first_failed_at": old.get("first_failed_at") or _iso_utc(now_dt),
+            "last_failed_at": _iso_utc(now_dt),
+        }
+    if pending != loaded:
+        _write_json_atomic(path, {"schema_version": 1, "pending": pending})
+    return res
 
 
 # ---------- 離線自我測試 ----------
@@ -748,6 +871,15 @@ def selftest() -> int:
         s_no = process_snapshot_doorbell(sdir, snap0, snap1, now=t0 + timedelta(hours=60), env={"OMNIKIT_NO_NOTIFY": "1"}, runner=lambda _s: True)
         s_iso = process_snapshot_doorbell(sdir, snap0, snap1, now=t0 + timedelta(hours=60), env={"OMNIKIT_MEM": "off"}, runner=lambda _s: True)
         ok("CI / OMNIKIT_NO_NOTIFY / OMNIKIT_MEM=off 一律靜默", s_ci["silenced"] and s_no["silenced"] and s_iso["silenced"])
+        ok("OMNIKIT_BLIND / OMNIKIT_EVAL_ISOLATED 有值就靜默", all(silence_reason({k: "1"}) for k in ("OMNIKIT_BLIND", "OMNIKIT_EVAL_ISOLATED")))
+
+        # 5. 件數變少不響、失敗後補發
+        ok("待決件數變少不算新原因、變多才算",
+           _new_reasons(["2 件等你決定"], ["3 件等你決定"]) == [] and _new_reasons(["4 件等你決定"], ["3 件等你決定"]) == ["4 件等你決定"])
+        rdir = sdir / "retry"
+        r_bad = process_snapshot_doorbell(rdir, snap0, snap1, channels=["desktop"], now=t0, env={}, runner=lambda _s: False)
+        r_next = process_snapshot_doorbell(rdir, snap1, snap1, channels=["desktop"], now=t0 + timedelta(minutes=1), env={}, runner=lambda _s: True)
+        ok("全管道失敗的事件下一輪補發", r_bad["sent"] == 0 and r_next["sent"] == 2)
 
     print(f"\n{'notify.py selftest：全部通過' if not failures else f'notify.py selftest：{len(failures)} 項失敗'}")
     return 1 if failures else 0

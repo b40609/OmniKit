@@ -227,6 +227,93 @@ def test_detect_transitions_and_24h_dedupe_and_silence_gates(tmp_path: Path) -> 
         assert r_s["silenced"] is True and r_s["sent"] == 0, silent_env
 
 
+def _snap(reasons: list[str] | None, done: int = 1) -> dict[str, Any]:
+    blocked = reasons is not None
+    return {
+        "projects": [
+            {
+                "id": "Alpha",
+                "name": "Alpha",
+                "lane": "blocked_on_me" if blocked else "active",
+                "block_tier": "urgent_blocked" if blocked else "none",
+                "block_reasons": reasons or [],
+                "milestone": {"active_spec_id": "S-1", "milestones_done": done, "milestones_total": 3},
+            }
+        ]
+    }
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "rings"),
+    [
+        (["3 件等你決定"], ["2 件等你決定"], False),
+        (["2 件等你決定"], ["3 件等你決定"], True),
+        (["2 組樣品待挑選：首頁"], ["1 組樣品待挑選：設定頁"], False),
+        (["1 組樣品待挑選：首頁"], ["1 組樣品待挑選：設定頁"], True),
+        (["1 條對話等待回覆"], ["1 條對話等待回覆（1 條末句標【等你決定】或【卡住】）"], False),
+        (["3 件等你決定"], ["2 件等你決定", "1 條對話異常中斷"], True),
+    ],
+)
+def test_reason_count_drop_does_not_ring(before: list[str], after: list[str], rings: bool) -> None:
+    assert bool(notify.detect_snapshot_transitions(_snap(before), _snap(after))) is rings
+
+
+def test_failed_doorbell_is_retried_with_backoff_then_cleared(tmp_path: Path) -> None:
+    t0 = datetime(2026, 12, 15, 8, 0, 0, tzinfo=UTC)
+    calls: list[str] = []
+    blocked = _snap(["1 件等你決定"])
+
+    def ring(prev: dict[str, Any], curr: dict[str, Any], minutes: float, ok: bool) -> dict[str, Any]:
+        return notify.process_snapshot_doorbell(
+            tmp_path, prev, curr, channels=["desktop"], now=t0 + timedelta(minutes=minutes), env={},
+            runner=lambda s: (calls.append(s) or ok),
+        )
+
+    assert ring(_snap(None), blocked, 0, False)["sent"] == 0
+    assert ring(blocked, blocked, 1, False)["sent"] == 0 and len(calls) == 2  # 下一輪就補發
+    ring(blocked, blocked, 2, True)
+    assert len(calls) == 2  # 連續失敗後拉長間隔
+    assert ring(blocked, blocked, 6, True)["sent"] == 1
+    ring(blocked, blocked, 7, True)
+    assert len(calls) == 3  # 送達後不再重送
+
+
+def test_pending_doorbell_dropped_when_resolved_expired_or_unconfigured(tmp_path: Path) -> None:
+    t0 = datetime(2026, 12, 15, 8, 0, 0, tzinfo=UTC)
+    blocked, clear = _snap(["1 件等你決定"]), _snap(None)
+
+    def ring(sub: str, prev: dict[str, Any], curr: dict[str, Any], hours: float, ok: bool, channel: str = "desktop") -> dict[str, Any]:
+        return notify.process_snapshot_doorbell(
+            tmp_path / sub, prev, curr, channels=[channel], now=t0 + timedelta(hours=hours), env={}, runner=lambda _s: ok,
+        )
+
+    ring("resolved", clear, blocked, 0, False)
+    assert ring("resolved", blocked, clear, 1, True)["events"] == 0
+    ring("expired", clear, blocked, 0, False)
+    assert ring("expired", blocked, blocked, 25, True)["events"] == 0
+    # 沒設定 Telegram：不排補發，不留檔
+    ring("unset", clear, blocked, 0, False, "telegram")
+    assert not notify.doorbell_pending_path(tmp_path / "unset").exists()
+
+
+def test_isolation_flags_and_shared_mute_file_silence_doorbell(tmp_path: Path) -> None:
+    sent: list[str] = []
+
+    def ring(env: dict[str, str]) -> dict[str, Any]:
+        return notify.process_snapshot_doorbell(
+            tmp_path, _snap(None), _snap(["1 件等你決定"]), channels=["desktop"], env=env, runner=lambda s: (sent.append(s) or True),
+        )
+
+    for flag in ("OMNIKIT_BLIND", "OMNIKIT_EVAL_ISOLATED"):
+        assert ring({flag: "1"})["silenced"] is True, flag
+    mute = tmp_path / "notify" / "mute.json"
+    mute.parent.mkdir(parents=True)
+    mute.write_text('{"all": true}', encoding="utf-8")
+    assert ring({})["silenced"] is True and sent == []
+    mute.write_text('{"all": false}', encoding="utf-8")
+    assert ring({})["sent"] == 1
+
+
 def test_cockpit_poller_triggers_doorbell_and_survives_notify_errors(tmp_path: Path) -> None:
     home = tmp_path / "home"
     state = tmp_path / "state"
