@@ -397,7 +397,7 @@ def search(
         sem_scores = mem_semantic.safe_score_documents(
             sem_backend, query, pool,
             state_dir=state_dir, project_id=pid,
-            timeout_s=float(sem_cfg.get("timeout_s") or 1.5),
+            timeout_s=float(sem_cfg.get("timeout_s") or 1.5), env=env,
         )
         if sem_scores is None:
             scored = fts_passed_docs

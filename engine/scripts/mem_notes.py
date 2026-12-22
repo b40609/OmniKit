@@ -232,7 +232,7 @@ def write_note(
         meta: dict[str, Any] = {
             "id": nid, "title": ttl, "status": "active", "decided_by": who, "domain": proj_domain,
             "valid_from": today, "recorded_at": date.today().isoformat(), "invalid_at": None, "superseded_by": None,
-            "source": mem.redact(source.strip(), state_dir=state_dir, env=env) or None, "tags": [t.strip() for t in (tags or []) if t.strip()],
+            "source": mem.redact(source.strip(), state_dir=state_dir, env=env) or None, "tags": [mem.redact(t.strip(), state_dir=state_dir, env=env) for t in (tags or []) if t.strip()],
             "kind": kind, "verified": "true" if who == "user" else "false", "session": session.strip() or None,
         }
         mem._atomic_write_text(target, mem.format_decision_file(meta, body))
@@ -289,7 +289,7 @@ def supersede(state_dir: Path, project_id: str, old_id: str, *, by: str = "", re
                 return _not_found(old_id)
             mdir = mem.mem_dir(state_dir, pid)
             mdir.mkdir(parents=True, exist_ok=True)
-            row = {"ts": today, "doc_id": old_id, "by": by.strip(), "reason": reason, **({"undo": True} if undo else {})}
+            row = {"ts": today, "doc_id": old_id, "by": by.strip(), "reason": mem.redact(reason, state_dir=state_dir, env=env), **({"undo": True} if undo else {})}
             with (mdir / "superseded.jsonl").open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(row, ensure_ascii=False) + "\n")
     if note is not None:
@@ -340,7 +340,8 @@ def forget(state_dir: Path, project_id: str, doc_id: str, *, reason: str = "", d
         mdir = mem.mem_dir(state_dir, pid)
         mdir.mkdir(parents=True, exist_ok=True)
         with (mdir / "forget.jsonl").open("a", encoding="utf-8") as fh:  # 先留墓碑再刪檔：這個 ID 之後不會再發給別的筆記
-            fh.write(json.dumps({"ts": date.today().isoformat(), "doc_id": doc_id, "reason": reason, "kind": "note",
+            fh.write(json.dumps({"ts": date.today().isoformat(), "doc_id": doc_id, "kind": "note",
+                                 "reason": mem.redact(reason, state_dir=state_dir, env=env),
                                  "domain": own or dom}, ensure_ascii=False) + "\n")
         note["path"].unlink(missing_ok=True)
         with contextlib.suppress(OSError):

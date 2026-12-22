@@ -21,11 +21,15 @@ import inbox
 import mem
 import mem_gate
 import mem_notes
+import mem_optional
 import mem_search
+import mem_semantic
 import omnikit_mem
 
 FAKE = "Zq7" + "Dmy"
 SHORT = FAKE[:2]
+WORD = "secret" + "alpha"  # 純字母的假值
+OTHER = "Kx4" + "Pwb"
 
 LEAKY = [
     # 短密碼
@@ -75,7 +79,59 @@ LEAKY = [
     ("密碼（舊）{f}，換新", [FAKE]), ("登入資訊：acct_u / {f}", ["acct_u", FAKE]), ("<password>{f}</password>", [FAKE]),
     # URI
     ("postgres://acct_u:{f}@db.local:5432/app", [FAKE]), ("redis://:{f}@127.0.0.1:6379", [FAKE]),
+    # R2：.env 鍵名集合與刪行規則一致；值是純字母
+    ("OPENAI_API_KEY_PROD=\n{f}", [FAKE]), ("JWT_PRIVATE_KEY_V2=\n{f}", [FAKE]), ("APPSECRET=\n{f}", [FAKE]), ("MYTOKEN=\n{f}", [FAKE]),
+    (f"API_KEY=\n{WORD}", [WORD]), (f"SECRET_KEY=\n{WORD}", [WORD]),
+    # R2：跳脫過的 JSON、三引號、雙反引號、空引號後面的值
+    ('{{"raw": "{{\\"password\\": \\"{f}\\"}}"}}', [FAKE]), ('{{"raw": "{{\\"密碼\\": \\"{f}\\"}}"}}', [FAKE]),
+    ('備註：password = """{f}"""，其他照舊', [FAKE]), ("password = '''{f}'''", [FAKE]), (f'password = """{{f}}\nsecond_{OTHER}"""', [FAKE, OTHER]),
+    ("password: ``{f}``", [FAKE]), ("password: ``a`{f}``", [FAKE]), ('password: "" {f}', [FAKE]),
+    # R2：說明子句後面的標籤、表頭冒號、多值陣列、YAML 區塊夾中文與 # 開頭的值、成對引號
+    (f"密碼：測試說明 帳密：測試帳號 / {WORD}", [WORD]), ("密碼：測試說明 密碼：小明8317", ["8317"]),
+    ("| 帳號 | 密碼： |\n|---|---|\n| demo | {f} |", [FAKE]), (f'"passwords": ["first_{{f}}", "second_{OTHER}"]', [FAKE, OTHER]),
+    (f'"password": ["{WORD}", "{OTHER}"]', [WORD, OTHER]), ("password: |\n  測試\n  {f}", [FAKE]), (f"password: #prod\n  {WORD}", ["prod", WORD]),
+    ('帳密："acct_u"："{f}"', ["acct_u", FAKE]), ('帳密："acct_u" → "{f}"', ["acct_u", FAKE]),
 ]
+
+# R2 之後自己找的變體：只跑兩個遮罩入口，不逐一走完整條交接流程
+VARIANTS = {
+    "env": [
+        f"AWS_SECRET_ACCESS_KEY=\n{WORD}", f"DBPASSWORD=\n{WORD}", f"DBPASS=\n{WORD}", f"CLIENT_SECRET=\n# 註解\n{FAKE}", f"API_KEY=\n\n\n\n\n\n{FAKE}",
+        f"API_KEY=\\\n{WORD}", f"> API_KEY=\n> {FAKE}", f"export APPSECRET=\n\n{WORD}", f"- API_KEY=\n{FAKE}", f"API_KEY=\nAPI_SECRET=\n{FAKE}",
+        f"JWT_SECRET={WORD}", f"PGPASSWORD={WORD} psql", f"$env:API_KEY = \"{WORD}\"", f"setx API_KEY {FAKE}99", f"token:\n{FAKE}",
+    ],
+    "escaped": [
+        json.dumps(json.dumps({"password": FAKE})), json.dumps(json.dumps(json.dumps({"password": FAKE}))), json.dumps({"密碼": FAKE}),
+        json.dumps({"text": f"帳密：\nacct_u\n{FAKE}"}), json.dumps({"raw": json.dumps({"passwords": [FAKE, WORD]})}), f"password: \\n{FAKE}",
+        f"&quot;password&quot;: &quot;{WORD}&quot;", f'"{{""password"":""{FAKE}""}}"', f'\\"api_key\\": \\"{WORD}\\"', f"\\u0022password\\u0022: \\u0022{FAKE}\\u0022",
+    ],
+    "quotes": [
+        f"password={'""' + '"'}\n{FAKE}\n{'""' + '"'}", f"密碼：```{FAKE}```", f"密碼 ``{FAKE}``", f'password = "Zq7" + "{OTHER}"', f"password: '{FAKE}''{OTHER}'",
+        f'password: "Zq7\nab\n{OTHER}"', f"password = r'{FAKE}'", f"密碼：「」{FAKE}", f'password = ("Zq7"\n  "{OTHER}")',
+    ],
+    "nested": [
+        f'passwords: [\n  "{FAKE}", # 舊\n  "{WORD}"\n]', f"passwords: [{FAKE}, {OTHER}]", f'"passwords": {{"prod": "{FAKE}", "dev": "{WORD}"}}',
+        f"passwords:\n  - {FAKE}\n  - {WORD}", f"passwords:\n  prod: {FAKE}\n  dev: {WORD}", f'credentials = [("acct_u", "{WORD}"), ("b", "{OTHER}")]',
+        f'"password": {{"type": "string", "value": "{WORD}"}}', f'"password": [["{FAKE}"], ["{WORD}"]]', f'"passwords": ["{FAKE}", "{WORD}"',
+        f'{{"name": "password", "value": "{WORD}"}}', f"- name: DB_PASSWORD\n  value: {FAKE}", f'"tokens": {{"a": {{"b": "{WORD}"}}}}',
+    ],
+    "clause": [
+        f"密碼：說明，密碼：說明，密碼：{FAKE}", f"帳密：說明 帳密：acct_u / {FAKE} 帳密：b / {OTHER}", f"密碼：見下 token={FAKE}", f"密碼：先不改 帳密：acct_u / {WORD}",
+        f"帳密：測試帳號 | {WORD}", f"帳密：acct_u ⇒ {FAKE}", f'帳密："acct_u" -> "{WORD}"', f"帳密：<acct_u> <{FAKE}>", f"帳密：demo user\n{FAKE}",
+    ],
+    "table": [
+        f"| 帳號 | 密碼: | 備註 |\n|---|---|---|\n| demo | {FAKE} | x |", f"| 帳號 | **密碼：** |\n|---|---|\n| demo | {FAKE} |", f"| 密碼： | {FAKE} |",
+        f"| 帳號 | 密碼 | 備註 |\n| demo | {FAKE} | x |", f"user,password\nacct,{WORD}", f'"user","password"\n"acct","{FAKE}"', f"帳號\t密碼\nacct\t{FAKE}",
+        f"<td>密碼</td><td>{WORD}</td>", f"<key>password</key>\n<string>{WORD}</string>", f"<Password>\n  {FAKE}\n</Password>",
+    ],
+    "yaml": [
+        f"password: >-\n  說明\n\n  {FAKE}\nhost: x", f"password: !vault |\n  {FAKE}\n  {OTHER}", f"password:\n  # 註解\n  {FAKE}", f"db:\n  password: |\n    測試\n    {FAKE}",
+    ],
+    "command": [
+        f"cmd --password {WORD}", f"cmd --api-key {WORD}", f"CREATE USER a WITH PASSWORD '{WORD}';", f"IDENTIFIED BY '{WORD}'", f'SetPassword("{FAKE}")',
+        f"password for acct is {FAKE}", f"password_prod: {WORD}",
+    ],
+}
 
 
 @pytest.mark.parametrize(("raw", "fakes"), LEAKY)
@@ -130,10 +186,49 @@ def test_redaction_is_idempotent(tmp_path, raw, fakes):
     "密碼先改成必填", "密碼應該用 argon2id", "登入資訊：見內部文件", "<password>請輸入</password>",
     "密碼：不要寫進檔案", "金鑰：由環境變數讀取", "密鑰：交給維運保管", "憑證：放在金鑰圈",
     "| 密碼 | username |\n|---|---|\n| 必填 | 說明 |",
+    "| 欄位 | 密碼： |\n|---|---|\n| 必填 | 說明 |", "密碼：[必填]", "password: {}", "passwords: []", "密碼：測試說明 密碼：不要寫進檔案",
+    "password: { type: String, required: true, minLength: 8 }", "密碼,token\n必填,說明", "const {\n  user,\n  password,\n  email,\n}",
+    'def check_password():\n    """檢查欄位"""\n    return True', "with sync() as pw:\n    page = start()", "secrets: inherit", "max_tokens: 4096",
+    "- API keys, tokens, or passwords\n- emails, account names, or hosts", "cmd --max-thinking-tokens 4096", "user,password\n說明文字,必填",
+    "| `input_tokens` | 289,111 | 少 41.5% |", "tokens = split(text)", "cmd --password <password>", "docker login --password-stdin", "cmd --first-pass yes|no",
+    '{"text": "密碼：不要寫進檔案\\n改選乙案"}', "API_KEY=\n改選乙案", "密碼\n====\n說明",
 ])
 def test_prose_about_passwords_is_kept(tmp_path, text):
     assert anti_rot.redact_sensitive(text) == text
     assert mem.redact(text, state_dir=tmp_path, env={}) == text
+
+
+@pytest.mark.parametrize("group", VARIANTS)
+def test_variants_are_masked_everywhere(tmp_path, group):
+    """R2 的四類問題換個寫法：兩個遮罩入口與提示詞清洗都不得外露，重跑結果不變，前後文留著。"""
+    for raw in VARIANTS[group]:
+        for text in (f"{raw}\n改選乙案。", f"前言 {raw}", f"說明如下：\n{raw}\n\n改選乙案。"):
+            once, summary = anti_rot.redact_sensitive(text), mem.redact(text, state_dir=tmp_path, env={})
+            for out in (once, summary, anti_rot.clean_user_prompt(text)):
+                assert not [x for x in (FAKE, WORD, OTHER, "acct_u") if x in out], (text, out)
+                assert "改選乙案" in out or "改選乙案" not in text, (text, out)
+            assert anti_rot.redact_sensitive(once) == once, text
+            assert mem.redact(summary, state_dir=tmp_path, env={}) == summary, text
+
+
+def test_masked_value_keeps_its_shell():
+    """值已由 cred_redact 遮掉時，後面的 key=value 規則不再改寫，免得多出括號。"""
+    for raw, want in (
+        (f'"passwords": ["{FAKE}", "{OTHER}"]', '"passwords": ["[REDACTED]", "[REDACTED]"]'), (f'password = """{FAKE}"""', 'password = """[REDACTED]"""'),
+        (f'\\"password\\": \\"{FAKE}\\"', '\\"password\\": \\"[REDACTED]\\"'), (f"password: ('{FAKE}')", "password: ('[REDACTED]')"),
+    ):
+        assert anti_rot.redact_sensitive(raw) == want
+
+
+def test_env_line_filter_and_mask_share_one_rule():
+    """會被刪掉的 .env 標籤行，下一行的值一定已經遮過：兩邊用同一份規則，這裡再把各種鍵名實跑一次。"""
+    keys = ("SECRET", "MY_SECRET_9", "xsecretx", "GH_TOKEN_CI", "TOKENS", "API_KEY_OLD_2", "PRIVATE_KEY_PEM_A", "PASSWORDS_X", "passwd1", "APP_PASSWORD_HASH_OLD_V2_B")
+    for key in keys:
+        assert cred_redact.ENV_DROP_RE.search(key)
+        for value in (FAKE, WORD):
+            for prefix in ("", "export ", "set ", "  "):
+                for gap in ("\n", "\n\n\n\n\n\n\n"):
+                    assert value not in anti_rot.clean_user_prompt(f"{prefix}{key}={gap}{value}\n改選乙案。"), (prefix, key, gap)
 
 
 def test_text_after_credential_is_kept():
@@ -179,8 +274,12 @@ def test_long_single_line_stays_linear():
     lambda n: "密碼\naccount" + " " * 6 * n + "X", lambda n: "密碼\n---" + " " * 6 * n + "X", lambda n: "密碼：中" * n,
     lambda n: "| 密碼 |\n|---|\n" * n, lambda n: "密碼「" * n, lambda n: "password/" * n, lambda n: "x credentials\nabc\n" * n,
     lambda n: "SECRET" * n, lambda n: "密碼" + "a" * 6 * n, lambda n: "密碼a" * n + "*" * n, lambda n: " " * 6 * n + "x",
+    lambda n: "\\" * 6 * n, lambda n: '\\"密碼\\":' * n, lambda n: "\\n密碼：" * n, lambda n: "密碼：[" * n, lambda n: '密碼：["a",' * n, lambda n: "密碼：{a:" * n,
+    lambda n: '密碼："""' * n, lambda n: "password: ``" * n, lambda n: "API_KEY=\n\n" * n, lambda n: "user,password\n" * n, lambda n: "password," * n,
+    lambda n: "| 密碼： " * n, lambda n: "password:\n  a: b\n" * n, lambda n: "密碼：測試說明 " * n, lambda n: "def password(" * n, lambda n: "# 密碼：\n" * n, lambda n: "\n" * 6 * n + "x",
 ], ids=["label-spaces", "rule-spaces", "clause", "tables", "open-quote", "slash", "header-lines", "env-name", "url-scheme",
-        "stars", "spaces"])
+        "stars", "spaces", "backslashes", "escaped-label", "escaped-newline", "open-list", "open-list-quoted", "open-map",
+        "triple-quote", "double-tick", "env-blank", "csv-rows", "csv-cells", "pipe-label", "nested-map", "clause-labels", "def-line", "comments", "newlines"])
 def test_redaction_time_stays_linear(tmp_path, make):
     """R1 審查的平方級輸入（15 KB 曾要 3 到 12 秒）放大到約 100 KB：平方級會是數分鐘，線性遠低於門檻。"""
     text = make(17_000)
@@ -284,6 +383,72 @@ def test_old_memory_is_masked_on_every_read_path(old_memory):
     _clean(omnikit_mem._list_rows(state, "Demo", "", 20, env=env), "鯨魚")
     _clean(inbox.collect_project_considered(state, "Demo"), "鯨魚", "太貴")
     _clean(mem_notes.render_start(state, "Demo", "", env=env), "鯨魚")
+
+
+def test_semantic_backends_never_receive_old_plaintext(old_memory):
+    """R2：索引與對話原文庫是舊規則寫的，交給自訂後端或向量模型前要先遮（查詢字串也是）。"""
+    state, env, home = (old_memory[k] for k in ("state", "env", "home"))
+    index = mem.mem_dir(state, "Demo") / "index.sqlite"
+    seen, embedded = [], []
+
+    def scorer(query, docs):
+        seen.append((query, [dict(d) for d in docs]))
+        return {mem_semantic.doc_score_key(d): 0.9 for d in docs}
+
+    def embed(texts, _timeout):
+        embedded.extend(texts)
+        return [[1.0, 0.5] for _ in texts]
+
+    assert FAKE.encode() in index.read_bytes()
+    query = f"鯨魚儀表板 {OLD_CRED}"
+    _clean(mem_search.search(state, "Demo", query, env=env, home=home, semantic_backend=scorer)["results"], "鯨魚")
+    assert any(d["kind"] == "episodic" for d in seen[0][1]) and any(d["kind"] != "episodic" for d in seen[0][1])
+    _clean([[q, docs] for q, docs in seen], "鯨魚")
+
+    backend = mem_semantic.EmbeddingSemanticBackend(name="ollama", model="toy", embed_fn=embed)
+    _clean(mem_search.search(state, "Demo", query, env=env, home=home, semantic_backend=backend)["results"], "鯨魚")
+    mem_optional.configure_project(state, "Demo", semantic_enabled=True, semantic_provider="custom", env=env, home=home)
+    built = mem_semantic.build_semantic_index(state, "Demo", backend=backend, env=env, home=home)
+    assert built["ok"] and built["indexed"] >= 4, built
+    _clean(embedded, "鯨魚")
+    # 預建與查詢用同一份遮過的文字：摘要對得上，查詢時只需要算查詢字串
+    embedded.clear()
+    mem_search.search(state, "Demo", "鯨魚儀表板", env=env, home=home, semantic_backend=backend)
+    assert embedded == ["鯨魚儀表板"]
+
+
+def test_note_only_project_rebuilds_stale_index(tmp_path):
+    """只有踩坑筆記的專案：規則變嚴後 recall 一樣要重建索引（R2 P2-3）。"""
+    env = homes.isolated_environ(tmp_path / "home")
+    with pytest.MonkeyPatch.context() as old:
+        old.setattr(cred_redact, "redact", lambda s, *_a, **_k: s)
+        old.setattr(cred_redact, "RULES_VERSION", 0)
+        mem_notes.write_note(tmp_path, "Demo", "pitfall", f"鯨魚儀表板踩坑。{OLD_CRED}", title="鯨魚儀表板踩坑", env=env)
+    db = mem.mem_dir(tmp_path, "Demo") / "index.sqlite"
+    assert FAKE.encode() in db.read_bytes()
+    _clean(mem.recall(tmp_path, "Demo", "鯨魚儀表板", env=env), "鯨魚")
+    assert FAKE.encode() not in db.read_bytes()
+
+
+def test_tags_and_reasons_are_masked_before_writing(tmp_path):
+    env = homes.isolated_environ(tmp_path / "home")
+    note = mem_notes.write_note(tmp_path, "Demo", "pitfall", "鯨魚儀表板踩坑", tags=[f"密碼：{FAKE}", "鯨魚"], env=env)["id"]
+    kept = mem_notes.write_note(tmp_path, "Demo", "summary", "鯨魚儀表板摘要", env=env)["id"]
+    did = mem.decide(tmp_path, "Demo", title="改用金鑰圈", why="避免外洩", revisit_when="換工具時", decided_by="user", tags=[OLD_CRED, "鯨魚"], env=env)["id"]
+    assert mem.retract(tmp_path, "Demo", did, reason=f"寫錯 {OLD_CRED}", env=env)["ok"]
+    assert mem_notes.forget(tmp_path, "Demo", note, reason=f"含 {OLD_CRED}", env=env)["ok"]
+    mem.forget_doc(tmp_path, "Demo", kept, reason=f"含 {OLD_CRED}")
+    files = [p for p in tmp_path.rglob("*") if p.is_file()]
+    assert files and not [p.name for p in files if FAKE.encode() in p.read_bytes()]
+    assert any("撤回理由" in p.read_text(encoding="utf-8") for p in files if p.suffix == ".md")
+
+
+def test_render_masks_bindings_given_directly():
+    """R2 P2-3：沒經過 load_anchors 的 doc 直接輸出，實體標題也要遮。"""
+    doc = anti_rot.empty_anchors("direct")
+    doc["entity_bindings"] = [{"entity": f"密碼：{FAKE}", "path": "docs/plan.md", "op": "write"}, {"entity": "計畫", "path": "docs/ok.md", "op": "read"}]
+    out = anti_rot.render_six_checks(doc, trigger="handoff")
+    assert FAKE not in out and "docs/plan.md" in out and "計畫" in out
 
 
 def test_index_is_rebuilt_when_redaction_rules_change(old_memory):

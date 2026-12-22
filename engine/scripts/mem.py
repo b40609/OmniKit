@@ -395,7 +395,7 @@ def forget_doc(state_dir: Path, project_id: str, doc_id: str, reason: str = "", 
     """索引層遺忘（不刪 Git 決策檔，記錄墓碑並立即剔除 SQLite 索引）。"""
     mdir = mem_dir(state_dir, project_id)
     mdir.mkdir(parents=True, exist_ok=True)
-    row = {"ts": date.today().isoformat(), "doc_id": doc_id, "reason": reason, **({"domain": domain} if domain else {})}  # 那一筆寫下時的領域
+    row = {"ts": date.today().isoformat(), "doc_id": doc_id, "reason": redact(reason, state_dir=state_dir), **({"domain": domain} if domain else {})}  # 那一筆寫下時的領域
     with mem_lock(state_dir, project_id):
         with (mdir / "forget.jsonl").open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -667,7 +667,7 @@ def recall(
     for cur_pid in target_pids:
         mdir, pdir = mem_dir(state_dir, cur_pid), status_proj_dir(state_dir, cur_pid)
         idx_db, cur_domain = mdir / "index.sqlite", mem_gate.infer_domain(cur_pid, str(pdir))
-        has_sources = any((pdir / s).is_dir() for s in ("decisions", "specs", "handoffs", "reports"))
+        has_sources = any((pdir / s).is_dir() for s in ("decisions", "specs", "handoffs", "reports", *mem_notes.NOTE_FOLDERS))
         if has_sources and any(_index_integrity_state(idx_db, compute_source_digest(state_dir, cur_pid, cur_domain))):
             with contextlib.suppress(OSError, sqlite3.Error):
                 rebuild_index(state_dir, cur_pid, domain=cur_domain, env=e)
@@ -738,7 +738,7 @@ def decide(
             "recorded_at": date.today().isoformat(), "invalid_at": None, "supersedes": sup_list,
             "superseded_by": None, "why": redact(why.strip(), state_dir=state_dir, env=env),
             "revisit_when": redact(revisit_when.strip(), state_dir=state_dir, env=env),
-            "source": redact(source.strip(), state_dir=state_dir, env=env) or None, "tags": [t.strip() for t in (tags or []) if t.strip()],
+            "source": redact(source.strip(), state_dir=state_dir, env=env) or None, "tags": [redact(t.strip(), state_dir=state_dir, env=env) for t in (tags or []) if t.strip()],
         }
         _atomic_write_text(target, format_decision_file(meta, redact(body, state_dir=state_dir, env=env)))
         superseded_paths: list[str] = []
@@ -766,7 +766,7 @@ def retract(state_dir: Path, project_id: str, decision_id: str, *, reason: str =
             if str(d["meta"].get("id")) == decision_id:
                 d["meta"].update({"status": "retracted", "invalid_at": date.today().isoformat()})
                 if reason:
-                    d["body"] = (d["body"] + f"\n\n撤回理由：{reason}").strip()
+                    d["body"] = (d["body"] + f"\n\n撤回理由：{redact(reason, state_dir=state_dir, env=env)}").strip()
                 _atomic_write_text(d["path"], format_decision_file(d["meta"], d["body"]))
                 found = d
                 break

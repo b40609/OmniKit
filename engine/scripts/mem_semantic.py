@@ -14,6 +14,7 @@
    - 候選文件在送入語意計分前，已先強制剔除 forgotten 墓碑、跨領域（工作與個人永不互通）、retracted 與 proposed；
    - HTTP 語意端點強制限制為本機 loopback（127.0.0.1、localhost、::1）且禁止跨位址重導向；
    - 查詢期間全程唯讀（只以 mem._ro_connect 開啟 SQLite，對磁碟 0 寫入）；向量快取庫 semantic.sqlite 僅由顯式指令建立；
+   - 查詢與候選文件的文字交給後端（含本機模型與自訂函式）前先遮罩；索引與對話原文庫可能是舊遮罩規則寫的；
    - 混合重排後完整維持預設層之 <= 960 bytes 輸出硬上限、已取代排後，以及 agent 記憶「未驗證，用前先查」標註。
 """
 from __future__ import annotations
@@ -447,6 +448,23 @@ def load_eligible_truth_docs_readonly(
     return out
 
 
+# 後端靠這兩個欄位回報分數，不能改；其餘文字欄位一律先遮
+_ID_FIELDS = frozenset({"doc_id", "_pid"})
+
+
+def _redacted_docs(docs: list[dict[str, Any]], *, state_dir: Path | None, env: dict[str, str] | None) -> list[dict[str, Any]]:
+    """交給後端用的副本，原本的 docs 不動：文字欄位先遮罩；命中位置等內部欄位的鍵就是查詢詞，整個拿掉。"""
+    seen: dict[str, str] = {}
+
+    def clean(v: str) -> str:
+        if v not in seen:
+            seen[v] = mem.redact(v, state_dir=state_dir, env=env)
+        return seen[v]
+
+    return [{k: clean(v) if isinstance(v, str) and k not in _ID_FIELDS else v
+             for k, v in d.items() if not isinstance(v, (dict, list))} for d in docs]
+
+
 def safe_score_documents(
     backend: SemanticBackend,
     query: str,
@@ -455,9 +473,11 @@ def safe_score_documents(
     state_dir: Path | None = None,
     project_id: str = "",
     timeout_s: float = 1.5,
+    env: dict[str, str] | None = None,
 ) -> dict[str, float] | None:
-    """安全執行語意計分：任何例外、逾時或型別錯誤一律吞掉並回傳 None，由呼叫端無縫退回 FTS5。"""
+    """安全執行語意計分：查詢與文件先遮罩再交給後端；任何例外、逾時或型別錯誤一律吞掉並回傳 None，由呼叫端無縫退回 FTS5。"""
     try:
+        query, docs = mem.redact(query, state_dir=state_dir, env=env), _redacted_docs(docs, state_dir=state_dir, env=env)
         raw = backend.score_documents(query, docs, state_dir=state_dir, project_id=project_id, timeout_s=timeout_s)
         if not isinstance(raw, Mapping):
             return None
@@ -523,7 +543,7 @@ def build_semantic_index(
 
     model_key = emb_backend.model or emb_backend.name
     timeout_s = float(cfg.get("timeout_s") or 5.0)
-    texts = [str(d["_text"])[:MAX_EMBED_CHARS] for d in docs]
+    texts = [mem.redact(str(d["_text"]), state_dir=state_dir, env=env)[:MAX_EMBED_CHARS] for d in docs]  # 先遮再截，和查詢時算的摘要一致
     try:
         vectors = emb_backend.embed(texts, max(timeout_s, 5.0)) if texts else []
     except Exception as exc:  # noqa: BLE001
@@ -545,11 +565,11 @@ def build_semantic_index(
             )
             conn.execute("INSERT INTO meta(k, v) VALUES ('schema', ?)", (str(SEMANTIC_SCHEMA),))
             count = 0
-            for d, vec in zip(docs, vectors):
+            for d, text, vec in zip(docs, texts, vectors, strict=True):
                 blob = _pack_vector(vec)
                 conn.execute(
                     "INSERT OR REPLACE INTO vectors(doc_id, model, content_digest, vec) VALUES (?,?,?,?)",
-                    (str(d["doc_id"]), model_key, _content_digest(str(d["_text"])[:MAX_EMBED_CHARS]), blob),
+                    (str(d["doc_id"]), model_key, _content_digest(text), blob),
                 )
                 count += 1
             conn.commit()
