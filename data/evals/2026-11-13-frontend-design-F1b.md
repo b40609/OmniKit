@@ -33,7 +33,7 @@ OmniKit 的線上看板：`engine/scripts/build.py` 的 `page()` 產生 HTML，�
 ## 設定
 
 - 每組一份 OmniKit `69233a1` 的副本（`git archive`，在 repo 外），只差 skill，放在副本的 `.agents/skills/<名稱>/`，提示要求先讀它的 SKILL.md。skill 的版本跟第一輪一樣：frontend-design `2c5958e`、taste-skill `f6b7657`、unslop `97daa3e`。
-- 執行：T3 子對話，`retis` 的 Claude（provider `claudeAgent_2`），Opus 5.5，三組同一個提示，依序跑，每組前後讀 `retis` 的 `/usage`。
+- 執行：T3 子對話，`cl_c` 的 Claude（provider `claudeAgent_2`），Opus 5.5，三組同一個提示，依序跑，每組前後讀 `cl_c` 的 `/usage`。
 - 評審：Gemini 4 Hydrogen（T3 子對話）。
 
 ## 結果
@@ -81,7 +81,7 @@ Y 把 134 個工具名稱從標題標籤改成一般文字，文字全都還在�
 
 使用者看重第一眼的質感與長期實用，Gemini 的提示偏重「找得到工具」；兩邊量的東西不同，照規則以使用者為準。
 
-### 額度消耗（retis 的 Claude，Opus 5.5，依執行順序）
+### 額度消耗（cl_c 的 Claude，Opus 5.5，依執行順序）
 
 | 組 | 秒數 | 5 小時額度 | 週額度 |
 |---|---|---|---|

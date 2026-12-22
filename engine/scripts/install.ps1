@@ -986,8 +986,8 @@ print(json.dumps(sys.argv[3:]))
       $env:GIT_CONFIG_NOSYSTEM = '1'
       [IO.File]::WriteAllText($env:GIT_CONFIG_GLOBAL, '', $utf8)
       $idUnset = Get-GitIdentityCheck $idRepo
-      git -C $idRepo config user.name 'Kai'
-      git -C $idRepo config user.email 'kai@example.com'
+      git -C $idRepo config user.name 'Demo'
+      git -C $idRepo config user.email 'demo@example.com'
       $idPriv = Get-GitIdentityCheck $idRepo
       git -C $idRepo config user.email '244623678+b40609@users.noreply.github.com'
       $idNoreply = Get-GitIdentityCheck $idRepo

@@ -227,7 +227,7 @@ def t3_codex_shadow_shared_keys(home, *, exclude_default=True, environ=None):
     """回傳處於 T3 authOverlay 模式的 sharedHomePath 正規化索引：{normcase_path: [(iid, shadow_path), ...]}。
 
     預設 exclude_default=True 排除 ~/.codex 主目錄（主帳號本身就會讀寫 ~/.codex，真正須防外部 CLI
-    寫出 .tmp 撞死 shadow 的是獨立的次要 sharedHomePath，例如 ~/.codex-anne）。
+    寫出 .tmp 撞死 shadow 的是獨立的次要 sharedHomePath，例如 ~/.codex-b）。
     """
     default_key = os.path.normcase(str(canonical(home / ".codex")))
     mapping = {}
@@ -485,7 +485,7 @@ def selftest():
 
     with tempfile.TemporaryDirectory() as t:
         h = Path(t)
-        for d in (".claude", ".codex", ".gemini", ".claude-kai", ".claude-retis", ".claude-unlisted", ".claude-mem",
+        for d in (".claude", ".codex", ".gemini", ".claude-b", ".claude-c", ".claude-unlisted", ".claude-mem",
                   ".codex-work", "envclaude", ".omnikit"):
             (h / d).mkdir(parents=True)
         for f in (".claude-unlisted/.claude.json", ".claude-mem/settings.json", ".claude.json"):
@@ -497,8 +497,8 @@ def selftest():
         t3.parent.mkdir(parents=True)
         t3.write_text(json.dumps({"providerInstances": {
             "claudeAgent": {"driver": "claudeAgent"},
-            "kai": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-kai"}},
-            "retis": {"driver": "claudeAgent", "config": {"homePath": str(h / ".claude-retis")}},
+            "cl_b": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-b"}},
+            "cl_c": {"driver": "claudeAgent", "config": {"homePath": str(h / ".claude-c")}},
             "same": {"driver": "claudeAgent", "config": {"homePath": "~/.claude"}},
             "gone": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-gone"}},
             "agy": {"driver": "antigravity"},
@@ -512,40 +512,40 @@ def selftest():
               names == [
                   ("claude-code", "envclaude", True),
                   ("codex", ".codex-work", True),
-                  ("claude-code", ".claude-kai", True),
-                  ("claude-code", ".claude-retis", True),
+                  ("claude-code", ".claude-b", True),
+                  ("claude-code", ".claude-c", True),
                   ("antigravity", agy.name, False),
                   ("antigravity", agy0, False),
               ])
         check("T3 Antigravity 實例列舉正常且無錯誤", t3_antigravity_profiles(h)[1] is None)
 
         # T3 Codex authOverlay shadow 偵測與實體重疊衝突檢查
-        (h / ".codex-anne" / ".tmp").mkdir(parents=True)
-        (h / ".codex-anne" / "tmp").mkdir(parents=True)
-        (h / ".codex-anne" / "skills").mkdir(parents=True)
-        (h / ".codex-anne" / "goals_1.sqlite-shm").write_text("shm", encoding="utf-8")
-        (h / ".codex-anne" / "auth.json").write_text("{}", encoding="utf-8")
-        (h / ".codex-anne" / "models_cache.oai.json").write_text("{}", encoding="utf-8")
-        (h / ".codex-anne" / "mcp-oauth-locks").mkdir(parents=True)
+        (h / ".codex-b" / ".tmp").mkdir(parents=True)
+        (h / ".codex-b" / "tmp").mkdir(parents=True)
+        (h / ".codex-b" / "skills").mkdir(parents=True)
+        (h / ".codex-b" / "goals_1.sqlite-shm").write_text("shm", encoding="utf-8")
+        (h / ".codex-b" / "auth.json").write_text("{}", encoding="utf-8")
+        (h / ".codex-b" / "models_cache.oai.json").write_text("{}", encoding="utf-8")
+        (h / ".codex-b" / "mcp-oauth-locks").mkdir(parents=True)
         (h / ".codex-direct" / ".tmp").mkdir(parents=True)
-        anne_shadow = h / ".t3" / "userdata" / "providers" / "codex" / "codex_anne" / "shadow"
-        (anne_shadow / ".tmp").mkdir(parents=True)
-        (anne_shadow / "tmp").mkdir(parents=True)
-        (anne_shadow / "plugins").mkdir(parents=True)  # KNOWN_SHARED_DIRECTORIES 即使 shared 尚未建立也要抓出衝突
-        (anne_shadow / "goals_1.sqlite-shm").write_text("shm", encoding="utf-8")
-        (anne_shadow / "auth.json").write_text("{}", encoding="utf-8")
-        (anne_shadow / "models_cache.oai.json").write_text("{}", encoding="utf-8")
-        (anne_shadow / "mcp-oauth-locks").mkdir(parents=True)
+        b_shadow = h / ".t3" / "userdata" / "providers" / "codex" / "codex_b" / "shadow"
+        (b_shadow / ".tmp").mkdir(parents=True)
+        (b_shadow / "tmp").mkdir(parents=True)
+        (b_shadow / "plugins").mkdir(parents=True)  # KNOWN_SHARED_DIRECTORIES 即使 shared 尚未建立也要抓出衝突
+        (b_shadow / "goals_1.sqlite-shm").write_text("shm", encoding="utf-8")
+        (b_shadow / "auth.json").write_text("{}", encoding="utf-8")
+        (b_shadow / "models_cache.oai.json").write_text("{}", encoding="utf-8")
+        (b_shadow / "mcp-oauth-locks").mkdir(parents=True)
         if os.name == "nt":
             import _winapi
-            _winapi.CreateJunction(str(h / ".codex-anne" / "skills"), str(anne_shadow / "skills"))
+            _winapi.CreateJunction(str(h / ".codex-b" / "skills"), str(b_shadow / "skills"))
         else:
-            os.symlink(h / ".codex-anne" / "skills", anne_shadow / "skills")
+            os.symlink(h / ".codex-b" / "skills", b_shadow / "skills")
         main_shadow = h / ".codex-main-shadow"
         (main_shadow / "logs").mkdir(parents=True)
         t3.write_text(json.dumps({"providerInstances": {
             "codex": {"driver": "codex", "enabled": True, "config": {"shadowHomePath": "~/.codex-main-shadow"}},
-            "codex_anne": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
+            "codex_b": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-b"}},
             "codex_managed_env": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}, "environment": {"CODEX_HOME": "~/.codex-env-ignored"}},
             "codex_shadow_env": {"driver": "codex", "enabled": True, "config": {"shadowHomePath": "~/.codex-env-shadow"}, "environment": {"CODEX_HOME": "~/.codex-env"}},
             "codex_direct": {"driver": "codex", "enabled": True, "config": {"homePath": "~/.codex-direct"}},
@@ -554,17 +554,17 @@ def selftest():
         overlays = t3_codex_shadow_overlays(h)
         overlay_map = {iid: shared for iid, shared, _ in overlays}
         shared_keys = t3_codex_shadow_shared_keys(h)
-        anne_key = os.path.normcase(str(canonical(h / ".codex-anne")))
+        b_key = os.path.normcase(str(canonical(h / ".codex-b")))
         env_key = os.path.normcase(str(canonical(h / ".codex-env")))
         ignored_env_key = os.path.normcase(str(canonical(h / ".codex-env-ignored")))
         direct_key = os.path.normcase(str(canonical(h / ".codex-direct")))
-        conflicts = t3_codex_shadow_conflicts(h / ".codex-anne", anne_shadow)
+        conflicts = t3_codex_shadow_conflicts(h / ".codex-b", b_shadow)
         main_conflicts = t3_codex_shadow_conflicts(h / ".codex", main_shadow)
         check("T3 Codex authOverlay 收錄 managed／shadowHomePath（managed 忽略 environment.CODEX_HOME，非 managed 才取用），排除 direct 與停用實例",
-              set(overlay_map) == {"codex", "codex_anne", "codex_managed_env", "codex_shadow_env"}
+              set(overlay_map) == {"codex", "codex_b", "codex_managed_env", "codex_shadow_env"}
               and overlay_map["codex_managed_env"] == canonical(h / ".codex")
               and overlay_map["codex_shadow_env"] == canonical(h / ".codex-env")
-              and anne_key in shared_keys and env_key in shared_keys
+              and b_key in shared_keys and env_key in shared_keys
               and ignored_env_key not in shared_keys and direct_key not in shared_keys)
         check("T3 Codex shadow 衝突精準抓出 .tmp、*.sqlite-shm 與 KNOWN_SHARED_DIRECTORIES，放行 junction／tmp／private／replaceable",
               conflicts == [".tmp", "goals_1.sqlite-shm", "plugins"]

@@ -248,16 +248,16 @@ def selftest():
 
     with tempfile.TemporaryDirectory() as t:
         h, state = Path(t) / "home", Path(t) / "state"
-        for d in (".claude", ".claude-kai", ".claude-new"):
+        for d in (".claude", ".claude-b", ".claude-new"):
             (h / d).mkdir(parents=True)
         t3 = h / ".t3" / "userdata" / "settings.json"
         t3.parent.mkdir(parents=True)
         t3.write_text(json.dumps({"providerInstances": {
-            "kai": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-kai"}},
+            "cl_b": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-b"}},
             "newc": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-new"}},
             "agy_new": {"driver": "antigravity"},
         }}), encoding="utf-8")
-        (h / ".claude-kai" / "CLAUDE.md").write_text(f"{profiles.BEGIN}\n@x\n{profiles.END}\n", encoding="utf-8")
+        (h / ".claude-b" / "CLAUDE.md").write_text(f"{profiles.BEGIN}\n@x\n{profiles.END}\n", encoding="utf-8")
         agy_dir = homes.t3_antigravity_dir(h, "agy_new")
         (agy_dir / "config").mkdir(parents=True)
 
@@ -270,8 +270,8 @@ def selftest():
         state.mkdir(parents=True)
         (state / "config.json").write_text(json.dumps({"agents": ["claude-code"]}), encoding="utf-8")
         msg = check(state, h, {}, 1000, fake)
-        ok("有尚未接上的 .claude-new：背景跑 sync.py sync --background，已接上的 .claude-kai 不重報",
-           msg is not None and ".claude-new" in msg and ".claude-kai" not in msg.split("，已在")[0]
+        ok("有尚未接上的 .claude-new：背景跑 sync.py sync --background，已接上的 .claude-b 不重報",
+           msg is not None and ".claude-new" in msg and ".claude-b" not in msg.split("，已在")[0]
            and len(calls) == 1 and calls[0][-3:] == [str(ROOT / "engine" / "scripts" / "sync.py"), "sync", "--background"])
         ok("同一組 6 小時內不重跑", check(state, h, {}, 1000 + 3600, fake) is None and len(calls) == 1)
         (h / ".claude-new" / "CLAUDE.md").write_text(f"{profiles.BEGIN}\n@x\n{profiles.END}\n", encoding="utf-8")

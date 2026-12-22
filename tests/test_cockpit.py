@@ -1050,7 +1050,7 @@ def test_isolated_home_never_touches_config_dirs_named_by_env(short_tmp: Path, m
     import kit as kit_mod  # type: ignore
 
     real = short_tmp / "real"
-    claude_real = real / ".claude-retis"
+    claude_real = real / ".claude-c"
     codex_real = real / ".codex-alt"
     t3_real = real / ".t3"
     for d in (claude_real / "skills", codex_real, t3_real / "userdata"):
@@ -1125,7 +1125,7 @@ def test_isolated_profile_restore_writes_only_isolated_home(short_tmp: Path, mon
         "codex": real / ".codex" / "AGENTS.md",
         "antigravity": real / ".gemini" / "GEMINI.md",
     }
-    other_account = real / ".claude-kai"
+    other_account = real / ".claude-b"
     for p in [*real_rules.values(), other_account / "CLAUDE.md"]:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text("# 使用者真規則\n", encoding="utf-8")

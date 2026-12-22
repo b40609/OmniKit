@@ -35,7 +35,7 @@ LinePort 的控制台：`yomi-probe/index.html` 一個檔（約 99 KB，CSS 與 
 
 ## 設定
 
-- 執行：T3 子對話，`retis` 的 Claude（provider `claudeAgent_2`），Opus 5.5，三組同一個提示，依序跑，每組前後讀 `retis` 的 `/usage`。skill 版本跟前兩輪一樣。
+- 執行：T3 子對話，`cl_c` 的 Claude（provider `claudeAgent_2`），Opus 5.5，三組同一個提示，依序跑，每組前後讀 `cl_c` 的 `/usage`。skill 版本跟前兩輪一樣。
 - 不給方向文件，看各 skill 自己定方向的能力。
 - 另外：taste-skill 在 CatOS（同第一輪的副本與假後端）不給方向文件、自由發揮一次，只給使用者看，不進判定。
 
@@ -99,14 +99,14 @@ LinePort 的控制台：`yomi-probe/index.html` 一個檔（約 99 KB，CSS 與 
 
 ### taste-skill 在 CatOS 自由發揮（只給使用者看，不進判定）
 
-不給方向文件，同第一輪的副本與假後端。約 27 分鐘，17 個檔（+807／−793），型別檢查與建置通過，用了 retis 週額度約 3%。它沒有做成行銷頁，自己判斷這是盯盤用的操作台，保留黑金深色與面板工作台，跟原版很接近。使用者看完：「普普通通」。
+不給方向文件，同第一輪的副本與假後端。約 27 分鐘，17 個檔（+807／−793），型別檢查與建置通過，用了 cl_c 週額度約 3%。它沒有做成行銷頁，自己判斷這是盯盤用的操作台，保留黑金深色與面板工作台，跟原版很接近。使用者看完：「普普通通」。
 
 ### 試用的設定（2026-11-14）
 
 - 已安裝：taste-skill 用官方 plugin（Claude Code 與 Codex，2.5.1）；unslop 照 README 複製到 Claude Code 與 Codex／Antigravity 的 skill 資料夾（`97daa3e`）。OmniKit 的「換」只處理週報建議裡的候選，這兩張卡沒有安裝資訊，所以沒走那條路。
 - ryan 的規則改成：前端介面預設 unslop；網頁或使用者明確要求高質感時才用 taste-skill，用在工具介面仍以功能優先。
 
-### 額度消耗（retis 的 Claude，Opus 5.5，依執行順序）
+### 額度消耗（cl_c 的 Claude，Opus 5.5，依執行順序）
 
 | 組 | 秒數 | 5 小時額度 | 週額度 |
 |---|---|---|---|

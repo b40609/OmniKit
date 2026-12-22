@@ -955,7 +955,7 @@ def test_p1_2_annotation_fingerprint_collision_isolation_and_validation(isolated
     lp = dispatch.log_path(isolated_state)
     row_a = {
         "ts": "2026-11-20T00:00:00+00:00", "task": "readonly", "level": "medium", "class": "gemini-flash",
-        "model": "gemini-3.8-flash", "thinking": "high", "instance": "antigravity_ryan",
+        "model": "gemini-3.8-flash", "thinking": "high", "instance": "antigravity_main",
         "verdict": "pass", "first_pass": True, "retries": 0, "escalations": 0, "final_class": "gemini-flash",
         "note": "第一筆正常通過",
     }

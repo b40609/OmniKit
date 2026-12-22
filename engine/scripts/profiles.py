@@ -991,32 +991,32 @@ def selftest():
 
         # 其他 Claude 設定目錄：CLAUDE_CONFIG_DIR 與 T3 Code 的 Claude 實例 homePath
         chome = tmp / "chome"
-        for d in (".claude", ".claude-kai", ".claude-retis", "env-claude"):
+        for d in (".claude", ".claude-b", ".claude-c", "env-claude"):
             (chome / d).mkdir(parents=True)
         t3 = chome / ".t3" / "userdata" / "settings.json"
         write(t3, json.dumps({"providerInstances": {
             "claudeAgent": {"driver": "claudeAgent"},
-            "kai": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-kai"}},
-            "retis": {"driver": "claudeAgent", "config": {"homePath": str(chome / ".claude-retis")}},
+            "cl_b": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-b"}},
+            "cl_c": {"driver": "claudeAgent", "config": {"homePath": str(chome / ".claude-c")}},
             "same": {"driver": "claudeAgent", "config": {"homePath": "~/.claude"}},
             "gone": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-gone"}},
             "agy": {"driver": "antigravity", "config": {"homePath": "~/.claude-agy"}}}}))
         found = claude_homes(chome, {"CLAUDE_CONFIG_DIR": str(chome / "env-claude")})
         check("claude_homes：CLAUDE_CONFIG_DIR 與 T3 的 Claude 實例都找到；~/.claude、不存在的、非 Claude 的不算",
-              [h.name for h in found] == ["env-claude", ".claude-kai", ".claude-retis"])
+              [h.name for h in found] == ["env-claude", ".claude-b", ".claude-c"])
         check("claude_homes：沒有 T3 設定也沒有環境變數就是空的", claude_homes(tmp / "nohome", {}) == [])
         write(t3, "{壞掉")
         check("claude_homes：T3 設定壞掉不會失敗", claude_homes(chome, {}) == [])
         extra = [h / "CLAUDE.md" for h in found]
-        write(extra[1], "# Kai 自己的規則\n")
+        write(extra[1], "# cl_b 自己的規則\n")
         lines = apply(data, state, paths, agents=["claude-code"], claude_extra=extra, skillshare_config=legacy_config)
         block = claude_block(data, state, chosen(state) or DEFAULT)
         check("其他 Claude 設定目錄也放同一個受管區塊，原本的內容留著",
-              all(text(p).startswith(block) for p in extra) and text(extra[1]).endswith("# Kai 自己的規則\n")
+              all(text(p).startswith(block) for p in extra) and text(extra[1]).endswith("# cl_b 自己的規則\n")
               and "另外 3 個設定目錄" in lines[0])
         check("其他 Claude 設定目錄：拿掉區塊時，只剩區塊的刪掉、有自己內容的留著",
               bool(disconnect_block(extra[0])) and not extra[0].exists()
-              and bool(disconnect_block(extra[1])) and text(extra[1]) == "# Kai 自己的規則\n")
+              and bool(disconnect_block(extra[1])) and text(extra[1]) == "# cl_b 自己的規則\n")
 
         # 其他 Codex 設定目錄（CODEX_HOME）：同步時區塊被拿掉的不加回去；這次才找到的可以接手，原本的先備份
         cx_old, cx_new = chome / "cx-old" / "AGENTS.md", chome / "cx-new" / "AGENTS.md"

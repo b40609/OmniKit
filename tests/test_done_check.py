@@ -913,9 +913,9 @@ def _replay_home(tmp_path: Path):
     st = tmp_path / "replay-state"
     cwd = str(work)
     transcript_with_writes(home / ".claude" / "projects" / "p", time.time() - 60, [], "a.jsonl", NO_RECEIPT, cwd)
-    transcript_with_writes(home / ".claude-kai" / "projects" / "p", time.time() - 60, [], "b.jsonl",
+    transcript_with_writes(home / ".claude-b" / "projects" / "p", time.time() - 60, [], "b.jsonl",
                            receipt(scope=None), cwd)
-    transcript_with_writes(home / ".claude-kai" / "projects" / "p" / "s1" / "subagents", time.time() - 60, [],
+    transcript_with_writes(home / ".claude-b" / "projects" / "p" / "s1" / "subagents", time.time() - 60, [],
                            "c.jsonl", NO_RECEIPT, cwd)
     other = tmp_path / "custom-config"
     transcript_with_writes(other / "projects" / "p", time.time() - 60, [], "d.jsonl", NO_RECEIPT, cwd)
@@ -931,7 +931,7 @@ def test_replay_scans_every_claude_config_dir_and_counts_rule_codes(tmp_path):
     assert rep["skipped_no_cwd"] == 1
     assert rep["would_block"] == 3
     assert rep["by_rule"] == {"no-receipt": 2, "no-scope": 1}
-    assert rep["by_config_dir"] == {".claude": 1, ".claude-kai": 1, "custom-config": 1}
+    assert rep["by_config_dir"] == {".claude": 1, ".claude-b": 1, "custom-config": 1}
 
 
 def test_replay_since_filters_old_transcripts(tmp_path):
@@ -950,7 +950,7 @@ def test_replay_cli_reads_claude_config_dir_and_since(tmp_path):
     proc = subprocess.run([sys.executable, str(SCRIPTS / "done_check.py"), "--replay", "--json", "--since", "2026-01-01"],
                           capture_output=True, text=True, encoding="utf-8", env=env, check=False)
     assert proc.returncode == 0, proc.stderr
-    assert json.loads(proc.stdout)["by_config_dir"] == {".claude": 1, ".claude-kai": 1, "custom-config": 1}
+    assert json.loads(proc.stdout)["by_config_dir"] == {".claude": 1, ".claude-b": 1, "custom-config": 1}
 
 
 def test_fake_green_rules_match_wiring_audit():

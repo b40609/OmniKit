@@ -7,7 +7,7 @@
 
 | # | 決定 | 結果 |
 |---|---|---|
-| D1 | 自動派工的 Gemini 走哪條路 | **不用 Vertex**（Ryan：之前用過抵免額，流程繁雜、設定困難）。維持 2B：自動派工只用 `antigravity_ryan`，不輪換、一次一條；用完照 D2 的接手順序 |
+| D1 | 自動派工的 Gemini 走哪條路 | **不用 Vertex**（Ryan：之前用過抵免額，流程繁雜、設定困難）。維持 2B：自動派工只用 `antigravity_main`，不輪換、一次一條；用完照 D2 的接手順序 |
 | D2 | 額度用完怎麼辦 | 自動派工照第四節的接手順序，先用同一個帳號的 Claude 額度桶，再換 Claude 帳號，最後停下來列出各帳號剩多少、幾點重置、建議換哪個（`prompt_manual_switch`）。Ryan 自己開的對話也用 `prompt_manual_switch` |
 | D3 | 3 個 Claude 帳號依額度自動挑 | 同意。3 個帳號都在 Ryan 本人名下（`owner: self`），只在工作包邊界挑，同一條對話不中途換；`tos_ack` 2026-11-23 |
 | D4 | 解凍與實作 | 同意，今天開始，分三階段（第十節） |
@@ -29,7 +29,7 @@
 
 ## 二、2026-11-23 實測
 
-- 6 個 Antigravity 帳號（`ryan`、`m1`、`m2`、`m3`、`m4`、`m5`）× 6 個模型（Neon、Argon、Hydrogen、Orchestrator (Neon)、Orchestrator (Argon)、3.8 Flash）：36/36 能用，每條都讀到規則版本 2026-11-21-1。回覆 4 到 43 秒。11-22 的 403 本人驗證沒再出現。
+- 6 個 Antigravity 帳號（`ag_main`、`m1`、`m2`、`m3`、`m4`、`m5`）× 6 個模型（Neon、Argon、Hydrogen、Orchestrator (Neon)、Orchestrator (Argon)、3.8 Flash）：36/36 能用，每條都讀到規則版本 2026-11-21-1。回覆 4 到 43 秒。11-22 的 403 本人驗證沒再出現。
 - m5 改用「一條對話輪流換模型」（`t3_thread_configure` 換模型再送訊息）：一條對話測完 6 個模型；ACP log 確認伺服器端真的切到 `Gemini 4 Neon (XHigh)`、`Gemini 4 Hydrogen (XHigh)`。
 - Orchestrator (Neon)、(Argon) 伺服器端只有一個型號，選 xhigh 型號不變：T3 列出的思考程度對 Orchestrator 可能沒作用（待驗證）。
 - 6 個帳號的 `mcp_config.json` 都是空的：Gemini 帳號沒接任何 MCP server。
@@ -60,16 +60,16 @@
 - 一手證據（2026-11-25 `agy 1.5.16` 實測 `agy -p /usage --output-format json` 更新；原 11-23 `agy 1.5.14` 為三桶，1.5.16 起 Argon 已併入 Gemini 大桶）：一個 Antigravity 帳號的額度分兩組：
   - `Gemini Models`（`gemini-weekly`、`gemini-5h`）：官方明列包含 `Gemini 4 Neon`、`Gemini 4 Carbon`、`Gemini 4 Argon`、`Gemini 4 Hydrogen`、`Orchestrator (Neon/Carbon/Argon)`、`Gemini 3.8 Flash`（共用週額度與 5 小時額度）。
   - `Claude and GPT models`（`3p-weekly`、`3p-5h`）：官方明列包含 `Claude Opus 5.5`、`Claude Sonnet 5.5`、`GPT-OSS 120B`。
-  所以 Gemini 用完時，同帳號的 Claude & GPT 額度桶仍獨立可用（2026-11-25 經 T3 對 `antigravity_ryan` 送 `claude-opus-5-5` 實測通過）。
+  所以 Gemini 用完時，同帳號的 Claude & GPT 額度桶仍獨立可用（2026-11-25 經 T3 對 `antigravity_main` 送 `claude-opus-5-5` 實測通過）。
 - 自動派工的接手順序（Ryan D1、D2 定案，2026-11-25 依兩桶更新為 4 步；每段都能在 profile 開關）：
-  1. `antigravity_ryan` 的 `Gemini Models` 桶（Neon、Hydrogen、Carbon、Orchestrator (Neon)）。
+  1. `antigravity_main` 的 `Gemini Models` 桶（Neon、Hydrogen、Carbon、Orchestrator (Neon)）。
   2. 同一個帳號的「Claude & GPT」桶：Claude Opus 5.5（最高 high）。同桶的 Sonnet 5.5 因 Antigravity 沒有角色使用且被同桶 Opus 壓過，已由模型淘汰過濾規則 2 過濾（同帳號無 Opus 才退到 Sonnet）。仍是 2B 這一個帳號，不算輪換。
-  3. Claude 實例（`claudeAgent`、`claudeAgent_2`、`claudeAgent_claude_kai`），在工作包邊界依額度挑（D3）。
+  3. Claude 實例（`claudeAgent`、`claudeAgent_2`、`claudeAgent_claude_b`），在工作包邊界依額度挑（D3）。
   4. `prompt_manual_switch`：停下來列出全部 6 個手動帳號（`m3`、`m2`、`m4`、`m1`、`m5`、`m6`）的狀態與重置時間，建議換哪個，等 Ryan 決定。
   - 例外：派給 Gemini 的理由是「跨家審查 Claude 寫的東西」時，跳過第 2、3 步（換成 Claude 就失去跨家的意義），直接到第 4 步，或改用同模型新對話審。
-- 你自己開的對話（`prompt_manual_switch`）：顯示「ryan 剩 3%、7 小時後重置；建議下一條改用 m2（剩 80%）」。換帳號接續靠交接檔，因為每個帳號的 Antigravity 對話記憶是分開的。
+- 你自己開的對話（`prompt_manual_switch`）：顯示「ag_main 剩 3%、7 小時後重置；建議下一條改用 m2（剩 80%）」。換帳號接續靠交接檔，因為每個帳號的 Antigravity 對話記憶是分開的。
 - 額度資料來源：
-  - Claude：Claude Code 狀態列本來就有 5 小時與 7 天用量；`claude_allow.py` 已自動串接到全部三個設定目錄（`~/.claude`、`~/.claude-kai`、`~/.claude-retis`，各自帶 `--dir` 並用 `--then` 保留既有狀態列）。
+  - Claude：Claude Code 狀態列本來就有 5 小時與 7 天用量；`claude_allow.py` 已自動串接到全部三個設定目錄（`~/.claude`、`~/.claude-b`、`~/.claude-c`，各自帶 `--dir` 並用 `--then` 保留既有狀態列）。
   - Antigravity：2026-11-23 實測 `agy 1.5.14` 執行 `agy -p /usage --output-format json`（帶 `AGY_CLI_DISABLE_AUTO_UPDATE=true`）可直接回傳本機 `agy` 帳號三個桶的 `remaining_fraction` 與 `reset_time`（0 token 消耗、不讀 token），但 `agy -p` 沒有 `--gemini-dir` 參數、也不吃 `GEMINI_HOME`，無法查其餘 5 個 T3 實例；其餘實例在 T3 上游討論 #15137 開放前，顯示 OmniKit 自己記到的 429／重置時間，其餘請對照 T3 的 Usage → Limits。
   - 2026-11-26 更新：T3 其實已把每個實例的額度寫在 `~/.t3/caches/<實例 id>.json` 的 `usageLimits`（Claude 早就這樣讀），Antigravity 改成一樣讀它，7 個實例都有數字；`agy -p /usage` 只在查詢時間比 T3 快取新時採用（`engine/scripts/account_pool.py` 的 `t3_agy_quota`、`effective_agy_quota`）。
   - OmniKit 一律不讀 token。
@@ -82,7 +82,7 @@
 
 ## 六、舊資料夾（Ryan 11-23 回「刪」，已刪）
 
-11 個、約 1.9 GB：m6、kai、內建預設實例 `antigravity`、舊 id `antigravity_1` 到 `5`、3 個 11-20 的暫時實例。刪前確認不是現役實例、沒有程序在用；`skills` 連結先拆再刪，共用 `~/.gemini/config/skills` 完好。剩 6 個現役實例。
+11 個、約 1.9 GB：m6、ag_b、內建預設實例 `antigravity`、舊 id `antigravity_1` 到 `5`、3 個 11-20 的暫時實例。刪前確認不是現役實例、沒有程序在用；`skills` 連結先拆再刪，共用 `~/.gemini/config/skills` 完好。剩 6 個現役實例。
 
 ## 七、多模型分工
 
@@ -106,7 +106,7 @@
   |---|---|---|
   | 主控、定案、高風險 | Claude Opus | 帳務、風控、下單的紅線不變 |
   | 主力實作 | Claude Opus 或 Sonnet；你自己開的對話可用 Neon xhigh | |
-  | 前置苦工、調研 | Neon xhigh | 自動派工走 `antigravity_ryan`（D1），用完照第四節 |
+  | 前置苦工、調研 | Neon xhigh | 自動派工走 `antigravity_main`（D1），用完照第四節 |
   | 審查 | 同模型新對話；高風險加 Neon xhigh 或 Hydrogen xhigh（作者是 Claude 時） | 2026-11-25 改為 Carbon high 反審、Fable 5.2 high 架構兩階段盲審 |
   | 可平行的研究、審查、文件大工作包 | Orchestrator (Neon) | 寫碼不拆 |
   | 快速雜事、文件 | Hydrogen | 取代 3.8 Flash（D7） |
@@ -132,8 +132,8 @@
 | 思考程度 `thinking_preference` | `max_available`（每個模型最高檔）、`balanced`（定案、審查、前置苦工最高，其他 high）、`economy`（只有定案與審查最高）、`custom` | `max_available`（暫定，兩週後用自己的數據檢查） | 同家多帳號且近 7 天很少撞額度 → `max_available`；一到兩個帳號 → `balanced`；單帳號常撞額度 → `economy`；選了最高卻一週撞額度好幾次就提醒降一級 |
 | 額度用完 `on_exhausted` | `fail_closed`、`prompt_manual_switch`、`fallback_paid_api` | `prompt_manual_switch`（D2），前面先走第四節的接手順序 | 有 API 金鑰或 Vertex 而且設定得起來 → `fallback_paid_api`；怕意外帳單 → `fail_closed`；其他 → `prompt_manual_switch` |
 | 模型過濾 | 預設開；`include_models`、`exclude_models` 覆寫 | 開，排除 3.8 Flash、GPT-OSS 120B（D7） | 預設開，每個被過濾的模型附原因 |
-| 帳號用途 `usage_scope` | `manual_only`、`auto_dispatch`、`fallback_only` | Antigravity 訂閱 `manual_only`（除了 2B 的 ryan） | 預設 `manual_only`；規約表 `avoid` 的要填 `tos_ack` 才能改 |
-| 選帳號策略 | `sticky`、`weekly-first`、`priority`、`least-used` | Claude 三個帳號 `weekly-first`＋黏著（D3）；Antigravity 自動派工固定 `antigravity_ryan` | 1 個帳號 → `sticky`；同家多帳號 → `weekly-first`＋黏著 |
+| 帳號用途 `usage_scope` | `manual_only`、`auto_dispatch`、`fallback_only` | Antigravity 訂閱 `manual_only`（除了 2B 的 ag_main） | 預設 `manual_only`；規約表 `avoid` 的要填 `tos_ack` 才能改 |
+| 選帳號策略 | `sticky`、`weekly-first`、`priority`、`least-used` | Claude 三個帳號 `weekly-first`＋黏著（D3）；Antigravity 自動派工固定 `antigravity_main` | 1 個帳號 → `sticky`；同家多帳號 → `weekly-first`＋黏著 |
 | 派工可見度 `visibility` | `visible`、`headless` | `visible`（11-21 定案） | 預設 `visible` |
 | 通知 | 無、桌面、手機推播 | 待定 | 有帳號進入 `validation_required`、`auth_expired` 時一律通知 |
 

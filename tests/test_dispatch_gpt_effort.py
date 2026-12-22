@@ -302,7 +302,7 @@ def write_codex_cache(home, iid, weekly, session, reset):
 def codex_rows():
     return [{"id": "cx", "driver": "codex", "account": "K", "label": "K", "auto": (True, ""), "usage_scope": "auto_dispatch",
              "registered": True, "owner": "self", "in_t3": True, "enabled": True},
-            {"id": "cx_anne", "driver": "codex", "account": "A", "label": "A", "auto": (False, "只給手動"),
+            {"id": "cx_b", "driver": "codex", "account": "A", "label": "A", "auto": (False, "只給手動"),
              "usage_scope": "manual_only", "registered": False, "owner": None, "in_t3": True, "enabled": True}]
 
 
@@ -327,7 +327,7 @@ def test_usage_all_lists_codex_session_and_weekly(tmp_path, auto_ok):
     assert view["codex_selection"]["chosen"] == "cx"
     text = ap.usage_view_text(view)
     assert "Codex（GPT）帳號額度" in text and "週已用 71%" in text and "5h 已用 14%" in text
-    assert "cx_anne（A，手動）：未知" in text
+    assert "cx_b（A，手動）：未知" in text
     assert "auth-field" not in text and "auth-field" not in json.dumps(view, default=str)
 
 

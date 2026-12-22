@@ -421,7 +421,7 @@ def selftest():
         def fake_run(path, *args):
             return ("v22.0.0", None) if "node" in str(path) else ("git version 2.50", None)
 
-        result = scan(home, data, state, which=paths.get, run=fake_run, login="user", git_name="Kai Chen")
+        result = scan(home, data, state, which=paths.get, run=fake_run, login="user", git_name="Demo User")
         text = json.dumps(result, ensure_ascii=False)
         by_id = {a["id"]: a for a in result["agents"]}
 
@@ -445,7 +445,7 @@ def selftest():
         check("不輸出金鑰的值", "s3cret" not in text)
         check("工具版本", result["tools"]["node"]["version"] == "v22.0.0" and not result["tools"]["uv"]["found"])
         check("不再檢查 skillshare", "skillshare" not in result["tools"])
-        check("建議的 profile 名稱來自 git 名字", result["suggested_profile"] == "kai-chen")
+        check("建議的 profile 名稱來自 git 名字", result["suggested_profile"] == "demo-user")
         check("沒選過 profile：目前是 default", result["omnikit"]["profile"] == "default"
               and not result["omnikit"]["profile_chosen"] and result["omnikit"]["profiles"] == ["default", "ryan"])
         check("中文名字與通用帳號不建議", suggest_name("鄭逸民", "user", set()) is None)

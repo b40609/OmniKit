@@ -87,7 +87,7 @@
 - 模糊說法沒叫用的 6 題：`arch-db-migration`、`arch-package-selection`、`feature-help-docs`、`qa-release-readiness-check`、`req-pain-point`、`research-challenge-premise`。前兩題的原本說法也沒叫用，是同一個弱點。
 - docs 類換了說法反而 5/5 都叫用，原本說法只有 1/5，說明那幾題的原本說法太像「直接幫我做」。
 - 模糊說法分數掉最多的是 feature、req、research：叫用了，但使用者沒講清楚要什麼，回覆照的做法不完整。
-- 跑法：模糊說法 77 題用 ryan、`agy acp`；明確說法 79 題與模糊說法逾時的 2 題，用 kai、ava 和 T3 的 ACP 伺服器（見「過程中踩到的」第 3 點）。模型都是 Flash（High）。
+- 跑法：模糊說法 77 題用 ag_main、`agy acp`；明確說法 79 題與模糊說法逾時的 2 題，用 ag_b、ag_c 和 T3 的 ACP 伺服器（見「過程中踩到的」第 3 點）。模型都是 Flash（High）。
 
 ### 不該叫用（negatives，30 題）
 
@@ -105,9 +105,9 @@
    - 「都沒有」那組改用暫時的 gemini 資料夾重跑。跑完只拆 junction，不做遞迴刪除；實測過拆除後原本的登入資料夾檔案數不變。
    - 早上那 11 題是在 3d2ce2f 之前跑的，不受影響。
 2. **工作資料夾放 skill 會抬高叫用率。** 工作資料夾是空的，agent 會先列檔案，翻到 `.agents/skills` 裡唯一的東西就去讀。量叫用率要用只裝全域。腳本新增了 `--arms global`。
-3. **額度一直算到 ryan，不是指定的帳號。**
-   - `agy acp --gemini-dir <帳號資料夾>` 會用系統裡存的登入（ryan）。照 T3 的環境變數改（每個帳號自己的暫存資料夾、拿掉 Google 相關變數）也一樣：kai 跑 6 題，ryan 的 5 小時額度從 24.0% 漲到 25.8%，kai 沒動。
-   - T3 其實不是用 `agy`，而是用它自己裝的 `~/.t3/tools/antigravity-acp/.../agy_acp_server.exe`，加上 `ANTIGRAVITY_HARNESS_PATH` 指向 `localharness_external.exe`，登入讀帳號資料夾裡的檔案。腳本改成優先用這一套後，kai 跑 3 題，kai 的 5 小時額度從 2.0% 到 3.8%，ryan 只多 0.04%。
+3. **額度一直算到 ag_main，不是指定的帳號。**
+   - `agy acp --gemini-dir <帳號資料夾>` 會用系統裡存的登入（ag_main）。照 T3 的環境變數改（每個帳號自己的暫存資料夾、拿掉 Google 相關變數）也一樣：ag_b 跑 6 題，ag_main 的 5 小時額度從 24.0% 漲到 25.8%，ag_b 沒動。
+   - T3 其實不是用 `agy`，而是用它自己裝的 `~/.t3/tools/antigravity-acp/.../agy_acp_server.exe`，加上 `ANTIGRAVITY_HARNESS_PATH` 指向 `localharness_external.exe`，登入讀帳號資料夾裡的檔案。腳本改成優先用這一套後，ag_b 跑 3 題，ag_b 的 5 小時額度從 2.0% 到 3.8%，ag_main 只多 0.04%。
    - 這套伺服器只有 T3 有。沒裝 T3 的電腦會退回 `agy`，額度算在系統登入的帳號；設 `ASK_EVAL_USE_AGY=1` 也可以強制用 `agy`。
 4. **評測 agent 會跑出工作資料夾。** Flash 用了 `--dangerously-skip-permissions`，會在整台電腦上找東西。
    - 30 題負面題裡，有 2 次讀了評測腳本或文件、1 次讀了舊的評測結果；有一次在狀態 repo 跑了 `git pull`、在 OmniKit 跑了 `git fetch`。
@@ -121,11 +121,11 @@ T3 顯示的 Gemini 額度（已用百分比）：
 
 | 帳號 | 週額度 開始 | 週額度 結束 | 跑了什麼 |
 |---|---|---|---|
-| ryan | 78%（18:23） | 97%（22:47） | cases 兩輪、負面題兩輪、模糊說法變體，約 400 次對話 |
-| kai | 6.7% | 9.4% | 明確說法一半、驗證帳號的 10 題 |
-| ava | 0.1% | 4.2% | 明確說法另一半 |
+| ag_main | 78%（18:23） | 97%（22:47） | cases 兩輪、負面題兩輪、模糊說法變體，約 400 次對話 |
+| ag_b | 6.7% | 9.4% | 明確說法一半、驗證帳號的 10 題 |
+| ag_c | 0.1% | 4.2% | 明確說法另一半 |
 
-- ryan 在 22:33 到 22:47 之間（評測只用 kai、ava 跑的時段）週額度還漲了約 3%，原因不明（待驗證；可能是同時間的其他使用）。
+- ag_main 在 22:33 到 22:47 之間（評測只用 ag_b、ag_c 跑的時段）週額度還漲了約 3%，原因不明（待驗證；可能是同時間的其他使用）。
 - 評分用本機 Claude Code，約 1,000 次短呼叫，沒有另外量。
 - **又踩到一個**：T3 的 ACP 伺服器關掉輸入不會自己結束，還會另開子程序；第一次跑留下 174 個殘留程序，已結束。腳本改用 Windows Job Object，對話結束時整組一起關；實測跑完剩 0 個。
 
@@ -169,7 +169,7 @@ T3 顯示的 Gemini 額度（已用百分比）：
 - 處境清單補上選套件、改資料庫欄位怕資料遺失、上線前想查安全漏洞、一堆資料要分析、多份資料要綜合成報告、文件跟程式對不起來、agent 回覆太長。
 - 結尾加「使用者已經講清楚要做什麼（把 A 換成 B、改某個值、照描述加功能）、沒問做法時不要用，直接做」。
 
-**怎麼量**：只跑訓練題、只裝全域（`--arms global`）、Gemini 3.8 Flash High、每題 1 次、Sonnet 評分；cases 用 kai 帳號，負面題與 vague 用 ava 帳號（走 T3 的 `agy_acp_server`）。對照是 11-17 23:04 那輪的同一批訓練題。
+**怎麼量**：只跑訓練題、只裝全域（`--arms global`）、Gemini 3.8 Flash High、每題 1 次、Sonnet 評分；cases 用 ag_b 帳號，負面題與 vague 用 ag_c 帳號（走 T3 的 `agy_acp_server`）。對照是 11-17 23:04 那輪的同一批訓練題。
 
 | 題組 | 叫用 11-17 → 11-18 | 分數 11-17 → 11-18 |
 |---|---|---|
@@ -195,6 +195,6 @@ cases 分類：docs 1→4 叫用、0.25→0.83；arch 3→4、0.60→0.93；qa 4
 - **保留題差點用掉**：v1、v2 加了「簡報每頁都是字」「該寫小腳本還是做成系統」，這是看 11-17 全部 79 題的未叫用清單加的，對到保留題 docs-slide-text-wall、req-project-scale。最終版已拿掉，訓練題整批重跑；保留題仍可用。下次只看 `--split train` 的未叫用清單。
 - **叫用判定太鬆**：原本工具紀錄出現 `omnikit-ask` 字串就算叫用，列到 `omnikit-ask-eval-…` 資料夾或 `Test-Path` 也算。`agy_eval.py` 的 `fired()` 改成工具參數裡有 `omnikit-ask/` 路徑才算；拿 861 筆舊結果比對只差這 2 筆，上面的數字不受影響。
 - **啟動逾時**：v1 兩個帳號各開 4 個對話，30 次在 initialize 逾時（90 秒）。之後改成各 3 個、跑完再用同一個 `--out` 補一輪，就都跑完了。
-- **kai 的 profile 被暫時放進 GEMINI.md**：另一個對話 11:36 到 11:41 在查 T3 讀規則的問題，影響的只有 v1 的 cases；之後的版本開跑前確認過 3 個 profile 都沒有 GEMINI.md。安裝程式之後如果會把規則放進 T3 的每個 Antigravity profile，global 組每次會多讀一份規則，跟這兩輪的基準就不能直接比，要在 `agy_eval.py` 處理。
+- **ag_b 的 profile 被暫時放進 GEMINI.md**：另一個對話 11:36 到 11:41 在查 T3 讀規則的問題，影響的只有 v1 的 cases；之後的版本開跑前確認過 3 個 profile 都沒有 GEMINI.md。安裝程式之後如果會把規則放進 T3 的每個 Antigravity profile，global 組每次會多讀一份規則，跟這兩輪的基準就不能直接比，要在 `agy_eval.py` 處理。
 
 結果摘要：`data/pilot/ask-eval/results/2026-11-18-agy-flash-desc-{final,v2,v3}-*.json`。

@@ -2808,18 +2808,18 @@ def selftest() -> int:
         (shared_conflict_shadow / ".tmp").mkdir(parents=True)
         main_custom_shadow = home / ".codex-main-shadow"
         (main_custom_shadow / "plugins").mkdir(parents=True)
-        (home / ".codex-anne" / "tmp").mkdir(parents=True)
-        anne_shadow = home / ".t3" / "userdata" / "providers" / "codex" / "codex_isolated" / "shadow"
-        (anne_shadow / "tmp").mkdir(parents=True)
+        (home / ".codex-b" / "tmp").mkdir(parents=True)
+        b_shadow = home / ".t3" / "userdata" / "providers" / "codex" / "codex_isolated" / "shadow"
+        (b_shadow / "tmp").mkdir(parents=True)
         t3s.write_text(json.dumps({"providerInstances": {
             "codex": {"driver": "codex", "enabled": True, "config": {"shadowHomePath": "~/.codex-main-shadow"}},
             "codex_shared": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}},
             "codex_shared_hit": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed"}},
-            "codex_isolated": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
+            "codex_isolated": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-b"}},
             "codex_direct": {"driver": "codex", "enabled": True, "config": {"homePath": "~/.codex-direct"}},
             "codex_direct_shared": {"driver": "codex", "enabled": True, "config": {}},
             "codex_conflict": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-conflict"}},
-            "codex_dup": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
+            "codex_dup": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-b"}},
             "codex_rel": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": ".codex-rel"}},
             "codex_off": {"driver": "codex", "enabled": False, "config": {"setupMode": "managed"}},
         }}), encoding="utf-8")

@@ -1633,7 +1633,7 @@ def selftest() -> int:
         state.mkdir(parents=True)
         home = root / "home"
         (home / ".claude").mkdir(parents=True)
-        (home / ".claude-kai").mkdir(parents=True)
+        (home / ".claude-b").mkdir(parents=True)
         (home / ".codex").mkdir(parents=True)
         (state / "config.json").write_text(json.dumps({"agents": ["claude-code", "codex"]}), encoding="utf-8")
 
@@ -1647,14 +1647,14 @@ def selftest() -> int:
         init_state.mkdir(parents=True)
         (init_state / "config.json").write_text(json.dumps({"agents": []}), encoding="utf-8")
         init_home = root / "init_home"
-        for dname in (".codex", ".codex-anne-shadow", ".codex-anne-direct"):
+        for dname in (".codex", ".codex-b-shadow", ".codex-b-direct"):
             (init_home / dname).mkdir(parents=True)
         init_t3 = init_home / ".t3" / "userdata" / "settings.json"
         init_t3.parent.mkdir(parents=True)
         init_t3.write_text(json.dumps({"providerInstances": {
             "codex": {"driver": "codex", "enabled": True},
-            "codex_shadow": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne-shadow"}},
-            "codex_direct": {"driver": "codex", "enabled": True, "config": {"homePath": "~/.codex-anne-direct"}},
+            "codex_shadow": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-b-shadow"}},
+            "codex_direct": {"driver": "codex", "enabled": True, "config": {"homePath": "~/.codex-b-direct"}},
         }}), encoding="utf-8")
         init_cli_calls: list[tuple[list[str], dict[str, str]]] = []
 
@@ -1678,15 +1678,15 @@ def selftest() -> int:
         check("init_workbench 傳入隔離 home 與 runner 時所有 CLI 目標皆落在隔離 home 內，且跳過 T3 authOverlay shadow 共用目錄（保留 direct 模式）",
               bool(init_codex_targets)
               and all(t.startswith(init_home_norm + os.sep) for t in init_codex_targets)
-              and os.path.normcase(str(homes.canonical(init_home / ".codex-anne-shadow"))) not in init_codex_targets
-              and os.path.normcase(str(homes.canonical(init_home / ".codex-anne-direct"))) in init_codex_targets
+              and os.path.normcase(str(homes.canonical(init_home / ".codex-b-shadow"))) not in init_codex_targets
+              and os.path.normcase(str(homes.canonical(init_home / ".codex-b-direct"))) in init_codex_targets
               and any("authOverlay shadow" in w and "shadowHomePath" in w and "codex login" in w for w in init_warns))
         init_cli_calls.clear()
         apply_tool_toggle("chrome-devtools-mcp", "disabled", state=init_state, home=init_home, repo_root=ROOT, runner=fake_init_run)
         shadow_mcp_removed = any(
             cmd[1:4] == ["mcp", "remove", "chrome_devtools"]
             and os.path.normcase(str(homes.canonical(Path(env_map.get("CODEX_HOME", "")))))
-            == os.path.normcase(str(homes.canonical(init_home / ".codex-anne-shadow")))
+            == os.path.normcase(str(homes.canonical(init_home / ".codex-b-shadow")))
             for cmd, env_map in init_cli_calls
             if env_map.get("CODEX_HOME")
         )
@@ -1743,7 +1743,7 @@ def selftest() -> int:
         # 4. 多目錄 Claude plugin 同步啟用與停用（盲審 P1-9）
         t3_s = home / ".t3" / "userdata" / "settings.json"
         t3_s.parent.mkdir(parents=True)
-        t3_s.write_text(json.dumps({"providerInstances": {"kai": {"driver": "claudeAgent", "config": {"homePath": str(home / ".claude-kai")}}}}), encoding="utf-8")
+        t3_s.write_text(json.dumps({"providerInstances": {"cl_b": {"driver": "claudeAgent", "config": {"homePath": str(home / ".claude-b")}}}}), encoding="utf-8")
         seen_cmds: list[tuple[list[str], str | None]] = []
 
         def fake_run(cmd: list[str], env_map: dict[str, str]):
@@ -1753,10 +1753,10 @@ def selftest() -> int:
         res_on = apply_tool_toggle("frontend-design", "resident", state=state, home=home, repo_root=ROOT, runner=fake_run)
         seen_cmds.clear()
         res_off = apply_tool_toggle("frontend-design", "disabled", state=state, home=home, repo_root=ROOT, runner=fake_run)
-        check("apply_tool_toggle 停用時對主目錄與額外設定目錄（.claude-kai）皆執行 plugin disable",
+        check("apply_tool_toggle 停用時對主目錄與額外設定目錄（.claude-b）皆執行 plugin disable",
               res_on["ok"] and res_off["ok"]
               and any(Path(c[0][0]).stem.lower().startswith("claude") and c[0][1:3] == ["plugin", "disable"] and c[1] is None for c in seen_cmds)
-              and any(Path(c[0][0]).stem.lower().startswith("claude") and c[0][1:3] == ["plugin", "disable"] and c[1] == str(home / ".claude-kai") for c in seen_cmds))
+              and any(Path(c[0][0]).stem.lower().startswith("claude") and c[0][1:3] == ["plugin", "disable"] and c[1] == str(home / ".claude-b") for c in seen_cmds))
 
         # 5. Context 預算與安全匯出 Bundle（盲審 P2-1、P2-3）
         cat = build_workbench_catalog(state, ROOT / "data", project_files=["package.json"])

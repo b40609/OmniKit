@@ -118,8 +118,8 @@ def test_codex_shadow_conflicts_matrix_and_t3code_home_full_support(work_tmp: Pa
     """驗證 T3 Codex shadow 衝突矩陣、environment.CODEX_HOME 與 T3CODE_HOME 全線支援（含 discover 與 doctor）。"""
     h = work_tmp / "home"
     t3_alt = work_tmp / "custom-t3"
-    shared = h / ".codex-anne"
-    shadow = t3_alt / "userdata" / "providers" / "codex" / "codex_anne" / "shadow"
+    shared = h / ".codex-b"
+    shadow = t3_alt / "userdata" / "providers" / "codex" / "codex_b" / "shadow"
     for p in (
         h / ".codex",
         shared / ".tmp",
@@ -148,7 +148,7 @@ def test_codex_shadow_conflicts_matrix_and_t3code_home_full_support(work_tmp: Pa
     t3_settings.parent.mkdir(parents=True, exist_ok=True)
     t3_settings.write_text(json.dumps({"providerInstances": {
         "codex": {"driver": "codex", "enabled": True},
-        "codex_anne": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
+        "codex_b": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-b"}},
         "codex_managed_env": {
             "driver": "codex", "enabled": True,
             "config": {"setupMode": "managed"},
@@ -161,15 +161,15 @@ def test_codex_shadow_conflicts_matrix_and_t3code_home_full_support(work_tmp: Pa
     assert any(f.agent == "codex" and homes.canonical(f.path) == homes.canonical(shared) for f in discovered)
 
     overlays = {iid: sh for iid, sh, _ in homes.t3_codex_shadow_overlays(h, environ=env_alt)}
-    assert overlays["codex_anne"] == homes.canonical(shared)
+    assert overlays["codex_b"] == homes.canonical(shared)
     # managed 實例未設 homePath 時忽略 environment.CODEX_HOME，共用 ~/.codex
     assert overlays["codex_managed_env"] == homes.canonical(h / ".codex")
     assert homes.t3_codex_shadow_conflicts(shared, shadow) == [".tmp", "goals_1.sqlite-shm", "plugins"]
 
     rows = {r["agent"]: r for r in doctor.check_t3_codex_shadow_isolation(h, ["codex"], environ=env_alt)}
-    assert rows["T3（codex_anne）"]["status"] == doctor.FAIL
-    assert "$env:CODEX_HOME=" in rows["T3（codex_anne）"]["detail"]
-    assert "goals_1.sqlite-shm" in rows["T3（codex_anne）"]["detail"] and "plugins" in rows["T3（codex_anne）"]["detail"]
+    assert rows["T3（codex_b）"]["status"] == doctor.FAIL
+    assert "$env:CODEX_HOME=" in rows["T3（codex_b）"]["detail"]
+    assert "goals_1.sqlite-shm" in rows["T3（codex_b）"]["detail"] and "plugins" in rows["T3（codex_b）"]["detail"]
     assert rows["T3（codex_managed_env）"]["status"] == doctor.WARN
 
     # 驗證 custom T3CODE_HOME 底下的 worktrees 亦會被 marketplace 檢查攔截
@@ -263,8 +263,8 @@ def test_kit_disable_plugin_on_shadow_shared_cleans_config_offline(work_tmp: Pat
     state.mkdir()
     (state / "config.json").write_text(json.dumps({"agents": ["codex"]}), encoding="utf-8")
     (h / ".codex").mkdir(parents=True)
-    (h / ".codex-anne").mkdir(parents=True)
-    (h / ".codex-anne" / "config.toml").write_text(
+    (h / ".codex-b").mkdir(parents=True)
+    (h / ".codex-b" / "config.toml").write_text(
         'model = "gpt-6.2-sol"\n\n'
         '[plugins."frontend-design@omnikit-b40609"]\n'
         'enabled = true\n\n'
@@ -276,7 +276,7 @@ def test_kit_disable_plugin_on_shadow_shared_cleans_config_offline(work_tmp: Pat
     t3s.parent.mkdir(parents=True)
     t3s.write_text(json.dumps({"providerInstances": {
         "codex": {"driver": "codex", "enabled": True},
-        "codex_anne": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-anne"}},
+        "codex_b": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-b"}},
     }}), encoding="utf-8")
 
     cli_calls: list[tuple[list[str], dict[str, str]]] = []
@@ -286,10 +286,10 @@ def test_kit_disable_plugin_on_shadow_shared_cleans_config_offline(work_tmp: Pat
         return 0, "ok", ""
 
     res = kit.apply_tool_toggle("frontend-design", "disabled", state=state, home=h, repo_root=ROOT, runner=fake_runner)
-    anne_norm = os.path.normcase(str(homes.canonical(h / ".codex-anne")))
-    anne_calls = [cmd for cmd, em in cli_calls if em.get("CODEX_HOME") and os.path.normcase(str(homes.canonical(Path(em["CODEX_HOME"])))) == anne_norm]
-    assert anne_calls == []
-    after_doc = tomllib.loads((h / ".codex-anne" / "config.toml").read_text(encoding="utf-8"))
+    b_norm = os.path.normcase(str(homes.canonical(h / ".codex-b")))
+    b_calls = [cmd for cmd, em in cli_calls if em.get("CODEX_HOME") and os.path.normcase(str(homes.canonical(Path(em["CODEX_HOME"])))) == b_norm]
+    assert b_calls == []
+    after_doc = tomllib.loads((h / ".codex-b" / "config.toml").read_text(encoding="utf-8"))
     assert "frontend-design@omnikit-b40609" not in after_doc.get("plugins", {})
     assert after_doc["plugins"]["other@keep"]["enabled"] is True
     assert any("已離線從 config.toml 移除" in a for a in res["actions"])
