@@ -213,6 +213,12 @@ def pwsh_command(py: str, uv: str, script: str) -> str:
             f"else {{ if ([System.IO.File]::Exists({_ps(script)})) {{ & {_ps(uv)} run --quiet --script {_ps(script)} }} }}; exit $LASTEXITCODE")
 
 
+def pwsh_uv_command(uv: str, script: str) -> str:
+    """Codex 在 Windows 沒有能直接跑的直譯器時的退回寫法（pwsh）：腳本不存在時回 exit 0（fail-open）。"""
+    return (f"if (-not [System.IO.File]::Exists({_ps(script)})) {{ exit 0 }}; "
+            f"& {_ps(uv)} run --quiet --script {_ps(script)}; exit $LASTEXITCODE")
+
+
 def cmd_command(py: str, uv: str, script: str) -> str:
     """Antigravity 在 Windows 用 `cmd /c` 跑：開頭不是引號，cmd 不會剝掉頭尾雙引號；直譯器不在就退回 uv run（腳本不在則 fail-open）。"""
     flags = " ".join(FLAGS)

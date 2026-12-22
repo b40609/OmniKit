@@ -209,3 +209,65 @@ def test_verify_swaps_real_virtualenv_for_its_base(tmp_path):
 def test_resolve_never_returns_a_virtualenv():
     got = hp.resolve()
     assert got is None or not in_virtualenv(got)
+
+
+# ---------- 4. Codex 沒有能直接跑的直譯器：退回 uv run 的寫法要真的跑得起來 ----------
+
+def _run_codex_command(cmd: str, payload: bytes, shell: str) -> subprocess.CompletedProcess:
+    argv = [shutil.which("pwsh"), "-NoProfile", "-Command", cmd] if shell == "pwsh" else ["sh", "-c", cmd]
+    return subprocess.run(argv, input=payload, capture_output=True, env=ENV, check=False, timeout=120)
+
+
+@pytest.mark.skipif(not UV, reason="沒有 uv")
+def test_codex_uv_fallback_command_still_denies(monkeypatch):
+    """以前寫成 `& [ ! -f … ] || …`，sh 與 pwsh 都是語法錯誤，護欄整支沒跑也沒人知道。"""
+    if os.name == "nt" and not shutil.which("pwsh"):
+        pytest.skip("沒有 pwsh")
+    monkeypatch.setattr(hp, "python_for", lambda *_a, **_k: None)
+    cmd = codex_hooks.codex_command(claude_allow.HARNESS)
+    shell = "pwsh" if os.name == "nt" else "sh"
+    r = _run_codex_command(cmd, DENY_PAYLOAD, shell)
+    assert r.returncode == 0 and denied(r.stdout), r.stderr
+    r = _run_codex_command(cmd, ALLOW_PAYLOAD, shell)
+    assert r.returncode == 0 and not denied(r.stdout), r.stderr
+
+
+@pytest.mark.skipif(not UV or not shutil.which("pwsh"), reason="沒有 uv 或 pwsh")
+def test_pwsh_uv_fallback_denies_and_is_fail_open(tmp_path):
+    uv = Path(UV).as_posix()
+    r = _run_codex_command(hp.pwsh_uv_command(uv, HARNESS), DENY_PAYLOAD, "pwsh")
+    assert r.returncode == 0 and denied(r.stdout), r.stderr
+    r = _run_codex_command(hp.pwsh_uv_command(uv, (tmp_path / "gone.py").as_posix()), DENY_PAYLOAD, "pwsh")
+    assert r.returncode == 0 and r.stdout == b"", r.stderr
+
+
+def test_codex_repairs_broken_uv_fallback_but_keeps_working_ones():
+    script = (SCRIPTS / claude_allow.NUDGE).as_posix()
+    alive, other = Path(sys.executable).as_posix(), "/opt/other/uv"
+    broken = "& " + hp.uv_command(alive, script)
+    for make in (hp.pwsh_uv_command, hp.uv_command):
+        good = make(alive, script)
+        assert hp.direct_python(good) is None and codex_hooks.script_of(good) == script
+        repaired = codex_hooks.add(codex_hooks.add("", broken), good)
+        assert repaired is not None and codex_hooks.add(repaired, good) is None
+        assert codex_hooks.still_valid(good, make(other, script))  # uv 還在就不改，免得又要重新信任
+        assert not codex_hooks.still_valid(make(other, script), good)
+    quoted = hp.pwsh_uv_command("C:/it's/uv.exe", "C:/it's/session_nudge.py")
+    assert codex_hooks.script_of(quoted) == "C:/it's/session_nudge.py"
+
+
+# ---------- 5. 區塊被拿掉時，doctor 給的指令要真的接得回來 ----------
+
+def test_doctor_hint_for_removed_block_actually_restores_it(tmp_path):
+    import doctor
+    import profiles
+
+    path = tmp_path / ".codex" / "AGENTS.md"
+    path.parent.mkdir()
+    path.write_text("# 我自己的規則\n", encoding="utf-8")
+    env = sync.Env(repo=ROOT, home=tmp_path, state=tmp_path / "state")
+    rows = doctor.check_rules(env, ["codex"], [], [path.parent])
+    assert [r["status"] for r in rows] == [doctor.FAIL] and "sync.py connect" in rows[0]["detail"]
+    assert profiles.connect_block(path, "規則", False)[0] == "skipped"  # sync：不加回去
+    assert profiles.connect_block(path, "規則", True)[0] == "updated"  # connect：接回來，原本的規則留著
+    assert "# 我自己的規則" in path.read_text(encoding="utf-8")
