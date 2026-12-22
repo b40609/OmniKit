@@ -957,3 +957,27 @@ def test_cmd_escaped_chain_stops_before_quoted_redirect(prefix, tail):
         cmd = f"cmd /d /s /c {inner}"
         assert harness_hooks._starts_delegation(tool, {key: cmd}, shell)
         assert not harness_hooks._starts_delegation(tool, {key: cmd.replace("--track", "--json")}, shell)
+
+
+@pytest.mark.parametrize("prefix, tail", [
+    ('git show "HEAD^" 2>NUL & echo "x"', '2>&1'),
+    ('git show "HEAD^" 2>"NUL"', '> "out.txt"'),
+    ('git show "HEAD^" 2>NUL', '2>&1 > "out.txt"'),
+    ('git show "HEAD^^" 2>NUL & echo "x"', '2>&1'),
+    ('git show "HEAD^^^" 2>NUL & echo "x"', '2>&1'),
+])
+def test_cmd_caret_inside_argument_preserves_closing_quote(prefix, tail):
+    dispatch = "uv run engine/scripts/dispatch.py brief --task docs --track"
+    body = f"{prefix} & {dispatch}"
+    inner = f'"{body}" {tail}'
+    assert harness_hooks._unwrap_cmd_inner(inner) == body
+    for tool, shell in (("Bash", "sh"), ("PowerShell", "ps"), ("exec_command", None)):
+        key = "cmd" if tool == "exec_command" else "command"
+        cmd = f"cmd /d /s /c {inner}"
+        assert harness_hooks._starts_delegation(tool, {key: cmd}, shell)
+        assert not harness_hooks._starts_delegation(tool, {key: cmd.replace("--track", "--json")}, shell)
+
+
+def test_cmd_caret_escapes_only_outside_quoted_argument():
+    inner = '"echo ^" "HEAD^" 2>NUL & echo "x" & echo done" 2>&1'
+    assert harness_hooks._unwrap_cmd_inner(inner) == 'echo   "HEAD^" 2>NUL & echo "x" & echo done'

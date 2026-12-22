@@ -4377,18 +4377,25 @@ def _unwrap_cmd_inner(inner: str) -> str:
     if ambiguous and ('^"' in inner or '\\"' in inner):
         # 從左側找第一個能完整解析重導向尾綴的外框結尾。倒序會先
         # 命中檔名的尾引號（空尾綴），把檔名黏到最後一個命令參數。
+        in_arg = False
+        parts: list[str] = []
+        cursor = 1
         for end in quotes[1:]:
-            if end in ambiguous:
-                continue
-            # 只跳過奇數個連續跳脫符後的引號，各段最多回看一次。
-            start = end
-            if inner[end - 1] in "\\^":
-                while start and inner[start - 1] == inner[end - 1]:
+            # 引號內的 ^ 是字面字元（如 "HEAD^"），不能吃掉參數的右引號。
+            # 引號外才將奇數個 ^ 的最後一個與字面引號一起換成空格。
+            prev = inner[end - 1]
+            if prev == "\\" or (prev == "^" and not in_arg):
+                start = end
+                while start and inner[start - 1] == prev:
                     start -= 1
-            if (end - start) % 2:
-                continue
-            if _is_cmd_outer_redir_tail(inner, end + 1, fail_at):
-                return inner[1:end].replace('^"', " ")
+                if (end - start) % 2:
+                    if prev == "^":
+                        parts.extend((inner[cursor:end - 1], " "))
+                        cursor = end + 1
+                    continue
+            if not in_arg and end not in ambiguous and _is_cmd_outer_redir_tail(inner, end + 1, fail_at):
+                return "".join(parts) + inner[cursor:end]
+            in_arg = not in_arg
     if first_end not in ambiguous and _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):
         return inner[1:first_end]
     # 形狀 2（F3／E3）：首對引號後接空白與其他參數（如 "uv" run ... --task "docs" 2>&1），保留原引號。
