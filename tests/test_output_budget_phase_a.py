@@ -586,3 +586,13 @@ def test_r3_defensive_sync_for_single_legacy_locked_list_and_corrupt_record(tmp_
         finally:
             if case == "locked" and locked_file.exists():
                 locked_file.chmod(0o666)
+
+
+def test_codex_top_level_key_stays_outside_managed_mcp_block() -> None:
+    """config.toml 開頭就是 OmniKit 的 MCP 受管區塊時，鍵要放在區塊之前，不然每次同步都被洗掉、--check 永遠有差異。"""
+    block = f'{sync.CODEX_MCP_BEGIN}\n[mcp_servers.demo]\ncommand = "x"\nargs = []\n{sync.CODEX_MCP_END}\n'
+    for src in (block, "# 我的註解\n\n" + block):
+        out = sync.set_codex_top_level_key_toml(src, "model_verbosity", "low")
+        assert tomllib.loads(out)["model_verbosity"] == "low"
+        assert tomllib.loads(sync.CODEX_MCP_BLOCK.sub("", out)) == {"model_verbosity": "low"}
+        assert block in out

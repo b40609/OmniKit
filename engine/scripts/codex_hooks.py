@@ -51,7 +51,6 @@ from claude_allow import (
     RECORD,
     ROOT,
     T3W,
-    hook_command,
     is_ours,
     load,
     save,
@@ -83,6 +82,9 @@ def group_line(event: str):
 
 GROUP = group_line("Stop")
 PARTS = re.compile(r'"([^"]+)" run --quiet --script "([^"]+)"')
+# 2026-12 以前退回 uv run 時寫成 `& [ ! -f … ] || …`：sh 語法前面加了 pwsh 的 &，兩種 shell 都是語法錯誤，hook 不會執行
+_BROKEN_PREFIX = "& [ "
+_PWSH_UV = re.compile(r"; & '((?:[^']|'')+)' run --quiet --script ")
 _SCRIPT_TOKEN = re.compile(r"run --quiet --script (\"[^\"]+\"|'(?:[^']|'')+'|\S+)")
 
 
@@ -96,7 +98,7 @@ def script_of(command: str) -> str | None:
     tok = m[1]
     if tok.startswith('"'):
         return tok[1:-1]
-    if command.removeprefix("& ").startswith("if ([System.IO.File]::Exists("):
+    if command.removeprefix("& ").startswith(("if ([System.IO.File]::Exists(", "if (-not [System.IO.File]::Exists(")):
         return tok[1:-1].replace("''", "'")
     return shlex.split(tok)[0]
 
@@ -105,7 +107,10 @@ def still_valid(old: str, new: str) -> bool:
     """舊指令的 uv 還在、腳本路徑也一樣就不改：指令一變，Codex 就要使用者重新信任。
     git hook 與 install.ps1 可能跑到不同支 uv，不能每次都換成當下這支。
     直譯器寫法同理：腳本一樣、舊指令的直譯器還在就不改（指令裡本來就會退回 uv run）；
-    從 uv run 換成直譯器寫法則要改（只改這一次，之後直譯器還在就不再動）。"""
+    從 uv run 換成直譯器寫法則要改（只改這一次，之後直譯器還在就不再動）。
+    兩種 shell 都跑不起來的舊退回寫法一律要改，留著等於沒有護欄。"""
+    if old.startswith(_BROKEN_PREFIX):
+        return False
     o_script, n_script = script_of(old), script_of(new)
     if not o_script or o_script != n_script:
         return False
@@ -114,17 +119,20 @@ def still_valid(old: str, new: str) -> bool:
         return Path(old_py).exists()
     if new_py:
         return False
+    if m := _PWSH_UV.search(old):
+        return Path(m[1].replace("''", "'")).exists()
     o = PARTS.search(old)
     return bool(o) and Path(o[1]).exists()
 
 
 def codex_command(script: str, scripts_root: Path | None = None) -> str:
-    """Codex 的 hook 指令：能直接跑就用直譯器（指令內先檢查、不在就退回 uv run），否則照舊 `& uv run`。"""
+    """Codex 的 hook 指令：能直接跑就用直譯器（指令內先檢查、不在就退回 uv run），否則用這個平台的 shell 寫法跑 uv run。"""
     path = (scripts_root or (ROOT / "engine" / "scripts")) / script
     py = hook_python.python_for(path)
-    if not py:
-        return "& " + hook_command(script, scripts_root=scripts_root)
     uv = Path(os.environ.get("UV") or shutil.which("uv") or "uv").as_posix()
+    if not py:
+        make_uv = hook_python.pwsh_uv_command if os.name == "nt" else hook_python.uv_command
+        return make_uv(uv, path.as_posix())
     make = hook_python.pwsh_command if os.name == "nt" else hook_python.sh_command
     return make(py, uv, path.as_posix())
 

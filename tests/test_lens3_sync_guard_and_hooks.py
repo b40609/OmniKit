@@ -347,3 +347,23 @@ def test_hooks_slimming_lazy_inbox_and_async_home_watch(tmp_path: Path, monkeypa
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"transcript_path": str(tp_c), "session_id": "s2", "cwd": str(tmp_path)})))
     assert session_nudge.main() == 0
     assert "inbox" in sys.modules
+
+
+def test_disconnect_removes_skill_links_that_point_at_current(tmp_path: Path) -> None:
+    """標準安裝的 skill 連結指向 ~/.omnikit/current，不是來源 repo；移除時也要拿掉，不能留下斷掉的連結。"""
+    home, state = tmp_path / "home", tmp_path / "home" / ".omnikit"
+    src = state / "current" / "engine" / "skills"
+    (src / "omnikit-handoff").mkdir(parents=True)
+    foreign = tmp_path / "someone-else" / "omnikit-custom"
+    foreign.mkdir(parents=True)
+    dirs = [home / ".claude" / "skills", home / ".codex" / "skills"]
+    for sdir in dirs:
+        sdir.mkdir(parents=True)
+        sync.make_dir_link(src / "omnikit-handoff", sdir / "omnikit-handoff")
+        sync.make_dir_link(foreign, sdir / "omnikit-custom")
+    env = sync.Env(home=home, repo=ROOT, state=state, which=lambda _: None, environ=homes.isolated_environ(home))
+    sync.disconnect(env)
+    for sdir in dirs:
+        assert not sync.is_link(sdir / "omnikit-handoff")
+        assert sync.is_link(sdir / "omnikit-custom")
+    assert foreign.is_dir() and (src / "omnikit-handoff").is_dir()

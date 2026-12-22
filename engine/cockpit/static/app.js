@@ -342,11 +342,13 @@ function buildCapabilityModel(pmap) {
   const firstFrontier = frontierChecks[0] || null;
   const sim = computeSimulation(pmap);
 
-  let spineTone = "ok";
-  let spineSt = "已全數通過";
-  let spineRow1 = totalCnt ? `全部 ${totalCnt} 項已完成` : "尚無結構化節點";
-  let spineRow1Cls = "up";
-  let spineNext = "無待確認前沿";
+  // 沒有節點、或還有節點沒完成，都不能顯示「已全數通過」
+  const allDone = totalCnt > 0 && doneCnt === totalCnt;
+  let spineTone = allDone ? "ok" : "gap";
+  let spineSt = allDone ? "已全數通過" : (totalCnt ? "尚未完成" : "尚無規格");
+  let spineRow1 = allDone ? `全部 ${totalCnt} 項已完成` : (totalCnt ? `還有 ${totalCnt - doneCnt} 項未完成` : "尚無結構化節點");
+  let spineRow1Cls = allDone ? "up" : "";
+  let spineNext = totalCnt && !allDone ? "目前沒有可推進的前沿，請核對未完成項目" : "無待確認前沿";
   let spineDesc = "依據 Spec DAG 顯式依賴與波次推導，結合 NOW.md 待決項與 Worktree 衝突進行防誤放行核對。";
 
   if (hasCycle) {
@@ -1131,10 +1133,11 @@ function syncDevmapUI() {
   renderHillPanel(dm);
 
   const pmap = currentProjectMap();
+  $("#stage").hidden = !pmap;
   if (!pmap) {
     $("#head-meta").textContent = "尚無登記專案";
     $("#board-title").textContent = "能力版圖";
-    $("#inspector").innerHTML = '<div class="v2-ins-desc">尚無已登記專案。請先登記專案或開啟狀態板後重整。</div>';
+    $("#inspector").innerHTML = '<div class="v2-ins-desc">尚無已登記專案。在 OmniKit 資料夾執行 <code>uv run scripts/cockpit.py register --name 專案名稱 --path 專案資料夾</code>，再按「重整」。</div>';
     return;
   }
 

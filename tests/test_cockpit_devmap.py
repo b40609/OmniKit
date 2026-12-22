@@ -765,3 +765,11 @@ def test_unscanned_or_failed_worktree_never_falsely_marks_ready_and_snapshot_ts(
     assert got["snapshot_generated_at"] == "2026-12-15T05:00:00Z"
 
 
+
+
+def test_devmap_ui_never_shows_all_passed_without_finished_nodes() -> None:
+    """沒有規格、或還有節點沒完成時，不能顯示「已全數通過」；沒有登記專案時不留空白方框。"""
+    js = (ROOT / "engine" / "cockpit" / "static" / "app.js").read_text(encoding="utf-8")
+    assert "const allDone = totalCnt > 0 && doneCnt === totalCnt;" in js
+    assert 'let spineSt = allDone ? "已全數通過"' in js
+    assert '$("#stage").hidden = !pmap;' in js

@@ -97,8 +97,11 @@ def verify(candidate: str, spec: str = DEFAULT_SPEC, runner=subprocess.run, _dep
     p = Path(candidate)
     if not p.is_absolute() or not p.is_file() or "windowsapps" in str(p).lower():
         return None
-    probe = ("import sys;print('%d.%d' % sys.version_info[:2]);print(int(sys.prefix != sys.base_prefix));"
-             "print(getattr(sys, '_base_executable', '') or '')")
+    # 是不是虛擬環境不能只比 sys.prefix：Python 3.13 以前由 site 模組改 prefix，這裡加了 -S，看起來會跟基底一樣，
+    # 所以也看執行檔旁邊或上一層有沒有 pyvenv.cfg
+    probe = ("import os,sys;d=os.path.dirname(sys.executable);print('%d.%d' % sys.version_info[:2]);"
+             "print(int(sys.prefix != sys.base_prefix or any(os.path.isfile(os.path.join(x, 'pyvenv.cfg'))"
+             " for x in (d, os.path.dirname(d)))));print(getattr(sys, '_base_executable', '') or '')")
     try:
         r = runner([str(p), *FLAGS, "-c", probe], capture_output=True, text=True, timeout=15, check=False)
     except (OSError, subprocess.SubprocessError):
@@ -208,6 +211,12 @@ def pwsh_command(py: str, uv: str, script: str) -> str:
     flags = " ".join(FLAGS)
     return (f"if ([System.IO.File]::Exists({_ps(py)})) {{ & {_ps(py)} {flags} -c {_ps(LAUNCH)} {_ps(script)} }} "
             f"else {{ if ([System.IO.File]::Exists({_ps(script)})) {{ & {_ps(uv)} run --quiet --script {_ps(script)} }} }}; exit $LASTEXITCODE")
+
+
+def pwsh_uv_command(uv: str, script: str) -> str:
+    """Codex 在 Windows 沒有能直接跑的直譯器時的退回寫法（pwsh）：腳本不存在時回 exit 0（fail-open）。"""
+    return (f"if (-not [System.IO.File]::Exists({_ps(script)})) {{ exit 0 }}; "
+            f"& {_ps(uv)} run --quiet --script {_ps(script)}; exit $LASTEXITCODE")
 
 
 def cmd_command(py: str, uv: str, script: str) -> str:
