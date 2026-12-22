@@ -74,6 +74,8 @@ def _no_test_touches_the_real_state(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     for key in ("HOME", "USERPROFILE"):
         monkeypatch.setenv(key, str(decoy_home))
     monkeypatch.setenv("OMNIKIT_STATE_DIR", str(decoy_state))
+    # 產生 hook 指令時會跑 `uv python find`；uv 自己的快取預設在 HOME 底下，不是 OmniKit 寫的，另外放，不算漏帶參數
+    monkeypatch.setenv("UV_CACHE_DIR", str(tmp_path / "uv-cache"))
     before = _real_mem_fingerprint()
     yield
     leaked = [f"decoy-state/{x}" for x in _entries(decoy_state)] + [f"decoy-home/{x}" for x in _entries(decoy_home)]

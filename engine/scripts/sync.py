@@ -1235,8 +1235,12 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
             tpath = _parse_toml_table_path(line)
             if tpath is not None:
                 if value is not None and not replaced and not inserted:
-                    out.append(f"{key} = {json.dumps(value)}")
-                    out.append("")
+                    # 第一個 table 若在 OmniKit 的 MCP 受管區塊裡，鍵要放在區塊之前：區塊每次同步整段重寫，放裡面會被洗掉
+                    at = len(out)
+                    while at and not out[at - 1].strip():
+                        at -= 1
+                    at = at - 1 if at and out[at - 1].strip() == CODEX_MCP_BEGIN else len(out)
+                    out[at:at] = [f"{key} = {json.dumps(value)}", ""]
                     inserted = True
                 in_top = False
                 out.append(line)
@@ -2343,6 +2347,8 @@ def disconnect(env: Env) -> list[str]:
     claude_dirs = [env.home / ".claude", *[f.path for f in found if f.agent == "claude-code" and f.writable]]
     codex_dirs = [env.home / ".codex", *[f.path for f in found if f.agent == "codex" and f.writable]]
     src_skills = env.repo / "engine" / "skills"
+    # 標準安裝的連結指向 state/current（不是 env.repo）；兩邊都算自己的，才不會留下斷掉的連結
+    managed_skill_roots = (env.state / "current" / "engine" / "skills", src_skills)
 
     lines.extend(unmirror_user_claude_skills(env.home, claude_dirs, env.repo, env.state))
     servers, retired_mcp = load_mcp_manifest_full(env.repo)
@@ -2368,7 +2374,7 @@ def disconnect(env: Env) -> list[str]:
     for d in [*claude_dirs, *codex_dirs, env.home / ".agents"]:
         sdir = d / "skills"
         if sdir.is_dir():
-            lines.extend(sync_dir_junctions(sdir, src_skills, [], check_only=False))
+            lines.extend(sync_dir_junctions(sdir, src_skills, [], check_only=False, managed_roots=managed_skill_roots))
         if d in claude_dirs and d != env.home / ".claude":
             lines.extend(profiles.disconnect_block(d / "CLAUDE.md"))
         if d in codex_dirs:

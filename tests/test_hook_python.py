@@ -189,3 +189,23 @@ def test_harness_allow_path_skips_heavy_imports():
             "print(','.join(m for m in ('shutil','subprocess','hashlib','tempfile') if m in sys.modules))")
     r = subprocess.run([PY, "-S", "-P", "-c", code], capture_output=True, text=True, check=False, timeout=60)
     assert r.returncode == 0 and r.stdout.strip() == "", r.stdout + r.stderr
+
+
+def in_virtualenv(exe) -> bool:
+    return any((d / "pyvenv.cfg").is_file() for d in (Path(exe).parent, Path(exe).parent.parent))
+
+
+def test_verify_swaps_real_virtualenv_for_its_base(tmp_path):
+    """真的建一個虛擬環境：hook 不能綁到它（uv 的快取環境一清，Claude 的護欄就靜默失效），要換成基底直譯器。"""
+    venv = tmp_path / "venv"
+    subprocess.run([PY, "-m", "venv", "--without-pip", str(venv)], check=True, capture_output=True, timeout=120)
+    exe = venv / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    got = hp.verify(str(exe))
+    assert got and not Path(got).is_relative_to(venv)
+    assert not in_virtualenv(got)
+
+
+@pytest.mark.skipif(not UV, reason="要有 uv")
+def test_resolve_never_returns_a_virtualenv():
+    got = hp.resolve()
+    assert got is None or not in_virtualenv(got)
