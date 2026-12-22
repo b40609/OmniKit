@@ -4357,19 +4357,59 @@ def _unwrap_cmd_inner(inner: str) -> str:
         return inner
     fail_at: set[int] = set()
     # 形狀 1（含 E4）：首對引號後緊接純外層重導向（含 >>、2>"NUL"）即剝除，避免重導向檔名干擾。
-    if _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):
+    # 外層包裝內的跳脫引號不應改變參數配對。遇到疑似重導向參數，
+    # 掃描其後所有參數間的分隔符，避免把派工鏈吞入混合檔名。
+    quotes = [m.start() for m in re.finditer('"', inner)]
+    ambiguous = set()
+    last_chain = -1
+    for pos in range(len(quotes) - 2, 0, -1):
+        left, right = quotes[pos], quotes[pos + 1]
+        chunk = inner[left + 1:right]
+        # 檔名內的 & 或後續 2>&1 也可能造成歧義。完整 --track 後的
+        # 引號仍是候選，由尾綴掃描判斷，避免把檔名黏回參數。
+        if (last_chain > right and not inner.endswith("--track", 0, left)
+                and (left != first_end or inner[left - 1].isspace()
+                     or inner[left - 1] in ":=,\\")
+                and re.match(r"(?:\d*[<>]|&>)", chunk.lstrip())):
+            ambiguous.add(left)
+        if re.search(r"[&|]", chunk):
+            last_chain = right
+    if ambiguous and ('^"' in inner or '\\"' in inner):
+        # 從左側找第一個能完整解析重導向尾綴的外框結尾。倒序會先
+        # 命中檔名的尾引號（空尾綴），把檔名黏到最後一個命令參數。
+        in_arg = False
+        parts: list[str] = []
+        cursor = 1
+        for end in quotes[1:]:
+            # 引號內的 ^ 是字面字元（如 "HEAD^"），不能吃掉參數的右引號。
+            # 引號外才將奇數個 ^ 的最後一個與字面引號一起換成空格。
+            prev = inner[end - 1]
+            if prev == "\\" or (prev == "^" and not in_arg):
+                start = end
+                while start and inner[start - 1] == prev:
+                    start -= 1
+                if (end - start) % 2:
+                    if prev == "^":
+                        parts.extend((inner[cursor:end - 1], " "))
+                        cursor = end + 1
+                    continue
+            if not in_arg and end not in ambiguous and _is_cmd_outer_redir_tail(inner, end + 1, fail_at):
+                return "".join(parts) + inner[cursor:end]
+            in_arg = not in_arg
+    if first_end not in ambiguous and _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):
         return inner[1:first_end]
     # 形狀 2（F3／E3）：首對引號後接空白與其他參數（如 "uv" run ... --task "docs" 2>&1），保留原引號。
-    if inner[1] != '"' and first_end + 1 < len(inner) and inner[first_end + 1].isspace():
+    if inner[1] != '"' and first_end + 1 < len(inner) and inner[first_end + 1].isspace() and first_end not in ambiguous:
         return inner
     if inner[1] == '"' and (len(inner) <= 2 or inner[2].isspace() or inner[2] in "<>&|"):
         return inner
     # 形狀 3（F2／B1／B2／B3）：外層引號包覆內層含引號指令；遇首個合法外層重導向尾綴即停。
-    in_q = False
-    for i in range(1, len(inner)):
+    # 首個候選已判定，從第一個內引號之後繼續。
+    in_q = True
+    for i in range(first_end + 1, len(inner)):
         if inner[i] != '"':
             continue
-        if not in_q and _is_cmd_outer_redir_tail(inner, i + 1, fail_at):
+        if not in_q and i not in ambiguous and _is_cmd_outer_redir_tail(inner, i + 1, fail_at):
             return inner[1:i]
         in_q = not in_q
     return inner
@@ -4378,7 +4418,11 @@ def _unwrap_cmd_inner(inner: str) -> str:
 def _tracked_brief(cmd: str, tool: str, shell: str | None, depth: int = 0) -> bool:
     if depth > 6 or "--track" not in cmd or "brief" not in cmd:
         return False
-    for view in dict.fromkeys(v for v, _ in _command_views(cmd, tool, shell)):
+    views = dict.fromkeys(v for v, _ in _command_views(cmd, tool, shell))
+    # cmd 的字面引號可能在進入巢狀解析前就讓外層錯切，保留原始與解跳脫兩種視圖。
+    if '^"' in cmd and re.search(r"(?i)\bcmd(?:\.exe)?\b", cmd):
+        views[re.sub(r'(?<!\^)\^"', " ", cmd)] = None
+    for view in views:
         for seg, _, start, _ in _split_shell_segments_spans(view, dispatch=True):
             nested = _extract_nested_shell(view, seg, start)
             if nested:
