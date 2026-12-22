@@ -4365,15 +4365,28 @@ def _unwrap_cmd_inner(inner: str) -> str:
     for pos in range(len(quotes) - 2, 0, -1):
         left, right = quotes[pos], quotes[pos + 1]
         chunk = inner[left + 1:right]
-        if (last_chain > right and (left != first_end or inner[left - 1].isspace()
-                                   or inner[left - 1] in ":=,\\")
+        # 檔名內的 & 或後續 2>&1 也可能造成歧義。完整 --track 後的
+        # 引號仍是候選，由尾綴掃描判斷，避免把檔名黏回參數。
+        if (last_chain > right and not inner.endswith("--track", 0, left)
+                and (left != first_end or inner[left - 1].isspace()
+                     or inner[left - 1] in ":=,\\")
                 and re.match(r"(?:\d*[<>]|&>)", chunk.lstrip())):
             ambiguous.add(left)
         if re.search(r"[&|]", chunk):
             last_chain = right
     if ambiguous and ('^"' in inner or '\\"' in inner):
-        # 只在歧義分支移除外框，以空格代替字面引號，避免誤配對。
-        for end in reversed(quotes[1:]):
+        # 從左側找第一個能完整解析重導向尾綴的外框結尾。倒序會先
+        # 命中檔名的尾引號（空尾綴），把檔名黏到最後一個命令參數。
+        for end in quotes[1:]:
+            if end in ambiguous:
+                continue
+            # 只跳過奇數個連續跳脫符後的引號，各段最多回看一次。
+            start = end
+            if inner[end - 1] in "\\^":
+                while start and inner[start - 1] == inner[end - 1]:
+                    start -= 1
+            if (end - start) % 2:
+                continue
             if _is_cmd_outer_redir_tail(inner, end + 1, fail_at):
                 return inner[1:end].replace('^"', " ")
     if first_end not in ambiguous and _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):

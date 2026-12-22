@@ -934,3 +934,26 @@ def test_cmd_r2_native_dispatch(prefix):
     for tool, shell in (("Bash", "sh"), ("PowerShell", "ps"), ("exec_command", None)):
         key = "cmd" if tool == "exec_command" else "command"
         assert harness_hooks._starts_delegation(tool, {key: cmd}, shell)
+
+
+@pytest.mark.parametrize("prefix", [
+    r'echo \"a\" 2>NUL & echo \"b\"',
+    r'type \"x.txt\" 2>NUL & echo \"b\"',
+    r'echo \">>NUL\"',
+    'echo ^" ">>NUL"',
+])
+@pytest.mark.parametrize("tail", [
+    '> "log&details.txt"', '>"out.txt" 2>&1 <"input.txt"',
+    '> "out.txt"', '2>"NUL"', '> "out file.txt" 2>&1',
+    '1>>"out.txt" 2>"err.txt"', r'>"dir with space"\out.log',
+])
+def test_cmd_escaped_chain_stops_before_quoted_redirect(prefix, tail):
+    dispatch = "uv run engine/scripts/dispatch.py brief --task docs --track"
+    body = f"{prefix} & {dispatch}"
+    inner = f'"{body}" {tail}'
+    assert harness_hooks._unwrap_cmd_inner(inner) == body.replace('^"', " ")
+    for tool, shell in (("Bash", "sh"), ("PowerShell", "ps"), ("exec_command", None)):
+        key = "cmd" if tool == "exec_command" else "command"
+        cmd = f"cmd /d /s /c {inner}"
+        assert harness_hooks._starts_delegation(tool, {key: cmd}, shell)
+        assert not harness_hooks._starts_delegation(tool, {key: cmd.replace("--track", "--json")}, shell)
