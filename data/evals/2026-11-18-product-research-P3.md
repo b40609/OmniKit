@@ -30,7 +30,7 @@
 3. **兩個相容性問題（11-17 23:20）**：
    - GPT Researcher 0.17.0 在繁中 Windows 上一印 emoji 就因為 cp950 編碼當掉，要開 Python 的 UTF-8 模式（`-X utf8`）。
    - 用 Gemini 4 時，langchain-google-genai 4.5.0 回傳的 content 是分段的 list，GPT Researcher 只對 `minimax_anthropic` 改用 `.text`，所以在 `deep_research.py` 的 `response.strip()` 當掉。執行腳本加了一處修正，讓 `google_genai` 也走它既有的 `.text` 路徑，研究流程沒動。
-4. **A 組停在額度用完的那一刻、C 組改用 local-deep-research（11-17 23:45）**：Antigravity（ryan）的額度在 A、R1 兩條調研跑到第 12、13 組時用完（錯誤訊息寫「reset in 3 days, 11 hours」，但實際上 11-18 當天就重置了，以實際為準）。兩邊每組都還有一大半是新名字，完全沒有收斂，所以 A 組照帳本當下的內容算，標「未飽和」，不改派 Claude 續跑。C 組改用 LearningCircuit/local-deep-research 2.0.1（★9,597、MIT、第 0 層通過、名冊沒有）：R1 帳本裡近期有更新、pip 就能在 Windows 裝、能用 Gemini、研究時自己挑搜尋引擎的一個。R1 沒飽和，所以它只是「符合條件的一個」，不保證是最好的對手。
+4. **A 組停在額度用完的那一刻、C 組改用 local-deep-research（11-17 23:45）**：Antigravity（ag_main）的額度在 A、R1 兩條調研跑到第 12、13 組時用完（錯誤訊息寫「reset in 3 days, 11 hours」，但實際上 11-18 當天就重置了，以實際為準）。兩邊每組都還有一大半是新名字，完全沒有收斂，所以 A 組照帳本當下的內容算，標「未飽和」，不改派 Claude 續跑。C 組改用 LearningCircuit/local-deep-research 2.0.1（★9,597、MIT、第 0 層通過、名冊沒有）：R1 帳本裡近期有更新、pip 就能在 Windows 裝、能用 Gemini、研究時自己挑搜尋引擎的一個。R1 沒飽和，所以它只是「符合條件的一個」，不保證是最好的對手。
 5. **B、C 改用本機模型（11-18 02:25）**：Gemini 免費版的 `gemini-4-hydrogen` **一天只能 20 次請求**（429 RESOURCE_EXHAUSTED，`generate_content_free_tier_requests, limit: 20`）。B 第 1 次跑了 31 分鐘、0 個來源；B 第 2 次與 C 兩次一開始就被拒。這 4 次不算結果（`out/failed/`）。改用這台的 Ollama `qwen3:8b`（RTX 2000 Ada，16 GB；local-deep-research 的預設本來就是 Ollama）：兩邊 context 都設 20,480（LDR 的本機預設），思考模式照 LDR 預設開著，一次只跑一個。**B、C 用的是 8B 小模型、A 組是 Gemini 4 Hydrogen，所以 B、C 的結果只能當下限。**
 
 ## 結果
@@ -102,7 +102,7 @@ B、C 用的是本機 qwen3:8b，A 用 Gemini 4 Hydrogen，見「要打折看的
 
 ### 盲評
 
-- 第一位評審：主控（Claude Opus 5.5），看得到來源。第二位：Gemini 3.8 Flash（antigravity_kai，照分派政策第二意見該用 Gemini Pro xhigh，但那個帳號額度用完），只拿到 `pool.md`：281 個名字、拿掉來源、打亂順序，GitHub repo 附描述。編造的 40 個由連結核對判定，沒有交給評審。
+- 第一位評審：主控（Claude Opus 5.5），看得到來源。第二位：Gemini 3.8 Flash（antigravity_b，照分派政策第二意見該用 Gemini Pro xhigh，但那個帳號額度用完），只拿到 `pool.md`：281 個名字、拿掉來源、打亂順序，GitHub repo 附描述。編造的 40 個由連結核對判定，沒有交給評審。
 - 第二位評審：相關 217、不相關 63、不確定 1。
 - 意見不同 67 個：主控不確定、對方相關 48 個（大多是沒有描述的產品，對方上網查了）；主控不確定、對方不相關 13 個；主控不相關、對方相關 5 個（openflowkit、gitprobe、cscout、apispec、erd-editor）；主控相關、對方不相關 1 個（Cocoon-AI）。所以表上用區間，不硬判。
 
@@ -130,12 +130,12 @@ B、C 用的是本機 qwen3:8b，A 用 Gemini 4 Hydrogen，見「要打折看的
 
 ## 用掉的資源
 
-- Antigravity（ryan）：A 與 R1 兩條調研把當時剩下的額度用完。錯誤訊息寫 3 天 11 小時後重置，實際上 11-18 當天就重置了；這份報告初版照訊息寫成「一週的額度」，是推論錯誤，已更正。
+- Antigravity（ag_main）：A 與 R1 兩條調研把當時剩下的額度用完。錯誤訊息寫 3 天 11 小時後重置，實際上 11-18 當天就重置了；這份報告初版照訊息寫成「一週的額度」，是推論錯誤，已更正。
 - Gemini API 免費版：`gemini-4-hydrogen` 當天的 20 次。
 - OpenAI：0（帳戶沒有額度，請求都被拒）。
 - Tavily：免費額度內（每月 1,000 credits），用量沒有逐次記。
 - 本機 GPU：B 兩次約 42 分鐘、C 兩次約 73 分鐘。
-- 第二位評審：Gemini 3.8 Flash（antigravity_kai）一次。
+- 第二位評審：Gemini 3.8 Flash（antigravity_b）一次。
 
 ## 要打折看的地方
 

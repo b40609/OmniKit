@@ -41,7 +41,7 @@
 1. **現有政策與程式耦合點**：
    - `data/rules/dispatch-policy.md:20-25` 的 `model_classes` 硬編寫死 `gemini-pro: gemini-4-hydrogen`、`gemini-flash: gemini-3.8-flash`、`claude-opus: claude-opus-5-5`、`claude-sonnet: claude-sonnet-5-5`、`antigravity-opus: claude-opus-5-5`。
    - `data/rules/dispatch-policy.md:63-116` 的 `levels` 與 `escalation` 直接引用上述類別代號。
-   - `data/profiles/ryan/dispatch.md:6-27` 將 `claudeAgent*`、`antigravity*` 實例綁到上述類別；注意 `dispatch-policy.md:194` 還留有過時註解稱 `antigravity_ava`／`antigravity_kai` 無模型可用。
+   - `data/profiles/ryan/dispatch.md:6-27` 將 `claudeAgent*`、`antigravity*` 實例綁到上述類別；注意 `dispatch-policy.md:194` 還留有過時註解稱 `antigravity_c`／`antigravity_b` 無模型可用。
    - `engine/scripts/dispatch.py:54-57, 122-223, 244-276, 494-507` 把 `THINKING`、`CHANNELS` 與 `resolved()`／`check()` 寫在腳本與雙份規則解析中，且會驗證 `agy_model()`。
    - `engine/scripts/homes.py:86-120` 讀取 `~/.t3/userdata/settings.json` 的 `providerInstances` 取得實例 ID 與帳號，但該設定檔**不含可用模型清單**；`data/tools/t3-code.yaml:1-19` 也明確警告 `~/.t3/userdata/statev2.sqlite` 含登入憑證，OmniKit **不可直接讀取**。
    - 定期與網站基底：`engine/scripts/home_watch.py:1-120` 已有 Claude/Codex `SessionStart` 6 小時重試機制；`engine/scripts/weekly.py:25` 提到尚無定期排程 hook；`engine/scripts/build.py` 建置靜態 `_site/`（含 `engine/site/app.js`）；`floorplan/serve.mjs` 已有純 Node 本機 HTTP server（`127.0.0.1:4378`）範例。
@@ -57,8 +57,8 @@
    - **`orchestrator_capabilities` MCP 工具實測可完整取得即時清單**：
      - 2026-11-19 實測回傳每個 `providerInstanceId` 的 `driverKind`、`canRunChildTask`、`constraints` 與 `models[]`（含 `id`、`label`、`options[]` 合法範圍與預設值）：
        - `antigravity`：`gemini-4-hydrogen`（`thinking_level` low–xhigh, default high）、`gemini-4-argon`（low–high, default high）、`gemini-4-neon`（low–xhigh, default high）、`claude-opus-5-5`（low–high, default medium）、`claude-sonnet-5-5`（low–high, default high）。
-       - `antigravity_ava`、`antigravity_kai`：`gemini-3.8-flash`（low–high, default high）— 證實政策舊註解已過時。
-       - `claudeAgent`、`claudeAgent_2`、`claudeAgent_claude_kai`：`claude-opus-5-5`（`effort` low–ultrathink, default medium）、`claude-sonnet-5-5`（default high）、`claude-fable-5-2`（default medium），另含 `ultracode` 與 `fastMode` 布林選項。
+       - `antigravity_c`、`antigravity_b`：`gemini-3.8-flash`（low–high, default high）— 證實政策舊註解已過時。
+       - `claudeAgent`、`claudeAgent_2`、`claudeAgent_claude_b`：`claude-opus-5-5`（`effort` low–ultrathink, default medium）、`claude-sonnet-5-5`（default high）、`claude-fable-5-2`（default medium），另含 `ultracode` 與 `fastMode` 布林選項。
        - 未啟用實例（`codex`, `cursor`, `grok`, `opencode`, `fx`, `kiro`, `muse`, `pi`）回傳 `constraints: ["Provider instance is disabled."]`。
    - **Antigravity CLI（`agy models`）**：根據官方文件（`https://antigravity.google/docs/models`），`agy models` 可於終端機查詢 Antigravity 可用模型代碼，適合作為脫離 T3 MCP 時的次要補充來源。
 
@@ -267,7 +267,7 @@
 | `gemini-4-carbon` | 無 | USD 2.00（至 2026-11-30）<br>USD 4.00（2026-12-01 起） | USD 10.00（至 2026-11-30）<br>USD 20.00（2026-12-01 起） | USD 0.10（至 2026-11-30）<br>USD 0.20（2026-12-01 起） | 1.33 倍 → 2.67 倍 |
 
 3. **Antigravity 方案資格與額度消耗**（來源：[Antigravity Pricing](https://antigravity.google/pricing)、[Antigravity Plans](https://antigravity.google/docs/plans/)）：
-   - **方案資格**：Neon 提供給付費 **Google AI Pro**（註記 `[2]`：含符合資格裝置試用）、**Google AI Ultra** 與 **Gemini Enterprise**，**不含 Individual Free 方案**（與實測 `antigravity_ava`／`antigravity_kai` 看不到 Neon 一致；另注意 Hydrogen 與 Claude 5.5 標註 `[3]` 僅限非試用之付費 Pro）。
+   - **方案資格**：Neon 提供給付費 **Google AI Pro**（註記 `[2]`：含符合資格裝置試用）、**Google AI Ultra** 與 **Gemini Enterprise**，**不含 Individual Free 方案**（與實測 `antigravity_c`／`antigravity_b` 看不到 Neon 一致；另注意 Hydrogen 與 Claude 5.5 標註 `[3]` 僅限非試用之付費 Pro）。
    - **Antigravity 實際額度消耗比例 → 【待驗證】（無官方公開數字）**：
      - Antigravity Plans 與 Pricing 頁面僅說明 *"Rate limits and AI credit pools vary by plan and task complexity"*（Pro/Ultra 採每 5 小時刷新＋每週上限），**並未公布 Neon 相對於 Hydrogen 扣除多少倍的訂閱池額度**。
      - 唯一一手效能與成本數據來自 Neon 官方部落格：在預設 `High` thinking 等級下，Neon 每任務成本比 Carbon 低 32%（*"shows a 32% lower cost per task than Carbon"*）；另外官方建議搭配 `Orchestrator (Neon)` 混合 Hydrogen 執行以延長配額。民間社群有回報單開 Neon 比 Hydrogen 消耗配額更快，但因無官方倍率與實測記錄，維持標註 **`【待驗證】`**。
@@ -294,10 +294,10 @@ Ryan 2026-11-19 指示將 Antigravity 的 **Orchestrator 模式**（`gemini-pro-
 
 ### 1. 本機能力與參數實測（一手確認）
 
-- `agy models`（2026-11-19 本機 Ryan 帳號）實際列出 `gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）與 `gemini-pro-orchestrator-g1-pro`（`Orchestrator (Argon)`），以及 `gemini-4-neon-high` 等；但 T3 的 `antigravity` 實例目前尚未在 `orchestrator_capabilities` 中列出 Orchestrator，因此現階段只能透過 `agy_cli` 管道呼叫。
+- `agy models`（2026-11-19 本機 ag_main 帳號）實際列出 `gemini-pro-orchestrator-neon`（`Orchestrator (Neon)`）與 `gemini-pro-orchestrator-g1-pro`（`Orchestrator (Argon)`），以及 `gemini-4-neon-high` 等；但 T3 的 `antigravity` 實例目前尚未在 `orchestrator_capabilities` 中列出 Orchestrator，因此現階段只能透過 `agy_cli` 管道呼叫。
 - 對 `gemini-pro-orchestrator-neon` 傳入 `--effort high` 實測失敗（exit code 1）：
   `invalid model selection (--model "gemini-pro-orchestrator-neon" --effort "high"): --effort is not supported for model "gemini-pro-orchestrator-neon"`。
-- `antigravity_ava`、`antigravity_kai`（印度 Jio 方案）無 Gemini 4 系列，預期無法使用 Orchestrator（尚未以兩帳號實測，標 **`【待驗證】`**）。
+- `antigravity_c`、`antigravity_b`（印度 Jio 方案）無 Gemini 4 系列，預期無法使用 Orchestrator（尚未以兩帳號實測，標 **`【待驗證】`**）。
 
 ### 2. 同題對照小實測（`gemini-pro-orchestrator-neon` vs `gemini-4-neon-high`，n = 1）
 
@@ -327,7 +327,7 @@ Ryan 2026-11-19 指示將 Antigravity 的 **Orchestrator 模式**（`gemini-pro-
 | **派工粒度與規則約束** | 黑盒自行決定是否拆子代理、不可設 `--effort`、無法對子步驟套用不同規則 | 可逐個子任務指定模型、thinking 程度、worktree 隔離與交付驗收條件 |
 | **T3 整合與可觀測性** | T3 清單尚未納入，僅能走 `agy_cli` 單次交付 | 完整整合 `delegate_task`、`t3_thread_launch`、T3 側邊欄與自動 settle |
 | **多檔原型開發效率** | 內建 Plan Mode＋自動平行實作，免主控手寫多份 brief；小實測快 13.9%、total_tokens 少 35.6% | 主控需拆包、撰寫 brief 與逐一驗收整合，編排開銷較高 |
-| **額度與帳號調度** | 綁定單一付費 Pro/Ultra 帳號（Ryan）；ava／kai 預期不可用【待驗證】 | 可跨帳號與跨供應商輪替調度（Ryan／retis／Kai／ava／kai） |
+| **額度與帳號調度** | 綁定單一付費 Pro/Ultra 帳號（ag_main）；ag_c／ag_b 預期不可用【待驗證】 | 可跨帳號與跨供應商輪替調度（cl_main／cl_c／cl_b／ag_c／ag_b） |
 | **三方案納入方式** | 方案 A／B／C 皆可將 `gemini-orchestrator` 設為**選配角色**（僅經 `agy_cli` 解析 `agy models` 啟用），專責非高風險、無須跨家寫審分離的「大範圍多檔原型／測試／文件實作」；完成後仍由主線主控驗收 | 維持為 OmniKit 核心編排架構，承擔高風險任務（帳務／風控／下單／設計決策）、跨廠商第二意見審查與需 worktree 隔離的並行工作包 |
 
 ---

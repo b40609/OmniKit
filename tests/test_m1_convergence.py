@@ -432,11 +432,11 @@ def test_collector_write_snapshot_cli_real_run(tmp_path: Path):
 def _eleven(owner_missing: str | None = None):
     import accounts
 
-    ids = ["antigravity_ryan", "antigravity_kanny163", "antigravity_km0529", "antigravity_stk608", "antigravity_stk824",
-           "antigravity_itri", "antigravity_ava", "antigravity_kai", "antigravity_lk519", "antigravity_1102kj", "antigravity_ka924"]
+    ids = ["antigravity_main", "antigravity_d", "antigravity_e", "antigravity_f", "antigravity_g",
+           "antigravity_h", "antigravity_c", "antigravity_b", "antigravity_i", "antigravity_j", "antigravity_k"]
     t3 = {i: {"driver": "antigravity", "label": i, "enabled": True, "auth_mode": None} for i in ids}
     inst = {i: {"driver": "antigravity", "classes": [], "owner": "self"} for i in ids}
-    inst["antigravity_ryan"] = {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "2026-12-01"}
+    inst["antigravity_main"] = {"driver": "antigravity", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "2026-12-01"}
     if owner_missing:
         inst[owner_missing] = {k: v for k, v in inst[owner_missing].items() if k != "owner"}
     terms = accounts.load_terms(ROOT / "data")
@@ -450,14 +450,14 @@ def test_eleven_antigravity_instances_owner_and_agy_cli_binding():
     rows, mine = _eleven()
     by = accounts.by_id(rows)
     assert len([r for r in rows if r["driver"] == "antigravity"]) == 11
-    assert by["antigravity_ryan"]["auto"][0] and not any(r["problems"] for r in rows)
-    assert all(not by[i]["auto"][0] for i in by if i != "antigravity_ryan")                  # 1A 手動不自動派
+    assert by["antigravity_main"]["auto"][0] and not any(r["problems"] for r in rows)
+    assert all(not by[i]["auto"][0] for i in by if i != "antigravity_main")                  # 1A 手動不自動派
     assert account_pool.agy_cli_target(rows, mine) is None                                  # 多個實例、沒標 agy_cli：不猜
-    mine["instances"]["antigravity_kai"]["agy_cli"] = True
-    assert account_pool.agy_cli_target(rows, mine) == "antigravity_kai"
+    mine["instances"]["antigravity_b"]["agy_cli"] = True
+    assert account_pool.agy_cli_target(rows, mine) == "antigravity_b"
     # 缺 owner 的 Antigravity 實例：拒用並列問題，即使有 classes 與 tos_ack
-    rows2, _mine2 = _eleven(owner_missing="antigravity_ryan")
-    r = accounts.by_id(rows2)["antigravity_ryan"]
+    rows2, _mine2 = _eleven(owner_missing="antigravity_main")
+    r = accounts.by_id(rows2)["antigravity_main"]
     assert not r["auto"][0] and "owner: self" in r["auto"][1] and any("owner: self" in p for p in r["problems"])
 
 
@@ -468,7 +468,7 @@ def test_refresh_agy_cli_refuses_when_unbound(tmp_path: Path, monkeypatch, capsy
 
     rows, mine = _eleven()
     calls = []
-    monkeypatch.setattr(dispatch, "context", lambda **_k: (ROOT / "data", tmp_path / "state", "ryan", tmp_path / "prof"))
+    monkeypatch.setattr(dispatch, "context", lambda **_k: (ROOT / "data", tmp_path / "state", "example", tmp_path / "prof"))
     monkeypatch.setattr(dispatch, "personal", lambda _f: mine)
     monkeypatch.setattr(accounts, "t3_instances", lambda *_a, **_k: {r["id"]: {"driver": "antigravity", "label": r["id"],
                                                                              "enabled": True, "auth_mode": None} for r in rows})
@@ -476,7 +476,7 @@ def test_refresh_agy_cli_refuses_when_unbound(tmp_path: Path, monkeypatch, capsy
     rc = account_pool.main(["usage", "--refresh-agy", "--json"])
     assert rc == 2 and calls == [] and "未綁定" in capsys.readouterr().err
 
-    mine["instances"]["antigravity_ryan"]["agy_cli"] = True
+    mine["instances"]["antigravity_main"]["agy_cli"] = True
     for cli in (account_pool, dispatch):
         assert cli.main(["usage", "--refresh-agy", "--json"]) == 0
         output = capsys.readouterr()
@@ -616,7 +616,7 @@ def test_warroom_hook_is_wired_into_claude_plugin(tmp_path: Path):
     assert next(r for r in rows_installed if "warroom_hook.py" in r["item"])["status"] == doctor.OK
 
 
-# ---------------- R1 跨家審查（Kai GPT-6.2-Sol high）5 P1 + 7 P2 防回歸測試 ----------------
+# ---------------- R1 跨家審查（GPT-6.2-Sol high）5 P1 + 7 P2 防回歸測試 ----------------
 
 def test_r1_p1_1_register_mainline_filters_existing_snapshot_and_protects_corrupt_sidecar(tmp_path: Path):
     """P1-1：登記主線後立刻讀舊快照，m1 從 gc_proposals 與 attention_queue.harvestable 消失；
@@ -763,7 +763,7 @@ def test_r1_p1_5_agy_refresh_rejects_non_agy_unknown_and_non_self(tmp_path: Path
     assert account_pool.agy_cli_target(rows, mine) is None
 
     calls = []
-    monkeypatch.setattr(dispatch, "context", lambda **_k: (ROOT / "data", tmp_path / "state", "ryan", tmp_path / "prof"))
+    monkeypatch.setattr(dispatch, "context", lambda **_k: (ROOT / "data", tmp_path / "state", "example", tmp_path / "prof"))
     monkeypatch.setattr(dispatch, "personal", lambda _f: mine)
     monkeypatch.setattr(accounts, "t3_instances", lambda *_a, **_k: {
         r["id"]: {"driver": r["driver"], "label": r["id"], "enabled": True, "auth_mode": None} for r in rows
@@ -774,8 +774,8 @@ def test_r1_p1_5_agy_refresh_rejects_non_agy_unknown_and_non_self(tmp_path: Path
         assert rc == 2 and calls == [] and capsys.readouterr().err
 
     # 缺 owner: self 的 Antigravity 實例也拒用
-    rows_no_owner, mine_no_owner = _eleven(owner_missing="antigravity_kai")
-    assert account_pool.resolve_agy_cli_target(rows_no_owner, mine_no_owner, explicit="antigravity_kai")[0] is None
+    rows_no_owner, mine_no_owner = _eleven(owner_missing="antigravity_b")
+    assert account_pool.resolve_agy_cli_target(rows_no_owner, mine_no_owner, explicit="antigravity_b")[0] is None
 
 
 def test_r1_p2_1_t3_show_user_only_cache_type_and_remaining_budget_timeout(tmp_path: Path, monkeypatch):
@@ -861,14 +861,14 @@ def test_r1_p2_5_quota_age_boundary_shared_eval_and_paused_not_exhausted(tmp_pat
     state = tmp_path / "state"
     rows, mine = _eleven()
     pol = dispatch.policy(profiles.DATA)
-    account_pool.record_error(state, "antigravity_ryan", "quota_exhausted", driver="antigravity",
+    account_pool.record_error(state, "antigravity_main", "quota_exhausted", driver="antigravity",
                               model="gemini-4-neon", resets_at=iso(NOW + timedelta(hours=1)), now=NOW)
     view = account_pool.quota_view_data(state, pol, mine, rows, home=Path("Z:/no-such-home"), now=NOW)
     plan = account_pool.failover_plan(pol, mine, rows, account_pool.load_state(state), [], now=NOW, home=Path("Z:/no-such-home"))
-    v_ryan = next(a for a in view["antigravity"] if a["instance"] == "antigravity_ryan")
-    p_ryan = next(s for s in plan["steps"] if s["stage"] == "antigravity_gemini" and s["instance"] == "antigravity_ryan")
-    assert v_ryan["dispatch_allowed"] is False and p_ryan["dispatch_allowed"] is False
-    assert v_ryan["quota_state"] == p_ryan["quota_state"] == "known_exhausted"
+    v_main = next(a for a in view["antigravity"] if a["instance"] == "antigravity_main")
+    p_main = next(s for s in plan["steps"] if s["stage"] == "antigravity_gemini" and s["instance"] == "antigravity_main")
+    assert v_main["dispatch_allowed"] is False and p_main["dispatch_allowed"] is False
+    assert v_main["quota_state"] == p_main["quota_state"] == "known_exhausted"
 
     # 手動停用帳號：kit._quota_hint 絕不標成 known_exhausted
     state2 = tmp_path / "state2"
@@ -903,7 +903,7 @@ def test_r1_p2_7_antigravity_terms_attribution_is_explicit():
     assert "https://antigravity.google/terms" in pt and "第 6 條" in pt and "OmniKit 自訂" in pt
 
 
-# ---------------- R2 跨家複審（Kai GPT-6.2-Sol high）3 P1 + 6 P2 防回歸測試 ----------------
+# ---------------- R2 跨家複審（GPT-6.2-Sol high）3 P1 + 6 P2 防回歸測試 ----------------
 
 def test_r2_p1_1_invalid_sidecar_thread_id_type_blocks_overwrite_and_pauses_gc(tmp_path: Path):
     """R2 P1-1：mainlines.P.thread_id 改成 [] 時視為 sidecar 損毀，拒絕覆寫原檔並暫停 GC 提案。"""
@@ -1057,9 +1057,9 @@ def test_r2_p2_5_kit_next_checks_model_bucket_for_paused_opus(tmp_path: Path, mo
     monkeypatch.setattr(account_pool, "deskcat_agy_snapshot", lambda home=None: {})
     state = tmp_path / "state"
     (state / "cockpit").mkdir(parents=True)
-    account_pool.set_paused(state, "antigravity_ryan", True, "手動暫停", now=NOW)
+    account_pool.set_paused(state, "antigravity_main", True, "手動暫停", now=NOW)
     doc = account_pool.load_state(state)
-    doc["accounts"]["antigravity_ryan"]["quota"] = {
+    doc["accounts"]["antigravity_main"]["quota"] = {
         "source": "agy_usage",
         "fetched_at": iso(datetime.now(UTC) - timedelta(minutes=5)),
         "stale": False,
@@ -1075,7 +1075,7 @@ def test_r2_p2_5_kit_next_checks_model_bucket_for_paused_opus(tmp_path: Path, mo
         "attention_queue": [{
             "kind": "needs_me", "project_id": "P", "project_name": "P", "thread_id": "opus-th",
             "title": "Opus 任務", "is_mainline": False, "status_tag": "【等你決定】", "reason": "waiting",
-            "provider_instance_id": "antigravity_ryan", "model": "claude-opus-5-5",
+            "provider_instance_id": "antigravity_main", "model": "claude-opus-5-5",
             "updated_at": iso(NOW), "open_url": None,
         }],
         "running_threads": [], "sick_threads": [], "pin_drift": [], "gc_proposals": [], "gc_summary": {},
@@ -1115,7 +1115,7 @@ def test_r2_new_p2_collect_overview_preserves_fresh_runtime_projects(short_tmp: 
     assert scan_calls == 1 and cached["projects"]["RtProj"]["v"] == "fresh"
 
 
-# ---------------- R3 跨家複審（Kai GPT-6.2-Sol high）防回歸測試 ----------------
+# ---------------- R3 跨家複審（GPT-6.2-Sol high）防回歸測試 ----------------
 
 def test_r3_p1_gc_rechecks_removed_log_and_invalidates_v1_tag_cache(short_tmp: Path):
     """R3 P1：移走 log.jsonl 後重讀快照立刻翻 False；舊版 v1 標籤快取必失效重讀不沿用假 deadbee。"""
@@ -1838,7 +1838,7 @@ def test_deskcat_agy_snapshot_is_authoritative_and_preserves_history(tmp_path: P
     import profiles
 
     rows, mine = _eleven()
-    iid = "antigravity_ryan"
+    iid = "antigravity_main"
     rows = [row for row in rows if row["id"] == iid]
     state = tmp_path / "state"
     now = datetime.fromtimestamp(1796000000, tz=UTC)

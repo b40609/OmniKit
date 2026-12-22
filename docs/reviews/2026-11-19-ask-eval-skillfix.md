@@ -22,7 +22,7 @@ Ryan 2026-11-19 定案（NOW.md 決定 1）：先改問法庫行為，再開方�
 
 ```bash
 uv run data/pilot/ask-eval/multiturn_eval.py --selftest   # 13/13 題的 check 正常
-uv run data/pilot/ask-eval/multiturn_eval.py --account kai --model gemini-3.8-flash-high --arms global --runs 2 -j 3
+uv run data/pilot/ask-eval/multiturn_eval.py --account ag_b --model gemini-3.8-flash-high --arms global --runs 2 -j 3
 ```
 
 - 只跑 global 組：這次只改了 global 組會讀到的問法庫，without 組（overlay 拿掉問法庫）沒有變，直接拿 11-18 那次比。
@@ -70,5 +70,5 @@ uv run data/pilot/ask-eval/multiturn_eval.py --account kai --model gemini-3.8-fl
 
 ## 用掉的額度
 
-- kai 帳號 Gemini：週額度約 23% → 30.5%（`~/.t3/caches/antigravity_kai.json`）。
+- ag_b 帳號 Gemini：週額度約 23% → 30.5%（`~/.t3/caches/antigravity_b.json`）。
 - 時間：26 段對話合計 7,557 秒，`-j 3` 實際約 40 分鐘（12:05 到 12:44）。

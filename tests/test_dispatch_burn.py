@@ -1,6 +1,7 @@
 """2026-11-26 事件修正：Fable 宣告與實測不符、model_forbidden 退下一個、門檻對要派的實例判定（KIT-A-04）、
 第二意見看額度到期（second_opinion_burn）。"""
 import json
+import re
 import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -160,8 +161,9 @@ def test_shared_layer_burn_rule_has_no_personal_instance_names():
     burn_txt = pol_txt[start:pol_txt.index("usage_signal:", start)]
     for label, txt in (("dispatch.md", (ROOT / "data" / "rules" / "dispatch.md").read_text(encoding="utf-8")),
                        ("second_opinion_burn", burn_txt)):
-        for name in ("claudeAgent_2", "claudeAgent_claude_kai", "antigravity_ryan", "retis", "Ryan", "Kai"):
-            assert name not in txt, f"{label} 出現個人實例名 {name}"
+        # 照 T3 實例 id 的格式比對，不列真實名稱（這個檔是公開的）；帳號顯示名稱由 privacy_rules.py 的私有清單擋
+        found = re.findall(r"(?<![A-Za-z0-9])(?:claudeAgent|antigravity|codex|ag|cl|cx)_[A-Za-z0-9_]+", txt)
+        assert found == [], f"{label} 出現個人實例名 {found}"
 
 
 def test_burn_triggers_same_vendor_review_when_claude_expiring(tmp_path, auto_ok):

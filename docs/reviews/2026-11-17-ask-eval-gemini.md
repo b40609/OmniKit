@@ -50,9 +50,9 @@
 ## 過程中踩到的
 
 - **Antigravity 不讀 `~/.agents/skills`。** 官方文件寫全域 skill 在 `~/.gemini/config/skills`，`.agents/skills` 只在專案資料夾裡有效；在這台用 `agy -p` 列出 skill 也證實了，OmniKit 的 8 個 skill 一個都沒有。OmniKit 的安裝一直把它們複製到 `~/.agents/skills` 給 Codex 與 Antigravity 共用，所以 **Antigravity 從來沒載入過 OmniKit 的 skill**。實測步驟（`data/pilot/ask-test.md`）已改成正確路徑；安裝程式要另外修。
-- **第一次跑時評分者額度用完。** 原本用 ryan 在 Antigravity 上的 Claude Sonnet 評分，跑到一半回「Individual quota reached」，腳本把它當成不及格。改成評分出錯就不算分、可以只補評分（`--rejudge`），評分者換成本機 Claude Code。這一下把 ryan 在 Antigravity 的 Claude 週額度從約 34% 用到約 86%（下次重置 11-20）。
-- **指定 ava 帳號沒成功。** 腳本照 T3 的方式把 agy 指到 ava 的登入資料夾（對話檔確實寫進 ava 的資料夾），第二輪也照 T3 補送了 `authenticate`，但兩輪 Flash 跑完，T3 顯示的 ava 額度都還是 0.11%（週）、0%（5 小時），ryan 的 Gemini 5 小時額度則從約 17% 漲到約 63%（中間也包含 Hydrogen 那輪與 Gemini 評分）。所以這些用量都算在 ryan 身上。回覆確實是 Flash 產生的，結果照算。原因待查：可能 agy 優先用系統裡存的登入（ryan），T3 的 ava 實例可能也一樣（待驗證）。
-- **這一輪用掉的額度**（T3 顯示，ryan 帳號）：Gemini 5 小時約 14% 到 63%、週 63% 到 77%；Antigravity 的 Claude 週額度 34% 到 87%（11-20 重置）。本機 Claude Code 的評分約 270 次短呼叫，用量沒有量。
+- **第一次跑時評分者額度用完。** 原本用 ag_main 在 Antigravity 上的 Claude Sonnet 評分，跑到一半回「Individual quota reached」，腳本把它當成不及格。改成評分出錯就不算分、可以只補評分（`--rejudge`），評分者換成本機 Claude Code。這一下把 ag_main 在 Antigravity 的 Claude 週額度從約 34% 用到約 86%（下次重置 11-20）。
+- **指定 ag_c 帳號沒成功。** 腳本照 T3 的方式把 agy 指到 ag_c 的登入資料夾（對話檔確實寫進 ag_c 的資料夾），第二輪也照 T3 補送了 `authenticate`，但兩輪 Flash 跑完，T3 顯示的 ag_c 額度都還是 0.11%（週）、0%（5 小時），ag_main 的 Gemini 5 小時額度則從約 17% 漲到約 63%（中間也包含 Hydrogen 那輪與 Gemini 評分）。所以這些用量都算在 ag_main 身上。回覆確實是 Flash 產生的，結果照算。原因待查：可能 agy 優先用系統裡存的登入（ag_main），T3 的 ag_c 實例可能也一樣（待驗證）。
+- **這一輪用掉的額度**（T3 顯示，ag_main 帳號）：Gemini 5 小時約 14% 到 63%、週 63% 到 77%；Antigravity 的 Claude 週額度 34% 到 87%（11-20 重置）。本機 Claude Code 的評分約 270 次短呼叫，用量沒有量。
 
 ## 題目怎麼加（待討論）
 

@@ -1,6 +1,6 @@
 # 問法庫：小型壞專案 + 多輪模擬使用者
 
-日期：2026-11-18。被測：Antigravity 的 Gemini 3.8 Flash（thinking high），kai 帳號。模擬使用者：Claude Sonnet（`claude -p`）。
+日期：2026-11-18。被測：Antigravity 的 Gemini 3.8 Flash（thinking high），ag_b 帳號。模擬使用者：Claude Sonnet（`claude -p`）。
 
 ## 結論
 
@@ -56,7 +56,7 @@
 | 壞專案 | `data/pilot/ask-eval/multiturn/<題目>/project/`，複製到暫存資料夾並 `git init` 當工作資料夾 | 仿 Terminal-Bench 的每題資料夾；git 讓 agent 能看 diff |
 | 成敗判定 | 每題 `check.py`（agent 看不到），每輪 agent 回完就跑；通過就結束 | SWE-bench 的隱藏測試；同時檢查「該修好的」與「原本好的不能壞」（例如 debug-side-effect 的會員資料與匯出） |
 | 參考修法 | 每題 `reference/`；`--selftest` 確認 check 對壞專案判失敗、對參考修法判通過，CI 每次跑 | 先證明檢查本身是對的 |
-| 模擬使用者 | Claude Sonnet（`claude -p`，關工具、MCP、設定檔），只拿「處境、想要的結果、細節」；不准講解法、檔名、程式碼；只回答被問到的那幾點 | 跟被測的 Gemini 不同家；不吃 kai 的 Gemini 額度；跟單輪評測的評分者同一套呼叫，維護一份 |
+| 模擬使用者 | Claude Sonnet（`claude -p`，關工具、MCP、設定檔），只拿「處境、想要的結果、細節」；不准講解法、檔名、程式碼；只回答被問到的那幾點 | 跟被測的 Gemini 不同家；不吃 ag_b 的 Gemini 額度；跟單輪評測的評分者同一套呼叫，維護一份 |
 | 使用者「試用」 | 只有 agent 說改好或請他試時，才拿 check 印的「症狀」（使用者看得到的現象，不含原因）回報 | 真人會打開來看；症狀一次只給一個，跟真人一次看到一件事一樣 |
 | 結束 | check 通過、或 6 輪用完、或模擬使用者放棄（kind=stop，相當於 `###STOP###`） | tau-bench 的結束標記；上限 6 輪參考 Ambig-SWE 的提問上限 |
 | 記錄 | 修好沒、第幾輪修好、agent 回幾輪、使用者回話種類（糾正／回答／請它繼續）、有沒有叫用問法庫 | 「糾正」是模擬使用者自己標的，見打折 |
@@ -70,7 +70,7 @@ uv run data/pilot/ask-eval/multiturn_eval.py --selftest
 ```
 
 ```bash
-uv run data/pilot/ask-eval/multiturn_eval.py --account kai --model gemini-3.8-flash-high --arms global,without --runs 2 -j 3
+uv run data/pilot/ask-eval/multiturn_eval.py --account ag_b --model gemini-3.8-flash-high --arms global,without --runs 2 -j 3
 ```
 
 試跑時發現模擬使用者在需求題（req-unclear）被問到三個選項時，一口氣把六條隱藏需求全講出來，等於洩漏答案；
@@ -173,14 +173,14 @@ uv run data/pilot/ask-eval/multiturn_eval.py --account kai --model gemini-3.8-fl
   其他題仍可能有「合理但不同」的做法被判錯，這次讀到的失敗都是真的沒做到。
 - **出題者同源**：題目、人設與檢查都是這條對話寫的；成敗由程式判，比單輪的 LLM 評分客觀，但「使用者想要什麼」仍是出題者定的。
 - **只用訓練題**：13 題的 base 都不在 holdout.txt，保留題沒碰。
-- **只有一個被測模型、一個帳號**：Gemini 3.8 Flash high、kai 帳號。
+- **只有一個被測模型、一個帳號**：Gemini 3.8 Flash high、ag_b 帳號。
 - **調研不飽和**：只查 12 組英文網頁，沒查 GitHub topic、HN、中文。
 - **跑的過程**：第一次跑到第 7 段時程序中斷（exit 127）。原因是方向 6 的對話停自己的評測時誤殺了這個程序（它事後來訊說明）。
   被殺當下還在跑的對話沒有寫出結果檔，不會留下錯誤紀錄；用同一個結果資料夾接著跑，只補缺的，最後 52 段都是完整跑完的對話（0 錯誤）。
 
 ## 用掉的額度
 
-- kai 帳號 Gemini：週額度 12.0% → 23.7%，5 小時窗 8.2% → 58.3%（`~/.t3/caches/antigravity_kai.json`，含 3 段試跑與被中斷那輪）。
+- ag_b 帳號 Gemini：週額度 12.0% → 23.7%，5 小時窗 8.2% → 58.3%（`~/.t3/caches/antigravity_b.json`，含 3 段試跑與被中斷那輪）。
 - 模擬使用者（本機 Claude Code 的 Sonnet）：約 55 次 `claude -p`，每次幾千個輸入 token。
 - 時間：正式跑約 2 小時（`-j 3`）。
 

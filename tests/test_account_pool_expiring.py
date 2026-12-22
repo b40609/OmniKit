@@ -34,7 +34,7 @@ def quotas(tmp_path, monkeypatch):
     return ap.claude_quotas(tmp_path / "state", rows(), None, 80, home=home, t3_raw=t3_raw, now=T0)
 
 
-def test_kai_24h_beats_others_5d(tmp_path, monkeypatch):
+def test_cl_b_24h_beats_others_5d(tmp_path, monkeypatch):
     home = tmp_path / "home"
     write_cache(home, "claudeAgent", 10, T0 + timedelta(days=5))
     write_cache(home, "claudeAgent_2", 20, T0 + timedelta(days=5))
@@ -58,7 +58,7 @@ def test_expiring_overrides_sticky_cooldown(tmp_path, monkeypatch):
     assert sel["chosen"] == "claudeAgent_claude_b"
 
 
-def test_depleted_kai_not_burned(tmp_path, monkeypatch):
+def test_depleted_cl_b_not_burned(tmp_path, monkeypatch):
     home = tmp_path / "home"
     write_cache(home, "claudeAgent", 10, T0 + timedelta(days=5))
     write_cache(home, "claudeAgent_2", 20, T0 + timedelta(days=5, hours=1))

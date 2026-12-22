@@ -2,7 +2,7 @@
 
 範圍有兩批：
 
-1. T3 對話「Agent 工具與資源對 OmniKit 的參考價值」（threadId `c1b3c179-887a-4296-acbc-db8fdd355c26`，Kai 帳號的 Opus，2026-11-17 到 11-18，866 筆活動）提過的每個工具與資源。對話用 `t3_thread_read` 從頭讀到尾，報告檔讀了 `2026-11-17-links-review.md`、`A-prompt-audit.md`（都在 `~/.t3/scratch/2026-11-17-https-ultralab-tw-picks-https-dd355c26/`）；P3 與停止條件試用的結果讀 repo 裡的 `data/evals/2026-11-18-product-research-P3.md`、`data/evals/2026-11-18-research-stop-trial.md`。
+1. T3 對話「Agent 工具與資源對 OmniKit 的參考價值」（threadId `c1b3c179-887a-4296-acbc-db8fdd355c26`，cl_b 帳號的 Opus，2026-11-17 到 11-18，866 筆活動）提過的每個工具與資源。對話用 `t3_thread_read` 從頭讀到尾，報告檔讀了 `2026-11-17-links-review.md`、`A-prompt-audit.md`（都在 `~/.t3/scratch/2026-11-17-https-ultralab-tw-picks-https-dd355c26/`）；P3 與停止條件試用的結果讀 repo 裡的 `data/evals/2026-11-18-product-research-P3.md`、`data/evals/2026-11-18-research-stop-trial.md`。
 2. 使用者新看到的 Lightpanda Browser、REA、OpenDesign，以及後來加的 Claude-BugHunter。
 3. 使用者說「我就是要找審查工具給 OmniKit 使用」之後，為 review 槽位（R1）做的飽和調研，以及前 5 名的第 0、1 層（2026-11-19，第 4.5 節）。
 

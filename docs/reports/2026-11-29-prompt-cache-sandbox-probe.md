@@ -7,7 +7,7 @@
 
 ## 一、Windows 原生 Claude Code OS Sandbox 與 `permissions.deny` 真機實測
 
-- 受測環境：本機 Windows 原生環境，Claude Code `2.1.332`（帳號 `Ryan`）
+- 受測環境：本機 Windows 原生環境，Claude Code `2.1.332`（帳號 `cl_main`）
 - 測試方式：以獨立暫存 `settings.json` 搭配 `--setting-sources "" --permission-mode bypassPermissions --model claude-sonnet-5-5 --effort low --output-format json` 執行，不動本機真實設定。
 
 ### 1.1 OS Sandbox（不含 `CLAUDE_CODE_SIMPLE=1`，正常登入模式）
@@ -50,7 +50,7 @@ Total deny rules in claude-deny.txt: 19
 
 ## 二、近 14 天 Claude Prompt Cache 命中率與上下文峰值統計
 
-- 掃描範圍：`~/.claude/projects`、`~/.claude-kai/projects`、`~/.claude-retis/projects` 近 14 天內 >= 3 回合之 JSONL 紀錄（純統計 `usage` 數值與 `compact_boundary`，不讀對話文字）。
+- 掃描範圍：`~/.claude/projects`、`~/.claude-b/projects`、`~/.claude-c/projects` 近 14 天內 >= 3 回合之 JSONL 紀錄（純統計 `usage` 數值與 `compact_boundary`，不讀對話文字）。
 - 樣本口徑說明：**421 個檔案包含頂層對話與 `agent-*` 子代理檔**（獨立跨家審查另針對不含子代理檔之 **1,188 個頂層對話檔**做了不限回合數之回放對照，見下方第二表）。
 
 ### 2.1 Prompt Cache 與上下文峰值（421 檔，>= 3 回合，含子代理）

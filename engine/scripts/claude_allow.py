@@ -779,19 +779,19 @@ def selftest() -> int:
 
         edition.set_edition(state, "dev")
         edition.record(state, "other", True)
-        kai = tmp / "home" / ".claude-kai" / "settings.json"
-        kai.parent.mkdir(parents=True, exist_ok=True)
-        kai.write_text(json.dumps({"permissions": {"allow": ["Bash(git status)"], "deny": ["Bash(my-deny)"]},
+        extra_dir = tmp / "home" / ".claude-b" / "settings.json"
+        extra_dir.parent.mkdir(parents=True, exist_ok=True)
+        extra_dir.write_text(json.dumps({"permissions": {"allow": ["Bash(git status)"], "deny": ["Bash(my-deny)"]},
                                    "statusLine": {"type": "command", "command": "my-status.sh"}}), encoding="utf-8")
         record2 = state / "record2.json"
-        apply(settings, record2, state, repo, no_git, extra_settings=[kai])
+        apply(settings, record2, state, repo, no_git, extra_settings=[extra_dir])
         check("已授權之其他設定目錄：allow／deny 規則、hook 與串接 statusLine 皆寫入",
-              load(kai)["permissions"]["allow"] == ["Bash(git status)", "mcp__chrome_devtools", "mcp__other__click"]
-              and load(kai)["permissions"]["deny"] == ["Bash(my-deny)", "Read(.env)", "Bash(git commit --no-verify*)"]
-              and is_ours_statusline(load(kai)["statusLine"]))
+              load(extra_dir)["permissions"]["allow"] == ["Bash(git status)", "mcp__chrome_devtools", "mcp__other__click"]
+              and load(extra_dir)["permissions"]["deny"] == ["Bash(my-deny)", "Read(.env)", "Bash(git commit --no-verify*)"]
+              and is_ours_statusline(load(extra_dir)["statusLine"]))
         uninstall(settings, load(record2), repo=repo)
         check("移除後使用者 allow／deny 與原 statusLine 完整還原",
-              load(kai) == {"permissions": {"allow": ["Bash(git status)"], "deny": ["Bash(my-deny)"]},
+              load(extra_dir) == {"permissions": {"allow": ["Bash(git status)"], "deny": ["Bash(my-deny)"]},
                             "statusLine": {"type": "command", "command": "my-status.sh"}})
 
         # A1：使用者安裝前就已經自己寫好全部同名 deny -> apply 保留空陣列 claude_deny: [] -> uninstall 零誤刪

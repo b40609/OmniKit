@@ -491,7 +491,7 @@ def discover_user_claude_skills(home: Path, repo: Path, state: Path) -> dict[str
 
 
 def sync_user_claude_skills(home: Path, claude_dirs: list[Path], repo: Path, state: Path, check_only: bool = False) -> list[str]:
-    """無帳本鏡像 ~/.claude/skills 的使用者自裝 skill 至其他 Claude 設定目錄（如 .claude-kai、.claude-retis）。"""
+    """無帳本鏡像 ~/.claude/skills 的使用者自裝 skill 至其他 Claude 設定目錄（如 .claude-b、.claude-c）。"""
     extras = [d for d in claude_dirs[1:] if not same_path(d, home / ".claude")]
     if not extras:
         return []
@@ -2618,20 +2618,20 @@ def selftest() -> int:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         base = Path(tmp)
         home, repo, state = base / "home", base / "repo", base / "state"
-        for d in (home / ".claude", home / ".claude-kai", home / ".codex", home / ".codex-shadow", home / ".gemini" / "config"):
+        for d in (home / ".claude", home / ".claude-b", home / ".codex", home / ".codex-shadow", home / ".gemini" / "config"):
             d.mkdir(parents=True)
-        # 放入使用者自己的檔案與 .claude-mem，驗證絕不誤觸 .claude-mem 且自訂 skill 會鏡像至 .claude-kai
+        # 放入使用者自己的檔案與 .claude-mem，驗證絕不誤觸 .claude-mem 且自訂 skill 會鏡像至 .claude-b
         (home / ".claude-mem").mkdir()
         (home / ".claude" / "skills" / "my-own-skill").mkdir(parents=True)
         (home / ".claude" / "skills" / "my-own-skill" / "SKILL.md").write_text("---\nname: my-own-skill\n---\n", encoding="utf-8")
         t3_s = home / ".t3" / "userdata" / "settings.json"
         t3_s.parent.mkdir(parents=True)
         t3_s.write_text(json.dumps({"providerInstances": {
-            "kai": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-kai"}},
+            "cl_b": {"driver": "claudeAgent", "config": {"homePath": "~/.claude-b"}},
             "codex_shadow": {"driver": "codex", "enabled": True, "config": {"setupMode": "managed", "homePath": "~/.codex-shadow"}},
-            "antigravity_ryan": {"driver": "antigravity"},
+            "antigravity_main": {"driver": "antigravity"},
         }}), encoding="utf-8")
-        agy_inst = homes.t3_antigravity_dir(home, "antigravity_ryan")
+        agy_inst = homes.t3_antigravity_dir(home, "antigravity_main")
         (agy_inst / "config").mkdir(parents=True)
 
         # 建立最小測試 repo
@@ -2738,9 +2738,9 @@ def selftest() -> int:
                     return 0, "", ""
             return 0, "", ""
 
-        # 故意在父環境放 CLAUDE_CONFIG_DIR 指向 kai，驗證 B1 對 ~/.claude 會移除該變數而非設空字串
+        # 故意在父環境放 CLAUDE_CONFIG_DIR 指向 .claude-b，驗證 B1 對 ~/.claude 會移除該變數而非設空字串
         env = Env(home=home, repo=repo, state=state, which=lambda n: n if n in ("claude", "codex", "agy") else None,
-                  runner=fake_runner, environ={"CLAUDE_CONFIG_DIR": str(home / ".claude-kai")})
+                  runner=fake_runner, environ={"CLAUDE_CONFIG_DIR": str(home / ".claude-b")})
         # 先對 shadow 共用目錄跑 check_only，確認能抓出區塊外過期 devtools、retired_old、omnikit-legacy 三項差異
         pre_shadow_diffs = sync_codex_mcp_and_hooks(env, [home / ".codex-shadow"], *load_mcp_manifest_full(repo), check_only=True)
         rc, _ = run_sync(env, profile="default", agents_override=["claude-code", "codex", "antigravity"], take_over=True)
@@ -2749,10 +2749,10 @@ def selftest() -> int:
         check("B1 防護：父環境有 CLAUDE_CONFIG_DIR 時，對 ~/.claude 執行 CLI 會移除該環境變數（不設空字串）",
               any(c[0] == "claude" and c[2] is False for c in cli_calls)
               and not any(c[0] == "claude" and c[3] == "" for c in cli_calls))
-        check("B8 鏡像：Claude 與 .claude-kai 皆有 OmniKit junction，且 ~/.claude 自訂 skill 自動鏡像至 .claude-kai、不碰 .claude-mem",
+        check("B8 鏡像：Claude 與 .claude-b 皆有 OmniKit junction，且 ~/.claude 自訂 skill 自動鏡像至 .claude-b、不碰 .claude-mem",
               is_link(home / ".claude" / "skills" / "omnikit-handoff")
-              and is_link(home / ".claude-kai" / "skills" / "ok")
-              and is_link(home / ".claude-kai" / "skills" / "my-own-skill")
+              and is_link(home / ".claude-b" / "skills" / "ok")
+              and is_link(home / ".claude-b" / "skills" / "my-own-skill")
               and not (home / ".claude-mem" / "CLAUDE.md").exists())
         codex_cfg = tomllib.loads((home / ".codex" / "config.toml").read_text("utf-8"))
         shadow_cfg = tomllib.loads((home / ".codex-shadow" / "config.toml").read_text("utf-8"))
@@ -2830,14 +2830,14 @@ def selftest() -> int:
             encoding="utf-8",
         )
 
-        # disconnect 乾淨移除，.claude-kai 鏡像連結移除且 ~/.claude 使用者自己的 skill 本尊完好無損
+        # disconnect 乾淨移除，.claude-b 鏡像連結移除且 ~/.claude 使用者自己的 skill 本尊完好無損
         codex_cli_calls.clear()
         disc_lines = disconnect(env)
         shadow_disc_calls = [args for hnorm, args in codex_cli_calls if hnorm == shadow_norm]
         shadow_after_disc = tomllib.loads((home / ".codex-shadow" / "config.toml").read_text("utf-8"))
         check("disconnect：移除所有 OmniKit 連結、鏡像連結與薄 plugin，~/.claude 使用者自訂 skill 本尊完好保留",
               not is_link(home / ".claude" / "skills" / "omnikit-handoff")
-              and not is_link(home / ".claude-kai" / "skills" / "my-own-skill")
+              and not is_link(home / ".claude-b" / "skills" / "my-own-skill")
               and not is_link(home / ".codex" / "skills" / "omnikit-handoff")
               and not (agy_inst / "config" / "plugins" / "omnikit").exists()
               and not (state / "claude-marketplace").exists()

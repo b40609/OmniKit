@@ -29,8 +29,8 @@
   - frontend-design：anthropics/skills `2c5958e` 的 `skills/frontend-design`（現任）。
   - taste-skill：Leonxlnx/taste-skill `f6b7657` 的 `skills/taste-skill`（它的說明以公司官網、形象頁為主）。
   - unslop：heydamir/unslop `97daa3e` 的 `skills/unslop`。
-- **執行：** T3 子對話，`retis` 的 Claude 帳號（provider `claudeAgent_2`），模型 Claude Opus 5.5。三組用同一個提示，依序跑，每組前後讀一次 `retis` 的 `/usage`。
-  - 原本想用 agy 的 Claude；校準發現它一週大約只有 500 萬 token，前端一組就要幾百萬，所以改用 `retis`。
+- **執行：** T3 子對話，`cl_c` 的 Claude 帳號（provider `claudeAgent_2`），模型 Claude Opus 5.5。三組用同一個提示，依序跑，每組前後讀一次 `cl_c` 的 `/usage`。
+  - 原本想用 agy 的 Claude；校準發現它一週大約只有 500 萬 token，前端一組就要幾百萬，所以改用 `cl_c`。
   - 只跑 1 次：這是品味題，最後由使用者決定，9 個版本讓使用者看負擔太大。
 - **評審：** Gemini 4 Hydrogen（T3 子對話），跟執行的 Claude 不同家族。
 
@@ -84,7 +84,7 @@
 
 所以 taste-skill 先不進試用，三張卡都維持現狀，用一份**完全由 AI 生成的前端**再測一輪，兩輪結果一致才判定。
 
-### 額度消耗（retis 的 Claude，Opus 5.5）
+### 額度消耗（cl_c 的 Claude，Opus 5.5）
 
 依執行順序：frontend-design、taste-skill、unslop。
 
@@ -94,9 +94,9 @@
 | taste-skill | 630 | 10% → 19% | 29% → 30% |
 | unslop | 664 | 19% → 29% | 30% → 32% |
 
-T3 沒有回報 token 數，所以只有百分比。Opus 5.5 跑一組前端打磨，約扣 `retis` 5 小時額度的 10%、週額度的 1 到 2%。
+T3 沒有回報 token 數，所以只有百分比。Opus 5.5 跑一組前端打磨，約扣 `cl_c` 5 小時額度的 10%、週額度的 1 到 2%。
 
 ### 過程中的疏失
 
 - 第一次 F1 的基準 commit 已經不在 CatOS repo（歷史改寫過），只能改用目前的前端；兩次 F1 的結果不能直接比較。
-- agy 與 T3 的 Claude 都會載入各自帳號的全域設定（`retis` 只有帳號同步的文件類 skill，沒有前端相關的），三組條件一樣，但不是完全乾淨的環境。
+- agy 與 T3 的 Claude 都會載入各自帳號的全域設定（`cl_c` 只有帳號同步的文件類 skill，沒有前端相關的），三組條件一樣，但不是完全乾淨的環境。
