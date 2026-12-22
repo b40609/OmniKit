@@ -28,6 +28,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
@@ -35,7 +36,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
-from datetime import date, datetime, timezone
+from collections.abc import Iterable
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -52,6 +54,7 @@ DEFAULT_STATUS_DIR = DEFAULT_STATE_DIR / "status"
 DEFAULT_LOCAL_STATUS_DIR = DEFAULT_STATE_DIR / "local-status"
 DEFAULT_WATCH_CONFIG = DEFAULT_STATE_DIR / "watch.yaml"
 DEFAULT_CURSOR_PATH = DEFAULT_STATE_DIR / "state" / "watch_cursor.json"
+DEFAULT_SCAN_BATCH_SIZE = 300
 
 # 左邊界排除子網域（docs.github.com / gist.github.com / api.github.com）；
 # 右邊界以 lookahead 容許中文全形標點、半形逗號、反引號、方括號與句尾。
@@ -168,10 +171,8 @@ FIVE_DISPOSITIONS = (
 def _configure_stdio() -> None:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
-            try:
+            with contextlib.suppress(OSError, ValueError, AttributeError):
                 stream.reconfigure(encoding="utf-8", errors="replace")
-            except Exception:
-                pass
 
 
 def load_watch_config(config_path: Path | None = None) -> dict[str, Any]:
@@ -182,8 +183,65 @@ def load_watch_config(config_path: Path | None = None) -> dict[str, Any]:
     try:
         doc = yaml.safe_load(path.read_text(encoding="utf-8"))
         return doc if isinstance(doc, dict) else {}
-    except Exception:
+    except (OSError, yaml.YAMLError, UnicodeDecodeError):
         return {}
+
+
+def _parse_iso_dt(raw: Any) -> datetime | None:
+    """將 ISO 時間戳正規化為 UTC datetime（無時區視為 UTC，與 SQLite julianday() 一致）。"""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    try:
+        return dt.astimezone(UTC)
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+def _item_effective_ts(item: dict[str, Any]) -> str:
+    return str(item.get("updated_at") or "").strip() or str(item.get("created_at") or "").strip()
+
+
+def _ts_sort_key(ts: str) -> tuple[int, datetime, str]:
+    dt = _parse_iso_dt(ts)
+    if dt is not None:
+        return (1, dt, ts)
+    return (0, datetime.min.replace(tzinfo=UTC), ts)
+
+
+def _same_instant(ts_a: str, ts_b: str) -> bool:
+    a = str(ts_a or "").strip()
+    b = str(ts_b or "").strip()
+    if not a or not b:
+        return False
+    dt_a = _parse_iso_dt(a)
+    dt_b = _parse_iso_dt(b)
+    if dt_a is not None and dt_b is not None:
+        return dt_a == dt_b
+    return a == b
+
+
+def cursor_watermark_ids(cursor_doc: dict[str, Any] | None) -> list[str]:
+    """取得上次水位線時間點已交付的項目 ID 清單（相容舊版僅存 seen_ids 的 cursor 檔）。"""
+    if not isinstance(cursor_doc, dict):
+        return []
+    raw = cursor_doc.get("watermark_seen_ids")
+    if isinstance(raw, list):
+        return [str(i).strip() for i in raw if str(i).strip()]
+    legacy = cursor_doc.get("seen_ids")
+    if isinstance(legacy, list):
+        return [str(i).strip() for i in legacy if str(i).strip()]
+    return []
 
 
 def load_cursor(cursor_path: Path) -> dict[str, Any]:
@@ -193,22 +251,41 @@ def load_cursor(cursor_path: Path) -> dict[str, Any]:
     try:
         doc = json.loads(cursor_path.read_text(encoding="utf-8"))
         return doc if isinstance(doc, dict) else {}
-    except Exception:
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
 
 
-def save_cursor(cursor_path: Path, *, last_scan_at: str, seen_ids: list[str]) -> None:
-    """以原子寫入方式更新增量水位線（最多保留最近 500 筆已看過 ID）。"""
+def save_cursor(
+    cursor_path: Path,
+    *,
+    last_scan_at: str,
+    seen_ids: list[str],
+    watermark_seen_ids: list[str] | None = None,
+) -> None:
+    """以原子寫入方式更新增量水位線（seen_ids 保留最近 500 筆；watermark_seen_ids 完整保留同時間戳已交付 ID）。"""
     cursor_path.parent.mkdir(parents=True, exist_ok=True)
-    deduped = list(dict.fromkeys(str(i) for i in seen_ids if i))[-500:]
-    payload = {
-        "schema_version": 1,
+    deduped = list(dict.fromkeys(str(i).strip() for i in seen_ids if str(i).strip()))[-500:]
+    payload: dict[str, Any] = {
+        "schema_version": 2 if watermark_seen_ids is not None else 1,
         "last_scan_at": last_scan_at,
         "seen_ids": deduped,
     }
-    tmp = cursor_path.with_name(cursor_path.name + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, cursor_path)
+    if watermark_seen_ids is not None:
+        payload["watermark_seen_ids"] = list(dict.fromkeys(str(i).strip() for i in watermark_seen_ids if str(i).strip()))
+    raw = (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    fd, tmp_name = tempfile.mkstemp(prefix=".watch-cursor-", suffix=".tmp", dir=str(cursor_path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(raw)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, cursor_path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def normalize_repo(text: str) -> str | None:
@@ -226,9 +303,7 @@ def normalize_repo(text: str) -> str | None:
         owner, repo = m2.group(1), m2.group(2)
     if owner.lower() in NON_REPO_OWNERS:
         return None
-    repo = repo.rstrip(".,;:!?")
-    if repo.endswith(".git"):
-        repo = repo[:-4]
+    repo = repo.rstrip(".,;:!?").removesuffix(".git")
     if not owner or not repo or repo.startswith("."):
         return None
     return f"{owner}/{repo}"
@@ -244,8 +319,7 @@ def extract_github_repos(*texts: str) -> list[str]:
             owner, repo = m.group(1), m.group(2).rstrip(".,;:!?")
             if owner.lower() in NON_REPO_OWNERS:
                 continue
-            if repo.endswith(".git"):
-                repo = repo[:-4]
+            repo = repo.removesuffix(".git")
             if not owner or not repo or repo.startswith("."):
                 continue
             key = f"{owner}/{repo}".lower()
@@ -283,7 +357,7 @@ def load_roster_tools(data_dir: Path) -> dict[str, dict[str, Any]]:
     for path in sorted(tools_dir.glob("*.yaml")):
         try:
             doc = yaml.safe_load(path.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, yaml.YAMLError, UnicodeDecodeError):
             continue
         if not isinstance(doc, dict):
             continue
@@ -503,16 +577,71 @@ def _open_readonly_db(db_path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _item_after_cursor(
+    eff_ts: str,
+    row_id: str,
+    since_clean: str,
+    since_dt: datetime | None,
+    seen_set: set[str] | None,
+) -> bool:
+    """判斷項目是否位於游標 (since_clean, seen_set) 之後（尚未交付）。"""
+    row_dt = _parse_iso_dt(eff_ts)
+    if since_dt is not None and row_dt is not None:
+        if row_dt < since_dt:
+            return False
+        return not (row_dt == since_dt and (seen_set is None or row_id in seen_set))
+    if eff_ts < since_clean:
+        return False
+    return not (eff_ts == since_clean and (seen_set is None or row_id in seen_set))
+
+
+def _cursor_would_exclude(
+    eff_ts: str,
+    row_id: str,
+    target_ts: str,
+    target_dt: datetime | None,
+    target_ids: set[str],
+) -> bool:
+    """判斷若將共用游標推進到 (target_ts, target_ids)，該筆項目是否會被後續 --since-last 排除。"""
+    row_dt = _parse_iso_dt(eff_ts)
+    if target_dt is not None and row_dt is not None:
+        if row_dt < target_dt:
+            return True
+        return bool(row_dt == target_dt and row_id in target_ids)
+    if eff_ts < target_ts:
+        return True
+    return bool(eff_ts == target_ts and row_id in target_ids)
+
+
 def fetch_recent_items(
     db_path: Path,
     days: int = 7,
     include_radar: bool = False,
     *,
     since_iso: str = "",
+    seen_ids: Iterable[str] | None = None,
+    limit: int = DEFAULT_SCAN_BATCH_SIZE,
+    oldest_first: bool = False,
+    meta: dict[str, Any] | None = None,
+    cursor_guard_since: str = "",
+    cursor_guard_seen_ids: Iterable[str] | None = None,
+    cursor_guard_target_ts: str = "",
+    cursor_guard_target_ids: Iterable[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """唯讀查詢 OmniKeep 手動收錄（同時比對 created_at 與 updated_at，排除 radar 與 agent 寫回的 insight）。"""
+    """唯讀查詢 OmniKeep 手動收錄（同時比對 created_at 與 updated_at，排除 radar 與 agent 寫回的 insight）。
+
+    - 增量模式（since_iso 非空或 oldest_first=True）一律由舊到新分批取最多 limit 筆，並於 meta 回填 has_more/remaining_items；
+    - 當提供 seen_ids（含空集合）時，放行與 since_iso 相同時間戳但尚未在 seen_ids 內的晚到項目，排除已交付 ID；
+    - 未提供 seen_ids（None）時維持嚴格大於 since_iso 語意以相容舊呼叫端。
+    """
     conn = _open_readonly_db(db_path)
     try:
+        # 顯式啟用唯讀 DEFERRED 交易（配合 PRAGMA query_only=ON 絕不取寫鎖），讓兩階段與 citations 共用一致快照
+        if not conn.in_transaction:
+            try:
+                conn.execute("BEGIN DEFERRED")
+            except sqlite3.OperationalError:
+                pass
         cols = {row["name"] for row in conn.execute("PRAGMA table_info(items)").fetchall()}
         wanted = [
             "id", "url", "source_type", "category_name", "title_l1", "summary_l1",
@@ -523,10 +652,20 @@ def fetch_recent_items(
         if "id" not in select_cols or "created_at" not in select_cols:
             raise ValueError("omnikeep.db 的 items 資料表缺少必要欄位（id / created_at）")
 
-        ts_expr = "COALESCE(updated_at, created_at)" if "updated_at" in cols else "created_at"
-        if since_iso:
-            where = [f"julianday({ts_expr}) > julianday(?)"]
-            params: list[Any] = [since_iso]
+        ts_expr = "COALESCE(NULLIF(TRIM(updated_at), ''), created_at)" if "updated_at" in cols else "created_at"
+        since_clean = str(since_iso or "").strip()
+        seen_set: set[str] | None = (
+            {str(x).strip() for x in seen_ids if str(x).strip()}
+            if seen_ids is not None
+            else None
+        )
+        batch_limit = max(1, int(limit))
+        asc_order = bool(oldest_first or since_clean)
+
+        if since_clean:
+            # SQL 端放寬 1 秒容差，避免 julianday() 浮點精度或時區字面差異誤砍同時間戳／微秒晚到項目
+            where = [f"julianday({ts_expr}) >= julianday(?) - (1.0 / 86400.0)"]
+            params: list[Any] = [since_clean]
         else:
             day_window = f"-{max(1, int(days))} days"
             where = [f"julianday({ts_expr}) >= julianday('now', ?)"]
@@ -538,32 +677,131 @@ def fetch_recent_items(
         if "source_type" in cols:
             where.append("(source_type IS NULL OR source_type != 'insight')")
 
-        sql = (
-            f"SELECT {', '.join(select_cols)} FROM items "
-            f"WHERE {' AND '.join(where)} "
-            f"ORDER BY julianday({ts_expr}) DESC LIMIT 300"
-        )
-        rows = [dict(r) for r in conn.execute(sql, params).fetchall()]
-        for r in rows:
-            if "content_raw" in r and isinstance(r["content_raw"], str) and len(r["content_raw"]) > 8000:
-                r["content_raw"] = r["content_raw"][:8000]
+        # 第一階段僅取輕量 (id, eff_ts)，以精確 UTC datetime 過濾與排序，再切本批 ID 避免截斷漏讀與大記憶體占用
+        key_sql = f"SELECT id, {ts_expr} AS _eff_ts FROM items WHERE {' AND '.join(where)}"
+        since_dt = _parse_iso_dt(since_clean) if since_clean else None
+        matched_keys: list[tuple[tuple[int, datetime, str], str, str]] = []
+        for kr in conn.execute(key_sql, params):
+            row_id = str(kr["id"])
+            eff_ts = str(kr["_eff_ts"] or "").strip()
+            if since_clean and not _item_after_cursor(eff_ts, row_id, since_clean, since_dt, seen_set):
+                continue
+            matched_keys.append((_ts_sort_key(eff_ts), row_id, eff_ts))
+
+        matched_keys.sort(key=lambda tup: (tup[0], tup[1]), reverse=not asc_order)
+        total_matched = len(matched_keys)
+        selected_slice = matched_keys[:batch_limit]
+        selected_ids = [row_id for _, row_id, _ in selected_slice]
+        selected_id_set = set(selected_ids)
+        stage1_ts_by_id = {row_id: eff_ts for _, row_id, eff_ts in selected_slice}
+        remaining_items = max(0, total_matched - len(selected_ids))
+
+        # 游標連續性守衛（同一唯讀快照內）：確認將共用游標推進到目標水位線時，不會跳過原游標後尚未交付的任何項目
+        cursor_gap_items = 0
+        guard_since = str(cursor_guard_since or "").strip()
+        guard_target_ts = str(cursor_guard_target_ts or "").strip()
+        guard_target_ids = {str(x).strip() for x in (cursor_guard_target_ids or ()) if str(x).strip()}
+        if guard_target_ts:
+            check_target_ts = guard_target_ts
+            check_target_ids = guard_target_ids
+        elif selected_slice:
+            max_s1_key = max(tup[0] for tup in selected_slice)
+            check_target_ts = next(eff for tk, _, eff in selected_slice if tk == max_s1_key)
+            check_target_ids = {rid for _, rid, eff in selected_slice if _same_instant(eff, check_target_ts)}
+        else:
+            check_target_ts = ""
+            check_target_ids = set()
+
+        if check_target_ts:
+            check_target_dt = _parse_iso_dt(check_target_ts)
+            # (1) 檢查本次已查得之 matched_keys 中未入選者是否會被目標游標跳過（涵蓋 --since-last 強傳較晚 --mark-seen-at）
+            if guard_target_ts or not asc_order:
+                for _, row_id, eff_ts in matched_keys:
+                    if row_id in selected_id_set:
+                        continue
+                    if _cursor_would_exclude(eff_ts, row_id, check_target_ts, check_target_dt, check_target_ids):
+                        cursor_gap_items += 1
+            # (2) 固定回看（非 --since-last）但已存在舊增量游標時，檢查原游標之後、不在本批內的項目是否會被目標游標吃掉
+            if not since_clean and guard_since:
+                guard_since_dt = _parse_iso_dt(guard_since)
+                # 只有在目標游標會把原游標往前推（或停在同瞬間）時才可能造成跳過；低於原游標者不會倒退原游標
+                advances_old = (
+                    _ts_sort_key(check_target_ts) >= _ts_sort_key(guard_since)
+                    or bool(guard_target_ts)
+                )
+                if advances_old:
+                    guard_seen_set: set[str] | None = (
+                        {str(x).strip() for x in cursor_guard_seen_ids if str(x).strip()}
+                        if cursor_guard_seen_ids is not None
+                        else None
+                    )
+                    guard_where = [f"julianday({ts_expr}) >= julianday(?) - (1.0 / 86400.0)"]
+                    if not include_radar and "origin" in cols:
+                        guard_where.append("(origin = 'manual' OR origin IS NULL OR origin = '')")
+                    if "source_type" in cols:
+                        guard_where.append("(source_type IS NULL OR source_type != 'insight')")
+                    guard_sql = f"SELECT id, {ts_expr} AS _eff_ts FROM items WHERE {' AND '.join(guard_where)}"
+                    gap_ids: set[str] = set()
+                    for gkr in conn.execute(guard_sql, [guard_since]):
+                        g_id = str(gkr["id"])
+                        if g_id in selected_id_set:
+                            continue
+                        g_ts = str(gkr["_eff_ts"] or "").strip()
+                        if not _item_after_cursor(g_ts, g_id, guard_since, guard_since_dt, guard_seen_set):
+                            continue
+                        if _cursor_would_exclude(g_ts, g_id, check_target_ts, check_target_dt, check_target_ids):
+                            gap_ids.add(g_id)
+                    cursor_gap_items = max(cursor_gap_items, len(gap_ids))
+
+        if meta is not None:
+            meta["total_matched"] = total_matched
+            meta["remaining_items"] = remaining_items
+            meta["has_more"] = remaining_items > 0
+            meta["limit"] = batch_limit
+            meta["oldest_first"] = asc_order
+            meta["stage1_ts_by_id"] = stage1_ts_by_id
+            meta["cursor_gap_items"] = cursor_gap_items
+
+        if not selected_ids:
+            return []
+
+        # 第二階段依選中 ID 分塊查回完整欄位與 citations（每塊 <= 200 防觸 SQLite 變數上限）
+        rows_by_id: dict[str, dict[str, Any]] = {}
+        chunk_size = 200
+        for idx in range(0, len(selected_ids), chunk_size):
+            chunk = selected_ids[idx : idx + chunk_size]
+            placeholders = ",".join("?" for _ in chunk)
+            row_sql = f"SELECT {', '.join(select_cols)} FROM items WHERE id IN ({placeholders})"
+            for r in conn.execute(row_sql, chunk).fetchall():
+                d = dict(r)
+                if "content_raw" in d and isinstance(d["content_raw"], str) and len(d["content_raw"]) > 8000:
+                    d["content_raw"] = d["content_raw"][:8000]
+                rid = str(d["id"])
+                s1_ts = stage1_ts_by_id.get(rid, "")
+                # 防護非 MVCC 環境（如 shared-cache 記憶體測試）在兩段之間發生並發更新導致游標超前跳過未交付項目
+                if s1_ts and _ts_sort_key(_item_effective_ts(d)) > _ts_sort_key(s1_ts):
+                    d["_snapshot_eff_ts"] = s1_ts
+                rows_by_id[rid] = d
+        rows = [rows_by_id[rid] for rid in selected_ids if rid in rows_by_id]
 
         tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         citations_by_parent: dict[str, list[dict[str, str]]] = {}
         if "item_citations" in tables and rows:
-            ids = [r["id"] for r in rows]
-            placeholders = ",".join("?" for _ in ids)
-            cit_rows = conn.execute(
-                f"SELECT source_parent_id, target_name, target_canonical_url, mention_context "
-                f"FROM item_citations WHERE source_parent_id IN ({placeholders})",
-                ids,
-            ).fetchall()
-            for cr in cit_rows:
-                citations_by_parent.setdefault(cr["source_parent_id"], []).append({
-                    "name": cr["target_name"] or "",
-                    "url": cr["target_canonical_url"] or "",
-                    "context": cr["mention_context"] or "",
-                })
+            ids = [str(r["id"]) for r in rows]
+            for idx in range(0, len(ids), chunk_size):
+                chunk = ids[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                cit_rows = conn.execute(
+                    f"SELECT source_parent_id, target_name, target_canonical_url, mention_context "
+                    f"FROM item_citations WHERE source_parent_id IN ({placeholders})",
+                    chunk,
+                ).fetchall()
+                for cr in cit_rows:
+                    citations_by_parent.setdefault(str(cr["source_parent_id"]), []).append({
+                        "name": cr["target_name"] or "",
+                        "url": cr["target_canonical_url"] or "",
+                        "context": cr["mention_context"] or "",
+                    })
 
         for r in rows:
             tags_raw = r.get("tech_tags")
@@ -571,15 +809,20 @@ def fetch_recent_items(
                 try:
                     parsed = json.loads(tags_raw)
                     r["tech_tags"] = [str(t) for t in parsed] if isinstance(parsed, list) else []
-                except Exception:
+                except (json.JSONDecodeError, TypeError, ValueError):
                     r["tech_tags"] = []
             elif isinstance(tags_raw, list):
                 r["tech_tags"] = [str(t) for t in tags_raw]
             else:
                 r["tech_tags"] = []
-            r["citations"] = citations_by_parent.get(r["id"], [])
+            r["citations"] = citations_by_parent.get(str(r["id"]), [])
         return rows
     finally:
+        if conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
         conn.close()
 
 
@@ -727,7 +970,7 @@ def verify_github_repo(repo: str, runner=None) -> dict[str, Any]:
             )
         except FileNotFoundError:
             return None, "找不到 gh CLI"
-        except Exception as exc:
+        except (subprocess.SubprocessError, OSError, ValueError) as exc:
             return None, str(exc)
         if proc.returncode != 0:
             lines = (proc.stderr or proc.stdout or "").strip().splitlines()
@@ -735,7 +978,7 @@ def verify_github_repo(repo: str, runner=None) -> dict[str, Any]:
             return None, err
         try:
             return json.loads(proc.stdout), ""
-        except Exception as exc:
+        except (json.JSONDecodeError, TypeError, ValueError) as exc:
             return None, f"JSON 解析失敗: {exc}"
 
     info, err = _gh_json(f"repos/{repo}")
@@ -786,6 +1029,11 @@ def build_scan_packet(
     gh_verifier=None,
     watch_cfg: dict[str, Any] | None = None,
     batch_auto: bool = False,
+    has_more: bool = False,
+    remaining_items: int = 0,
+    ordered_oldest_first: bool = True,
+    cursor_gap_items: int = 0,
+    cursor_advance_blocked: bool = False,
 ) -> dict[str, Any]:
     """執行兩段降噪漏斗的第 1 段確定性篩選，產出含即時畫像、全量對焦表（0 靜默漏項）與 Top N 雙軌深挖基底的結構化檢視包。"""
     cfg = watch_cfg or {}
@@ -795,11 +1043,15 @@ def build_scan_packet(
     candidates: list[dict[str, Any]] = []
     filtered_out: list[dict[str, Any]] = []
     max_item_ts = ""
+    max_item_key: tuple[int, datetime, str] | None = None
 
     for item in items:
-        item_ts = str(item.get("updated_at") or item.get("created_at") or "").strip()
-        if item_ts and item_ts > max_item_ts:
-            max_item_ts = item_ts
+        item_ts = str(item.get("_snapshot_eff_ts") or "").strip() or _item_effective_ts(item)
+        if item_ts:
+            tkey = _ts_sort_key(item_ts)
+            if max_item_key is None or tkey > max_item_key:
+                max_item_key = tkey
+                max_item_ts = item_ts
         cit_list = item.get("citations") or []
         cit_urls = " ".join(str(c.get("url") or "") for c in cit_list)
         cit_names = " ".join(f"{c.get('name') or ''} {c.get('context') or ''}" for c in cit_list)
@@ -1083,16 +1335,32 @@ def build_scan_packet(
         for p in projects
     ]
 
+    watermark_item_ids = list(
+        dict.fromkeys(
+            str(it.get("id")).strip()
+            for it in items
+            if max_item_ts
+            and str(it.get("id") or "").strip()
+            and _same_instant(str(it.get("_snapshot_eff_ts") or "").strip() or _item_effective_ts(it), max_item_ts)
+        )
+    )
+
     return {
         "mode": "scan",
         "batch_auto": bool(batch_auto),
+        "ordered_oldest_first": bool(ordered_oldest_first),
+        "cursor_gap_items": max(0, int(cursor_gap_items)),
+        "cursor_advance_blocked": bool(cursor_advance_blocked or int(cursor_gap_items) > 0),
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "max_item_updated_at": max_item_ts,
+        "watermark_item_ids": watermark_item_ids,
         "days": days,
         "since_iso": since_iso,
         "max_deep": deep_limit,
+        "has_more": bool(has_more),
         "counts": {
             "scanned_items": len(items),
+            "remaining_items": max(0, int(remaining_items)),
             "deep_candidates": len(deep_candidates),
             "overflow_candidates": len(overflow),
             "filtered_out": len(filtered_out),
@@ -1179,6 +1447,17 @@ def render_markdown(packet: dict[str, Any]) -> str:
             f"- 漏斗統計：掃描 {c['scanned_items']} 筆手動收錄 -> 建議深挖 **{c['deep_candidates']}** 項"
             f"（上限 {packet['max_deep']}）、觀察備選 {c['overflow_candidates']} 項、低訊號標記 {c['filtered_out']} 項（Stage 1 全量露出、0 靜默漏項）"
         )
+        rem_cnt = int(c.get("remaining_items") or 0)
+        asc_mode = packet.get("ordered_oldest_first", True) is not False
+        if packet.get("has_more") or rem_cnt > 0:
+            if asc_mode:
+                lines.append(
+                    f"- 分批提示：本批依時間由舊到新取前 {c['scanned_items']} 筆，尚有 **{rem_cnt}** 筆待下一輪接續（交付並推進水位線後再執行 `--since-last` 即可不漏續讀）"
+                )
+            else:
+                lines.append(
+                    f"- 分批提示：本批依時間由新到舊取最新 {c['scanned_items']} 筆，尚有 **{rem_cnt}** 筆較舊項目未顯示（請改用 `--since-last` 由舊到新分批，勿以本批最新時間推進水位線）"
+                )
         lines.append(
             "- 活躍專案定位："
             + ("、".join(p["name"] for p in packet["active_projects"]) or "（未偵測到 NOW.md）")
@@ -1222,9 +1501,24 @@ def render_markdown(packet: dict[str, Any]) -> str:
             if not packet.get("batch_auto"):
                 lines.append("")
                 lines.append("> 互動對焦提示：執行互動 `/omnikit-watch` 時，先讓使用者掃完上方 Stage 1 清單並確認本輪重點項目與關注角度（看方法／評工具／借介面），再進 Stage 2 雙軌深挖。")
-                if packet.get("max_item_updated_at"):
+                gap_cnt = int(packet.get("cursor_gap_items") or 0)
+                can_adv = (
+                    not packet.get("cursor_advance_blocked")
+                    and gap_cnt == 0
+                    and (
+                        packet.get("ordered_oldest_first", True) is not False
+                        or not (packet.get("has_more") or int(c.get("remaining_items") or 0) > 0)
+                    )
+                )
+                if packet.get("max_item_updated_at") and can_adv:
+                    wm_ids = packet.get("watermark_item_ids") or []
+                    ids_flag = f' --mark-seen-ids "{",".join(wm_ids)}"' if wm_ids else ""
                     lines.append(
-                        f"> 結案精確水位線（不漏期間新收錄）：`--mark-seen-at \"{packet['max_item_updated_at']}\"`"
+                        f"> 結案精確水位線（不漏期間新收錄）：`--mark-seen-at \"{packet['max_item_updated_at']}\"{ids_flag}`"
+                    )
+                elif gap_cnt > 0 or packet.get("cursor_advance_blocked"):
+                    lines.append(
+                        f"> 游標保護提示：原增量水位線之後尚有 **{gap_cnt}** 筆未涵蓋於本輪的待讀項目，不提供共用游標推進指令；請改用 `--since-last` 由舊到新分批續讀。"
                     )
             lines.append("")
 
@@ -1388,7 +1682,7 @@ def run_selftest() -> int:
                 target_name TEXT, target_canonical_url TEXT, mention_context TEXT
             );
         """)
-        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        now_iso = datetime.now(UTC).isoformat(timespec="seconds")
         old_iso = "2026-01-01T00:00:00+00:00"
         rows = [
             ("i1", "https://threads.net/p/1", "web", "AI工具", "OpenSpec Skill Router",
@@ -1489,6 +1783,24 @@ def run_selftest() -> int:
         cur_doc = load_cursor(cursor_p)
         assert cur_doc["last_scan_at"] == now_iso
         assert fetch_recent_items(db_path, since_iso=now_iso) == []
+        # 同時間戳晚到項目：帶入 watermark_seen_ids 時必須撈出未見 ID 且不重複已見 ID
+        save_cursor(
+            cursor_p,
+            last_scan_at=now_iso,
+            seen_ids=["i1", "i2"],
+            watermark_seen_ids=["i1", "i2", "i3", "i5", "i6", "i8_merged"],
+        )
+        assert fetch_recent_items(db_path, since_iso=now_iso, seen_ids=cursor_watermark_ids(load_cursor(cursor_p))) == []
+        conn_late = sqlite3.connect(db_path)
+        conn_late.execute(
+            "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("000_late", "https://github.com/acme/late", "web", "AI工具", "同秒晚到",
+             "同時間戳晚到不漏讀", '["Agent"]', 0, 0, "manual", "", "none", now_iso, now_iso, ""),
+        )
+        conn_late.commit()
+        conn_late.close()
+        late_rows = fetch_recent_items(db_path, since_iso=now_iso, seen_ids=cursor_watermark_ids(load_cursor(cursor_p)))
+        assert [r["id"] for r in late_rows] == ["000_late"], "同時間戳晚到項目不可漏讀"
 
         t_pkt = build_target_packet(
             "https://github.com/acme/old-rejected",
@@ -1515,8 +1827,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_scan = sub.add_parser("scan", help="掃描 OmniKeep 手動收錄並產出全景＋Top N 檢視包")
     p_scan.add_argument("--days", type=int, default=7, help="回看天數（預設 7；若啟用 --since-last 且有水位線則優先用水位線）")
     p_scan.add_argument("--since-last", action="store_true", help="只掃描上次水位線之後新增或更新的收錄（無水位線時退回 --days）")
-    p_scan.add_argument("--mark-seen", action="store_true", help="掃描完畢後把本次項目最大時間戳（不吃掉期間新收錄）寫入增量水位線")
+    p_scan.add_argument("--mark-seen", action="store_true", help="交付輸出成功後，把本批最大時間戳與同時間戳已交付 ID 寫入增量水位線")
     p_scan.add_argument("--mark-seen-at", default="", help="搭配或單獨使用：顯式指定要推進至的水位線 ISO 時間戳（例 Stage 1 的 max_item_updated_at）")
+    p_scan.add_argument("--mark-seen-ids", default="", help="選填：搭配 --mark-seen-at 使用，以逗號分隔該時間戳已交付的項目 ID")
+    p_scan.add_argument("--mark-seen-ids-file", type=Path, default=None, help="選填：搭配 --mark-seen-at 使用，從檔案讀入已交付項目 ID（JSON 陣列或逗號／換行分隔）")
+    p_scan.add_argument("--batch-size", type=int, default=DEFAULT_SCAN_BATCH_SIZE, help=f"單批最多處理筆數（預設 {DEFAULT_SCAN_BATCH_SIZE}，超出者待下一輪續讀）")
     p_scan.add_argument("--cursor", type=Path, default=DEFAULT_CURSOR_PATH, help="增量水位線檔案路徑")
     p_scan.add_argument("--config", type=Path, default=DEFAULT_WATCH_CONFIG, help="個人擴充設定檔路徑（預設 ~/.omnikit/watch.yaml）")
     p_scan.add_argument("--max-deep", type=int, default=3, help="最多深挖幾項（預設 3，上限 5）")
@@ -1556,26 +1871,57 @@ def main(argv: list[str] | None = None) -> int:
     extra_dirs = [DEFAULT_LOCAL_STATUS_DIR] if args.status_dir == DEFAULT_STATUS_DIR else []
     projects = load_project_profiles(args.status_dir, extra_status_dirs=extra_dirs, watch_cfg=watch_cfg)
 
+    pending_cursor_update: tuple[str, list[str], list[str]] | None = None
     if args.command == "scan":
         db_path = resolve_db_path(args.db, watch_cfg)
         if db_path is None:
             print("錯誤：找不到 omnikeep.db，請以 --db、環境變數 OMNIKEEP_DB 或 ~/.omnikit/watch.yaml 指定路徑。", file=sys.stderr)
             return 1
         since_iso = ""
-        cursor_doc: dict[str, Any] = {}
-        if args.since_last:
-            cursor_doc = load_cursor(args.cursor)
-            since_iso = str(cursor_doc.get("last_scan_at") or "").strip()
+        cursor_doc = load_cursor(args.cursor)
+        prev_cursor_ts = str(cursor_doc.get("last_scan_at") or "").strip()
+        prev_cursor_wm_ids = cursor_watermark_ids(cursor_doc) if prev_cursor_ts else None
+        cursor_seen_ids: list[str] | None = None
+        want_mark = bool(args.mark_seen or str(args.mark_seen_at or "").strip())
+        if args.since_last and prev_cursor_ts:
+            since_iso = prev_cursor_ts
+            cursor_seen_ids = prev_cursor_wm_ids
+        explicit_ts = str(args.mark_seen_at or "").strip()
+        explicit_ids: list[str] = []
+        if want_mark:
+            explicit_ids = [s.strip() for s in str(args.mark_seen_ids or "").split(",") if s.strip()]
+            ids_file = getattr(args, "mark_seen_ids_file", None)
+            if ids_file is not None:
+                raw_ids_txt = Path(ids_file).read_text(encoding="utf-8-sig").strip()
+                if raw_ids_txt.startswith("["):
+                    parsed_ids = json.loads(raw_ids_txt)
+                    if not isinstance(parsed_ids, list):
+                        raise ValueError("--mark-seen-ids-file 的 JSON 必須是字串陣列")
+                    explicit_ids.extend(str(x).strip() for x in parsed_ids if str(x).strip())
+                else:
+                    explicit_ids.extend(s.strip() for s in re.split(r"[\s,]+", raw_ids_txt) if s.strip())
+            explicit_ids = list(dict.fromkeys(explicit_ids))
+        fetch_meta: dict[str, Any] = {}
         try:
             items = fetch_recent_items(
                 db_path,
                 days=args.days,
                 include_radar=args.include_radar,
                 since_iso=since_iso,
+                seen_ids=cursor_seen_ids,
+                limit=args.batch_size,
+                oldest_first=True,
+                meta=fetch_meta,
+                cursor_guard_since=prev_cursor_ts,
+                cursor_guard_seen_ids=prev_cursor_wm_ids,
+                cursor_guard_target_ts=explicit_ts,
+                cursor_guard_target_ids=explicit_ids if explicit_ts else None,
             )
         except sqlite3.OperationalError as exc:
             print(f"錯誤：無法唯讀開啟資料庫 {db_path}（{exc}）；若為 WAL 模式且服務已停止，請確認有目錄讀取權限或先啟動服務。", file=sys.stderr)
             return 1
+        cursor_gap_items = int(fetch_meta.get("cursor_gap_items") or 0)
+        cursor_advance_blocked = cursor_gap_items > 0
         packet = build_scan_packet(
             items,
             roster,
@@ -1586,16 +1932,40 @@ def main(argv: list[str] | None = None) -> int:
             verify_gh=not args.no_gh,
             watch_cfg=watch_cfg,
             batch_auto=bool(args.batch_auto),
+            has_more=bool(fetch_meta.get("has_more")),
+            remaining_items=int(fetch_meta.get("remaining_items") or 0),
+            ordered_oldest_first=bool(fetch_meta.get("oldest_first", True)),
+            cursor_gap_items=cursor_gap_items,
+            cursor_advance_blocked=cursor_advance_blocked,
         )
-        if args.mark_seen or str(args.mark_seen_at or "").strip():
-            newest_ts = (
-                str(args.mark_seen_at or "").strip()
-                or str(packet.get("max_item_updated_at") or "").strip()
-                or datetime.now(timezone.utc).isoformat(timespec="seconds")
+        if want_mark and cursor_advance_blocked:
+            print(
+                f"警告：偵測到原增量水位線之後尚有 {cursor_gap_items} 筆未涵蓋於本輪的待讀項目，已拒絕推進共用游標（請改用 --since-last 由舊到新分批續讀）。",
+                file=sys.stderr,
             )
-            prev_ids = list(cursor_doc.get("seen_ids") or [])
-            new_ids = [str(i.get("id")) for i in items if i.get("id")]
-            save_cursor(args.cursor, last_scan_at=newest_ts, seen_ids=prev_ids + new_ids)
+        elif want_mark:
+            newest_ts = explicit_ts or str(packet.get("max_item_updated_at") or "").strip()
+            if newest_ts:
+                if explicit_ts:
+                    # 手動結案必須以呼叫端明確交付的 ID 為準；未傳 --mark-seen-ids 時絕不拿當次重掃結果冒充原批 ID（避免吞掉互動期間晚到的同時間戳項目）
+                    batch_wm_ids = explicit_ids
+                else:
+                    batch_wm_ids = list(packet.get("watermark_item_ids") or [])
+                prev_ts = prev_cursor_ts
+                if prev_ts and _same_instant(newest_ts, prev_ts):
+                    merged_wm_ids = list(dict.fromkeys(cursor_watermark_ids(cursor_doc) + batch_wm_ids))
+                elif prev_ts and not explicit_ts and _ts_sort_key(newest_ts) < _ts_sort_key(prev_ts):
+                    newest_ts = prev_ts
+                    merged_wm_ids = cursor_watermark_ids(cursor_doc)
+                else:
+                    merged_wm_ids = list(dict.fromkeys(batch_wm_ids))
+                prev_ids = list(cursor_doc.get("seen_ids") or [])
+                new_ids = (
+                    explicit_ids
+                    if explicit_ts
+                    else [str(i.get("id")).strip() for i in items if str(i.get("id") or "").strip()]
+                )
+                pending_cursor_update = (newest_ts, prev_ids + new_ids, merged_wm_ids)
     elif args.command == "target":
         packet = build_target_packet(
             args.target,
@@ -1610,9 +1980,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     if args.format == "json":
-        print(json.dumps(packet, ensure_ascii=False, indent=2))
+        rendered = json.dumps(packet, ensure_ascii=False, indent=2)
     else:
-        print(render_markdown(packet))
+        rendered = render_markdown(packet)
+    sys.stdout.write(rendered + "\n")
+    sys.stdout.flush()
+
+    if pending_cursor_update is not None:
+        newest_ts, next_seen_ids, next_wm_ids = pending_cursor_update
+        save_cursor(
+            args.cursor,
+            last_scan_at=newest_ts,
+            seen_ids=next_seen_ids,
+            watermark_seen_ids=next_wm_ids,
+        )
     return 0
 
 

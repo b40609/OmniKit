@@ -229,7 +229,7 @@ def _split_shell_segments_ops(cmd: str) -> list[tuple[str, str]]:
     return [(s, op) for s, op, _, _ in _split_shell_segments_spans(cmd)]
 
 
-def _split_shell_segments_spans(cmd: str) -> list[tuple[str, str, int, int]]:
+def _split_shell_segments_spans(cmd: str, *, dispatch: bool = False) -> list[tuple[str, str, int, int]]:
     """同 _split_shell_segments_ops，並回傳每段在 cmd 中的 (start, end) 索引，供逐段精準解析巢狀外殼與 PowerShell { ... } script block。"""
     segs: list[tuple[str, str, int, int]] = []
     buf: list[str] = []
@@ -301,6 +301,17 @@ def _split_shell_segments_spans(cmd: str) -> list[tuple[str, str, int, int]]:
             flush(cmd[i:i + 2])
             i += 2
             continue
+        # 新派工另辨識單一 & 串接（偶數個前導 ^ 代表字面 ^ 後仍為串接），保留重導向、跳脫和引號內的文字。
+        if dispatch and ch == "&" and cmd[i + 1:i + 2] != ">":
+            carets = 0
+            k = i - 1
+            while k >= 0 and cmd[k] == "^":
+                carets += 1
+                k -= 1
+            if carets % 2 == 0 and (not i or cmd[i - 1] not in "<>\\`"):
+                flush(ch)
+                i += 1
+                continue
         if ch in (";", "|", "\n", "`"):
             flush(ch)
             i += 1
@@ -2386,7 +2397,7 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
     stmts: list[tuple[int, int]] = []
     pending: list[dict] = []
     # esc：引號外的 \' \"（字面引號）；ansi：$'…' 的範圍。後面的切段器不懂這兩種，_sh_main_text 會把它們中和掉
-    res = {"heredocs": heredocs, "comments": comments, "stmts": stmts, "complete": True, "procsub": False,
+    res = {"continuations": [], "substitutions": [], "heredocs": heredocs, "comments": comments, "stmts": stmts, "complete": True, "procsub": False,
            "esc": [], "ansi": []}
     sq_chars = _PS_SQ if ps else frozenset("'")
     dq_chars = _PS_DQ if ps else frozenset('"')
@@ -2428,6 +2439,8 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
     def pop() -> bool:
         """收掉一層；這層裡開的 heredoc 還沒讀到內文就收尾，bash 各版讀法不一，當看不懂。"""
         top = stack.pop()
+        if top["kind"] == "subst":
+            res["substitutions"].append((top["frame"]["sub_pos"] + 2, i))
         if any(h["ctx"] is top for h in pending):
             res["complete"] = False
             return False
@@ -2518,6 +2531,7 @@ def _sh_scan(cmd: str, ps: bool = False) -> dict:
             continue
         if ch == ("`" if ps else "\\"):
             if cmd.startswith("\n", i + 1) or cmd.startswith("\r\n", i + 1):  # 續行
+                res["continuations"].append(i)
                 i += 2 if cmd[i + 1] == "\n" else 3
                 continue
             if not ps and cmd[i + 1:i + 2] in ("'", '"'):
@@ -4103,6 +4117,10 @@ def normalize(data: dict):
     raw_edits = args.get("Edits") if isinstance(args.get("Edits"), list) else args.get("edits")
     name = call.get("name") or ""
     mapped_tool = AGY_TOOLS.get(name, name)
+    # T3 的模型與檔位是結構化欄位，不能只保留 AGY_ARGS 的字串。
+    for key in ("target", "modelSelection", "threads", "name", "arguments"):
+        if key in args:
+            inp[key] = args[key]
     if isinstance(raw_edits, list) and raw_edits:
         norm_edits = []
         for item in raw_edits:
@@ -4133,6 +4151,277 @@ def normalize(data: dict):
     return out, True
 
 
+def _gemini_requires_effort(model, levels) -> bool:
+    """T3 可把檔位寫入模型尾碼，或顯式傳 thought_level。互相矛盾時不猜覆蓋順序。"""
+    if not isinstance(model, str) or not model.lower().startswith("gemini-"):
+        return False
+    suffix = model.lower().rsplit("-", 1)[-1]
+    if suffix in ("low", "medium", "high", "xhigh", "minimal"):
+        levels = [*levels, suffix]
+    return not levels or levels[0] not in ("high", "xhigh") or any(v != levels[0] for v in levels)
+
+
+def _gemini_target_blocked(target) -> bool:
+    if not isinstance(target, dict):
+        return False
+    opts = target.get("options")
+    levels = []
+    if isinstance(opts, dict) and "thought_level" in opts:
+        levels.append(opts["thought_level"])
+    elif isinstance(opts, list):
+        levels = [o.get("value") for o in opts if isinstance(o, dict) and o.get("id") == "thought_level"]
+    return _gemini_requires_effort(target.get("model"), levels)
+
+
+def _gemini_command_blocked(cmd: str, depth: int = 0, tool: str = "Bash", shell: str | None = None) -> bool:
+    if depth > 6 or "t3" not in cmd.lower():
+        return False
+    # 只合併掃描器確認的續行。註解末尾與 Windows 路徑不可吞掉下一條指令。
+    ps_only = tool == "PowerShell" or shell == "ps"
+    modes = (True,) if ps_only else (False, True) if shell is None else (False,)
+    def join_lines(text, offsets, base=0):
+        if not offsets:
+            return text
+        return re.sub(r"[\\\x60]\r?\n", lambda m: "" if base + m.start() in offsets else m.group(), text)
+
+    joins = set()
+    for ps in modes:
+        scan = _sh_scan(cmd, ps=ps)
+        offsets = set(scan["continuations"])
+        if len(modes) > 1 and offsets:
+            # 不明外殼的行末路徑可能也是 Bash 續行，兩種解讀都檢查。
+            joined = join_lines(cmd, offsets)
+            if _gemini_in_view(_ps_view(joined) if ps else joined, depth):
+                return True
+        joins.update(pos for pos in offsets if len(modes) == 1 or not pos or cmd[pos - 1].isspace())
+        # 掃描器已列出每個 $() 範圍，連雙引號裡的管線也要獨立切段。
+        for start, end in scan["substitutions"]:
+            body = join_lines(cmd[start:end], offsets, start)
+            if _gemini_in_view(_ps_view(body) if ps else body, depth + 1):
+                return True
+    cmd = join_lines(cmd, joins)
+    if "gemini-" not in cmd.lower():
+        return False
+    if tool == "PowerShell" or shell == "ps":
+        return _gemini_in_view(_ps_view(cmd), depth)
+    views = dict.fromkeys(v for v, _ in _command_views(cmd, tool, shell))
+    return any(_gemini_in_view(view, depth) for view in views)
+
+
+def _gemini_in_view(cmd: str, depth: int) -> bool:
+    if depth > 6 or "t3" not in cmd.lower() or "gemini-" not in cmd.lower():
+        return False
+    for seg, _, start, _ in _split_shell_segments_spans(cmd):
+        # 區塊可跨過管線、分號和換行，必須用原指令的括號位置還原。
+        if any(_gemini_in_view(body, depth + 1) for body in _iter_brace_bodies(cmd, seg, start)):
+            return True
+        nested = _extract_nested_shell(cmd, seg, start)
+        if nested and _gemini_command_blocked(nested[1], depth + 1, *_NESTED_SHELL[nested[0]]):
+            return True
+        meta = _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))
+        toks = [v for v, _, _ in meta]
+        if not toks or _strip_exe_suffix(_exe_name(toks[0].lstrip("&")))[0] != "t3":
+            continue
+        args = iter(toks[1:])
+
+        def next_command(args):
+            for arg in args:
+                flag = arg.partition("=")[0]
+                if flag in ("--no-browser", "--lan", "--tailscale-serve", "--log-websocket-events",
+                            "--log-ws-events", "--auto-bootstrap-project-from-cwd"):
+                    continue
+                if flag not in ("--log-level", "--base-dir", "--port", "--host", "--mode", "--dev-url",
+                                "--bootstrap-fd", "--tailscale-serve-port"):
+                    return arg
+                if "=" not in arg:
+                    next(args, None)
+            return None
+
+        if next_command(args) != "thread" or next_command(args) not in ("start", "configure"):
+            continue
+        models, levels = [], []
+        for arg in args:
+            if arg == "--":
+                break
+            flag, eq, value = arg.partition("=")
+            if flag not in ("--model", "--option", "--title", "--provider", "--base-dir",
+                            "--worktree", "--branch", "--output-schema", "--log-level"):
+                continue
+            if not eq:
+                value = next(args, "")
+            if flag == "--model":
+                models.append(value)
+            elif flag == "--option" and value.partition("=")[0] == "thought_level":
+                levels.append(value.partition("=")[2])
+        if any(_gemini_requires_effort(m, levels) for m in models):
+            return True
+    return False
+
+
+def _dispatch_tool_name(raw: str) -> str:
+    return re.sub(r"^mcp_t3(?:[-_]code(?:_direct)?)?_", "", raw.rsplit("__", 1)[-1])
+
+
+def _starts_delegation(tool: str, inp: dict, shell: str | None) -> bool:
+    """只攔新增子任務。交接開主線、讀取既有任務、記帳和收尾仍可執行。"""
+    name = _dispatch_tool_name(tool)
+    if name == "tool_call":
+        name = _dispatch_tool_name(str(inp.get("name") or ""))
+    if name in {"delegate_task", "spawn_agent", "invoke_subagent", "create_threads", "Agent", "Task"}:
+        return True
+    if tool not in ("Bash", "PowerShell", "exec_command"):
+        return False
+    cmd = str(inp.get("cmd") or "") if tool == "exec_command" else _command_text(inp)
+    return _tracked_brief(cmd, tool, shell)
+
+
+def _is_cmd_outer_redir_tail(tail: str, start: int = 0, fail_at: set[int] | None = None) -> bool:
+    """線性掃描確認 tail[start:] 是否全由 cmd.exe／sh 外層重導向與空白組成，避免正規式回溯與平方級重掃。"""
+    i, n = start, len(tail)
+    seen: list[int] = []
+
+    def fail() -> bool:
+        if fail_at is not None:
+            fail_at.update(seen)
+        return False
+
+    while i < n:
+        raw_i = i
+        while i < n and tail[i].isspace():
+            i += 1
+        if i >= n:
+            return True
+        if fail_at is not None:
+            if raw_i in fail_at or i in fail_at:
+                return fail()
+            seen.append(raw_i)
+            seen.append(i)
+        j = i
+        while j < n and tail[j].isdigit():
+            j += 1
+        if j < n and tail[j] in ("<", ">"):
+            op = tail[j]
+            j += 1
+            if op == ">" and j < n and tail[j] == ">":
+                j += 1
+            if j < n and tail[j] == "&":
+                k = j + 1
+                if k < n and tail[k].isdigit():
+                    while k < n and tail[k].isdigit():
+                        k += 1
+                    if k < n and not tail[k].isspace() and tail[k] not in ("<", ">"):
+                        return fail()
+                    i = k
+                    continue
+                if k < n and tail[k] == "-":
+                    k += 1
+                    if k < n and not tail[k].isspace() and tail[k] not in ("<", ">"):
+                        return fail()
+                    i = k
+                    continue
+                if op == "<" or j > i + 1:
+                    return fail()
+                j += 1  # sh 無數字 fd 簡寫 >&file
+        elif j == i and tail[i:i + 2] == "&>":
+            j = i + 2
+            if j < n and tail[j] == ">":
+                j += 1
+        else:
+            return fail()
+        while j < n and tail[j].isspace():
+            j += 1
+        if j >= n:
+            return fail()
+        # 支援同一重導向路徑內相鄰的引號段與未引號段（如 <"engine\scripts"\harness_hooks.py）。
+        k = j
+        while k < n and not tail[k].isspace() and tail[k] not in "&|<>":
+            if tail[k] == '"':
+                close_q = tail.find('"', k + 1)
+                if close_q == -1:
+                    return fail()
+                k = close_q + 1
+            else:
+                k += 1
+        if k == j:
+            return fail()
+        i = k
+    return True
+
+
+def _unwrap_cmd_inner(inner: str) -> str:
+    """僅解開 cmd /c 外層真正包覆整個命令段的一對引號，避免誤剝參數或重導向引號。"""
+    if not inner.startswith('"'):
+        return inner
+    first_end = inner.find('"', 1)
+    if first_end == -1:
+        return inner
+    fail_at: set[int] = set()
+    # 形狀 1（含 E4）：首對引號後緊接純外層重導向（含 >>、2>"NUL"）即剝除，避免重導向檔名干擾。
+    if _is_cmd_outer_redir_tail(inner, first_end + 1, fail_at):
+        return inner[1:first_end]
+    # 形狀 2（F3／E3）：首對引號後接空白與其他參數（如 "uv" run ... --task "docs" 2>&1），保留原引號。
+    if inner[1] != '"' and first_end + 1 < len(inner) and inner[first_end + 1].isspace():
+        return inner
+    if inner[1] == '"' and (len(inner) <= 2 or inner[2].isspace() or inner[2] in "<>&|"):
+        return inner
+    # 形狀 3（F2／B1／B2／B3）：外層引號包覆內層含引號指令；遇首個合法外層重導向尾綴即停。
+    in_q = False
+    for i in range(1, len(inner)):
+        if inner[i] != '"':
+            continue
+        if not in_q and _is_cmd_outer_redir_tail(inner, i + 1, fail_at):
+            return inner[1:i]
+        in_q = not in_q
+    return inner
+
+
+def _tracked_brief(cmd: str, tool: str, shell: str | None, depth: int = 0) -> bool:
+    if depth > 6 or "--track" not in cmd or "brief" not in cmd:
+        return False
+    for view in dict.fromkeys(v for v, _ in _command_views(cmd, tool, shell)):
+        for seg, _, start, _ in _split_shell_segments_spans(view, dispatch=True):
+            nested = _extract_nested_shell(view, seg, start)
+            if nested:
+                kind, inner = nested[:2]
+                if kind == "cmd":
+                    inner = _unwrap_cmd_inner(inner)
+                if _tracked_brief(inner, *_NESTED_SHELL[kind], depth + 1):
+                    return True
+            meta = _strip_wrappers_meta(_strip_control_prefix_meta(_shell_tokens_meta(seg)))
+            words = [v for v, _, _ in meta]
+            if not words or not any(w == "--track" or re.match(r"--track(?:\d*[<>]|&>)", w) for w in words):
+                continue
+            exe = _strip_exe_suffix(_exe_name(words[0].lstrip("&")))[0]
+            if exe not in ("uv", "py", "dispatch.py", "run.py") and not re.fullmatch(r"python(?:3(?:[.]\d+)?)?", exe):
+                continue
+            for idx, word in enumerate(words[:-1]):
+                path = word.replace(chr(92), "/").lower()
+                if words[idx + 1] == "brief" and (
+                    path.rsplit("/", 1)[-1] == "dispatch.py" or path.endswith("omnikit-dispatch/scripts/run.py")
+                    or path in ("run.py", "scripts/run.py", "./scripts/run.py")
+                ):
+                    return True
+    return False
+
+
+def gemini_dispatch_blocked(tool: str, inp: dict, shell: str | None = None) -> bool:
+    """只檢查實際派工參數，不從任務說明或其他工具輸入猜測檔位。"""
+    name = _dispatch_tool_name(tool)
+    if name == "tool_call" and isinstance(inp.get("arguments"), dict):
+        name, inp = _dispatch_tool_name(str(inp.get("name") or "")), inp["arguments"]
+    if name == "delegate_task":
+        return _gemini_target_blocked(inp.get("target"))
+    if name in ("t3_thread_launch", "t3_thread_configure"):
+        return _gemini_target_blocked(inp.get("modelSelection"))
+    if name == "create_threads" and isinstance(inp.get("threads"), list):
+        return any(_gemini_target_blocked(t.get("target")) for t in inp["threads"] if isinstance(t, dict))
+    if name == "exec_command":
+        return _gemini_command_blocked(str(inp.get("cmd") or ""))
+    if tool in ("Bash", "PowerShell"):
+        return _gemini_command_blocked(_command_text(inp), tool=tool, shell=shell)
+    return False
+
+
 def handle(data: dict, runner=None, env=None):
     """回傳要印的 JSON（dict）或 None（放行、不印）。
     Antigravity 的 PostToolUse 只收空 JSON {}、不能把文字注入給模型：照樣記下改過的 .py，ruff 的問題留到 Stop 再擋。"""
@@ -4153,6 +4442,11 @@ def handle(data: dict, runner=None, env=None):
 
     if event == "PreToolUse":
         sid = data.get("session_id") or ""
+        platform = hook_platform(raw_data, agy, env)
+        shell = hook_shell(tool, platform)
+        if gemini_dispatch_blocked(tool, inp, shell):
+            record_tripwire("gemini-effort", sid, agy, env)
+            return deny("Gemini 派工須明確指定 thought_level 為 high 或 xhigh，並與模型尾碼一致。", agy)
         if tool in ("Bash", "PowerShell"):
             why = bypass_reason(_command_text(inp))
             if why:
@@ -4166,8 +4460,6 @@ def handle(data: dict, runner=None, env=None):
                 return deny(f"{why}（假綠燈）。請改成：Bash 先 `set -o pipefail`（或之後印 ${{PIPESTATUS[0]}}）、"
                             "把輸出寫檔再讀（pytest > out.txt 2>&1; tail out.txt）、或用測試框架原生的精簡旗標"
                             "（pytest -q --tb=short、vitest --reporter=dot）。使用者明確要放行時，請他設 OMNIKIT_PIPE_GUARD=allow。", agy)
-        platform = hook_platform(raw_data, agy, env)
-        shell = hook_shell(tool, platform)
         why = secret_read_reason(tool, inp, cwd=cwd or None, shell=shell)
         if why:
             record_tripwire("secret-read", sid, agy, env)
@@ -4196,6 +4488,16 @@ def handle(data: dict, runner=None, env=None):
                 record_tripwire("lint-relax", sid, agy, env)
                 return deny(f"這次修改在 {name} 一次新增 {n} 個 ignore／disable／skip 類項目，看起來是在關掉門禁規則。"
                             "請改程式碼讓檢查通過；使用者明確要放寬時，請他設 OMNIKIT_LINT_RELAX=allow。", agy)
+        if sid and _starts_delegation(tool, inp, shell):
+            try:
+                import anti_rot
+                allowed, _ = anti_rot.passes_blind_gate_for_compact(raw_data, env=env)
+                doc = anti_rot.sync_anchors_from_payload(raw_data, env=env) if allowed else None
+                if doc and anti_rot.evaluate_waterline(doc["metrics"]) == "red":
+                    record_tripwire("handoff-red-dispatch", sid, agy, env)
+                    return deny(anti_rot.waterline_notice(doc["metrics"], agent=platform), agy)
+            except Exception as exc:  # noqa: BLE001
+                record_hook_error("harness_hooks:handoff_red", exc, env)
         # 跟第二級用同一套判定（hook_platform）：Codex 的 PreToolUse 只認 deny 或空輸出，不能注入 additionalContext
         is_codex_payload = platform == "codex"
         has_handoff_meta = bool(
@@ -4209,7 +4511,10 @@ def handle(data: dict, runner=None, env=None):
                 import anti_rot
                 recovery = anti_rot.probe_pretool_recovery(raw_data, env=env)
                 if recovery:
-                    rule_tag = "agy-compaction-pretool" if agy else "handoff-pretool-recovery"
+                    if agy and recovery.startswith("【紅燈"):
+                        rule_tag = "agy-waterline-red"
+                    else:
+                        rule_tag = "agy-compaction-pretool" if agy else "handoff-pretool-recovery"
                     record_tripwire(rule_tag, sid, agy, env)
                     if agy:
                         return {"decision": "allow", "reason": recovery}
@@ -4305,8 +4610,13 @@ def handle(data: dict, runner=None, env=None):
             try:
                 sys.path.insert(0, str(Path(__file__).resolve().parent))
                 import anti_rot
+                stop_ack = {}
                 guard_msg, rule_id = anti_rot.evaluate_stop_guards(
-                    raw_data, edited_py_files=list(ed_map.keys()), env=env
+                    raw_data,
+                    edited_py_files=list(ed_map.keys()),
+                    commit_waterline=(not use_once_guard),
+                    ack_out=stop_ack,
+                    env=env,
                 )
                 if guard_msg:
                     already_ar, ar_gen = (
@@ -4315,12 +4625,51 @@ def handle(data: dict, runner=None, env=None):
                     if (not already_ar) and (
                         (not use_once_guard) or _claim_stop_gate(sid, "anti-rot", tr_path, env, expected_gen=ar_gen)
                     ):
+                        if use_once_guard and stop_ack:
+                            anti_rot.commit_stop_guard_ack(raw_data, stop_ack, env=env)
                         record_tripwire(rule_id or "anti-rot-stop", sid, agy, env)
                         return {"decision": "continue" if agy else "block", "reason": guard_msg}
                 else:
                     _clear_stop_gate(sid, "anti-rot", env)
             except Exception as exc:  # noqa: BLE001
                 record_hook_error("harness_hooks:stop_antirot", exc, env)
+
+        # 輸出預算確定性守衛（Phase B）：預設 log 僅落盤純指標（禁寫原文）；enforce 經 output_budget 統一單次防重最多擋一次
+        if reply_for_sec or tr_path:
+            try:
+                scripts_dir_str = str(Path(__file__).resolve().parent)
+                if scripts_dir_str not in sys.path:
+                    sys.path.insert(0, scripts_dir_str)
+                import output_budget
+                ob_res = output_budget.evaluate_stop(
+                    raw_data, reply_text=reply_for_sec if (isinstance(raw_data.get("last_assistant_message"), str) and raw_data["last_assistant_message"].strip()) else None, env=env
+                )
+                if ob_res["mode"] != "off":
+                    if ob_res["should_block"]:
+                        can_block = output_budget.consume_once_guard(
+                            sid, tr_path, env, turns=ob_res.get("user_turns")
+                        )
+                        if can_block:
+                            if ob_res["should_log"]:
+                                output_budget.write_metric(
+                                    provider=ob_res["provider"], mode=ob_res["mode"], action="blocked",
+                                    session_id=sid, metrics=ob_res["metrics"], env=env,
+                                )
+                            record_tripwire("output-budget", sid, agy, env)
+                            return {"decision": "continue" if agy else "block", "reason": ob_res["reason"]}
+                        if ob_res["should_log"]:
+                            output_budget.write_metric(
+                                provider=ob_res["provider"], mode=ob_res["mode"],
+                                action="skipped_active" if sid else "logged",
+                                session_id=sid, metrics=ob_res["metrics"], env=env,
+                            )
+                    elif ob_res["should_log"]:
+                        output_budget.write_metric(
+                            provider=ob_res["provider"], mode=ob_res["mode"], action=ob_res["default_action"],
+                            session_id=sid, metrics=ob_res["metrics"], env=env,
+                        )
+            except Exception as exc:  # noqa: BLE001
+                record_hook_error("harness_hooks:stop_output_budget", exc, env)
         return {} if agy else None
     return None
 
@@ -4355,7 +4704,7 @@ def record_hook_error(hook: str, exc: BaseException, env=None) -> None:
         return
 
 
-def main() -> int:
+def main(*, delegation_only: bool = False) -> int:
     try:
         if os.environ.get("OMNIKIT_HARNESS", "").lower() in OFF:
             return 0
@@ -4364,6 +4713,14 @@ def main() -> int:
             proc_cwd = os.getcwd()
             if _git_root_for(Path(proc_cwd)) is not None:
                 data = {**data, "cwd": proc_cwd}
+        if delegation_only:
+            event, agy = normalize(data)
+            if event.get("hook_event_name") != "PreToolUse" or not _starts_delegation(
+                event.get("tool_name") or "", event.get("tool_input") or {}, None
+            ):
+                if agy:
+                    print(json.dumps({"decision": "allow"}))
+                return 0
         out = handle(data)
         if out is not None:
             sys.stdout.buffer.write(json.dumps(out, ensure_ascii=False).encode("utf-8"))

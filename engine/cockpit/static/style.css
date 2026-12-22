@@ -1151,16 +1151,18 @@ body.is-readonly p.readonly-only { display: block; }
   .v2-topbar { padding: 8px 10px; gap: 8px; }
   .v2-brand { width: 100%; justify-content: space-between; }
   .v2-brand-meta { display: none; }
+  .more-wrap { margin-left: auto; }
+  .v2-brand-home, .v2-node, .v2-topbar button, .v2-chip, .v2-sim-reset { min-height: 44px; }
   .v2-top-right { width: 100%; gap: 6px; }
   .v2-proj-select-wrap { flex: 1 1 100%; }
   .v2-proj-select { width: 100%; max-width: 100%; min-height: 44px; height: 44px; }
   .v2-seg { flex: 1 1 auto; }
-  .v2-seg-btn { min-height: 36px; flex: 1 1 auto; padding: 0 8px; }
-  .v2-tool-btn { min-height: 38px; padding: 0 10px; }
+  .v2-seg-btn { min-height: 44px; flex: 1 1 auto; padding: 0 8px; }
+  .v2-tool-btn { min-height: 44px; padding: 0 10px; }
   .v2-pop-item { min-height: 44px; }
-  .v2-switch-wrap { min-height: 36px; }
-  .v2-mini-btn { min-height: 38px; padding: 4px 10px; }
-  .v2-thread-link { min-height: 40px; padding: 0 10px; }
+  .v2-switch-wrap { min-height: 44px; }
+  .v2-mini-btn { min-height: 44px; padding: 4px 10px; }
+  .v2-thread-link { min-height: 44px; padding: 0 10px; }
   .v2-deferred-fold { margin: 4px 12px 10px; }
 
   .v2-card-head { padding: 10px 12px 4px; }

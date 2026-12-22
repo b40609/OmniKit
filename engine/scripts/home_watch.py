@@ -35,6 +35,26 @@ ROOT = Path(__file__).resolve().parents[2]
 STATE = statedir.STATE
 RETRY = 6 * 3600
 BREAKAWAY = 0x01000000
+OFF_VALUES = frozenset({"0", "off", "false", "no", "none"})
+ON_VALUES = frozenset({"1", "on", "true", "yes"})
+
+
+def is_enabled(state: Path = STATE, environ: dict[str, str] | None = None) -> bool:
+    """判定 home_watch 背景自動同步是否啟用（OMNIKIT_HOME_WATCH > kit.yaml active_profile.hooks.home_watch > 預設 True）。"""
+    e = os.environ if environ is None else environ
+    raw_flag = str(e.get("OMNIKIT_HOME_WATCH", "") or "").strip().lower()
+    if raw_flag in OFF_VALUES:
+        return False
+    if raw_flag in ON_VALUES:
+        return True
+    try:
+        import output_budget
+
+        if output_budget.read_kit_profile_hooks(Path(state)).get("home_watch") is False:
+            return False
+    except OSError:
+        pass
+    return True
 
 
 def _active_agents(state: Path) -> list[str]:
@@ -174,6 +194,8 @@ def _save_watch_state(state: Path, keys: list[str], now: float) -> None:
 
 
 def check(state=STATE, home=homes.HOME, environ=None, now=None, popen=subprocess.Popen):
+    if not is_enabled(Path(state), environ):
+        return None
     now = time.time() if now is None else now
     legacy = statedir.pending(state, environ)
     if legacy:
@@ -370,6 +392,22 @@ def selftest():
         (state / "config.json").write_text(json.dumps({"agents": ["claude-code"], "claude_homes": ["~/.claude-new2"]}), encoding="utf-8")
         ok("直譯器缺失冷卻期不穿透至 pending 造成左右翻轉", check(state, h, {}, 2000 + 120, lambda cmd, **kw: calls.append(cmd)) is None
            and len(calls) == 1)
+
+        # kit.yaml 與環境變數關閉 home_watch 時零寫檔且不觸發背景 sync
+        (state / "home_watch.json").unlink(missing_ok=True)
+        (state / "kit.yaml").write_text("active_profile: default\nprofiles:\n  default:\n    hooks:\n      home_watch: false\n", encoding="utf-8")
+        before_off = len(calls)
+        ok("kit.yaml hooks.home_watch=false：靜默不觸發背景 sync 且不寫 home_watch.json",
+           check(state, h, {}, 500000, lambda cmd, **kw: calls.append(cmd)) is None
+           and len(calls) == before_off and not (state / "home_watch.json").exists())
+        ok("OMNIKIT_HOME_WATCH=on 覆蓋 kit.yaml 關閉並觸發背景 sync",
+           check(state, h, {"OMNIKIT_HOME_WATCH": "on"}, 500000, lambda cmd, **kw: calls.append(cmd)) is not None
+           and len(calls) == before_off + 1)
+        (state / "kit.yaml").unlink(missing_ok=True)
+        (state / "home_watch.json").unlink(missing_ok=True)
+        ok("OMNIKIT_HOME_WATCH=off 強制靜默不觸發背景 sync",
+           check(state, h, {"OMNIKIT_HOME_WATCH": "off"}, 600000, lambda cmd, **kw: calls.append(cmd)) is None
+           and len(calls) == before_off + 1 and not (state / "home_watch.json").exists())
     print("home_watch selftest", "FAIL" if fails else "OK")
     return 1 if fails else 0
 
@@ -380,7 +418,7 @@ def main():
         return selftest()
     try:
         sys.stdin.read()
-        msg = check()
+        msg = check(state=statedir.state_dir())
         if msg:
             sys.stdout.reconfigure(encoding="utf-8")
             print(json.dumps({"systemMessage": msg}, ensure_ascii=False))

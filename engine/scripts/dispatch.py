@@ -1611,7 +1611,7 @@ def verified_pairs(state):
 
 
 def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_order=None, verified=None, usage=None,
-             orders=None, depleted=None):
+             orders=None, depleted=None, gemini_limits=None):
     """每一級的選項，加上可以用的實例；沒有實例的標 skip。
     judge（accounts.annotate 給的）：(實例, 模型) → (能不能自動派, 原因)；不能派的實例移到 blocked 並附原因。
     model_note：模型被淘汰過濾時回原因（整個選項跳過）。
@@ -1636,13 +1636,18 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
     if AGENT_DRIVER.get(agent):
         configured_drivers.add(AGENT_DRIVER[agent])
 
+    def budget_for(model, iid):
+        if gemini_limits and model.startswith("gemini-"):
+            return gemini_limits.get(level, {}).get(iid, {})
+        return {}
+
     def usable(cls_name):
         """這個類別在 judge 與模型淘汰過濾之後還剩的實例（判斷 fallback_for 的主選項是不是真的能用）。"""
         model = pol["model_classes"][cls_name]["model"]
         if model_note and model_note(model):
             return []
         got = [i for i in instances_for(pol, mine, cls_name, agent) if i not in (depleted or {})]
-        return [i for i in got if judge(i, model)[0]] if judge else got
+        return [i for i in got if not budget_for(model, i).get("blocked") and (not judge or judge(i, model)[0])]
 
     def candidates(o, cls):
         """這個選項可以派的實例（依額度策略排序，過 judge、已見底、usage_gate、未實測），回 (實例, 不派的, 未實測)。"""
@@ -1658,6 +1663,27 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
             verdicts = [(i, *judge(i, cls["model"])) for i in inst]
             inst = [i for i, ok, _ in verdicts if ok]
             blocked = [{"instance": i, "why": why} for i, ok, why in verdicts if not ok]
+        if gemini_limits and cls["model"].startswith("gemini-"):
+            limits = {i: budget_for(cls["model"], i) for i in inst}
+            for i, item in limits.items():
+                if item.get("blocked"):
+                    blocked.append({"instance": i, "why": item["blocked"] + "，" + item["text"],
+                                    "quota_reserve": True})
+            inst = [i for i in inst if not limits[i].get("blocked")]
+            # 穩定排序，同等額度與負載沿用原本的重置優先順序。
+            def capacity_key(i):
+                budget = limits[i]
+                band = budget.get("band", 3)
+                # 健康且非即將重置時，優先派給專用帳號，保留多模型帳號給稀缺工作。
+                breadth = 0
+                if band == 0 and not budget.get("expiring") and i != "native":
+                    spec = ((mine or {}).get("instances") or {}).get(i, {})
+                    registered = validated_instance_classes(pol, spec.get("classes"), driver=cls["driver"])
+                    breadth = len({pol["model_classes"][key]["model"] for key in registered
+                                   if pol["model_classes"][key]["model"].startswith("gemini-") and i in usable(key)})
+                return band, budget.get("pending", 0), breadth
+
+            inst.sort(key=capacity_key)
         if depleted and inst:  # 額度已見底（5 小時或每週 100%）：主路由、備援、審查一律不派
             gone = [i for i in inst if i in depleted]
             blocked += [{"instance": i, "why": depleted[i]} for i in gone]
@@ -1697,17 +1723,23 @@ def resolved(pol, mine, agent="claude", judge=None, model_note=None, claude_orde
                         superseded_for = sorted({f for x in prim for f in x["author_families"]})
                 opt_in_missing = not opted_in(pol, mine, o["class"])
                 inst, blocked, unverified = [], [], []
-                if not single_vendor_skip:
-                    if not superseded:
-                        inst, blocked, unverified = candidates(o, cls)
-                    elif superseded_for:
-                        s_inst, s_blocked, s_unv = candidates(o, cls)
-                        standby = {"instances": s_inst, "blocked": s_blocked, "unverified": s_unv}
+                # 單一供應商仍要查明阻斷原因，但不可產生可派實例或啟用備援。
+                if not superseded:
+                    inst, blocked, unverified = candidates(o, cls)
+                    if single_vendor_skip:
+                        inst, unverified = [], []
+                elif superseded_for:
+                    s_inst, s_blocked, s_unv = candidates(o, cls)
+                    if single_vendor_skip:
+                        s_inst, s_unv = [], []
+                    standby = {"instances": s_inst, "blocked": s_blocked, "unverified": s_unv}
                 filtered = model_note(cls["model"]) if model_note else ""
                 if filtered and standby:
                     standby = {**standby, "instances": []}
                 th, th_why = effective_thinking(pol, o["class"], o["thinking"], level, kind, mine)
                 rows.append({"kind": kind, "class": o["class"], "model": cls["model"], "thinking": th,
+                             "quota": {i: budget_for(cls["model"], i) for i in
+                                       (inst or (standby or {}).get("instances", [])) if budget_for(cls["model"], i)},
                              "policy_thinking": o["thinking"], "thinking_name": thinking_option(cls["driver"]),
                              "options": dispatch_options(cls, mine, inst), "author_families": o.get("author_families"),
                              "thinking_why": th_why, "when": o.get("when"), "tasks": o.get("tasks"),
@@ -1775,7 +1807,21 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
     others = configured - {drv}
     if not others:
         return {**base, "author_driver": drv, "reason": "只有一家模型，本來就沒有跨家第二意見"}
-    burn_ids = [c["instance"] for c in lst]
+    if drv == "antigravity":
+        import account_pool as _ap
+
+    def _burn_bucket_matches(bucket, model_name):
+        if drv != "antigravity" or bucket is None:
+            return True
+        m_bkt = _ap.bucket_of("antigravity", model_name)
+        return bucket == m_bkt or (bucket in ("argon", "carbon") and m_bkt == "gemini")
+
+    def _burn_rank(iid, model_name):
+        for idx, c in enumerate(lst):
+            if c["instance"] == iid and _burn_bucket_matches(c.get("bucket"), model_name):
+                return idx
+        return None
+
     swaps = []
     for author_cls, rv in (cfg.get("same_vendor") or {}).items():
         a = pol["model_classes"].get(author_cls) or {}
@@ -1788,12 +1834,13 @@ def burn_decision(pol, mine, cands, agent="claude", judge=None, model_note=None,
                 continue
             inst = [i for i in instances_for(pol, mine, rc, agent)
                     if i not in (depleted or {}) and (not judge or judge(i, model)[0])]
-            if inst:
+            if inst and any(_burn_rank(i, model) is not None for i in inst):
                 break
+            inst = []
         else:
             continue
         orig = list(inst)
-        inst.sort(key=lambda i: (0, burn_ids.index(i)) if i in burn_ids else (1, orig.index(i)))
+        inst.sort(key=lambda i: (0, r) if (r := _burn_rank(i, model)) is not None else (1, orig.index(i)))
         unverified = ([i for i in inst if i != "native" and (i, model) not in verified]
                       if verified is not None and rcls.get("opt_in") else [])
         if unverified:
@@ -2366,6 +2413,7 @@ def make_record(pol, args, version, profile, project, now=None, *, mine=None):
         "judged_thinking": judged_thinking,
         "duration_sec": duration_sec,
         "work_id": work_id,
+        **getattr(args, "review_scope", {}),
         "eval_ref": eval_ref,
         "inferred": inferred,
         "effort_trial": effort_trial,
@@ -3407,6 +3455,9 @@ def quota_summary_text(quotas, threshold, native=None):
     """show 第 2 行：每個 Claude 實例本週用量對門檻（跟 weekly-first 同一個來源），加上這段對話自己（native）的狀態列快照。"""
     parts = []
     for q in quotas or []:
+        if q.get("enabled") is False and not q.get("auto"):
+            parts.append(f"{q['instance']} 已停用")
+            continue
         u = instance_usage(q, threshold)
         if u["over"] is None:
             parts.append(f"{q['instance']} 未知")
@@ -3890,7 +3941,7 @@ def test_tampering_alert_for(project_dir=None):
 
 UNSCOPED_REVIEW_WORK_ID = "__unscoped__"
 _BREAKER_LOCK = threading.Lock()
-_INFLIGHT_REVIEWS: dict[tuple[str, str], int] = {}
+_INFLIGHT_REVIEWS: dict[tuple[str, str, int | None, str | None], int] = {}
 _MEMORY_TRACKED_REVIEWS: dict[int, list[dict]] = {}
 
 
@@ -3989,12 +4040,59 @@ def _is_unscoped_work_id(work_id) -> bool:
     return (not wid) or (wid.casefold() == UNSCOPED_REVIEW_WORK_ID.casefold())
 
 
-def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -> dict[str, int]:
+def _review_pr(work_id, pr=None):
+    """相容舊工作包 pr53-fix、PR-53、PR #53，不把日期或一般數字當 PR。"""
+    if pr is not None:
+        match = re.fullmatch(r"#?([0-9]{1,12})", str(pr).strip())
+    else:
+        match = re.match(r"(?i)^pr[ #_-]*([0-9]{1,12})(?![0-9a-z])", str(work_id or "").strip())
+    if not match:
+        return None
+    return int(match[1]) or None
+
+
+def _review_branch(branch):
+    return str(branch or "").strip().removeprefix("refs/heads/") or None
+
+
+def _review_scope(args, project):
+    """只在本專案的工作分支自動綁定，主幹、detached HEAD 和跨專案用明示值。"""
+    pr = _review_pr(args.work, args.pr)
+    if args.pr is not None and (not pr or _review_pr(args.work) not in (None, pr)):
+        raise SystemExit("--pr 須為正整數且與 --work 中的 PR 編號一致")
+    branch = _review_branch(args.branch)
+    if args.branch is not None and not branch:
+        raise SystemExit("--branch 不可為空")
+    if not branch and _norm_project_key(project) == _norm_project_key(project_name()):
+        try:
+            r = subprocess.run(["git", "symbolic-ref", "--quiet", "--short", "HEAD"],
+                               capture_output=True, text=True, encoding="utf-8", timeout=5, check=False)
+        except (OSError, subprocess.TimeoutExpired, UnicodeError) as exc:
+            raise SystemExit("無法辨識審查分支，請明示 --branch") from exc
+        if r.returncode == 0 and r.stdout.strip() not in {"main", "master", "trunk"}:
+            branch = _review_branch(r.stdout)
+    return {k: v for k, v in (("pr", pr), ("branch", branch)) if v is not None}
+
+
+def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None, work_id=None,
+                                   pr=None, branch=None) -> dict[str, int]:
     """彙總單一專案下各具名 work_id（以及斷路器上線後顯式標記為 __unscoped__ 之未指定工作包）已完成或進行中之實質審查輪數。
     - 嚴格隔離專案：缺 project 的歷史紀錄不跨專案計入具名專案；具名專案名採 casefold 正規化（防 Windows 大小寫繞過）。
     - 不回溯納管歷史上 work_id 為空的舊審查紀錄（僅計入具名 work_id、字面 __unscoped__ 與進行中 pending）。"""
     target_proj = _norm_project_key(project)
     counts: dict[str, int] = {}
+    target_pr = _review_pr(work_id, pr)
+    target_branch = _review_branch(branch)
+    target_work = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(work_id) else str(work_id).strip()
+    reviews = []
+
+    def add(wid, record, n=1, *, committed=True):
+        raw_pr = record.get("pr") if record.get("pr") is not None else record.get("pr_number")
+        number = _review_pr(wid, raw_pr)
+        ref = _review_branch(record.get("branch"))
+        counts[wid] = counts.get(wid, 0) + n
+        reviews.append((wid, number, ref, n, committed))
+
     for raw in rows or ():
         if not isinstance(raw, dict):
             continue
@@ -4014,7 +4112,7 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -
             continue  # 歷史斷路器上線前無 work_id 之舊紀錄不歸入 __unscoped__，避免誤攔新任務
         if r_wid.casefold() == UNSCOPED_REVIEW_WORK_ID.casefold():
             r_wid = UNSCOPED_REVIEW_WORK_ID
-        counts[r_wid] = counts.get(r_wid, 0) + 1
+        add(r_wid, p)
     seen_bids: set[str] = set()
     for pd in pendings or ():
         if not isinstance(pd, dict):
@@ -4029,24 +4127,114 @@ def _collect_project_review_counts(pol, rows=(), pendings=(), *, project=None) -
                 continue
             raw_wid = str(pd.get("work_id") or "").strip()
             r_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(raw_wid) else raw_wid
-            counts[r_wid] = counts.get(r_wid, 0) + 1
-    for (inf_proj, inf_wid), n_inf in _INFLIGHT_REVIEWS.items():
+            add(r_wid, pd, committed=False)
+    for (inf_proj, inf_wid, inf_pr, inf_branch), n_inf in _INFLIGHT_REVIEWS.items():
         if _norm_project_key(inf_proj) == target_proj and n_inf > 0:
             norm_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(inf_wid) else inf_wid
-            counts[norm_wid] = counts.get(norm_wid, 0) + n_inf
+            add(norm_wid, {"pr": inf_pr, "branch": inf_branch}, n_inf, committed=False)
+    # 先用分支與具名工作包串起開 PR 前的紀錄。已知 PR 是邊界，不能經重用分支把多張 PR 相加。
+    def aliases(wid, ref):
+        if wid != UNSCOPED_REVIEW_WORK_ID:
+            yield ("work", wid)
+        if ref:
+            yield ("branch", ref)
+
+    before = {}
+    numbered = {}
+    work_committed: dict[str, list[tuple[int, int, str | None]]] = {}
+    branch_committed: dict[str, list[tuple[int, int]]] = {}
+    for idx, (wid, number, ref, _, committed) in enumerate(reviews):
+        if number:
+            numbered.setdefault(number, set()).add(idx)
+            if committed:
+                if wid != UNSCOPED_REVIEW_WORK_ID:
+                    work_committed.setdefault(wid, []).append((idx, number, ref))
+                if ref:
+                    branch_committed.setdefault(ref, []).append((idx, number))
+        else:
+            for key in aliases(wid, ref):
+                before.setdefault(key, set()).add(idx)
+
+    # 僅以已完成（非 pending）之具名 work_id 紀錄建立排他歸屬，且保留先前已在原分支認領的 PR，避免跨 PR 重用倒扣輪數。
+    owners_by_idx: dict[int, set[int]] = {}
+    for idx, (wid, number, ref, _, _) in enumerate(reviews):
+        if number:
+            continue
+        hits = work_committed.get(wid)
+        if not hits:
+            continue
+        owners = {num for _, num, _ in hits}
+        if ref:
+            b_hits = branch_committed.get(ref, ())
+            first_after = min((j for j, _, _ in hits if j > idx), default=None)
+            if first_after is not None:
+                owners.update(num for j, num in b_hits if idx < j < first_after)
+            if not any(hr in (None, ref) for _, _, hr in hits):
+                owners.update(num for j, num in b_hits if j < idx)
+        owners_by_idx[idx] = owners
+
+    def expand(indices, keys=(), *, pr=None):
+        seen = set(indices)
+        todo = list(keys)
+        for idx in indices:
+            wid, _, ref, _, _ = reviews[idx]
+            todo.extend(aliases(wid, ref))
+        linked = set()
+        while todo:
+            key = todo.pop()
+            if key in linked:
+                continue
+            linked.add(key)
+            for idx in before.get(key, ()):
+                if idx not in seen:
+                    owners = owners_by_idx.get(idx)
+                    # 已明確歸屬其他 PR 的開 PR 前紀錄，不得經重用分支跨 PR 吸納。
+                    if owners and (pr is None or pr not in owners):
+                        continue
+                    seen.add(idx)
+                    wid, _, ref, _, _ = reviews[idx]
+                    todo.extend(aliases(wid, ref))
+        return seen, linked
+
+    def total(indices):
+        return sum(reviews[i][3] for i in indices)
+
+    requested = set(aliases(target_work, target_branch))
+    initial, _ = expand((), requested, pr=target_pr)
+    matched = max(counts.get(target_work, 0), total(initial))
+    for number, indices in numbered.items():
+        group, linked = expand(indices, pr=number)
+        if number == target_pr or (not target_pr and requested & linked):
+            # 無 PR 時取各可能 PR 的最大值，避免不同 PR 的 2+1 輪誤判為 3 輪。
+            init_for_pr = initial if number == target_pr else expand((), requested, pr=number)[0]
+            matched = max(matched, total(group | init_for_pr))
+        if target_work == UNSCOPED_REVIEW_WORK_ID:
+            key = f"PR #{number}"
+            counts[key] = max(counts.get(key, 0), total(group))
+    if target_work == UNSCOPED_REVIEW_WORK_ID:
+        remaining = set(before)
+        while remaining:
+            key = remaining.pop()
+            group, linked = expand((), [key], pr=None)
+            remaining.difference_update(linked)
+            if group:
+                label = key[1] if key[0] == "work" else f"分支 {key[1]}"
+                counts[label] = max(counts.get(label, 0), total(group))
+    if matched:
+        counts[target_work] = matched
     return counts
 
 
-def count_work_reviews(pol, rows=(), pendings=(), work_id=None, *, project=None):
-    """計算同一 (project, work_id) 已完成或進行中的實質審查輪數：
+def count_work_reviews(pol, rows=(), pendings=(), work_id=None, *, project=None, pr=None, branch=None):
+    """計算專案內工作包、PR 或分支已完成或進行中的實質審查輪數：
     排除撞額度、逾時或 skipped 等未產出審查結論的基礎設施失敗，避免冤枉扣減 3 輪配額。"""
     eff_wid = UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(work_id) else str(work_id or "").strip()
-    counts = _collect_project_review_counts(pol, rows, pendings, project=project)
+    counts = _collect_project_review_counts(pol, rows, pendings, project=project, work_id=work_id, pr=pr, branch=branch)
     return counts.get(eff_wid, 0)
 
 
 def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_class=None,
-                                   work_id=None, project=None, force_reason=None):
+                                   work_id=None, project=None, force_reason=None, pr=None, branch=None):
     """跨家審查硬上限斷路器（預設 3 輪）：第 4 次派發審查直接硬攔截停機交由使用者拍板；
     同時封鎖『同專案已有工作包滿額時省略 --work 或傳保留哨兵 __unscoped__ 偷渡繞過』與未帶 --work 連刷超過上限。"""
     is_rev = bool(author_class) or task == "verify"
@@ -4055,7 +4243,7 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
     rcb = (pol or {}).get("review_circuit_breaker") or {}
     max_rounds = int(rcb.get("max_rounds") or MAX_REVIEW_ROUNDS_DEFAULT)
     reason_clean = str(force_reason or "").strip()
-    counts = _collect_project_review_counts(pol, rows, pendings, project=project)
+    counts = _collect_project_review_counts(pol, rows, pendings, project=project, work_id=work_id, pr=pr, branch=branch)
     wid_clean = str(work_id or "").strip()
     unscoped = _is_unscoped_work_id(wid_clean)
 
@@ -4076,6 +4264,11 @@ def enforce_review_circuit_breaker(pol, rows=(), pendings=(), *, task, author_cl
         display_wid = wid_clean
 
     done_n = counts.get(eff_wid, 0)
+    number = _review_pr(work_id, pr)
+    if number:
+        display_wid += f"（PR #{number}）"
+    elif branch:
+        display_wid += f"（分支 {branch}）"
     if done_n < max_rounds:
         return {"rounds_used": done_n, "max_rounds": max_rounds, "next_round": done_n + 1,
                 "forced_by": None, "effective_work_id": eff_wid}
@@ -4144,6 +4337,46 @@ def brief_block_assignments(pol, mine, rows=(), pendings=(), work_id=None, *, pr
     return out
 
 
+def _gemini_limits(pol, selection, pending):
+    """同帳同桶的未結案工作一併預留，別的供應商和第三方桶分開。"""
+    import account_pool
+
+    active = {}
+    for row in pending:
+        model = row.get("model") or (pol["model_classes"].get(row.get("class")) or {}).get("model")
+        if str(model or "").startswith("gemini-"):
+            active.setdefault(row.get("instance"), []).append(row.get("level"))
+    limits = {}
+    for level in pol["levels"]:
+        limits[level] = {}
+        for c in selection.get("candidates", ()):
+            iid = c["instance"]
+            item = account_pool.gemini_budget(c.get("bucket_status"), level, active.get(iid, ()))
+            item["expiring"] = c.get("expiring_soon", False)
+            if not c["fresh"]:
+                item["band"] = 3
+                item["text"] += "，快照待更新"
+            limits[level][iid] = item
+    return limits
+
+
+def profile_notice(profiles):
+    if profiles is None:
+        return "無法核對 T3 名冊與本機設定目錄，請勿判定所有帳號額度耗盡。"
+    if profiles:
+        return ("T3 未登記的本機設定目錄（不派工，登入、額度與授權待核對）：" +
+                "、".join(f"{iid} ({'/'.join(sources)})" for iid, sources in profiles.items()))
+    return ""
+
+
+def _profile_notice_short(profiles):
+    if profiles is None:
+        return profile_notice(None)
+    if profiles:
+        return f"T3 未登記的本機設定目錄共 {len(profiles)} 個（不派工，完整清單見 --json）"
+    return ""
+
+
 def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     """show 與 brief 共用的即時分派資料：帳號名冊、額度、依策略排好的實例、分派表與第二意見改判。只讀不寫。"""
     import account_pool
@@ -4153,6 +4386,9 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     pdoc = account_pool.load_dispatch_state(state)
     rows, judge, model_note = accounts.annotate(pol, mine, data, state, pool_doc=pdoc)
     filtered, hints = accounts.filtered_summary(pol, mine, state, accounts.rates_index())
+    profiles = accounts.unregistered_profiles()
+    if notice := profile_notice(profiles):
+        hints = [*hints, notice]
     th = pol["usage_signal"]["claude_weekly_threshold_pct"]
     c_quotas = account_pool.claude_quotas(state, rows, mine, th)
     c_sel = account_pool.select_claude_instance(rows, mine, c_quotas, pdoc)
@@ -4160,6 +4396,8 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
     x_th = pol["usage_signal"].get("codex_weekly_threshold_pct", th)
     x_quotas = account_pool.codex_quotas(state, rows, mine, x_th, state_doc=pdoc)
     x_sel = account_pool.select_claude_instance(rows, mine, x_quotas, pdoc, driver="codex")
+    pends = list_pending(state)
+    pend_map = account_pool._gemini_pending_levels(pol, pending=pends)
     # Antigravity（N06）：同類別多個實例時依該類別的額度桶排 weekly-first（快到期先燒、冷卻與見底跳過、舊快取排後）
     a_sel, orders = {}, {"codex": x_sel.get("ordered")}
     if any(r.get("driver") == "antigravity" for r in rows):
@@ -4171,9 +4409,12 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
             if bkt not in account_pool.AGY_QUOTA_BUCKETS:
                 continue
             if bkt not in a_sel:
-                a_sel[bkt] = account_pool.select_agy_instances(rows, mine, pdoc, bucket=bkt, shared=shared_agy)
+                a_sel[bkt] = account_pool.select_agy_instances(
+                    rows, mine, pdoc, bucket=bkt, shared=shared_agy,
+                    pending_by_instance=pend_map if bkt == "gemini" else None,
+                )
             orders[cname] = a_sel[bkt]["ordered"]
-    plan = account_pool.failover_plan(pol, mine, rows, pdoc, c_quotas)
+    plan = account_pool.failover_plan(pol, mine, rows, pdoc, c_quotas, pending=pends)
     alerts = account_pool.pending_alerts(pdoc, rows)
     u = weekly_usage(state, th)  # 這段對話自己（native）的狀態列快照
     per_inst = {q["instance"]: instance_usage(q, th) for q in c_quotas}
@@ -4182,14 +4423,51 @@ def live_view(pol, mine, data, state, agent="claude", forced_burn=()):
         per_inst["native"] = u
     verified = verified_pairs(state)
     depleted = account_pool.depleted_instances(c_sel, x_sel)  # 5 小時或每週額度已見底：主路由與審查都不派
+    limits = _gemini_limits(pol, a_sel["gemini"], pends) if "gemini" in a_sel else {}
     table = resolved(pol, mine, agent, judge, model_note, claude_order=c_sel.get("ordered"),
-                     verified=verified, usage=per_inst, orders=orders, depleted=depleted)
+                     verified=verified, usage=per_inst, orders=orders, depleted=depleted, gemini_limits=limits)
     sob = pol.get("second_opinion_burn") or {}
     cands = account_pool.burn_candidates(rows, mine, c_quotas + x_quotas, pdoc, within_hours=sob.get("within_hours"),
                                          min_remaining_pct=sob.get("min_weekly_remaining_pct", 20), forced=list(forced_burn or []))
-    burn = burn_decision(pol, mine, cands, agent, judge, model_note, verified, depleted=depleted)
+
+    def extra_judge(iid, model):
+        if model.startswith("gemini-"):
+            reason = limits.get("medium", {}).get(iid, {}).get("blocked")
+            if reason:
+                return False, reason
+        return judge(iid, model)
+
+    if cands.get("antigravity"):
+        # 僅保留該實例在到期桶實際至少有一個可派模型的候選（涵蓋登記、排除、T3 模型白名單與雙視窗／待結預留）。
+        classes = pol.get("model_classes") or {}
+        inst_map = (mine or {}).get("instances") or {}
+
+        def _agy_bucket_usable(iid, bucket):
+            spec = inst_map.get(iid) or {}
+            for cname in spec.get("classes") or ():
+                cspec = classes.get(cname) or {}
+                model = cspec.get("model") if cspec.get("driver") == "antigravity" else None
+                if not model:
+                    continue
+                if bucket is not None:
+                    m_bkt = account_pool.bucket_of("antigravity", model)
+                    if m_bkt != bucket and not (bucket in ("argon", "carbon") and m_bkt == "gemini"):
+                        continue
+                if model_note and model_note(model):
+                    continue
+                if extra_judge(iid, model)[0]:
+                    return True
+            return False
+
+        kept = [c for c in cands["antigravity"] if _agy_bucket_usable(c["instance"], c.get("bucket"))]
+        if kept:
+            cands["antigravity"] = kept
+        else:
+            cands.pop("antigravity", None)
+
+    burn = burn_decision(pol, mine, cands, agent, extra_judge, model_note, verified, depleted=depleted)
     manual = manual_candidates(rows, pdoc)
-    return {"rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas, "manual": manual,
+    return {"unregistered_profiles": profiles, "rows": rows, "filtered": filtered, "hints": hints, "threshold": th, "claude_quotas": c_quotas, "manual": manual,
             "claude_selection": c_sel, "codex_quotas": x_quotas, "codex_selection": x_sel, "codex_threshold": x_th,
             "agy_selection": a_sel,
             "failover": plan, "alerts": alerts, "usage": u, "usage_by_instance": per_inst, "depleted": depleted,
@@ -4217,6 +4495,7 @@ def _brief_option(pol, mine, o):
     insts = list(o.get("instances") or [])
     chans = brief_channels(pol, mine, drv, insts[0] if insts else None)
     return {"kind": o.get("kind"), "class": o["class"], "model": o["model"], "driver": drv,
+            "quota": (o.get("quota") or {}).get(insts[0]) if insts else None,
             "thinking_name": o["thinking_name"], "thinking": o["thinking"],
             "options": dispatch_options(pol["model_classes"][o["class"]], mine, insts),
             "instance": insts[0] if insts else None, "instances": insts, "unverified": list(o.get("unverified") or []),
@@ -4227,6 +4506,8 @@ def _brief_option(pol, mine, o):
 def _skip_reason(o):
     if o.get("filtered"):
         return f"已過濾：{o['filtered']}"
+    if o.get("single_vendor_skip"):
+        return "單一供應商無跨家對象，跳過"
     if o.get("superseded"):
         return f"已有 {o['superseded']}"
     if o.get("blocked"):
@@ -4267,7 +4548,10 @@ def manual_candidates(rows, state_doc=None, now=None):
             continue
         if state_doc is not None and account_pool.is_blocked(state_doc, r["id"], driver=r.get("driver"), now=now)[0]:
             continue
-        out.append({"instance": r["id"], "driver": r.get("driver"), "account": r.get("account") or r.get("label") or r["id"]})
+        forb = sorted((((state_doc or {}).get("accounts") or {}).get(r["id"]) or {}).get("forbidden_models") or {})
+        out.append({"instance": r["id"], "driver": r.get("driver"),
+                    "account": r.get("account") or r.get("label") or r["id"],
+                    "forbidden_models": forb})
     return out
 
 
@@ -4378,14 +4662,118 @@ def effective_policy(pol, state=None):
             valid_revs = [o for o in raw_revs if isinstance(o, dict) and o.get("class") in eff_classes]
             # P2-4：原計畫非空卻全因類別改名被篩空時，保留靜態 second_opinion 免靜默關閉審查
             if valid_revs or not raw_revs:
+                if not raw_revs:
+                    lv_cp["unfilled_reviews"] = lv_cp.get("second_opinion") or []
                 lv_cp["second_opinion"] = valid_revs
         eff_levels[lv_name] = lv_cp
     eff["levels"] = eff_levels
     return eff
 
 
+def account_audit(live, options, picked, floor=None):
+    """沿用同一次選路快照與適用選項，逐帳列出兩個視窗和排除原因，不重新探測。"""
+    import account_pool
+
+    quotas = {q["instance"]: q for key in ("codex_quotas", "claude_quotas") for q in live.get(key, ())}
+    now = datetime.now(UTC)
+    agy = {(c["instance"], bucket): c.get("bucket_status") or {}
+           for bucket, selection in live.get("agy_selection", {}).items()
+           for c in selection.get("candidates", ())}
+
+    def window(q, key):
+        reset = account_pool.parse_ts(q.get(key + "_resets_at"))
+        pct = q.get(key + "_remaining_pct")
+        if (q.get(key + "_reset_passed") or (reset and reset <= now)
+                or q.get("status") in ("stale", "reset_passed", "expired") or q.get("stale")):
+            pct = None
+        value = "未知" if pct is None else f"{pct:g}%"
+        return value + (" 重置 " + reset.astimezone().isoformat(timespec="minutes") if reset else " 重置未知")
+
+    result = []
+    for row in live.get("rows", ()):
+        iid = row["id"]
+        driver = row["driver"]
+        # 編譯計畫的 auto: 類別可能只在阻斷清單留下實例對應。
+        relevant = [o for o in options if o["class"] in row["classes"] or iid in o.get("instances", ())
+                    or any(b["instance"] == iid for b in o.get("blocked", ()))]
+        if driver == "antigravity":
+            buckets = {account_pool.bucket_of(driver, o["model"]) for o in relevant}
+            if not buckets:
+                buckets = {"3p" if c == "antigravity-opus" else "gemini" for c in row["classes"]} or {"gemini"}
+        else:
+            buckets = {driver}
+        for bucket in sorted(buckets):
+            q = agy.get((iid, bucket), {}) if driver == "antigravity" else quotas.get(iid, {})
+            reasons = []
+            if iid == picked.get("instance") and any(o["class"] == picked.get("class") for o in relevant
+                    if driver != "antigravity" or account_pool.bucket_of(driver, o["model"]) == bucket):
+                reasons.append(f"{picked['class']} 已選")
+            elif row.get("in_t3") is False and iid != "claudeAgent":
+                reasons.append("T3 未連接或實例已移除")
+            elif row.get("enabled") is False:
+                reasons.append("T3 已停用")
+            elif driver == "antigravity" and row.get("owner") != "self":
+                reasons.append("未登記本人持有 owner: self")
+            elif not row["auto"][0]:
+                reasons.append(row["auto"][1])
+            else:
+                for o in relevant:
+                    if driver == "antigravity" and account_pool.bucket_of(driver, o["model"]) != bucket:
+                        continue
+                    why = next((b["why"] for b in o.get("blocked", ()) if b["instance"] == iid), None)
+                    if not why and floor:
+                        reasons.append(floor["headline"])
+                        continue
+                    if not why and o["skip"]:
+                        why = _skip_reason(o)
+                    elif not why and iid in o["instances"]:
+                        why = "候選"
+                    if why:
+                        reasons.append(f"{o['class']} {why}")
+            if not reasons:
+                allowed = "、".join(row["classes"]) or "無"
+                reasons.append(f"無符合本次任務及授權的模型（登記類別 {allowed}）")
+            result.append({"instance": iid, "classes": row["classes"], "reason": "、".join(dict.fromkeys(reasons)),
+                           "weekly": window(q, "weekly"), "five_hour": window(q, "five_hour"),
+                           "bucket": "Gemini" if bucket == "gemini" else bucket})
+    return result
+
+
+def audit_message(text, rows, extra="", extra_short=""):
+    detail = account_audit_text(rows) if rows else ""
+    hint = f"已核對 {len(rows)} 筆額度，完整原因與重置時間見 --json（不加 --track）" if rows else ""
+    short = extra_short or extra
+    candidates = []
+    if detail and extra:
+        candidates.append(f"{detail}\n{extra}")
+    if detail and short and short != extra:
+        candidates.append(f"{detail}\n{short}")
+    if hint and extra:
+        candidates.append(f"{hint}\n{extra}")
+    if hint and short and short != extra:
+        candidates.append(f"{hint}\n{short}")
+    if detail:
+        candidates.append(detail)
+    if extra:
+        candidates.append(extra)
+    if short and short != extra:
+        candidates.append(short)
+    if hint:
+        candidates.append(hint)
+    for suffix in candidates:
+        full = f"{text}\n{suffix}"
+        if len(full.encode("utf-8")) <= BRIEF_MAX_BYTES:
+            return full
+    return text
+
+
+def account_audit_text(rows):
+    return "\n".join(f"{r['instance']} [{r['bucket']}] 週{r['weekly']}、5h {r['five_hour']}，{r['reason']}"
+                     for r in rows)
+
+
 def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, effort=None, brief_blocks=None,
-               override_floor=False, data=None, state=None):
+               override_floor=False, data=None, state=None, audit_options=None):
     """從 resolved() 的分派表挑這個任務類型要用的：第 1 個沒跳過、接這個任務的主路由（route），加最多 1 個備援；
     有前置（prework）就附第一個能派的；給了作者類別就附審查選項（第一個不同家模型的第二意見；額度到期改判只附成
     burn_extra 附加工作提示，不當審查，最後再過 cross_family_review_guard 驗作者家族）。
@@ -4406,6 +4794,8 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
         return not o.get("tasks") or task in o["tasks"]
 
     routes = [o for o in lv["options"] if o["kind"] == "route" and takes(o)]
+    if audit_options is not None and not author_class:
+        audit_options.extend(routes)
     usable = [o for o in routes if not o["skip"]]
     primary = _apply_effort(pol, mine, _brief_option(pol, mine, usable[0]) if usable else None, level, effort)
     backup = _apply_effort(pol, mine, _brief_option(pol, mine, usable[1]) if len(usable) > 1 else None, level, effort)
@@ -4419,9 +4809,12 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
     review = None
     if author_class:
         has_second_opinion = any(o["kind"] == "second_opinion" and takes(o) for o in lv["options"])
-        if not has_second_opinion:
+        if not has_second_opinion and any(takes(o) for o in pol["levels"][level].get("unfilled_reviews", [])):
             review = {"source": "none", "author_class": author_class,
-                      "why": "這一級政策沒有設第二意見審查"}
+                      "why": "編譯計畫沒有符合本級條件的審查候選"}
+        elif not has_second_opinion:
+            review = {"source": "none", "author_class": author_class,
+                      "policy_missing": True, "why": "這一級政策沒有設第二意見審查"}
         else:
             swap = next((s for s in (burn or {}).get("swaps") or []
                          if (burn or {}).get("triggered") and s.get("author_class") == author_class), None)
@@ -4459,17 +4852,22 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                             return False
                 return True
 
-            def _standby(o):
+            def _standby(o, *, audit=False):
                 """主選項只審特定家族（例如 Fable 只審 Gemini）而作者不在其中時，被它取代的備援（Opus xhigh）照樣能用。"""
                 sb = o.get("standby") or {}
-                if o.get("superseded") and o.get("superseded_for") and fam not in o["superseded_for"] and sb.get("instances"):
-                    return {**o, "instances": list(sb["instances"]), "unverified": list(sb.get("unverified") or []),
-                            "blocked": list(sb.get("blocked") or []), "skip": False}
+                if (o.get("superseded") and o.get("superseded_for") and fam not in o["superseded_for"]
+                        and (sb.get("instances") or (audit and sb))):
+                    return {**o, "instances": list(sb.get("instances") or []), "unverified": list(sb.get("unverified") or []),
+                            "blocked": list(sb.get("blocked") or []), "skip": not sb.get("instances"),
+                            "superseded": None}
                 return None
 
             def _cross_eligible(o):
                 return _family_ok(o) and (not o["skip"] or _standby(o) is not None)
 
+            if audit_options is not None:
+                audit_options.extend((_standby(o, audit=True) if o["skip"] else None) or o
+                                     for o in lv["options"] if _family_ok(o))
             cross = next((o for o in lv["options"] if _cross_eligible(o)), None)
             if cross is not None and cross["skip"]:
                 cross = _standby(cross)
@@ -4488,15 +4886,32 @@ def brief_pick(pol, mine, table, burn, task, author_class=None, manual=None, eff
                           "why": "這一級沒有能自動派的對等不同家審查者：不自動做跨家審查，也不讓同一個模型審自己"}
                 if swap:
                     review["why"] += "；額度到期的同家改判不能取代跨家審查"
-                # 可手動派的跨家帳號（要使用者同意）：照政策第二意見的順序，第一個有手動帳號的不同家選項
+                # 可手動派的跨家帳號（要使用者同意）：照政策第二意見的順序，跳過已被過濾（exclude_models／淘汰）的選項，
+                # 並避開該手動帳號本身禁用（forbidden_models）的模型；若某選項在同供應商已回報 model_forbidden，優先選後面未被禁的正式選項
+                def _opt_model_forbidden(opt):
+                    return any("model_forbidden" in str(b.get("why") or "") for b in (opt.get("blocked") or []))
+
+                manual_cands = []
                 for o in lv["options"]:
+                    if o.get("filtered") or not _family_ok(o):
+                        continue
                     drv = classes[o["class"]]["driver"]
-                    insts = [m["instance"] for m in (manual or []) if m.get("driver") == drv]
-                    if _family_ok(o) and insts:
-                        review["manual"] = {"class": o["class"], "model": o["model"], "thinking_name": o["thinking_name"],
-                                            "thinking": o["thinking"], "options": dispatch_options(classes[o["class"]], mine, insts),
-                                            "instances": insts}
-                        break
+                    m_norm = str(o.get("model") or "").strip().lower()
+                    insts = [m["instance"] for m in (manual or [])
+                             if m.get("driver") == drv and m_norm not in {str(x).lower() for x in (m.get("forbidden_models") or ())}]
+                    if insts:
+                        manual_cands.append((o, insts))
+                picked_manual = None
+                if manual_cands:
+                    first_drv = classes[manual_cands[0][0]["class"]]["driver"]
+                    same_drv_cands = [(o, insts) for o, insts in manual_cands if classes[o["class"]]["driver"] == first_drv]
+                    picked_manual = next(((o, insts) for o, insts in same_drv_cands if not _opt_model_forbidden(o)),
+                                         same_drv_cands[0])
+                if picked_manual is not None:
+                    o, insts = picked_manual
+                    review["manual"] = {"class": o["class"], "model": o["model"], "thinking_name": o["thinking_name"],
+                                        "thinking": o["thinking"], "options": dispatch_options(classes[o["class"]], mine, insts),
+                                        "instances": insts}
                 # 同家降級（照 second_opinion_burn.same_vendor）：只在沒有其他家可自動派時提示，標明不是跨家審查
                 configured = {(sp or {}).get("driver") for sp in ((mine or {}).get("instances") or {}).values()
                               if (sp or {}).get("classes") and (sp or {}).get("usage_scope") != "manual_only"}
@@ -4564,6 +4979,8 @@ def _brief_line(head, o, channels=True):
     inst += f"（另有 {'、'.join(more)}）" if more else ""
     inst += "（未實測，先小量探測）" if o["instance"] in (o.get("unverified") or []) else ""
     line = f"{head}：{o['class']}（{o['model']}）{o['thinking_name']} {o['thinking']}{options_text(o)}；實例 {inst}"
+    if o.get("quota"):
+        line += f"（{o['quota']['text']}）"
     return line + (f"；管道 {' > '.join(o['channels'])}" if channels else "")
 
 
@@ -4798,6 +5215,7 @@ def write_pending(state, b, now=None):
         doc["origin"] = "probe"
     if role:
         doc["role"] = role
+        doc.update(b.get("review_scope", {}))
     if picked.get("effort_trial"):
         doc["effort_trial"] = picked["effort_trial"]
     if picked.get("trial"):
@@ -4932,6 +5350,34 @@ def apply_pending(args, pending, pol=None, now=None, *, mine=None):
         args.work = pending["work_id"]
     if getattr(args, "project", None) is None and isinstance(pending.get("project"), str) and pending["project"]:
         args.project = pending["project"]
+    raw_pending_pr = pending.get("pr") if pending.get("pr") is not None else pending.get("pr_number")
+    norm_pr = _review_pr(None, raw_pending_pr)
+    norm_branch = _review_branch(pending.get("branch"))
+    args.review_scope = {k: v for k, v in (("pr", norm_pr), ("branch", norm_branch)) if v is not None}
+    if (args.review_scope or pending.get("role") in ("reviewer", "judge")
+            or pending.get("target") == "review" or pending.get("task") == "verify"):
+        bound_pr = _review_pr(pending.get("work_id"), norm_pr)
+        bound = {"work": pending.get("work_id"), "project": pending.get("project"),
+                 "role": pending.get("role") or "reviewer", "origin": pending.get("origin") or "field",
+                 "pr": bound_pr, "branch": norm_branch}
+        normalize = {"pr": lambda v: _review_pr(None, v), "branch": _review_branch,
+                     "project": _norm_project_key, "work": str.strip}
+        for key, original in bound.items():
+            value = getattr(args, key, None)
+            norm = normalize.get(key, str)
+            # 僅無 scope 之舊版 pending 允許補填缺漏的 work／project；含 pr／branch 或已綁定欄位一律不可改寫。
+            allow_fill = key == "project" or (key == "work" and not args.review_scope)
+            if value is not None and (
+                (original is not None and norm(value) != norm(original))
+                or (original is None and not allow_fill)
+            ):
+                raise SystemExit(f"--from-brief 不可改寫審查綁定 --{key}")
+            if original is not None:
+                setattr(args, key, original)
+        if bound["work"] is None and getattr(args, "work", None) is not None:
+            inferred_pr = _review_pr(args.work)
+            if inferred_pr is not None and inferred_pr != bound_pr:
+                raise SystemExit("--from-brief 不可改寫審查綁定 --work")
     # 降檔閘：類別與思考程度都跟 brief 分到的一樣才沿用標記；改了就不算這一臂（免得錯記污染對照）
     if (getattr(args, "effort_trial", None) is None and isinstance(pending.get("effort_trial"), str)
             and getattr(args, "cls", None) == pending_cls and getattr(args, "thinking", None) == pending.get("thinking")):
@@ -5012,6 +5458,8 @@ def main(argv=None):
     p.add_argument("--agent", choices=list(AGENT_DRIVER), default="claude")
     p.add_argument("--author-class", help="被審物的作者類別或家族名（claude、gemini、codex／gpt）：加印對應的跨家審查選項（審查者一律跟作者不同家）")
     p.add_argument("--work", default=None, help="工作包 ID：降檔閘同一個工作包沿用同一臂；--track 時寫進 pending、log 自動帶入")
+    p.add_argument("--pr", help="被審 PR 編號，同專案同 PR 共用審查輪次")
+    p.add_argument("--branch", help="被審分支，未指定時取本專案目前工作分支")
     p.add_argument("--project", help="專案名稱，預設取目前 repo；從其他專案分派時可指定")
     p.add_argument("--burn", action="append", default=[], metavar="實例",
                    help="使用者明說要燒的實例（可重複），同 show --burn")
@@ -5055,6 +5503,8 @@ def main(argv=None):
     p.add_argument("--defect", choices=DEFECT_KINDS, default=None, help="模型缺陷分類")
     p.add_argument("--duration-sec", type=float, default=None, help="本次委派耗時（秒）")
     p.add_argument("--work", default=None, help="同一工作包／對照實驗叢集 ID")
+    p.add_argument("--pr", help="直接記帳的被審 PR 編號")
+    p.add_argument("--branch", help="直接記帳的被審分支")
     p.add_argument("--effort-trial", default=None, help="降檔閘名稱（共用層 trials 裡 kind: effort 的）：brief 印了哪一臂就帶這個")
     p.add_argument("--review-findings", type=int, default=None, help="跨家審查確認的 P0／P1 數（降檔閘的真缺陷指標，選填）")
     p.add_argument("--trial", default=None,
@@ -5205,22 +5655,31 @@ def main(argv=None):
             ap.error("個人設定有誤，請先執行 check")
         return model_roster.run(args, eff_pol, mine or {}, data, state)
     if args.cmd == "brief":
-        live = live_view(eff_pol, mine, data, state, args.agent, args.burn)
         project = args.project or project_name()
         is_rev_req = bool(args.author_class) or args.task == "verify"
+        review_scope = _review_scope(args, project) if is_rev_req else {}
         need_hist = bool(
             is_rev_req
             or active_effort_trials(eff_pol, mine)
             or active_brief_trials(eff_pol, mine)
         )
-        reserved_slot: tuple[str, str] | None = None
-        if args.track and is_rev_req and write_pending is _ORIG_WRITE_PENDING:
+        reserved_slot = None
+        # 沒有 Gemini 自動帳號時，普通派工維持只寫 pending 的契約。
+        has_gemini_pool = any(
+            isinstance(sp, dict) and sp.get("driver") == "antigravity"
+            and is_auto_eligible_scope(sp.get("usage_scope"))
+            and any(str(k).startswith("gemini-") for k in (sp.get("classes") or ()))
+            for sp in ((mine or {}).get("instances") or {}).values()
+        )
+        if args.track and (is_rev_req or has_gemini_pool) and write_pending is _ORIG_WRITE_PENDING:
             lock_ctx = _file_breaker_lock(state, create=True)
         elif is_rev_req:
             lock_ctx = _file_breaker_lock(state, create=False)
         else:
             lock_ctx = contextlib.nullcontext()
         with lock_ctx:
+            # 在同一把鎖內讀取待結工作與新增預留，避免並行 brief 重複使用餘額。
+            live = live_view(eff_pol, mine, data, state, args.agent, args.burn)
             if args.track and is_rev_req:
                 with _BREAKER_LOCK:
                     disk_pends = list(list_pending(state))
@@ -5229,12 +5688,12 @@ def main(argv=None):
                     pend_rows = disk_pends + mem_pends
                     breaker = enforce_review_circuit_breaker(
                         eff_pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
-                        work_id=args.work, project=project, force_reason=args.force_review,
+                        work_id=args.work, project=project, force_reason=args.force_review, **review_scope,
                     )
                     eff_w = (breaker or {}).get("effective_work_id") or (
                         UNSCOPED_REVIEW_WORK_ID if _is_unscoped_work_id(args.work) else str(args.work or "").strip()
                     )
-                    reserved_slot = (_norm_project_key(project), eff_w)
+                    reserved_slot = (_norm_project_key(project), eff_w, review_scope.get("pr"), review_scope.get("branch"))
                     _INFLIGHT_REVIEWS[reserved_slot] = _INFLIGHT_REVIEWS.get(reserved_slot, 0) + 1
             else:
                 with _BREAKER_LOCK:
@@ -5244,7 +5703,7 @@ def main(argv=None):
                     pend_rows = (disk_pends + mem_pends) if need_hist else ()
                     breaker = enforce_review_circuit_breaker(
                         eff_pol, hist_rows, pend_rows, task=args.task, author_class=args.author_class,
-                        work_id=args.work, project=project, force_reason=args.force_review,
+                        work_id=args.work, project=project, force_reason=args.force_review, **review_scope,
                     )
             try:
                 effort = None
@@ -5253,16 +5712,31 @@ def main(argv=None):
                 bblocks = None
                 if active_brief_trials(eff_pol, mine):
                     bblocks = brief_block_assignments(eff_pol, mine, hist_rows, pend_rows, args.work, project=project)
+                audit_options = []
                 b = brief_pick(eff_pol, mine, live["table"], live["burn"], args.task, args.author_class,
                                manual=live.get("manual"), effort=effort, brief_blocks=bblocks,
-                               override_floor=args.override_floor, data=data, state=state)
+                               override_floor=args.override_floor, data=data, state=state, audit_options=audit_options)
+                if "unregistered_profiles" in live:
+                    b["unregistered_profiles"] = live["unregistered_profiles"]
                 target_pdir = _resolve_brief_project_dir(state, project) if is_rev_req else None
                 tamper_alert = test_tampering_alert_for(target_pdir) if (is_rev_req and target_pdir is not None) else None
                 b.update({"profile": name, "agent": args.agent, "brief_id": None, "pending_file": None,
                           "refactor_checklist": refactor_checklist(args.desc), "work_id": args.work, "project": project,
-                          "review_breaker": breaker, "test_tampering_alert": tamper_alert})
+                          "review_breaker": breaker, "review_scope": review_scope, "test_tampering_alert": tamper_alert})
+                picked = (b.get("review") if args.author_class else b.get("primary")) or {}
+                no_policy = picked.get("policy_missing")
+                floor = None if args.author_class else b.get("floor_blocked")
+                b["account_audit"] = [] if no_policy else account_audit(live, audit_options, picked, floor)
+                unreg = b.get("unregistered_profiles", {})
+                prof_notice = "" if no_policy else profile_notice(unreg)
+                prof_short = "" if no_policy else _profile_notice_short(unreg)
                 if args.track:
-                    b["brief_id"], path = write_pending(state, b)
+                    try:
+                        b["brief_id"], path = write_pending(state, b)
+                    except SystemExit as exc:
+                        if picked.get("class") or no_policy or (not b["account_audit"] and not prof_notice):
+                            raise
+                        raise SystemExit(audit_message(str(exc), b["account_audit"], prof_notice, prof_short)) from None
                     b["pending_file"] = str(path)
                     if is_rev_req and path is not None and not Path(path).is_file():
                         with _BREAKER_LOCK:
@@ -5273,6 +5747,7 @@ def main(argv=None):
                                 "target": "review",
                                 "task": args.task,
                                 "project": project,
+                                **review_scope,
                                 "work_id": (breaker or {}).get("effective_work_id") or args.work,
                             })
                             if len(_MEMORY_TRACKED_REVIEWS) > 32:
@@ -5286,6 +5761,8 @@ def main(argv=None):
                         else:
                             _INFLIGHT_REVIEWS[reserved_slot] = rem
         text = brief_text(b, runner=_runner())
+        if not picked.get("class") and not no_policy and (b["account_audit"] or prof_notice):
+            text = audit_message(text, b["account_audit"], prof_notice, prof_short)
         b["text_bytes"] = len(text.encode("utf-8"))
         print(json.dumps(b, ensure_ascii=False, indent=2) if args.json else text)
         return 0
@@ -5310,7 +5787,8 @@ def main(argv=None):
                           "claude_quotas": c_quotas, "claude_selection": c_sel,
                           "codex_quotas": live.get("codex_quotas"), "codex_selection": x_sel,
                           "levels": table, "channels": pol.get("channels"), "accounts": rows,
-                          "filtered_models": filtered, "model_hints": hints, "failover": plan,
+                          "filtered_models": filtered, "model_hints": hints,
+                          "unregistered_profiles": live.get("unregistered_profiles"), "failover": plan,
                           "alerts": alerts, "visibility": visibility(pol, mine),
                           "thinking_preference": (mine or {}).get("thinking_preference"),
                           "on_exhausted": (mine or {}).get("on_exhausted")}, ensure_ascii=False, indent=2)
@@ -5324,6 +5802,8 @@ def main(argv=None):
             if args.from_brief:
                 pending, pending_file = read_pending(state, args.from_brief)
                 apply_pending(args, pending, pol=pol, mine=mine)
+            elif args.task == "verify" or args.role in ("reviewer", "judge"):
+                args.review_scope = _review_scope(args, args.project or project_name())
             missing = [flag for flag, key in (("--task", "task"), ("--class", "cls"), ("--thinking", "thinking"))
                        if not getattr(args, key, None)]
             if missing:  # 這三個原本是 argparse 的 required；有 --from-brief 時可以由 pending 補，所以改在這裡檢查

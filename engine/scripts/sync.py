@@ -18,7 +18,8 @@
 5. Skills（擁有權依 omnikit-*、STANDALONE_OMNIKIT_SKILLS（ok、omnikit、ambitious）與 6 個退役 ok-* 別名清單）：
    - Claude Code（~/.claude 與明確列舉的 claude_homes）：Directory Junction，並無帳本鏡像 ~/.claude 使用者自裝 skill
    - Codex（~/.codex/skills 與明確列舉的 codex_homes/skills，S2 實測確認）：Directory Junction
-   - Antigravity：於 ~/.gemini/config/skills.json 參照 POSIX 路徑 "/C:/..."（S3 實測確認，T3 自動同步至全實例）
+   - Antigravity：於 ~/.gemini 與各已建立的 T3 Antigravity 實例 config/skills.json 參照無前導斜線正斜線絕對路徑
+     （Windows 為 "C:/..."、POSIX 為 "/..."；G-02 實機驗證 agy 1.5.32 對前導斜線 "/C:/..." 不載入）
 6. Hooks 與 MCP：
    - Claude Code：本地 marketplace 薄 plugin（omnikit@omnikit-local，版本號帶內容雜湊）非互動安裝至各設定目錄，
      並鏡像同步 ~/.claude 啟用中的第三方 plugin；逐目錄搭配 claude_allow.py 寫入現行＋墓碑權限與 statusLine。
@@ -166,31 +167,50 @@ def _tree_hash(folder: Path) -> str:
     return h.hexdigest()
 
 
-def remove_legacy_skill_copy(dest: Path, ref_src: Path | None) -> bool:
-    """安全清理舊版帶有 .omnikit.json 標記檔的實體 skill 複製品（驗證未經手改、逐一刪除已知檔案後 rmdir，零遞迴刪除）。"""
+def _can_remove_legacy_skill_copy(dest: Path, ref_src: Path | None) -> tuple[bool, list[Path]]:
     marker = dest / LEGACY_MARKER
-    if is_link(dest) or not dest.is_dir() or not marker.is_file():
-        return False
+    if is_link(dest) or not dest.is_dir() or is_link(marker) or not marker.is_file():
+        return False, []
+    try:
+        all_items = list(dest.rglob("*"))
+    except OSError:
+        return False, []
+    if any(is_link(p) for p in all_items):
+        return False, []
     try:
         mdoc = json.loads(marker.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
-        return False
+        return False, []
     recorded_hash = mdoc.get("hash") if isinstance(mdoc, dict) else None
-    if (
-        isinstance(recorded_hash, str)
-        and recorded_hash
-        and _tree_hash(dest) != recorded_hash
-        and not (ref_src and ref_src.is_dir() and _tree_hash(dest) == _tree_hash(ref_src))
-    ):
-        return False  # 使用者手改過複製品內容：保留不動
-    allowed_rels = {Path(LEGACY_MARKER)}
-    if ref_src and ref_src.is_dir():
-        allowed_rels.update(p.relative_to(ref_src) for p in ref_src.rglob("*") if p.is_file())
-    files = [p for p in dest.rglob("*") if not p.is_dir()]
+    has_hash = isinstance(recorded_hash, str) and bool(recorded_hash.strip())
+    files = [p for p in all_items if not p.is_dir()]
+    if has_hash:
+        if _tree_hash(dest) != recorded_hash and not (
+            ref_src and ref_src.is_dir() and _tree_hash(dest) == _tree_hash(ref_src)
+        ):
+            return False, []  # 使用者手改過複製品內容：保留不動
+        return True, files
+    # 缺少可信雜湊時，必須逐檔比對來源目錄內容完全一致才允許刪除，否則視為可能含手改而保留（修 R2 P1-I）
+    if ref_src is None or not ref_src.is_dir():
+        return False, []
     for f in files:
         rel = f.relative_to(dest)
-        if not recorded_hash and rel not in allowed_rels and f.suffix != ".pyc" and "__pycache__" not in rel.parts:
-            return False
+        if rel == Path(LEGACY_MARKER) or f.suffix == ".pyc" or "__pycache__" in rel.parts:
+            continue
+        src_f = ref_src / rel
+        try:
+            if is_link(src_f) or not src_f.is_file() or f.read_bytes() != src_f.read_bytes():
+                return False, []
+        except OSError:
+            return False, []
+    return True, files
+
+
+def remove_legacy_skill_copy(dest: Path, ref_src: Path | None) -> bool:
+    """安全清理舊版帶有 .omnikit.json 標記檔的實體 skill 複製品（驗證未經手改、逐一刪除已知檔案後 rmdir，零遞迴刪除）。"""
+    ok_rm, files = _can_remove_legacy_skill_copy(dest, ref_src)
+    if not ok_rm:
+        return False
     for f in files:
         os.chmod(f, stat.S_IWRITE)
         retry(f.unlink)
@@ -544,21 +564,213 @@ def unmirror_user_claude_skills(home: Path, claude_dirs: list[Path], repo: Path,
     return lines
 
 
+def _norm_agy_skills_entry_path(raw: str) -> str:
+    s = str(raw or "").strip().replace("\\", "/")
+    if len(s) >= 4 and s[0] == "/" and s[1].isalpha() and s[2:4] == ":/":
+        s = s[1:]
+    return s.rstrip("/").lower()
+
+
 def agy_posix_skills_path(src_root: Path) -> str:
-    p = src_root.resolve().as_posix()
-    return p if p.startswith("/") else "/" + p
+    """回傳 Antigravity config/skills.json 可載入的正斜線絕對路徑（Windows 為 C:/... 無前導斜線；POSIX 為 /...）。"""
+    return src_root.resolve().as_posix()
 
 
-def _is_our_agy_skills_entry(entry_path: str, env: Env) -> bool:
+def _agy_skills_local_path(raw: str) -> Path | None:
+    s = raw.strip().replace("\\", "/")
+    if not s:
+        return None
+    if len(s) >= 4 and s[0] == "/" and s[1].isalpha() and s[2:4] == ":/":
+        s = s[1:]
+    try:
+        return Path(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _has_link_under_root(target: Path, root: Path) -> bool:
+    """檢查從 root 到 target 的每一層路徑是否含 symlink／junction，防止中間目錄連結（如 config junction）穿透改刪外部檔案。"""
+    cur = root
+    if os.path.lexists(cur) and is_link(cur):
+        return True
+    try:
+        rel_parts = target.relative_to(root).parts
+    except ValueError:
+        return os.path.lexists(target) and is_link(target)
+    for part in rel_parts:
+        cur = cur / part
+        if os.path.lexists(cur) and is_link(cur):
+            return True
+    return False
+
+
+def _is_valid_agy_skills_doc(doc: object) -> bool:
+    if not isinstance(doc, dict):
+        return False
+    if "entries" not in doc:
+        return True
+    entries = doc["entries"]
+    if not isinstance(entries, list):
+        return False
+    for e in entries:
+        if not isinstance(e, dict) or not isinstance(e.get("path"), str) or not e["path"].strip():
+            return False
+        if (
+            "exclude" in e
+            and e["exclude"] is not None
+            and (not isinstance(e["exclude"], list) or not all(isinstance(x, str) for x in e["exclude"]))
+        ):
+            return False
+    return True
+
+
+def _is_valid_agy_skills_doc_bytes(raw: bytes) -> bool:
+    if not raw.strip():
+        return False
+    try:
+        doc = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError):
+        return False
+    return _is_valid_agy_skills_doc(doc)
+
+
+def _looks_like_omnikit_skills_checkout(raw_path: str) -> bool:
+    norm = _norm_agy_skills_entry_path(raw_path)
+    if not norm.endswith("/engine/skills"):
+        return False
+    local_p = _agy_skills_local_path(raw_path)
+    if local_p is None:
+        return False
+    try:
+        return (
+            local_p.is_dir()
+            and (local_p.parent.parent / "data" / "omnikit.yaml").is_file()
+            and (local_p.parent.parent / "data" / "rules" / "baseline.md").is_file()
+            and any((local_p / s / "SKILL.md").is_file() for s in ("omnikit-handoff", "ok", "omnikit"))
+        )
+    except OSError:
+        return False
+
+
+def _known_agy_skills_norms_for_home(home: Path | None) -> set[str]:
+    if home is None:
+        return set()
+    norms = {_norm_agy_skills_entry_path(agy_posix_skills_path(home / ".omnikit" / "current" / "engine" / "skills"))}
+    raw_home_repo = load_config(home / ".omnikit").get("repo")
+    if isinstance(raw_home_repo, str) and raw_home_repo.strip():
+        norms.add(_norm_agy_skills_entry_path(agy_posix_skills_path(Path(raw_home_repo) / "engine" / "skills")))
+    return norms
+
+
+def _is_our_agy_skills_entry(entry_path: object, env: Env, managed_roots: tuple[Path, ...] = ()) -> bool:
+    """嚴格僅以本次 env 明確受管的根目錄集合判定，不使用無條件路徑尾碼或磁碟猜測（修 R2 P1-J）。"""
+    if not isinstance(entry_path, str) or not entry_path.strip():
+        return False
     candidates = {
-        agy_posix_skills_path(env.repo / "engine" / "skills").lower(),
-        agy_posix_skills_path(env.state / "current" / "engine" / "skills").lower(),
+        _norm_agy_skills_entry_path(agy_posix_skills_path(env.repo / "engine" / "skills")),
+        _norm_agy_skills_entry_path(agy_posix_skills_path(env.state / "current" / "engine" / "skills")),
+        *_known_agy_skills_norms_for_home(env.home),
+        *(_norm_agy_skills_entry_path(agy_posix_skills_path(r)) for r in managed_roots),
     }
     raw_cfg_repo = load_config(env.state).get("repo")
     if isinstance(raw_cfg_repo, str) and raw_cfg_repo.strip():
-        candidates.add(agy_posix_skills_path(Path(raw_cfg_repo) / "engine" / "skills").lower())
-    norm = entry_path.replace("\\", "/").lower()
-    return norm in candidates or norm.endswith("/.omnikit/current/engine/skills")
+        candidates.add(_norm_agy_skills_entry_path(agy_posix_skills_path(Path(raw_cfg_repo) / "engine" / "skills")))
+    return _norm_agy_skills_entry_path(entry_path) in candidates
+
+
+def _sync_single_agy_skills_file(
+    sj: Path,
+    label: str,
+    want_path: str,
+    want_entry: dict,
+    env: Env,
+    *,
+    check_only: bool,
+    managed_roots: tuple[Path, ...] = (),
+    guard_root: Path | None = None,
+) -> tuple[list[str], bool]:
+    diffs: list[str] = []
+    if guard_root is not None and _has_link_under_root(sj, guard_root):
+        diffs.append(f"警告：{sj} 路徑含目錄連結或符號連結，略過更新以避免跨出實例邊界")
+        return diffs, False
+    if os.path.lexists(sj) and (is_link(sj) or sj.is_dir()):
+        diffs.append(f"警告：{sj} 為目錄或連結，略過更新以避免覆寫")
+        return diffs, False
+    doc: dict = {}
+    has_valid_file = False
+    if sj.is_file():
+        raw_sj = sj.read_bytes()
+        if raw_sj.strip():
+            try:
+                loaded = json.loads(raw_sj.decode("utf-8-sig"))
+            except (UnicodeDecodeError, ValueError) as exc:
+                diffs.append(f"警告：{sj} JSON 損毀或格式錯誤（{exc}），略過更新以避免覆寫")
+                return diffs, False
+            if not isinstance(loaded, dict):
+                diffs.append(f"警告：{sj} 頂層非 JSON 物件，略過更新以避免覆寫")
+                return diffs, False
+            if not _is_valid_agy_skills_doc(loaded):
+                diffs.append(f"警告：{sj} entries 結構或成員欄位型別異常，略過更新以避免覆寫")
+                return diffs, False
+            doc = loaded
+            has_valid_file = True
+    entries = list(doc.get("entries") or [])
+    kept = [
+        e
+        for e in entries
+        if not (isinstance(e, dict) and _is_our_agy_skills_entry(e.get("path"), env, managed_roots))
+    ]
+    new_doc = {**doc, "entries": [*kept, want_entry]}
+    if new_doc != doc or not has_valid_file:
+        diffs.append(f"更新 {label}：{want_path}")
+        if not check_only:
+            atomic_write_json(sj, new_doc)
+    return diffs, True
+
+
+def _is_unmodified_t3_skills_copy(pdir: Path) -> bool:
+    """實例 config/skills.json 是否存在、無中間層連結穿透，且位元組仍完全等於 .t3-rule-copies.json 舊紀錄。"""
+    rec_p = pdir / T3_RULE_RECORD
+    inst_sj = pdir / "config" / "skills.json"
+    if _has_link_under_root(inst_sj, pdir) or is_link(rec_p):
+        return False
+    if not (rec_p.is_file() and inst_sj.is_file()):
+        return False
+    try:
+        record = read_json_nobom(rec_p)
+        if not isinstance(record, dict):
+            return False
+        rec_val = record.get("config/skills.json")
+        return isinstance(rec_val, str) and rec_val.encode("utf-8") == inst_sj.read_bytes()
+    except (OSError, ValueError):
+        return False
+
+
+def _sync_t3_record_skills_entry(pdir: Path, canonical_sj: Path) -> None:
+    """若舊版 T3 .t3-rule-copies.json 曾記錄 config/skills.json 且實例檔已與 ~/.gemini 語意對齊，同步更新記錄防假 stuck。"""
+    rec_p = pdir / T3_RULE_RECORD
+    inst_sj = pdir / "config" / "skills.json"
+    if not (rec_p.is_file() and inst_sj.is_file() and canonical_sj.is_file()):
+        return
+    try:
+        inst_b = inst_sj.read_bytes()
+        can_b = canonical_sj.read_bytes()
+        if not (_is_valid_agy_skills_doc_bytes(inst_b) and _is_valid_agy_skills_doc_bytes(can_b)):
+            return
+        if inst_b != can_b and json.loads(inst_b.decode("utf-8-sig")) != json.loads(can_b.decode("utf-8-sig")):
+            return
+        record = read_json_nobom(rec_p)
+        if not isinstance(record, dict) or "config/skills.json" not in record:
+            return
+        decoded = inst_b.decode("utf-8")
+    except (OSError, ValueError, UnicodeDecodeError):
+        return
+    if record.get("config/skills.json") == decoded:
+        return
+    record["config/skills.json"] = decoded
+    rec_tmp = pdir / (T3_RULE_RECORD + ".omnikit-tmp")
+    retry(rec_tmp.write_bytes, json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+    retry(os.replace, rec_tmp, rec_p)
 
 
 def sync_antigravity_skills(
@@ -569,39 +781,70 @@ def sync_antigravity_skills(
     *,
     managed_roots: tuple[Path, ...] = (),
 ) -> list[str]:
-    """透過 ~/.gemini/config/skills.json 原生參照實體 skills 目錄（T3 自動同步至全部實例），並清理舊版複製品。"""
+    """透過 ~/.gemini 與各已宣告且已建立的 T3 實例 config/skills.json 原生參照實體 skills 目錄，並清理舊版複製品。"""
     diffs = []
-    sj = env.home / ".gemini" / "config" / "skills.json"
     want_path = agy_posix_skills_path(src_root)
     want_entry = {"path": want_path, **({"exclude": sorted(skipped)} if skipped else {})}
-    doc: dict = {}
-    has_valid_file = False
-    skip_sj_write = False
-    if sj.is_file():
-        raw_sj = sj.read_bytes()
-        if raw_sj.strip():
-            try:
-                loaded = json.loads(raw_sj.decode("utf-8-sig"))
-            except (UnicodeDecodeError, ValueError) as exc:
-                diffs.append(f"警告：{sj} JSON 損毀或格式錯誤（{exc}），略過更新以避免覆寫")
-                skip_sj_write = True
-            else:
-                if not isinstance(loaded, dict):
-                    diffs.append(f"警告：{sj} 頂層非 JSON 物件，略過更新以避免覆寫")
-                    skip_sj_write = True
+    canonical_sj = env.home / ".gemini" / "config" / "skills.json"
+    c_diffs, c_ok = _sync_single_agy_skills_file(
+        canonical_sj,
+        "Antigravity skills.json",
+        want_path,
+        want_entry,
+        env,
+        check_only=check_only,
+        managed_roots=managed_roots,
+    )
+    diffs.extend(c_diffs)
+
+    t3_profiles, t3_err = homes.t3_declared_antigravity_profiles(env.home, env.environ)
+    t3_targets = [] if t3_err else [f for f in t3_profiles if f.path.is_dir() and not is_link(f.path)]
+    legacy_dirs: list[Path] = [env.home / ".gemini" / "config" / "skills"] if c_ok else []
+    for f in t3_targets:
+        inst_sj = f.path / "config" / "skills.json"
+        if _has_link_under_root(inst_sj, f.path):
+            diffs.append(f"警告：{inst_sj} 路徑含目錄連結或符號連結，略過更新以避免跨出實例邊界")
+            continue
+        if c_ok and _is_unmodified_t3_skills_copy(f.path):
+            # 實例仍完全等於 .t3-rule-copies.json 舊紀錄且本尊有效：優先隨本尊刷新，避免先局部改寫導致誤判 stuck（修 R1 P2-D / R3 P1-L）
+            i_ok = True
+            if check_only:
+                if c_diffs or (canonical_sj.is_file() and inst_sj.read_bytes() != canonical_sj.read_bytes()):
+                    diffs.append(f"更新 T3（{f.instance}）skills.json：{want_path}")
+            elif canonical_sj.is_file():
+                can_b = canonical_sj.read_bytes()
+                if not _is_valid_agy_skills_doc_bytes(can_b):
+                    i_ok = False
                 else:
-                    doc = loaded
-                    has_valid_file = True
-    if not skip_sj_write:
-        entries = list(doc.get("entries") or []) if isinstance(doc.get("entries"), list) else []
-        kept = [e for e in entries if not (isinstance(e, dict) and _is_our_agy_skills_entry(str(e.get("path", "")), env))]
-        new_doc = {**doc, "entries": [*kept, want_entry]}
-        if new_doc != doc or not has_valid_file:
-            diffs.append(f"更新 Antigravity skills.json：{want_path}")
-            if not check_only:
-                atomic_write_json(sj, new_doc)
-    legacy_dir = env.home / ".gemini" / "config" / "skills"
-    if not skip_sj_write and legacy_dir.is_dir():
+                    if inst_sj.read_bytes() != can_b:
+                        diffs.append(f"更新 T3（{f.instance}）skills.json：{want_path}")
+                        tmp = inst_sj.with_name(inst_sj.name + ".omnikit-tmp")
+                        retry(tmp.write_bytes, can_b)
+                        retry(os.replace, tmp, inst_sj)
+                    _sync_t3_record_skills_entry(f.path, canonical_sj)
+        else:
+            i_diffs, i_ok = _sync_single_agy_skills_file(
+                inst_sj,
+                f"T3（{f.instance}）skills.json",
+                want_path,
+                want_entry,
+                env,
+                check_only=check_only,
+                managed_roots=managed_roots,
+                guard_root=f.path,
+            )
+            diffs.extend(i_diffs)
+            if not check_only and c_ok and i_ok:
+                _sync_t3_record_skills_entry(f.path, canonical_sj)
+        # 僅在本尊與該實例皆有效且無連結穿透時才清理該實例舊版複製品（修 R2 P1-H / R3 P1-L / R3 P1-M）
+        if c_ok and i_ok:
+            cand_legacy = f.path / "config" / "skills"
+            if cand_legacy.is_dir() and not _has_link_under_root(cand_legacy, f.path):
+                legacy_dirs.append(cand_legacy)
+
+    for legacy_dir in legacy_dirs:
+        if not legacy_dir.is_dir():
+            continue
         for item in sorted(legacy_dir.iterdir()):
             if is_link(item) and is_omnikit_skill(item.name):
                 if item.name not in RETIRED_OK_ALIASES and not _is_managed_skill_link(item, src_root, managed_roots):
@@ -610,6 +853,8 @@ def sync_antigravity_skills(
                 if not check_only:
                     remove_dir_link(item)
             elif item.is_dir() and (item / LEGACY_MARKER).is_file():
+                if not _can_remove_legacy_skill_copy(item, src_root / item.name)[0]:
+                    continue
                 diffs.append(f"清理舊版 Antigravity skill 複製品：{item}")
                 if not check_only:
                     remove_legacy_skill_copy(item, src_root / item.name)
@@ -964,6 +1209,234 @@ def set_codex_approval_mode_toml(txt: str, name: str, mode: str | None) -> str:
     return res
 
 
+def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
+    """安全編輯 Codex config.toml 的頂層字串鍵（必須位於第一個 [table] header 之前）。
+    支援單雙引號鍵名與多行字串值；寫回前以 tomllib.loads 驗證語意嚴格等價，絕不把鍵錯插進子表或毀損原檔。"""
+    clean_txt = txt.lstrip("\ufeff")
+    orig_doc = tomllib.loads(clean_txt) if clean_txt.strip() else {}
+    esc = re.escape(key)
+    key_re = re.compile(rf"""^\s*(?:{esc}|"{esc}"|'{esc}')\s*=""")
+    norm_txt = clean_txt.replace("\r\n", "\n").removesuffix("\n")
+    lines = norm_txt.split("\n") if norm_txt else []
+    out: list[str] = []
+    in_top = True
+    replaced = False
+    inserted = False
+    skipping_val = False
+    ml_delim: str | None = None
+
+    for line in lines:
+        if skipping_val:
+            ml_delim = _advance_toml_multiline_state(line, ml_delim)
+            if ml_delim is None:
+                skipping_val = False
+            continue
+        if in_top and ml_delim is None:
+            tpath = _parse_toml_table_path(line)
+            if tpath is not None:
+                if value is not None and not replaced and not inserted:
+                    out.append(f"{key} = {json.dumps(value)}")
+                    out.append("")
+                    inserted = True
+                in_top = False
+                out.append(line)
+                ml_delim = _advance_toml_multiline_state(line, ml_delim)
+                continue
+            if key_re.match(line):
+                ml_delim = _advance_toml_multiline_state(line, ml_delim)
+                if ml_delim is not None:
+                    skipping_val = True
+                if value is not None and not replaced:
+                    out.append(f"{key} = {json.dumps(value)}")
+                    replaced = True
+                continue
+        out.append(line)
+        ml_delim = _advance_toml_multiline_state(line, ml_delim)
+
+    if value is not None and not replaced and not inserted:
+        out.append(f"{key} = {json.dumps(value)}")
+
+    if value is None:
+        while out and not out[0].strip():
+            out.pop(0)
+        while out and not out[-1].strip():
+            out.pop()
+
+    res = ("\n".join(out) + "\n") if out else ""
+    after_doc = tomllib.loads(res) if res.strip() else {}
+    expected_doc = dict(orig_doc)
+    if value is None:
+        expected_doc.pop(key, None)
+    else:
+        expected_doc[key] = value
+    if after_doc != expected_doc:
+        raise ValueError(f"Codex config.toml 頂層鍵「{key}」編輯後語意驗證不一致，已中止寫入")
+    return res
+
+
+def sync_codex_model_verbosity(
+    codex_dirs: list[Path],
+    record_path: Path | None,
+    wanted: str | None,
+    *,
+    check_only: bool = False,
+) -> list[str]:
+    """對帳 Codex config.toml 頂層 model_verbosity（官方 schema 驗證鍵：'low'|'medium'|'high'）。
+    絕不覆蓋使用者顯式自訂值，不呼叫 codex CLI（對 T3 authOverlay shadow 目錄完全安全）。"""
+    if not codex_dirs:
+        return []
+    try:
+        record = claude_allow.load(record_path) if record_path else {}
+    except (ValueError, OSError, UnicodeDecodeError) as exc:
+        return [f"警告：{record_path} 暫時無法讀取（{exc}），略過同步 Codex model_verbosity 以避免覆蓋既有紀錄"]
+    if not isinstance(record, dict):
+        return [f"警告：{record_path} 頂層非 JSON 物件，略過同步 Codex model_verbosity 以避免覆蓋既有紀錄"]
+    before = json.dumps(record, sort_keys=True)
+    raw_map = record.get("codex_model_verbosity")
+    if isinstance(raw_map, list) and len(raw_map) == 1 and isinstance(raw_map[0], dict):
+        raw_map = raw_map[0]
+    rec_map: dict[str, str] = {}
+    if isinstance(raw_map, dict):
+        for rk, rv in raw_map.items():
+            if isinstance(rv, list) and len(rv) == 1:
+                rv = rv[0]
+            if isinstance(rv, str) and rv.strip():
+                rec_map[str(rk)] = rv.strip()
+
+    target = wanted.strip().lower() if isinstance(wanted, str) and wanted.strip() else None
+    diffs: list[str] = []
+    try:
+        for cdir in codex_dirs:
+            cfg_path = cdir / "config.toml"
+            norm_key = os.path.normcase(str(homes.canonical(cfg_path)))
+            if not cfg_path.exists() and (not target or not cdir.is_dir()):
+                if target is None and not check_only:
+                    rec_map.pop(norm_key, None)
+                continue
+            prev_raw = rec_map.get(norm_key)
+            prev_managed = prev_raw.strip().lower() if isinstance(prev_raw, str) and prev_raw.strip() else None
+            if cfg_path.exists():
+                if not cfg_path.is_file():
+                    diffs.append(f"警告：{cfg_path} 不是一般檔案，略過同步 model_verbosity")
+                    continue
+                try:
+                    txt, nl = codex_hooks.read(cfg_path)
+                    doc = tomllib.loads(txt.lstrip("\ufeff")) if txt.strip() else {}
+                except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+                    diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 model_verbosity")
+                    continue
+            else:
+                txt, nl, doc = "", "\n", {}
+            has_key = "model_verbosity" in doc
+            cur_raw = doc.get("model_verbosity")
+            cur_empty = (not has_key) or (isinstance(cur_raw, str) and not cur_raw.strip())
+            cur = cur_raw.strip().lower() if isinstance(cur_raw, str) and cur_raw.strip() else None
+
+            new_val: str | None = None
+            action: str | None = None
+            pending_owner: tuple[str, str | None] | None = None
+            if target is not None:
+                if cur_empty:
+                    new_val = target
+                    action = "set"
+                    pending_owner = ("set", target)
+                elif cur == target:
+                    if prev_managed == target:
+                        pending_owner = ("set", target)
+                    else:
+                        pending_owner = ("pop", None)
+                elif prev_managed is not None and cur == prev_managed:
+                    new_val = target
+                    action = "set"
+                    pending_owner = ("set", target)
+                else:
+                    pending_owner = ("pop", None)
+            else:
+                if prev_managed is not None and cur == prev_managed:
+                    new_val = None
+                    action = "remove"
+                    pending_owner = ("pop", None)
+                else:
+                    pending_owner = ("pop", None)
+
+            if action is None:
+                if not check_only and pending_owner is not None:
+                    if pending_owner[0] == "set" and pending_owner[1] is not None:
+                        rec_map[norm_key] = pending_owner[1]
+                    else:
+                        rec_map.pop(norm_key, None)
+                continue
+            try:
+                new_txt = set_codex_top_level_key_toml(txt, "model_verbosity", new_val)
+            except (tomllib.TOMLDecodeError, ValueError) as exc:
+                diffs.append(f"警告：{cfg_path} 無法安全更新 model_verbosity（{exc}），已略過")
+                continue
+            if not check_only:
+                try:
+                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                    codex_hooks.write(cfg_path, new_txt, nl)
+                except OSError as exc:
+                    diffs.append(f"警告：{cfg_path} 無法寫入 model_verbosity（{exc}），已略過")
+                    continue
+                if pending_owner is not None:
+                    if pending_owner[0] == "set" and pending_owner[1] is not None:
+                        rec_map[norm_key] = pending_owner[1]
+                    else:
+                        rec_map.pop(norm_key, None)
+            if action == "set":
+                diffs.append(f"設定 Codex model_verbosity={new_val}：{cfg_path}")
+            else:
+                diffs.append(f"移除 OmniKit 設定的 Codex model_verbosity：{cfg_path}")
+    finally:
+        if not check_only:
+            if rec_map:
+                record["codex_model_verbosity"] = rec_map
+            else:
+                record.pop("codex_model_verbosity", None)
+            if record_path and json.dumps(record, sort_keys=True) != before:
+                claude_allow.save(record_path, record)
+    return diffs
+
+
+def sync_native_output_budget(
+    env: Env,
+    agents: list[str],
+    claude_dirs: list[Path],
+    codex_dirs: list[Path],
+    *,
+    check_only: bool = False,
+) -> list[str]:
+    """對接三家原生精簡輸出設定（僅寫入經一手官方規格查證確實存在之鍵，絕不覆蓋使用者自訂）：
+    - Claude Code：~/.claude/settings.json（及多帳號目錄）之 outputStyle（官方區分大小寫，預設 'Concise'）。
+    - Codex：~/.codex/config.toml（及多帳號目錄）頂層 model_verbosity（官方 schema 驗證鍵，預設 'low'）。
+    - Antigravity：經一手核對 https://antigravity.google/docs/cli/reference.md，其 settings.json 無模型文字精簡鍵
+      （verbosity 僅控制終端工具呼叫顯示折疊），精簡輸出完全透過編譯規則 ~/.gemini/AGENTS.md 生效，絕不寫未查證設定。"""
+    import kit as kit_mod
+
+    ob = kit_mod.output_budget_settings(env.state, environ=env.environ)
+    record_path = env.state / "install-record.json"
+    diffs: list[str] = []
+    if "claude-code" in agents:
+        diffs.extend(
+            claude_allow.apply_output_styles(
+                [d / "settings.json" for d in claude_dirs],
+                record_path,
+                ob["claude_output_style"],
+                check_only=check_only,
+            )
+        )
+    if "codex" in agents:
+        diffs.extend(
+            sync_codex_model_verbosity(
+                codex_dirs,
+                record_path,
+                ob["codex_model_verbosity"],
+                check_only=check_only,
+            )
+        )
+    return diffs
+
+
 def _parse_toml_table_path(line: str) -> tuple[str, ...] | None:
     """用 tomllib 解析單行 TOML table header（如 [plugins."a@b"]），回傳鍵路徑 tuple；非合法 header 回傳 None。"""
     s = line.lstrip()
@@ -1155,8 +1628,12 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                     )
             # 對帳並就地更新／撤回 default_tools_approval_mode（經 tomllib 驗證）
             if cfg_path.is_file():
-                txt, nl = codex_hooks.read(cfg_path)
-                doc = tomllib.loads(txt) if txt.strip() else {}
+                try:
+                    txt, nl = codex_hooks.read(cfg_path)
+                    doc = tomllib.loads(txt) if txt.strip() else {}
+                except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+                    diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 Codex MCP／hook")
+                    continue
                 changed_toml = False
                 for name in managed_approval_servers:
                     want_mode = wanted[name].get("default_tools_approval_mode")
@@ -1169,12 +1646,20 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                             txt = set_codex_approval_mode_toml(txt, name, want_mode)
                             changed_toml = True
                 if changed_toml and not check_only:
-                    codex_hooks.write(cfg_path, txt, nl)
+                    try:
+                        codex_hooks.write(cfg_path, txt, nl)
+                    except OSError as exc:
+                        diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 免問核准欄位（{exc}），已略過")
+                        continue
         else:
             # 離線無 codex CLI 備案：檢查無重複表格後更新受管區塊
-            txt, nl = codex_hooks.read(cfg_path)
-            outside = CODEX_MCP_BLOCK.sub("", txt)
-            out_doc = tomllib.loads(outside) if outside.strip() else {}
+            try:
+                txt, nl = codex_hooks.read(cfg_path)
+                outside = CODEX_MCP_BLOCK.sub("", txt)
+                out_doc = tomllib.loads(outside) if outside.strip() else {}
+            except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
+                diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 Codex MCP／hook")
+                continue
             existing_outside = set((out_doc.get("mcp_servers") or {}).keys())
             lines_b = [CODEX_MCP_BEGIN]
             for name, spec in wanted.items():
@@ -1194,13 +1679,21 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
             if new_txt != txt:
                 diffs.append(f"更新 Codex config.toml MCP 設定：{cfg_path}")
                 if not check_only:
-                    tomllib.loads(new_txt)
-                    cfg_path.parent.mkdir(parents=True, exist_ok=True)
-                    codex_hooks.write(cfg_path, new_txt, nl)
+                    try:
+                        tomllib.loads(new_txt)
+                        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+                        codex_hooks.write(cfg_path, new_txt, nl)
+                    except (tomllib.TOMLDecodeError, OSError) as exc:
+                        diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 設定（{exc}），已略過")
+                        continue
         if not check_only:
-            ns = argparse.Namespace(config=cfg_path, record=env.state / "install-record.json", uninstall=False)
+            ns = argparse.Namespace(config=cfg_path, record=env.state / "install-record.json", uninstall=False,
+                                    include_delegation=True)
             cdir.mkdir(parents=True, exist_ok=True)
-            codex_hooks.apply(ns)
+            try:
+                codex_hooks.apply(ns)
+            except (tomllib.TOMLDecodeError, ValueError, OSError, UnicodeDecodeError) as exc:
+                diffs.append(f"警告：{cfg_path} 無法套用 Codex hook（{exc}），已略過")
     return diffs
 
 
@@ -1219,6 +1712,7 @@ def write_agy_thin_plugin(plugin_dir: Path, target_root: Path, servers: dict[str
     """在 config/plugins/omnikit/ 寫入 3 個薄宣告 JSON（指令加 call 前綴避開 Windows cmd /c 雙引號剝除問題）。"""
     diffs = []
     hcmd = agy_hook_command(target_root / "engine" / "scripts" / "harness_hooks.py")
+    gate_cmd = agy_hook_command(target_root / "engine" / "scripts" / claude_allow.DELEGATION)
     dcmd = agy_hook_command(target_root / "engine" / "scripts" / "done_check.py")
     mcmd = agy_hook_command(target_root / "engine" / "scripts" / "mem_hook.py")
     files = {
@@ -1226,7 +1720,9 @@ def write_agy_thin_plugin(plugin_dir: Path, target_root: Path, servers: dict[str
         "hooks.json": {
             "omnikit-harness": {
                 "PreToolUse": [{"matcher": "run_command|write_file|edit_file|read_file|view_file|grep_search",
-                                "hooks": [{"type": "command", "command": hcmd, "timeout": 10}]}],
+                                "hooks": [{"type": "command", "command": hcmd, "timeout": 10}]},
+                               {"matcher": claude_allow.MATCHERS[("PreToolUse", claude_allow.DELEGATION)],
+                                "hooks": [{"type": "command", "command": gate_cmd, "timeout": 10}]}],
                 "PostToolUse": [{"matcher": "write_file|edit_file",
                                  "hooks": [{"type": "command", "command": hcmd, "timeout": 20}]}],
                 "Stop": [{"type": "command", "command": hcmd, "timeout": 30}],
@@ -1556,29 +2052,89 @@ def sync_project_bridges(env: Env, *, check_only: bool = False) -> list[str]:
     return diffs
 
 
-def t3_rule_copy_state(pdir: Path, canonical: Path) -> tuple[list[str], list[str]]:
+def _agy_skills_only_omnikit_diff(dst_b: bytes, src_b: bytes, *, home: Path | None = None) -> bool:
+    """判斷無 .t3-rule-copies.json 紀錄之已宣告實例與 ~/.gemini 的 config/skills.json 是否僅差在同一個受管 OmniKit 路徑遷移。"""
+    if not (_is_valid_agy_skills_doc_bytes(dst_b) and _is_valid_agy_skills_doc_bytes(src_b)):
+        return False
+    dst_doc = json.loads(dst_b.decode("utf-8-sig"))
+    src_doc = json.loads(src_b.decode("utf-8-sig"))
+    if {k: v for k, v in dst_doc.items() if k != "entries"} != {k: v for k, v in src_doc.items() if k != "entries"}:
+        return False
+    dst_entries = dst_doc.get("entries")
+    src_entries = src_doc.get("entries")
+    if not (isinstance(dst_entries, list) and isinstance(src_entries, list)):
+        return False
+
+    home_norms = _known_agy_skills_norms_for_home(home)
+    dst_norms = {_norm_agy_skills_entry_path(e["path"]) for e in dst_entries if isinstance(e, dict) and isinstance(e.get("path"), str)}
+    src_norms = {_norm_agy_skills_entry_path(e["path"]) for e in src_entries if isinstance(e, dict) and isinstance(e.get("path"), str)}
+    shared_norms = dst_norms & src_norms
+
+    def _is_ok_entry(entry: object) -> bool:
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            return False
+        raw_p = entry["path"]
+        np = _norm_agy_skills_entry_path(raw_p)
+        return np in home_norms or (np in shared_norms and _looks_like_omnikit_skills_checkout(raw_p))
+
+    dst_ok = [e for e in dst_entries if _is_ok_entry(e)]
+    src_ok = [e for e in src_entries if _is_ok_entry(e)]
+    if len(dst_ok) != 1 or len(src_ok) != 1:
+        return False
+    if {k: v for k, v in dst_ok[0].items() if k != "path"} != {k: v for k, v in src_ok[0].items() if k != "path"}:
+        return False
+    return [e for e in dst_entries if not _is_ok_entry(e)] == [e for e in src_entries if not _is_ok_entry(e)]
+
+
+def _is_declared_t3_agy_dir(pdir: Path, home: Path | None, environ=None) -> bool:
+    if home is None:
+        return False
+    declared, err = homes.t3_declared_antigravity_profiles(home, environ)
+    if err:
+        return False
+    return any(same_path(pdir, f.path) for f in declared)
+
+
+def t3_rule_copy_state(pdir: Path, canonical: Path, *, environ=None) -> tuple[list[str], list[str]]:
     """比對 T3 實例的規則副本。回傳 (pending, stuck)：
-    pending＝副本與 ~/.gemini 不同、但等於 T3 在 .t3-rule-copies.json 的記錄（T3 下次啟動會刷新，sync 也能代刷）；
+    pending＝副本與 ~/.gemini 不同、但等於 T3 在 .t3-rule-copies.json 的記錄（T3 下次啟動會刷新，sync 也能代刷），
+             或新版 T3 未記錄 config/skills.json 但已宣告實例與本尊僅差在同一個受管 OmniKit 路徑遷移；
     stuck＝副本與 ~/.gemini 不同、也不等於記錄（T3 視為實例自己改過，之後不會再自動更新）。"""
     try:
         record = read_json_nobom(pdir / T3_RULE_RECORD)
     except (OSError, ValueError):
         record = {}
+    home_guess = canonical.parent if canonical.name == ".gemini" else None
+    eff_env = environ if environ is not None else (
+        homes.isolated_environ(home_guess) if home_guess is not None and not same_path(home_guess, Path.home()) else None
+    )
     pending, stuck = [], []
     for rel in T3_RULE_COPIES:
         src_f, dst_f = canonical / rel, pdir / rel
         if not (src_f.is_file() and dst_f.is_file()):
             continue
+        if rel == "config/skills.json" and (is_link(src_f) or _has_link_under_root(dst_f, pdir)):
+            continue
         dst_b = dst_f.read_bytes()
-        if src_f.read_bytes() == dst_b:
+        src_b = src_f.read_bytes()
+        if src_b == dst_b:
+            continue
+        if rel == "config/skills.json" and not _is_valid_agy_skills_doc_bytes(src_b):
+            # 本尊損毀或結構錯誤時，禁止將其刷進正常實例，亦不誤報實例被手改（修 R2 P1-H）
             continue
         rec = record.get(rel) if isinstance(record, dict) else None
-        (pending if isinstance(rec, str) and rec.encode("utf-8") == dst_b else stuck).append(rel)
+        is_pending = (isinstance(rec, str) and rec.encode("utf-8") == dst_b) or (
+            rel == "config/skills.json"
+            and rec is None
+            and _is_declared_t3_agy_dir(pdir, home_guess, eff_env)
+            and _agy_skills_only_omnikit_diff(dst_b, src_b, home=home_guess)
+        )
+        (pending if is_pending else stuck).append(rel)
     return pending, stuck
 
 
 def refresh_t3_rule_copies(home: Path, check_only: bool = False, environ=None) -> list[str]:
-    """照 T3 自己的規則代刷實例副本：只刷「等於 T3 記錄」的舊副本並同步更新記錄；被改過的副本不碰，回報給使用者決定。"""
+    """照 T3 自己的規則代刷實例副本：只刷「等於 T3 記錄」（或已宣告實例僅差受管 OmniKit 參照且無記錄）的舊副本；被改過的副本不碰。"""
     t3_profiles, t3_err = homes.t3_antigravity_profiles(home, environ)
     if t3_err:
         return [f"T3 實例列舉失敗，略過規則副本刷新：{t3_err}"]
@@ -1586,9 +2142,9 @@ def refresh_t3_rule_copies(home: Path, check_only: bool = False, environ=None) -
     out = []
     for f in t3_profiles:
         pdir = f.path
-        if not pdir.is_dir():
+        if not pdir.is_dir() or is_link(pdir):
             continue
-        pending, stuck = t3_rule_copy_state(pdir, canonical)
+        pending, stuck = t3_rule_copy_state(pdir, canonical, environ=environ)
         if stuck:
             out.append(f"T3（{f.instance}）的 {', '.join(stuck)} 被改過，T3 與 sync 都不會覆蓋：確認不要後刪掉該檔，下次啟動 T3 會重建")
         if not pending:
@@ -1596,15 +2152,22 @@ def refresh_t3_rule_copies(home: Path, check_only: bool = False, environ=None) -
         if check_only:
             out.append(f"待刷新 T3（{f.instance}）規則副本：{', '.join(pending)}")
             continue
+        had_record_file = (pdir / T3_RULE_RECORD).is_file()
         try:
             record = read_json_nobom(pdir / T3_RULE_RECORD)
         except (OSError, ValueError):
             record = {}
         if not isinstance(record, dict):
             record = {}
+        record_changed = False
         refreshed_rels: list[str] = []
         for rel in pending:
+            if rel == "config/skills.json" and (_has_link_under_root(pdir / rel, pdir) or (pdir / rel).is_dir()):
+                continue
             raw = (canonical / rel).read_bytes()
+            if rel == "config/skills.json" and not _is_valid_agy_skills_doc_bytes(raw):
+                out.append(f"警告：{canonical / rel} JSON 損毀或結構異常，略過刷新 T3（{f.instance}）副本")
+                continue
             try:
                 decoded = raw.decode("utf-8")
             except UnicodeDecodeError as exc:
@@ -1613,12 +2176,16 @@ def refresh_t3_rule_copies(home: Path, check_only: bool = False, environ=None) -
             tmp = (pdir / rel).with_name((pdir / rel).name + ".omnikit-tmp")
             retry(tmp.write_bytes, raw)
             retry(os.replace, tmp, pdir / rel)
-            record[rel] = decoded
+            # 新版 T3 不將 config/skills.json 寫入 .t3-rule-copies.json；若原本無該鍵，不可憑空新建整檔覆寫紀錄
+            if (rel != "config/skills.json" or "config/skills.json" in record) and record.get(rel) != decoded:
+                record[rel] = decoded
+                record_changed = True
             refreshed_rels.append(rel)
         if refreshed_rels:
-            rec_tmp = pdir / (T3_RULE_RECORD + ".omnikit-tmp")
-            retry(rec_tmp.write_bytes, json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
-            retry(os.replace, rec_tmp, pdir / T3_RULE_RECORD)
+            if record_changed or (had_record_file and record):
+                rec_tmp = pdir / (T3_RULE_RECORD + ".omnikit-tmp")
+                retry(rec_tmp.write_bytes, json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                retry(os.replace, rec_tmp, pdir / T3_RULE_RECORD)
             out.append(f"已刷新 T3（{f.instance}）規則副本：{', '.join(refreshed_rels)}")
     return out
 
@@ -1756,6 +2323,9 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     if do_mcp:
         diffs.extend(sync_mem_command_and_indexes(env, target_root, check_only=check_only))
 
+    if do_rules:
+        diffs.extend(sync_native_output_budget(env, agents, claude_dirs, codex_dirs, check_only=check_only))
+
     if "antigravity" in agents and homes.t3_base_dir(env.home, env.environ).is_dir():
         diffs.extend(refresh_t3_rule_copies(env.home, check_only=check_only, environ=env.environ))
 
@@ -1883,29 +2453,64 @@ def disconnect(env: Env) -> list[str]:
             _run_cli(env, [exe, "plugin", "marketplace", "remove", curated_mkt, "--scope", "user"], cenv)
     remove_claude_marketplace_dir(env.state)
 
-    sj = env.home / ".gemini" / "config" / "skills.json"
-    if sj.is_file():
+    t3_decl_profiles, t3_decl_err = homes.t3_declared_antigravity_profiles(env.home, env.environ)
+    t3_inst_dirs = [] if t3_decl_err else [f for f in t3_decl_profiles if f.path.is_dir() and not is_link(f.path)]
+    sj_targets: list[tuple[Path, str, Path | None]] = [
+        (env.home / ".gemini" / "config" / "skills.json", "Antigravity skills.json", None),
+        *[(f.path / "config" / "skills.json", f"T3（{f.instance}）skills.json", f.path) for f in t3_inst_dirs],
+    ]
+    for sj, sj_label, inst_root in sj_targets:
+        if inst_root is not None and _has_link_under_root(sj, inst_root):
+            continue
+        if is_link(sj) or not sj.is_file():
+            continue
         raw_sj = sj.read_bytes()
         if not raw_sj.strip():
-            retry(sj.unlink)
-            lines.append("已移除空白的 Antigravity skills.json")
-        else:
-            try:
-                doc = json.loads(raw_sj.decode("utf-8-sig"))
-                if isinstance(doc, dict):
-                    kept = [e for e in (doc.get("entries") or []) if not (isinstance(e, dict) and _is_our_agy_skills_entry(str(e.get("path", "")), env))]
-                    if kept or doc.get("inherits"):
-                        atomic_write_json(sj, {**doc, "entries": kept})
-                    else:
-                        retry(sj.unlink)
-                    lines.append("已移除 Antigravity skills.json 的 OmniKit 參照")
-                else:
-                    lines.append(f"警告：{sj} 頂層非 JSON 物件，略過清理")
-            except (UnicodeDecodeError, ValueError) as exc:
-                lines.append(f"警告：{sj} JSON 損毀（{exc}），略過清理")
+            if inst_root is None:
+                retry(sj.unlink)
+                lines.append(f"已移除空白的 {sj_label}")
+            continue
+        try:
+            doc = json.loads(raw_sj.decode("utf-8-sig"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            lines.append(f"警告：{sj} JSON 損毀（{exc}），略過清理")
+            continue
+        if not isinstance(doc, dict):
+            lines.append(f"警告：{sj} 頂層非 JSON 物件，略過清理")
+            continue
+        if "entries" in doc and not isinstance(doc["entries"], list):
+            lines.append(f"警告：{sj} entries 欄位非陣列，略過清理")
+            continue
+        orig_entries = doc.get("entries") or []
+        kept = [
+            e
+            for e in orig_entries
+            if not (isinstance(e, dict) and _is_our_agy_skills_entry(e.get("path"), env))
+        ]
+        if kept != orig_entries:
+            was_synced_copy = inst_root is not None and _is_unmodified_t3_skills_copy(inst_root)
+            has_other_keys = any(k != "entries" for k in doc)
+            if kept or has_other_keys:
+                atomic_write_json(sj, {**doc, "entries": kept})
+            else:
+                retry(sj.unlink)
+            if was_synced_copy and inst_root is not None and (inst_root / T3_RULE_RECORD).is_file():
+                try:
+                    rec = read_json_nobom(inst_root / T3_RULE_RECORD)
+                    if isinstance(rec, dict) and "config/skills.json" in rec:
+                        if sj.is_file():
+                            rec["config/skills.json"] = sj.read_text("utf-8")
+                        else:
+                            rec.pop("config/skills.json", None)
+                        rec_tmp = inst_root / (T3_RULE_RECORD + ".omnikit-tmp")
+                        retry(rec_tmp.write_bytes, json.dumps(rec, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                        retry(os.replace, rec_tmp, inst_root / T3_RULE_RECORD)
+                except (OSError, ValueError):
+                    pass
+            lines.append(f"已移除 {sj_label} 的 OmniKit 參照")
 
     t3_profiles, _ = homes.t3_antigravity_profiles(env.home, env.environ)
-    for gdir in [env.home / ".gemini", *[f.path for f in t3_profiles if f.path.is_dir()]]:
+    for gdir in [env.home / ".gemini", *[f.path for f in t3_profiles if f.path.is_dir() and not is_link(f.path)]]:
         if remove_agy_thin_plugin(gdir / "config" / "plugins" / "omnikit"):
             lines.append(f"已移除 Antigravity 薄 plugin：{gdir}")
     lines.extend(profiles.disconnect_antigravity(env.home / ".gemini" / "GEMINI.md"))
@@ -1916,6 +2521,23 @@ def disconnect(env: Env) -> list[str]:
     removed_shims = omnikit_mem.remove_shims(env.state)
     if removed_shims:
         lines.append(f"已移除 omnikit-mem 啟動檔：{'、'.join(removed_shims)}")
+
+    lines.extend(
+        claude_allow.apply_output_styles(
+            [d / "settings.json" for d in claude_dirs],
+            env.state / "install-record.json",
+            None,
+            check_only=False,
+        )
+    )
+    lines.extend(
+        sync_codex_model_verbosity(
+            codex_dirs,
+            env.state / "install-record.json",
+            None,
+            check_only=False,
+        )
+    )
 
     for fname in ("config.json", "agents.json"):
         p = env.state / fname
@@ -2172,8 +2794,11 @@ def selftest() -> int:
               same_path(Path(load_config(state)["repo"]), repo))
 
         sj = read_json_nobom(home / ".gemini" / "config" / "skills.json")
-        check("Antigravity skills.json 使用前導斜線 POSIX 路徑參照，且 ~/.gemini 與 T3 實例皆有薄 plugin 三檔（指令含 call）",
-              any(e["path"].endswith("/engine/skills") and e["path"].startswith("/") for e in sj["entries"])
+        inst_sj = read_json_nobom(agy_inst / "config" / "skills.json") if (agy_inst / "config" / "skills.json").is_file() else {"entries": []}
+        want_prefix_ok = (lambda p: not p.startswith("/")) if os.name == "nt" else (lambda p: p.startswith("/"))
+        check("Antigravity skills.json 使用無前導斜線（Windows C:/...）正斜線路徑並同步至 T3 實例，且薄 plugin 三檔就位",
+              any(e["path"].endswith("/engine/skills") and want_prefix_ok(e["path"]) for e in sj["entries"])
+              and any(e["path"].endswith("/engine/skills") and want_prefix_ok(e["path"]) for e in inst_sj["entries"])
               and (home / ".gemini" / "config" / "plugins" / "omnikit" / "hooks.json").is_file()
               and (agy_inst / "config" / "plugins" / "omnikit" / "hooks.json").is_file()
               and (os.name != "nt" or "call " in (agy_inst / "config" / "plugins" / "omnikit" / "hooks.json").read_text("utf-8")))

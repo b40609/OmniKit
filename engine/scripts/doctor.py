@@ -65,7 +65,7 @@ import t3_privacy
 OK, WARN, FAIL, UNKNOWN = "ok", "warn", "fail", "unknown"
 MARK = {OK: "✓", WARN: "！", FAIL: "✗", UNKNOWN: "？"}
 CODEX_SCRIPTS = (claude_allow.NUDGE, claude_allow.CLAIM, claude_allow.T3W, claude_allow.DONE, claude_allow.ANTIROT,
-                 claude_allow.MEM, claude_allow.MEMC, claude_allow.HARNESS)
+                 claude_allow.MEM, claude_allow.MEMC, claude_allow.HARNESS, claude_allow.OUTPUT_BUDGET)
 QUOTED_EXE_RE = re.compile(r'^(?:call\s+)?"([^"]+)"')
 
 
@@ -253,12 +253,49 @@ def check_skills(env: sync.Env, agents: list[str], claude_dirs: list[Path], code
     if "antigravity" in agents:
         sj = env.home / ".gemini" / "config" / "skills.json"
         want_p = sync.agy_posix_skills_path(src_root)
-        doc = sync.read_json_nobom(sj) if sj.is_file() else {}
-        matched = next((e for e in (doc.get("entries") or []) if isinstance(e, dict) and e.get("path") == want_p), None)
-        if matched is not None and set(matched.get("exclude") or []) == skipped:
+
+        def _has_wanted_entry(sj_path: Path, guard_root: Path | None = None) -> bool:
+            if guard_root is not None and sync._has_link_under_root(sj_path, guard_root):
+                return False
+            if sync.is_link(sj_path) or not sj_path.is_file():
+                return False
+            try:
+                s_doc = sync.read_json_nobom(sj_path)
+            except (OSError, ValueError):
+                return False
+            if not sync._is_valid_agy_skills_doc(s_doc):
+                return False
+            entries_raw = s_doc.get("entries")
+            if not isinstance(entries_raw, list):
+                return False
+            our_entries = [
+                e
+                for e in entries_raw
+                if isinstance(e, dict)
+                and (e.get("path") == want_p or sync._is_our_agy_skills_entry(e.get("path"), env))
+            ]
+            if len(our_entries) != 1 or our_entries[0].get("path") != want_p:
+                return False
+            excl_raw = our_entries[0].get("exclude")
+            excl_set = set(excl_raw) if isinstance(excl_raw, list) else set()
+            return excl_set == skipped
+
+        gem_ok = _has_wanted_entry(sj)
+        t3_profiles_sk, t3_err_sk = homes.t3_declared_antigravity_profiles(env.home, env.environ)
+        unsynced_t3 = [
+            f.instance
+            for f in ([] if t3_err_sk else t3_profiles_sk)
+            if f.path.is_dir()
+            and not sync.is_link(f.path)
+            and not _has_wanted_entry(f.path / "config" / "skills.json", f.path)
+        ]
+        if gem_ok and not unsynced_t3:
             out.append(row("skills", "Antigravity", "config/skills.json", OK, f"參照 {want_p}"))
-        else:
+        elif not gem_ok:
             out.append(row("skills", "Antigravity", "config/skills.json", FAIL, f"未正確參照 {want_p}：跑 sync.py sync"))
+        else:
+            inst_preview = "、".join(unsynced_t3[:5]) + (f" 等 {len(unsynced_t3)} 個" if len(unsynced_t3) > 5 else "")
+            out.append(row("skills", "Antigravity", "config/skills.json", FAIL, f"T3 實例未同步參照 {want_p}（{inst_preview}）：跑 sync.py sync"))
         ag_dups = _find_duplicate_skill_names(env.home / ".gemini" / "config" / "skills")
         if ag_dups:
             desc = "；".join(f"{nm}（{', '.join(dirs)}）" for nm, dirs in ag_dups[:5])
@@ -409,17 +446,18 @@ def check_permissions_and_hooks(env: sync.Env, agents: list[str], claude_dirs: l
             lbl = "Codex" if i == 0 else f"Codex（{d.name}）"
             toml_p = d / "config.toml"
             txt = toml_p.read_text(encoding="utf-8", errors="replace") if toml_p.is_file() else ""
-            missing_h = [claude_allow.HOOK_NAMES[s] for s in CODEX_SCRIPTS if not re.search(r"(?m)^command\s*=.*" + re.escape(s), txt)]
-            trust_dir = d / ".hook-trust"
-            trusted = trust_dir.is_dir() and any(trust_dir.iterdir())
-            if missing_h:
-                out.append(row("hook", lbl, "config.toml hooks", FAIL, f"缺少 {'、'.join(missing_h)}"))
-            elif env.runner is None and not trusted:
-                out.append(row("hook", lbl, "config.toml hooks", WARN,
-                               f"{len(CODEX_SCRIPTS)} 支 hook 已登記，但尚未在 Codex 輸入 /hooks 按信任（信任前不會觸發）"))
-            else:
-                out.append(row("hook", lbl, "config.toml hooks", OK,
-                               f"{len(CODEX_SCRIPTS)} 支 hook 皆已登記" + ("並已信任" if trusted else "")))
+            expect_delegation = claude_allow.DELEGATION in (rec_doc.get("codex_hooks") or [])
+            wired, detail = _codex_toml_hooks_wired(
+                d, check_trust=False, all_scripts=True, expect_delegation=expect_delegation,
+            )
+            status = FAIL
+            if wired:
+                trusted, detail = _codex_toml_hooks_wired(d, all_scripts=True)
+                status = OK if trusted else WARN
+                if trusted:
+                    extra = int(claude_allow.DELEGATION in txt)
+                    detail = f"{len(CODEX_SCRIPTS) + extra} 支 hook 皆已登記並已信任"
+            out.append(row("hook", lbl, "config.toml hooks", status, detail))
             try:
                 tdoc = tomllib.loads(txt) if txt.strip() else {}
                 mcps = tdoc.get("mcp_servers") or {}
@@ -1205,7 +1243,8 @@ def _ver_tuple(raw: str) -> tuple[int, ...]:
 
 
 def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | None = None,
-                  claude_dirs: list[Path] | None = None, head_rev: str | None = None) -> list[dict]:
+                  claude_dirs: list[Path] | None = None, head_rev: str | None = None,
+                  environ: dict[str, str] | None = None) -> list[dict]:
     """M1 第 0 層入口：驗證 warroom_hook.py 的定義與實際安裝狀態、snapshot.json 結構與 schema v2、掉 pin 主線。"""
     out = []
     wired = any(script == claude_allow.WARROOM and event == "SessionStart" for event, script, _ in claude_allow.HOOKS)
@@ -1214,6 +1253,18 @@ def check_warroom(state: Path, now: datetime | None = None, *, env: sync.Env | N
                        "claude_allow.HOOKS 沒有 warroom_hook.py"))
     else:
         inst_ok, inst_detail = _warroom_hook_installed(state, env=env, claude_dirs=claude_dirs)
+        if inst_ok:
+            import warroom_hook as _wh_mod
+
+            eff_env = os.environ if environ is None else environ
+            file_on = _wh_mod.is_enabled(state, env={})
+            eff_on = _wh_mod.is_enabled(state, env=eff_env)
+            if not file_on and not eff_on:
+                inst_detail = f"{inst_detail}（已於 kit.yaml 設為關閉，開場靜默）"
+            elif not file_on and eff_on:
+                inst_detail = f"{inst_detail}（kit.yaml 設為關閉，但目前受環境變數 OMNIKIT_WARROOM_HOOK 覆寫為啟用）"
+            elif file_on and not eff_on:
+                inst_detail = f"{inst_detail}（目前受環境變數設為關閉，開場靜默）"
         out.append(row("戰情台", "claude", "SessionStart 戰情台前 3 名（warroom_hook.py）",
                        OK if inst_ok else WARN, inst_detail))
     snap = state / "cockpit" / "snapshot.json"
@@ -1375,8 +1426,10 @@ def _codex_state_for_handler(
     return None
 
 
-def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True) -> tuple[bool, str]:
-    """真實讀取 Codex config.toml，核對 [features].hooks、t3_watch/session_nudge 掛載、enabled 與 trusted_hash。"""
+def _codex_toml_hooks_wired(
+    codex_dir: Path, *, check_trust: bool = True, all_scripts: bool = False, expect_delegation: bool = False,
+) -> tuple[bool, str]:
+    """真實讀取 Codex config.toml，核對 [features].hooks、記憶或全套掛載、enabled 與 trusted_hash。"""
     toml_p = codex_dir / "config.toml"
     if not toml_p.is_file():
         return False, f"{codex_dir.name}/config.toml 不存在"
@@ -1398,12 +1451,12 @@ def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True) -> tup
         for gi, g in enumerate(groups):
             if not isinstance(g, dict):
                 continue
-            entries = g.get("hooks") if isinstance(g.get("hooks"), list) else [g]
+            entries = g.get("hooks") if isinstance(g.get("hooks"), list) else []
             for hi, h in enumerate(entries):
                 if not isinstance(h, dict):
                     continue
                 eff_cmd = _codex_effective_command(h)
-                if eff_cmd.strip() and script_name in eff_cmd:
+                if re.search(r"(?<![\w.-])" + re.escape(script_name) + r"(?![\w.-])", eff_cmd):
                     matches.append((gi, hi, g, h))
         return matches
 
@@ -1411,10 +1464,29 @@ def _codex_toml_hooks_wired(codex_dir: Path, *, check_trust: bool = True) -> tup
         ("SessionStart", "session_start", "t3_watch.py"),
         ("Stop", "stop", "session_nudge.py"),
     )
+    if all_scripts:
+        required = tuple(
+            (event, re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower(), script)
+            for script, event in sync.codex_hooks.ALL_EVENTS.items()
+            if script in CODEX_SCRIPTS or expect_delegation or _find_handlers(event, script)
+        )
     missing: list[str] = []
     found_map: dict[str, tuple[str, list[tuple[int, int, dict, dict]]]] = {}
     for ev_name, ev_label, script_name in required:
         hits = _find_handlers(ev_name, script_name)
+        if hits:
+            if len(hits) != 1:
+                return False, f"{ev_name}:{script_name} 重複掛載"
+            gi, hi, group, handler = hits[0]
+            state = hooks_tbl.get("state")
+            entry = _codex_state_for_handler(state, toml_p, ev_label, gi, hi) if isinstance(state, dict) else None
+            if entry and entry.get("enabled") is False:
+                return False, f"{ev_name}:{script_name} 已停用"
+            if (handler.get("type") != "command"
+                    or handler.get("async", False) is not False
+                    or (ev_label in _CODEX_MATCHER_EVENTS
+                        and group.get("matcher") != sync.codex_hooks.MATCHERS.get(script_name))):
+                return False, f"{ev_name}:{script_name} 類型、同步執行或 matcher 不符"
         if not hits:
             missing.append(f"{ev_name}:{script_name}")
         else:
@@ -1581,7 +1653,7 @@ def check_mem_health(env: sync.Env, agents: list[str], claude_dirs: list[Path], 
         else:
             x_targets = codex_dirs or [env.home / ".codex"]
             for xdir in x_targets:
-                ok_x, why_x = _codex_toml_hooks_wired(xdir, check_trust=(env.runner is None))
+                ok_x, why_x = _codex_toml_hooks_wired(xdir)
                 if not ok_x:
                     missing_wire.append(f"Codex（{why_x}）")
     out.append(row("記憶核心", "", "三家 Hook 接線", OK if not missing_wire else WARN,
@@ -2066,9 +2138,13 @@ def _scan_gemini_skills_all(gem_dir: Path, *, seen_real: set[str] | None = None)
                 for entry in sdoc["entries"]:
                     if not isinstance(entry, dict):
                         continue
-                    p = _parse_agy_posix_path(entry.get("path", ""))
+                    raw_p = entry.get("path")
+                    if not isinstance(raw_p, str):
+                        continue
+                    p = _parse_agy_posix_path(raw_p)
                     if p is not None and p.is_dir():
-                        excl = {str(x) for x in (entry.get("exclude") or []) if isinstance(x, str)}
+                        raw_excl = entry.get("exclude")
+                        excl = {x for x in raw_excl if isinstance(x, str)} if isinstance(raw_excl, list) else set()
                         roots.append((p, excl))
         except (OSError, ValueError):
             pass
@@ -2607,6 +2683,19 @@ def selftest() -> int:
         # 補齊 fake runner 的 codex config.toml MCP 表格（因 fake list 一開始就回傳已存在）
         ctoml = home / ".codex" / "config.toml"
         ctoml.write_text(ctoml.read_text("utf-8") + '\n[mcp_servers.devtools]\ncommand = "cmd"\nargs = ["/c", "echo", "x"]\n', encoding="utf-8")
+
+        # 測試沙盒沒有 Codex 互動介面，依假設定中的實際事件與索引建立信任樣本。
+        sample = ctoml.read_text("utf-8")
+        for event, groups in tomllib.loads(sample)["hooks"].items():
+            if event == "state":
+                continue
+            label = re.sub(r"(?<!^)(?=[A-Z])", "_", event).lower()
+            for gi, group in enumerate(groups):
+                for hi, handler in enumerate(group["hooks"]):
+                    key = json.dumps(f"{ctoml}:{label}:{gi}:{hi}")
+                    digest = _codex_hook_hash(label, group, handler)
+                    sample += f'\n[hooks.state.{key}]\ntrusted_hash = "{digest}"\n'
+        ctoml.write_text(sample, encoding="utf-8")
 
         rows = collect(env, lists=False, environ={})
         check("無帳本同步完成後 doctor 全部項目通過（含三方言 hook 端到端自測、實際執行檔與 T3 健康檢查）",

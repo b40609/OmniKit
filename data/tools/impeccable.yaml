@@ -3,10 +3,10 @@ name: impeccable
 kind: skill
 slots:
 - frontend-design
-status: trial
-decided_at: '2026-11-27'
-trial_until: '2026-12-11'
-reason: 2026-11-27 試用到期雙盲評測勝出 unslop（綜合 8.00 vs 7.00、+1.00，手機 7.50，Fable 評審首選；Apache-2.0，第 0 層掃描誤判已核清），使用者拍板改試用兩週至 2026-12-11（見 data/evals/2026-11-27-trial-expiry.md）。
+status: on_demand
+decided_at: '2026-12-16'
+reason: 前端實戰確認設計規範與套版檢查器有用，結束試用，正式按需留用。保留 frontend-design 為槽位預設。
+trigger_when: 需要打磨既有工具介面、建立設計規範或檢查常見套版設計時使用。
 url: https://github.com/pbakaus/impeccable
 works_with:
 - claude

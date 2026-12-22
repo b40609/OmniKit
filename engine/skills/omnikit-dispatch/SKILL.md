@@ -1,78 +1,54 @@
 ---
 name: omnikit-dispatch
-description: 派子任務、子代理或開子對話時，照 OmniKit 分派政策選管道、模型與思考程度，settle 前記一行委派紀錄。要 delegate_task、從 Claude Code 或 Codex 開 T3 對話（t3 thread），或看「分派統計」「Sonnet 試行」「本週 Claude 用量」「Codex 用量」時使用；單檔小改或純討論不觸發。Picks the model and effort for a sub-task from the OmniKit dispatch policy and logs each delegation.
+description: 明確要求派子任務、子代理或開子對話（delegate_task、從 Claude Code／Codex 開 T3 對話或 t3 thread）、記委派紀錄，或查分派統計、Sonnet 試行、本週 Claude 用量時使用；只問要不要開線、單檔小改或純討論不觸發。
 ---
 
 # 子任務分派與委派紀錄
 
-常駐規則只有分派原則（`data/rules/dispatch.md`）；完整政策在 repo 的 `data/rules/dispatch-policy.md`，不常駐載入。指令路徑都相對於這個 skill 的資料夾；`uv` 不在 PATH 時用 `%LOCALAPPDATA%\Programs\uv\uv.exe`。
+指令相對於本 skill 目錄（`uv` 不在 PATH 用 `%LOCALAPPDATA%\Programs\uv\uv.exe`）；完整政策按需查 `data/rules/dispatch-policy.md`。
 
-## 什麼時候派、誰來派
+## 1. 先切分：討論 vs 執行
 
-範圍清楚的小修改留主線。派工原則（什麼時候派、誰來派、沒有個人設定時怎麼辦、重大架構兩階段盲審、唯讀任務與 `fs_guard`、子線自 settle）在 `references/principles.md`；第一次派工、任務標唯讀或要盲審時先讀。
+- **只問「值不值得開線／要不要派」**：只分析利弊與建議，**零開線、零寫檔、不跑 `brief --track`**，答完即停。
+- **單檔小改**：留主線處理，不另開線。
+- **明確要求派工／開線**：先照第 2 節跑 `brief --track` 過 3 輪斷路器與追蹤紀錄；若使用者已指定型態、帳號、模型、思考程度或速度，就**照指定開一次並回讀核對**；已有相符對話先查進度、**不重複開線**；遇額度、權限或冷卻限制立即停下回報，**禁止自行換人或降級**。
+- 派工原則（唯讀 `fs_guard`、盲審、無個人設定、子線 settle）見 `references/principles.md`；帳號池與外部主控評估見 `references/accounts.md`（首次派工、唯讀或盲審先讀）。
 
-若由 T3 外的 Omi（Muse）主控，先自行查證、整合既有資料與追蹤。需要專業執行、異家審查或隔離驗收才派工。工作包另記主控用量，依 `references/accounts.md` 評估。禁止把主控當 T3 實例或獨立審查者。
-
-## 派之前：跑 brief
+## 2. 派之前：跑 `brief` 與斷路器
 
 ```
-uv run scripts/run.py brief --task <任務類型> [--author-class <作者類別或家族>] [--work <工作包>] [--project <專案>] [--desc "<任務說明>"] [--track]
+uv run scripts/run.py brief --task <任務類型> --track [--author-class <類別或家族>] [--work <工作包>] [--project <專案>] [--pr <編號>] [--branch <分支>] [--desc "<說明>"]
 ```
 
-每次要派都先跑它，不要每次讀整張 `show`。它套上你的實例與即時額度，只印這個任務的主路由、最多 1 個備援與一行 `log` 樣板。
+- **每次實際派工（含指定路由）都先跑 `brief --task <任務類型> --track`**（勿先讀整張 `show`）；未指定路由照主路由派，條件不符才用備援，不自派 `brief` 未列模型；已指定條件若無法滿足即停下回報。僅純討論（第 1 節）才不跑 `brief`。
+- **異家審查與 3 輪硬斷路器**：帶 `--author-class`（類別或家族名）與 `--work <工作包>`，同一工作包硬上限 3 輪（第 4 輪硬停交使用者拍板）；無異家不自審，手動帳號先問，印「同家降級」須寫明非跨家。
+- 審查附被審分支與已有的 PR，換名或推版沿用原工作包。
+- **顯式檔位與檢核**：原樣附 `--desc` 檢核表與外部證偽判準，顯式寫級別與思考程度（`effort`／`thought_level`／`reasoningEffort`＋當次 `serviceTier`）；`max`／`ultra`／`persistent` 僅使用者指定時用。
+- **隔離與門檻**：盲審與評測必隔離記憶（`references/channels.md`）；新開 L1+ 調研／新閘門／新規則必寫可量結果與量法，寫不出不派；個人層啟用試行時照樣板帶旗標，勿自改設定。
 
-- `--task`：docs、readonly、ui-small、code-small（中）；synthesis、major-change、accounting、risk、orders、design-decision（高）；hard-bug、acceptance-loop（更高）；verify；architecture。
-- `--author-class <被審物的作者類別>`：也收家族名 `claude`、`gemini`、`gpt`，加印異家審查選項與阻斷級審查模板（只列阻擋合併的真實缺陷，必附 `file:line`、原因與重現證明）。**跨家審查必帶 `--work <ID>`，同一 `work_id` 硬上限 3 輪**（第 4 輪硬攔截停機交使用者拍板；細節見 `references/log.md`）。無可用異家審查者就不自動跨家審，也不自己審自己；手動帳號先問使用者；單一家族印「同家降級」時回報寫明非跨家。
-- `--desc "<一句任務說明>"`：它加印的檢核表與外部證偽判準段，一律原樣寫進任務說明。
-- 照主路由派；印了「條件」先確認成立，不成立或派不出去才用備援。brief 沒列的模型不要自己派（Fable 5.2 要個人層宣告才出現）。
-- 任務說明必寫級別與思考程度（Claude `effort`、Gemini `thought_level`、GPT `reasoningEffort` 並顯式帶本次 brief 的 `serviceTier`，換實例、排隊或重試先重算），不靠預設值；`max`／`ultra`／`persistent` 僅使用者指定時用。
-- 降檔閘與深化試行（個人層啟用才有）：照 brief 印的臂派，同工作包帶同一個 `--work`（跨 repo 加 `--project`），log 照樣板帶 `--effort-trial`、`--trial`、`--review-findings`。不要自己改設定。
-- 新開 L1+ 調研、新閘門或新規則：說明另寫「這會改變哪個可量的結果、怎麼量」（調研另寫級別與組數預算）；寫不出來就不派，請使用者決定是否記進 NOW.md「定了不做」。
-- 看整張表、跳過原因與額度才跑 `uv run scripts/run.py show`（讀法見 `references/accounts.md`）；盲審與評測必隔離記憶注入（見 `references/channels.md`「記憶隔離」）。
+## 3. 管道與 Antigravity 收尾
 
-## 管道與 Antigravity 收尾
+- 管道依 `brief` 順序挑首個可用：`native` → `delegate_task`（T3 內）→ `t3_thread_launch`（T3 外接 MCP）→ `t3_cli`（無 MCP）；`agy_cli` 僅偏好無頭或 T3 未開時用並寫明「T3 看不到」。不在 T3 也能開 T3 對話，不說沒辦法派。
+- 派 Antigravity 一律用預設通用 Agent（**禁傳自訂 `--agent`**），原樣附四條收尾規定，驗收先查交付檔與 `.done` 標記，不空等 15 分鐘（細節見 `references/channels.md`）。
 
-- 管道照 brief 順序挑第一個成立的：`native`；`delegate_task`（T3 內）、`t3_thread_launch`（T3 外接 MCP）、`t3_cli`（無 MCP）。`agy_cli` 僅使用者偏好 headless 或 T3 未開時用，回報須寫明「這次走無頭模式，T3 看不到」。
-- 不在 T3 裡也能開 T3 對話、指定實例與模型，**不要回答「這裡沒有 T3 工具，沒辦法派」**。
-- 派 Antigravity 一律用預設通用 Agent（**禁傳自訂 `--agent`**），原樣寫入 brief 印的四條收尾規定，驗收看 `.done` 標記，不空等 15 分鐘。
-- 第一次接 T3 MCP、`t3 thread` CLI 的寫法、agy 無頭模式、回合卡住怎麼收：讀 `references/channels.md`。
-
-## 收完結果、settle 之前：記一行
+## 4. 收尾記帳、用量與帳號池
 
 ```
 uv run scripts/run.py log --from-brief <brief_id> --verdict <pass|fail|partial|skipped>
 uv run scripts/run.py log --task <類型> --class <類別> --thinking <程度> --verdict <結論> [--channel <管道> --instance <實例>]
 ```
 
-- 一次委派一行。重跑與升級記在同一行：`--retries N`、`--escalations N --final-class <最後過關的類別>`；`--class` 寫一開始派的類別。
-- 審查者（`verify`）抓到被審物的真問題：記 `--verdict pass --subject-pass no`，不要記 fail。
-- 模型自己出錯：`--model-ok no --defect <缺陷類別>`。撞額度、逾時這類環境問題：`--error <種類>` 或 `--error-text <原文>`，不算模型缺陷。調研到組數預算交卷：`--verdict pass --scope-capped`（缺口寫在答案卡）；其他任務跑滿呼叫端給的上限、交付不完整：`--verdict partial --scope-capped`。交付還沒驗：`--unverified`。
-- 評測或探測加 `--origin eval|probe`。`--note` 只寫一句話，不寫專案細節、金鑰或 token；不確定先加 `--dry-run` 預覽。
-- 全部旗標與欄位語意在 `references/log.md`。紀錄寫在本機 `~/.omnikit/dispatch/log.jsonl`，不進 repo、不上傳。
+- 寫入 `~/.omnikit/dispatch/log.jsonl`（不進 repo）。審查抓真問題記 `--verdict pass --subject-pass no`；環境／額度錯記 `--error`；調研滿組數記 `--verdict pass --scope-capped`；`--note` 禁專案細節或金鑰（全部旗標與統計見 `references/log.md`）。
+- 按需查詢跑 `uv run scripts/run.py show`、`stats`、`backfill-audit`、`usage [--all]`、`roster --catalog <檔> --check`（見 `references/accounts.md`、`references/log.md`）；不把廣告變授權、不派未授權或冷卻帳號、不代填 `tos_ack`。
 
 ## 錯誤恢復
 
 | 狀況 | 怎麼辦 |
 |---|---|
-| brief 印「這一級沒有能派的選項」 | 跑 `show` 看跳過原因；不要自己派給清單外的模型，停下回報使用者 |
-| 派出去撞額度、`model_forbidden` 或要本人驗證 | 用 `log --error <種類>`（或 `--error-text`）記下，再跑一次 brief 取下一個選項；沒有下一個就停下回報 |
-| `t3 (ECONNREFUSED)`，或工具清單沒有 `mcp__t3__*` | T3 在重啟或沒開，不是沒裝：改走 `t3_cli`，請使用者在對話打 `/mcp` 選 t3 按 Reconnect |
-| Git Bash 找不到 `t3` | PowerShell 打 `t3`，Git Bash 打 `t3.cmd`；還是沒有就跑 `omnikit-capabilities` 清點 |
-| Antigravity 對話以「sent nothing for 15 minutes」失敗 | 先看交付檔與 `.done` 標記：都在就照常驗收並結案，不在才用 send 請它接著做；不要直接重派 |
-| `log --from-brief` 說找不到 pending 檔 | brief 沒加 `--track` 或這筆已經記過：改用完整的 `--task --class --thinking` 寫法 |
-| 驗收不過 | 照 `show` 印的順序升級，同一行記 `--escalations` 與 `--final-class` |
-
-## 統計、用量與帳號池
-
-模型上線、下線或帳號增減，讀 `references/accounts.md` 的「模型與帳號異動」。由代理執行 `uv run scripts/run.py roster --catalog <檔> --check`，不把廣告清單直接變成自動派工權限。
-
-```
-uv run scripts/run.py stats [--mode both|raw|clean] [--json]
-uv run scripts/run.py backfill-audit [--limit 30] [--json]
-uv run scripts/run.py usage [--all]
-```
-
-- `stats`：去噪模型良率（Wilson 95% 信賴區間）、基礎設施損耗率、審查抓蟲率與試行判定（含 `gpt-shadow` 與降檔閘）。統計建議先過 `references/accounts.md` 的支配性檢查。舊試行的「等你拍板」不是提問指令。
-- `backfill-audit`：唯讀對帳舊紀錄，絕不改寫 `log.jsonl`。
-- `usage` 顯示本週 Claude 用量。`--all` 加列其他 Claude、Codex 與 Antigravity 帳號。用量未知時不要假設已達 80%。
-- 帳號哪些能自動派、模型過濾、額度來源、接手順序、新模型探測與評測：`references/accounts.md`。沒列在「可自動派」或冷卻中的帳號不要派，也不要自己填 `tos_ack`。
+| brief 無可用選項 | 跑 `show` 看跳過原因；不自派清單外模型，停下回報 |
+| 撞額度、`model_forbidden` 或要驗證 | `log --error` 記下後重跑 1 次 brief 取下一個；無備援即停下回報 |
+| `t3 (ECONNREFUSED)` 或無 `mcp__t3__*` | 改走 `t3_cli`，請使用者打 `/mcp` 選 t3 按 Reconnect |
+| Git Bash 找不到 `t3` | PowerShell 打 `t3`、Git Bash 打 `t3.cmd`；仍無跑 `omnikit-capabilities` |
+| Antigravity 報「sent nothing for 15 minutes」 | 先查交付檔與 `.done`；都在即驗收結案，不在才 send 續跑，不重複開線 |
+| `log --from-brief` 找不到 pending | 未加 `--track` 或已記過：改用完整 `--task --class --thinking` |
+| 驗收不過 | 照 `show` 順序升級，同一行記 `--escalations` 與 `--final-class` |

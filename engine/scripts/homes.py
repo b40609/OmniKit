@@ -299,8 +299,23 @@ def t3_codex_shadow_conflicts(shared, shadow):
     return sorted(conflicts)
 
 
+def t3_declared_antigravity_profiles(home, environ=None, reader=None):
+    """僅回傳於 T3 settings.json（含內建預設 antigravity）明確宣告之 Antigravity 實例，排除未宣告目錄與備份資料夾。"""
+    t3_root = t3_base_dir(home, environ)
+    if not t3_root.is_dir() or not t3_initialized(home, environ):
+        return [], None
+    out = []
+    for iid, inst in t3_instances(home, environ, reader).items():
+        if isinstance(inst, dict) and inst.get("driver") == "antigravity":
+            d = t3_antigravity_dir(home, iid, environ)
+            out.append(Found("antigravity", d, f"T3 Code 的 {iid} 實例", False, str(iid)))
+    if not out:
+        return [], f"偵測到 {t3_root}，但列舉不到任何已宣告的 Antigravity 實例（T3 設定損毀或未啟用）"
+    return out, None
+
+
 def t3_antigravity_profiles(home, environ=None, reader=None):
-    """列舉 T3 的 Antigravity 實例目錄：結合 providers/antigravity/* 實體目錄與 settings.json 宣告。
+    """列舉 T3 的 Antigravity 實例目錄：結合 providers/antigravity/<sha256> 實體目錄與 settings.json 宣告。
     回傳 (實例 Found 串列, 錯誤訊息或 None)。若 ~/.t3 已初始化但列舉出 0 個實例則回傳錯誤不沉默。"""
     t3_root = t3_base_dir(home, environ)
     if not t3_root.is_dir() or not t3_initialized(home, environ):
@@ -318,11 +333,12 @@ def t3_antigravity_profiles(home, environ=None, reader=None):
             if not child.is_dir():
                 continue
             k = child.name.lower()
-            seen.add(k)
             if k in by_hash:
+                seen.add(k)
                 iid, _, src = by_hash[k]
                 out.append(Found("antigravity", child, src, False, iid))
-            else:
+            elif re.fullmatch(r"[0-9a-f]{64}", k):
+                seen.add(k)
                 out.append(Found("antigravity", child, f"T3 Code 實例目錄 {child.name[:12]}", False, child.name))
     for k, (iid, d, src) in by_hash.items():
         if k not in seen:
@@ -418,7 +434,8 @@ def isolated_environ(home, base=None):
     """給隔離家目錄跑同步或外部 CLI 的環境：家目錄與 AppData 換成 home 底下，拿掉指向真設定／狀態資料夾的變數。"""
     env = dict(os.environ if base is None else base)
     _pin_uv_dirs(env)
-    for var in CONFIG_ENV_VARS:
+    # 切換家目錄不能沿用父工作階段，否則 Claude 與 Codex 的 SessionStart 可能重複注入。
+    for var in (*CONFIG_ENV_VARS, "CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"):
         env.pop(var, None)
     home_path = Path(home)
     env["USERPROFILE"] = str(home_path)
@@ -577,6 +594,9 @@ def selftest():
             "HOME": str(h / "real_h"),
             "CLAUDE_CONFIG_DIR": str(h / "real_c"),
             "CODEX_HOME": str(h / "real_x"),
+            "CODEX_THREAD_ID": "example",
+            "CLAUDECODE": "1",
+            "CLAUDE_CODE_ENTRYPOINT": "cli",
             "T3CODE_HOME": str(h / "real_t3"),
             "OMNIKIT_STATE_DIR": str(h / "parent_state"),
             "OMNIKIT_STATE": str(h / "parent_state_legacy"),
@@ -586,6 +606,8 @@ def selftest():
             "PATH": "/usr/bin",
             "UV_CUSTOM_FLAG": "keep_me",
         })
+        check("隔離家目錄不繼承父工作階段",
+              not {"CODEX_THREAD_ID", "CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"}.intersection(iso))
         statedir.migrate(sb_sub / ".omnikit", environ=iso)
         check("B9-3 防護：isolated_environ 清除狀態／設定覆寫並隔離 AppData（保留 PATH 與 UV_*），statedir.migrate 不搬走宿主 omnikit",
               not (set(CONFIG_ENV_VARS) & set(iso))

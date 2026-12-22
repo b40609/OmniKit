@@ -20,6 +20,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from engine.cockpit import collector, previews, server
+from engine.scripts import homes
 
 TOKEN = "preview-test-token"
 
@@ -579,3 +580,192 @@ def test_frontend_static_preview_contracts_and_mobile_guardrails() -> None:
     assert "100vh" not in style_css
     assert "100dvh" in style_css
     assert "font-size: 16px" in style_css
+
+
+def test_resolve_version_guard_blocks_missing_stale_reopen_and_allows_matching(short_tmp: Path) -> None:
+    """EXP B1 回歸：結案強制核對使用者確認版本，缺版本、改選、重開或新版 manifest 皆拒並維持待處理。"""
+    _, _, proj, pack = _setup_project(short_tmp)
+    dec_file = pack / previews.DECISION_FILE
+
+    def _read_dec() -> dict:
+        return json.loads(dec_file.read_text(encoding="utf-8"))
+
+    # 1. 未改選情境：先選 v1，確認 copy_prompt 內含決策時間戳與修訂號
+    pick_a = previews.save_preview_decision(proj, "DemoApp", "DemoApp", "ui-pack", {"action": "use", "picked_ids": ["v1"]})
+    dec_a = pick_a["decision"]
+    assert dec_a["decided_at"] in pick_a["copy_prompt"]
+    assert f"rev {dec_a['rev']}" in pick_a["copy_prompt"]
+
+    # 缺版本（None / 空字串 / 純空白 / 非字串）與無效 rev 一律拒並保持 decided
+    for bad_ts in (None, "", "   ", 123):
+        with pytest.raises(ValueError):
+            previews.resolve_preview_decision(proj, "DemoApp", "ui-pack", expected_decided_at=bad_ts)  # type: ignore[arg-type]
+        cur = _read_dec()
+        assert cur["status"] == "decided" and cur["picked_ids"] == ["v1"] and cur["resolved_at"] is None
+
+    for bad_rev in (0, -1, True, dec_a["rev"] + 1):
+        with pytest.raises(ValueError):
+            previews.resolve_preview_decision(
+                proj,
+                "DemoApp",
+                "ui-pack",
+                expected_decided_at=dec_a["decided_at"],
+                expected_rev=bad_rev,  # type: ignore[arg-type]
+            )
+        cur = _read_dec()
+        assert cur["status"] == "decided" and cur["resolved_at"] is None
+
+    # 未改選且版本吻合 → 可結案；重複結案須被拒
+    resolved_a = previews.resolve_preview_decision(
+        proj,
+        "DemoApp",
+        "ui-pack",
+        expected_decided_at=dec_a["decided_at"],
+        expected_rev=dec_a["rev"],
+    )
+    assert resolved_a["decision"]["status"] == "resolved"
+    assert resolved_a["decision"]["picked_ids"] == ["v1"]
+    assert resolved_a["decision"]["resolved_at"]
+    with pytest.raises(ValueError):
+        previews.resolve_preview_decision(
+            proj,
+            "DemoApp",
+            "ui-pack",
+            expected_decided_at=dec_a["decided_at"],
+            expected_rev=dec_a["rev"],
+        )
+
+    # 2. A 改選 B（背靠背不 sleep 亦須保證時間戳嚴格遞增）
+    pick_a2 = previews.save_preview_decision(proj, "DemoApp", "DemoApp", "ui-pack", {"action": "use", "picked_ids": ["v1"]})["decision"]
+    pick_b = previews.save_preview_decision(proj, "DemoApp", "DemoApp", "ui-pack", {"action": "use", "picked_ids": ["v2"]})["decision"]
+    assert pick_b["rev"] == pick_a2["rev"] + 1
+    assert pick_b["decided_at"] > pick_a2["decided_at"]
+
+    # 缺版本、帶 A 舊時間戳、或 B 時間戳搭 A 舊 rev 一律拒，且 B 維持 decided 未被誤結案
+    with pytest.raises(ValueError):
+        previews.resolve_preview_decision(proj, "DemoApp", "ui-pack")
+    with pytest.raises(ValueError):
+        previews.resolve_preview_decision(proj, "DemoApp", "ui-pack", expected_decided_at=pick_a2["decided_at"])
+    with pytest.raises(ValueError):
+        previews.resolve_preview_decision(
+            proj,
+            "DemoApp",
+            "ui-pack",
+            expected_decided_at=pick_b["decided_at"],
+            expected_rev=pick_a2["rev"],
+        )
+    still_b = _read_dec()
+    assert still_b["status"] == "decided"
+    assert still_b["picked_ids"] == ["v2"]
+    assert still_b["resolved_at"] is None
+
+    # 改帶 B 吻合版本才結案
+    resolved_b = previews.resolve_preview_decision(
+        proj,
+        "DemoApp",
+        "ui-pack",
+        expected_decided_at=pick_b["decided_at"],
+        expected_rev=pick_b["rev"],
+    )
+    assert resolved_b["decision"]["status"] == "resolved"
+    assert resolved_b["decision"]["picked_ids"] == ["v2"]
+
+    # 3. 重開（reopen）後不論缺版本、舊時間戳或 reopen 當下時間戳皆拒，維持 pending
+    pick_pre_reopen = previews.save_preview_decision(proj, "DemoApp", "DemoApp", "ui-pack", {"action": "use", "picked_ids": ["v1"]})["decision"]
+    reopened = previews.save_preview_decision(proj, "DemoApp", "DemoApp", "ui-pack", {"action": "reopen"})["decision"]
+    for ts_arg in (None, pick_pre_reopen["decided_at"], reopened["decided_at"]):
+        with pytest.raises(ValueError):
+            previews.resolve_preview_decision(proj, "DemoApp", "ui-pack", expected_decided_at=ts_arg)
+    pk_reopened = previews.find_pack(proj, "DemoApp", "ui-pack")
+    assert pk_reopened is not None and pk_reopened["status"] == "pending"
+    cur_reopened = _read_dec()
+    assert cur_reopened["status"] == "pending" and cur_reopened["resolved_at"] is None
+
+    # 4. 新版 manifest 覆蓋使 pack 回到 pending 時，即使帶舊決定時間戳也不可結案
+    pick_old_mf = previews.save_preview_decision(proj, "DemoApp", "DemoApp", "ui-pack", {"action": "use", "picked_ids": ["v1"]})["decision"]
+    time.sleep(0.02)
+    previews.init_preview_manifest(pack, title="新一輪樣品", baseline="v0", default_viewport="phone")
+    with pytest.raises(ValueError):
+        previews.resolve_preview_decision(proj, "DemoApp", "ui-pack", expected_decided_at=pick_old_mf["decided_at"])
+    cur_old_mf = _read_dec()
+    assert cur_old_mf["status"] == "decided" and cur_old_mf["resolved_at"] is None
+
+    # 5. archived 狀態同樣須帶吻合版本才可 resolve
+    arch = previews.save_preview_decision(proj, "DemoApp", "DemoApp", "ui-pack", {"action": "archive"})["decision"]
+    with pytest.raises(ValueError):
+        previews.resolve_preview_decision(proj, "DemoApp", "ui-pack")
+    res_arch = previews.resolve_preview_decision(proj, "DemoApp", "ui-pack", expected_decided_at=arch["decided_at"])
+    assert res_arch["decision"]["status"] == "resolved"
+
+
+def test_preview_resolve_cli_requires_matching_version_and_skill_docs_it(short_tmp: Path) -> None:
+    """CLI 端到端隔離驗證：漏帶／空白／過期時間戳皆回非零並維持待處理，吻合才結案；技能文件同步要求此參數。"""
+    state, home, proj, pack = _setup_project(short_tmp)
+    env = homes.isolated_environ(home)
+    dec_file = pack / previews.DECISION_FILE
+    cli = [sys.executable, str(ROOT / "scripts" / "cockpit.py"), "--state-dir", str(state), "preview"]
+
+    def _run(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([*cli, *args], capture_output=True, text=True, encoding="utf-8", env=env, check=False)
+
+    pick_a = previews.save_preview_decision(proj, "DemoApp", "DemoApp", "ui-pack", {"action": "use", "picked_ids": ["v1"]})["decision"]
+    pick_b = previews.save_preview_decision(proj, "DemoApp", "DemoApp", "ui-pack", {"action": "use", "picked_ids": ["v2"]})["decision"]
+
+    # 文字模式 preview decision 須印出最新 decided_at 供人類複製或 Agent 鎖定版本
+    p_dec = _run("decision", "DemoApp", "ui-pack")
+    assert p_dec.returncode == 0
+    assert pick_b["decided_at"] in p_dec.stdout
+
+    # 漏帶 --expected-decided-at → argparse 拒（rc != 0），B 保持 decided
+    p_missing = _run("resolve", "DemoApp", "ui-pack")
+    assert p_missing.returncode != 0
+    cur = json.loads(dec_file.read_text(encoding="utf-8"))
+    assert cur["status"] == "decided" and cur["picked_ids"] == ["v2"] and cur["resolved_at"] is None
+
+    # 空白時間戳 → 拒，B 保持 decided
+    p_blank = _run("resolve", "DemoApp", "ui-pack", "--expected-decided-at", "   ")
+    assert p_blank.returncode != 0
+    cur = json.loads(dec_file.read_text(encoding="utf-8"))
+    assert cur["status"] == "decided" and cur["picked_ids"] == ["v2"] and cur["resolved_at"] is None
+
+    # 帶 A 舊時間戳 → 拒，B 保持 decided
+    p_stale = _run("resolve", "DemoApp", "ui-pack", "--expected-decided-at", pick_a["decided_at"])
+    assert p_stale.returncode != 0
+    cur = json.loads(dec_file.read_text(encoding="utf-8"))
+    assert cur["status"] == "decided" and cur["picked_ids"] == ["v2"] and cur["resolved_at"] is None
+
+    # 帶 B 時間戳但錯 --expected-rev → 拒，B 保持 decided
+    p_bad_rev = _run(
+        "resolve",
+        "DemoApp",
+        "ui-pack",
+        "--expected-decided-at",
+        pick_b["decided_at"],
+        "--expected-rev",
+        str(pick_a["rev"]),
+    )
+    assert p_bad_rev.returncode != 0
+    cur = json.loads(dec_file.read_text(encoding="utf-8"))
+    assert cur["status"] == "decided" and cur["picked_ids"] == ["v2"] and cur["resolved_at"] is None
+
+    # 帶 B 吻合版本 → 成功結案
+    p_ok = _run(
+        "resolve",
+        "DemoApp",
+        "ui-pack",
+        "--expected-decided-at",
+        pick_b["decided_at"],
+        "--expected-rev",
+        str(pick_b["rev"]),
+        "--json",
+    )
+    assert p_ok.returncode == 0, p_ok.stderr
+    out_doc = json.loads(p_ok.stdout)
+    assert out_doc["ok"] is True
+    assert out_doc["decision"]["status"] == "resolved"
+    assert out_doc["decision"]["picked_ids"] == ["v2"]
+
+    # 技能文件必須在 preview resolve 範例明示 --expected-decided-at
+    skill_md = (ROOT / "engine" / "skills" / "omnikit-mobile-web" / "SKILL.md").read_text(encoding="utf-8")
+    resolve_lines = [ln for ln in skill_md.splitlines() if "preview resolve" in ln]
+    assert resolve_lines and all("--expected-decided-at" in ln for ln in resolve_lines)

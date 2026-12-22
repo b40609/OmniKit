@@ -35,6 +35,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from datetime import UTC, date, datetime
@@ -143,6 +144,122 @@ def t3_instances(home=None):
                     "enabled": enabled, "auth_mode": auth,
                     "home_path": cfg.get("homePath") if isinstance(cfg.get("homePath"), str) else None}
     return out
+
+
+def _iter_entries(path):
+    """列舉目錄項目；目錄不存在回 ([], False)，權限不足或非目錄照拋 OSError 供上層 fail-closed。"""
+    try:
+        with os.scandir(path) as it:
+            return [(Path(e.path), e.name, e.is_dir(follow_symlinks=True)) for e in it], True
+    except FileNotFoundError:
+        return [], False
+
+
+def _deskcat_prefix(iid):
+    """對齊 DeskCat profileSlugForAccount 前綴規則：非 [A-Za-z0-9._-] 換 _、小寫、去頭尾點後截 48 字元。"""
+    mapped = re.sub(r"[^A-Za-z0-9._-]", "_", iid.strip()).lower()
+    return mapped.strip(".")[:48] or "acct"
+
+
+def unregistered_profiles():
+    """比對獨立設定目錄與 T3 名冊。只看目錄名稱，絕不由舊快取推論登入、額度或授權。"""
+    import account_pool
+    import homes
+
+    home = t3_home()
+    found = {}
+    try:
+        try:
+            (home / "settings.json").stat()
+        except FileNotFoundError:
+            registered = {}
+            has_settings = False
+        else:
+            has_settings = True
+            registered = t3_instances(home)
+            if registered is None:
+                return None
+
+        prov_root = home / "providers" / "antigravity"
+        prov_entries, has_prov = _iter_entries(prov_root)
+        try:
+            has_env_id = stat.S_ISREG((home / "environment-id").stat().st_mode)
+        except FileNotFoundError:
+            has_env_id = False
+
+        # 對齊 homes.t3_instances：T3 已初始化時內建預設實例 antigravity，不應誤報為未登記目錄。
+        known_registered = set(registered)
+        if has_settings or has_prov or has_env_id:
+            known_registered.add(homes.T3_DEFAULT_ANTIGRAVITY)
+
+        # 快取檔名只協助還原實例名稱（不讀內容、不單獨產出未登記項目），不限 antigravity_ 前綴。
+        names = set(known_registered)
+        cache_entries, _ = _iter_entries(home.parent / "caches")
+        for path, name, is_dir in cache_entries:
+            if not is_dir and name.endswith(".json"):
+                stem = path.stem
+                if stem and re.fullmatch(r"[A-Za-z0-9_.-]+", stem):
+                    names.add(stem)
+
+        if not os.environ.get("T3CODE_HOME"):
+            desk_root = account_pool.deskcat_config_dir() / "agy-profiles"
+            desk_entries, _ = _iter_entries(desk_root)
+            # DeskCat 會把前綴轉成小寫，但雜湊使用原始大小寫；已登記與未登記候選分開比對，避免快取掩蓋未登記目錄。
+            reg_by_suffix = {}
+            for iid in known_registered:
+                reg_by_suffix.setdefault(hashlib.sha256(("ag:" + iid).encode()).hexdigest()[:10], []).append(iid)
+            cand_by_suffix = {}
+            for iid in names - known_registered:
+                cand_by_suffix.setdefault(hashlib.sha256(("ag:" + iid).encode()).hexdigest()[:10], []).append(iid)
+            for _, name, is_dir in desk_entries:
+                if not is_dir:
+                    continue
+                prefix, sep, suffix = name.rpartition("-")
+                if not sep or not prefix or not re.fullmatch(r"[0-9a-f]{10}", suffix):
+                    continue
+                p_low = prefix.lower()
+                if any(p_low == _deskcat_prefix(iid) for iid in reg_by_suffix.get(suffix, ())):
+                    continue
+                matched = next(
+                    (iid for iid in sorted(cand_by_suffix.get(suffix, ())) if p_low == _deskcat_prefix(iid)),
+                    None,
+                )
+                if matched is not None:
+                    names.add(matched)
+                    sources = found.setdefault(matched, [])
+                    if "DeskCat" not in sources:
+                        sources.append("DeskCat")
+                    continue
+                if (re.fullmatch(r"[A-Za-z0-9_.-]+", prefix)
+                        and hashlib.sha256(("ag:" + prefix).encode()).hexdigest()[:10] == suffix):
+                    if prefix not in known_registered:
+                        names.add(prefix)
+                        sources = found.setdefault(prefix, [])
+                        if "DeskCat" not in sources:
+                            sources.append("DeskCat")
+                    continue
+                # 僅存小寫、截短或前綴不吻合時，無法確定還原原始實例名，仍一律列為未識別目錄。
+                sources = found.setdefault(f"未識別目錄-{suffix}", [])
+                if "DeskCat" not in sources:
+                    sources.append("DeskCat")
+
+        # 對齊 homes.t3_antigravity_profiles：直接掃描 providers/antigravity/<sha256> 實體目錄，不綁死 usage-home。
+        by_hash = {hashlib.sha256(iid.encode()).hexdigest(): iid for iid in names}
+        reg_hashes = {hashlib.sha256(iid.encode()).hexdigest() for iid in known_registered}
+        for _, name, is_dir in prov_entries:
+            if not is_dir or not re.fullmatch(r"[0-9a-fA-F]{64}", name):
+                continue
+            key = name.lower()
+            if key in reg_hashes:
+                continue
+            iid = by_hash.get(key, f"未識別目錄-{key[:12]}")
+            if iid not in known_registered:
+                sources = found.setdefault(iid, [])
+                if "T3" not in sources:
+                    sources.insert(0, "T3")
+    except OSError:
+        return None
+    return dict(sorted(found.items()))
 
 
 def terms_path(data):
@@ -361,16 +478,13 @@ def probe_agy_cli_models(*, which_fn=None, runner=None, timeout: int = 15, envir
     return parsed, None
 
 
-def infer_t3_instance_classes(iid, driver, pol=None, *, home=None, environ=None, opt_in=()) -> list[str]:
-    """依 T3 實例本機模型快取（白名單投影，不讀 auth）推導可用模型類別；無快取或無交集時退回 driver 預設類別（Q20）。"""
+def cached_model_ids(iid, *, home=None, environ=None):
+    """只讀 T3 模型白名單。空集合表示未取得清單，不能據此擴大授權。"""
     import homes
 
-    defaults = list(DEFAULT_CLASSES_BY_DRIVER.get(driver, ()))
-    if driver not in DEFAULT_CLASSES_BY_DRIVER:
-        return []
     home_p = Path(home) if home is not None else Path.home()
-    env = os.environ if environ is None else environ
-    t3_base = homes.t3_base_dir(home_p, env)
+    # 維持 environ=None 透傳，保留 homes.t3_base_dir 對非真實家目錄的沙盒防穿透保護。
+    t3_base = homes.t3_base_dir(home_p, environ)
     vis_norm: set[str] = set()
     if re.fullmatch(r"[A-Za-z0-9_.-]{1,80}", str(iid or "")):
         cache_file = t3_base / "caches" / f"{iid}.json"
@@ -380,6 +494,15 @@ def infer_t3_instance_classes(iid, driver, pol=None, *, home=None, environ=None,
                 vis_norm = {norm(m.get("id")) for m in ((proj or {}).get("models") or []) if m.get("id")}
             except (OSError, UnicodeDecodeError, cachescan.CacheFormatError):
                 vis_norm = set()
+    return vis_norm
+
+
+def infer_t3_instance_classes(iid, driver, pol=None, *, home=None, environ=None, opt_in=()) -> list[str]:
+    """依 T3 實例本機模型快取（白名單投影，不讀 auth）推導可用模型類別；無快取或無交集時退回 driver 預設類別（Q20）。"""
+    defaults = list(DEFAULT_CLASSES_BY_DRIVER.get(driver, ()))
+    if driver not in DEFAULT_CLASSES_BY_DRIVER:
+        return []
+    vis_norm = cached_model_ids(iid, home=home, environ=environ)
     if not vis_norm or not isinstance(pol, dict):
         return defaults
     mc = pol.get("model_classes") or {}
@@ -1370,21 +1493,30 @@ def _driver_for_native_model(pol, model):
     return None
 
 
-def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
+def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None, *, home=None):
     """回傳 (名冊, 判斷函式, 模型過濾函式)。判斷函式 (實例, 模型) → (能不能自動派, 原因)。"""
     import account_pool
-    t3_map = t3_instances() if t3 is None else t3
-    t3_def_sel = t3_default_selection() if t3 is None else None
+    import homes
+
+    home_p = Path(home) if home is not None else None
+    t3_ud = homes.t3_userdata_dir(home_p) if home_p is not None else None
+    isolated_synthetic = t3 is not None and home_p is None
+    t3_map = t3_instances(t3_ud) if t3 is None else t3
+    t3_def_sel = t3_default_selection(t3_ud) if t3 is None else None
     t3_def_id = (t3_def_sel["explicit_id"] or t3_def_sel["provider"]) if t3_def_sel else None
     eff_pol = _effective_pol_or_default(pol, data=data, state=state)
     rows = registry(t3_map, mine, load_terms(data), pol=eff_pol)
     reg = by_id(rows)
-    rates = rates_index() if rates is None else rates
+    rates = ({} if isolated_synthetic else rates_index(t3_ud)) if rates is None else rates
     matrix = load_matrix(state)
     avail = {iid: list(rec.get("models") or {}) for iid, rec in matrix.items()}
     roles_all = role_models(pol)
-    pdoc = account_pool.load_dispatch_state(state) if pool_doc is None else pool_doc
-    shared_agy = account_pool.deskcat_agy_snapshot() if any(r["driver"] == "antigravity" for r in rows) else {}
+    if pool_doc is None:
+        pdoc = account_pool.load_state(state) if isolated_synthetic else account_pool.load_dispatch_state(state, home=home_p)
+    else:
+        pdoc = pool_doc
+    shared_agy = {} if isolated_synthetic else (account_pool.deskcat_agy_snapshot(home_p) if any(r["driver"] == "antigravity" for r in rows) else {})
+    catalogs = {}
 
     def judge(iid, model):
         if iid == "native":
@@ -1445,11 +1577,20 @@ def annotate(pol, mine, data, state, t3=None, rates=None, pool_doc=None):
         if blk:
             return False, bwhy
         if r["driver"] == "antigravity":
-            observed = account_pool.effective_agy_quota(pdoc["accounts"].get(iid), iid, shared=shared_agy)
+            if isolated_synthetic:
+                acc_rec = (pdoc.get("accounts") or {}).get(iid)
+                observed = acc_rec.get("quota") if isinstance(acc_rec, dict) and isinstance(acc_rec.get("quota"), dict) else None
+            else:
+                observed = account_pool.effective_agy_quota((pdoc.get("accounts") or {}).get(iid), iid, home=home_p, shared=shared_agy)
             bucket = account_pool.bucket_of("antigravity", model)
             status = account_pool._agy_bucket_status(observed, bucket, account_pool.utc_now(None))
             if status and status["exhausted"]:
                 return False, f"{bucket} 額度已用盡，{status['text']}"
+            if bucket == "gemini" and not isolated_synthetic:
+                if iid not in catalogs:
+                    catalogs[iid] = cached_model_ids(iid, home=home_p)
+                if catalogs[iid] and norm(model) not in catalogs[iid]:
+                    return False, "T3 模型清單未列出此模型"
         st, mwhy = model_status(model, avail.get(iid), mine, rates, role_models(pol, r["driver"]), driver=r["driver"])
         if st == "filtered":
             return False, mwhy

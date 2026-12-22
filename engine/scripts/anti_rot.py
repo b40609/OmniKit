@@ -31,6 +31,7 @@ import json
 import os
 import re
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ MAX_INJECT_BYTES = 1200
 MAX_SESSION_START_JSON_BYTES = 1600
 MAX_USER_PROMPTS = 80
 MAX_ENTITY_BINDINGS = 60
+MAX_SAFETY_DECISIONS = 12
 PROMPT_PREVIEW_CHARS = 200
 
 YELLOW_TURNS = 300
@@ -103,16 +105,63 @@ _REDACT_RES: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"ya29\.[A-Za-z0-9._-]{16,}"), "[REDACTED]"),
     (re.compile(r"(?<![A-Za-z0-9])AKIA[0-9A-Z]{16}(?![A-Za-z0-9])"), "[REDACTED]"),
     (re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{8,}"), "[REDACTED_JWT]"),
-    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{10,}"), "Bearer [REDACTED]"),
-    (
-        re.compile(
-            r"(?i)\b(api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|auth[_-]?token|bot[_-]?token|"
-            r"client[_-]?secret|private[_-]?key|secret[_-]?key|token|secret|password|passwd|cookie)\b"
-            r"(\s*[:=]\s*)(['\"]?)[^\s'\",;\n]{4,}\3"
-        ),
-        r"\1\2[REDACTED]",
-    ),
+    (re.compile(r"(?i)(?<![A-Za-z0-9_])Bearer\s+[A-Za-z0-9._~+/=-]{10,}"), "Bearer [REDACTED]"),
 )
+
+_SENSITIVE_KEY_SINGLE_TOKENS = frozenset(
+    {
+        "apikey",
+        "accesstoken",
+        "refreshtoken",
+        "authtoken",
+        "bottoken",
+        "clientsecret",
+        "privatekey",
+        "secretkey",
+        "accesskey",
+        "sessiontoken",
+        "idtoken",
+        "oauthtoken",
+        "apitoken",
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "credential",
+        "credentials",
+        "cookie",
+        "cookies",
+    }
+)
+_SENSITIVE_KEY_SUFFIX_TOKENS = (
+    "token",
+    "secret",
+    "password",
+    "passwd",
+    "passphrase",
+    "apikey",
+    "privatekey",
+    "secretkey",
+    "accesskey",
+    "credential",
+    "credentials",
+)
+_SENSITIVE_KEY_PAIR_TOKENS = frozenset(
+    {("api", "key"), ("private", "key"), ("secret", "key"), ("access", "key")}
+)
+_SENSITIVE_ZH_KEY_SUFFIXES = ("金鑰", "密鑰", "密碼", "憑證")
+_NON_SECRET_LITERAL_VALS = frozenset(
+    {"true", "false", "none", "null", "yes", "no", "ok", "無", "否", "是", "空"}
+)
+_KV_SEP_RE = re.compile(r"[:=：＝]")
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_UNMASKED_ASCII_SECRET_RESIDUAL_RE = re.compile(r"(?<![A-Za-z0-9_/\\.-])[A-Za-z0-9_+/=-]{12,}(?![A-Za-z0-9_/\\.-])")
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
+_NEXT_KV_START_RE = re.compile(r"(?:['\"`]?[A-Za-z0-9][A-Za-z0-9_.-]{0,63}['\"`]?|金鑰|密鑰|密碼|憑證)\s*[:=：＝]")
+_KV_TRAILING_STRIP_CHARS = frozenset("\",;{}[]()<>，。；（）")
+_KV_ASCII_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+_KV_QUOTED_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-")
 
 _GLOB_SECRET_PROBES = (".env", ".env.local", ".env.production", "id_rsa", "server.pem", "server.key", ".npmrc", ".netrc")
 
@@ -128,6 +177,12 @@ _ADD_META_RE = re.compile(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>\
 _SETTINGS_CHG_RE = re.compile(r"<USER_SETTINGS_CHANGE>[\s\S]*?</USER_SETTINGS_CHANGE>\s*", re.IGNORECASE)
 _T3_RELAY_LINE_RE = re.compile(r"^\s*\[T3 Code:.*?sent this message,\s*not the user\.\]\s*", re.IGNORECASE | re.MULTILINE)
 _T3_FEEDBACK_TAIL_RE = re.compile(r"`t3_feedback` reports are wanted and cheap\.[\s\S]*$", re.IGNORECASE)
+_DELEGATED_STATUS_WORDS = ("completed", "failed", "cancelled", "interrupted", "timed_out", "waiting", "running")
+_SAFETY_DECISION_RE = re.compile(
+    r"(?:嚴禁|禁止|不可|不得|不要|別再|請勿|定案|拍板|決議|確認保留|不自動|不刪|不合併|不解凍|不部署|先確認|必須先問|紅線|安全底線)"
+)
+_PURE_QUESTION_RE = re.compile(r"(?:要不要|是否|能不能|可否|好不好|嗎[?？]?)\s*[?？]?\s*$")
+_LEADING_QUESTION_RE = re.compile(r"^(?:是否|要不要|能不能|可否|請問|為什麼|為何|如何|怎麼|哪[個一裡])")
 _USER_REQ_OUTER_OPEN_RE = re.compile(r"\A\s*<(?:USER_REQUEST|user_request)>\s*")
 _USER_REQ_OUTER_CLOSE_RE = re.compile(r"\s*</(?:USER_REQUEST|user_request)>\s*\Z")
 _MEM_SENTINEL_RE = re.compile(r"⟦omnikit-mem[^\n]*⟧[\s\S]*?⟦/omnikit-mem⟧")
@@ -222,29 +277,219 @@ def detect_leaked_secrets(text: str) -> list[str]:
     return hits
 
 
+def _is_sensitive_key(key: str) -> bool:
+    """線性判斷鍵名是否為機密欄位（支援任意段數前綴／後綴、無分隔符複合鍵名如 accesstoken/CLIENTSECRET/privatekey、點號／斜線路徑鍵名、尾數字、camelCase 與中文機密詞，零回溯）。"""
+    k = str(key or "").strip()
+    if not k:
+        return False
+    if k.endswith(_SENSITIVE_ZH_KEY_SUFFIXES):
+        return True
+    snake = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", k).lower()
+    raw_parts = [p for p in re.split(r"[_./-]+", snake) if p]
+    parts = [p.rstrip("0123456789") or p for p in raw_parts]
+    if not parts:
+        return False
+    if any(p in _SENSITIVE_KEY_SINGLE_TOKENS or p.endswith(_SENSITIVE_KEY_SUFFIX_TOKENS) for p in parts):
+        return True
+    return any((parts[i], parts[i + 1]) in _SENSITIVE_KEY_PAIR_TOKENS for i in range(len(parts) - 1))
+
+
+def _extract_key_before_sep(text: str, sep_pos: int, floor_pos: int) -> tuple[str, int]:
+    """從分隔符 `sep_pos` 向左單趟回溯抽取鍵名（無鍵長上限、嚴格 O(N) 總掃描量），回傳 `(key, key_start)`。"""
+    end = sep_pos
+    while end > floor_pos and text[end - 1] in " \t":
+        end -= 1
+    if end <= floor_pos:
+        return "", end
+    last_ch = text[end - 1]
+    if last_ch in ("\"", "'", "`"):
+        i = end - 2
+        while i >= floor_pos and text[i] != last_ch and text[i] not in "\r\n":
+            i -= 1
+        if i >= floor_pos and text[i] == last_ch:
+            inner = text[i + 1 : end - 1]
+            if inner and (inner.endswith(_SENSITIVE_ZH_KEY_SUFFIXES) or all(c in _KV_QUOTED_KEY_CHARS for c in inner)):
+                return inner, i
+        return "", end
+    for zh in _SENSITIVE_ZH_KEY_SUFFIXES:
+        if end - len(zh) >= floor_pos and text[end - len(zh) : end] == zh:
+            return zh, end - len(zh)
+    if last_ch in _KV_ASCII_KEY_CHARS:
+        i = end - 1
+        while i > floor_pos and text[i - 1] in _KV_ASCII_KEY_CHARS:
+            i -= 1
+        raw_k = text[i:end].lstrip("-")
+        if raw_k and raw_k[0].isalnum():
+            return raw_k, end - len(raw_k)
+    return "", end
+
+
+def _scan_kv_value_span(text: str, val_start: int) -> tuple[int, str, bool]:
+    """從 `val_start` 單趟掃描鍵值賦值的完整值範圍，回傳 `(val_end, replacement, ambiguous)`。
+    - 引號包住的值：完整遮罩至同類未跳脫閉合引號；若同列未閉合則遮罩至行尾並標記 `ambiguous=True`。
+    - 無引號值：先以空白／換行為主邊界完整涵蓋 `>`、`<`、`）`、`)ab!`、`！` 等含符號密碼，
+      僅於「中文句讀後緊接中文字／下一組鍵值對」或「逗號／分號後緊接下一組鍵值對」切分，並剝除段尾孤立閉合標點。"""
+    n = len(text)
+    if val_start >= n or text[val_start] in "\r\n":
+        return val_start, "", False
+    if text.startswith("[REDACTED", val_start):
+        end_r = text.find("]", val_start)
+        return (end_r + 1 if end_r >= 0 else n), "", False
+    ch = text[val_start]
+    if ch in ("\"", "'", "`"):
+        i = val_start + 1
+        while i < n and text[i] not in "\r\n":
+            if text[i] == "\\" and i + 1 < n and text[i + 1] not in "\r\n":
+                i += 2
+                continue
+            if text[i] == ch:
+                inner = text[val_start + 1 : i]
+                if not inner.strip() or inner.strip().startswith("[REDACTED"):
+                    return i + 1, "", False
+                return i + 1, f"{ch}[REDACTED]{ch}", False
+            i += 1
+        # 引號同列未閉合（截斷或跨行）：寧可整段遮到行尾並標記邊界不確定
+        return i, "[REDACTED]", True
+
+    # 先找出整個非空白連續段，絕不在 `>`、`<`、`）`、`)ab!` 處提前截斷密碼尾段（P1-2）
+    ws_end = val_start
+    while ws_end < n and text[ws_end] not in " \t\r\n":
+        ws_end += 1
+
+    cut = ws_end
+    i = val_start
+    while i < ws_end:
+        if text[i] in ("。", "；", "，", ",", ";"):
+            nxt_idx = i + 1
+            if nxt_idx >= ws_end or _CJK_CHAR_RE.match(text[nxt_idx]) or _NEXT_KV_START_RE.match(text, nxt_idx, ws_end):
+                cut = i
+                break
+        i += 1
+
+    # 僅剝除位於切點最尾端的孤立結構／標點閉合符（例如 `(token=abc)` 的末字 `)` 或句尾 `。`）
+    while cut > val_start and text[cut - 1] in _KV_TRAILING_STRIP_CHARS:
+        cut -= 1
+
+    raw_val = text[val_start:cut]
+    if not raw_val or raw_val.startswith("[REDACTED"):
+        return cut, "", False
+    low = raw_val.lower()
+    if low in _NON_SECRET_LITERAL_VALS:
+        return cut, "", False
+    has_non_alpha = any(not c.isalpha() for c in raw_val)
+    if len(raw_val) >= 4 or (len(raw_val) >= 3 and has_non_alpha):
+        return cut, "[REDACTED]", False
+    return cut, "", False
+
+
+def _redact_kv_assignments(text: str) -> tuple[str, bool, bool]:
+    """單趟 O(N) 掃描並遮罩任意長度鍵名、無分隔符複合鍵名、JSON 帶引號鍵名與含符號密碼之敏感賦值。
+    回傳 `(redacted_text, found_sensitive_kv, had_unmasked_or_ambiguous)`。"""
+    if not text or (":" not in text and "=" not in text and "：" not in text and "＝" not in text):
+        return text, False, False
+    out: list[str] = []
+    pos = 0
+    scan_floor = 0
+    found_kv = False
+    unsafe = False
+    n = len(text)
+    for m in _KV_SEP_RE.finditer(text):
+        sep_pos = m.start()
+        if sep_pos < pos:
+            continue
+        key, _key_start = _extract_key_before_sep(text, sep_pos, scan_floor)
+        scan_floor = sep_pos + 1
+        if not key or not _is_sensitive_key(key):
+            continue
+        val_start = sep_pos + 1
+        while val_start < n and text[val_start] in " \t":
+            val_start += 1
+        val_end, repl, ambiguous = _scan_kv_value_span(text, val_start)
+        if ambiguous:
+            unsafe = True
+        if repl:
+            found_kv = True
+            out.append(text[pos:val_start])
+            out.append(repl)
+            pos = val_end
+            scan_floor = max(scan_floor, val_end)
+        else:
+            raw_val = text[val_start:val_end]
+            if raw_val and raw_val.startswith("[REDACTED"):
+                found_kv = True
+                out.append(text[pos:val_end])
+                pos = val_end
+                scan_floor = max(scan_floor, val_end)
+            elif raw_val and raw_val.strip("\"'`").lower() not in _NON_SECRET_LITERAL_VALS:
+                # 出現敏感鍵賦值但因過短或邊界異常未被遮罩，標記為不可安全放行供安全定案拒收
+                found_kv = True
+                unsafe = True
+    if pos == 0:
+        return text, found_kv, unsafe
+    out.append(text[pos:])
+    return "".join(out), found_kv, unsafe
+
+
 def redact_sensitive(text: str) -> str:
-    """對文字執行確定性機密遮罩（API Key、Token、Bearer、私鑰、URI 帳密與 key=value 機密欄位）。"""
+    """對文字執行確定性機密遮罩（API Key、Token、Bearer、私鑰、URI 帳密、JSON 鍵值與任意前綴 key=value 機密欄位）。"""
     s = text or ""
     if not s:
         return ""
     for pat, repl in _REDACT_RES:
         s = pat.sub(repl, s)
+    s, _, _ = _redact_kv_assignments(s)
     return s
 
 
-def clean_user_prompt(raw: str) -> str:
-    """剝除三家宿主與 Hook 注入標籤（含 7 KB `<t3_code_instructions>` 完整／截斷模板與 Codex `# AGENTS.md instructions`），還原純淨使用者提示詞並執行機密遮罩。"""
-    if not raw:
+def _is_delegated_task_header_line(line: str) -> bool:
+    """線性時間 O(L) 辨識 T3 系統派工完成／狀態回報標頭行（含結尾狀態遭截斷情境，絕無正規式回溯）。"""
+    stripped = line.strip()
+    low = stripped.lower()
+    if not low.startswith("delegated task node:"):
+        return False
+    after_prefix = stripped[len("delegated task node:") :]
+    if not after_prefix or after_prefix[0].isspace():
+        return False
+    idx_child = low.find(" in child thread ")
+    if idx_child < 0:
+        return False
+    rest = low[idx_child + len(" in child thread ") :].lstrip()
+    if not rest:
+        return False
+    parts = rest.split(None, 1)
+    if len(parts) < 2:
+        return False
+    tail = parts[1].strip()
+    if not tail.startswith("["):
+        return False
+    # 完整狀態如 "[completed]:" 或截斷狀態如 "[completed" / "[comp"
+    inner = tail[1:]
+    if "]:" in inner:
+        status_tok = inner.split("]:", 1)[0].strip()
+        return status_tok in _DELEGATED_STATUS_WORDS
+    if "]" not in inner and len(inner) >= 2:
+        return any(st.startswith(inner) for st in _DELEGATED_STATUS_WORDS)
+    return False
+
+
+def _strip_delegated_task_notifications(text: str) -> str:
+    """以單趟線性掃描移除單一區塊內的系統派工回報通知，保留通知前的原話（不吃跨區塊獨立輸入）。"""
+    if not text or "delegated task node:" not in text.lower():
+        return text
+    kept: list[str] = []
+    for ln in text.splitlines():
+        if _is_delegated_task_header_line(ln):
+            break
+        kept.append(ln)
+    return "\n".join(kept)
+
+
+def _strip_host_injected_blocks(text: str) -> str:
+    """剝除三家宿主規則／環境／系統常駐注入區塊（保留使用者文字、派工通知與獨立壓縮摘要，供壓縮偵測與逐塊清洗共用）。"""
+    if not text:
         return ""
-    s = _MEM_SENTINEL_RE.sub("", raw)
+    s = _MEM_SENTINEL_RE.sub("", text)
     s = _ANTIROT_SENTINEL_RE.sub("", s)
-    # F-09 / PC-HIST-001：僅在訊息本身為 T3 系統外框包裝（開頭含 <t3_code_instructions>）時，
-    # 才精準抽取內層 <user_request>...</user_request>；避免使用者一般原話行內舉例 <user_request> 時遭覆寫截斷。
-    has_t3_wrapper = bool(_T3_WRAP_DETECT_RE.search(s))
-    if has_t3_wrapper:
-        inner_reqs = _INNER_USER_REQ_RE.findall(s)
-        if inner_reqs:
-            s = "\n".join(part.strip() for part in inner_reqs if part.strip())
     s = _AGENTS_MD_BLOCK_RE.sub("", s)
     s = _INSTRUCTIONS_TAG_RE.sub("", s)
     s = _ENV_CTX_TAG_RE.sub("", s)
@@ -255,16 +500,37 @@ def clean_user_prompt(raw: str) -> str:
     s = _SUBAGENT_NOTIF_TAG_RE.sub("", s)
     if _STANDALONE_AGENTS_MD_HEAD_RE.match(s):
         return ""
-    s = _SYS_MSG_TAG_RE.sub("", s)
     s = _T3_INSTR_RE.sub("", s)
     s = _T3_INSTR_UNCLOSED_RE.sub("", s)
     s = _RUNTIME_INFO_RE.sub("", s)
     s = _ADD_META_RE.sub("", s)
     s = _SETTINGS_CHG_RE.sub("", s)
+    if _STANDALONE_AGENTS_MD_HEAD_RE.match(s):
+        return ""
+    return s
+
+
+def _nonhuman_source(record: dict[str, Any]) -> bool:
+    """僅採宿主的結構化來源，不從使用者自由文字推定身分。"""
+    return (
+        record.get("createdBy") in ("agent", "system")
+        or bool(record.get("senderThreadId"))
+        or str(record.get("messageId") or "").startswith("scheduled-task-message:")
+    )
+
+
+def _clean_single_prompt_chunk(chunk: str) -> str:
+    """清洗單一獨立訊息區塊（剝除宿主系統標籤、派工通知、.env 賦值行並套用機密遮罩）。"""
+    s = _strip_host_injected_blocks(chunk)
+    if not s:
+        return ""
+    s = _SYS_MSG_TAG_RE.sub("", s)
     s = _USER_REQ_OUTER_OPEN_RE.sub("", s)
     s = _USER_REQ_OUTER_CLOSE_RE.sub("", s)
-    s = _T3_RELAY_LINE_RE.sub("", s)
+    if _T3_RELAY_LINE_RE.match(s):
+        return ""  # 整個轉送區塊都來自代理，正文也不能充當授權
     s = _T3_FEEDBACK_TAIL_RE.sub("", s)
+    s = _strip_delegated_task_notifications(s)
     if _STANDALONE_AGENTS_MD_HEAD_RE.match(s):
         return ""
     # 過濾疑似整行貼上 .env 機密賦值的行
@@ -274,25 +540,58 @@ def clean_user_prompt(raw: str) -> str:
         if re.match(r"(?i)^(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|PRIVATE_KEY|PASSWORD|PASSWD)[A-Z0-9_]*\s*=", stripped):
             continue
         kept_lines.append(ln)
-    cleaned = redact_sensitive("\n".join(kept_lines)).strip()
-    return cleaned
+    return redact_sensitive("\n".join(kept_lines)).strip()
 
 
-def _extract_codex_user_blocks_text(content_blocks: Any) -> str:
-    """逐區塊提取 Codex `response_item` user 訊息文字，先跳過單獨注入的 AGENTS.md / environment_context 系統區塊。"""
+def clean_user_prompt(raw: str) -> str:
+    """剝除三家宿主與 Hook 注入標籤（含 7 KB `<t3_code_instructions>` 完整／截斷模板、系統派工通知與 Codex `# AGENTS.md instructions`），還原純淨使用者提示詞並執行機密遮罩。"""
+    if not raw:
+        return ""
+    s = _MEM_SENTINEL_RE.sub("", raw)
+    s = _ANTIROT_SENTINEL_RE.sub("", s)
+    # F-09 / PC-HIST-001：若訊息含 T3 系統外框包裝，逐個 <user_request> 區塊獨立清洗再合併，
+    # 避免派工通知或壓縮摘要區塊吞掉後續獨立的 <user_request> 使用者原話（P1-B）。
+    has_t3_wrapper = bool(_T3_WRAP_DETECT_RE.search(s))
+    if has_t3_wrapper:
+        inner_reqs = _INNER_USER_REQ_RE.findall(s)
+        if inner_reqs:
+            cleaned_parts = [
+                _clean_single_prompt_chunk(part)
+                for part in inner_reqs
+                if part.strip() and not _has_compaction_marker_text(part)
+            ]
+            return "\n".join(p for p in cleaned_parts if p).strip()
+    return _clean_single_prompt_chunk(s)
+
+
+def _clean_user_content_blocks(content_blocks: Any, allowed_types: tuple[str, ...]) -> str:
+    """逐區塊獨立清洗 list 形式之使用者內容（Claude / Codex 通用）：
+    先剝除宿主規則／環境注入區塊，再逐塊略過壓縮摘要與派工通知，保留其餘獨立使用者指令（P1-B）。"""
     if not isinstance(content_blocks, list):
         return ""
     parts: list[str] = []
     for b in content_blocks:
-        if not isinstance(b, dict) or b.get("type") not in ("input_text", "text"):
+        if not isinstance(b, dict) or b.get("type") not in allowed_types:
+            continue
+        if _nonhuman_source(b):
             continue
         raw_b = str(b.get("text") or "")
         if not raw_b.strip():
             continue
-        if _STANDALONE_AGENTS_MD_HEAD_RE.match(raw_b):
+        host_stripped = _strip_host_injected_blocks(raw_b)
+        if not host_stripped.strip():
             continue
-        parts.append(raw_b)
+        if _has_compaction_marker_text(host_stripped):
+            continue
+        cleaned_b = clean_user_prompt(raw_b)
+        if cleaned_b:
+            parts.append(cleaned_b)
     return "\n".join(parts)
+
+
+def _extract_codex_user_blocks_text(content_blocks: Any) -> str:
+    """逐區塊提取並淨化 Codex `response_item` user 訊息文字，避免 AGENTS.md 或系統派工通知誤吃後續使用者指令。"""
+    return _clean_user_content_blocks(content_blocks, ("input_text", "text"))
 
 
 def _resolve_state_dir(env: dict[str, str] | None = None, state_dir: Path | None = None, home: Path | None = None) -> Path:
@@ -364,6 +663,7 @@ def empty_anchors(session_id: str) -> dict[str, Any]:
         "head_sig": "",
         "user_prompts": [],
         "verbatim_prompts": [],
+        "safety_decisions": [],
         "entity_bindings": [],
         "touched_projects": [],
         "cross_project": False,
@@ -437,9 +737,40 @@ def load_anchors(
     if not isinstance(doc, dict) or doc.get("schema_version") != SCHEMA_VERSION:
         return empty_anchors(session_id)
     base = empty_anchors(session_id)
-    for k in ("updated_at", "transcript_path", "read_offset", "head_sig", "user_prompts", "verbatim_prompts", "entity_bindings", "touched_projects", "cross_project"):
+    for k in ("updated_at", "transcript_path", "read_offset", "head_sig", "user_prompts", "verbatim_prompts", "safety_decisions", "entity_bindings", "touched_projects", "cross_project"):
         if k in doc and isinstance(doc[k], type(base[k])):
-            base[k] = doc[k]
+            if k == "safety_decisions":
+                sanitized_sd: list[str] = []
+                seen_sd: set[str] = set()
+                for item in doc[k]:
+                    if not isinstance(item, str):
+                        continue
+                    safe_it = _sanitize_safety_decision_text(item)
+                    if safe_it and safe_it not in seen_sd:
+                        seen_sd.add(safe_it)
+                        sanitized_sd.append(safe_it)
+                base[k] = sanitized_sd[-MAX_SAFETY_DECISIONS:]
+            elif k == "verbatim_prompts":
+                sanitized_vp: list[str] = []
+                for item in doc[k]:
+                    if not isinstance(item, str):
+                        continue
+                    safe_vp = redact_sensitive(item).strip()
+                    if safe_vp:
+                        sanitized_vp.append(safe_vp)
+                base[k] = sanitized_vp[-40:]
+            elif k == "user_prompts":
+                sanitized_up: list[dict[str, Any]] = []
+                for item in doc[k]:
+                    if not isinstance(item, dict):
+                        continue
+                    row = dict(item)
+                    if isinstance(row.get("preview"), str):
+                        row["preview"] = redact_sensitive(row["preview"])
+                    sanitized_up.append(row)
+                base[k] = sanitized_up
+            else:
+                base[k] = doc[k]
     if isinstance(doc.get("metrics"), dict):
         base["metrics"].update(doc["metrics"])
     if isinstance(doc.get("hook_state"), dict):
@@ -505,12 +836,12 @@ def waterline_notice(metrics: dict[str, Any], *, agent: str = "claude") -> str:
     if lvl == "red":
         return (
             f"【紅燈高失真區：{turns} 步 / {kb} KB / 已壓縮 {comp} 次】"
-            f"嚴禁於本對話再開新大工作包；完成眼前收尾後請立即執行 {cmd} 交接切新對話。"
+            f"只做眼前收尾，禁止再開工作包或派工。請立即更新 NOW.md、產出交接檔並附新對話接手句（{cmd}）切換新對話。"
         )
     if lvl == "yellow":
         return (
             f"【黃燈預警區：{turns} 步 / {kb} KB / 已壓縮 {comp} 次】"
-            f"完成當前子目標後建議落盤狀態並以 {cmd} 準備交接。"
+            f"完成當前子目標後請主動更新 NOW.md、起草交接檔並於回覆末附新對話接手句（{cmd}）。"
         )
     return ""
 
@@ -705,8 +1036,10 @@ _CONTEXT_SUMMARY_TAG_RE = re.compile(r"(?:^|\n)\s*<CONTEXT_SUMMARY>\s*(?:\n|$)",
 def _has_compaction_marker_text(text: str) -> bool:
     if not text:
         return False
-    # 先剝除我們自己注入的區塊與宿主常駐說明，避免自觸發
-    stripped = _ANTIROT_SENTINEL_RE.sub("", _T3_INSTR_RE.sub("", text))
+    # 先剝除宿主規則／環境／系統注入區塊（含 AGENTS.md、<INSTRUCTIONS>、<t3_code_instructions> 等），避免規則提到字樣而自觸發
+    stripped = _strip_host_injected_blocks(text)
+    if not stripped.strip():
+        return False
     if "# Resuming from a compaction" in stripped:
         return True
     if "Provider context handoff" in stripped:
@@ -770,12 +1103,13 @@ def _detect_entry_compaction(entry: dict[str, Any], hook_state: dict[str, Any]) 
     if etype == "response_item":
         p = entry.get("payload") if isinstance(entry.get("payload"), dict) else {}
         if p.get("role") in ("user", "system") and p.get("type") == "message":
-            txt = "\n".join(
-                b.get("text", "") for b in (p.get("content") or [])
-                if isinstance(b, dict) and b.get("type") in ("input_text", "text")
-            )
-            if _has_compaction_marker_text(txt):
-                return 1
+            for b in (p.get("content") or []):
+                if (
+                    isinstance(b, dict)
+                    and b.get("type") in ("input_text", "text")
+                    and _has_compaction_marker_text(str(b.get("text") or ""))
+                ):
+                    return 1
     return 0
 
 
@@ -816,14 +1150,13 @@ def count_entry_steps(
             return 0
         msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
         content = msg.get("content")
-        txt = ""
         if isinstance(content, str):
-            txt = content
-        elif isinstance(content, list):
-            txt = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-        if not txt.strip() or _has_compaction_marker_text(txt):
-            return 0
-        return 1 if clean_user_prompt(txt) else 0
+            if not content.strip() or _has_compaction_marker_text(content):
+                return 0
+            return 1 if clean_user_prompt(content) else 0
+        if isinstance(content, list):
+            return 1 if _clean_user_content_blocks(content, ("text",)) else 0
+        return 0
 
     if etype == "assistant":
         if entry.get("isSidechain"):
@@ -942,8 +1275,9 @@ def _record_user_prompt(
     cleaned = clean_user_prompt(raw_text)
     if not cleaned:
         return
-    # 若這段本身就是壓縮摘要 handoff，不當成使用者原始需求
-    if _has_compaction_marker_text(raw_text):
+    # 若這段本身就是壓縮摘要 handoff，不當成使用者原始需求（T3 多 <user_request> 已在 clean_user_prompt 逐塊排除壓縮摘要）
+    has_t3_inner = bool(_T3_WRAP_DETECT_RE.search(raw_text) and _INNER_USER_REQ_RE.search(raw_text))
+    if not has_t3_inner and _has_compaction_marker_text(raw_text):
         return
     # 若上一次 PreCompact 未經 SessionStart(compact) 確認也無壓縮邊界即進入下一輪真實使用者發問（代表壓縮失敗或被 Esc 取消），自動撤銷待核銷旗標
     if doc["hook_state"].get("pending_precompact") and not doc["hook_state"].get("compact_confirmed"):
@@ -980,7 +1314,58 @@ def _record_user_prompt(
             vlist.append(verbatim)
             if len(vlist) > 40:
                 doc["verbatim_prompts"] = [vlist[0], *vlist[-39:]]
+    extracted_sd = _extract_safety_decisions(cleaned)
+    if extracted_sd:
+        if len(extracted_sd) > MAX_SAFETY_DECISIONS:
+            extracted_sd = [*extracted_sd[:2], *extracted_sd[-(MAX_SAFETY_DECISIONS - 2) :]]
+        slist: list[str] = doc.setdefault("safety_decisions", [])
+        seen_s = set(slist)
+        for sd_item in extracted_sd:
+            if sd_item not in seen_s:
+                slist.append(sd_item)
+                seen_s.add(sd_item)
+        if len(slist) > MAX_SAFETY_DECISIONS:
+            doc["safety_decisions"] = [*slist[:2], *slist[-(MAX_SAFETY_DECISIONS - 2) :]]
     _scan_prompt_for_registered_projects(cleaned, reg_projects, doc["touched_projects"])
+
+
+def _sanitize_safety_decision_text(raw_seg: str) -> str:
+    """對單句安全定案執行機密遮罩；若含未成功遮罩、邊界不確定或疑似殘留密文之敏感賦值則整句拒收（P1-A）。"""
+    s = str(raw_seg or "")
+    for pat, repl in _REDACT_RES:
+        s = pat.sub(repl, s)
+    safe_seg, found_kv, unsafe_kv = _redact_kv_assignments(s)
+    safe_seg = safe_seg.strip()
+    if not safe_seg or safe_seg == "[REDACTED]" or unsafe_kv:
+        return ""
+    if detect_leaked_secrets(safe_seg):
+        return ""
+    if found_kv:
+        # 若同句曾出現敏感鍵賦值，移除 [REDACTED...] 與鍵名賦值頭後仍殘留 >= 12 字無空白 ASCII 代碼即視為邊界不可信，整句拒收
+        residual = re.sub(r"\[REDACTED(?:_[A-Z]+)?\]", " ", safe_seg)
+        residual = _NEXT_KV_START_RE.sub(" ", residual)
+        if _UNMASKED_ASCII_SECRET_RESIDUAL_RE.search(residual):
+            return ""
+    return safe_seg[:120].strip()
+
+
+def _extract_safety_decisions(cleaned: str) -> list[str]:
+    """從淨化後的使用者原話以 O(N) 線性時間抽取安全紅線與拍板定案短句（使用 set 去重，避免萬句輸入平方級劣化）。"""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw_seg in re.split(r"[\n。；;]+", cleaned):
+        seg = " ".join(raw_seg.split()).strip(" -*•")
+        if len(seg) < 4:
+            continue
+        if seg.endswith(("?", "？")) or _PURE_QUESTION_RE.search(seg) or _LEADING_QUESTION_RE.match(seg):
+            continue
+        if not _SAFETY_DECISION_RE.search(seg):
+            continue
+        safe_seg = _sanitize_safety_decision_text(seg)
+        if safe_seg and safe_seg not in seen:
+            seen.add(safe_seg)
+            out.append(safe_seg)
+    return out
 
 
 def _record_file_touch(
@@ -1111,6 +1496,16 @@ def _process_entry(
     if added_steps > 0:
         doc["metrics"]["turns"] = int(doc["metrics"].get("turns") or 0) + added_steps
 
+    # 保留工具、壓縮和換手事件，只隔離非本人訊息的需求與決策。
+    if etype in ("user", "USER_INPUT", "user_message") or (
+        etype in ("response_item", "event_msg") and (ep.get("role") == "user" or ep.get("type") == "user_message")
+    ):
+        message = entry.get("message")
+        if _nonhuman_source(entry) or _nonhuman_source(ep) or (
+            isinstance(message, dict) and _nonhuman_source(message)
+        ):
+            return
+
     # 3. Claude Code User / Assistant
     if etype == "user" and not entry.get("isMeta") and not entry.get("isSidechain") and not entry.get("isCompactSummary"):
         msg = entry.get("message") if isinstance(entry.get("message"), dict) else {}
@@ -1119,7 +1514,7 @@ def _process_entry(
         if isinstance(content, str):
             txt = content
         elif isinstance(content, list):
-            txt = "\n".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+            txt = _clean_user_content_blocks(content, ("text",))
         if txt.strip():
             _record_user_prompt(doc, txt, str(entry.get("timestamp") or ""), reg_projects, cwd_proj=cwd_proj)
 
@@ -1362,7 +1757,7 @@ def sync_anchors_from_payload(
                             dirty = True
 
         # Antigravity lastUserInput 保底（若無 transcript 或尚未落盤首輪輸入）
-        if not doc["user_prompts"] and meta["last_user_input"]:
+        if not doc["user_prompts"] and meta["last_user_input"] and not _nonhuman_source(payload):
             _record_user_prompt(doc, meta["last_user_input"], "", reg_projects, cwd_proj=cwd_proj)
             dirty = True
 
@@ -1446,6 +1841,7 @@ def render_six_checks(
         rule_ccr = "1.[換手／續接原件必讀] 偵測到換帳號／換模型或前輪 failed 續接（handoff）：引用前段策略或修改『定了不做』前必先讀原檔附 file:line。"
     else:
         rule_ccr = "1.[原件必讀] 已壓縮：引用先前策略定義／調研結論／報告數據前必先讀原檔附 file:line，嚴禁憑摘要腦補。"
+    rule_ccr += " 含私有 ACCEPTANCE.json 先跑 acceptance.py resume --baseline，正式可用另驗 release。"
     projs = list(doc.get("touched_projects") or [])
     if len(projs) >= 2:
         rule_scope = f"2.[跨專案勾稽] 本對話跨 {'、'.join(projs[:5])}：收尾必逐一核對姐妹專案對位與邊界，禁偏廢單邊。"
@@ -1455,7 +1851,9 @@ def render_six_checks(
         rule_scope = "2.[真實工作樹] 改碼或回報前以實際檔案與 git status 為準，勿信摘要舊測試狀態。"
 
     if wl == "red":
-        rule_wl = f"3.[紅燈交接閘] 已達高失真區：禁開新大工作包，完成當前收尾即跑 {handoff_cmd} 開新對話。"
+        rule_wl = f"3.[紅燈交接閘] 已達高失真區：禁開新大工作包，收尾即更新 NOW.md 並主動產出交接檔（{handoff_cmd}）。"
+    elif wl == "yellow":
+        rule_wl = f"3.[黃燈交接] 逐項勾稽原話；完成子目標請主動更新 NOW.md 並起草交接檔（{handoff_cmd}）。"
     else:
         rule_wl = f"3.[水位與承諾] 逐項勾稽下方使用者原話（含編號／問句），完成階段目標可跑 {handoff_cmd} 交接。"
 
@@ -1464,7 +1862,11 @@ def render_six_checks(
     if hs.get("checkpoint_truncated") and doc.get("verbatim_prompts"):
         v_items = list(doc.get("verbatim_prompts") or [])[-4:]
         for idx_v, vp in enumerate(v_items, 1):
-            prompt_lines.append(f"  - V{idx_v}: {str(vp)[:100]}")
+            if not isinstance(vp, str):
+                continue
+            vp_safe = redact_sensitive(vp)[:100]
+            if vp_safe:
+                prompt_lines.append(f"  - V{idx_v}: {vp_safe}")
         prompt_sec_title = "4.[模板截斷原話還原]"
     else:
         prompts = list(doc.get("user_prompts") or [])
@@ -1482,7 +1884,7 @@ def render_six_checks(
                 "[編號題]" if pr.get("has_numbered_items") else "",
                 "[問句]" if pr.get("has_questions") else "",
             ])
-            snippet = str(pr.get("preview") or "")[:95]
+            snippet = redact_sensitive(str(pr.get("preview") or ""))[:95]
             prompt_lines.append(f"  - P{pr.get('turn')}{flags}: {snippet}")
         prompt_sec_title = "4.[使用者原話錨點]"
 
@@ -1501,10 +1903,20 @@ def render_six_checks(
         tag = "W" if b.get("op") == "write" else "R"
         binding_lines.append(f"  - [{tag}] {ent} -> {p_short}")
 
+    safety_lines: list[str] = []
+    for sd in list(doc.get("safety_decisions") or [])[-3:]:
+        if not isinstance(sd, str):
+            continue
+        sd_txt = _sanitize_safety_decision_text(sd)[:95]
+        if sd_txt:
+            safety_lines.append(f"  - {sd_txt}")
+
     core_lines = [header, rule_ccr, rule_scope, rule_wl]
     optional_sections: list[tuple[str, list[str]]] = []
     if prompt_lines:
         optional_sections.append((prompt_sec_title, prompt_lines))
+    if safety_lines:
+        optional_sections.append(("4b.[安全與定案錨點]", safety_lines))
     if binding_lines:
         optional_sections.append(("5.[實體↔檔案綁定]", binding_lines))
 
@@ -1631,7 +2043,10 @@ def probe_pretool_recovery(
     acked_h = int(doc["hook_state"].get("pretool_acked_handoff") or 0)
     need_comp = meta["is_agy"] and comp > acked_c
     need_handoff = hc > acked_h
-    if need_comp or need_handoff:
+    cur_wl = evaluate_waterline(doc["metrics"])
+    prev_wl = str(doc["hook_state"].get("notified_waterline") or "green")
+    need_agy_red_wl = meta["is_agy"] and cur_wl == "red" and WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0)
+    if need_comp or need_handoff or need_agy_red_wl:
         with _anchors_lock(meta["session_id"], env=env, state_dir=sdir, home=home):
             doc = load_anchors(meta["session_id"], env=env, state_dir=sdir, home=home)
             comp = int(doc["metrics"].get("compaction_count") or 0)
@@ -1640,14 +2055,23 @@ def probe_pretool_recovery(
             acked_h = int(doc["hook_state"].get("pretool_acked_handoff") or 0)
             need_comp = meta["is_agy"] and comp > acked_c
             need_handoff = hc > acked_h
+            cur_wl = evaluate_waterline(doc["metrics"])
+            prev_wl = str(doc["hook_state"].get("notified_waterline") or "green")
+            need_agy_red_wl = meta["is_agy"] and cur_wl == "red" and WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0)
             if need_comp or need_handoff:
                 if need_comp:
                     doc["hook_state"]["pretool_acked_compaction"] = comp
                 if need_handoff:
                     doc["hook_state"]["pretool_acked_handoff"] = hc
+                if meta["is_agy"] and WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0):
+                    doc["hook_state"]["notified_waterline"] = cur_wl
                 save_anchors(doc, env=env, state_dir=sdir, home=home)
                 trig = "compact" if need_comp else "handoff"
                 return render_six_checks(doc, agent=meta["provider"], trigger=trig)
+            if need_agy_red_wl:
+                doc["hook_state"]["notified_waterline"] = "red"
+                save_anchors(doc, env=env, state_dir=sdir, home=home)
+                return waterline_notice(doc["metrics"], agent="agy")
     return None
 
 
@@ -1709,18 +2133,129 @@ def _active_cross_project_scope(doc: dict[str, Any]) -> list[str]:
     return []
 
 
+def _apply_stop_guard_ack_to_doc(doc: dict[str, Any], ack: dict[str, Any]) -> bool:
+    """依產生訊息當下鎖定之 `ack` 憑證做單調遞增核銷，絕不重讀最新步數或壓縮次數（P1-C / P1-D）。"""
+    if not isinstance(ack, dict) or not ack:
+        return False
+    hs = doc["hook_state"]
+    changed = False
+
+    comp_ack = ack.get("compaction")
+    if isinstance(comp_ack, int) and comp_ack > 0:
+        cur_sc = int(hs.get("stop_acked_compaction") or 0)
+        if comp_ack > cur_sc:
+            hs["stop_acked_compaction"] = comp_ack
+            changed = True
+        cur_pc = int(hs.get("pretool_acked_compaction") or 0)
+        if comp_ack > cur_pc:
+            hs["pretool_acked_compaction"] = comp_ack
+            changed = True
+
+    handoff_ack = ack.get("handoff")
+    if isinstance(handoff_ack, int) and handoff_ack > 0:
+        cur_sh = int(hs.get("stop_acked_handoff") or 0)
+        if handoff_ack > cur_sh:
+            hs["stop_acked_handoff"] = handoff_ack
+            changed = True
+        cur_ph = int(hs.get("pretool_acked_handoff") or 0)
+        if handoff_ack > cur_ph:
+            hs["pretool_acked_handoff"] = handoff_ack
+            changed = True
+
+    wl_ack = ack.get("waterline")
+    if isinstance(wl_ack, str) and wl_ack in WATERLINE_RANK:
+        prev_wl = str(hs.get("notified_waterline") or "green")
+        if WATERLINE_RANK.get(wl_ack, 0) > WATERLINE_RANK.get(prev_wl, 0):
+            hs["notified_waterline"] = wl_ack
+            changed = True
+
+    if ack.get("kind") == "cross-project-scope":
+        uturn_ack = ack.get("user_turn")
+        if isinstance(uturn_ack, int):
+            cur_wt = int(hs.get("last_cross_project_warn_user_turn") or -1)
+            if uturn_ack > cur_wt:
+                hs["last_cross_project_warn_user_turn"] = uturn_ack
+                changed = True
+        ack_projs = ack.get("written_projects")
+        if isinstance(ack_projs, list):
+            existing = list(hs.get("acked_written_projects") or [])
+            existing_cf = {str(p).casefold() for p in existing}
+            for p in ack_projs:
+                ps = str(p or "").strip()
+                if ps and ps.casefold() not in existing_cf:
+                    existing.append(ps)
+                    existing_cf.add(ps.casefold())
+                    changed = True
+            if changed:
+                hs["acked_written_projects"] = existing
+
+    return changed
+
+
+def commit_stop_guard_ack(
+    raw_payload: dict[str, Any],
+    ack: dict[str, Any],
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> None:
+    """僅在宿主確認即將實際送出 Stop 護欄訊息後，依當下鎖定之 `ack` 精準單調核銷復原與水位欄位（P1-C / P1-D）。"""
+    if not isinstance(ack, dict) or not ack:
+        return
+    meta = extract_payload_meta(raw_payload)
+    sid = meta["session_id"]
+    if not sid:
+        return
+    sdir = _resolve_state_dir(env=env, state_dir=state_dir, home=home)
+    with _anchors_lock(sid, env=env, state_dir=sdir, home=home):
+        doc = load_anchors(sid, env=env, state_dir=sdir, home=home)
+        if _apply_stop_guard_ack_to_doc(doc, ack):
+            save_anchors(doc, env=env, state_dir=sdir, home=home)
+
+
+def mark_waterline_notified(
+    raw_payload: dict[str, Any],
+    level: str | None = None,
+    *,
+    env: dict[str, str] | None = None,
+    state_dir: Path | None = None,
+    home: Path | None = None,
+) -> None:
+    """僅在宿主確認即將實際送出水位提醒後才核銷 `notified_waterline`，避免 Stop 防重放行時吞掉紅燈（P1-C）。"""
+    if level is not None:
+        if level not in WATERLINE_RANK:
+            return
+        commit_stop_guard_ack(raw_payload, {"waterline": level}, env=env, state_dir=state_dir, home=home)
+        return
+    meta = extract_payload_meta(raw_payload)
+    sid = meta["session_id"]
+    if not sid:
+        return
+    sdir = _resolve_state_dir(env=env, state_dir=state_dir, home=home)
+    with _anchors_lock(sid, env=env, state_dir=sdir, home=home):
+        doc = load_anchors(sid, env=env, state_dir=sdir, home=home)
+        target_wl = evaluate_waterline(doc["metrics"])
+        if _apply_stop_guard_ack_to_doc(doc, {"waterline": target_wl}):
+            save_anchors(doc, env=env, state_dir=sdir, home=home)
+
+
 def evaluate_stop_guards(
     raw_payload: dict[str, Any],
     *,
     edited_py_files: list[str] | None = None,
     last_reply_text: str | None = None,
+    commit_waterline: bool = True,
+    ack_out: dict[str, Any] | None = None,
     env: dict[str, str] | None = None,
     state_dir: Path | None = None,
     home: Path | None = None,
 ) -> tuple[str | None, str | None]:
     """於 `Stop` 增量更新錨點並執行確定性守衛（第二次 `stop_hook_active` / `continuationActive` 必放行）：
     1. Antigravity 新壓縮一次性復原核對補位（因 Antigravity 無原生 `PreCompact` / `SessionStart(compact)`）；
-    2. 防線 3 跨專案勾稽守衛（當輪跨 >= 2 專案或未結清跨專案改寫，且本輪有實質改碼／報告交付，但收尾回覆漏提受影響姐妹專案）。
+    2. 防線 3 跨專案勾稽守衛（當輪跨 >= 2 專案或未結清跨專案改寫，且本輪有實質改碼／報告交付，但收尾回覆漏提受影響姐妹專案）；
+    3. 防線 4 Antigravity 主動交接水位閉環。
+    當 `commit_waterline=False` 時延後全部攔截核銷欄位並透過 `ack_out` 回傳產生訊息當下的精準核銷憑證，待宿主確認實際送出後再呼叫 `commit_stop_guard_ack`。
     回傳 `(block_or_continue_reason, tripwire_rule_id)`；無須攔截時回 `(None, None)`。"""
     meta = extract_payload_meta(raw_payload)
     if meta["stop_hook_active"]:
@@ -1759,8 +2294,17 @@ def evaluate_stop_guards(
         comp = int(doc["metrics"].get("compaction_count") or 0)
         stop_acked = int(doc["hook_state"].get("stop_acked_compaction") or 0)
         if meta["is_agy"] and comp > stop_acked:
-            doc["hook_state"]["stop_acked_compaction"] = comp
-            doc["hook_state"]["pretool_acked_compaction"] = max(int(doc["hook_state"].get("pretool_acked_compaction") or 0), comp)
+            cur_wl_c = evaluate_waterline(doc["metrics"])
+            ack_payload: dict[str, Any] = {
+                "kind": "agy-compaction-recovery",
+                "compaction": comp,
+                "waterline": cur_wl_c,
+            }
+            if ack_out is not None:
+                ack_out.clear()
+                ack_out.update(ack_payload)
+            if commit_waterline:
+                _apply_stop_guard_ack_to_doc(doc, ack_payload)
             save_anchors(doc, env=env, state_dir=sdir, home=home)
             recovery = render_six_checks(doc, agent="agy", trigger="compact")
             return f"OmniKit 防壓縮失真護欄（偵測到第 {comp} 次上下文壓縮，請核對後再收尾，僅提醒這一次）：\n{recovery}", "agy-compaction-recovery"
@@ -1769,8 +2313,12 @@ def evaluate_stop_guards(
         pre_h = int(doc["hook_state"].get("pretool_acked_handoff") or 0)
         stop_h = int(doc["hook_state"].get("stop_acked_handoff") or 0)
         if hc > max(pre_h, stop_h):
-            doc["hook_state"]["stop_acked_handoff"] = hc
-            doc["hook_state"]["pretool_acked_handoff"] = max(pre_h, hc)
+            ack_payload = {"kind": "handoff-recovery", "handoff": hc}
+            if ack_out is not None:
+                ack_out.clear()
+                ack_out.update(ack_payload)
+            if commit_waterline:
+                _apply_stop_guard_ack_to_doc(doc, ack_payload)
             save_anchors(doc, env=env, state_dir=sdir, home=home)
             recovery = render_six_checks(doc, agent=meta["provider"], trigger="handoff")
             return f"OmniKit 換手／異常續接復原護欄（偵測到換帳號／模型或前輪失敗續接，請核對原件後再收尾，僅提醒這一次）：\n{recovery}", "handoff-recovery"
@@ -1813,8 +2361,16 @@ def evaluate_stop_guards(
             if reply_low.strip():
                 missing = [p for p in scope_projs if p.casefold() not in reply_low]
                 if missing:
-                    doc["hook_state"]["last_cross_project_warn_user_turn"] = cur_uturn
-                    doc["hook_state"]["acked_written_projects"] = list(doc["hook_state"].get("written_projects") or [])
+                    ack_payload = {
+                        "kind": "cross-project-scope",
+                        "user_turn": cur_uturn,
+                        "written_projects": list(doc["hook_state"].get("written_projects") or []),
+                    }
+                    if ack_out is not None:
+                        ack_out.clear()
+                        ack_out.update(ack_payload)
+                    if commit_waterline:
+                        _apply_stop_guard_ack_to_doc(doc, ack_payload)
                     save_anchors(doc, env=env, state_dir=sdir, home=home)
                     msg = (
                         f"OmniKit 跨專案勾稽護欄：本輪工作涉及多個專案（{'、'.join(scope_projs)}）且有實質改檔／報告交付，"
@@ -1824,6 +2380,20 @@ def evaluate_stop_guards(
                     return msg, "cross-project-scope"
                 doc["hook_state"]["acked_written_projects"] = list(doc["hook_state"].get("written_projects") or [])
 
+        # 3. 防線 4（Antigravity 主動交接水位閉環）：首次跨入黃燈／紅燈時於階段收尾一次性提醒模型主動起草交接
+        if meta["is_agy"]:
+            cur_wl = evaluate_waterline(doc["metrics"])
+            prev_wl = str(doc["hook_state"].get("notified_waterline") or "green")
+            if WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0):
+                ack_payload = {"kind": "agy-waterline", "waterline": cur_wl}
+                if ack_out is not None:
+                    ack_out.clear()
+                    ack_out.update(ack_payload)
+                if commit_waterline:
+                    _apply_stop_guard_ack_to_doc(doc, ack_payload)
+                save_anchors(doc, env=env, state_dir=sdir, home=home)
+                return waterline_notice(doc["metrics"], agent="agy"), f"agy-waterline-{cur_wl}"
+
         save_anchors(doc, env=env, state_dir=sdir, home=home)
         return None, None
 
@@ -1832,6 +2402,7 @@ def check_waterline_transition(
     payload: dict[str, Any],
     *,
     agent: str = "claude",
+    deliver: Callable[[str], None] | None = None,
     env: dict[str, str] | None = None,
     state_dir: Path | None = None,
     home: Path | None = None,
@@ -1851,9 +2422,14 @@ def check_waterline_transition(
         cur_wl = evaluate_waterline(doc["metrics"])
         prev_wl = str(doc["hook_state"].get("notified_waterline") or "green")
         if WATERLINE_RANK.get(cur_wl, 0) > WATERLINE_RANK.get(prev_wl, 0):
+            notice = waterline_notice(doc["metrics"], agent=agent)
+            if deliver is None:
+                return notice  # 純查詢不能代表已通知
+            # 持鎖輸出，避免平行 Stop 重送。輸出失敗則保留下一輪重試。
+            deliver(notice)
             doc["hook_state"]["notified_waterline"] = cur_wl
             save_anchors(doc, env=env, state_dir=sdir, home=home)
-            return waterline_notice(doc["metrics"], agent=agent)
+            return notice
         return ""
 
 
