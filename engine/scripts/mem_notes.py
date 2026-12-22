@@ -232,7 +232,7 @@ def write_note(
         meta: dict[str, Any] = {
             "id": nid, "title": ttl, "status": "active", "decided_by": who, "domain": proj_domain,
             "valid_from": today, "recorded_at": date.today().isoformat(), "invalid_at": None, "superseded_by": None,
-            "source": source.strip() or None, "tags": [t.strip() for t in (tags or []) if t.strip()],
+            "source": mem.redact(source.strip(), state_dir=state_dir, env=env) or None, "tags": [t.strip() for t in (tags or []) if t.strip()],
             "kind": kind, "verified": "true" if who == "user" else "false", "session": session.strip() or None,
         }
         mem._atomic_write_text(target, mem.format_decision_file(meta, body))
@@ -622,6 +622,7 @@ def backfill_excerpt(state_dir: Path, project_id: str, key: str, *, max_bytes: i
     rows = session_rows(state_dir, pid, key, domain)
     if not rows:
         return {"ok": False, "error": f"找不到 {key} 的對話原文"}
+    rows = [(did, role, mem.redact(body, state_dir=state_dir, env=env)) for did, role, body in rows]
     parts: list[str] = []
     budget = max_bytes
     head_tag, reply_tag = "【開頭的要求】", "【助理】"

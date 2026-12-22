@@ -452,8 +452,19 @@ def search(
         keep -= 1
     budget = max(0, room(keep)) // keep
     for d, row in zip(picked[:keep], rows[:keep]):
-        row["snippet"] = _snippet(d["_text"], d["_hits"], d["_idf"], budget) if budget >= 8 else ""
+        if budget >= 8:
+            row["snippet"] = _snippet(*_safe_text(d, terms, state_dir, env), d["_idf"], budget)
     return _result(pid, target_domain, query, rows[:keep], omitted=len(rows) - keep)
+
+
+def _safe_text(d: dict[str, Any], terms: list[dict[str, Any]], state_dir: Path,
+               env: dict[str, str] | None) -> tuple[str, dict[str, list[int]]]:
+    """節錄用的內文。對話原文庫不會重建，可能是舊遮罩規則寫的：取節錄前先整篇再遮，命中位置跟著重算。"""
+    text = mem.redact(d["_text"], state_dir=state_dir, env=env)
+    if text == d["_text"]:
+        return text, d["_hits"]
+    low = text.lower()
+    return text, {t["t"]: ps for t in terms if t["t"] in d["_hits"] and (ps := _positions(t, low))}
 
 
 def _neg_date(d: dict[str, Any]) -> int:
@@ -491,12 +502,12 @@ def _find_doc(state_dir: Path, pid: str, doc_id: str, domain: str) -> tuple[dict
     return None, None
 
 
-def _head_line(state_dir: Path, pid: str, doc: dict[str, Any]) -> str:
+def _head_line(state_dir: Path, pid: str, doc: dict[str, Any], env: dict[str, str] | None) -> str:
     sup_by = load_marks(state_dir, pid).get(doc["doc_id"])
     superseded = doc["status"] == "superseded" or bool(doc.get("invalid_at")) or sup_by is not None
     row = {"id": doc["doc_id"], "date": str(doc.get("valid_from") or "")[:10], "kind": doc["kind"],
            "superseded": superseded, "superseded_by": sup_by or doc.get("superseded_by") or "",
-           "unverified": doc["kind"] in AGENT_KINDS and doc.get("decided_by") != "user", "snippet": doc.get("title") or ""}
+           "unverified": doc["kind"] in AGENT_KINDS and doc.get("decided_by") != "user", "snippet": mem.redact(doc.get("title") or "", state_dir=state_dir, env=env)}
     return format_line(0, row).split(". ", 1)[1]
 
 
@@ -525,9 +536,10 @@ def context(state_dir: Path, project_id: str, doc_id: str, *, query: str = "", b
     doc, db = _find_doc(state_dir, pid, doc_id, target_domain)
     if doc is None or db is None:
         return {"ok": False, "error": NOT_FOUND, "text": ""}
-    lines = [_head_line(state_dir, pid, doc)]
+    lines = [_head_line(state_dir, pid, doc, env)]
     if doc["kind"] != "episodic":
-        lines.append(_focus(doc.get("body") or doc.get("why") or "", query, max_bytes - len(lines[0].encode("utf-8")) - 8))
+        body = mem.redact(doc.get("body") or doc.get("why") or "", state_dir=state_dir, env=env)
+        lines.append(_focus(body, query, max_bytes - len(lines[0].encode("utf-8")) - 8))
         return {"ok": True, "id": doc_id, "text": "\n".join(lines)}
     forgotten = mem.load_forgotten(state_dir, pid)
     with contextlib.closing(mem._ro_connect(db)) as conn:
@@ -538,7 +550,8 @@ def context(state_dir: Path, project_id: str, doc_id: str, *, query: str = "", b
     lo, hi = max(0, pos - max(0, before)), min(len(rows), pos + max(0, after) + 1)
     side = max(160, (max_bytes // 2) // max(1, hi - lo - 1)) if hi - lo > 1 else 0
     for i in range(lo, hi):
-        did, role, body = rows[i]
+        did, role, raw = rows[i]
+        body = mem.redact(raw, state_dir=state_dir, env=env)
         who = "使用者" if role == "user" else "助理"
         if i == pos:
             lines.append(f"▶ {who}：" + _focus(body, query, max_bytes // 2))
@@ -556,10 +569,10 @@ def get(state_dir: Path, project_id: str, doc_id: str, *, max_bytes: int = 0, do
     doc, _ = _find_doc(state_dir, pid, doc_id, mem_notes.proj_domain_of(state_dir, pid, domain, env))
     if doc is None:
         return {"ok": False, "error": NOT_FOUND, "text": ""}
-    body = doc.get("body") or ""
+    body = mem.redact(doc.get("body") or "", state_dir=state_dir, env=env)
     src = mem.status_proj_dir(state_dir, pid) / str(doc.get("rel_path") or "")
     if doc["kind"] != "episodic" and src.is_file() and not mem.is_excluded_path(src):
         with contextlib.suppress(OSError):
             body = mem.redact(src.read_text(encoding="utf-8-sig", errors="replace"), state_dir=state_dir, env=env)
-    text = _head_line(state_dir, pid, doc) + "\n" + body.strip()
+    text = _head_line(state_dir, pid, doc, env) + "\n" + body.strip()
     return {"ok": True, "id": doc_id, "text": _clip_bytes(text, max_bytes) if max_bytes > 0 else text}

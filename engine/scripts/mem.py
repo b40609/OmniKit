@@ -42,7 +42,7 @@ NOW_END = "<!-- omnikit-mem:decisions:end -->"
 INDEX_SCHEMA, EPISODIC_SCHEMA = 1, 1
 
 _PRIVATE_TAG_RE = re.compile(r"(?is)<private>.*?</private>")
-_URL_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^:\s/@]{1,64}):([^@\s/]{1,128})@")
+_URL_CRED_RE = re.compile(r"(?<![A-Za-z0-9+.-])([A-Za-z][A-Za-z0-9+.-]{0,31}://)([^:\s/@]{1,64}):([^@\s/]{1,128})@")
 _VENDOR_SECRET_RES = (
     re.compile(r"(?<![A-Za-z0-9_-])sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_-]{12,}|[A-Za-z0-9]{16,})"),
     re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{30,})"),
@@ -242,7 +242,7 @@ def list_decisions(state_dir: Path, project_id: str) -> list[dict[str, Any]]:
 
 
 def compute_source_digest(state_dir: Path, project_id: str, domain: str) -> str:
-    """遞迴掃描真相檔 decisions／pitfalls／summaries 的 *.md（排序 relpath|size|mtime_ns）＋ project_id ＋ domain ＋ hv1。"""
+    """遞迴掃描真相檔 decisions／pitfalls／summaries 的 *.md（排序 relpath|size|mtime_ns）＋ project_id ＋ domain ＋ hv1 ＋遮罩規則版本（規則變嚴時舊索引要重建）。"""
     pdir, h, rows = status_proj_dir(state_dir, project_id), hashlib.sha256(), []
     for sub in ("decisions", *mem_notes.NOTE_FOLDERS):
         for p in ((pdir / sub).rglob("*.md") if (pdir / sub).is_dir() else ()):
@@ -251,7 +251,7 @@ def compute_source_digest(state_dir: Path, project_id: str, domain: str) -> str:
                 rows.append(f"{p.relative_to(pdir / sub).as_posix() if sub == 'decisions' else p.relative_to(pdir).as_posix()}|{st.st_size}|{st.st_mtime_ns}")
     for r in sorted(rows):
         h.update((r + "\n").encode())
-    h.update(f"pid={project_id}|domain={domain}|ver={HOT_VERSION}\n".encode())
+    h.update(f"pid={project_id}|domain={domain}|ver={HOT_VERSION}|redact={cred_redact.RULES_VERSION}\n".encode())
     return h.hexdigest()
 
 
@@ -696,13 +696,18 @@ def recall(
                         hits.append(_hit_row(sup_id, cur_pid, "decision", str(newer.get("status") or "active"),
                                              str(newer.get("title") or sup_id), str(newer.get("why") or ""),
                                              str(newer.get("revisit_when") or ""), str(newer.get("valid_from") or "")[:10],
-                                             doc["tree_context"], score, str(newer.get("why") or "")[:200], f"原命中 {doc['doc_id']} 已被 {sup_id} 取代"))
+                                             doc["tree_context"], score, str(newer.get("why") or ""), f"原命中 {doc['doc_id']} 已被 {sup_id} 取代"))
                     continue
                 if doc["doc_id"] not in seen_ids:
                     seen_ids.add(doc["doc_id"])
                     hits.append(_hit_row(doc["doc_id"], cur_pid, doc["kind"], doc["status"], doc["title"], doc["why"],
-                                         doc["revisit_when"], doc["valid_from"], doc["tree_context"], score, (doc["body"] or doc["why"])[:240]))
-    return {"ok": True, "project_id": pid, "domain": target_domain, "results": sorted(hits, key=lambda r: (-float(r["score"]), r["doc_id"]))[:limit]}
+                                         doc["revisit_when"], doc["valid_from"], doc["tree_context"], score, doc["body"] or doc["why"]))
+    top = sorted(hits, key=lambda r: (-float(r["score"]), r["doc_id"]))[:limit]
+    for row in top:  # 決策檔與對話原文庫可能是舊規則寫的：輸出前再遮一次，截短放在遮罩之後
+        for field in ("title", "why", "revisit_when", "snippet"):
+            row[field] = redact(str(row[field] or ""), state_dir=state_dir, env=e)
+        row["snippet"] = row["snippet"][:240]
+    return {"ok": True, "project_id": pid, "domain": target_domain, "results": top}
 
 
 def decide(
@@ -724,16 +729,16 @@ def decide(
         ymd = day.replace("-", "")
         used = max((int(m.group(2)) for d in list_decisions(state_dir, pid)
                     if (m := _DECISION_ID_RE.match(str(d["meta"].get("id") or ""))) and m.group(1) == ymd), default=0)
-        clean_slug = _SLUG_RE.sub("-", (slug or title).strip().lower()).strip("-")[:40] or "decision"
+        safe_title = redact(title.strip(), state_dir=state_dir, env=env)  # 代號也是檔名，要從遮過的標題取
+        clean_slug = _SLUG_RE.sub("-", redact(slug.strip(), state_dir=state_dir, env=env).lower() or safe_title.lower()).strip("-")[:40] or "decision"
         did = f"D-{ymd}-{used + 1:02d}-{clean_slug}"
         target = status_proj_dir(state_dir, pid) / "decisions" / day[:4] / f"{did}.md"
         meta: dict[str, Any] = {
-            "id": did, "title": redact(title.strip(), state_dir=state_dir, env=env), "status": status_val,
-            "decided_by": decided_by.strip().lower(), "domain": proj_domain, "valid_from": day,
+            "id": did, "title": safe_title, "status": status_val, "decided_by": decided_by.strip().lower(), "domain": proj_domain, "valid_from": day,
             "recorded_at": date.today().isoformat(), "invalid_at": None, "supersedes": sup_list,
             "superseded_by": None, "why": redact(why.strip(), state_dir=state_dir, env=env),
             "revisit_when": redact(revisit_when.strip(), state_dir=state_dir, env=env),
-            "source": source.strip() or None, "tags": [t.strip() for t in (tags or []) if t.strip()],
+            "source": redact(source.strip(), state_dir=state_dir, env=env) or None, "tags": [t.strip() for t in (tags or []) if t.strip()],
         }
         _atomic_write_text(target, format_decision_file(meta, redact(body, state_dir=state_dir, env=env)))
         superseded_paths: list[str] = []

@@ -578,7 +578,8 @@ def build_parser() -> argparse.ArgumentParser:
     return ap
 
 
-def _list_rows(state_dir: Path, pid: str, kind: str, limit: int, domain: str = "") -> list[dict[str, Any]]:
+def _list_rows(state_dir: Path, pid: str, kind: str, limit: int, domain: str = "",
+               env: dict[str, str] | None = None) -> list[dict[str, Any]]:
     """列出踩坑、摘要、決策；給了 domain 就只列來源領域對得上的（專案改過領域後，舊領域寫的不列）。"""
     rows: list[dict[str, Any]] = []
 
@@ -601,7 +602,10 @@ def _list_rows(state_dir: Path, pid: str, kind: str, limit: int, domain: str = "
             rows.append({"id": m["id"], "kind": "decision", "date": str(m.get("valid_from") or "")[:10],
                          "status": m.get("status"), "by": m.get("decided_by"), "session": "", "title": m.get("title") or ""})
     rows.sort(key=lambda r: (r["date"], str(r["id"])), reverse=True)
-    return rows[: max(1, limit)]
+    rows = rows[: max(1, limit)]
+    for r in rows:
+        r["title"] = mem.redact(str(r["title"]), state_dir=state_dir, env=env)
+    return rows
 
 
 def _run_optional_cmd(
@@ -804,7 +808,7 @@ def main(argv: list[str] | None = None, *, cwd: str | Path | None = None, env: d
             if res.get("ok"):
                 res["text"] = f"{res['text']}\n\n看完上面的節錄，寫一到三句摘要後執行：\n{res['next']}\n（不想補就跑 backfill --skip）"
     elif args.cmd == "list":
-        rows = _list_rows(state, pid, args.kind, args.limit, domain)
+        rows = _list_rows(state, pid, args.kind, args.limit, domain, dict(e))
         res = {"ok": True, "results": rows, "text": "\n".join(
             f"{r['id']}｜{r['date']}｜{mem_search.KIND_LABELS.get(str(r['kind']), r['kind'])}｜{r['status']}｜{r['by']}｜{r['title']}"
             for r in rows) or "（沒有紀錄）"}
