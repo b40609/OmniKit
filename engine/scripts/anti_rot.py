@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cred_redact
 import mem_gate
 
 ANTIROT_SENTINEL_BEGIN = "⟦omnikit-antirot v1"
@@ -150,7 +151,8 @@ _SENSITIVE_KEY_SUFFIX_TOKENS = (
 _SENSITIVE_KEY_PAIR_TOKENS = frozenset(
     {("api", "key"), ("private", "key"), ("secret", "key"), ("access", "key")}
 )
-_SENSITIVE_ZH_KEY_SUFFIXES = ("金鑰", "密鑰", "密碼", "憑證")
+_SENSITIVE_ZH_KEY_SUFFIXES = ("金鑰", "密鑰", "密碼", "憑證", "帳密", "私鑰", "口令")
+_PROSE_VALUE_ZH_KEYS = ("帳密", "私鑰", "口令")
 _NON_SECRET_LITERAL_VALS = frozenset(
     {"true", "false", "none", "null", "yes", "no", "ok", "無", "否", "是", "空"}
 )
@@ -158,7 +160,7 @@ _KV_SEP_RE = re.compile(r"[:=：＝]")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _UNMASKED_ASCII_SECRET_RESIDUAL_RE = re.compile(r"(?<![A-Za-z0-9_/\\.-])[A-Za-z0-9_+/=-]{12,}(?![A-Za-z0-9_/\\.-])")
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
-_NEXT_KV_START_RE = re.compile(r"(?:['\"`]?[A-Za-z0-9][A-Za-z0-9_.-]{0,63}['\"`]?|金鑰|密鑰|密碼|憑證)\s*[:=：＝]")
+_NEXT_KV_START_RE = re.compile(r"(?:['\"`]?[A-Za-z0-9][A-Za-z0-9_.-]{0,63}['\"`]?|金鑰|密鑰|密碼|憑證|帳密|私鑰|口令)\s*[:=：＝]")
 _KV_TRAILING_STRIP_CHARS = frozenset("\",;{}[]()<>，。；（）")
 _KV_ASCII_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _KV_QUOTED_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-")
@@ -402,8 +404,10 @@ def _redact_kv_assignments(text: str) -> tuple[str, bool, bool]:
         if not key or not _is_sensitive_key(key):
             continue
         val_start = sep_pos + 1
-        while val_start < n and text[val_start] in " \t":
+        while val_start < n and text[val_start] in cred_redact.HSPACE:
             val_start += 1
+        if key.endswith(_PROSE_VALUE_ZH_KEYS) and val_start < n and _CJK_CHAR_RE.match(text[val_start]):
+            continue  # 「帳密：不要寫進檔案」是指示不是值；夾在裡面的代碼已由 cred_redact 遮掉
         val_end, repl, ambiguous = _scan_kv_value_span(text, val_start)
         if ambiguous:
             unsafe = True
@@ -437,7 +441,7 @@ def redact_sensitive(text: str) -> str:
         return ""
     for pat, repl in _REDACT_RES:
         s = pat.sub(repl, s)
-    s, _, _ = _redact_kv_assignments(s)
+    s, _, _ = _redact_kv_assignments(cred_redact.redact(s, span_mark=cred_redact.SPAN_MARK))
     return s
 
 
@@ -1344,12 +1348,15 @@ def _record_user_prompt(
     _scan_prompt_for_registered_projects(cleaned, reg_projects, doc["touched_projects"])
 
 
+_QUOTED_MARK_RE = re.compile(r"""(["'`]?)\[REDACTED(?:_[A-Z]+)?\]\1""")
+
+
 def _sanitize_safety_decision_text(raw_seg: str, *, limit: int | None = 120) -> str:
     """對單句安全定案執行機密遮罩；若含未成功遮罩、邊界不確定或疑似殘留密文之敏感賦值則整句拒收（P1-A）。"""
     s = str(raw_seg or "")
     for pat, repl in _REDACT_RES:
         s = pat.sub(repl, s)
-    safe_seg, found_kv, unsafe_kv = _redact_kv_assignments(s)
+    safe_seg, found_kv, unsafe_kv = _redact_kv_assignments(cred_redact.redact(s, span_mark=cred_redact.SPAN_MARK))
     safe_seg = safe_seg.strip()
     if not safe_seg or safe_seg == "[REDACTED]" or unsafe_kv:
         return ""
@@ -1361,6 +1368,12 @@ def _sanitize_safety_decision_text(raw_seg: str, *, limit: int | None = 120) -> 
         residual = _NEXT_KV_START_RE.sub(" ", residual)
         if _UNMASKED_ASCII_SECRET_RESIDUAL_RE.search(residual):
             return ""
+    if limit is not None:
+        # 截斷點落在遮罩記號內時，延到記號（含收尾引號）結束；切半的記號下次載入會被當成不安全而整句消失
+        for m in _QUOTED_MARK_RE.finditer(safe_seg):
+            if m.start() < limit < m.end():
+                limit = m.end()
+                break
     return safe_seg[:limit].strip()
 
 
@@ -1391,6 +1404,8 @@ def _resume_excerpts(cleaned: str) -> dict[str, str]:
     cleaned = redact_sensitive(cleaned)
     parts: list[str] = []
     for segment in re.split(r"[\n。；]+", cleaned):
+        if cred_redact.SPAN_MARK in segment:
+            continue  # 值含空白，邊界是推定的：同句不留節錄
         floor = cursor = 0
         pieces = []
         has_sensitive_key = False

@@ -27,7 +27,7 @@ uv run --with ruff ruff check <修改的 .py 檔>
    - `engine/scripts/homes.py`：多帳號設定目錄與沙盒隔離。
 3. 確定性護欄與考卷鎖：
    - `engine/scripts/harness_hooks.py`：擋 `--no-verify` 與機密讀取、Stop 守衛。
-   - `engine/scripts/anti_rot.py`：壓縮防失真錨點；`engine/scripts/thread_triage.py`：高風險對話探針。
+   - `engine/scripts/anti_rot.py`：壓縮防失真錨點；`engine/scripts/cred_redact.py`：交接與記憶摘要共用的帳密遮罩；`engine/scripts/thread_triage.py`：高風險對話探針。
    - `engine/scripts/claim_check.py`：擋未查證的「做不到」。
    - `engine/scripts/done_check.py`：完工回執。
    - `engine/scripts/fs_guard.py`：唯讀任務雜湊守衛。

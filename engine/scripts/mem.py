@@ -27,6 +27,7 @@ from typing import Any
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cred_redact
 import harness_hooks
 import mem_gate
 import privacy_rules
@@ -144,6 +145,7 @@ def redact(text: str, *, state_dir: Path | None = None, env: dict[str, str] | No
     s = _URL_CRED_RE.sub(r"\1«redacted»:«redacted»@", s)
     for pat in _VENDOR_SECRET_RES:
         s = pat.sub("«redacted»", s)
+    s = cred_redact.redact(s, "«redacted»")
     return _HEX32_RE.sub("«redacted»", _KV_SECRET_RE.sub(r"\1«redacted»", s))
 
 
