@@ -5,6 +5,7 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
@@ -24,8 +25,8 @@ HOOKS = (*codex_hooks.SCRIPTS, claude_allow.DELEGATION)
 LABELS = {"PreCompact": "pre_compact", "PreToolUse": "pre_tool_use", "SessionStart": "session_start", "Stop": "stop"}
 
 
-def _git(repo: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(repo), "-c", "user.name=example", "-c", "user.email=example@example.invalid", *args],
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(cwd), "-c", "core.longpaths=true", "-c", "user.name=example", "-c", "user.email=example@example.invalid", *args],
                    check=True, capture_output=True, timeout=60)
 
 
@@ -57,9 +58,16 @@ def _wired(config: Path) -> tuple[bool, str]:
 
 
 @pytest.fixture
-def machine(tmp_path: Path):
+def work_tmp():
+    """CI 的 Windows 測試故意放在超長路徑下，pytest 的 tmp_path 會深到 git 進不去，改用短名資料夾。"""
+    with tempfile.TemporaryDirectory(prefix="ch_", ignore_cleanup_errors=True) as d:
+        yield Path(d)
+
+
+@pytest.fixture
+def machine(work_tmp: Path):
     """開發 repo＋乾淨副本 current，兩個 Codex 設定目錄。"""
-    home, repo, state = tmp_path / "home", tmp_path / "repo", tmp_path / "home" / ".omnikit"
+    home, repo, state = work_tmp / "home", work_tmp / "repo", work_tmp / "home" / ".omnikit"
     (repo / "data" / "rules").mkdir(parents=True)
     (repo / "data" / "rules" / "baseline.md").write_text("# 安全底線\n", encoding="utf-8")
     (repo / "data" / "mcp").mkdir(parents=True)
@@ -67,12 +75,11 @@ def machine(tmp_path: Path):
     (repo / "engine" / "scripts").mkdir(parents=True)
     for script in HOOKS:
         shutil.copy(ROOT / "engine" / "scripts" / script, repo / "engine" / "scripts" / script)
-    _git(repo, "init", "--quiet")
+    _git(repo, "init", "--quiet", "--template=")
     _git(repo, "add", "-A")
     _git(repo, "commit", "--quiet", "-m", "seed")
     state.mkdir(parents=True)
-    subprocess.run(["git", "clone", "--quiet", "--no-hardlinks", str(repo), str(state / "current")],
-                   check=True, capture_output=True, timeout=60)
+    _git(state, "clone", "--quiet", "--no-hardlinks", "--template=", str(repo), str(state / "current"))
     (state / "config.json").write_text(json.dumps({"dev_link": False, "agents": ["codex"], "repo": str(repo)}), encoding="utf-8")
     settings = home / ".t3" / "userdata" / "settings.json"
     settings.parent.mkdir(parents=True)
