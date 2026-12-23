@@ -149,7 +149,7 @@ def _row(kind: str, meta: dict[str, Any], body: str, *, state_dir: Path, env: di
     status_v = str(meta.get("status") or "active").strip().lower() or "active"
     if status_v == "active" and meta.get("invalid_at"):
         status_v = "superseded"
-    preview = mem.redact(" ".join(str(body or "").split()), state_dir=state_dir, env=env)
+    preview = " ".join(mem.redact(str(body or ""), state_dir=state_dir, env=env).split())  # 先遮再併行：併成一行會認不出「下一行是密碼」
     if len(preview) > BODY_PREVIEW_CHARS:
         preview = preview[:BODY_PREVIEW_CHARS].rstrip() + "…"
     return {

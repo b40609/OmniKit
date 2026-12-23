@@ -487,13 +487,16 @@ def collect_project_considered(state_dir: Path, project_id: str) -> dict[str, An
     except OSError as exc:
         return {"status": "error", "reason": str(exc), "open": 0, "items": []}
 
+    def safe(val: Any) -> str | None:  # 帳本只增不改，舊列可能是舊遮罩規則寫的
+        return mem.redact(str(val), state_dir=state_dir) if val else None
+
     items = [
         {
             "id": str(r["id"]),
             "date": str(r.get("date") or "")[:10],
-            "text": str(r.get("text") or ""),
-            "reason": r.get("reason"),
-            "revisit_when": r.get("revisit_when"),
+            "text": safe(r.get("text")) or "",
+            "reason": safe(r.get("reason")),
+            "revisit_when": safe(r.get("revisit_when")),
             "state": str(r.get("state") or "open"),
             "provider": str(r.get("provider") or "claude"),
         }
