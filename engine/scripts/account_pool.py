@@ -2097,55 +2097,19 @@ def due_alert(state, now=None, env=None):
     return "帳號警示：" + "；".join(fresh[:3]) + "（看細節：uv run engine/scripts/account_pool.py status）"
 
 
-def send_notification(alerts, mode="hook", *, env=None, runner=None, poster=None):
-    """依使用者偏好的通知管道發送警示：none / hook / desktop（Windows Toast）/ webhook（讀環境變數）。"""
-    env = os.environ if env is None else env
-    if not alerts or mode in ("none", "hook"):
-        return {"sent": False, "mode": mode, "reason": "無警示或由對話 hook 顯示"}
-    body = "；".join(a["message"] for a in alerts[:3])
-    if mode == "desktop":
-        if os.name != "nt" and runner is None:
-            return {"sent": False, "mode": mode, "reason": "桌面 Toast 目前只在 Windows 實作"}
-        ps_msg = body.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("'", "''")
-        script = (
-            "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
-            "$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent("
-            "[Windows.UI.Notifications.ToastTemplateType]::ToastText02);"
-            "$t = $xml.GetElementsByTagName('text');"
-            "$t.Item(0).AppendChild($xml.CreateTextNode('OmniKit 帳號警示')) > $null;"
-            f"$t.Item(1).AppendChild($xml.CreateTextNode('{ps_msg}')) > $null;"
-            "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);"
-            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('OmniKit').Show($toast)"
-        )
-        if runner is not None:
-            ok = runner(script)
-            return {"sent": bool(ok), "mode": mode, "reason": None if ok else "桌面通知執行失敗"}
-        try:
-            r = subprocess.run(["powershell", "-NoProfile", "-Command", script], capture_output=True, timeout=10, check=False,
-                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
-            return {"sent": r.returncode == 0, "mode": mode, "reason": None if r.returncode == 0 else f"exit {r.returncode}"}
-        except (OSError, subprocess.SubprocessError) as e:
-            return {"sent": False, "mode": mode, "reason": str(e)}
-    if mode == "webhook":
-        url = (env.get("OMNIKIT_NOTIFY_WEBHOOK_URL") or "").strip()
-        if not url:
-            return {"sent": False, "mode": mode, "reason": "未設定環境變數 OMNIKIT_NOTIFY_WEBHOOK_URL"}
-        if not url.startswith(("https://", "http://127.0.0.1", "http://localhost")):
-            return {"sent": False, "mode": mode, "reason": "Webhook 網址必須是 https://（或本機 127.0.0.1）"}
-        payload = json.dumps({"title": "OmniKit 帳號警示", "message": body, "count": len(alerts)}, ensure_ascii=False).encode("utf-8")
-        if poster is not None:
-            ok = poster(url, payload)
-            return {"sent": bool(ok), "mode": mode, "reason": None if ok else "webhook 推播失敗"}
-        import urllib.error
-        import urllib.request
+def send_notification(alerts, mode="hook", *, env=None, state_dir=None, runner=None, poster=None):
+    """依使用者偏好的通知管道發送警示：none / hook / desktop（Windows Toast）/ webhook / telegram（委託共用 notify.py）。"""
+    import notify as notify_mod  # type: ignore
 
-        req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json", "User-Agent": "omnikit-pool"})
-        try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
-                return {"sent": 200 <= resp.status < 300, "mode": mode, "reason": None}
-        except (urllib.error.URLError, OSError, TimeoutError) as e:
-            return {"sent": False, "mode": mode, "reason": str(e)}
-    return {"sent": False, "mode": mode, "reason": f"不支援的通知模式：{mode}"}
+    return notify_mod.send_notification(
+        alerts,
+        mode=mode,
+        title="OmniKit 帳號警示",
+        env=env,
+        state_dir=state_dir,
+        runner=runner,
+        poster=poster,
+    )
 
 
 # ---------- 文字格式化 ----------
