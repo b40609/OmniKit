@@ -85,7 +85,7 @@ PARTS = re.compile(r'"([^"]+)" run --quiet --script "([^"]+)"')
 # 2026-12 以前退回 uv run 時寫成 `& [ ! -f … ] || …`：sh 語法前面加了 pwsh 的 &，兩種 shell 都是語法錯誤，hook 不會執行
 _BROKEN_PREFIX = "& [ "
 _PWSH_UV = re.compile(r"; & '((?:[^']|'')+)' run --quiet --script ")
-_SCRIPT_TOKEN = re.compile(r"run --quiet --script (\"[^\"]+\"|'(?:[^']|'')+'|\S+)")
+_SCRIPT_TOKEN = re.compile(r"run --quiet --script (\"[^\"]+\"|'(?:[^']|'')+'|[^\s;]+)")
 
 
 def script_of(command: str) -> str | None:

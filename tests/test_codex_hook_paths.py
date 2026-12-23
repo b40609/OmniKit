@@ -17,6 +17,7 @@ import claude_allow
 import codex_hooks
 import doctor
 import homes
+import hook_python
 import sync
 
 HOOKS = (*codex_hooks.SCRIPTS, claude_allow.DELEGATION)
@@ -133,6 +134,15 @@ def test_check_lists_codex_hook_path_changes_and_matches_sync(machine):
         ok, why = _wired(config)
         assert not ok and "尚未信任" in why
     assert not any("Codex hook" in line for line in run(check_only=True)[1])
+
+
+def test_script_path_is_read_from_every_shell_form():
+    """三種寫法都要讀出一樣的腳本路徑；sh 寫法的路徑後面緊接 `;`，不可算進去。"""
+    py, uv, script = "/usr/bin/python3", "/usr/bin/uv", "/opt/omnikit/engine/scripts/harness_hooks.py"
+    for make in (hook_python.sh_command, hook_python.pwsh_command):
+        assert codex_hooks.script_of(make(py, uv, script)) == script
+        assert codex_hooks.script_of(make(py, uv, script.replace("omnikit", "omni kit"))) == script.replace("omnikit", "omni kit")
+    assert codex_hooks.script_of(hook_python.uv_command(uv, script)) == script
 
 
 def test_dev_link_and_first_install_hook_paths(machine):
