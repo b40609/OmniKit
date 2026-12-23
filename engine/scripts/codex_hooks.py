@@ -361,6 +361,35 @@ def main() -> int:
         return 1
 
 
+def plan(text: str, scripts, scripts_root: Path | None = None) -> tuple[str, list[tuple[str, str | None, str]]]:
+    """算出要寫的內容與變動清單 [(腳本, 舊的腳本路徑或 None, 新的腳本路徑)]，不寫檔；預覽與實際套用共用這一份。"""
+    changes = []
+    for script in scripts:
+        command = codex_command(script, scripts_root)
+        new = add(text, command, script)
+        if new is None:
+            continue
+        old = next((h.get("command", "") for g in event_groups(tomllib.loads(text), ALL_EVENTS[script])
+                    for h in g.get("hooks", []) if is_ours(h, script)), None)
+        changes.append((script, None if old is None else script_of(old) or old, script_of(command) or command))
+        text = new
+    return text, changes
+
+
+def describe(changes, config: Path) -> list[str]:
+    """變動清單的說明，一支一行；指令一變 Codex 就要重新信任，所以連腳本路徑一起印。"""
+    lines = []
+    for script, old, new in changes:
+        if old is None:
+            what = f"新增 Codex hook（{HOOK_NAMES[script]}）：{new}"
+        elif old == new:
+            what = f"更新 Codex hook 指令（{HOOK_NAMES[script]}，腳本路徑不變）：{new}"
+        else:
+            what = f"變更 Codex hook 路徑（{HOOK_NAMES[script]}）：{old} -> {new}"
+        lines.append(f"{what} @ {config}（要在 Codex 重新信任）")
+    return lines
+
+
 def names(scripts) -> str:
     return "、".join(HOOK_NAMES[s] for s in scripts)
 
@@ -391,13 +420,9 @@ def apply(args: argparse.Namespace) -> int:
     if not args.config.parent.exists():
         print("沒有 Codex 的設定資料夾，略過 Codex 的 hook。")
         return 0
-    added = []
     scripts = (*SCRIPTS, DELEGATION) if getattr(args, "include_delegation", False) else SCRIPTS
-    for script in scripts:
-        new = add(text, codex_command(script), script)
-        if new is not None:
-            text = new
-            added.append(script)
+    text, changes = plan(text, scripts, getattr(args, "scripts_root", None))
+    added = [script for script, _, _ in changes]
     if not added:
         print("Codex 的 OmniKit hook 已是最新。")
         return 0

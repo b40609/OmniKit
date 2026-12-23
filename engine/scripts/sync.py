@@ -1584,8 +1584,12 @@ def codex_cli_cmd(env: Env) -> list[str] | None:
 
 
 def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str, dict],
-                             retired_mcp: set[str] = frozenset(), check_only: bool = False) -> list[str]:
+                             retired_mcp: set[str] = frozenset(), check_only: bool = False,
+                             target_root: Path | None = None) -> list[str]:
     diffs = []
+    # hook 路徑跟 Claude、Antigravity 一樣指向 target_root，不看這次是從哪一份 repo 執行：
+    # 路徑一變，Codex 的信任指紋就失效，使用者重新信任前護欄都不會跑
+    hook_scripts_root = (target_root or env.target_root()) / "engine" / "scripts"
     allowed = edition.approver(env.state, env.repo)
     wanted = {}
     managed_approval_servers = set()
@@ -1690,9 +1694,16 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                     except (tomllib.TOMLDecodeError, OSError) as exc:
                         diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 設定（{exc}），已略過")
                         continue
+        try:
+            _, hook_changes = codex_hooks.plan(codex_hooks.read(cfg_path)[0],
+                                               (*codex_hooks.SCRIPTS, claude_allow.DELEGATION), hook_scripts_root)
+        except (tomllib.TOMLDecodeError, ValueError, OSError, UnicodeDecodeError) as exc:
+            diffs.append(f"警告：{cfg_path} 無法套用 Codex hook（{exc}），已略過")
+            continue
+        diffs.extend(codex_hooks.describe(hook_changes, cfg_path))
         if not check_only:
             ns = argparse.Namespace(config=cfg_path, record=env.state / "install-record.json", uninstall=False,
-                                    include_delegation=True)
+                                    include_delegation=True, scripts_root=hook_scripts_root)
             cdir.mkdir(parents=True, exist_ok=True)
             try:
                 codex_hooks.apply(ns)
@@ -2318,7 +2329,10 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
             if do_user_plugins:
                 diffs.extend(sync_user_claude_plugins(env, claude_dirs, check_only=check_only))
         if "codex" in agents:
-            diffs.extend(sync_codex_mcp_and_hooks(env, codex_dirs, servers, retired_mcp=retired_mcp, check_only=check_only))
+            # 用 env.target_root 而不是上面的 target_root：副本這次更新失敗時後者會暫時退回 repo，
+            # hook 跟著改會讓 Codex 信任失效；副本還在就繼續指著它。--check 走的也是同一個判斷
+            diffs.extend(sync_codex_mcp_and_hooks(env, codex_dirs, servers, retired_mcp=retired_mcp, check_only=check_only,
+                                                  target_root=env.target_root(use_dev)))
         if "antigravity" in agents:
             diffs.extend(sync_antigravity_plugins(env, target_root, servers, check_only=check_only))
     elif do_user_plugins and "claude-code" in agents:
