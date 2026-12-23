@@ -18,6 +18,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import doctor
+import edition
 import homes
 import kit
 import sync
@@ -112,6 +113,27 @@ def test_init_workbench_never_touches_poison_home(work_tmp: Path, monkeypatch: p
                 assert not os.path.normcase(str(homes.canonical(Path(val)))).startswith(poison_norm)
     assert list((poison_home / ".codex").iterdir()) == []
     assert list((poison_home / ".claude").iterdir()) == []
+
+
+@pytest.mark.parametrize("answered", [None, False, True])
+def test_init_workbench_keeps_auto_approval_answer(work_tmp: Path, answered: bool | None):
+    """安裝時預設啟用工具不等於本人同意免問核准：沒回答過就維持沒回答，回答過的不被改掉；本人之後自己開關才算數。"""
+    home, state = work_tmp / "home", work_tmp / "state"
+    home.mkdir()
+    state.mkdir()
+    if answered is not None:
+        edition.record(state, "chrome_devtools", answered)
+
+    def fake_runner(_cmd: list[str], _env: dict[str, str]):
+        return 0, "ok", ""
+
+    kit.init_workbench(state, home=home, repo_root=ROOT, runner=fake_runner)
+    assert kit.load(state)["profiles"]["default"]["tools"]["chrome-devtools-mcp"]["tier"] == "resident"
+    assert edition.decided(state, "chrome_devtools") is answered
+
+    for tier, granted in (("disabled", False), ("resident", True)):
+        kit.apply_tool_toggle("chrome-devtools-mcp", tier, state=state, home=home, repo_root=ROOT, runner=fake_runner)
+        assert edition.decided(state, "chrome_devtools") is granted
 
 
 def test_codex_shadow_conflicts_matrix_and_t3code_home_full_support(work_tmp: Path):

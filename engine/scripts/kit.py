@@ -1108,8 +1108,10 @@ def apply_tool_toggle(
     home: Path | None = None,
     repo_root: Path = ROOT,
     runner=None,
+    record_consent: bool = True,
 ) -> dict[str, Any]:
-    """更新 kit.yaml 內的單項工具狀態，並實際對本機已安裝的 Agent 同步啟用或停用（指向本機鎖定版本 marketplace）。"""
+    """更新 kit.yaml 內的單項工具狀態，並實際對本機已安裝的 Agent 同步啟用或停用（指向本機鎖定版本 marketplace）。
+    record_consent=False：不是本人操作（安裝時的預設啟用），不動免問核准的同意紀錄。"""
     if tier not in ("resident", "on_demand", "disabled"):
         raise ValueError(f"不合法的 tier：{tier}")
     clean_tid = str(tool_id or "").strip()
@@ -1177,8 +1179,9 @@ def apply_tool_toggle(
 
     # 1. 若是 servers.yaml 管理的內建 MCP（如 chrome-devtools-mcp -> chrome_devtools），同步免問核准與實際 MCP server 啟停
     if tool_id == "chrome-devtools-mcp":
-        edition.record(base, "chrome_devtools", enable)
-        actions.append(f"chrome_devtools 免問核准與 MCP 狀態已設為 {'開啟' if enable else '停用並移除'}")
+        if record_consent:
+            edition.record(base, "chrome_devtools", enable)
+            actions.append(f"chrome_devtools 免問核准與 MCP 狀態已設為 {'開啟' if enable else '停用並移除'}")
         if not enable:
             codex_exe_m = shutil.which("codex") or ("codex" if runner is not None else None)
             if codex_exe_m:
@@ -1326,7 +1329,7 @@ def init_workbench(
         patch(base, active_profile=prof, onboarding_completed=(prof != "default"))
         for tid in DEFAULT_ENABLED_TOOLS:
             try:
-                res = apply_tool_toggle(tid, "resident", state=base, home=home, repo_root=repo_root, runner=runner)
+                res = apply_tool_toggle(tid, "resident", state=base, home=home, repo_root=repo_root, runner=runner, record_consent=False)
                 warns.extend(res.get("warnings") or [])
             except Exception as exc:  # noqa: BLE001
                 warns.append(f"{tid}: {exc}")
