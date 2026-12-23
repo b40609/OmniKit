@@ -441,11 +441,12 @@ windows_only = pytest.mark.skipif(not WINDOWS, reason="install.ps1 與 uninstall
 
 
 def _configs(box: Sandbox) -> dict[str, dict]:
+    consent = box.state / "consent.json"
     return {
         ".claude/settings.json": json.loads((box.home / ".claude/settings.json").read_text(encoding="utf-8")),
         ".codex/config.toml": tomllib.loads((box.home / ".codex/config.toml").read_text(encoding="utf-8")),
         ".omnikit/install-record.json": json.loads((box.state / "install-record.json").read_text(encoding="utf-8")),
-        "consent": json.loads((box.state / "consent.json").read_text(encoding="utf-8")),
+        "consent": json.loads(consent.read_text(encoding="utf-8")) if consent.is_file() else {},  # 沒人回答過就沒有這個檔
     }
 
 
@@ -541,16 +542,17 @@ def test_reinstall_is_idempotent(journey):
     configs = journey["configs"]
     assert {k for k in first.keys() | second.keys() if first.get(k) != second.get(k)} <= VOLATILE | configs["install"].keys()
     assert _without_approval(configs["reinstall"]) == _without_approval(configs["install"])
+    assert configs["reinstall"] == configs["install"]
 
 
 @windows_only
-@pytest.mark.xfail(strict=True, reason="已知問題：kit.py 的 init_workbench 預設啟用 chrome-devtools-mcp 時，"
-                                       "順便記成本人同意免問核准；重跑安裝就寫進 Claude 與 Codex 設定")
 def test_unattended_install_never_grants_auto_approval(journey):
     """docs/install.md：免問核准預設否，本人同意才寫入。全程沒有人回答過，就不該有任何同意紀錄。"""
     granted = [t for t, v in (journey["configs"]["install"]["consent"].get("auto_approve") or {}).items() if v["granted"]]
     assert granted == []
     assert "mcp__chrome_devtools" not in journey["configs"]["reinstall"][".claude/settings.json"]["permissions"]["allow"]
+    codex = journey["configs"]["reinstall"][".codex/config.toml"]["mcp_servers"]["chrome_devtools"]
+    assert "default_tools_approval_mode" not in codex
 
 
 @windows_only
