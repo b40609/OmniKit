@@ -236,7 +236,7 @@ def sh_command(py: str, uv: str, script: str) -> str:
 
 _PWSH_PY = re.compile(r"^if \(\[System\.IO\.File\]::Exists\('((?:[^']|'')+)'\)\)")
 _CMD_PY = re.compile(r'^if exist "([^"]+)" \(call ')
-_SH_PY = re.compile(r"^if \[ -x ('[^']*'|\S+) \]")
+_SH_PY_PREFIX = "if [ -x "
 
 
 def direct_python(command: str) -> str | None:
@@ -246,8 +246,16 @@ def direct_python(command: str) -> str | None:
         return m[1].replace("''", "'")
     if m := _CMD_PY.match(s):
         return m[1]
-    if m := _SH_PY.match(s):
-        return shlex.split(m[1])[0]
+    if s.startswith(_SH_PY_PREFIX):
+        lex = shlex.shlex(s[len(_SH_PY_PREFIX):], posix=True, punctuation_chars=";")
+        lex.whitespace_split = True
+        lex.commenters = ""
+        try:
+            tok = lex.get_token()
+            nxt = lex.get_token()
+        except ValueError:
+            return None
+        return tok if tok and tok != "]" and nxt == "]" else None
     return None
 
 

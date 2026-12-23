@@ -288,6 +288,11 @@ def resolve_real_repo(candidate: Path, state: Path) -> Path:
     return candidate
 
 
+def _valid_current_clone(cur: Path) -> bool:
+    """檢查 ~/.omnikit/current 是否為完整且可用的 git 執行副本，避免把殘留非 git 目錄當成有效目標。"""
+    return (cur / ".git").is_dir() and (cur / "data" / "rules" / "baseline.md").is_file() and (cur / "engine" / "scripts").is_dir()
+
+
 @dataclass
 class Env:
     home: Path
@@ -305,7 +310,7 @@ class Env:
         cfg = load_config(self.state)
         use_dev = bool(cfg.get("dev_link")) if dev is None else dev
         cur = self.state / "current"
-        if not use_dev and (cur / "data" / "rules" / "baseline.md").is_file():
+        if not use_dev and _valid_current_clone(cur):
             return cur
         return resolve_real_repo(self.repo, self.state)
 
@@ -343,7 +348,7 @@ def ensure_current_clone(repo: Path, state: Path, dev: bool = False, check_only:
     if check_only:
         if dev:
             return real_repo, []
-        return (cur if (cur / "data" / "rules" / "baseline.md").is_file() else real_repo), []
+        return (cur if _valid_current_clone(cur) else real_repo), []
     if not (real_repo / ".git").exists() or not shutil.which("git"):
         return real_repo, []
     git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
@@ -1583,9 +1588,65 @@ def codex_cli_cmd(env: Env) -> list[str] | None:
     return [exe]
 
 
+def _codex_hook_target(env: Env, fallback_root: Path, scripts: tuple[str, ...], *,
+                       use_dev: bool, check_only: bool) -> tuple[Path, dict[str, Path] | None, Path | None, list[str]]:
+    """決定 Codex hook 的腳本目錄（含逐支降級與 --check 預覽用標頭來源）。
+    - dev 模式：一律指向 real_repo。
+    - --check 且非 dev：依實際 sync 預期會建立／更新的目標預覽；預期會用 current 時搭配 real_repo 標頭，避免漏報或錯報。
+    - 實際套用且非 dev：current 合法存在時，已存在的腳本保留指 current（不破壞信任），缺檔則逐支退回 fallback_root 並告警；
+      current 不存在或為非 git 殘留目錄則全面退回 fallback_root，絕不寫入不存在的路徑。"""
+    real_repo = resolve_real_repo(env.repo, env.state)
+    cur = env.state / "current"
+    cur_scripts = cur / "engine" / "scripts"
+    repo_scripts = real_repo / "engine" / "scripts"
+    fallback_scripts = fallback_root / "engine" / "scripts"
+    if use_dev:
+        return repo_scripts, None, None, []
+    if check_only:
+        if same_path(real_repo, cur):
+            return cur_scripts, None, None, []
+        if not (real_repo / ".git").exists() or not shutil.which("git"):
+            return repo_scripts, None, None, []
+        if cur.exists() and not (cur / ".git").is_dir():
+            return repo_scripts, None, None, []
+        return cur_scripts, None, repo_scripts, []
+    if same_path(fallback_root, cur) and _valid_current_clone(cur):
+        missing = [s for s in scripts if not (cur_scripts / s).is_file() and (repo_scripts / s).is_file()]
+        if not missing:
+            return cur_scripts, None, None, []
+        if len(missing) == len(scripts):
+            return repo_scripts, None, None, [f"警告：{cur} 缺少 Codex hook 腳本（{'、'.join(missing)}），已暫時改指 {repo_scripts}"]
+        per_script = {s: (repo_scripts if s in missing else cur_scripts) for s in scripts}
+        return cur_scripts, per_script, None, [
+            f"警告：{cur} 缺少 Codex hook 腳本（{'、'.join(missing)}），這幾支暫時改指 {repo_scripts} 以免護欄失效；其餘仍保留指向 {cur_scripts}"
+        ]
+    if _valid_current_clone(cur):
+        missing = [s for s in scripts if not (cur_scripts / s).is_file()]
+        if not missing:
+            return cur_scripts, None, None, []
+        if len(missing) == len(scripts):
+            return fallback_scripts, None, None, [f"警告：{cur} 缺少 Codex hook 腳本（{'、'.join(missing)}），已暫時改指 {fallback_scripts}"]
+        per_script = {s: (fallback_scripts if s in missing else cur_scripts) for s in scripts}
+        return cur_scripts, per_script, None, [
+            f"警告：{cur} 缺少 Codex hook 腳本（{'、'.join(missing)}），這幾支暫時改指 {fallback_scripts} 以免護欄失效；其餘仍保留指向 {cur_scripts}"
+        ]
+    return fallback_scripts, None, None, []
+
+
 def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str, dict],
-                             retired_mcp: set[str] = frozenset(), check_only: bool = False) -> list[str]:
+                             retired_mcp: set[str] = frozenset(), check_only: bool = False,
+                             target_root: Path | None = None, *,
+                             use_dev: bool | None = None) -> list[str]:
     diffs = []
+    hook_scripts = (*codex_hooks.SCRIPTS, claude_allow.DELEGATION)
+    eff_dev = bool(load_config(env.state).get("dev_link")) if use_dev is None else use_dev
+    fallback_root = target_root or env.target_root(eff_dev)
+    # hook 路徑跟 Claude、Antigravity 一樣指向執行副本，不看這次是從哪一份 repo 執行：
+    # 路徑一變，Codex 的信任指紋就失效，使用者重新信任前護欄都不會跑；同時防堵 current 過舊缺檔或壞目錄造成無聲失效
+    hook_scripts_root, hook_script_roots, hook_header_root, hook_warnings = _codex_hook_target(
+        env, fallback_root, hook_scripts, use_dev=eff_dev, check_only=check_only,
+    )
+    diffs.extend(hook_warnings)
     allowed = edition.approver(env.state, env.repo)
     wanted = {}
     managed_approval_servers = set()
@@ -1638,23 +1699,26 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                 except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
                     diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 Codex MCP／hook")
                     continue
-                changed_toml = False
+                pending_approval_diffs = []
                 for name in managed_approval_servers:
                     want_mode = wanted[name].get("default_tools_approval_mode")
                     cur_tbl = (doc.get("mcp_servers") or {}).get(name)
                     if not isinstance(cur_tbl, dict):
                         continue
                     if cur_tbl.get("default_tools_approval_mode") != want_mode:
-                        diffs.append(f"更新 Codex MCP 免問核准欄位（{name} -> {want_mode or '移除'}）：{cfg_path}")
+                        pending_approval_diffs.append(f"更新 Codex MCP 免問核准欄位（{name} -> {want_mode or '移除'}）：{cfg_path}")
                         if not check_only:
                             txt = set_codex_approval_mode_toml(txt, name, want_mode)
-                            changed_toml = True
-                if changed_toml and not check_only:
-                    try:
-                        codex_hooks.write(cfg_path, txt, nl)
-                    except OSError as exc:
-                        diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 免問核准欄位（{exc}），已略過")
-                        continue
+                if pending_approval_diffs:
+                    if check_only:
+                        diffs.extend(pending_approval_diffs)
+                    else:
+                        try:
+                            codex_hooks.write(cfg_path, txt, nl)
+                        except OSError as exc:
+                            diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 免問核准欄位（{exc}），已略過")
+                            continue
+                        diffs.extend(pending_approval_diffs)
         else:
             # 離線無 codex CLI 備案：檢查無重複表格後更新受管區塊
             try:
@@ -1681,8 +1745,10 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
             for name in managed_approval_servers & existing_outside:
                 new_txt = set_codex_approval_mode_toml(new_txt, name, wanted[name].get("default_tools_approval_mode"))
             if new_txt != txt:
-                diffs.append(f"更新 Codex config.toml MCP 設定：{cfg_path}")
-                if not check_only:
+                mcp_diff = f"更新 Codex config.toml MCP 設定：{cfg_path}"
+                if check_only:
+                    diffs.append(mcp_diff)
+                else:
                     try:
                         tomllib.loads(new_txt)
                         cfg_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1690,14 +1756,34 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                     except (tomllib.TOMLDecodeError, OSError) as exc:
                         diffs.append(f"警告：{cfg_path} 無法寫入 Codex MCP 設定（{exc}），已略過")
                         continue
-        if not check_only:
+                    diffs.append(mcp_diff)
+        try:
+            _, hook_changes = codex_hooks.plan(
+                codex_hooks.read(cfg_path)[0],
+                hook_scripts,
+                hook_scripts_root,
+                header_root=hook_header_root,
+                script_roots=hook_script_roots,
+            )
+        except (tomllib.TOMLDecodeError, ValueError, OSError, UnicodeDecodeError) as exc:
+            diffs.append(f"警告：{cfg_path} 無法套用 Codex hook（{exc}），已略過")
+            continue
+        if check_only:
+            diffs.extend(codex_hooks.describe(hook_changes, cfg_path))
+        else:
             ns = argparse.Namespace(config=cfg_path, record=env.state / "install-record.json", uninstall=False,
-                                    include_delegation=True)
-            cdir.mkdir(parents=True, exist_ok=True)
+                                    include_delegation=True, scripts_root=hook_scripts_root,
+                                    script_roots=hook_script_roots)
             try:
-                codex_hooks.apply(ns)
+                cdir.mkdir(parents=True, exist_ok=True)
+                rc_hook = codex_hooks.apply(ns)
             except (tomllib.TOMLDecodeError, ValueError, OSError, UnicodeDecodeError) as exc:
                 diffs.append(f"警告：{cfg_path} 無法套用 Codex hook（{exc}），已略過")
+                continue
+            if rc_hook != 0:
+                diffs.append(f"警告：{cfg_path} 套用 Codex hook 失敗（exit {rc_hook}），已略過")
+                continue
+            diffs.extend(codex_hooks.describe(hook_changes, cfg_path))
     return diffs
 
 
@@ -2318,7 +2404,11 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
             if do_user_plugins:
                 diffs.extend(sync_user_claude_plugins(env, claude_dirs, check_only=check_only))
         if "codex" in agents:
-            diffs.extend(sync_codex_mcp_and_hooks(env, codex_dirs, servers, retired_mcp=retired_mcp, check_only=check_only))
+            # 傳入 ensure_current_clone 的 target_root 與 use_dev，由 _codex_hook_target 統一處理：
+            # 副本更新失敗但合法且腳本齊全時續指 current 不動信任；缺檔則逐支退回 fallback 並告警；
+            # 非 git 殘留目錄全面退回；--check 則依預期目標搭配 real_repo 標頭預覽
+            diffs.extend(sync_codex_mcp_and_hooks(env, codex_dirs, servers, retired_mcp=retired_mcp, check_only=check_only,
+                                                  target_root=target_root, use_dev=use_dev))
         if "antigravity" in agents:
             diffs.extend(sync_antigravity_plugins(env, target_root, servers, check_only=check_only))
     elif do_user_plugins and "claude-code" in agents:

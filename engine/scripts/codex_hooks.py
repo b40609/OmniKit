@@ -85,22 +85,30 @@ PARTS = re.compile(r'"([^"]+)" run --quiet --script "([^"]+)"')
 # 2026-12 以前退回 uv run 時寫成 `& [ ! -f … ] || …`：sh 語法前面加了 pwsh 的 &，兩種 shell 都是語法錯誤，hook 不會執行
 _BROKEN_PREFIX = "& [ "
 _PWSH_UV = re.compile(r"; & '((?:[^']|'')+)' run --quiet --script ")
-_SCRIPT_TOKEN = re.compile(r"run --quiet --script (\"[^\"]+\"|'(?:[^']|'')+'|\S+)")
+_PWSH_SCRIPT = re.compile(r"^'((?:[^']|'')+)'|^\"([^\"]+)\"")
+_SCRIPT_MARKER = "run --quiet --script "
 
 
 def script_of(command: str) -> str | None:
     """hook 指令裡的腳本路徑：舊的 uv run 寫法，以及直譯器寫法（pwsh、sh）退回 uv run 的那段。"""
     if m := PARTS.search(command):
         return m[2]
-    m = _SCRIPT_TOKEN.search(command)
-    if not m:
+    _, sep, rest = command.partition(_SCRIPT_MARKER)
+    if not sep:
         return None
-    tok = m[1]
-    if tok.startswith('"'):
-        return tok[1:-1]
     if command.removeprefix("& ").startswith(("if ([System.IO.File]::Exists(", "if (-not [System.IO.File]::Exists(")):
-        return tok[1:-1].replace("''", "'")
-    return shlex.split(tok)[0]
+        m = _PWSH_SCRIPT.match(rest)
+        if not m:
+            return None
+        return m[1].replace("''", "'") if m[1] is not None else m[2]
+    lex = shlex.shlex(rest, posix=True, punctuation_chars=";")
+    lex.whitespace_split = True
+    lex.commenters = ""
+    try:
+        tok = lex.get_token()
+    except ValueError:
+        return None
+    return None if not tok or tok == ";" else tok
 
 
 def still_valid(old: str, new: str) -> bool:
@@ -125,10 +133,10 @@ def still_valid(old: str, new: str) -> bool:
     return bool(o) and Path(o[1]).exists()
 
 
-def codex_command(script: str, scripts_root: Path | None = None) -> str:
+def codex_command(script: str, scripts_root: Path | None = None, *, header_root: Path | None = None) -> str:
     """Codex 的 hook 指令：能直接跑就用直譯器（指令內先檢查、不在就退回 uv run），否則用這個平台的 shell 寫法跑 uv run。"""
     path = (scripts_root or (ROOT / "engine" / "scripts")) / script
-    py = hook_python.python_for(path)
+    py = hook_python.python_for((header_root / script) if header_root is not None else path)
     uv = Path(os.environ.get("UV") or shutil.which("uv") or "uv").as_posix()
     if not py:
         make_uv = hook_python.pwsh_uv_command if os.name == "nt" else hook_python.uv_command
@@ -361,6 +369,38 @@ def main() -> int:
         return 1
 
 
+def plan(text: str, scripts, scripts_root: Path | None = None, *,
+         header_root: Path | None = None,
+         script_roots: dict[str, Path] | None = None) -> tuple[str, list[tuple[str, str | None, str]]]:
+    """算出要寫的內容與變動清單 [(腳本, 舊的腳本路徑或 None, 新的腳本路徑)]，不寫檔；預覽與實際套用共用這一份。"""
+    changes = []
+    for script in scripts:
+        root = script_roots.get(script, scripts_root) if script_roots else scripts_root
+        command = codex_command(script, root, header_root=header_root)
+        new = add(text, command, script)
+        if new is None:
+            continue
+        old = next((h.get("command", "") for g in event_groups(tomllib.loads(text), ALL_EVENTS[script])
+                    for h in g.get("hooks", []) if is_ours(h, script)), None)
+        changes.append((script, None if old is None else script_of(old) or old, script_of(command) or command))
+        text = new
+    return text, changes
+
+
+def describe(changes, config: Path) -> list[str]:
+    """變動清單的說明，一支一行；指令一變 Codex 就要重新信任，所以連腳本路徑一起印。"""
+    lines = []
+    for script, old, new in changes:
+        if old is None:
+            what = f"新增 Codex hook（{HOOK_NAMES[script]}）：{new}"
+        elif old == new:
+            what = f"更新 Codex hook 指令（{HOOK_NAMES[script]}，腳本路徑不變）：{new}"
+        else:
+            what = f"變更 Codex hook 路徑（{HOOK_NAMES[script]}）：{old} -> {new}"
+        lines.append(f"{what} @ {config}（要在 Codex 重新信任）")
+    return lines
+
+
 def names(scripts) -> str:
     return "、".join(HOOK_NAMES[s] for s in scripts)
 
@@ -391,13 +431,10 @@ def apply(args: argparse.Namespace) -> int:
     if not args.config.parent.exists():
         print("沒有 Codex 的設定資料夾，略過 Codex 的 hook。")
         return 0
-    added = []
     scripts = (*SCRIPTS, DELEGATION) if getattr(args, "include_delegation", False) else SCRIPTS
-    for script in scripts:
-        new = add(text, codex_command(script), script)
-        if new is not None:
-            text = new
-            added.append(script)
+    text, changes = plan(text, scripts, getattr(args, "scripts_root", None),
+                         script_roots=getattr(args, "script_roots", None))
+    added = [script for script, _, _ in changes]
     if not added:
         print("Codex 的 OmniKit hook 已是最新。")
         return 0
