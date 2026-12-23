@@ -37,6 +37,7 @@ from pathlib import Path
 from typing import Any
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cred_redact
 import mem_gate
 
 ANTIROT_SENTINEL_BEGIN = "⟦omnikit-antirot v1"
@@ -150,15 +151,15 @@ _SENSITIVE_KEY_SUFFIX_TOKENS = (
 _SENSITIVE_KEY_PAIR_TOKENS = frozenset(
     {("api", "key"), ("private", "key"), ("secret", "key"), ("access", "key")}
 )
-_SENSITIVE_ZH_KEY_SUFFIXES = ("金鑰", "密鑰", "密碼", "憑證")
+_SENSITIVE_ZH_KEY_SUFFIXES = ("金鑰", "密鑰", "密碼", "憑證", "帳密", "私鑰", "口令")
 _NON_SECRET_LITERAL_VALS = frozenset(
-    {"true", "false", "none", "null", "yes", "no", "ok", "無", "否", "是", "空"}
+    {"true", "false", "none", "null", "yes", "no", "ok", "無", "否", "是", "空", "str", "string", "bool", "boolean"}
 )
 _KV_SEP_RE = re.compile(r"[:=：＝]")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
 _UNMASKED_ASCII_SECRET_RESIDUAL_RE = re.compile(r"(?<![A-Za-z0-9_/\\.-])[A-Za-z0-9_+/=-]{12,}(?![A-Za-z0-9_/\\.-])")
 _CJK_CHAR_RE = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
-_NEXT_KV_START_RE = re.compile(r"(?:['\"`]?[A-Za-z0-9][A-Za-z0-9_.-]{0,63}['\"`]?|金鑰|密鑰|密碼|憑證)\s*[:=：＝]")
+_NEXT_KV_START_RE = re.compile(r"(?:['\"`]?[A-Za-z0-9][A-Za-z0-9_.-]{0,63}['\"`]?|金鑰|密鑰|密碼|憑證|帳密|私鑰|口令)\s*[:=：＝]")
 _KV_TRAILING_STRIP_CHARS = frozenset("\",;{}[]()<>，。；（）")
 _KV_ASCII_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _KV_QUOTED_KEY_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./-")
@@ -184,13 +185,13 @@ _SAFETY_DECISION_RE = re.compile(
 _PURE_QUESTION_RE = re.compile(r"(?:要不要|是否|能不能|可否|好不好|嗎[?？]?)\s*[?？]?\s*$")
 _LEADING_QUESTION_RE = re.compile(r"^(?:是否|要不要|能不能|可否|請問|為什麼|為何|如何|怎麼|哪[個一裡])")
 _USER_REQ_OUTER_OPEN_RE = re.compile(r"\A\s*<(?:USER_REQUEST|user_request)>\s*")
-_USER_REQ_OUTER_CLOSE_RE = re.compile(r"\s*</(?:USER_REQUEST|user_request)>\s*\Z")
+_USER_REQ_OUTER_CLOSE_RE = re.compile(r"(?<!\s)\s*</(?:USER_REQUEST|user_request)>\s*\Z")
 _MEM_SENTINEL_RE = re.compile(r"⟦omnikit-mem[^\n]*⟧[\s\S]*?⟦/omnikit-mem⟧")
 _ANTIROT_SENTINEL_RE = re.compile(r"⟦omnikit-antirot[^\n]*⟧[\s\S]*?⟦/omnikit-antirot⟧")
 
 # Codex 宿主自動注入於 role="user" 的系統規則與環境區塊（非使用者原話，必須完全剝除）
 _AGENTS_MD_BLOCK_RE = re.compile(
-    r"(?:^|\n)\s*#\s*AGENTS\.md instructions[^\n]*\n+\s*<INSTRUCTIONS>[\s\S]*?</INSTRUCTIONS>\s*",
+    r"(?:\A\s*|(?<!\s)\s*\n[^\S\n]*)#\s*AGENTS\.md instructions[^\n]*\n\s*<INSTRUCTIONS>[\s\S]*?</INSTRUCTIONS>\s*",
     re.IGNORECASE,
 )
 _INSTRUCTIONS_TAG_RE = re.compile(r"<INSTRUCTIONS>[\s\S]*?</INSTRUCTIONS>\s*", re.IGNORECASE)
@@ -324,11 +325,20 @@ def _extract_key_before_sep(text: str, sep_pos: int, floor_pos: int) -> tuple[st
     return "", end
 
 
-def _scan_kv_value_span(text: str, val_start: int) -> tuple[int, str, bool]:
+_KV_WS_RE = re.compile(r"[ \t\r\n]")
+
+
+def _ws_from(text: str, i: int) -> int:
+    m = _KV_WS_RE.search(text, i)
+    return m.start() if m else len(text)
+
+
+def _scan_kv_value_span(text: str, val_start: int, ws_end: int = 0) -> tuple[int, str, bool]:
     """從 `val_start` 單趟掃描鍵值賦值的完整值範圍，回傳 `(val_end, replacement, ambiguous)`。
     - 引號包住的值：完整遮罩至同類未跳脫閉合引號；若同列未閉合則遮罩至行尾並標記 `ambiguous=True`。
     - 無引號值：先以空白／換行為主邊界完整涵蓋 `>`、`<`、`）`、`)ab!`、`！` 等含符號密碼，
-      僅於「中文句讀後緊接中文字／下一組鍵值對」或「逗號／分號後緊接下一組鍵值對」切分，並剝除段尾孤立閉合標點。"""
+      僅於「中文句讀後緊接中文字／下一組鍵值對」或「逗號／分號後緊接下一組鍵值對」切分，並剝除段尾孤立閉合標點。
+    `ws_end`：呼叫端已知的下一個空白位置（在 `val_start` 之後才採用），避免同一長段重複掃描。"""
     n = len(text)
     if val_start >= n or text[val_start] in "\r\n":
         return val_start, "", False
@@ -352,9 +362,8 @@ def _scan_kv_value_span(text: str, val_start: int) -> tuple[int, str, bool]:
         return i, "[REDACTED]", True
 
     # 先找出整個非空白連續段，絕不在 `>`、`<`、`）`、`)ab!` 處提前截斷密碼尾段（P1-2）
-    ws_end = val_start
-    while ws_end < n and text[ws_end] not in " \t\r\n":
-        ws_end += 1
+    if ws_end <= val_start:
+        ws_end = _ws_from(text, val_start)
 
     cut = ws_end
     i = val_start
@@ -382,6 +391,10 @@ def _scan_kv_value_span(text: str, val_start: int) -> tuple[int, str, bool]:
     return cut, "", False
 
 
+# 剩下的只有遮罩記號與外殼（取值時結尾的括號可能已被切掉）：["[REDACTED]"、r"[REDACTED]"、\\"[REDACTED]\\"
+_KV_DONE_RE = re.compile(r"""[brfuBRFU]{0,2}[\s\\"'`(\[{<>=「『“」』”]*(?:\[REDACTED(?:_[A-Z]+)?(?:\]|\Z)[\s\\"'`,;:、=+()\[\]{}<>「『“」』”]*)+""")
+
+
 def _redact_kv_assignments(text: str) -> tuple[str, bool, bool]:
     """單趟 O(N) 掃描並遮罩任意長度鍵名、無分隔符複合鍵名、JSON 帶引號鍵名與含符號密碼之敏感賦值。
     回傳 `(redacted_text, found_sensitive_kv, had_unmasked_or_ambiguous)`。"""
@@ -389,7 +402,7 @@ def _redact_kv_assignments(text: str) -> tuple[str, bool, bool]:
         return text, False, False
     out: list[str] = []
     pos = 0
-    scan_floor = 0
+    scan_floor = ws_end = 0
     found_kv = False
     unsafe = False
     n = len(text)
@@ -402,9 +415,15 @@ def _redact_kv_assignments(text: str) -> tuple[str, bool, bool]:
         if not key or not _is_sensitive_key(key):
             continue
         val_start = sep_pos + 1
-        while val_start < n and text[val_start] in " \t":
+        while val_start < n and text[val_start] in cred_redact.HSPACE:
             val_start += 1
-        val_end, repl, ambiguous = _scan_kv_value_span(text, val_start)
+        if key.endswith(_SENSITIVE_ZH_KEY_SUFFIXES) and val_start < n and _CJK_CHAR_RE.match(text[val_start : val_start + 2].lstrip("[(（【「《")):
+            continue  # 「密碼：不要寫進檔案」「密碼：[必填]」是說明不是值；夾在裡面的代碼已由 cred_redact 遮掉
+        if ws_end <= val_start:
+            ws_end = _ws_from(text, val_start)
+        val_end, repl, ambiguous = _scan_kv_value_span(text, val_start, ws_end)
+        if repl and "[REDACTED" in text[val_start:val_end] and _KV_DONE_RE.fullmatch(text, val_start, val_end):
+            repl, ambiguous = "", False  # 值在引號或括號裡，cred_redact 已遮掉：外殼照留
         if ambiguous:
             unsafe = True
         if repl:
@@ -415,7 +434,7 @@ def _redact_kv_assignments(text: str) -> tuple[str, bool, bool]:
             scan_floor = max(scan_floor, val_end)
         else:
             raw_val = text[val_start:val_end]
-            if raw_val and re.fullmatch(r"""(["'`]?)\[REDACTED(?:_[A-Z]+)?\]\1""", raw_val):
+            if raw_val and _KV_DONE_RE.fullmatch(raw_val):
                 found_kv = True
                 out.append(text[pos:val_end])
                 pos = val_end
@@ -437,7 +456,7 @@ def redact_sensitive(text: str) -> str:
         return ""
     for pat, repl in _REDACT_RES:
         s = pat.sub(repl, s)
-    s, _, _ = _redact_kv_assignments(s)
+    s, _, _ = _redact_kv_assignments(cred_redact.redact(s, span_mark=cred_redact.SPAN_MARK))
     return s
 
 
@@ -533,14 +552,14 @@ def _clean_single_prompt_chunk(chunk: str) -> str:
     s = _strip_delegated_task_notifications(s)
     if _STANDALONE_AGENTS_MD_HEAD_RE.match(s):
         return ""
-    # 過濾疑似整行貼上 .env 機密賦值的行
+    # 先遮罩再過濾 .env 賦值行：值寫在下一行時，先刪掉標籤行就認不出下一行是密碼
     kept_lines: list[str] = []
-    for ln in s.splitlines():
-        stripped = ln.strip()
-        if re.match(r"(?i)^(?:export\s+)?[A-Z0-9_]*(?:SECRET|TOKEN|API_KEY|PRIVATE_KEY|PASSWORD|PASSWD)[A-Z0-9_]*\s*=", stripped):
+    for ln in redact_sensitive(s).splitlines():
+        m = cred_redact.ENV_LINE_RE.match(ln)
+        if m and cred_redact.ENV_DROP_RE.search(m["k"]):
             continue
         kept_lines.append(ln)
-    return redact_sensitive("\n".join(kept_lines)).strip()
+    return "\n".join(kept_lines).strip()
 
 
 def clean_user_prompt(raw: str) -> str:
@@ -718,6 +737,16 @@ def _recompute_compaction_count(doc: dict[str, Any]) -> int:
     return total
 
 
+def _safe_binding(item: dict[str, Any]) -> dict[str, Any] | None:
+    """舊錨點的實體標題與路徑是當時的規則遮的，載入時補遮；整條路徑都不可信就丟掉。"""
+    path, entity = str(item.get("path") or ""), str(item.get("entity") or "")
+    if not path or is_sensitive_path(path) or redact_sensitive(path) != path:
+        return None
+    if redact_sensitive(entity) != entity:
+        entity = Path(path).name[:60]
+    return {**item, "path": path, "entity": entity}
+
+
 def load_anchors(
     session_id: str,
     *,
@@ -771,12 +800,19 @@ def load_anchors(
                         row["resume"] = _safe_resume(row["resume"])
                     sanitized_up.append(row)
                 base[k] = sanitized_up
+            elif k == "entity_bindings":
+                base[k] = [safe for item in doc[k] if isinstance(item, dict) and (safe := _safe_binding(item))]
             else:
                 base[k] = doc[k]
     if isinstance(doc.get("metrics"), dict):
         base["metrics"].update(doc["metrics"])
     if isinstance(doc.get("hook_state"), dict):
         base["hook_state"].update(doc["hook_state"])
+        for key in _RESUME_MARKERS:
+            item = base["hook_state"].get("resume_" + key)
+            if item is not None:
+                safe_resume = _safe_resume(item)
+                base["hook_state"]["resume_" + key] = {"turn": item.get("turn"), **safe_resume} if safe_resume else {}
         if "observed_compactions" not in doc["hook_state"]:
             base["hook_state"]["observed_compactions"] = int(base["metrics"].get("compaction_count") or 0)
     _recompute_compaction_count(base)
@@ -1296,7 +1332,7 @@ def _record_user_prompt(
     uturn = doc["metrics"]["user_turns"]
     has_num = len(_NUMBERED_ITEM_RE.findall(cleaned)) >= 2
     has_q = bool(_QUESTION_RE.search(cleaned))
-    preview = " ".join(cleaned.split())[:PROMPT_PREVIEW_CHARS]
+    preview = _clip_marked(" ".join(cleaned.split()), PROMPT_PREVIEW_CHARS)
     entry = {
         "turn": uturn,
         "ts": ts,
@@ -1322,7 +1358,7 @@ def _record_user_prompt(
     if len(prompts) > MAX_USER_PROMPTS:
         # 永遠保留第 1 輪原始任務錨點，裁切中間舊輪次
         doc["user_prompts"] = [prompts[0], *prompts[-(MAX_USER_PROMPTS - 1):]]
-    verbatim = " ".join(cleaned.split())[:360]
+    verbatim = _clip_marked(" ".join(cleaned.split()), 360)
     if verbatim:
         vlist: list[str] = doc.setdefault("verbatim_prompts", [])
         if not vlist or vlist[-1] != verbatim:
@@ -1344,12 +1380,26 @@ def _record_user_prompt(
     _scan_prompt_for_registered_projects(cleaned, reg_projects, doc["touched_projects"])
 
 
+_QUOTED_MARK_RE = re.compile(r"""(["'`]?)\[REDACTED(?:_[A-Z]+)?\]\1""")
+
+
+def _clip_marked(text: str, limit: int) -> str:
+    """截到 limit 字；切點落在遮罩記號內就延到記號（含收尾引號）結束，切半的記號下次載入會被當成不安全而整句消失。"""
+    if len(text) > limit:
+        for m in _QUOTED_MARK_RE.finditer(text):
+            if m.start() >= limit:
+                break
+            if limit < m.end():
+                return text[: m.end()]
+    return text[:limit]
+
+
 def _sanitize_safety_decision_text(raw_seg: str, *, limit: int | None = 120) -> str:
     """對單句安全定案執行機密遮罩；若含未成功遮罩、邊界不確定或疑似殘留密文之敏感賦值則整句拒收（P1-A）。"""
     s = str(raw_seg or "")
     for pat, repl in _REDACT_RES:
         s = pat.sub(repl, s)
-    safe_seg, found_kv, unsafe_kv = _redact_kv_assignments(s)
+    safe_seg, found_kv, unsafe_kv = _redact_kv_assignments(cred_redact.redact(s, span_mark=cred_redact.SPAN_MARK))
     safe_seg = safe_seg.strip()
     if not safe_seg or safe_seg == "[REDACTED]" or unsafe_kv:
         return ""
@@ -1361,7 +1411,7 @@ def _sanitize_safety_decision_text(raw_seg: str, *, limit: int | None = 120) -> 
         residual = _NEXT_KV_START_RE.sub(" ", residual)
         if _UNMASKED_ASCII_SECRET_RESIDUAL_RE.search(residual):
             return ""
-    return safe_seg[:limit].strip()
+    return (safe_seg if limit is None else _clip_marked(safe_seg, limit)).strip()
 
 
 _REDACTED_MARK_RE = re.compile(r"\[REDACTED(?:_[A-Z]+)?\]")
@@ -1391,6 +1441,8 @@ def _resume_excerpts(cleaned: str) -> dict[str, str]:
     cleaned = redact_sensitive(cleaned)
     parts: list[str] = []
     for segment in re.split(r"[\n。；]+", cleaned):
+        if cred_redact.SPAN_MARK in segment:
+            continue  # 值含空白，邊界是推定的：同句不留節錄
         floor = cursor = 0
         pieces = []
         has_sensitive_key = False
@@ -1947,7 +1999,7 @@ def render_six_checks(
         for idx_v, vp in enumerate(v_items, 1):
             if not isinstance(vp, str):
                 continue
-            vp_safe = redact_sensitive(vp)[:100]
+            vp_safe = _clip_marked(redact_sensitive(vp), 100)
             if vp_safe:
                 prompt_lines.append(f"  - V{idx_v}: {vp_safe}")
         prompt_sec_title = "4.[模板截斷原話還原]"
@@ -1967,17 +2019,20 @@ def render_six_checks(
                 "[編號題]" if pr.get("has_numbered_items") else "",
                 "[問句]" if pr.get("has_questions") else "",
             ])
-            snippet = redact_sensitive(str(pr.get("preview") or ""))[:95]
+            snippet = _clip_marked(redact_sensitive(str(pr.get("preview") or "")), 95)
             prompt_lines.append(f"  - P{pr.get('turn')}{flags}: {snippet}")
         prompt_sec_title = "4.[使用者原話錨點]"
 
-    bindings = list(doc.get("entity_bindings") or [])
+    bindings = [b for b in doc.get("entity_bindings") or [] if isinstance(b, dict)]
     # 寫過的檔案優先於讀過的檔案，最近碰過的排前面
     writes = [b for b in reversed(bindings) if b.get("op") == "write"]
     reads = [b for b in reversed(bindings) if b.get("op") != "write"]
-    ordered_b = (writes + reads)[:5]
     binding_lines: list[str] = []
-    for b in ordered_b:
+    for raw_b in writes + reads:
+        if len(binding_lines) >= 5:
+            break
+        if not (b := _safe_binding(raw_b)):  # 呼叫端可能直接給沒清洗過的 doc
+            continue
         p_short = str(b.get("path") or "")
         if len(p_short) > 52:
             parts = p_short.split("/")
@@ -1990,7 +2045,7 @@ def render_six_checks(
     for sd in list(doc.get("safety_decisions") or [])[-3:]:
         if not isinstance(sd, str):
             continue
-        sd_txt = _sanitize_safety_decision_text(sd)[:95]
+        sd_txt = _sanitize_safety_decision_text(sd, limit=95)
         if sd_txt:
             safety_lines.append(f"  - {sd_txt}")
 

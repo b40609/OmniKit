@@ -670,7 +670,8 @@ def test_security_boundary_mutation_detection_harnesses(tmp_path: Path, monkeypa
     # 突變 2：若 is_forbidden_source_path 被突變成永遠回 False，金鑰檔案內容就會流入送出緩衝區
     env_f = tmp_path / ".env"
     canary = "CANARY_ENV_SECRET_5566"
-    env_f.write_text(f"TOKEN={canary}\n", encoding="utf-8")
+    # TOKEN= 的值去敏時也會遮；NOTE= 不像帳密、去敏不遮，才驗得出「擋檔案路徑」這道防線有沒有被打穿
+    env_f.write_text(f"TOKEN={canary}\nNOTE={canary}\n", encoding="utf-8")
     with monkeypatch.context() as mp:
         mp.setattr(mem_optional, "is_forbidden_source_path", lambda _p: False)
         leaked_payload = mem_optional.prepare_outbound_payload(

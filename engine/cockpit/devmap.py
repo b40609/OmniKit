@@ -102,10 +102,10 @@ def _redact_clip(
     env: dict[str, str],
     limit: int = 160,
 ) -> str:
-    raw = " ".join(str(text or "").split()).strip()
+    raw = str(text or "").strip()
     if not raw:
         return ""
-    cleaned = mem.redact(raw, state_dir=state_dir, env=env).strip()
+    cleaned = " ".join(mem.redact(raw, state_dir=state_dir, env=env).split())  # 先遮再併行，理由同 memory_view._row
     if len(cleaned) > limit:
         return cleaned[: limit - 1].rstrip() + "…"
     return cleaned
