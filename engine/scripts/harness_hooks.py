@@ -1709,8 +1709,10 @@ SECRET_NAME = _lazy_re(
 # TAX-06 / F-04 / PC-HIST-025：非程式碼檔之明文敏感檔名（桌面密碼檔、帳密清單、API 金鑰檔等）
 SENSITIVE_TEXT_NAME = _lazy_re(
     r"(?i)(?:^|[._\s-])(?:passwords?|passwd|secrets?|credentials?|api[_-]?keys?|private[_-]?keys?|access[_-]?keys?)(?:[._\s-]|$)"
-    r"|(?:密碼|帳密|帳號清單|金鑰|密鑰|私鑰|憑證|機密)"
+    r"|(?:密碼|帳密|帳號清單|金鑰|密鑰|私鑰|憑證)|[_-]api$"
 )
+# 使用者狀態目錄下可選的額外敏感檔名清單（~/.omnikit/secret-filenames-extra.txt）：一行一個檔名，完全比對、不分大小寫
+EXTRA_SECRET_NAMES_FILE = "secret-filenames-extra.txt"
 # 在 shell token 掃描（require_path_shape=True）下，僅接受明確的非程式碼文件／設定副檔名白名單，
 # 防止 `secrets.token_hex`、`password.length`、`api_key.strip()`、`credential.helper` 等帶點程式識別字遭誤判為檔名。
 SENSITIVE_DOC_EXT = _lazy_re(
@@ -1865,13 +1867,44 @@ CODE_EXT = _lazy_re(r"(?i)\.(?:py|pyi|js|mjs|cjs|ts|tsx|jsx|vue|svelte|go|rs|jav
 INNER_LITERAL = _lazy_re(r"[\"']([^\"']+)[\"']")
 
 
-def is_secret_path(path: str, *, require_path_shape: bool = False, allow_text_name: bool = True) -> bool:
+def _extra_secret_filenames(env=None) -> frozenset[str]:
+    """從狀態目錄讀取額外要擋的檔名（一行一個、完全比對、不分大小寫；缺檔或讀錯時略過，不影響內建規則）。"""
+    eff = os.environ if env is None else env
+    raw = eff.get("OMNIKIT_STATE_DIR") or eff.get("OMNIKIT_STATE")
+    if not raw and env is not None:
+        raw = os.environ.get("OMNIKIT_STATE_DIR") or os.environ.get("OMNIKIT_STATE")
+    try:
+        base = str(raw) if raw else os.path.join(os.path.expanduser("~"), ".omnikit")
+        fpath = os.path.join(base, EXTRA_SECRET_NAMES_FILE)
+        with open(fpath, encoding="utf-8-sig") as fh:
+            return frozenset(
+                s.casefold()
+                for line in fh
+                if (s := line.strip()) and not s.startswith("#")
+            )
+    except (OSError, UnicodeError, ValueError):
+        return frozenset()
+
+
+def is_secret_path(
+    path: str,
+    *,
+    require_path_shape: bool = False,
+    allow_text_name: bool = True,
+    env=None,
+    _extra_names: frozenset[str] | None = None,
+) -> bool:
     raw = str(path or "").strip().strip("\"'‘’‚‛“”„")
     if SECRET_DIR.search(raw):
         return True
     has_sep = "/" in raw or "\\" in raw
     name = re.split(r"[/\\]", raw)[-1]
-    if not name or CODE_EXT.search(name):
+    if not name:
+        return False
+    extra = _extra_secret_filenames(env) if _extra_names is None else _extra_names
+    if extra and name.casefold() in extra:
+        return True
+    if CODE_EXT.search(name):
         return False
     if any(c in name for c in "*?["):
         literal = re.sub(r"\[[^\]]*\]|[*?]", "", name)
@@ -2191,15 +2224,16 @@ def _partition_sls(args: list[str]) -> tuple[list[str], list[str]]:
     return pat_toks, other
 
 
-def _secret_in_token(t: str, *, allow_text_name: bool = True) -> bool:
+def _secret_in_token(t: str, *, allow_text_name: bool = True, _extra_names: frozenset[str] | None = None) -> bool:
     return (
-        is_secret_path(t, require_path_shape=True, allow_text_name=allow_text_name)
-        or any(is_secret_path(x, require_path_shape=True, allow_text_name=allow_text_name) for x in re.split(r"[<>=(),]", t))
-        or any(is_secret_path(x, require_path_shape=True, allow_text_name=allow_text_name) for x in INNER_LITERAL.findall(t))
+        is_secret_path(t, require_path_shape=True, allow_text_name=allow_text_name, _extra_names=_extra_names)
+        or any(is_secret_path(x, require_path_shape=True, allow_text_name=allow_text_name, _extra_names=_extra_names) for x in re.split(r"[<>=(),]", t))
+        or any(is_secret_path(x, require_path_shape=True, allow_text_name=allow_text_name, _extra_names=_extra_names) for x in INNER_LITERAL.findall(t))
     )
 
 
-def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None):
+def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None, _extra_names: frozenset[str] | None = None):
+    extra = _extra_secret_filenames() if _extra_names is None else _extra_names
     for seg in _split_shell_segments(cmd):
         parsed = _shell_tokens(seg)
         own_reader = _is_own_reader_command(parsed, cwd=cwd)
@@ -2221,9 +2255,9 @@ def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None):
             if s is not None]
         if splits:
             # Q18：只看被讀的檔案路徑；搜尋樣式（rg -n id_rsa、grep -rn .env src/）只是關鍵字，不是讀檔
-            hits = [t for _, file_toks in splits for t in file_toks if _secret_in_token(t, allow_text_name=True)]
+            hits = [t for _, file_toks in splits for t in file_toks if _secret_in_token(t, allow_text_name=True, _extra_names=extra)]
         else:
-            hits = [t for t in toks if _secret_in_token(t, allow_text_name=True)]
+            hits = [t for t in toks if _secret_in_token(t, allow_text_name=True, _extra_names=extra)]
         if own_reader:
             hits = [t for t in hits if not SECRET_DIR.search(t.strip("\"'"))]
         if hits and (verbs & READ_VERBS or redirect_in or api_read):
@@ -2231,30 +2265,31 @@ def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None):
     return None
 
 
-def secret_read_reason(tool: str, inp: dict, cwd: str | None = None, shell: str | None = None):
+def secret_read_reason(tool: str, inp: dict, cwd: str | None = None, shell: str | None = None, env=None):
     """第一級：讀寫機密檔一律擋。shell＝"sh"（確定是 bash／zsh）、"ps"（確定是 PowerShell）或 None（不明，兩種規則都看）。"""
+    extra = _extra_secret_filenames(env)
     if tool in ("Read", "NotebookRead"):
         p = inp.get("file_path") or inp.get("notebook_path") or ""
-        if is_secret_path(p):
+        if is_secret_path(p, _extra_names=extra):
             return f"不把機密檔 {Path(p).name} 讀進對話（安全底線：不讀取、不印出金鑰）"
     if tool == "Grep":
         for key in ("path", "glob"):
             p = inp.get(key) or ""
-            if p and is_secret_path(p):
+            if p and is_secret_path(p, _extra_names=extra):
                 return f"不搜尋機密檔 {Path(p).name} 的內容進對話"
     if tool in ("Edit", "Write", "MultiEdit", "NotebookEdit"):
         # Q18 第一級：只看被讀寫的檔案路徑。Edit 會回顯改動附近的原文，Write 會把寫死的金鑰留在對話紀錄
         p = inp.get("file_path") or inp.get("notebook_path") or ""
-        if isinstance(p, str) and is_secret_path(p):
+        if isinstance(p, str) and is_secret_path(p, _extra_names=extra):
             return f"不經對話讀寫機密檔 {Path(p).name}（安全底線：不讀取、不印出、不寫死金鑰）"
     if tool == "apply_patch":
         for m in _PATCH_FILE_RE.finditer(_command_text(inp)):
             p = (m.group(2) or m.group(3) or "").strip()
-            if is_secret_path(p):
+            if is_secret_path(p, _extra_names=extra):
                 return f"不用 apply_patch 讀寫機密檔 {Path(p).name}（安全底線：不讀取、不印出、不寫死金鑰）"
     if tool in ("Bash", "PowerShell"):
         for view, is_psview in _command_views(_command_text(inp), tool, shell):
-            why = _shell_secret_reason(view, tool == "PowerShell" or shell == "ps" or is_psview, cwd)
+            why = _shell_secret_reason(view, tool == "PowerShell" or shell == "ps" or is_psview, cwd, _extra_names=extra)
             if why:
                 return why
     return None
@@ -4504,7 +4539,7 @@ def handle(data: dict, runner=None, env=None):
                 return deny(f"{why}（假綠燈）。請改成：Bash 先 `set -o pipefail`（或之後印 ${{PIPESTATUS[0]}}）、"
                             "把輸出寫檔再讀（pytest > out.txt 2>&1; tail out.txt）、或用測試框架原生的精簡旗標"
                             "（pytest -q --tb=short、vitest --reporter=dot）。使用者明確要放行時，請他設 OMNIKIT_PIPE_GUARD=allow。", agy)
-        why = secret_read_reason(tool, inp, cwd=cwd or None, shell=shell)
+        why = secret_read_reason(tool, inp, cwd=cwd or None, shell=shell, env=env)
         if why:
             record_tripwire("secret-read", sid, agy, env)
             return deny(why + "。範例檔（.env.example 等）可以讀。", agy)
