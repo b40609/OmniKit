@@ -65,6 +65,8 @@ $OnboardingFile = Join-Path $StateDir 'onboarding.json'
 $KitFile = Join-Path $StateDir 'kit.yaml'
 $AppliedStateDir = Join-Path $StateDir 'state'
 $LocksDir = Join-Path $StateDir 'locks'
+$HarnessDir = Join-Path $StateDir 'harness'
+$TripwireHitsFile = Join-Path $HarnessDir 'tripwire-hits.jsonl'
 $CockpitDir = Join-Path $StateDir 'cockpit'
 $CockpitPy = Join-Path $Repo 'scripts\cockpit.py'
 $PanelShortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\OmniKit 控制面板.lnk'
@@ -166,7 +168,7 @@ if ($codexHasBlock) {
 if ($hasAgents) { $plan += '移除 OmniKit 的 skills 與 MCP server（Claude Code、Codex、Antigravity；不是 OmniKit 的、你改過的不碰）' }
 if ($geminiHasBlock) { $plan += '拿掉 ~/.gemini/GEMINI.md 的 OmniKit 區塊（原地改寫，硬連結不會斷）' }
 if ($legacySkillshare) { $plan += '拿掉舊版 skillshare 設定裡 OmniKit 的部分' }
-if ((Test-Path $ComposedRules) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $CockpitDir) -or $hasEditionState) {
+if ((Test-Path $ComposedRules) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $CockpitDir) -or (Test-Path -LiteralPath $TripwireHitsFile) -or $hasEditionState) {
   $plan += "停止本機控制面板並刪除接好的規則、工作台狀態檔（kit.yaml）、profile 選擇與破冰暫緩紀錄、版本與同意紀錄（$StateDir；保留專案設定 cockpit/config.json）"
 }
 if ((Test-Path -LiteralPath $PanelShortcut) -or (Test-Path -LiteralPath $AutostartShortcut) -or $record['shortcuts']) {
@@ -303,7 +305,7 @@ function Stop-CockpitAndShortcuts {
 }
 
 function Remove-ProfileState {
-  if (-not ((Test-Path $ComposedRules) -or (Test-Path $CurrentClone) -or (Test-Path $ClaudeMarketplace) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $AppliedStateDir) -or (Test-Path $CockpitDir) -or $hasEditionState)) { return }
+  if (-not ((Test-Path $ComposedRules) -or (Test-Path $CurrentClone) -or (Test-Path $ClaudeMarketplace) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $AppliedStateDir) -or (Test-Path $CockpitDir) -or (Test-Path -LiteralPath $TripwireHitsFile) -or $hasEditionState)) { return }
   if (Test-Path -LiteralPath $CurrentClone) {
     $item = Get-Item -LiteralPath $CurrentClone -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -325,12 +327,18 @@ function Remove-ProfileState {
       Remove-Item -Force -LiteralPath $CockpitDir -ErrorAction SilentlyContinue
     }
   }
+  if (Test-Path -LiteralPath $TripwireHitsFile) {
+    Remove-Item -Force -LiteralPath $TripwireHitsFile -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $HarnessDir) -and -not @(Get-ChildItem -LiteralPath $HarnessDir -Force -ErrorAction SilentlyContinue).Count) {
+      Remove-Item -Force -LiteralPath $HarnessDir -ErrorAction SilentlyContinue
+    }
+  }
   Remove-Item -Force $ProfileFile, $OnboardingFile, $KitFile, $EditionFile, $ConsentFile -ErrorAction SilentlyContinue
   Write-Host '已刪除接好的規則、乾淨參照副本、工作台設定檔、profile 選擇與破冰暫緩紀錄、版本與免問核准同意紀錄（保留個人專案登記與狀態板）'
 }
 
 function Remove-ClaudePermissions {
-  if (-not ($record['claude_allow'] -or $record['claude_deny'] -or $record['claude_hooks'] -or $record['claude_statusline'] -or $record['claude_extra'])) { return }
+  if (-not ($record['claude_allow'] -or $record['claude_deny'] -or $record['claude_hooks'] -or $record['claude_statusline'] -or $record['claude_output_style'] -or $record['claude_extra'])) { return }
   $uv = Get-Uv
   if (-not $uv) {
     Write-Warning "找不到 uv，請自己從 ~/.claude/settings.json（及其他 Claude 設定目錄）拿掉 permissions.allow：$($record['claude_allow'] -join ', ')、permissions.deny：$($record['claude_deny'] -join ', ')、hooks.Stop 裡的 session_nudge.py、claim_check.py、done_check.py、hooks.SubagentStop 裡的 done_check.py 與 hooks.SessionStart 裡的 home_watch.py、t3_watch.py、warroom_hook.py"
@@ -418,9 +426,11 @@ if (-not $KeepTools) {
   Remove-ToolLeftovers
   Remove-RecordedPaths
   if ($hasRecord) {
-    Remove-Item -Force $RecordFile
+    Remove-Item -Force $RecordFile -ErrorAction SilentlyContinue
+    $legacyRecordBak = "$RecordFile.bak-omnikit"
+    if (Test-Path -LiteralPath $legacyRecordBak) { Remove-Item -Force -LiteralPath $legacyRecordBak -ErrorAction SilentlyContinue }
     $recordDir = Split-Path $RecordFile
-    if (-not (Get-ChildItem -Force $recordDir)) { Remove-Item $recordDir }
+    if ((Test-Path -LiteralPath $recordDir) -and -not (Get-ChildItem -Force $recordDir)) { Remove-Item $recordDir }
   }
 }
 

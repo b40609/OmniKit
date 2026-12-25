@@ -57,6 +57,12 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 MAP_FILE = collector.ROOT / "engine" / "site" / "map.html"
 MAX_BODY_BYTES = 128 * 1024  # 128 KB 支援匯入設定包，防畸形大封包
 LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def state_dir_id(state_dir: Path) -> str:
+    """回傳狀態目錄正規化路徑的穩定短雜湊（16 位 hex），供健康探針辨識面板歸屬且不外洩本機路徑。"""
+    norm = os.path.normcase(os.path.realpath(str(state_dir)))
+    return hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
 FORWARD_HEADERS = (
     "Tailscale-User-Login",
     "Tailscale-User-Name",
@@ -1808,6 +1814,7 @@ def _make_handler(app: CockpitApp):
                             "service": "omnikit-cockpit",
                             "version": app.version,
                             "instance": app.instance,
+                            "state_id": state_dir_id(app.state_dir),
                             "map_available": MAP_FILE.is_file(),
                         },
                     )

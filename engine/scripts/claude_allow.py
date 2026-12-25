@@ -20,6 +20,7 @@ import argparse
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -84,14 +85,56 @@ def ensure_first_backup(path: Path) -> None:
         retry(shutil.copyfile, path, bak)
 
 
-def save(path: Path, data: dict) -> None:
+def _is_link_path(path: Path) -> bool:
+    """偵測路徑是否為符號連結或 Windows reparse point（含目錄 junction）。"""
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except OSError:
+            return False
+    return False
+
+
+def cleanup_settings_backup(settings_path: Path) -> list[str]:
+    """對齊 profiles.py 的 .pre-omnikit 規則清理 settings.json.bak-omnikit：
+    僅在兩者皆為一般檔案且非連結、且位元組完全相同時刪除備份；
+    不同、讀不到、是連結或原設定檔不存在，皆保留備份並印出提示。"""
+    bak = settings_path.with_name(settings_path.name + ".bak-omnikit")
+    if not os.path.lexists(bak):
+        return []
+    if _is_link_path(bak) or (os.path.lexists(settings_path) and _is_link_path(settings_path)):
+        return [f"  安裝前的備份還在：{bak}（偵測到連結，未自動刪除，需要的話自己處理）"]
+    if not os.path.lexists(settings_path):
+        return [f"  安裝前的備份還在：{bak}（原設定檔不存在，未自動刪除，需要的話自己還原）"]
+    try:
+        st_s = os.lstat(settings_path)
+        st_b = os.lstat(bak)
+        if not (stat.S_ISREG(st_s.st_mode) and stat.S_ISREG(st_b.st_mode)):
+            return [f"  安裝前的備份還在：{bak}（無法比對內容，未自動刪除，需要的話自己合併回去）"]
+        same = retry(settings_path.read_bytes) == retry(bak.read_bytes)
+    except OSError:
+        return [f"  安裝前的備份還在：{bak}（無法讀取比對，未自動刪除，需要的話自己合併回去）"]
+    if same:
+        try:
+            retry(bak.unlink)
+            return []
+        except OSError:
+            return [f"  安裝前的備份還在：{bak}（無法自動刪除，需要的話自己刪除）"]
+    return [f"  安裝前的備份還在：{bak}，需要的話自己合併回去"]
+
+
+def save(path: Path, data: dict, *, backup: bool = True) -> None:
     newline = "\r\n" if path.exists() and b"\r\n" in path.read_bytes() else "\n"
     rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     raw = rendered.replace("\n", newline).encode("utf-8")
     if path.exists() and retry(path.read_bytes) == raw:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    ensure_first_backup(path)
+    if backup:
+        ensure_first_backup(path)
     tmp = path.with_name(path.name + ".omnikit-tmp")
     try:
         retry(tmp.write_bytes, raw)
@@ -400,7 +443,7 @@ def apply_output_styles(
                 if not record["claude_extra"]:
                     del record["claude_extra"]
             if record_path and json.dumps(record, sort_keys=True) != before:
-                save(record_path, record)
+                save(record_path, record, backup=False)
     return diffs
 
 
@@ -503,10 +546,14 @@ def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = R
     ours_deny = set(raw_rec_deny) if has_deny_rec and isinstance(raw_rec_deny, list) else set()
     try:
         settings = load(settings_path)
-    except ValueError:
-        msg = (f"{settings_path} 不是合法的 JSON，沒有動；"
+    except (ValueError, OSError, UnicodeDecodeError):
+        msg = (f"{settings_path} 不是合法的 JSON 或無法讀取，沒有動；"
                f"請自己拿掉 {', '.join(sorted(ours | ours_deny))} 與 hooks 裡的 {'、'.join(SCRIPTS)}")
-        return [msg]
+        bak = settings_path.with_name(settings_path.name + ".bak-omnikit")
+        out = [msg]
+        if os.path.lexists(bak):
+            out.append(f"  安裝前的備份還在：{bak}（原設定檔無法讀取，未自動刪除，需要的話自己合併回去）")
+        return out
     perms = settings.get("permissions") if isinstance(settings.get("permissions"), dict) else {}
     allow = perms.get("allow") if isinstance(perms.get("allow"), list) else []
     deny = perms.get("deny") if isinstance(perms.get("deny"), list) else []
@@ -522,13 +569,14 @@ def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = R
         if any(r in known for r in deny):
             lines.append(f"保留未記錄目錄的 permissions.deny（{settings_path}），避免誤刪自訂安全規則；如須移除請手動檢視")
     if not (removed or removed_deny or hook_removed or sl_removed or style_removed):
+        lines.extend(cleanup_settings_backup(settings_path))
         return lines
     if removed:
         drop_allow(settings, ours)
     if removed_deny:
         drop_deny(settings, ours_deny)
     if settings:
-        save(settings_path, settings)
+        save(settings_path, settings, backup=False)
     elif settings_path.exists():
         settings_path.unlink()
     if removed:
@@ -541,6 +589,7 @@ def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = R
         lines.append(f"已還原或移除 OmniKit 的狀態列設定（{settings_path}）")
     if style_removed:
         lines.append(f"已移除 OmniKit 設定的 Claude outputStyle（{settings_path}）")
+    lines.extend(cleanup_settings_backup(settings_path))
     return lines
 
 
@@ -696,7 +745,7 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
         if not record["claude_extra"]:
             del record["claude_extra"]
     if record_path and json.dumps(record, sort_keys=True) != before:
-        save(record_path, record)
+        save(record_path, record, backup=False)
     if not changed:
         return [LATEST, *lines]
     return [*[c for c in changed if not c.startswith("已註冊")], *lines, *[c for c in changed if c.startswith("已註冊")]]

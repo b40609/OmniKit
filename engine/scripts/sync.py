@@ -434,10 +434,18 @@ def sync_dir_junctions(
     check_only: bool = False,
     *,
     managed_roots: tuple[Path, ...] = (),
+    notes: list[str] | None = None,
 ) -> list[str]:
     """在 Claude 或 Codex 的 skills 目錄對帳 omnikit-*、ok、omnikit、ambitious 與已退役 ok-* 別名的 Directory Junctions。"""
     diffs = []
     wanted_set = set(wanted)
+
+    def _record_skip(msg: str) -> None:
+        if notes is not None:
+            notes.append(msg)
+        elif not check_only:
+            diffs.append(msg)
+
     if skills_dir.is_dir():
         for item in sorted(skills_dir.iterdir()):
             nm = item.name
@@ -453,21 +461,24 @@ def sync_dir_junctions(
                 else:
                     diffs.append(f"移除多餘 skill：{item}")
                     if not check_only and not remove_legacy_skill_copy(item, src_root / nm):
-                        diffs.append(f"保留含手改內容的舊複製品：{item}")
+                        _record_skip(f"保留含手改內容的舊複製品：{item}")
     for nm in wanted:
         src = src_root / nm
         dest = skills_dir / nm
         if is_link(dest) and same_path(link_target(dest), src):
             continue
         if is_link(dest) and not _is_managed_skill_link(dest, src_root, managed_roots):
-            diffs.append(f"略過非 OmniKit 的同名連結：{dest}")
+            _record_skip(f"略過非 OmniKit 的同名連結：{dest}")
+            continue
+        if not is_link(dest) and dest.exists() and not _can_remove_legacy_skill_copy(dest, src)[0]:
+            _record_skip(f"略過非 OmniKit 或已手改的實體目錄：{dest}")
             continue
         diffs.append(f"連結 skill：{dest} -> {src}")
         if not check_only:
             if is_link(dest):
                 remove_dir_link(dest)
             elif dest.exists() and not remove_legacy_skill_copy(dest, src):
-                diffs.append(f"略過非 OmniKit 或已手改的實體目錄：{dest}")
+                _record_skip(f"略過非 OmniKit 或已手改的實體目錄：{dest}")
                 continue
             make_dir_link(src, dest)
     return diffs
@@ -1228,6 +1239,7 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
     replaced = False
     inserted = False
     skipping_val = False
+    collapse_blank = False
     ml_delim: str | None = None
 
     for line in lines:
@@ -1236,6 +1248,10 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
             if ml_delim is None:
                 skipping_val = False
             continue
+        if collapse_blank:
+            collapse_blank = False
+            if not line.strip() and out and not out[-1].strip():
+                continue
         if in_top and ml_delim is None:
             tpath = _parse_toml_table_path(line)
             if tpath is not None:
@@ -1244,8 +1260,13 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
                     at = len(out)
                     while at and not out[at - 1].strip():
                         at -= 1
-                    at = at - 1 if at and out[at - 1].strip() == CODEX_MCP_BEGIN else len(out)
-                    out[at:at] = [f"{key} = {json.dumps(value)}", ""]
+                    if at and out[at - 1].strip() == CODEX_MCP_BEGIN:
+                        out[at - 1:at - 1] = [f"{key} = {json.dumps(value)}", ""]
+                    elif at < len(out):
+                        # 頂層與第一個 [table] 之間已有空行：緊接在既有頂層鍵之後插入，複用原本的空行分隔
+                        out[at:at] = [f"{key} = {json.dumps(value)}"]
+                    else:
+                        out[at:at] = [f"{key} = {json.dumps(value)}", ""]
                     inserted = True
                 in_top = False
                 out.append(line)
@@ -1258,6 +1279,8 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
                 if value is not None and not replaced:
                     out.append(f"{key} = {json.dumps(value)}")
                     replaced = True
+                elif value is None:
+                    collapse_blank = True
                 continue
         out.append(line)
         ml_delim = _advance_toml_multiline_state(line, ml_delim)
@@ -1403,7 +1426,7 @@ def sync_codex_model_verbosity(
             else:
                 record.pop("codex_model_verbosity", None)
             if record_path and json.dumps(record, sort_keys=True) != before:
-                claude_allow.save(record_path, record)
+                claude_allow.save(record_path, record, backup=False)
     return diffs
 
 
@@ -2304,6 +2327,7 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     target_root, clone_notes = ensure_current_clone(real_repo, env.state, dev=use_dev, check_only=check_only)
     lines = list(clone_notes)
     diffs = []
+    notes: list[str] = []
 
     found = homes.discover(env.home, env.environ)
     claude_dirs = [env.home / ".claude", *[f.path for f in found if f.agent == "claude-code" and f.writable]]
@@ -2377,15 +2401,15 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
         managed_skill_roots = tuple(managed_roots_list)
         if "claude-code" in agents:
             for d in claude_dirs:
-                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
+                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots, notes=notes))
             diffs.extend(sync_user_claude_skills(env.home, claude_dirs, real_repo, env.state, check_only=check_only))
         if "codex" in agents:
             for d in codex_dirs:
-                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
+                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots, notes=notes))
             # 清理舊版留在 ~/.agents/skills 的 OmniKit 複製品或連結
             old_agents_skills = env.home / ".agents" / "skills"
             if old_agents_skills.is_dir():
-                diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only, managed_roots=managed_skill_roots))
+                diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only, managed_roots=managed_skill_roots, notes=notes))
         if "antigravity" in agents:
             diffs.extend(sync_antigravity_skills(env, src_skills, skipped, check_only=check_only, managed_roots=managed_skill_roots))
 
@@ -2427,8 +2451,27 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
         diffs.extend(sync_project_bridges(env, check_only=check_only))
 
     if check_only:
-        return (1 if diffs else 0), (diffs or ["無帳本對帳通過：所有設定皆與 manifest 一致。"])
-    return 0, [*lines, *(diffs or ["skills、hooks 與 MCP 已是最新。"])]
+        if diffs:
+            return 1, [*diffs, *notes]
+        return 0, ["無帳本對帳通過：所有設定皆與 manifest 一致。", *notes]
+    body = [*diffs, *notes]
+    return 0, [*lines, *(body or ["skills、hooks 與 MCP 已是最新。"])]
+
+
+def _strip_codex_mcp_block(txt: str) -> str:
+    """移除 CODEX_MCP_BLOCK 並收斂附加區塊時加上的分隔空行，避免安裝再移除留下多餘空行。"""
+    m = CODEX_MCP_BLOCK.search(txt)
+    if not m:
+        return txt
+    before = txt[:m.start()]
+    after = txt[m.end():]
+    if not before.strip() and not after.strip():
+        return ""
+    if not after.strip():
+        return before.rstrip("\n") + "\n"
+    if not before.strip():
+        return after.lstrip("\n")
+    return before.rstrip("\n") + "\n\n" + after.lstrip("\n")
 
 
 def disconnect(env: Env) -> list[str]:
@@ -2472,7 +2515,7 @@ def disconnect(env: Env) -> list[str]:
             cfg_p = d / "config.toml"
             if cfg_p.is_file():
                 txt, nl = codex_hooks.read(cfg_p)
-                cleaned = CODEX_MCP_BLOCK.sub("", txt)
+                cleaned = _strip_codex_mcp_block(txt)
                 if cleaned != txt:
                     codex_hooks.write(cfg_p, cleaned, nl)
             codex_cmd = codex_cli_cmd(env)
@@ -2657,6 +2700,31 @@ def non_interactive_approval_note(env: Env) -> str | None:
             f"稍後可於控制面板工作台開關，或執行 {claude_allow.GRANT}")
 
 
+def _stdin_is_interactive() -> bool:
+    """判斷 stdin 是否真的連向可互動終端機。
+    Windows 上 NUL（subprocess.DEVNULL）屬字元裝置，sys.stdin.isatty() 會誤回 True，
+    因此額外呼叫 Win32 GetConsoleMode 確認確實連著主控台。"""
+    stream = sys.stdin
+    if stream is None or getattr(stream, "closed", False):
+        return False
+    try:
+        if not stream.isatty():
+            return False
+    except (OSError, ValueError):
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            mode = ctypes.c_uint32()
+            return bool(ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)))
+        except (AttributeError, OSError, ValueError):
+            return False
+    return True
+
+
 def approvals_cmd(env: Env, ask_fn=None, grant=(), revoke=()) -> list[str]:
     servers = load_mcp_manifest(env.repo)
     tools = sorted({edition.tool_of(r) for r in claude_allow.rules(env.repo)}
@@ -2671,7 +2739,13 @@ def approvals_cmd(env: Env, ask_fn=None, grant=(), revoke=()) -> list[str]:
     if ask_fn:
         for t in tools:
             if edition.decided(env.state, t) is None:
-                ans = ask_fn(t)
+                try:
+                    ans = ask_fn(t)
+                except EOFError:
+                    note = non_interactive_approval_note(env)
+                    if note:
+                        lines.append(note)
+                    break
                 edition.record(env.state, t, ans)
     if grant or revoke:
         _, slines = run_sync(env, do_rules=False, do_skills=False, do_mcp=True, do_user_plugins=False)
@@ -3068,7 +3142,7 @@ def main(argv=None) -> int:
             background=args.background,
         )
     elif args.command == "approvals":
-        interactive = sys.stdin.isatty()
+        interactive = _stdin_is_interactive()
         ask_fn = (lambda t: input(f"同意 {t} 免問核准嗎？(y/N)：").strip().lower() in ("y", "yes")) if args.ask and interactive else None
         lines = approvals_cmd(env, ask_fn=ask_fn, grant=args.grant, revoke=args.revoke)
         if args.ask and not interactive:
