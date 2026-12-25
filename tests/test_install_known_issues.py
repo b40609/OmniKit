@@ -1,0 +1,510 @@
+"""PR #132 附記之 5 個安裝／移除已知問題的回歸測試（全隔離沙盒）。
+
+1. cockpit.py stop 缺少 server.json（或遇到別份 state_dir 的面板）不得誤關別份安裝的面板。
+2. Windows stdin 接 NUL（DEVNULL）或遇到 EOFError 時，sync.py approvals --ask 不得中斷或誤記拒絕。
+3. Windows install.ps1 的 Install-Gitleaks 遇到既有 gitleaks.exe 無法執行（如防毒 Access is denied）不得中斷安裝。
+4. 使用者有同名自裝 skill 連結或實體目錄時，sync --check 不得永遠失敗。
+5. 移除後不殘留 install-record.json.bak-omnikit、harness/tripwire-hits.jsonl，且 .codex/config.toml 不多出空行
+   （.claude/settings.json.bak-omnikit 屬使用者安裝前備份，交由維護者拍板前維持保留）。
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "engine" / "scripts"))
+
+import claude_allow
+import codex_hooks
+import edition
+import homes
+import sync
+
+from engine.cockpit import server as cockpit_server
+from scripts import cockpit
+
+WINDOWS = os.name == "nt"
+
+
+# ---------- 問題 1：cockpit stop 不誤關別份安裝的面板 ----------
+
+
+def _start_test_cockpit(state_dir: Path, home_dir: Path):
+    app = cockpit_server.CockpitApp(
+        state_dir=state_dir,
+        home_dir=home_dir,
+        default_repo_root=None,
+        t3_runner=lambda _p: [],
+        cache_ttl=0,
+        token="test-token-isolation",
+    )
+    httpd = cockpit_server.create_server("127.0.0.1", 0, app=app)
+    port = httpd.server_address[1]
+    th = threading.Thread(target=httpd.serve_forever, daemon=True)
+    th.start()
+    return app, httpd, port
+
+
+def test_cockpit_stop_without_server_json_does_not_stop_foreign_panel(tmp_path: Path):
+    """缺少 server.json 且未指定 --port 時，stop_running_server 不得退回預設埠關掉別份安裝的面板。"""
+    other_state = tmp_path / "other-state"
+    mine_state = tmp_path / "mine-state"
+    fake_home = tmp_path / "home"
+    for d in (other_state, mine_state, fake_home):
+        d.mkdir(parents=True)
+
+    app, httpd, port = _start_test_cockpit(other_state, fake_home)
+    try:
+        cockpit.write_server_info(other_state, host="127.0.0.1", port=port, app=app)
+        alive_before, hdoc = cockpit.probe_cockpit_health("127.0.0.1", port)
+        assert alive_before is True
+        assert hdoc.get("state_id") == cockpit_server.state_dir_id(other_state)
+
+        # mine_state 沒有 server.json，default_port 剛好是別人的面板埠（模擬 3780）
+        res = cockpit.stop_running_server(mine_state, default_host="127.0.0.1", default_port=port)
+        assert res["ok"] is True
+        assert res["stopped"] is False
+        alive_after, _ = cockpit.probe_cockpit_health("127.0.0.1", port)
+        assert alive_after is True, "缺少 server.json 時不應關掉別份安裝的面板"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+def test_cockpit_stop_refuses_foreign_state_id_even_with_stale_info_or_explicit_port(tmp_path: Path):
+    """即使有過期 server.json 或指定 explicit_port，若目標面板屬於別份 state_dir，不得誤關。"""
+    other_state = tmp_path / "other-state"
+    mine_state = tmp_path / "mine-state"
+    fake_home = tmp_path / "home"
+    for d in (other_state, mine_state, fake_home):
+        d.mkdir(parents=True)
+
+    app, httpd, port = _start_test_cockpit(other_state, fake_home)
+    try:
+        cockpit.write_server_info(other_state, host="127.0.0.1", port=port, app=app)
+        # 模擬 mine_state 殘留過期的 server.json 指到同一個 port
+        stale_path = cockpit.server_info_path(mine_state)
+        stale_path.parent.mkdir(parents=True, exist_ok=True)
+        stale_path.write_text(
+            json.dumps({"host": "127.0.0.1", "port": port, "pid": 0, "instance": "stale-mine"}),
+            encoding="utf-8",
+        )
+
+        res_stale = cockpit.stop_running_server(mine_state)
+        assert res_stale["ok"] is True and res_stale["stopped"] is False
+        assert res_stale.get("skipped_foreign") is True
+        assert not stale_path.exists(), "應清掉自己過期的 server.json"
+        assert cockpit.probe_cockpit_health("127.0.0.1", port)[0] is True
+
+        # 明確指定 --port 也不得關掉別份 state_dir 的面板
+        res_explicit = cockpit.stop_running_server(mine_state, explicit_port=port)
+        assert res_explicit["ok"] is True and res_explicit["stopped"] is False
+        assert res_explicit.get("skipped_foreign") is True
+        assert cockpit.probe_cockpit_health("127.0.0.1", port)[0] is True
+
+        # 自己的 state_dir 可以正常關閉自己的面板
+        res_own = cockpit.stop_running_server(other_state)
+        assert res_own["ok"] is True and res_own["stopped"] is True
+        assert cockpit.probe_cockpit_health("127.0.0.1", port)[0] is False
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
+# ---------- 問題 2：stdin 接 NUL / EOFError 時 approvals --ask 不中斷 ----------
+
+
+def test_approvals_ask_with_devnull_stdin_never_raises_eof(tmp_path: Path):
+    """Windows 下 stdin=DEVNULL（NUL 裝置）會讓 isatty() 回 True；approvals --ask 不得丟出 EOFError 或誤記拒絕。"""
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    home.mkdir(parents=True)
+    env = homes.isolated_environ(home)
+    env["OMNIKIT_STATE_DIR"] = str(state)
+    env["PYTHONUTF8"] = "1"
+
+    r = subprocess.run(
+        [sys.executable, str(ROOT / "engine" / "scripts" / "sync.py"), "approvals", "--ask"],
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        timeout=60,
+        check=False,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "EOFError" not in (r.stdout + r.stderr)
+    assert "略過免問核准詢問" in r.stdout
+    assert edition.decided(state, "chrome_devtools") is None
+
+
+def test_approvals_cmd_catches_eof_without_recording_false(tmp_path: Path):
+    """即使互動中讀到 EOF，approvals_cmd 也不得崩潰或把未決工具誤記為 False。"""
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    home.mkdir(parents=True)
+    env = sync.Env(home=home, repo=ROOT, state=state, environ={})
+
+    def _raise_eof(_tool: str) -> bool:
+        raise EOFError("simulated EOF")
+
+    lines = sync.approvals_cmd(env, ask_fn=_raise_eof)
+    assert edition.decided(state, "chrome_devtools") is None
+    assert any("略過免問核准詢問" in ln for ln in lines)
+
+
+# ---------- 問題 3：gitleaks.exe 無法執行（防毒 Access is denied）時不中斷 ----------
+
+
+@pytest.mark.skipif(not WINDOWS, reason="install.ps1 只支援 Windows")
+def test_install_gitleaks_survives_blocked_existing_binary(tmp_path: Path):
+    """既有 gitleaks.exe 啟動被拒絕／損毀時，Install-Gitleaks 應接住例外並改走重裝（或無法覆寫時降級警告），不中斷安裝。"""
+    import hashlib
+    import re
+    import zipfile
+
+    repo = tmp_path / "repo"
+    (repo / "engine" / "scripts").mkdir(parents=True)
+    for name in ("install.ps1", "uv-run.ps1"):
+        shutil.copyfile(ROOT / "engine" / "scripts" / name, repo / "engine" / "scripts" / name)
+
+    good_zip = tmp_path / "good.zip"
+    expand_exe = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "expand.exe"
+    with zipfile.ZipFile(good_zip, "w") as z:
+        z.write(expand_exe, "gitleaks.exe")
+    zip_sha = hashlib.sha256(good_zip.read_bytes()).hexdigest()
+
+    inst_path = repo / "engine" / "scripts" / "install.ps1"
+    text = inst_path.read_text(encoding="utf-8-sig")
+    pinned = re.search(r"\$GitleaksSha256 = @\{.*?\}", text, re.DOTALL)[0]
+    patched = re.sub(r"'[0-9a-f]{64}'", f"'{zip_sha}'", pinned)
+    lib_text = text.replace(pinned, patched)
+    cut = lib_text.index("if ($SelfTest)")
+    lib_path = repo / "engine" / "scripts" / "install_lib.ps1"
+    lib_path.write_text(lib_text[:cut], encoding="utf-8-sig", newline="")
+
+    local_app = tmp_path / "local"
+    gitleaks_exe = local_app / "Programs" / "gitleaks" / "gitleaks.exe"
+    gitleaks_exe.parent.mkdir(parents=True)
+    # 寫入無效 PE 執行檔（Windows 直接呼叫 & $GitleaksExe 會丟 ApplicationFailedException / Win32Exception）
+    gitleaks_exe.write_bytes(b"blocked-or-corrupt-binary")
+
+    state_dir = tmp_path / "state"
+    env = {k: v for k, v in homes.isolated_environ(tmp_path / "home").items() if k.upper() != "PSMODULEPATH"}
+    env.update(
+        LOCALAPPDATA=str(local_app),
+        OMNIKIT_STATE_DIR=str(state_dir),
+        TEMP=str(tmp_path / "tmp"),
+        TMP=str(tmp_path / "tmp"),
+        TEST_ZIP=str(good_zip),
+    )
+    (tmp_path / "tmp").mkdir()
+
+    ps_script = f"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+function global:Invoke-WebRequest {{ param($Uri, $OutFile, [switch]$UseBasicParsing) Copy-Item -LiteralPath $env:TEST_ZIP $OutFile }}
+. '{lib_path}'
+Install-Gitleaks
+if ((Get-Item -LiteralPath $GitleaksExe).Length -le 64) {{ throw 'gitleaks was not reinstalled' }}
+Write-Output 'REINSTALL_OK'
+"""
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_script],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert r.returncode == 0 and "REINSTALL_OK" in r.stdout, r.stdout + r.stderr
+
+
+# ---------- 問題 4：同名自裝 skill 連結／目錄不讓 sync --check 永敗 ----------
+
+
+def test_sync_check_passes_with_user_same_name_skill_link_and_dir(tmp_path: Path):
+    """使用者有同名自裝 skill 連結或實體目錄時，sync 後立即 sync --check 必須回傳 0 且保留使用者自裝項。"""
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    outside = tmp_path / "outside"
+    (home / ".claude" / "skills").mkdir(parents=True)
+    (home / ".codex" / "skills").mkdir(parents=True)
+    (home / ".claude" / "CLAUDE.md").write_text("# user\n", encoding="utf-8")
+    (home / ".codex" / "AGENTS.md").write_text("# user\n", encoding="utf-8")
+
+    # 1) 同名自裝連結（ambitious）
+    user_link_target = outside / "ambitious"
+    user_link_target.mkdir(parents=True)
+    (user_link_target / "SKILL.md").write_text("---\nname: ambitious\ndescription: user\n---\n", encoding="utf-8")
+    sync.make_dir_link(user_link_target, home / ".claude" / "skills" / "ambitious")
+
+    # 2) 同名自裝實體目錄（ok，無 .omnikit.json 標記）
+    user_dir = home / ".codex" / "skills" / "ok"
+    user_dir.mkdir(parents=True)
+    (user_dir / "SKILL.md").write_text("---\nname: ok\ndescription: user dir\n---\n", encoding="utf-8")
+
+    env = sync.Env(home=home, repo=ROOT, state=state, which=lambda _n: None, environ={})
+    rc_sync, _ = sync.run_sync(
+        env,
+        do_rules=False,
+        do_skills=True,
+        do_mcp=False,
+        do_user_plugins=False,
+        agents_override=["claude-code", "codex"],
+        dev=True,
+    )
+    assert rc_sync == 0
+    assert sync.same_path(sync.link_target(home / ".claude" / "skills" / "ambitious"), user_link_target)
+    assert user_dir.is_dir() and not sync.is_link(user_dir)
+
+    rc_check, check_lines = sync.run_sync(
+        env,
+        do_rules=False,
+        do_skills=True,
+        do_mcp=False,
+        do_user_plugins=False,
+        agents_override=["claude-code", "codex"],
+        dev=True,
+        check_only=True,
+    )
+    assert rc_check == 0, f"同名自裝 skill 不應造成 sync --check 失敗：{check_lines}"
+    assert any("略過非 OmniKit" in ln for ln in check_lines)
+
+    # 反驗證（防假綠燈）：刪掉一個受管 skill 連結後，sync --check 必須回傳 1
+    sync.remove_dir_link(home / ".claude" / "skills" / "ok")
+    rc_missing, missing_lines = sync.run_sync(
+        env,
+        do_rules=False,
+        do_skills=True,
+        do_mcp=False,
+        do_user_plugins=False,
+        agents_override=["claude-code", "codex"],
+        dev=True,
+        check_only=True,
+    )
+    assert rc_missing == 1, f"缺少受管 skill 時 sync --check 應回 1：{missing_lines}"
+
+
+# ---------- 問題 5：config.toml 空行與 install-record.json.bak-omnikit ----------
+
+
+def test_codex_config_toml_roundtrip_leaves_no_extra_blank_lines():
+    """model_verbosity 與 MCP 區塊加入再移除，連續兩輪不得累積空行。"""
+    orig = (
+        'model = "gpt-example"\n\n'
+        "[mcp_servers.my_server]\n"
+        'command = "my-server"\n'
+        'args = ["--stdio"]\n'
+    )
+    cur = orig
+    for _ in range(2):
+        added = sync.set_codex_top_level_key_toml(cur, "model_verbosity", "low")
+        removed = sync.set_codex_top_level_key_toml(added, "model_verbosity", None)
+        assert removed == orig, f"移除頂層鍵後與原檔不符：\n{removed!r}\n!=\n{orig!r}"
+        cur = removed
+
+    # 舊版已多塞空行的檔案移除時也應收乾淨
+    legacy = (
+        'model = "gpt-example"\n\n'
+        'model_verbosity = "low"\n\n'
+        "[mcp_servers.my_server]\n"
+        'command = "my-server"\n'
+    )
+    cleaned_legacy = sync.set_codex_top_level_key_toml(legacy, "model_verbosity", None)
+    assert cleaned_legacy == (
+        'model = "gpt-example"\n\n'
+        "[mcp_servers.my_server]\n"
+        'command = "my-server"\n'
+    )
+
+
+def test_install_record_never_creates_bak_omnikit_while_user_settings_still_does(tmp_path: Path):
+    """claude_allow／codex_hooks／sync 更新內部 install-record.json 時不應產生 install-record.json.bak-omnikit。"""
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    settings = home / ".claude" / "settings.json"
+    codex_cfg = home / ".codex" / "config.toml"
+    record = state / "install-record.json"
+
+    settings.parent.mkdir(parents=True)
+    codex_cfg.parent.mkdir(parents=True)
+    state.mkdir(parents=True)
+    settings.write_text('{"model": "sonnet"}\n', encoding="utf-8")
+    codex_cfg.write_text('model = "gpt-example"\n', encoding="utf-8")
+    record.write_text('{"paths": []}\n', encoding="utf-8")
+
+    claude_allow.apply(settings, record, state, ROOT, lambda _r: "")
+    sync.sync_codex_model_verbosity([home / ".codex"], record, "low")
+    import argparse
+    codex_hooks.apply(argparse.Namespace(config=codex_cfg, record=record, uninstall=False, include_delegation=False))
+
+    assert (settings.parent / "settings.json.bak-omnikit").is_file(), "使用者 settings.json 備份應保留"
+    assert not (state / "install-record.json.bak-omnikit").exists(), "內部 install-record.json 不應產生 .bak-omnikit"
+
+
+def test_codex_mcp_block_strip_leaves_no_extra_blank_lines():
+    """離線 Codex MCP 區塊加入再移除，檔尾與區段間不殘留多餘空行。"""
+    orig = (
+        'model = "gpt-example"\n\n'
+        "[mcp_servers.my_server]\n"
+        'command = "my-server"\n'
+        'args = ["--stdio"]\n'
+    )
+    block = f"{sync.CODEX_MCP_BEGIN}\n[mcp_servers.chrome_devtools]\ncommand = \"npx\"\n{sync.CODEX_MCP_END}\n"
+    added = orig.rstrip("\n") + "\n\n" + block
+    assert sync._strip_codex_mcp_block(added) == orig
+
+    with_after = added + '\n[[hooks.Stop]]\ncommand = "x"\n'
+    assert sync._strip_codex_mcp_block(with_after) == orig + '\n[[hooks.Stop]]\ncommand = "x"\n'
+
+
+@pytest.mark.skipif(not WINDOWS, reason="install.ps1 只支援 Windows")
+def test_install_gitleaks_degrades_on_access_denied_write_but_still_throws_on_sha256_mismatch(tmp_path: Path):
+    """覆寫 gitleaks.exe 遭防毒 Access is denied 時降級警告繼續；SHA256 不符時仍必須嚴格中止。"""
+    import hashlib
+    import re
+    import zipfile
+
+    repo = tmp_path / "repo"
+    (repo / "engine" / "scripts").mkdir(parents=True)
+    for name in ("install.ps1", "uv-run.ps1"):
+        shutil.copyfile(ROOT / "engine" / "scripts" / name, repo / "engine" / "scripts" / name)
+
+    good_zip = tmp_path / "good.zip"
+    expand_exe = Path(os.environ.get("SystemRoot") or r"C:\Windows") / "System32" / "expand.exe"
+    with zipfile.ZipFile(good_zip, "w") as z:
+        z.write(expand_exe, "gitleaks.exe")
+    zip_sha = hashlib.sha256(good_zip.read_bytes()).hexdigest()
+    tampered_zip = tmp_path / "tampered.zip"
+    tampered_zip.write_bytes(good_zip.read_bytes() + b"bad")
+
+    inst_path = repo / "engine" / "scripts" / "install.ps1"
+    text = inst_path.read_text(encoding="utf-8-sig")
+    pinned = re.search(r"\$GitleaksSha256 = @\{.*?\}", text, re.DOTALL)[0]
+    patched = re.sub(r"'[0-9a-f]{64}'", f"'{zip_sha}'", pinned)
+    lib_text = text.replace(pinned, patched)
+    cut = lib_text.index("if ($SelfTest)")
+    lib_path = repo / "engine" / "scripts" / "install_lib.ps1"
+    lib_path.write_text(lib_text[:cut], encoding="utf-8-sig", newline="")
+
+    local_app = tmp_path / "local"
+    gitleaks_exe = local_app / "Programs" / "gitleaks" / "gitleaks.exe"
+    gitleaks_exe.parent.mkdir(parents=True)
+    gitleaks_exe.write_bytes(b"corrupt")
+    (tmp_path / "tmp").mkdir()
+
+    env = {k: v for k, v in homes.isolated_environ(tmp_path / "home").items() if k.upper() != "PSMODULEPATH"}
+    env.update(
+        LOCALAPPDATA=str(local_app),
+        OMNIKIT_STATE_DIR=str(tmp_path / "state"),
+        TEMP=str(tmp_path / "tmp"),
+        TMP=str(tmp_path / "tmp"),
+        GOOD_ZIP=str(good_zip),
+        BAD_ZIP=str(tampered_zip),
+    )
+
+    # 1) 模擬覆寫 gitleaks.exe 也遭 Access is denied：必須降級不中止
+    ps_degrade = f"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+function global:Invoke-WebRequest {{ param($Uri, $OutFile, [switch]$UseBasicParsing) Copy-Item -LiteralPath $env:GOOD_ZIP $OutFile }}
+. '{lib_path}'
+function Install-PinnedZip {{ param($url, $sha256, $exeNames, $dest) throw (New-Object System.UnauthorizedAccessException 'Access to the path gitleaks.exe is denied.') }}
+Install-Gitleaks
+Write-Output 'ACCESS_DENIED_DEGRADED'
+"""
+    r1 = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_degrade],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert r1.returncode == 0 and "ACCESS_DENIED_DEGRADED" in r1.stdout, r1.stdout + r1.stderr
+
+    # 2) 使用真實 Install-PinnedZip，餵竄改過的 zip：SHA256 不符必須嚴格 throw
+    ps_sha = f"""
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
+function global:Invoke-WebRequest {{ param($Uri, $OutFile, [switch]$UseBasicParsing) Copy-Item -LiteralPath $env:BAD_ZIP $OutFile }}
+. '{lib_path}'
+$shaBlocked = $false
+try {{ Install-Gitleaks }} catch {{ if ("$_" -match 'SHA256') {{ $shaBlocked = $true }} }}
+if (-not $shaBlocked) {{ throw 'SHA256 mismatch was not thrown' }}
+Write-Output 'SHA256_STILL_BLOCKED'
+"""
+    r2 = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_sha],
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert r2.returncode == 0 and "SHA256_STILL_BLOCKED" in r2.stdout, r2.stdout + r2.stderr
+
+
+@pytest.mark.skipif(not WINDOWS, reason="uninstall.ps1 只支援 Windows")
+def test_uninstall_cleans_tripwire_hits_and_legacy_record_bak_preserving_other_harness_and_settings_bak(tmp_path: Path):
+    """uninstall.ps1 -Yes 清掉 tripwire-hits.jsonl 與舊版 install-record.json.bak-omnikit，
+    不誤刪 harness/papercuts-state.json 與使用者 .claude/settings.json.bak-omnikit。"""
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    (state / "harness").mkdir(parents=True)
+    (home / ".claude").mkdir(parents=True)
+    (state / "install-record.json").write_text('{"paths": []}\n', encoding="utf-8")
+    (state / "install-record.json.bak-omnikit").write_text('{"paths": []}\n', encoding="utf-8")
+    (state / "harness" / "tripwire-hits.jsonl").write_text('{"rule": "demo"}\n', encoding="utf-8")
+    (state / "harness" / "papercuts-state.json").write_text('{"cases": []}\n', encoding="utf-8")
+    (state / "edition.json").write_text('{"edition": "standard"}\n', encoding="utf-8")
+    (home / ".claude" / "settings.json.bak-omnikit").write_text('{"model": "sonnet"}\n', encoding="utf-8")
+
+    env = homes.isolated_environ(home)
+    env["OMNIKIT_STATE_DIR"] = str(state)
+    # 隔離 PATH：不讓 uninstall.ps1 找不到 uv 時失敗，且不連到外部工具
+    root_win = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    env["PATH"] = os.pathsep.join([
+        str(root_win / "System32"),
+        str(root_win),
+        str(root_win / "System32" / "WindowsPowerShell" / "v1.0"),
+        str(Path(shutil.which("git")).parent),
+    ])
+
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "engine" / "scripts" / "uninstall.ps1"), "-Yes"],
+        env=env,
+        cwd=tmp_path,
+        input="",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert not (state / "harness" / "tripwire-hits.jsonl").exists()
+    assert not (state / "install-record.json.bak-omnikit").exists()
+    assert (state / "harness" / "papercuts-state.json").is_file(), "不得誤刪其他 harness 檔案"
+    assert (home / ".claude" / "settings.json.bak-omnikit").is_file(), "使用者設定備份依設計保留待拍板"
+

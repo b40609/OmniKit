@@ -214,6 +214,19 @@ function Install-PinnedZip($url, $sha256, $exeNames, $dest) {
   }
 }
 
+# 安全探測既有工具版本：執行檔損毀或遭防毒攔截（Access is denied）時接住例外，避免在 Stop 模式下直接中斷
+function Test-ToolVersion([string]$exe, [string[]]$verArgs, [string]$expectedVersion) {
+  if (-not (Test-Path -LiteralPath $exe)) {
+    return [pscustomobject]@{ Exists = $false; Matched = $false; Error = $null }
+  }
+  try {
+    $out = (& $exe @verArgs 2>$null | Out-String)
+    return [pscustomobject]@{ Exists = $true; Matched = ($out -match [regex]::Escape($expectedVersion)); Error = $null }
+  } catch {
+    return [pscustomobject]@{ Exists = $true; Matched = $false; Error = $_.Exception.Message }
+  }
+}
+
 # 名冊驗證、接上 agent 等 Python 腳本用 uv 執行
 function Install-Uv {
   $onPath = Get-Command uv -ErrorAction SilentlyContinue
@@ -221,9 +234,13 @@ function Install-Uv {
     Write-Host "沿用這台已有的 uv：$($onPath.Source)"
     return
   }
-  if ((Test-Path $UvExe) -and ((& $UvExe --version 2>$null) -match [regex]::Escape($UvVersion))) {
+  $probe = Test-ToolVersion $UvExe @('--version') $UvVersion
+  if ($probe.Matched) {
     Write-Host "uv $UvVersion 已安裝：$UvExe"
     return
+  }
+  if ($probe.Error) {
+    Write-Warning "無法執行既有的 uv（$UvExe）：$($probe.Error)，嘗試重新安裝"
   }
   $triple = if ($Arch -eq 'arm64') { 'aarch64' } else { 'x86_64' }
   $url = "https://github.com/astral-sh/uv/releases/download/$UvVersion/uv-$triple-pc-windows-msvc.zip"
@@ -238,9 +255,13 @@ function Install-Gh {
     Write-Host "沿用這台已有的 gh：$($onPath.Source)"
     return
   }
-  if ((Test-Path $GhExe) -and ((& $GhExe --version 2>$null) -match [regex]::Escape($GhVersion))) {
+  $probe = Test-ToolVersion $GhExe @('--version') $GhVersion
+  if ($probe.Matched) {
     Write-Host "gh $GhVersion 已安裝：$GhExe"
     return
+  }
+  if ($probe.Error) {
+    Write-Warning "無法執行既有的 gh（$GhExe）：$($probe.Error)，嘗試重新安裝"
   }
   $url = "https://github.com/cli/cli/releases/download/v$GhVersion/gh_${GhVersion}_windows_$Arch.zip"
   Install-PinnedZip $url $GhSha256[$Arch] @('gh.exe') $GhDir
@@ -249,14 +270,29 @@ function Install-Gh {
 
 # 公開 repo 的金鑰外洩檢查：pre-commit hook 用它掃這次要 commit 的變動
 function Install-Gitleaks {
-  if ((Test-Path $GitleaksExe) -and ((& $GitleaksExe version 2>$null) -match [regex]::Escape($GitleaksVersion))) {
+  $probe = Test-ToolVersion $GitleaksExe @('version') $GitleaksVersion
+  if ($probe.Matched) {
     Write-Host "gitleaks $GitleaksVersion 已安裝：$GitleaksExe"
     return
   }
+  if ($probe.Error) {
+    Write-Warning "無法執行既有的 gitleaks（$GitleaksExe）：$($probe.Error)。若為防毒軟體攔截，請將該路徑加入放行清單；將嘗試重新安裝。"
+  }
   $platform = if ($Arch -eq 'arm64') { 'arm64' } else { 'x64' }
   $url = "https://github.com/gitleaks/gitleaks/releases/download/v$GitleaksVersion/gitleaks_${GitleaksVersion}_windows_$platform.zip"
-  Install-PinnedZip $url $GitleaksSha256[$Arch] @('gitleaks.exe') $GitleaksDir
-  Write-Host "已安裝 gitleaks $GitleaksVersion：$GitleaksExe"
+  try {
+    Install-PinnedZip $url $GitleaksSha256[$Arch] @('gitleaks.exe') $GitleaksDir
+    Write-Host "已安裝 gitleaks $GitleaksVersion：$GitleaksExe"
+  } catch {
+    $msg = "$($_.Exception.Message)"
+    $isAccessBlocked = ($_.Exception -is [UnauthorizedAccessException]) -or
+      ($msg -match 'Access.*denied|拒絕存取|being used by another process')
+    if ($isAccessBlocked -and ($msg -notmatch 'SHA256')) {
+      Write-Warning "gitleaks 寫入或覆寫遭攔截（$msg），略過 gitleaks 更新並繼續安裝；請將 $GitleaksDir 加入防毒放行清單後再重跑。"
+      return
+    }
+    throw
+  }
 }
 
 # fork 出來的 repo，看板連結與 marketplace 名稱要換成自己的；

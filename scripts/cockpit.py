@@ -166,12 +166,30 @@ def write_server_info(state_dir: Path, *, host: str, port: int, app: server.Cock
         "port": port,
         "pid": os.getpid(),
         "instance": app.instance,
+        "state_id": server.state_dir_id(state_dir),
         "version": app.version,
         "started_at": collector.iso_utc(collector.utc_now()),
         "url": url,
     }
     collector.write_utf8_atomic(server_info_path(state_dir), json.dumps(doc, ensure_ascii=False, indent=2) + "\n")
     return doc
+
+
+def _health_belongs_to_state(
+    hdoc: dict[str, Any],
+    state_dir: Path,
+    recorded: dict[str, Any] | None = None,
+) -> bool:
+    """驗證 /api/health 回報的面板是否屬於指定的 state_dir（避免誤連或誤關別份安裝的面板）。"""
+    remote_sid = hdoc.get("state_id")
+    if isinstance(remote_sid, str) and remote_sid and remote_sid != server.state_dir_id(state_dir):
+        return False
+    return not (
+        recorded
+        and recorded.get("instance")
+        and hdoc.get("instance")
+        and hdoc.get("instance") != recorded.get("instance")
+    )
 
 
 def clear_server_info(state_dir: Path, *, instance: str) -> None:
@@ -347,7 +365,7 @@ def launch_on_demand(
             stop_running_server(state_dir, default_host=r_host, default_port=r_port)
 
     alive_pref, hdoc_pref = probe_cockpit_health(host, preferred_port)
-    if alive_pref:
+    if alive_pref and _health_belongs_to_state(hdoc_pref, state_dir):
         if hdoc_pref.get("version") == expected_ver:
             url = f"http://{host}:{preferred_port}/"
             opened = False
@@ -357,7 +375,7 @@ def launch_on_demand(
                 except Exception:  # noqa: BLE001
                     opened = False
             return {"ok": True, "reused": True, "version": hdoc_pref.get("version"), "url": url, "port": preferred_port, "instance": hdoc_pref.get("instance"), "opened": opened}
-        stop_running_server(state_dir, default_host=host, default_port=preferred_port)
+        stop_running_server(state_dir, default_host=host, default_port=preferred_port, allow_default_port=True)
 
     cockpit_dir = state_dir / "cockpit"
     cockpit_dir.mkdir(parents=True, exist_ok=True)
@@ -417,16 +435,29 @@ def stop_running_server(
     default_host: str = "127.0.0.1",
     default_port: int = 3780,
     explicit_port: int | None = None,
+    allow_default_port: bool = False,
 ) -> dict[str, Any]:
     info = read_server_info(state_dir)
+    if info is None and explicit_port is None and not allow_default_port:
+        return {"ok": True, "stopped": False, "port": None, "note": "找不到 server.json，目前沒有由此狀態目錄啟動的控制面板伺服器"}
     host = str((info or {}).get("host") or default_host)
     port = int(explicit_port) if explicit_port is not None else int((info or {}).get("port") or default_port)
     rec_pid = int(info["pid"]) if info and isinstance(info.get("pid"), int) else None
-    alive, _ = probe_cockpit_health(host, port)
+    alive, hdoc = probe_cockpit_health(host, port)
     if not alive:
         if explicit_port is None:
             server_info_path(state_dir).unlink(missing_ok=True)
         return {"ok": True, "stopped": False, "port": port, "note": "目前沒有執行中的控制面板伺服器"}
+    if not _health_belongs_to_state(hdoc, state_dir, info if explicit_port is None else None):
+        if explicit_port is None and info is not None:
+            server_info_path(state_dir).unlink(missing_ok=True)
+        return {
+            "ok": True,
+            "stopped": False,
+            "port": port,
+            "skipped_foreign": True,
+            "note": "該連接埠的控制面板屬於其他狀態目錄或實例，已略過停止",
+        }
     stop_http_ok = False
     try:
         st_s, ses = _http_json(f"http://{host}:{port}/api/session", timeout=2.0)

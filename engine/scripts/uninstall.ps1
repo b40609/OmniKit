@@ -65,6 +65,8 @@ $OnboardingFile = Join-Path $StateDir 'onboarding.json'
 $KitFile = Join-Path $StateDir 'kit.yaml'
 $AppliedStateDir = Join-Path $StateDir 'state'
 $LocksDir = Join-Path $StateDir 'locks'
+$HarnessDir = Join-Path $StateDir 'harness'
+$TripwireHitsFile = Join-Path $HarnessDir 'tripwire-hits.jsonl'
 $CockpitDir = Join-Path $StateDir 'cockpit'
 $CockpitPy = Join-Path $Repo 'scripts\cockpit.py'
 $PanelShortcut = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\OmniKit 控制面板.lnk'
@@ -166,7 +168,7 @@ if ($codexHasBlock) {
 if ($hasAgents) { $plan += '移除 OmniKit 的 skills 與 MCP server（Claude Code、Codex、Antigravity；不是 OmniKit 的、你改過的不碰）' }
 if ($geminiHasBlock) { $plan += '拿掉 ~/.gemini/GEMINI.md 的 OmniKit 區塊（原地改寫，硬連結不會斷）' }
 if ($legacySkillshare) { $plan += '拿掉舊版 skillshare 設定裡 OmniKit 的部分' }
-if ((Test-Path $ComposedRules) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $CockpitDir) -or $hasEditionState) {
+if ((Test-Path $ComposedRules) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $CockpitDir) -or (Test-Path -LiteralPath $TripwireHitsFile) -or $hasEditionState) {
   $plan += "停止本機控制面板並刪除接好的規則、工作台狀態檔（kit.yaml）、profile 選擇與破冰暫緩紀錄、版本與同意紀錄（$StateDir；保留專案設定 cockpit/config.json）"
 }
 if ((Test-Path -LiteralPath $PanelShortcut) -or (Test-Path -LiteralPath $AutostartShortcut) -or $record['shortcuts']) {
@@ -303,7 +305,7 @@ function Stop-CockpitAndShortcuts {
 }
 
 function Remove-ProfileState {
-  if (-not ((Test-Path $ComposedRules) -or (Test-Path $CurrentClone) -or (Test-Path $ClaudeMarketplace) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $AppliedStateDir) -or (Test-Path $CockpitDir) -or $hasEditionState)) { return }
+  if (-not ((Test-Path $ComposedRules) -or (Test-Path $CurrentClone) -or (Test-Path $ClaudeMarketplace) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $AppliedStateDir) -or (Test-Path $CockpitDir) -or (Test-Path -LiteralPath $TripwireHitsFile) -or $hasEditionState)) { return }
   if (Test-Path -LiteralPath $CurrentClone) {
     $item = Get-Item -LiteralPath $CurrentClone -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
@@ -323,6 +325,12 @@ function Remove-ProfileState {
     }
     if (-not @(Get-ChildItem -LiteralPath $CockpitDir -Force -ErrorAction SilentlyContinue).Count) {
       Remove-Item -Force -LiteralPath $CockpitDir -ErrorAction SilentlyContinue
+    }
+  }
+  if (Test-Path -LiteralPath $TripwireHitsFile) {
+    Remove-Item -Force -LiteralPath $TripwireHitsFile -ErrorAction SilentlyContinue
+    if ((Test-Path -LiteralPath $HarnessDir) -and -not @(Get-ChildItem -LiteralPath $HarnessDir -Force -ErrorAction SilentlyContinue).Count) {
+      Remove-Item -Force -LiteralPath $HarnessDir -ErrorAction SilentlyContinue
     }
   }
   Remove-Item -Force $ProfileFile, $OnboardingFile, $KitFile, $EditionFile, $ConsentFile -ErrorAction SilentlyContinue
@@ -418,9 +426,11 @@ if (-not $KeepTools) {
   Remove-ToolLeftovers
   Remove-RecordedPaths
   if ($hasRecord) {
-    Remove-Item -Force $RecordFile
+    Remove-Item -Force $RecordFile -ErrorAction SilentlyContinue
+    $legacyRecordBak = "$RecordFile.bak-omnikit"
+    if (Test-Path -LiteralPath $legacyRecordBak) { Remove-Item -Force -LiteralPath $legacyRecordBak -ErrorAction SilentlyContinue }
     $recordDir = Split-Path $RecordFile
-    if (-not (Get-ChildItem -Force $recordDir)) { Remove-Item $recordDir }
+    if ((Test-Path -LiteralPath $recordDir) -and -not (Get-ChildItem -Force $recordDir)) { Remove-Item $recordDir }
   }
 }
 

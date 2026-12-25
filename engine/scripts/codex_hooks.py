@@ -440,7 +440,7 @@ def apply(args: argparse.Namespace) -> int:
         return 0
     write(args.config, text, newline)
     record["codex_hooks"] = list(dict.fromkeys([*(record.get("codex_hooks") or []), *added]))
-    save(args.record, record)
+    save(args.record, record, backup=False)
     print(f"已註冊或更新 Codex 的 hook：{names(added)}。Codex 要信任後才會執行：CLI 輸入 /hooks，桌面版到設定的 Hooks。")
     return 0
 

@@ -84,14 +84,15 @@ def ensure_first_backup(path: Path) -> None:
         retry(shutil.copyfile, path, bak)
 
 
-def save(path: Path, data: dict) -> None:
+def save(path: Path, data: dict, *, backup: bool = True) -> None:
     newline = "\r\n" if path.exists() and b"\r\n" in path.read_bytes() else "\n"
     rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
     raw = rendered.replace("\n", newline).encode("utf-8")
     if path.exists() and retry(path.read_bytes) == raw:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    ensure_first_backup(path)
+    if backup:
+        ensure_first_backup(path)
     tmp = path.with_name(path.name + ".omnikit-tmp")
     try:
         retry(tmp.write_bytes, raw)
@@ -400,7 +401,7 @@ def apply_output_styles(
                 if not record["claude_extra"]:
                     del record["claude_extra"]
             if record_path and json.dumps(record, sort_keys=True) != before:
-                save(record_path, record)
+                save(record_path, record, backup=False)
     return diffs
 
 
@@ -696,7 +697,7 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
         if not record["claude_extra"]:
             del record["claude_extra"]
     if record_path and json.dumps(record, sort_keys=True) != before:
-        save(record_path, record)
+        save(record_path, record, backup=False)
     if not changed:
         return [LATEST, *lines]
     return [*[c for c in changed if not c.startswith("已註冊")], *lines, *[c for c in changed if c.startswith("已註冊")]]
