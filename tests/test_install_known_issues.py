@@ -21,16 +21,15 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "engine" / "scripts"))
+from engine.cockpit import server as cockpit_server
+from scripts import cockpit
 
+sys.path.insert(0, str(ROOT / "engine" / "scripts"))
 import claude_allow
 import codex_hooks
 import edition
 import homes
 import sync
-
-from engine.cockpit import server as cockpit_server
-from scripts import cockpit
 
 WINDOWS = os.name == "nt"
 
@@ -506,5 +505,153 @@ def test_uninstall_cleans_tripwire_hits_and_legacy_record_bak_preserving_other_h
     assert not (state / "harness" / "tripwire-hits.jsonl").exists()
     assert not (state / "install-record.json.bak-omnikit").exists()
     assert (state / "harness" / "papercuts-state.json").is_file(), "不得誤刪其他 harness 檔案"
-    assert (home / ".claude" / "settings.json.bak-omnikit").is_file(), "使用者設定備份依設計保留待拍板"
+    assert (home / ".claude" / "settings.json.bak-omnikit").is_file(), "原 settings.json 不存在時應保留備份"
+
+
+# ---------- 問題 5d（Kai 拍板選項 2）：settings.json.bak-omnikit 對齊 .pre-omnikit 清理規則 ----------
+
+
+def _seed_claude_settings_and_install(tmp_path: Path, initial_text: str) -> tuple[Path, Path, Path, Path]:
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    settings = home / ".claude" / "settings.json"
+    record = state / "install-record.json"
+    settings.parent.mkdir(parents=True, exist_ok=True)
+    state.mkdir(parents=True, exist_ok=True)
+    settings.write_bytes(initial_text.encode("utf-8"))
+    claude_allow.apply(settings, record, state, ROOT, lambda _r: "")
+    return home, state, settings, record
+
+
+def test_uninstall_removes_settings_bak_when_bytes_identical(tmp_path: Path):
+    """移除後 settings.json 與 settings.json.bak-omnikit 位元組完全相同時，自動刪除多餘備份。"""
+    initial = json.dumps({"model": "sonnet", "permissions": {"allow": ["Bash(my-tool:*)"]}}, ensure_ascii=False, indent=2) + "\n"
+    _, _, settings, record = _seed_claude_settings_and_install(tmp_path, initial)
+    bak = settings.with_name("settings.json.bak-omnikit")
+    assert bak.is_file()
+
+    lines = claude_allow.uninstall_one(settings, claude_allow.load(record), repo=ROOT)
+    assert settings.read_bytes() == initial.encode("utf-8")
+    assert not bak.exists(), f"位元組完全相同時應刪除多餘備份：{lines}"
+
+
+def test_uninstall_keeps_settings_bak_with_notice_when_bytes_differ(tmp_path: Path):
+    """移除後 settings.json 與備份位元組不同（例如安裝後使用者改過設定）時，保留備份並印出提示。"""
+    initial = json.dumps({"model": "sonnet", "permissions": {"allow": ["Bash(my-tool:*)"]}}, ensure_ascii=False, indent=2) + "\n"
+    _, _, settings, record = _seed_claude_settings_and_install(tmp_path, initial)
+    bak = settings.with_name("settings.json.bak-omnikit")
+    assert bak.is_file()
+
+    # 安裝後使用者修改了 model
+    cur = claude_allow.load(settings)
+    cur["model"] = "opus"
+    claude_allow.save(settings, cur, backup=False)
+
+    lines = claude_allow.uninstall_one(settings, claude_allow.load(record), repo=ROOT)
+    assert bak.is_file() and bak.read_bytes() == initial.encode("utf-8")
+    assert any("settings.json.bak-omnikit" in ln and "備份" in ln for ln in lines), lines
+
+
+def test_uninstall_keeps_settings_bak_with_notice_when_settings_missing(tmp_path: Path):
+    """原 settings.json 不存在但備份存在時，保留備份並印出提示。"""
+    claude_dir = tmp_path / "home" / ".claude"
+    claude_dir.mkdir(parents=True)
+    settings = claude_dir / "settings.json"
+    bak = claude_dir / "settings.json.bak-omnikit"
+    bak.write_text('{"model": "sonnet"}\n', encoding="utf-8")
+
+    lines = claude_allow.uninstall_one(settings, {}, repo=ROOT)
+    assert bak.is_file()
+    assert any("settings.json.bak-omnikit" in ln and "備份" in ln for ln in lines), lines
+
+
+def test_uninstall_when_backup_missing_does_not_recreate_backup_or_warn(tmp_path: Path):
+    """備份不存在時（例如使用者已自行刪除），卸載不應重新建立備份，也不應印出備份殘留提示。"""
+    initial = json.dumps({"model": "sonnet"}, ensure_ascii=False, indent=2) + "\n"
+    _, _, settings, record = _seed_claude_settings_and_install(tmp_path, initial)
+    bak = settings.with_name("settings.json.bak-omnikit")
+    bak.unlink()
+
+    lines = claude_allow.uninstall_one(settings, claude_allow.load(record), repo=ROOT)
+    assert settings.read_bytes() == initial.encode("utf-8")
+    assert not bak.exists(), "卸載時不應重新建立 .bak-omnikit"
+    assert not any("settings.json.bak-omnikit" in ln for ln in lines), lines
+
+
+def test_uninstall_keeps_settings_bak_when_backup_or_settings_is_link(tmp_path: Path, monkeypatch):
+    """備份或 settings.json 為連結（symlink / junction）時，即使內容相同也絕不刪除，並印出提示。"""
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    content = json.dumps({"model": "sonnet"}, ensure_ascii=False, indent=2) + "\n"
+
+    # 1) 真實目錄連結（Windows junction / POSIX symlink）假扮 .bak-omnikit：跨平台免管理員權限
+    d1 = tmp_path / "case_dir_link" / ".claude"
+    d1.mkdir(parents=True)
+    s1 = d1 / "settings.json"
+    s1.write_text(content, encoding="utf-8")
+    target_dir = outside / "bak_target_dir"
+    target_dir.mkdir()
+    b1 = d1 / "settings.json.bak-omnikit"
+    sync.make_dir_link(target_dir, b1)
+    lines1 = claude_allow.uninstall_one(s1, {}, repo=ROOT)
+    assert os.path.lexists(b1) and target_dir.is_dir()
+    assert any("settings.json.bak-omnikit" in ln and "備份" in ln for ln in lines1), lines1
+
+    # 2) 檔案 symlink（能建真 symlink 就真測；若 Windows 無權限建立檔案 symlink 則以 monkeypatch 驗證）
+    d2 = tmp_path / "case_file_link" / ".claude"
+    d2.mkdir(parents=True)
+    s2 = d2 / "settings.json"
+    s2.write_text(content, encoding="utf-8")
+    target_file = outside / "bak_target.json"
+    target_file.write_text(content, encoding="utf-8")
+    b2 = d2 / "settings.json.bak-omnikit"
+    try:
+        os.symlink(target_file, b2)
+        created_real_symlink = True
+    except OSError:
+        created_real_symlink = False
+        b2.write_text(content, encoding="utf-8")
+        monkeypatch.setattr(claude_allow, "_is_link_path", lambda p: Path(p) == b2)
+    lines2 = claude_allow.uninstall_one(s2, {}, repo=ROOT)
+    assert os.path.lexists(b2) and target_file.is_file()
+    assert any("settings.json.bak-omnikit" in ln and "備份" in ln for ln in lines2), lines2
+
+    # 3) settings.json 本身為連結時，亦不得刪除 .bak-omnikit
+    d3 = tmp_path / "case_settings_link" / ".claude"
+    d3.mkdir(parents=True)
+    s3 = d3 / "settings.json"
+    b3 = d3 / "settings.json.bak-omnikit"
+    b3.write_text(content, encoding="utf-8")
+    if created_real_symlink:
+        os.symlink(target_file, s3)
+    else:
+        s3.write_text(content, encoding="utf-8")
+        monkeypatch.setattr(claude_allow, "_is_link_path", lambda p: Path(p) == s3)
+    lines3 = claude_allow.uninstall_one(s3, {}, repo=ROOT)
+    assert b3.is_file()
+    assert any("settings.json.bak-omnikit" in ln and "備份" in ln for ln in lines3), lines3
+
+
+def test_uninstall_keeps_settings_bak_with_notice_when_unreadable(tmp_path: Path, monkeypatch):
+    """備份或 settings.json 無法讀取（OSError）時，保留備份並印出提示，不中斷卸載。"""
+    claude_dir = tmp_path / "home" / ".claude"
+    claude_dir.mkdir(parents=True)
+    settings = claude_dir / "settings.json"
+    bak = claude_dir / "settings.json.bak-omnikit"
+    content = json.dumps({"model": "sonnet"}, ensure_ascii=False, indent=2) + "\n"
+    settings.write_text(content, encoding="utf-8")
+    bak.write_text(content, encoding="utf-8")
+
+    orig_read_bytes = Path.read_bytes
+
+    def _deny_bak(self: Path) -> bytes:
+        if self == bak:
+            raise PermissionError("simulated unreadable backup")
+        return orig_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", _deny_bak)
+    lines = claude_allow.uninstall_one(settings, {}, repo=ROOT)
+    assert bak.is_file()
+    assert any("settings.json.bak-omnikit" in ln and "備份" in ln for ln in lines), lines
+
 

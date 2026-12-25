@@ -338,7 +338,7 @@ function Remove-ProfileState {
 }
 
 function Remove-ClaudePermissions {
-  if (-not ($record['claude_allow'] -or $record['claude_deny'] -or $record['claude_hooks'] -or $record['claude_statusline'] -or $record['claude_extra'])) { return }
+  if (-not ($record['claude_allow'] -or $record['claude_deny'] -or $record['claude_hooks'] -or $record['claude_statusline'] -or $record['claude_output_style'] -or $record['claude_extra'])) { return }
   $uv = Get-Uv
   if (-not $uv) {
     Write-Warning "找不到 uv，請自己從 ~/.claude/settings.json（及其他 Claude 設定目錄）拿掉 permissions.allow：$($record['claude_allow'] -join ', ')、permissions.deny：$($record['claude_deny'] -join ', ')、hooks.Stop 裡的 session_nudge.py、claim_check.py、done_check.py、hooks.SubagentStop 裡的 done_check.py 與 hooks.SessionStart 裡的 home_watch.py、t3_watch.py、warroom_hook.py"
