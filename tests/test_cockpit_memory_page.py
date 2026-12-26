@@ -450,6 +450,36 @@ def test_b4_remote_search_writes_nothing_and_uses_project_root_as_cwd(box, monke
     assert st == 200 and res["index_ready"] is True and box["pit"] in [r["id"] for r in res["results"]]
 
 
+def test_deep_injection_preserves_source_project_and_json_boundaries(tmp_path, monkeypatch):
+    import homes
+
+    path = Path(homes.isolated_environ(tmp_path)["HOME"]) / "deep.jsonl"
+    text = json.dumps(_block())
+    content = '[{"nested":' * 750 + text + '}]' * 750
+    record = '{"type":"response_item","payload":{"content":' + content + ',"role":"developer"}}'
+
+    # 新版 Python 能直接解開這個深度，仍要驗到 3.11 的退路。
+    def recursion_limit(line):
+        raise RecursionError
+
+    monkeypatch.setattr(mem_notes.json, "loads", recursion_limit)
+    for invalid in (
+        record.replace('"developer"', '"user"'),
+        record.replace(PID, "OtherProject"),
+        record.replace(',"role"', ' "role"'),
+        record.replace(text, text + ","),
+        record.replace(text, "null,]"),
+        record.replace(text, "0," * mem_notes.START_INJECTION_MAX_NODES + text),
+        record[:-1],
+        record + "{}",
+        record[:-1] + ',"type":"user"}',
+    ):
+        path.write_text(invalid, encoding="utf-8")
+        assert mem_notes.extract_start_injection(path, PID) == ""
+    path.write_text(record[:-1] + "\n" + record, encoding="utf-8")
+    assert mem_notes.extract_start_injection(path, PID) == _block()
+
+
 def test_b5_deep_json_never_breaks_stop_marker_or_note_claim(box, tmp_path: Path):
     import mem_hook
 

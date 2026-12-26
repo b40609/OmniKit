@@ -412,6 +412,56 @@ def _is_hook_injection(entry: Any) -> bool:
     return False
 
 
+def _deep_injection_record(line: str) -> dict[str, Any] | None:
+    """只在標準解碼器超出遞迴限制時使用。容器用堆疊，鍵及純量仍由標準庫解碼。"""
+    decoder = json.JSONDecoder()
+    whitespace = re.compile(r"[ \t\r\n]*")
+
+    def skip(i: int) -> int:
+        return whitespace.match(line, i).end()
+
+    i = skip(0)
+    if not line.startswith("{", i):
+        return None
+    root: dict[str, Any] = {}
+    stack: list[dict | list] = [root]
+    i = skip(i + 1)
+    nodes = 1
+    while stack:
+        parent = stack[-1]
+        if line.startswith("}" if isinstance(parent, dict) else "]", i):
+            stack.pop()
+            i = skip(i + 1)
+            continue
+        if parent:
+            if not line.startswith(",", i):
+                return None
+            i = skip(i + 1)
+        if isinstance(parent, dict):
+            if not line.startswith('"', i):
+                return None
+            key, i = decoder.raw_decode(line, i)
+            i = skip(i)
+            if not line.startswith(":", i):
+                return None
+            i = skip(i + 1)
+        nodes += 1
+        if nodes > START_INJECTION_MAX_NODES:
+            return None
+        if line.startswith(("[", "{"), i):
+            value = [] if line[i] == "[" else {}
+            stack.append(value)
+            i += 1
+        else:
+            value, i = decoder.raw_decode(line, i)
+        if isinstance(parent, dict):
+            parent[key] = value
+        else:
+            parent.append(value)
+        i = skip(i)
+    return root if i == len(line) else None
+
+
 def extract_start_injection(transcript_path: str | Path, project_id: str = "", *,
                             max_scan_bytes: int = START_INJECTION_SCAN_BYTES) -> str:
     """從這一場的 transcript 開頭找出開場注入的 ⟦omnikit-mem⟧ 區塊。
@@ -428,8 +478,11 @@ def extract_start_injection(transcript_path: str | Path, project_id: str = "", *
             if "omnikit-mem" not in line:  # 標記本身是 ASCII：JSON 把左括號轉義時也篩得到
                 continue
             try:
-                entry = json.loads(line)
-            except (ValueError, RecursionError):
+                try:
+                    entry = json.loads(line)
+                except RecursionError:
+                    entry = _deep_injection_record(line)
+            except ValueError:
                 continue
             if not _is_hook_injection(entry):
                 continue
