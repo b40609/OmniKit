@@ -9,6 +9,40 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "engine" / "scripts"))
 import harness_hooks as hh
+import homes
+
+
+def test_hook_respects_isolated_home(tmp_path, monkeypatch):
+    outer = tmp_path / "outer"
+    monkeypatch.setenv("OMNIKIT_STATE_DIR", str(outer))
+    env = homes.isolated_environ(tmp_path / "inner", base={})
+    state = tmp_path / "inner" / ".omnikit"
+    state.mkdir(parents=True)
+    (state / hh.EXTRA_SECRET_NAMES_FILE).write_text("custom-note.txt\n", encoding="utf-8")
+    event = {"hookEventName": "PreToolUse", "sessionId": "example",
+             "toolCall": {"name": "read_file", "args": {"Path": "custom-note.txt"}}}
+    assert hh.handle(event, env=env)["decision"] == "deny"
+    assert (state / "harness" / "tripwire-hits.jsonl").is_file()
+    assert not outer.exists()
+
+
+def test_tripwire_never_writes_to_outer_state(tmp_path, monkeypatch):
+    outer = tmp_path / "outer"
+    monkeypatch.setenv("OMNIKIT_STATE_DIR", str(outer))
+    env = homes.isolated_environ(tmp_path / "inner", base={})
+    hh.record_tripwire("gemini-effort", "example", env=env)
+    assert not outer.exists()
+    assert (tmp_path / "inner" / ".omnikit" / "harness" / "tripwire-hits.jsonl").is_file()
+
+
+def test_shell_deny_does_not_echo_inline_script(tmp_path):
+    env = homes.isolated_environ(tmp_path, base={})
+    cmd = """node -e "const x = readFileSync('.env'); console.log('private-marker')" """
+    event = {"hookEventName": "PreToolUse",
+             "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}}
+    reply = hh.handle(event, env=env)
+    assert reply["decision"] == "deny"
+    assert "private-marker" not in str(reply)
 
 
 def pre(tool, **inp):

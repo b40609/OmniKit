@@ -27,6 +27,8 @@ agent 為了讓檢查變綠，常見的捷徑（reward hacking）是繞過 hook�
      但檔案參數、-g／--glob／--include 檔名樣式都看（不分大小寫、逗號陣列、合併短旗標、Windows 反斜線路徑）；
      `cat > f <<'EOF'` 這類分隔字加引號、只是寫檔的 heredoc 內文不掃（未加引號的 <<EOF 內文會執行 $(…)，照掃）；
      Edit／Write／MultiEdit 與 Codex 的 apply_patch 碰到機密檔也擋。
+     已知限制：只檢查送達 hook 的工具參數。一般檔名無法判斷內容，程式執行時組出的路徑與環境變數也無法可靠辨識。
+     遇到拒絕應停下回報，不能假設換工具或改寫指令後仍會被攔下。
   5. 破壞性指令（Q18 第二級，要使用者點頭）：baseline「先確認才做」的 9 類——刪檔、清空或遞迴刪目錄、git reset --hard、
      git push -f（含 --force-with-lease、+refspec）、git clean -f、資料庫 DROP、TRUNCATE（含 DELETE FROM 無 WHERE、FLUSHALL）、
      改 schema（ALTER TABLE）、強制刪分支（git branch -D、git push --delete）。Claude Code 回 permissionDecision: ask（原生確認框，
@@ -139,9 +141,21 @@ MAX_FEEDBACK = 3000
 RELAX_BLOCK_AT = 3  # 一次新增這麼多個 ignore／disable／skip 類項目就擋
 
 
-def state_dir() -> Path:
-    raw = os.environ.get("OMNIKIT_STATE_DIR") or os.environ.get("OMNIKIT_STATE")
-    return Path(raw) if raw else Path.home() / ".omnikit"
+def _state_root(env=None) -> str:
+    """隔離環境的家目錄優先於宿主狀態設定。常用讀檔路徑維持延遲載入 pathlib。"""
+    if env is not None:
+        raw = env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")
+        if raw:
+            return str(raw)
+        home = env.get("USERPROFILE" if os.name == "nt" else "HOME")
+        if home:
+            return os.path.join(home, ".omnikit")
+    return (os.environ.get("OMNIKIT_STATE_DIR") or os.environ.get("OMNIKIT_STATE")
+            or os.path.join(os.path.expanduser("~"), ".omnikit"))
+
+
+def state_dir(env=None) -> Path:
+    return Path(_state_root(env))
 
 
 def record_tripwire(rule: str, session_id: str, agy: bool = False, env=None) -> None:
@@ -151,9 +165,7 @@ def record_tripwire(rule: str, session_id: str, agy: bool = False, env=None) -> 
         return
     try:
         from datetime import UTC, datetime
-        raw = env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")
-        base = Path(raw) if raw else state_dir()
-        p = base / "harness" / "tripwire-hits.jsonl"
+        p = state_dir(env) / "harness" / "tripwire-hits.jsonl"
         p.parent.mkdir(parents=True, exist_ok=True)
         row = {
             "ts": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1869,13 +1881,8 @@ INNER_LITERAL = _lazy_re(r"[\"']([^\"']+)[\"']")
 
 def _extra_secret_filenames(env=None) -> frozenset[str]:
     """從狀態目錄讀取額外要擋的檔名（一行一個、完全比對、不分大小寫；缺檔或讀錯時略過，不影響內建規則）。"""
-    eff = os.environ if env is None else env
-    raw = eff.get("OMNIKIT_STATE_DIR") or eff.get("OMNIKIT_STATE")
-    if not raw and env is not None:
-        raw = os.environ.get("OMNIKIT_STATE_DIR") or os.environ.get("OMNIKIT_STATE")
     try:
-        base = str(raw) if raw else os.path.join(os.path.expanduser("~"), ".omnikit")
-        fpath = os.path.join(base, EXTRA_SECRET_NAMES_FILE)
+        fpath = os.path.join(_state_root(env), EXTRA_SECRET_NAMES_FILE)
         with open(fpath, encoding="utf-8-sig") as fh:
             return frozenset(
                 s.casefold()
@@ -2261,7 +2268,8 @@ def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None, _extra_names
         if own_reader:
             hits = [t for t in hits if not SECRET_DIR.search(t.strip("\"'"))]
         if hits and (verbs & READ_VERBS or redirect_in or api_read):
-            return f"不用 shell 把機密檔 {Path(hits[0].strip('<>')).name} 的內容讀進對話；要用的話請程式從環境變數讀"
+            # 命中的 token 可能是整段內嵌程式，不能當檔名回顯。
+            return "指令疑似讀取機密檔。請停下回報，不要換工具或改寫指令重試"
     return None
 
 
@@ -3882,9 +3890,7 @@ _STOP_SESSION_LOCKS: dict[str, _thread.LockType] = {}
 def _stop_guard_file(sid: str, env=None) -> Path:
     import hashlib
     h = hashlib.sha256((sid or "nosession").encode("utf-8")).hexdigest()[:16]
-    raw = (env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")) if env is not None else None
-    base = Path(raw) if raw else state_dir()
-    return base / "harness" / f"stop-guard-{h}.json"
+    return state_dir(env) / "harness" / f"stop-guard-{h}.json"
 
 
 @_lazy_contextmanager
@@ -4073,9 +4079,7 @@ def _claim_stop_gate(
 def _session_file(sid: str, env=None) -> Path:
     import hashlib
     h = hashlib.sha256((sid or "nosession").encode("utf-8")).hexdigest()[:16]
-    raw = (env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")) if env is not None else None
-    base = Path(raw) if raw else state_dir()
-    return base / "harness" / f"edited-{h}.json"
+    return state_dir(env) / "harness" / f"edited-{h}.json"
 
 
 def _load_session(sid: str, env=None) -> dict:
@@ -4760,9 +4764,7 @@ _LONG_TOKEN = _lazy_re(r"[A-Za-z0-9_\-+/=.]{24,}")
 
 
 def hook_errors_path(env=None) -> Path:
-    env = os.environ if env is None else env
-    raw = env.get("OMNIKIT_STATE_DIR") or env.get("OMNIKIT_STATE")
-    return (Path(raw) if raw else Path.home() / ".omnikit") / "harness" / HOOK_ERRORS_FILE
+    return state_dir(env) / "harness" / HOOK_ERRORS_FILE
 
 
 def record_hook_error(hook: str, exc: BaseException, env=None) -> None:
