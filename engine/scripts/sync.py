@@ -63,6 +63,7 @@ import hook_python
 import omnikit_version
 import profiles
 import statedir
+from file_lock import atomic_write_bytes
 from fsretry import retry
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -2280,6 +2281,76 @@ def refresh_t3_rule_copies(home: Path, check_only: bool = False, environ=None) -
     return out
 
 
+def _remember_format(cfg: dict, path: Path) -> None:
+    """只記空白、非空白段長度及原檔指紋，不另存設定值。重跑不可把安裝後格式當成原檔。"""
+    key = os.path.normcase(str(path))
+    formats = cfg.setdefault("original_formats", {})
+    if not isinstance(formats, dict) or key in formats or is_link(path):
+        return
+    if not path.is_file():
+        formats[key] = None
+        return
+    try:
+        raw = path.read_bytes()
+        text = raw.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return
+    # TOML 只需記住空行與換行，JSON 另有縮排及冒號、逗號前後的空白。
+    pattern = r"[^\r\n]+" if path.suffix == ".toml" else r"[^ \t\r\n]+"
+    layout = re.sub(pattern, lambda m: str(len(m[0])), text)
+    info = {"layout": layout, "bom": raw.startswith(b"\xef\xbb\xbf"), "sha256": hashlib.sha256(raw).hexdigest()}
+    if path.suffix == ".json":
+        try:
+            info["entries"] = bool(text.strip()) and "entries" in json.loads(text)
+            info["ascii"] = text.isascii()
+        except (ValueError, TypeError):
+            return
+    formats[key] = info
+
+
+def _original_format(cfg: dict, path: Path) -> dict | None:
+    formats = cfg.get("original_formats")
+    info = formats.get(os.path.normcase(str(path))) if isinstance(formats, dict) else None
+    return info if isinstance(info, dict) and isinstance(info.get("layout"), str) else None
+
+
+def _restore_format(cfg: dict, path: Path) -> None:
+    """只有能逐位元組重建原檔且解析後內容不變時才還原，尤其不能改掉字串值中的空白。"""
+    info = _original_format(cfg, path)
+    if not info or is_link(path) or not path.is_file():
+        return
+    try:
+        current = path.read_bytes()
+        text = current.decode("utf-8-sig")
+        if path.suffix == ".toml":
+            compact = re.sub(r"[\r\n]+", "", text)
+            parsed = tomllib.loads(text)
+        else:
+            parsed = json.loads(text)
+            # 原檔可能把中文寫成 Unicode 跳脫序列。同步器把純空白檔視同空物件。
+            rendered = json.dumps(parsed, ensure_ascii=info.get("ascii", False))
+            compact = re.sub(r"[ \t\r\n]+", "", rendered) if parsed or info["layout"].strip() else ""
+        pos = 0
+
+        def fill(match):
+            nonlocal pos
+            start = pos
+            pos += int(match[0])
+            return compact[start:pos]
+
+        original = re.sub(r"[0-9]+", fill, info["layout"])
+        raw = original.encode("utf-8-sig" if info.get("bom") else "utf-8")
+        if pos != len(compact) or raw == current or hashlib.sha256(raw).hexdigest() != info.get("sha256"):
+            return
+        restored = tomllib.loads(original) if path.suffix == ".toml" else json.loads(original.strip() or "{}")
+        if restored != parsed:
+            return
+    except (ValueError, OSError):
+        return
+    if path.read_bytes() == current:
+        atomic_write_bytes(path, raw)
+
+
 def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str] | None = None,
              take_over: bool = False, do_rules: bool = True, do_skills: bool = True,
              do_mcp: bool = True, do_user_plugins: bool = True, do_projects: bool = False,
@@ -2297,17 +2368,21 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     cfg["agents"] = agents
     if not is_inside_dir(real_repo, env.state / "current"):
         cfg["repo"] = str(real_repo.resolve())
+    found = homes.discover(env.home, env.environ)
+    claude_dirs = [env.home / ".claude", *[f.path for f in found if f.agent == "claude-code" and f.writable]]
+    codex_dirs = [env.home / ".codex", *[f.path for f in found if f.agent == "codex" and f.writable]]
     if not check_only:
+        if "codex" in agents and (do_mcp or do_rules):
+            for d in codex_dirs:
+                _remember_format(cfg, d / "config.toml")
+        if "antigravity" in agents and do_skills:
+            _remember_format(cfg, env.home / ".gemini/config/skills.json")
         save_config(env.state, cfg)
 
     use_dev = bool(cfg.get("dev_link")) if dev is None else bool(dev)
     target_root, clone_notes = ensure_current_clone(real_repo, env.state, dev=use_dev, check_only=check_only)
     lines = list(clone_notes)
     diffs = []
-
-    found = homes.discover(env.home, env.environ)
-    claude_dirs = [env.home / ".claude", *[f.path for f in found if f.agent == "claude-code" and f.writable]]
-    codex_dirs = [env.home / ".codex", *[f.path for f in found if f.agent == "codex" and f.writable]]
 
     if do_rules and not check_only:
         import kit as kit_mod
@@ -2433,6 +2508,7 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
 
 def disconnect(env: Env) -> list[str]:
     lines = []
+    cfg = load_config(env.state)
     found = homes.discover(env.home, env.environ)
     claude_dirs = [env.home / ".claude", *[f.path for f in found if f.agent == "claude-code" and f.writable]]
     codex_dirs = [env.home / ".codex", *[f.path for f in found if f.agent == "codex" and f.writable]]
@@ -2586,8 +2662,13 @@ def disconnect(env: Env) -> list[str]:
         if kept != orig_entries:
             was_synced_copy = inst_root is not None and _is_unmodified_t3_skills_copy(inst_root)
             has_other_keys = any(k != "entries" for k in doc)
-            if kept or has_other_keys:
-                atomic_write_json(sj, {**doc, "entries": kept})
+            original = _original_format(cfg, sj)
+            if kept or has_other_keys or original:
+                cleaned_doc = {**doc, "entries": kept}
+                if not kept and original and original.get("entries") is False:
+                    cleaned_doc.pop("entries")
+                atomic_write_json(sj, cleaned_doc)
+                _restore_format(cfg, sj)
             else:
                 retry(sj.unlink)
             if was_synced_copy and inst_root is not None and (inst_root / T3_RULE_RECORD).is_file():
@@ -2634,6 +2715,17 @@ def disconnect(env: Env) -> list[str]:
             check_only=False,
         )
     )
+
+    # 獨立的 codex_hooks.py --uninstall 只看到當下的 CODEX_HOME。
+    # 在移除設定目錄清單前，對安裝所遍歷的每一份 config.toml 套用同一個移除程序。
+    record = env.state / "install-record.json"
+    for d in codex_dirs:
+        path = d / "config.toml"
+        if path.is_file() and not is_link(path):
+            if record.is_file():
+                ns = argparse.Namespace(config=path, record=record, uninstall=True)
+                codex_hooks.apply(ns, keep_empty=_original_format(cfg, path) is not None)
+            _restore_format(cfg, path)
 
     for fname in ("config.json", "agents.json"):
         p = env.state / fname

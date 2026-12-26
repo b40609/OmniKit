@@ -220,7 +220,10 @@ function Remove-ClaudeRules {
   $rest = [regex]::Replace((Read-Text $ClaudeMd), $BlockPattern, '')
   $backup = "$ClaudeMd.pre-omnikit"
   if ($rest.Trim()) {
-    [IO.File]::WriteAllText($ClaudeMd, $rest, $Utf8)
+    # ReadAllText 會吃掉 BOM，寫回使用者規則時保留原本的編碼標記。
+    $bytes = [IO.File]::ReadAllBytes($ClaudeMd)
+    $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191
+    [IO.File]::WriteAllText($ClaudeMd, $rest, (New-Object Text.UTF8Encoding($hasBom)))
     Write-Host '已拿掉 CLAUDE.md 的 OmniKit 區塊'
     if (Test-Path $backup) { Write-Host "  安裝前的備份還在：$backup，需要的話自己合併回去" }
   } elseif (Test-Path $backup) {

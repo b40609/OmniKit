@@ -17,6 +17,7 @@
       [--state <資料夾>] [--plugin-hooks] [--uninstall] [--selftest]
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -30,6 +31,7 @@ import edition
 import hook_python
 import profiles
 import statedir
+from file_lock import atomic_write_bytes
 from fsretry import flaky, retry
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -492,6 +494,28 @@ def extra_entries(record: dict) -> dict:
     return out
 
 
+def _restore_settings_bytes(path: Path, settings: dict, entry: dict) -> bool:
+    """只採用這次安裝前的原檔，移除受管欄位後有任何內容變動就保留使用者的新設定。"""
+    backup = path.with_name(path.name + ".bak-omnikit")
+    if not entry.get("claude_original_sha256") or path.is_symlink() or backup.is_symlink() or not backup.is_file():
+        return False
+    try:
+        raw = retry(backup.read_bytes)
+        if hashlib.sha256(raw).hexdigest() != entry["claude_original_sha256"]:
+            return False
+        # Python 的 True == 1，須區分 JSON 的型別。
+        if json.dumps(json.loads(raw), sort_keys=True) != json.dumps(settings, sort_keys=True):
+            return False
+    except (OSError, ValueError):
+        return False
+    current = retry(path.read_bytes)
+    if current != raw:
+        if settings and json.loads(current) != settings:
+            return False
+        atomic_write_bytes(path, raw)
+    return True
+
+
 def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = ROOT) -> list:
     has_entry = isinstance(entry, dict) and bool(entry)
     entry = entry if isinstance(entry, dict) else {}
@@ -530,7 +554,12 @@ def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = R
     if settings:
         save(settings_path, settings)
     elif settings_path.exists():
-        settings_path.unlink()
+        # 使用者原有的空物件也要保留。
+        restored = _restore_settings_bytes(settings_path, settings, entry)
+        if not restored:
+            settings_path.unlink()
+    if settings:
+        _restore_settings_bytes(settings_path, settings, entry)
     if removed:
         lines.append(f"已移除 Claude 的權限規則（{settings_path}）：{', '.join(removed)}")
     if removed_deny:
@@ -565,6 +594,11 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
     settings = load(settings_path)
     if not isinstance(settings, dict):
         raise TypeError(f"{settings_path} 頂層非 JSON 物件")
+    if "claude_original_sha256" not in entry:
+        entry["claude_original_sha256"] = (
+            hashlib.sha256(retry(settings_path.read_bytes)).hexdigest()
+            if settings_path.is_file() and not settings_path.is_symlink() else None
+        )
     perms = settings.get("permissions")
     if not isinstance(perms, dict):
         perms = {}

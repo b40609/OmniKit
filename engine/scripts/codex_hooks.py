@@ -405,7 +405,7 @@ def names(scripts) -> str:
     return "、".join(HOOK_NAMES[s] for s in scripts)
 
 
-def apply(args: argparse.Namespace) -> int:
+def apply(args: argparse.Namespace, *, keep_empty: bool = False) -> int:
     record = load(args.record)
     text, newline = read(args.config)
     if args.uninstall:
@@ -414,6 +414,9 @@ def apply(args: argparse.Namespace) -> int:
         wanted = [s for s in (*SCRIPTS, DELEGATION) if s in recorded] or ([NUDGE] if recorded else [])
         removed = []
         for script in wanted:
+            # 各目錄共用安裝紀錄。沒寫入此腳本的設定檔（例如安裝時因語法錯誤略過）不必解析。
+            if script not in text:
+                continue
             new = remove(text, script)
             if new is not None:
                 text = new
@@ -421,7 +424,7 @@ def apply(args: argparse.Namespace) -> int:
         if not removed:
             print("沒有要移除的 Codex hook。")
             return 0
-        if text:
+        if text or keep_empty:
             write(args.config, text, newline)
         else:
             args.config.unlink()  # 裝之前沒有這個檔，只剩 OmniKit 加的那段

@@ -436,9 +436,16 @@ def with_block(old, block):
     return BLOCK.sub(lambda _: block, old, count=1) if BLOCK.search(old) else block + "\n" + old
 
 
+def _write_rule(path, content, *, in_place=False):
+    """text() 解碼時會去掉 UTF-8 BOM，改寫既有規則檔時保留它。"""
+    if path.is_file() and retry(path.read_bytes).startswith(b"\xef\xbb\xbf"):
+        content = "\ufeff" + content
+    return (write_in_place if in_place else write)(path, content)
+
+
 def connect_claude(claude_md, block):
     old = text(claude_md) if claude_md.exists() else ""
-    return write(claude_md, with_block(old, block))
+    return _write_rule(claude_md, with_block(old, block))
 
 
 def expand_home(value, home):
@@ -471,7 +478,7 @@ def connect_block(path, content, take_over):
     if new == old:
         return "unchanged", None
     saved = backup(path) if take_over and old.strip() and not BLOCK.search(old) else None
-    write_in_place(path, new)
+    _write_rule(path, new, in_place=True)
     return "updated", saved
 
 
@@ -534,14 +541,14 @@ def connect_antigravity(gemini_md, shared_content, personal_content, take_over, 
         if grab_agents and old_agents.strip() and not BLOCK.search(old_agents):
             saved_a = backup(agents_md)
             saved_notes.append(f"已備份原本的 Antigravity AGENTS.md：{saved_a}")
-        write(agents_md, new_agents)
+        _write_rule(agents_md, new_agents)
     elif skip_agents:
         saved_notes.append(f"{agents_md} 已有非 OmniKit 內容且未帶受管區塊，沒有覆寫；共用規則未寫入")
     if new_gemini != old_gemini:
         if take_over and old_gemini.strip() and not BLOCK.search(old_gemini):
             saved_g = backup(gemini_md)
             saved_notes.append(f"已備份原本的 Antigravity 規則：{saved_g}")
-        write_in_place(gemini_md, new_gemini)
+        _write_rule(gemini_md, new_gemini, in_place=True)
     return ("updated" if (new_agents != old_agents or new_gemini != old_gemini) else "unchanged"), saved_notes
 def disconnect_block(path):
     """原地拿掉受管區塊，回傳訊息。只剩區塊時：有安裝前的備份就還原，沒有（OmniKit 建的）就刪掉；
@@ -558,10 +565,10 @@ def disconnect_block(path):
             return [f"已拿掉 {path} 的 OmniKit 區塊，還原安裝前的內容"]
         retry(path.unlink)
         return [f"已刪除只剩 OmniKit 區塊的 {path}"]
-    write_in_place(path, rest)
+    _write_rule(path, rest, in_place=True)
     lines = [f"已拿掉 {path} 的 OmniKit 區塊"]
     if saved.exists():
-        if saved.read_bytes() == rest.encode("utf-8"):
+        if saved.read_bytes() == path.read_bytes():
             retry(saved.unlink)
         else:
             lines.append(f"  安裝前的備份還在：{saved}，需要的話自己合併回去")
