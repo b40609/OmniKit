@@ -46,11 +46,19 @@ Prompt-only rules decay in long sessions, and maintaining separate rule files, s
 ### 1. Install & Sync (Windows 11 PowerShell)
 
 ```powershell
-git clone --branch v1.0.0 https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
-cd "$env:USERPROFILE\OmniKit"
+git clone https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
+if ($LASTEXITCODE -ne 0) { throw "Clone failed. Use an empty destination." }
+Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
+
+# Preview and install the same stable release.
+$release = git tag --list 'v*' --sort=-v:refname | Where-Object { $_ -match '^v[0-9]+\.[0-9]+\.[0-9]+$' } | Select-Object -First 1
+if (-not $release) { throw "No stable release tag found." }
+git checkout --detach "refs/tags/$release"
+if ($LASTEXITCODE -ne 0) { throw "Could not check out $release." }
 
 # Dry-run preview: runs preflight checks and prints planned changes with zero writes
 powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
+if ($LASTEXITCODE -ne 0) { throw "Resolve the preflight errors before installing." }
 
 # Apply installation (syncs Codex, Claude Code, and Antigravity; preserves existing configs)
 powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
@@ -58,7 +66,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
 
 ### 2. Enable Hooks in Codex & Verify
 
-1. **Trust OmniKit hooks in Codex**: OmniKit registers 8 TOML-verified hooks in `~/.codex/config.toml` (`PreToolUse` on `^(?:Bash|apply_patch)$`, `SessionStart`, `PreCompact`, and `Stop`) using direct Python interpreter paths with automatic `uv run` fallback so trust hashes remain stable. Run `/hooks` in Codex CLI (or open **Settings -> Hooks** in Codex desktop) to trust them once.
+1. **Review the OmniKit hooks in Codex.** Open `/hooks` in Codex CLI or **Settings → Hooks** in Codex desktop. Check the commands for `PreToolUse`, `SessionStart`, `PreCompact`, and `Stop` before trusting them. Codex may ask again when an upgrade changes a command or its path.
 2. **Run diagnostics & read-only reconciliation**:
    ```powershell
    uv run engine/scripts/sync.py sync --check   # Read-only drift check (exits non-zero on drift)
@@ -104,7 +112,7 @@ Every capability below is verified directly against `engine/scripts/sync.py`, `e
 | **Skills Sync** | Directory Junctions in `~/.codex/skills` | Directory Junctions in `~/.claude/skills` (+ 3rd-party mirror across profiles) | Native path references in `~/.gemini/config/skills.json` |
 | **0 B Manual Skill Gating** | `agents/openai.yaml` (`allow_implicit_invocation: false`) on all 7 manual skills | `disable-model-invocation: true` in `SKILL.md` frontmatter | `disable-model-invocation: true` in `SKILL.md` frontmatter |
 | **MCP Reconciliation** | `codex mcp` CLI + TOML-verified `default_tools_approval_mode` (consent-gated) | Local thin plugin `omnikit@omnikit-local` (`.mcp.json`) | Thin plugin `config/plugins/omnikit/mcp_config.json` (leaves top-level MCP untouched) |
-| **Two-Tier Deterministic Hooks** | 8 hooks in `~/.codex/config.toml` (`PreToolUse` `Bash\|apply_patch`, `SessionStart`, `PreCompact`, `Stop`; Tier 2 hard-denies pending `# omnikit:user-confirmed`) | Thin plugin hooks (`PreToolUse`, `PostToolUse` Ruff, `PreCompact`, `Stop`, `SubagentStop`; Tier 2 triggers native `ask`) + `permissions.deny` | Thin plugin `hooks.json` (`PreToolUse`, `PostToolUse`, `Stop`; camelCase protocol adapter; Tier 2 hard-denies pending confirmation) |
+| **Two-Tier Deterministic Hooks** | Hooks in `~/.codex/config.toml` (`PreToolUse`, `SessionStart`, `PreCompact`, `Stop`; Tier 2 hard-denies pending `# omnikit:user-confirmed`) | Thin plugin hooks (`PreToolUse`, `PostToolUse` Ruff, `PreCompact`, `Stop`, `SubagentStop`; Tier 2 triggers native `ask`) + `permissions.deny` | Thin plugin `hooks.json` (`PreToolUse`, `PostToolUse`, `Stop`; camelCase protocol adapter; Tier 2 hard-denies pending confirmation) |
 | **Multi-Account / Instance Discovery** | `CODEX_HOME` + T3 Code instance discovery (`homes.py`) | `CLAUDE_CONFIG_DIR` + T3 Code instances (`homes.py`) | `~/.gemini` + all T3 Code instances (`homes.py`) |
 | **Plugin Marketplace** | `.agents/plugins/marketplace.json` (`codex plugin marketplace add b40609/OmniKit`) | `.claude-plugin/marketplace.json` (`/plugin marketplace add b40609/OmniKit`) | Local thin plugin per instance |
 
