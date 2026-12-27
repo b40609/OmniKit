@@ -2063,6 +2063,17 @@ def _rg_exclusion(value: str) -> bool:
     return value.strip("\"'").startswith("!")
 
 
+def _single_grep_exclude(raw: str, index: int, count: int) -> bool:
+    """grep 只吃一個排除值。原文分詞對不齊或含未加引號的 shell 展開時，不豁免。"""
+    meta = _shell_tokens_meta(raw)
+    if len(meta) != count:
+        return False
+    end = meta[index + 1][2] if index + 1 < count else len(raw)
+    word = raw[meta[index][2]:end].rstrip()
+    # 可為 --exclude='...'、--exclude-dir="..." 或獨立的值。部分加引號仍可能展開。
+    return bool(re.fullmatch(r"""(?:--exclude(?:-dir)?=)?(?:'[^']*'|"[^"$\x60]*"|[\w./:=+-]+)""", word))
+
+
 def _partition_search_tokens(toks: list[str], raw: str = "") -> tuple[list[str], list[str]] | None:
     """若該段指令主命令為搜尋工具（grep/rg/findstr/Select-String 等），回傳（確定是搜尋樣式的參數, 其他所有要檢查的參數）。
     無法判別為搜尋指令時回傳 None。排除樣式不占搜尋字串的位置，正向 glob 仍進第二個清單。
@@ -2117,8 +2128,12 @@ def _partition_search_tokens(toks: list[str], raw: str = "") -> tuple[list[str],
                 if not eq and i + 1 < len(t):
                     i += 1
                     val = t[i]
-                if name in ("--exclude", "--exclude-dir") or (
-                        name in ("--glob", "--iglob") and _rg_exclusion(val)):
+                if name in ("--exclude", "--exclude-dir"):
+                    if not _single_grep_exclude(raw, len(toks) - len(t) + i, len(toks)):
+                        # 展開可能改變後面所有位置參數的角色，連原本視為搜尋字串的值也要檢查。
+                        return [], t[1:] + [val]
+                    pat_toks.append(val)
+                elif name in ("--glob", "--iglob") and _rg_exclusion(val):
                     pat_toks.append(val)
                 elif val:
                     other.append(val)
@@ -2250,6 +2265,29 @@ _HTTP_URL = _lazy_re(r"(?i)https?://[^\s'\"<>]+")
 _CONTENT_WRITERS = frozenset({"set-content", "add-content", "out-file"})
 
 
+def _python_data_literal(body):
+    """只豁免獨立呼叫的常值內容。其他敘述可能重綁 open／Path，讓 write 反過來讀取來源。"""
+    import ast
+    if not body or not isinstance(body[-1], ast.Expr):
+        return None
+    call = body[-1].value
+    if not (isinstance(call, ast.Call) and not call.keywords and len(call.args) == 1
+            and isinstance(call.args[0], ast.Constant)):
+        return None
+    content = call.args[0]
+    match body[:-1], call.func:
+        case [], ast.Name("print") if isinstance(content.value, str) and _HTTP_URL.fullmatch(content.value):
+            return content
+        case [], ast.Attribute(ast.Call(ast.Name("open"), paths, []), "write"):
+            pass
+        case [ast.ImportFrom("pathlib", [ast.alias("Path", None)], 0)], ast.Attribute(
+                ast.Call(ast.Name("Path"), paths, []), "write_text" | "write_bytes"):
+            pass
+        case _:
+            return None
+    return content if paths and all(isinstance(p, ast.Constant) for p in paths) else None
+
+
 def _python_arguments(seg: str) -> list[str] | None:
     """確定是單一靜態 -c 參數才按 Python 語法讀。保留路徑、動態運算與未知呼叫的字串，排除註解及直接寫入的常值。"""
     match = _PY_INLINE.fullmatch(seg)
@@ -2260,28 +2298,20 @@ def _python_arguments(seg: str) -> list[str] | None:
         tree = ast.parse(match[1] or match[2] or "")
     except (ValueError, SyntaxError, RecursionError, OverflowError):
         return None
-    # 只處理直接傳入的字面內容，不略過 write(open(...).read()) 裡的讀取。
-    data = set()
-    for node in ast.walk(tree):
-        if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args):
-            continue
-        receiver = node.func.value
-        if not (isinstance(receiver, ast.Call) and isinstance(receiver.func, ast.Name)):
-            continue
-        if (receiver.func.id, node.func.attr) in {("open", "write"), ("Path", "write_text"), ("Path", "write_bytes")}:
-            data.add(node.args[0])
+    data = _python_data_literal(tree.body)
     args = []
     literals = {}
     # 由下往上只合併常值字串，絕不執行程式。任一邊不是常值仍逐一檢查子節點。
     for node in reversed(list(ast.walk(tree))):
-        if node not in data and isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
+        if node is not data and isinstance(node, ast.Constant) and isinstance(node.value, (str, bytes)):
             value = node.value if isinstance(node.value, str) else node.value.decode(errors="replace")
             if (len(tree.body) == 1 and isinstance(tree.body[0], ast.Assign) and tree.body[0].value is node
                     and all(isinstance(t, ast.Name) for t in tree.body[0].targets)):
                 continue  # 單一常值賦給變數，沒有執行任何讀取
         elif (isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add)
               and node.left in literals and node.right in literals):
-            value = literals.pop(node.left) + literals.pop(node.right)
+            # 外層切片、removesuffix 等可能再取回原值，原始與中間常值都要保留。
+            value = literals[node.left] + literals[node.right]
         else:
             continue
         literals[node] = value
@@ -2291,14 +2321,22 @@ def _python_arguments(seg: str) -> list[str] | None:
 
 
 def _client_arguments(argv: list[str]) -> list[str]:
-    """HTTP(S) 目的地與本機檔案分開。只認確定不吃值的選項，-T、-F、@檔名等仍須掃描。"""
+    """HTTP(S) 目的地與本機檔案分開。輸出路徑、-T、-F、@檔名等仍須掃描。"""
     args = []
+    curl = _exe_name(argv[0]).removesuffix(".exe") == "curl"
+    output_flags = ("-o", "--output") if curl else ("-O", "--output-document")
+    output_value = False
     positional = True
     for arg in argv[1:]:
-        if positional and _HTTP_URL.fullmatch(arg):
-            continue
-        if arg.startswith("-") and not re.fullmatch(r"-[fsSLIvq]+|--url", arg):
-            positional = False
+        if output_value:
+            output_value = False
+        elif positional:
+            if _HTTP_URL.fullmatch(arg.removeprefix("--url=") if curl else arg):
+                continue
+            if arg in output_flags:
+                output_value = True
+            elif arg.startswith("-") and not re.fullmatch(r"-[fsSLIvq]+|--url|--fail|--silent", arg):
+                positional = False
         args.append(arg)
         if arg.startswith("-T"):
             args.append(arg[2:])
@@ -2329,9 +2367,40 @@ def _content_paths(seg: str, exe: str, argv: list[str]) -> list[str] | None:
     return None
 
 
+_LITERAL_ASSIGNMENT = _lazy_re(
+    r"""\s*(?:(?P<sh>[A-Za-z_]\w*)=|\$(?P<ps>[A-Za-z_]\w*)\s*=\s*)"""
+    r"""(["']?)(?P<value>[\w./\\:-]+)\3\s*(?:;|\n|&&)\s*"""
+)
+_VARIABLE = _lazy_re(r"\$[\w{]|%\w+%")
+
+
+def _unknown_read_target(seg: str, argv: list[str], sh_toks: list[str], exe: str, prefix: str,
+                         resolved: str | None) -> bool:
+    """只判讀路徑中的變數。單一常值賦值交由呼叫端檢查；無法還原的完整檔名仍擋。"""
+    # 只排除原文明確是輸出重導向的最後一個變數。兩種分詞仍會參與一般機密檔檢查。
+    output = re.search(r"""(?:^|\s)\d*>>?\s*(?:"\$\w+"|\$\w+)$""", seg)
+    end = -1 if output else None
+    for arg in argv[1:end] + sh_toks[1:end]:
+        arg = arg.strip("\"'")
+        name = _exe_name(arg)
+        if not _VARIABLE.search(name):
+            continue
+        if arg == resolved:
+            continue
+        if not prefix.strip() and exe in ("get-content", "gc") and arg.lower() == "$profile":
+            continue
+        # docs/$lang.md 的副檔名是固定的，與完整檔名來自變數的 $file 不同。
+        if not prefix.strip() and re.fullmatch(r"\$\w+\.\w+", name) and CODE_EXT.search(name):
+            continue
+        return True
+    return False
+
+
 def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None, _extra_names: frozenset[str] | None = None,
                          depth: int = 0):
     extra = _extra_secret_filenames() if _extra_names is None else _extra_names
+    # pwd 只提供目前目錄。保留斜線後的檔名，讓切段器仍能看到真正的讀取目標。
+    cmd = cmd.replace("$(pwd)/", "./")
     for seg, op, start, _ in _split_shell_segments_spans(cmd):
         parsed = _shell_tokens(seg)
         argv = _strip_wrappers(parsed)
@@ -2387,8 +2456,19 @@ def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None, _extra_names
         git_show = exe == "git" and _subcommand(argv[1:])[0] == "show"
         if git_show:
             candidates = toks + [t.rsplit(":", 1)[1] for t in toks if ":" in t]
+        prefix = cmd[:start] if "$" in seg else ""
+        binding = _LITERAL_ASSIGNMENT.fullmatch(prefix) if prefix else None
+        resolved = None
+        if binding:
+            var = "$" + (binding["sh"] or binding["ps"])
+            if var in candidates:
+                if is_secret_path(binding["value"], _extra_names=extra):
+                    if exe in READ_VERBS or redirect_in or api_read or git_show:
+                        return "命令使用的變數指向機密檔"
+                elif not (binding["sh"] and exe in ("get-content", "gc")):
+                    resolved = var
         if exe in _DIRECT_READERS:
-            if op in ("$(", "`") or any(re.search(r"\$[\w{]|%\w+%", _exe_name(t)) for t in argv[1:] + sh_toks[1:]):
+            if op in ("$(", "`") or _unknown_read_target(seg, argv, sh_toks, exe, prefix, resolved):
                 return "讀取目標含未解析的變數，無法確認是否為機密檔"
             if any(is_secret_path(t, _extra_names=extra) for t in set(argv[1:]).intersection(candidates)
                    if not t.startswith("-")):
