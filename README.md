@@ -4,7 +4,7 @@
 
 # OmniKit
 
-**One declarative configuration, deterministic guardrail, and cross-session memory layer for OpenAI Codex, Claude Code, and Antigravity.**
+**Which skills are worth keeping? Check the evidence for your coding agent before adding another tool.**
 
 [![CI](https://github.com/b40609/OmniKit/actions/workflows/validate.yml/badge.svg)](https://github.com/b40609/OmniKit/actions/workflows/validate.yml)
 [![Release](https://img.shields.io/github/v/release/b40609/OmniKit?color=2456d6)](https://github.com/b40609/OmniKit/releases/latest)
@@ -16,6 +16,18 @@
 [Quickstart for Codex](#openai-codex-integration--quickstart) · [Why OmniKit](#why-omnikit-matters-for-the-coding-agent-ecosystem) · [Compatibility Matrix](#cross-agent-compatibility-matrix) · [Security & Testing](#security-testing--maintenance) · [Slot Board](https://b40609.github.io/OmniKit/)
 
 </div>
+
+## Check your tools before installing OmniKit
+
+From a checkout containing this script, run the following with [uv](https://docs.astral.sh/uv/). The v1.0.0 release does not include it. The report is currently in Traditional Chinese.
+
+```powershell
+uv run engine/scripts/tool_check.py --agent codex
+```
+
+Try `--agent claude --slot browser` to compare. In [one browser test](data/evals/2026-11-04-browser-u1.md), Claude Desktop scored 4/4 with its built-in browser. Under non-interactive Codex, Chrome DevTools MCP scored 0/4 with default permissions and 4/4 only with extra approval. The check never changes permissions.
+
+By default it checks skill directory names against the bundled roster. Add `--include-mcp` to parse top-level MCP settings locally. Matches do not verify identity or activation. No chat history, tool execution or automatic updates. uv may download dependencies. [Save a snapshot and compare next week](docs/usage.md#每週比對工具建議).
 
 ---
 
@@ -35,6 +47,10 @@ Prompt-only rules decay in long sessions, and maintaining separate rule files, s
 - **Vetted Tool Registry & Dual Plugin Marketplaces (`data/tools/`, `.agents/plugins/marketplace.json`)**: Maintains **36 vetted tool cards** across **26 slots** in **12 modules** (browsable on the [Slot Board](https://b40609.github.io/OmniKit/)), generating synchronized marketplaces for both **OpenAI Codex** and **Claude Code** from a single source of truth.
 
 ## OpenAI Codex Integration & Quickstart
+
+> **Before a full install**
+>
+> v1.0.0 can record automatic approval for Chrome DevTools MCP during setup without an explicit choice. Use the read-only check above if you only need recommendations. For full installation, wait for a release containing [the consent fix](https://github.com/b40609/OmniKit/pull/132). The v1.0.0 commands below predate that fix.
 
 ### Prerequisites
 

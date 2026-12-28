@@ -18,6 +18,18 @@
 
 </div>
 
+## 先看哪些工具值得留
+
+不用先安裝 OmniKit。在含這支腳本的原始碼目錄用 [uv](https://docs.astral.sh/uv/) 執行。v1.0.0 尚未包含此入口，uv 首次可能下載相依套件。
+
+```powershell
+uv run engine/scripts/tool_check.py --agent codex
+```
+
+換成 `--agent claude --slot browser` 看同一用途的不同結果。[瀏覽器實測](data/evals/2026-11-04-browser-u1.md)中，Claude 桌面版用內建瀏覽器就拿到 4/4。Codex 非互動模式下，Chrome DevTools MCP 用預設權限是 0/4，額外授權後才達 4/4。健檢不會改動權限。
+
+預設只比對 Skill 名稱，加 `--include-mcp` 才解析頂層 MCP 設定。同名不保證來源與啟用狀態。健檢不讀對話、不執行受測工具，也不自動更新。[每週比對工具建議](docs/usage.md#每週比對工具建議)
+
 <br>
 
 同時用 Claude Code、Codex 與 Antigravity，同一套規矩就得寫三遍：哪些事要先問、金鑰不能碰、改完沒真跑實測就說「好了」結果一開就爆。plugin、skill、MCP 每週都有新的，裝到後來也說不清哪個真的有用、吃了多少開場 Context。
@@ -25,6 +37,10 @@
 OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定性護欄 ＋ 跨對話記憶與三頁按需控制台**，一次同步到三個 agent。目前專注支援 **Windows 11**：不蓋掉你原本的規則，免建 GitHub 帳號就能用本機 `NOW.md` 專案狀態板與跨對話記憶，不想用了一行指令乾淨還原。
 
 ## 快速開始
+
+> **完整安裝前請先確認版本**
+>
+> v1.0.0 安裝時可能在使用者未明確同意的情況下，記錄 Chrome DevTools MCP 的免問核准。只想看推薦可直接執行上方健檢。完整安裝建議等到含[同意紀錄修正](https://github.com/b40609/OmniKit/pull/132)的版本發布後再進行。
 
 **需要：** Windows 11、[Git](https://git-scm.com/download/win)，以及 Claude Code、Codex、Antigravity 至少一個（裝 [Node.js LTS](https://nodejs.org/) 可啟用瀏覽器自動實測 MCP；沒裝也能先用規則、技能與控制面板）。**不需要 GitHub 帳號。**
 

@@ -9,6 +9,29 @@
 - [日常使用](#日常使用)：換 profile、簡短指令、評估新工具、診斷與小提示
 - [常見問題](#常見問題)
 
+## 每週比對工具建議
+
+在原始碼根目錄執行 `uv run engine/scripts/tool_check.py`。可用 `--agent claude`、`--agent codex` 或 `--agent antigravity` 指定助手，用 `--slot browser`、`--slot code-understanding` 或 `--slot web-sources` 限定用途。省略助手會列出三家的建議，不代表三家都已安裝。
+
+「用途」列出有本機評測文件的建議，標明測過的條件。指定用途卻缺證據時會顯示「暫不判斷」。「同名」列出工具卡的狀態和理由，名冊預設本身不代表實測勝出。退役也不會觸發移除。
+
+預設只檢查三家標準使用者目錄中含 SKILL.md 的第一層 Skill 資料夾，不讀其內容。加 `--include-mcp` 才會在記憶體內解析所選助手的標準設定檔（可能含敏感值），只比對頂層伺服器名稱。未辨識項目只計數。略過連結、額外帳號、專案設定、外掛與 manifest 參照。名稱相同仍須自行核對來源、版本、啟用狀態與授權。
+
+若想下週比對，可在 PowerShell 把本次 JSON 留在私人目錄。檔案包含比對到的公開工具代號、建議與數量，請勿公開。以下由 PowerShell 儲存，已存在的檔案不會覆寫。
+
+```powershell
+$report = uv run engine/scripts/tool_check.py --agent codex --json
+if ($LASTEXITCODE -eq 0) { $report | Out-File "$HOME/omnikit-week1.json" -Encoding utf8 -NoClobber }
+```
+
+下週可在含新版名冊的原始碼目錄執行，保持相同的助手、用途和 MCP 選項。比較只列新增、變更的建議與不再出現的筆數。未再出現也可能是目錄無法讀取。若名冊沒更新，差異仍可能來自工具清單或評估期限。
+
+```powershell
+Get-Content "$HOME/omnikit-week1.json" -Raw -Encoding utf8 | uv run engine/scripts/tool_check.py --agent codex --compare
+```
+
+這是兩次本機快照的比較。健檢不下載新版名冊、不建立排程、不送出資料，也不修改使用者設定。uv 本身可能下載 Python 或相依套件並寫入快取。
+
 ## 裝好之後會有什麼
 
 **真人只要記這 4 個入口**（Claude Code、Antigravity 打 `/`，Codex 把 `/` 換成 `$`）：

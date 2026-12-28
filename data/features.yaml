@@ -110,6 +110,7 @@ features:
       - engine/scripts/validate.py
       - engine/scripts/build.py
       - engine/scripts/dispositions.py
+      - engine/scripts/tool_check.py
       - engine/skills/omnikit-eval/SKILL.md
 
   - id: cockpit-console
