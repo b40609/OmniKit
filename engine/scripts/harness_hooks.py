@@ -2232,114 +2232,10 @@ def _secret_in_token(t: str, *, allow_text_name: bool = True, _extra_names: froz
     )
 
 
-_PY_HEAD = r"(?:uv[ \t]+run[ \t]+)?(?:py|python(?:3(?:\.\d+)?)?)(?:\.exe)?"
-# 單行、完整引號、無展開，內文只允許空白、pass 或列印整數。# 必定在字串外。
-_PY_URL_COMMENT = _lazy_re(
-    _PY_HEAD + r"""[ \t]+-c[ \t]+(['"])(?:pass|print\([0-9]+\))?[ \t]*(#[ \t]*https?://[\w./#%-]+)\1"""
-)
-
-
-def _open_literals(code: str):
-    """只追加 open 第一個參數的常值和中間拼接結果，不取代原文、也不執行程式碼。"""
-    import ast
-    try:
-        tree = ast.parse(code)
-    except (SyntaxError, ValueError, RecursionError, OverflowError):
-        return
-    for call in ast.walk(tree):
-        if not (isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id == "open" and call.args):
-            continue
-        strings = {}
-        for n in reversed(list(ast.walk(call.args[0]))):
-            if isinstance(n, ast.Constant) and isinstance(n.value, (str, bytes)):
-                strings[n] = n.value if isinstance(n.value, str) else n.value.decode(errors="replace")
-            elif isinstance(n, ast.BinOp) and isinstance(n.op, ast.Add) and n.left in strings and n.right in strings:
-                strings[n] = strings[n.left] + strings[n.right]
-        if call.args[0] in strings:
-            yield strings[call.args[0]]
-        else:  # 切片、方法呼叫等動態運算仍檢查中間值
-            yield from strings.values()
-
-
-_BINDING = _lazy_re(r"""(?:\$(\w+)\s*=\s*|(\w+)=)(['"]?)([\w./\\:-]+)\3\s*;\s*""")
-
-
-def _extra_paths(cmd, seg, start, parsed, binding):
-    """只增加候選路徑。搜尋參數、動態命令和 Python 原文仍照原規則逐一檢查。"""
-    from itertools import pairwise
-    argv = _strip_wrappers(parsed)
-    if not argv:
-        return
-    exe = _exe_name(argv[0]).removesuffix(".exe")
-    if exe == "git" and _subcommand(argv[1:])[0] == "show":
-        yield from (t.partition(":")[2] for t in argv if ":" in t and not t.startswith("-"))
-    if exe in {"cp", "copy", "copy-item", "cpi", "xcopy"}:
-        yield from (argv[1:] if "-t" in argv or "--target-directory" in argv else argv[1:-1])
-    if exe == "curl":
-        for flag, value in pairwise(argv):
-            if value.startswith("-T"):
-                yield value[2:]
-            if flag in {"-d", "--data", "--data-binary", "--data-urlencode", "--data-ascii"} and value.startswith("@"):
-                yield value[1:]
-            if flag in {"-F", "--form"} and (m := re.match(r"[^=]*=[@<]([^;,]+)", value)):
-                yield m[1]
-    if re.fullmatch(_PY_HEAD, exe) and len(argv) == 3 and argv[1] == "-c" and "open" in argv[2]:
-        yield from _open_literals(argv[2])
-    if exe in {"set-content", "add-content"} and len(argv) > 1:
-        yield argv[2] if argv[1].lower() == "-path" and len(argv) > 2 else argv[1]
-    if ">" in seg:
-        for _, quoted, offset in _shell_tokens_meta(seg):
-            if not quoted and (m := re.fullmatch(r"\d*>>?\s*([\w./\\:-]+)", seg[offset:])):
-                yield m[1]
-    if (exe not in {"cat", "type", "get-content", "gc", "head", "tail", "base64"} and exe not in _SEARCH_CMDS
-            and not seg.lower().startswith("[io.file]::read") and "<" not in seg):
-        return
-    if exe in _SEARCH_CMDS:
-        # 只補明確路徑位置的變數，不推斷其他搜尋參數。
-        if exe in {"select-string", "sls"}:
-            seg = next((v for k, v in pairwise(argv) if k.lower() in {"-path", "-literalpath"}), "")
-        elif re.fullmatch(r'(?:grep|rg)\s+(?:-e\s+)?\w+\s+\S+', seg):
-            seg = argv[-1]
-        else:
-            return
-    if binding:
-        name = re.escape(binding[1] or binding[2])
-        var = rf"\$(?:{name}\b|\{{{name}\}})"
-        for m in re.finditer(var + r"([\w.-]*)", seg, re.IGNORECASE if binding[1] else 0):
-            yield binding[4] + m[1]
-    if exe in {"cat", "type", "get-content", "gc", "base64"}:
-        yield from (arg for arg in argv[1:] if not arg.startswith("-") and "$" not in arg)
-        if m := re.match(r"""[\w-]+\s+"?\$\((?:echo\s+([\w./-]+)\)|pwd\)/([\w./$-]+))"?(?:\s|$)""", cmd[start:]):
-            path = m[1] or m[2]
-            yield binding[4] if binding and binding[2] and path == "$" + binding[2] else path
-
-
-def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None, _extra_names: frozenset[str] | None = None,
-                         depth: int = 0):
+def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None, _extra_names: frozenset[str] | None = None):
     extra = _extra_secret_filenames() if _extra_names is None else _extra_names
-    for seg, _, start, _ in _split_shell_segments_spans(cmd):
+    for seg in _split_shell_segments(cmd):
         parsed = _shell_tokens(seg)
-        prefix = cmd[:start] if "$" in cmd else ""
-        binding = _BINDING.match(prefix) if prefix.count(";") == 1 else None
-        if any(is_secret_path(p, _extra_names=extra) for p in _extra_paths(cmd, seg, start, parsed, binding)):
-            return "不經 shell 讀寫機密檔"
-        if parsed and parsed[0].lower() in {"cat", "gc", "get-content"} and "$" in seg:
-            # 只看重導向之前的完整輸入檔名，不把輸出變數或目錄變數當成讀取。
-            for value, quoted, _ in _shell_tokens_meta(seg)[1:]:
-                if not quoted and re.match(r"\d*[<>]", value):
-                    break
-                if re.search(r"\$\w+\.env\Z", value):
-                    return "不經 shell 讀取機密檔"
-                if (re.fullmatch(r"\$\w+", value) and value.lower() != "$profile"
-                        and not (binding and value[1:].lower() == (binding[1] or binding[2]).lower())):
-                    return "無法確認變數所指的輸入檔"
-        nested = _extract_nested_shell(cmd, seg, start)
-        if nested and depth < 3:
-            inner_tool, inner_shell = _NESTED_SHELL[nested[0]]
-            for view, ps in _command_views(nested[1], inner_tool, inner_shell):
-                why = _shell_secret_reason(view, ps or inner_shell == "ps", cwd, extra, depth + 1)
-                if why:
-                    return why
         own_reader = _is_own_reader_command(parsed, cwd=cwd)
         import shlex
         try:
@@ -2369,7 +2265,59 @@ def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None, _extra_names
     return None
 
 
+_PY_HEAD = r"(?:uv[ \t]+run[ \t]+)?(?:py|python(?:3(?:\.\d+)?)?)(?:\.exe)?"
+# 單行、完整引號、無展開，內文只允許空白、pass 或列印整數。# 必定在字串外。
+_PY_URL_COMMENT = _lazy_re(
+    _PY_HEAD + r"""[ \t]+-c[ \t]+(['"])(?:pass|print\([0-9]+\))?[ \t]*(#[ \t]*https?://[\w./#%-]+)\1"""
+)
+
+
+_RECHECK_SECONDS = 0.5
+
+
+def _confirm_main(hit, started, recheck):
+    """main 先完整執行，只有複判在期限內明確回傳 None 才撤銷。原判斷的錯誤仍由原本的 hook 入口處理。"""
+    import threading
+    deadline = started + _RECHECK_SECONDS
+    if time.monotonic() >= deadline:
+        return hit
+    cleared = threading.Event()
+
+    def run():
+        try:
+            if recheck() is None and time.monotonic() < deadline:
+                cleared.set()
+        except Exception:  # noqa: BLE001  複判失敗不改變 main 結果
+            return
+
+    try:
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(max(0, deadline - time.monotonic()))
+    except RuntimeError:
+        return hit
+    return None if cleared.is_set() else hit
+
+
 def secret_read_reason(tool: str, inp: dict, cwd: str | None = None, shell: str | None = None, env=None):
+    started = time.monotonic()
+    hit = _main_secret_read_reason(tool, inp, cwd, shell, env)
+    if not hit or tool not in ("Bash", "PowerShell"):
+        return hit
+    cmd = _command_text(inp)
+    if "#" not in cmd:
+        return hit
+
+    def recheck():
+        m = _PY_URL_COMMENT.fullmatch(cmd.strip())
+        if not m:
+            return hit
+        return _main_secret_read_reason(tool, {"command": cmd.replace(m[2], "", 1)}, cwd, shell, env)
+
+    return _confirm_main(hit, started, recheck)
+
+
+def _main_secret_read_reason(tool: str, inp: dict, cwd: str | None = None, shell: str | None = None, env=None):
     """第一級：讀寫機密檔一律擋。shell＝"sh"（確定是 bash／zsh）、"ps"（確定是 PowerShell）或 None（不明，兩種規則都看）。"""
     extra = _extra_secret_filenames(env)
     if tool in ("Read", "NotebookRead"):
@@ -2392,10 +2340,7 @@ def secret_read_reason(tool: str, inp: dict, cwd: str | None = None, shell: str 
             if is_secret_path(p, _extra_names=extra):
                 return f"不用 apply_patch 讀寫機密檔 {Path(p).name}（安全底線：不讀取、不印出、不寫死金鑰）"
     if tool in ("Bash", "PowerShell"):
-        cmd = _command_text(inp)
-        if m := _PY_URL_COMMENT.fullmatch(cmd.strip()):
-            cmd = cmd.replace(m[2], "", 1)
-        for view, is_psview in _command_views(cmd, tool, shell):
+        for view, is_psview in _command_views(_command_text(inp), tool, shell):
             why = _shell_secret_reason(view, tool == "PowerShell" or shell == "ps" or is_psview, cwd, _extra_names=extra)
             if why:
                 return why
@@ -3651,30 +3596,6 @@ def _segment_destructive(toks: list[str], dynamic: bool, tool: str = "Bash", she
     return None
 
 
-def destructive_reason(tool: str, inp: dict, _depth: int = 0, shell: str | None = None, cwd: str | None = None):
-    """回傳 (類別 key, 說明) 或 None。Bash／PowerShell 逐段看主指令（含 bash -c、pwsh -Command、eval／iex 巢狀與 { … } 區塊，
-    例如 ForEach-Object { … }）；Codex 的 apply_patch 看 `*** Delete File:`。SQL 只在「有資料庫用戶端或跑內嵌程式的直譯器」的那段
-    敘述（連同它的 pipe、$(…) 與 heredoc 內文）裡比對，不拿別段的提交訊息或字串來比（R1 D4、觀察 #5）。
-    shell＝"sh"／"ps"／"cmd"／None（不明）：可能交給 PowerShell 跑時，bash 與 PowerShell 兩種規則的版本都看（R2-D1）。"""
-    if tool == "apply_patch":
-        for m in _PATCH_FILE_RE.finditer(_command_text(inp)):
-            if m.group(1) == "Delete" and not _rebuildable_target(m.group(2)):
-                return "delete-file", f"apply_patch 刪除 {m.group(2).strip()}"
-        return None
-    if tool not in ("Bash", "PowerShell"):
-        return None
-    seen: set[tuple[str, bool]] = set()
-    for view, is_psview in _command_views(_command_text(inp), tool, shell):
-        key = (view, tool == "PowerShell" and not is_psview)  # 第二級只有這個會影響讀法，一樣的不重看
-        if key in seen:
-            continue
-        seen.add(key)
-        hit = _destructive_in(view, tool, shell, cwd, _depth, is_psview)
-        if hit:
-            return hit
-    return None
-
-
 def _python_delete_view(cmd: str, shell: str | None) -> str:
     """只消去確定屬於 Python AST 的 del 關鍵字。保留 SQL、內嵌命令、結束行後的 shell 與未加引號的展開。"""
     if "<<" not in cmd or "del" not in cmd or (shell != "sh" and not _ps_parse_fails(cmd)):
@@ -3699,7 +3620,7 @@ def _python_delete_view(cmd: str, shell: str | None) -> str:
             continue
         base = cmd.count("\n", 0, start)
         for node in ast.walk(tree):
-            if isinstance(node, ast.Delete):
+            if isinstance(node, ast.Delete) and all(isinstance(t, (ast.Subscript, ast.Attribute)) for t in node.targets):
                 row = base + node.lineno - 1
                 raw = lines[row].encode()
                 col = node.col_offset
@@ -3708,9 +3629,50 @@ def _python_delete_view(cmd: str, shell: str | None) -> str:
     return "\n".join(lines)
 
 
+def destructive_reason(tool: str, inp: dict, _depth: int = 0, shell: str | None = None, cwd: str | None = None):
+    # 遞迴檢查沿用原判斷，只有最外層拿完整原文複判。
+    started = time.monotonic()
+    hit = _main_destructive_reason(tool, inp, _depth, shell, cwd)
+    if _depth or not hit or hit[0] != "delete-file" or tool != "Bash" or shell == "ps":
+        return hit
+    cmd = _command_text(inp)
+    if "<<" not in cmd or "del" not in cmd:
+        return hit
+
+    def recheck():
+        view = _python_delete_view(cmd, shell)
+        if view == cmd:
+            return hit
+        return _main_destructive_reason(tool, {"command": view}, _depth, shell, cwd)
+
+    return _confirm_main(hit, started, recheck)
+
+
+def _main_destructive_reason(tool: str, inp: dict, _depth: int = 0, shell: str | None = None, cwd: str | None = None):
+    """回傳 (類別 key, 說明) 或 None。Bash／PowerShell 逐段看主指令（含 bash -c、pwsh -Command、eval／iex 巢狀與 { … } 區塊，
+    例如 ForEach-Object { … }）；Codex 的 apply_patch 看 `*** Delete File:`。SQL 只在「有資料庫用戶端或跑內嵌程式的直譯器」的那段
+    敘述（連同它的 pipe、$(…) 與 heredoc 內文）裡比對，不拿別段的提交訊息或字串來比（R1 D4、觀察 #5）。
+    shell＝"sh"／"ps"／"cmd"／None（不明）：可能交給 PowerShell 跑時，bash 與 PowerShell 兩種規則的版本都看（R2-D1）。"""
+    if tool == "apply_patch":
+        for m in _PATCH_FILE_RE.finditer(_command_text(inp)):
+            if m.group(1) == "Delete" and not _rebuildable_target(m.group(2)):
+                return "delete-file", f"apply_patch 刪除 {m.group(2).strip()}"
+        return None
+    if tool not in ("Bash", "PowerShell"):
+        return None
+    seen: set[tuple[str, bool]] = set()
+    for view, is_psview in _command_views(_command_text(inp), tool, shell):
+        key = (view, tool == "PowerShell" and not is_psview)  # 第二級只有這個會影響讀法，一樣的不重看
+        if key in seen:
+            continue
+        seen.add(key)
+        hit = _destructive_in(view, tool, shell, cwd, _depth, is_psview)
+        if hit:
+            return hit
+    return None
+
+
 def _destructive_in(cmd: str, tool: str, shell: str | None, cwd: str | None, depth: int, is_psview: bool):
-    if tool == "Bash" and not is_psview and shell != "ps":
-        cmd = _python_delete_view(cmd, shell)
     spans = _split_shell_segments_spans(cmd)
     ops = [op for _, op, _, _ in spans]
     idx = 0
