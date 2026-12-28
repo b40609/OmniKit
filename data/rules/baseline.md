@@ -1,6 +1,6 @@
 # OmniKit 規則：安全底線
 
-規則版本：2026-12-16-1
+規則版本：2026-12-28-1
 
 個人規則可以更嚴，不能放寬。
 
@@ -24,5 +24,5 @@
 ## 做到才讀
 - 查業界做法、找同類工具、比較方案：`omnikit-research`。
 - 改前端、手機版、PWA 或桌面 WebApp：讀 `omnikit-mobile-web`。
-- 完工回執格式：`omnikit-verify`（僅完工／合併／發版貼 3 行 `已驗/結果/未驗`，禁 5 欄大表）；主線收尾 1 行座標。
+- 完工回執格式：`omnikit-verify`，完工／合併／發版只貼 3 行 `已驗/結果/未驗`，禁 5 欄大表，唯讀免貼；主線收尾 1 行座標。
 - 交接、跨對話 settle 或紅燈（>=500 步／2 次壓縮）：直讀 `~/.omnikit/current/engine/skills/omnikit-handoff/SKILL.md`（勿用 Skill）。

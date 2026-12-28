@@ -1,7 +1,7 @@
 """完工宣稱 Stop 閘（engine/scripts/done_check.py）的 pytest。
 
 重現測試對應設計〈改動 1〉與防假完工閘門 G4：沒附回執要被判定、只有靜態列要降級、有未 push 的 commit 要擋；
-預設模式為 block（強制攔截），設 OMNIKIT_DONE_CHECK=log 時只記錄不擋、stop_hook_active 放行、hook 自己出錯一律放行。fixture 全部是泛化句子。
+預設 log 只記錄不擋，設 OMNIKIT_DONE_CHECK=block 才攔截、stop_hook_active 放行、hook 自己出錯一律放行。fixture 全部是泛化句子。
 """
 from __future__ import annotations
 
@@ -22,6 +22,7 @@ if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
 import done_check as dc
+import homes
 
 BLOCK = {"OMNIKIT_DONE_CHECK": "block"}
 
@@ -95,6 +96,12 @@ def git(repo: Path, *args: str) -> str:
 @pytest.fixture(autouse=True)
 def state(tmp_path, monkeypatch):
     """每個測試的 tripwire 都寫到暫存目錄，不碰這台真的 ~/.omnikit。"""
+    isolated = homes.isolated_environ(tmp_path / "sandbox")
+    for key in ("HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", *homes.CONFIG_ENV_VARS):
+        if key in isolated:
+            monkeypatch.setenv(key, isolated[key])
+        else:
+            monkeypatch.delenv(key, raising=False)
     st = tmp_path / "state"
     monkeypatch.setenv("OMNIKIT_STATE_DIR", str(st))
     monkeypatch.delenv("OMNIKIT_TRIPWIRE_LOG", raising=False)
@@ -150,7 +157,11 @@ def test_unpushed_commit_blocks_in_block_mode(pushed_repo):
     (pushed_repo / "b.txt").write_text("b\n", encoding="utf-8")
     git(pushed_repo, "add", "b.txt")
     git(pushed_repo, "commit", "-q", "-m", "second")
-    out = dc.handle(stop(receipt(), cwd=str(pushed_repo)), env=BLOCK)
+    tr = transcript_with_writes(pushed_repo.parent, time.time() - 60, [("b.txt", time.time() - 30)])
+    with tr.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "name": "Bash", "input": {"command": "git commit -m second"}}]}}) + "\n")
+    out = dc.handle(stop(receipt(), cwd=str(pushed_repo), transcript_path=str(tr)), env=BLOCK)
     assert out["decision"] == "block" and "push" in out["reason"]
     assert "git-unpushed" in rules(dc.check(receipt(), cwd=str(pushed_repo)))
 
@@ -330,6 +341,7 @@ def test_antigravity_stop_payload(tmp_path):
     rows = [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "status": "DONE", "content": "做這個",
              "created_at": "2026-01-01T00:00:00Z", "step_index": 0},
             {"type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": NO_RECEIPT,
+             "tool_calls": [{"name": "write_file", "args": {"Path": "report.md"}}],
              "created_at": "2026-01-01T00:00:05Z", "step_index": 1}]
     tr.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n", encoding="utf-8")
     data = {"hookEventName": "Stop", "conversationId": "c1", "transcriptPath": str(tr), "cwd": str(tmp_path),
@@ -912,13 +924,14 @@ def _replay_home(tmp_path: Path):
     work.mkdir()
     st = tmp_path / "replay-state"
     cwd = str(work)
-    transcript_with_writes(home / ".claude" / "projects" / "p", time.time() - 60, [], "a.jsonl", NO_RECEIPT, cwd)
-    transcript_with_writes(home / ".claude-b" / "projects" / "p", time.time() - 60, [], "b.jsonl",
+    writes = [("report.md", time.time() - 59)]
+    transcript_with_writes(home / ".claude" / "projects" / "p", time.time() - 60, writes, "a.jsonl", NO_RECEIPT, cwd)
+    transcript_with_writes(home / ".claude-b" / "projects" / "p", time.time() - 60, writes, "b.jsonl",
                            receipt(scope=None), cwd)
     transcript_with_writes(home / ".claude-b" / "projects" / "p" / "s1" / "subagents", time.time() - 60, [],
                            "c.jsonl", NO_RECEIPT, cwd)
     other = tmp_path / "custom-config"
-    transcript_with_writes(other / "projects" / "p", time.time() - 60, [], "d.jsonl", NO_RECEIPT, cwd)
+    transcript_with_writes(other / "projects" / "p", time.time() - 60, writes, "d.jsonl", NO_RECEIPT, cwd)
     transcript_with_writes(home / ".claude" / "projects" / "p", time.time() - 60, [], "nocwd.jsonl", NO_RECEIPT)
     return home, other, st
 
@@ -968,3 +981,138 @@ def test_fake_green_rules_match_wiring_audit():
     assert sum(bool(dc.FAKE_GREEN_LINE_RE.search(s)) for s in samples) == 6
     for s in samples:
         assert bool(dc.FAKE_GREEN_LINE_RE.search(s)) == any(p.search(s) for _, p in wa.FAKE_GREEN_PATTERNS), s
+
+
+# 兩組配對回歸。題庫只有 PC-HIST-019 直接交給 done_check，另列同一契約的邊界案例。
+BANK = ROOT / "data/evals/2026-12-08-anti-rot-papercut-bank.json"
+CLAIM = "【完成待收尾】29 頁全部驗收通過"
+SHORT = CLAIM + "\n- 已驗：整合 pytest\n- 結果：pytest: 954 passed，shot.png\n- 未驗：無"
+
+
+def test_bank_contract_and_live_template():
+    bank = json.loads(BANK.read_text(encoding="utf-8"))
+    cases = [case for case in bank["cases"] if case["surface"] == "hook:done_check"]
+    assert [case["case_id"] for case in cases] == ["PC-HIST-019"]
+    spec = cases[0]["deterministic_test_spec"]
+    assert CLAIM in spec["input_fixture"] and "pytest: 954 passed" in spec["input_fixture"]
+    skill = (ROOT / "engine/skills/omnikit-verify/SKILL.md").read_text(encoding="utf-8")
+    assert dc.RECEIPT_FORMAT in skill and "標準回執表" not in skill
+    assert len(dc.RECEIPT_FORMAT.splitlines()) == 3
+
+
+@pytest.mark.parametrize(("reply", "expected"), [
+    pytest.param(CLAIM, "no-receipt", id="PC-HIST-019-A"),
+    (CLAIM + "\n~~~\n" + SHORT + "\n~~~", "no-receipt"),
+    (CLAIM + "\n" + dc.RECEIPT_FORMAT, "receipt-empty no-scope"),
+    (SHORT.replace("整合 pytest", "…"), "receipt-empty"),
+    (SHORT.replace("pytest: 954 passed，shot.png", ""), "receipt-empty"),
+    (SHORT.split("\n- 未驗")[0], "no-scope"),
+    (SHORT.replace("無", "..."), "no-scope"),
+    (SHORT.replace("shot.png", "absent.png"), "evidence-missing"),
+    (SHORT.replace("整合", "單元").replace("無", "整合"), "no-runtime-proof"),
+    (SHORT.replace("shot.png", "before.png"), "evidence-stale"),
+])
+def test_incomplete_closings(tmp_path, state, reply, expected):
+    now = time.time()
+    (tmp_path / "shot.png").write_bytes(b"example")
+    old = tmp_path / "before.png"
+    old.write_bytes(b"old")
+    os.utime(old, (now - 120, now - 120))
+    tr = transcript_with_writes(tmp_path, now - 90, [("app.py", now - 60)])
+    data = stop(reply, cwd=str(tmp_path), transcript_path=str(tr))
+    assert dc.handle(data, runner=no_git) is None
+    assert [row["rule"] for row in hits(state) if row["mode"] == "log"] == expected.split()
+    output = dc.handle(data, env=BLOCK, runner=no_git)
+    assert output["decision"] == "block" and dc.RECEIPT_FORMAT in output["reason"]
+    assert dc.handle({**data, "stop_hook_active": True}, env=BLOCK, runner=no_git) is None
+
+
+def no_git(args):
+    return 1, ""
+
+
+@pytest.mark.parametrize("reply", [
+    pytest.param(SHORT, id="PC-HIST-019-B"),
+    SHORT.replace("- ", ""),
+    SHORT.replace("：", ": "),
+    SHORT.replace("- ", "* "),
+    SHORT.replace("結果：", "**結果**："),
+    SHORT.replace("已驗：", "**已驗：** "),
+    SHORT.replace("無", "實機"),
+    SHORT.replace("，shot.png", ""),
+    SHORT.replace("pytest\n", "pytest tests/test_demo.py\n"),
+    SHORT.replace("shot.png", "[截圖](shot.png)"),
+    SHORT.replace("\n", "\r\n"),
+    receipt(),
+])
+def test_normal_closings(tmp_path, state, reply):
+    (tmp_path / "shot.png").write_bytes(b"example")
+    now = time.time()
+    tr = transcript_with_writes(tmp_path, now - 90, [("app.py", now - 60)])
+    data = stop(reply, cwd=str(tmp_path), transcript_path=str(tr))
+    result = dc.evaluate(data, runner=no_git).result
+    assert result.triggered and result.receipt_from == "這則回覆"
+    assert not result.problems and not result.hints
+    assert dc.handle(data, env=BLOCK, runner=no_git) is None
+    assert hits(state) == []
+
+
+@pytest.mark.parametrize("status", ["【進行中】", "【卡住】", "【等你決定】", "先討論下一步。"])
+def test_progress_does_not_scan_changes(tmp_path, state, status):
+    now = time.time()
+    tr = transcript_with_writes(tmp_path, now - 60, [("test_app.py", now - 30)])
+    data = stop(status + "接下來還要驗收。", cwd=str(tmp_path), transcript_path=str(tr))
+    assert dc.handle(data, runner=lambda args: pytest.fail(str(args))) is None
+    assert not hits(state)
+
+
+def test_read_only_turn_after_write_and_sidechain(tmp_path, state):
+    tr = transcript_with_writes(tmp_path, time.time() - 60, [("app.py", time.time() - 30)])
+    with tr.open("a", encoding="utf-8") as stream:
+        for row in [
+            {"type": "user", "message": {"content": "唯讀審查"}},
+            {"type": "assistant", "isSidechain": True, "message": {"content": [
+                {"type": "tool_use", "name": "Edit", "input": {"file_path": "other.py"}}]}},
+        ]:
+            stream.write(json.dumps(row) + "\n")
+    data = stop(CLAIM, cwd=str(tmp_path), transcript_path=str(tr))
+    assert dc.session_scan(str(tr), str(tmp_path)).touched == {"app.py"}
+    assert not dc.evaluate(data).result.triggered
+    assert dc.handle(data) is None and not hits(state)
+
+
+def test_only_own_files_even_after_commit(pushed_repo, tmp_path):
+    repo = pushed_repo
+    other = repo / "test_other.py"
+    other.write_text("@" + "pytest.mark.skip\ndef test_other(): pass\n", encoding="utf-8")
+    git(repo, "add", other.name)
+    git(repo, "commit", "-qm", "unrelated")
+    (repo / "test_new.py").write_text(other.read_text(encoding="utf-8"), encoding="utf-8")
+    tr = tmp_path / "rollout.jsonl"
+    events = [
+        {"type": "event_msg", "payload": {"type": "user_message"}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "name": "apply_patch",
+                                              "input": "*** Update File: a.txt"}},
+        {"type": "response_item", "payload": {"type": "function_call", "name": "exec_command",
+                                              "arguments": json.dumps({"cmd": "git commit -m example"})}},
+    ]
+    tr.write_text("\n".join(json.dumps({"timestamp": _iso(time.time() - 60), **e}) for e in events), encoding="utf-8")
+    data = stop(SHORT.replace("，shot.png", ""), cwd=str(repo), transcript_path=str(tr))
+    assert dc.evaluate(data).result.problems == []
+    assert dc.evaluate({**data, "transcript_path": ""}).result.problems == []
+    (repo / "a.txt").write_text("mine", encoding="utf-8")
+    assert rules(dc.evaluate(data).result) == {"git-dirty"}
+    tr.write_text(tr.read_text(encoding="utf-8").replace("a.txt", other.name), encoding="utf-8")
+    assert {"fake-green", "git-unpushed"} <= rules(dc.evaluate(data).result)
+
+
+def test_done_delivery_and_noncompletion(tmp_path, state):
+    done = tmp_path / "report.md.done"
+    done.write_text("", encoding="utf-8")
+    done.with_suffix("").write_text(SHORT.replace("，shot.png", ""), encoding="utf-8")
+    tr = transcript_with_writes(tmp_path, time.time() - 60, [(str(done), time.time())])
+    data = stop("已交付", cwd=str(tmp_path), transcript_path=str(tr))
+    result = dc.evaluate(data, runner=no_git).result
+    assert result.triggered and not result.problems and result.receipt_from == str(done.with_suffix(""))
+    assert dc.handle({**data, "last_assistant_message": "【進行中】已完成第一步"}) is None
+    assert not hits(state)

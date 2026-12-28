@@ -7,39 +7,23 @@
 為什麼要有：「做不到」有 claim_check.py 擋，「做完了」卻沒有任何機制；規則只寫「沒測過就不能說通過」，
 長對話裡會衰減。這支把「做完了」當成要附可重查證據的主張，在 agent 收尾那一刻做純機械檢查，不讀語意。
 
-什麼時候檢查（兩個條件有一個就算）：
-- 最後一則回覆有一行以【完成待收尾】開頭（句子中間提到這個標籤不算）。
-- 這一回合寫了 `.done` 檔：從對話紀錄找這一回合的工具呼叫（Write／Edit 的 file_path，或 shell 指令裡的 `*.done`）。
-
-檢查什麼（設計〈改動 1〉第 1 到 5 條）：
-1. 沒有完工回執：找不到表頭含「驗證層級」與「證據位置」的表格（程式碼區塊裡的不算，原樣貼出的範本佔位列也不算）。
-   表格的格子照 Markdown 切：反引號裡的 | 與跳脫的 \\| 不是分隔。回覆裡沒有時，也看 `.done` 對應的交付檔
-   （`x.md.done` 看 `x.md`，`x.done` 看 `x.md`、`x.txt` 與 `.done` 本身），回執寫在交付檔裡也算。
-   表頭那一列後面要接 |---| 分隔列；`.done` 要真的在磁碟上、是這一回合寫的，指令文字裡只是提到的不算。
-2. 回執沒有「沒驗的範圍」（同一行寫，或標題、冒號後換行接條列或「無」都算；沒有也要寫「無」）。
-3. 證據位置是檔案路徑的：檔案要存在（先照回執所在交付檔的資料夾找，再照 cwd；交付檔在別的 repo、相對路徑解不到的
-   只提示）。新鮮度：
-   - Claude Code 與 Antigravity（看得到寫檔）：這段對話在 cwd 裡改過檔（.md 這類文件以外）時，實跑觀察、截圖這類層級的列裡，
-     量得到時間的證據檔至少一項不早於最後一次改檔；沒改過檔不判。第幾次工具呼叫、程式碼行號、git 追蹤的檔算中性。
-   - Codex（看不到寫檔）與沒有對話紀錄時：每個證據檔的修改時間要在這段對話開始之後。
-   對話開始與改檔時間取對話紀錄裡的時間；沒帶時區就不知道是本機時間還是 UTC，跳過這項不擋。三家本機紀錄實際都帶 Z。
-4. 標了【完成待收尾】：cwd 的 git 有未提交（git status --porcelain）或未 push（@{u}..HEAD；沒設上游時看 HEAD
-   在不在任何遠端分支裡）。不是 git repo、沒有遠端、git 出錯或逾時都跳過不擋。回覆寫明「只在這台」時不查未 push
-   （使用者規則對【完成待收尾】的定義：不能 push 的寫明只在這台）；程式碼區塊、行內程式碼與否定句（不是只在這台）不算。
-5. 回執每一列都是「靜態」層級：不擋，只提示把標籤降為【等你決定】並寫明「只有靜態檢查」。
+收尾用「已驗／結果／未驗」三行。讀舊紀錄時仍接受表格。已驗寫層級和指令，結果寫輸出或證據位置。
+【完成待收尾】或本回合寫出 .done 時查回執、未驗範圍、證據路徑與新鮮度，只有靜態驗證則提示。
+有對話紀錄時，唯讀回合與非完工狀態跳過。一般文字只沿用假綠燈與決策驗收提示。
+Stop 的 git、假綠燈與考卷檢查只查本對話在 cwd 內寫過的檔案；無對話紀錄只查明確回執。
+獨立 --check 沒有對話範圍，檢查指定工作樹。「只在這台」略過未推送檢查。
 
 模式（環境變數 OMNIKIT_DONE_CHECK，未設時讀 ~/.omnikit/kit.yaml 的 done_check，預設為 log）：
 - log（預設，12-11 結算前維持記錄模式）：只把命中寫進 ~/.omnikit/harness/tripwire-hits.jsonl（格式同 claim_check.py，多記 mode 與 event），
   不擋、不印任何東西。
-- block：有第 1 到 4 條、反假綠燈作弊（fake-green）或改程式卻無實跑證據（no-runtime-proof）的缺口就擋一次
-  （Claude Code／Codex 印 decision: block，Antigravity 印 decision: continue），只有第 5 條時印 systemMessage 提示。
+- block：有缺口就擋一次（Claude Code／Codex 印 decision: block，Antigravity 印 decision: continue）。
 - off（或 0、false、no）：整個關掉。tripwire 紀錄另外可用 OMNIKIT_TRIPWIRE_LOG=off 關掉（同 claim_check.py）。
 stop_hook_active（Antigravity 是 continuationActive）為真一定放行，擋一次就好，不會無限迴圈。
 任何錯誤都安靜結束（exit 0）；git 每個指令有逾時，逾時就跳過。檢查壞掉不能卡住對話。
 
 限制：回執內容仍是做事者填的，可以填假的。這道閘擋的是「完全沒附」與「機器查得到的不一致」，不是造假。
 Antigravity 的 Stop 輸入沒有最後一則回覆，從 transcriptPath 找最後一筆 MODEL 的 PLANNER_RESPONSE（照本機紀錄的格式，
-不是官方文件寫的契約，待驗證），也不偵測 .done。寫檔與 git commit 從 PLANNER_RESPONSE.tool_calls[] 讀（同樣照本機紀錄）。Codex 的 .done 偵測照 rollout 的 *call 項目找，未實測。
+不是官方文件寫的契約）。任意 shell 腳本改檔與同一檔案內的多人變動無法可靠歸屬。
 
 註冊：claude_allow.py 的 HOOKS（Stop、SubagentStop；薄 plugin 與 settings.json 備案都從這裡產生）、
 codex_hooks.py（Stop）、sync.py 的 Antigravity 薄 plugin（Stop）。
@@ -100,11 +84,8 @@ FAKE_GREEN_LINE_RE = re.compile(
 )
 CI_SWALLOW_LINE_RE = re.compile(r"(?:\|\|\s*true\b|^\s*continue-on-error\s*:\s*true\b)")
 TEST_FILE_NAME_RE = re.compile(r"(?:^test_|_test\.py$|\.(?:test|spec)\.[A-Za-z0-9]+$)", re.IGNORECASE)
-SHELL_WRITE_RE = re.compile(r"(?:>|>>|\b(?:tee|Set-Content|Out-File|Add-Content|New-Item)\b)", re.IGNORECASE)
-SHELL_NON_WRITE_FIRST_RE = re.compile(
-    r"^(?:git|ls|dir|cat|type|rm|del|head|tail|stat|wc|grep|rg|Get-ChildItem|Get-Content|Test-Path|Remove-Item|Get-Item)\b",
-    re.IGNORECASE,
-)
+SHELL_WRITE_RE = re.compile(r"(?:>|\b(?:touch|cp|mv|tee|Set-Content|Out-File|Add-Content|New-Item|Copy-Item|Move-Item)\b)", re.IGNORECASE)
+PATCH_PATH = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
 GIT_COMMIT_CMD_RE = re.compile(r"\bgit\b[^\n;&|]*\b(?:commit|merge|cherry-pick|am)\b")
 
 PATH_EXT = re.compile(r"\.[A-Za-z][A-Za-z0-9]{1,7}$")
@@ -122,12 +103,11 @@ AGY_WRITE_TOOLS = {"write_file": "Path", "edit_file": "Path", "write_to_file": "
                    "replace_file_content": "TargetFile", "multi_replace_file_content": "TargetFile"}
 AGY_SHELL_TOOLS = {"run_command"}
 
-RECEIPT_FORMAT = ("## 完工回執\n"
-                  "| 需求項 | 驗證層級 | 驗證指令或觀察 | 結果 | 證據位置 |\n"
-                  "|---|---|---|---|---|\n"
-                  "| （每項需求一列） | 靜態／單元／整合／實跑觀察 | 跑了什麼或看了什麼 | 實際結果 | 檔案路徑或第幾次工具呼叫 |\n"
-                  "沒驗的範圍：…（沒有就寫「無」）")
-STATIC_HINT = ("只有靜態檢查：完工回執每一列都是「靜態」層級（lint、typecheck 這類），"
+RECEIPT_FORMAT = ("- 已驗：<驗證層級與實際執行指令／觀察>\n"
+                  "- 結果：<關鍵實際輸出與通過數，可附證據路徑>\n"
+                  "- 未驗：<未驗範圍；沒有就寫「無」>")
+RECEIPT_LINE = re.compile(r"^\s*(?:[-*+]\s+)?(?:\*\*)?(已驗|結果|未驗)(?:\*\*)?\s*[:：]\s*(?:\*\*)?(.*)$")
+STATIC_HINT = ("只有靜態檢查（lint、typecheck 這類），"
                "標籤應降為【等你決定】，並在回覆寫明「只有靜態檢查」，或補上單元、整合或實跑觀察的驗證。")
 
 
@@ -225,8 +205,8 @@ def _cells(line: str) -> list:
     return cells
 
 
-TEMPLATE_ROW = _cells(RECEIPT_FORMAT.splitlines()[3])  # 範本的佔位列：原樣貼出來不算一列
-SCOPE_PLACEHOLDER = SCOPE.search(RECEIPT_FORMAT).group(1).strip()  # 「…（沒有就寫「無」）」不算有寫
+TEMPLATE_ROW = ["（每項需求一列）", "靜態／單元／整合／實跑觀察", "跑了什麼或看了什麼", "實際結果", "檔案路徑或第幾次工具呼叫"]
+SCOPE_PLACEHOLDER = "…（沒有就寫「無」）"
 
 
 def _scope_filled(value) -> bool:
@@ -264,11 +244,36 @@ def _is_separator(line: str) -> bool:
     return bool(cells) and all(re.fullmatch(r":?-{2,}:?", c) or not c for c in cells) and any(cells)
 
 
+def _compact_value(line: str, name: str) -> str | None:
+    match = RECEIPT_LINE.match(line)
+    if not match or match[1] != name:
+        return None
+    value = match[2].strip()
+    if not _scope_filled(value) or (value.startswith("<") and value.endswith(">")):
+        return ""
+    return value
+
+
+def _compact_receipt(lines: list[str]) -> Receipt | None:
+    """只取連續欄位。指令不是證據檔，未驗內容也不是已實跑的層級。"""
+    for i in range(len(lines) - 1):
+        level = _compact_value(lines[i], "已驗")
+        if level is None:
+            continue
+        output = _compact_value(lines[i + 1], "結果")
+        if output is None:
+            continue
+        scope = i + 2 < len(lines) and _compact_value(lines[i + 2], "未驗")
+        return Receipt([Row("已驗", level, output)] if level and output else [], bool(scope))
+    return None
+
+
 def parse_receipt(text: str) -> Receipt | None:
-    """找表頭含「層級」與「證據」的表格；沒有就回傳 None。
-    程式碼區塊裡的不算（貼出來的範本或例子不能自己通過），範本的佔位列也不算一列。"""
+    """先讀三行，再相容有分隔列的舊表格。程式碼區塊與範本都不能充當證據。"""
     text = strip_fences(text)
     lines = text.splitlines()
+    if receipt := _compact_receipt(lines):
+        return receipt
     rows, found = [], False
     i = 0
     while i < len(lines):
@@ -353,7 +358,7 @@ def companions(p: Path) -> list:
 
 def _git(cwd: str):
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0"}
-    extra_cfg = ["-c", "core.longpaths=true", "-c", "core.quotepath=false"]
+    extra_cfg = ["-c", "core.longpaths=true", "-c", "core.quotepath=false", "-c", "status.showUntrackedFiles=all"]
     if os.name == "nt" and "GIT_CONFIG_GLOBAL" not in env:
         home_s = env.get("HOME") or env.get("USERPROFILE") or ""
         if len(home_s) > 240:
@@ -392,6 +397,10 @@ def _porcelain_rel_paths(line: str) -> list[str]:
     return [body.strip('"').replace("\\", "/")] if body else []
 
 
+def _pathspec(files: set[str] | None) -> list[str]:
+    return ["--", *(":(literal)" + f for f in sorted(files))] if files else []
+
+
 def git_problems(
     cwd: str,
     message: str = "",
@@ -401,7 +410,7 @@ def git_problems(
     session_touched: set[str] | None = None,
     session_committed: bool = False,
 ) -> list:
-    if session_scoped and not session_touched and not session_committed:
+    if session_scoped and not session_touched:
         return []  # 唯讀／純討論對話未修改此 repo 任何檔案，不連坐別條對話的未提交變更（修誤擋根因 B）
     run = runner or _git(cwd)
     rc, out = run(["rev-parse", "--is-inside-work-tree"])
@@ -413,7 +422,7 @@ def git_problems(
     if session_scoped and session_touched is not None:
         changed = [
             line for line in raw_changed
-            if any(rp in session_touched or any(rp.startswith(t.rstrip("/") + "/") for t in session_touched) for rp in _porcelain_rel_paths(line))
+            if session_touched.intersection(_porcelain_rel_paths(line))
         ]
     else:
         changed = raw_changed
@@ -424,7 +433,8 @@ def git_problems(
         return problems
     if session_scoped and not session_committed:
         return problems
-    rc, out = run(["rev-list", "--count", "@{u}..HEAD"])
+    paths = _pathspec(session_touched) if session_scoped else []
+    rc, out = run(["rev-list", "--count", "@{u}..HEAD", *paths])
     if rc == 0:
         n = int(out.strip() or 0) if out.strip().isdigit() else 0
         if n:
@@ -433,6 +443,11 @@ def git_problems(
     rc, remotes = run(["remote"])
     if rc != 0 or not remotes.strip():
         return problems  # 沒有遠端：只查未提交
+    if paths:
+        rc, count = run(["rev-list", "--count", "HEAD", "--not", "--remotes", *paths])
+        if rc == 0 and count.strip().isdigit() and int(count):
+            problems.append(("git-unpushed", "本對話修改的檔案有尚未推送的 commit"))
+        return problems
     rc, _ = run(["rev-parse", "--verify", "-q", "HEAD"])
     if rc != 0:
         return problems
@@ -495,11 +510,12 @@ def fakegreen_problems(
     hints: list | None = None,
 ) -> list:
     """掃描工作區變更、本對話新提交與新建未追蹤測試檔是否偷加無條件假綠燈跳過標記（修根因 E 與 F）。"""
-    if only_files is not None and len(only_files) == 0 and not include_committed:
+    if only_files is not None and not only_files:
         return []
     run = runner or _git(cwd)
     exempt = {"engine/scripts/wiring_audit.py", "engine/scripts/done_check.py", "engine/scripts/cleanroom_e2e.py", "engine/scripts/harness_hooks.py"}
-    rc, out = run(["diff", "HEAD", "--unified=0"])
+    paths = _pathspec(only_files)
+    rc, out = run(["diff", "HEAD", "--unified=0", *paths])
     if rc == 0 and out.strip():
         hits = _scan_diff_for_fakegreen(out, exempt, only_files, hints)
         if hits:
@@ -507,14 +523,14 @@ def fakegreen_problems(
 
     if include_committed and session_start is not None:
         since_epoch = max(0, int(session_start) - 2)
-        rc_c, out_c = run(["log", f"--since=@{since_epoch}", "-p", "--unified=0"])
+        rc_c, out_c = run(["log", f"--since=@{since_epoch}", "-p", "--unified=0", *paths])
         if rc_c == 0 and out_c.strip():
-            hits_c = _scan_diff_for_fakegreen(out_c, exempt, only_files if only_files else None, hints)
+            hits_c = _scan_diff_for_fakegreen(out_c, exempt, only_files, hints)
             if hits_c:
                 return hits_c
 
     # 補掃新建尚未 git add 的 untracked 測試檔（堵住漏網）
-    rc_u, untracked_out = run(["ls-files", "--others", "--exclude-standard"])
+    rc_u, untracked_out = run(["ls-files", "--others", "--exclude-standard", *paths])
     if rc_u == 0 and untracked_out.strip():
         base = Path(cwd)
         for rel in untracked_out.splitlines():
@@ -550,8 +566,10 @@ class SessionScan:
     committed: bool = False  # 整個對話執行過 git commit 這類指令
     # 整個對話最後一次在 cwd 裡改檔（.md 這類文件以外，含測試檔與設定檔）的時間（epoch）；改法 4 拿它判 evidence-stale
     last_code_write: float | None = None
-    sees_writes: bool = False  # 這種對話紀錄看得到寫檔（Claude Code、Antigravity）；Codex 看不到，evidence-stale 退回對話開始時間
-    turn_started: float | None = None  # 這一回合（最後一則使用者訊息）的時間；改法 1.2 拿它判 .done 是不是這一回合寫的
+    sees_writes: bool = False
+    turn_started: float | None = None
+    turn_wrote: bool = False
+    done_paths: list[str] = field(default_factory=list)
 
 
 def session_edit_summary(path: str | None, cwd: str | None = None, subagent: bool = False) -> tuple[bool, bool, set[str], bool]:
@@ -563,9 +581,7 @@ def session_edit_summary(path: str | None, cwd: str | None = None, subagent: boo
 def session_scan(path: str | None, cwd: str | None = None, subagent: bool = False) -> SessionScan:
     """讀對話紀錄尾端，整理這段對話寫過哪些檔、有沒有 commit、最後一次改檔的時間。
     寫檔時間取發出工具呼叫那一筆的時間（Claude 的 timestamp），會比真正寫入早一點，判斷偏寬。
-    只看 Claude Code 的 Write／Edit 這類工具與 Antigravity 的 write_file 這類工具；用 shell 改檔（sed、腳本）看不到。
-    Antigravity 的工具呼叫放在 PLANNER_RESPONSE.tool_calls[]（2026-11-28 查本機紀錄，沒有頂層 TOOL_CALL），
-    參數值約一半是 JSON 字串（帶引號），用 _agy_arg 解開；回合從最後一則 USER_INPUT 算。Codex 的 rollout 看不到寫檔。"""
+    Claude／Antigravity 用寫檔工具欄位，Codex 用 apply_patch 標頭。一般 shell 腳本改檔看不到。"""
     if not path or not Path(path).is_file():
         return SessionScan()
     try:
@@ -587,72 +603,85 @@ def session_scan(path: str | None, cwd: str | None = None, subagent: bool = Fals
             continue
     turn_start = max((i + 1 for i, e in enumerate(entries) if _is_prompt(e, subagent)), default=0)
     base_res = Path(cwd).resolve() if cwd else None
-    turn_changed_app_code = False
-    session_touched: set[str] = set()
-    session_committed = False
-    last_code_write: float | None = None
+    scan = SessionScan(has_transcript=True)
+    if turn_start:
+        prompt = entries[turn_start - 1]
+        scan.turn_started = _epoch(prompt.get("timestamp") or prompt.get("created_at"))
 
-    def _record_fp(raw_fp: str, *, in_this_turn: bool, ts=None) -> None:
-        nonlocal turn_changed_app_code, last_code_write
-        if not raw_fp:
+    def record_file(raw: str) -> None:
+        if not raw:
             return
-        fp = Path(raw_fp)
-        name_low = fp.name.lower()
-        if in_this_turn and fp.suffix.lower() in CODE_EXTS and not TEST_FILE_NAME_RE.search(name_low):
-            turn_changed_app_code = True
-        if base_res is None:
-            return
-        try:
-            resolved = fp.resolve() if fp.is_absolute() else (base_res / fp).resolve()
-            rel = resolved.relative_to(base_res).as_posix()
-        except (OSError, ValueError):
-            return  # cwd 外的暫存腳本、摘要不算這段對話改了這個專案（PR #13 審查 P1-1）
-        session_touched.add(rel)
-        if fp.suffix.lower() not in DOC_EXTS and (t := _epoch(ts)) is not None and (
-                last_code_write is None or t > last_code_write):
-            last_code_write = t
+        if in_turn and raw.endswith(".done"):
+            scan.done_paths.append(raw)
+        fp = Path(raw)
+        if base_res is not None:
+            try:
+                rel = (base_res / fp).resolve().relative_to(base_res).as_posix()
+            except (OSError, ValueError):
+                return  # cwd 外的暫存腳本與報告不算專案改動
+            scan.touched.add(rel)
+        if in_turn:
+            scan.turn_wrote = True
+            if fp.suffix.lower() in CODE_EXTS and not TEST_FILE_NAME_RE.search(fp.name):
+                scan.changed_code = True
+        if fp.suffix.lower() not in DOC_EXTS and ts is not None:
+            scan.last_code_write = max(scan.last_code_write or ts, ts)
+
+    def record_command(command: str) -> None:
+        if in_turn and ".done" in command:
+            scan.done_paths.extend(done_in_cmd(command))
+        if GIT_COMMIT_CMD_RE.search(command):
+            scan.committed = True
+            if in_turn and scan.touched:
+                scan.turn_wrote = True
 
     for idx, e in enumerate(entries):
+        if e.get("isSidechain") and not subagent:
+            continue
         in_turn = idx >= turn_start
+        ts = _epoch(e.get("timestamp") or e.get("created_at"))
         if e.get("type") == "assistant":
+            scan.sees_writes = True
             for b in (e.get("message") or {}).get("content") or []:
                 if not isinstance(b, dict) or b.get("type") != "tool_use":
                     continue
                 inp = b.get("input") if isinstance(b.get("input"), dict) else {}
                 if b.get("name") in WRITE_TOOLS:
-                    _record_fp(str(inp.get("file_path") or inp.get("notebook_path") or ""), in_this_turn=in_turn,
-                               ts=e.get("timestamp"))
+                    record_file(str(inp.get("file_path") or inp.get("notebook_path") or ""))
                 elif b.get("name") in SHELL_TOOLS:
-                    cmd_s = str(inp.get("command") or "")
-                    if GIT_COMMIT_CMD_RE.search(cmd_s):
-                        session_committed = True
-        elif e.get("type") == "PLANNER_RESPONSE":
-            for tc in e.get("tool_calls") or []:
+                    record_command(str(inp.get("command") or ""))
+        elif e.get("type") == "PLANNER_RESPONSE" or (e.get("source") == "MODEL" and e.get("type") == "TOOL_CALL"):
+            scan.sees_writes = True
+            calls = [e] if e["type"] == "TOOL_CALL" else e.get("tool_calls") or []
+            for tc in calls:
                 if not isinstance(tc, dict):
                     continue
-                args_d = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
                 name = tc.get("name")
                 if name in AGY_WRITE_TOOLS:
-                    _record_fp(_agy_arg(args_d.get(AGY_WRITE_TOOLS[name])), in_this_turn=in_turn, ts=e.get("created_at"))
-                elif name in AGY_SHELL_TOOLS and GIT_COMMIT_CMD_RE.search(_agy_arg(args_d.get("CommandLine"))):
-                    session_committed = True
-        elif e.get("source") == "MODEL" and e.get("type") == "TOOL_CALL":  # 舊格式（本機紀錄沒看過，留著相容）
-            args_d = e.get("args") if isinstance(e.get("args"), dict) else {}
-            if args_d.get("Path"):
-                _record_fp(_agy_arg(args_d.get("Path")), in_this_turn=in_turn, ts=e.get("created_at"))
-            if GIT_COMMIT_CMD_RE.search(_agy_arg(args_d.get("CommandLine"))):
-                session_committed = True
+                    record_file(_agy_arg(args.get(AGY_WRITE_TOOLS[name])))
+                elif name in AGY_SHELL_TOOLS:
+                    record_command(_agy_arg(args.get("CommandLine")))
         elif e.get("type") == "response_item":
-            p = e.get("payload") if isinstance(e.get("payload"), dict) else {}
-            raw_c = str(p.get("arguments") or p.get("input") or "")
-            if GIT_COMMIT_CMD_RE.search(raw_c):
-                session_committed = True
-    sees_writes = any((e.get("type") in ("assistant", "user") and isinstance(e.get("message"), dict))
-                      or e.get("type") == "PLANNER_RESPONSE" for e in entries)
-    turn_entry = entries[turn_start - 1] if turn_start > 0 else {}
-    turn_started = _epoch(turn_entry.get("timestamp") or turn_entry.get("created_at")) if turn_start > 0 else None
-    return SessionScan(True, turn_changed_app_code, session_touched, session_committed,
-                       last_code_write if sees_writes else None, sees_writes, turn_started)
+            payload = e.get("payload") or {}
+            if payload.get("type") not in ("custom_tool_call", "function_call"):
+                continue
+            name = payload.get("name")
+            raw = payload.get("input") or payload.get("arguments") or ""
+            if isinstance(raw, str) and raw.startswith("{"):
+                try:
+                    raw = json.loads(raw)
+                except ValueError:
+                    continue
+            if name == "apply_patch":
+                scan.sees_writes = True
+                patch = raw.get("patch", raw.get("input", "")) if isinstance(raw, dict) else raw
+                for target in PATCH_PATH.findall(str(patch)):
+                    record_file(target.strip())
+            elif name in ("exec_command", "shell", "shell_command") and isinstance(raw, dict):
+                record_command(str(raw.get("cmd") or raw.get("command") or ""))
+    scan.done_paths = list(dict.fromkeys(scan.done_paths))
+    return scan
 
 
 def turn_edit_summary(path: str | None, cwd: str | None = None, subagent: bool = False) -> tuple[bool, set[str]]:
@@ -754,35 +783,23 @@ def check(
     env=None,
 ) -> Result:
     stripped_msg = strip_fences(message or "")
-    has_non_done_status = bool(NON_DONE_LABEL_LINE.search(stripped_msg)) and not bool(LABEL_LINE.search(stripped_msg))
-    effective_done_paths = [] if has_non_done_status else list(done_paths)
-    r = Result(label=has_label(message), done_paths=effective_done_paths)
-    claims_done_plain = (not has_non_done_status) and bool(DONE_CLAIM_TEXT.search(stripped_msg))
-    fg_hits = []
-    if cwd and (r.label or r.done_paths or claims_done_plain or touched_files):
-        if session_scoped:
-            scope_files = touched_files if touched_files is not None else set()
-        else:
-            scope_files = None if (r.label or r.done_paths or claims_done_plain) else touched_files
-        fg_hits = fakegreen_problems(
-            str(Path(cwd)),
-            runner,
-            only_files=scope_files,
-            session_start=session_start,
-            include_committed=session_committed,
-            hints=r.hints,
-        )
-    r.triggered = r.label or bool(r.done_paths) or (bool(fg_hits) and bool((message or "").strip()))
-    if cwd and (r.triggered or claims_done_plain or (
-        not has_non_done_status and re.search(r"全部.{0,20}(?:接通|接上|實作)|已(?:正式)?(?:上線|部署|接通)|可以開始使用", stripped_msg)
-    )) and has_acceptance(cwd, os.environ if env is None else env):
+    if NON_DONE_LABEL_LINE.search(stripped_msg) or (session_scoped and touched_files == set() and not done_paths):
+        return Result()
+    r = Result(label=bool(LABEL_LINE.search(stripped_msg)), done_paths=list(done_paths))
+    r.triggered = r.label or bool(r.done_paths)
+    claims_done_plain = bool(DONE_CLAIM_TEXT.search(stripped_msg))
+    scope_files = (touched_files or set()) if session_scoped else touched_files
+    if cwd and (r.triggered or claims_done_plain):
+        r.problems.extend(fakegreen_problems(
+            str(Path(cwd)), runner, only_files=scope_files, session_start=session_start,
+            include_committed=session_committed, hints=r.hints,
+        ))
+    if cwd and (r.triggered or claims_done_plain or re.search(
+            r"全部.{0,20}(?:接通|接上|實作)|已(?:正式)?(?:上線|部署|接通)|可以開始使用", stripped_msg)) and has_acceptance(cwd, os.environ if env is None else env):
         r.hints.append(("decision-evidence", "acceptance.py verify 只核對所列案例。正式可用須另跑 release，列出未驗項"))
     if not r.triggered:
+        r.triggered = bool(r.problems)
         return r
-    if fg_hits:
-        r.problems.extend(fg_hits)
-        if not (r.label or r.done_paths):
-            return r
     base = Path(cwd) if cwd else Path.cwd()
     text, where = message or "", "這則回覆"
     rc = parse_receipt(text)
@@ -799,13 +816,13 @@ def check(
             if rc is not None:
                 break
     if rc is None:
-        r.problems.append(("no-receipt", "沒有完工回執（找不到表頭含「驗證層級」與「證據位置」的表格）"))
+        r.problems.append(("no-receipt", "缺少完工回執，請連續寫已驗、結果、未驗三行"))
     else:
         r.receipt_from = where
         if not rc.rows:
-            r.problems.append(("receipt-empty", "完工回執的表格沒有任何一列"))
+            r.problems.append(("receipt-empty", "完工回執要填寫實際驗證與結果"))
         if not rc.has_scope:
-            r.problems.append(("no-scope", "完工回執沒有「沒驗的範圍：」這一行（沒有也要寫「無」）"))
+            r.problems.append(("no-scope", "完工回執缺少未驗範圍（沒有也要寫「無」）"))
         # 證據路徑先照回執所在交付檔的資料夾解析，再照 cwd；交付檔在 cwd 外（別的 repo）解不到的相對路徑降成提示（改法 4.2）
         in_file = where != "這則回覆"
         bases = [Path(where).parent, base] if in_file else [base]
@@ -813,7 +830,7 @@ def check(
         # 新鮮度（改法 4）：看得到寫檔（Claude Code、Antigravity）時，跟這段對話最後一次在 cwd 改檔的時間比，沒改過就不判；
         # 只看實跑觀察、截圖這類層級的列，裡面量得到時間的證據檔至少一項不早於它就過。
         # 量不到時間的（第幾次工具呼叫、程式碼行號、git 追蹤的檔）算中性，不掩護舊截圖（PR #13 審查 P1-2）。
-        # 看不到寫檔（Codex）或沒有對話紀錄（--check、直接呼叫）時，沿用對話開始時間逐項比（審查 P0-1）。
+        # 沒有寫檔時間來源時，沿用對話開始時間逐項比。
         judge_ts = last_code_write if track_writes else session_start
         missing, unverifiable, stale, old = [], [], [], []
         fresh = False
@@ -852,7 +869,7 @@ def check(
                 "no-runtime-proof",
                 "這一回合修改了程式、前端或腳本，但完工回執只有靜態或離線單元測試，缺少「實跑觀察／整合／端到端／瀏覽器」驗證證據（防假完工閘門）",
             ))
-    if r.triggered and cwd:
+    if cwd:
         r.hints += _test_tamper_hints(str(base), scope_files)
     if r.label and cwd:
         r.problems += git_problems(
@@ -868,6 +885,8 @@ def check(
 
 def reason_for(r: Result) -> str:
     why = []
+    if not r.label and not r.done_paths:
+        why.append("這則回覆宣稱完工")
     if r.label:
         why.append(f"這則回覆標了{LABEL}")
     if r.done_paths:
@@ -875,7 +894,7 @@ def reason_for(r: Result) -> str:
     lines = [f"OmniKit 完工檢查：{'，'.join(why)}，但有機器查得到的缺口（只擋這一次）："]
     lines += [f"- {text}" for _, text in r.problems]
     lines += [f"- {text}" for _, text in r.hints]
-    lines.append("照完工回執格式補齊後重新收尾；回執裡每一項都要照實寫，這道閘只檢查機器查得到的部分：")
+    lines.append("請照實補齊三行完工回執，或改標【進行中】")
     lines.append(RECEIPT_FORMAT)
     if any(rule.startswith("git-") for rule, _ in r.problems):
         lines.append(f"git 有未提交或未 push：commit 並 push 後再標{LABEL}；真的不能 push，寫明「只在這台」，"
@@ -955,7 +974,7 @@ def done_in_cmd(cmd: str) -> list:
         stripped = clause.strip()
         if not stripped or ".done" not in stripped:
             continue
-        if SHELL_NON_WRITE_FIRST_RE.match(stripped) and not SHELL_WRITE_RE.search(stripped):
+        if not SHELL_WRITE_RE.search(stripped):
             continue
         found, masked, pos = [], [], 0
         for m in DONE_QUOTED.finditer(clause):
@@ -971,28 +990,9 @@ def done_in_cmd(cmd: str) -> list:
     return list(dict.fromkeys(results))
 
 
-def _tail_entries(path: str) -> list:
-    with open(path, "rb") as f:
-        f.seek(0, 2)
-        size = f.tell()
-        f.seek(max(0, size - TAIL))
-        raw = f.read()
-    if size > TAIL:
-        raw = raw.split(b"\n", 1)[-1]  # 第一行可能只讀到一半
-    if b".done" not in raw:
-        return []
-    out = []
-    for line in raw.decode("utf-8", errors="replace").splitlines():
-        try:
-            e = json.loads(line)
-        except ValueError:
-            continue
-        if isinstance(e, dict):
-            out.append(e)
-    return out
-
-
 def _is_prompt(e: dict, subagent: bool) -> bool:
+    if e.get("type") == "event_msg":
+        return (e.get("payload") or {}).get("type") in ("task_started", "user_message")
     if e.get("type") == "USER_INPUT":
         return True  # Antigravity 的使用者訊息（source USER_EXPLICIT）
     if e.get("type") != "user" or e.get("isMeta") or (e.get("isSidechain") and not subagent):
@@ -1002,39 +1002,7 @@ def _is_prompt(e: dict, subagent: bool) -> bool:
 
 
 def done_paths_this_turn(path: str | None, subagent: bool = False) -> list:
-    """這一回合（最後一則使用者訊息之後）寫的 .done 檔。子代理的對話紀錄每一筆都是 isSidechain，要一起看。"""
-    if not path or not Path(path).is_file():
-        return []
-    entries = _tail_entries(path)
-    if not entries:
-        return []
-    paths = []
-    if any(e.get("type") in ("session_meta", "response_item") for e in entries[:5]):
-        # Codex 的 rollout：最後一個 task_started 或 user_message 之後的 *call 項目（未實測）
-        start = max((i + 1 for i, e in enumerate(entries) if e.get("type") == "event_msg"
-                     and (e.get("payload") or {}).get("type") in ("task_started", "user_message")), default=0)
-        for e in entries[start:]:
-            p = e.get("payload") if isinstance(e.get("payload"), dict) else {}
-            if e.get("type") == "response_item" and "call" in str(p.get("type") or "") and not str(p.get("type")).endswith("output"):
-                for v in (p.get("arguments"), p.get("input"), p.get("action")):
-                    if v:
-                        paths += done_in_cmd(v if isinstance(v, str) else json.dumps(v, ensure_ascii=False))
-        return list(dict.fromkeys(paths))
-    start = max((i + 1 for i, e in enumerate(entries) if _is_prompt(e, subagent)), default=0)
-    for e in entries[start:]:
-        if e.get("type") != "assistant" or (e.get("isSidechain") and not subagent):
-            continue
-        for b in (e.get("message") or {}).get("content") or []:
-            if not isinstance(b, dict) or b.get("type") != "tool_use":
-                continue
-            inp = b.get("input") if isinstance(b.get("input"), dict) else {}
-            if b.get("name") in WRITE_TOOLS:
-                fp = str(inp.get("file_path") or inp.get("notebook_path") or "")
-                if fp.endswith(".done"):
-                    paths.append(fp)
-            elif b.get("name") in SHELL_TOOLS:
-                paths += done_in_cmd(str(inp.get("command") or ""))
-    return list(dict.fromkeys(paths))
+    return session_scan(path, subagent=subagent).done_paths
 
 
 def agy_last_message(path: str | None) -> str:
@@ -1192,15 +1160,17 @@ def evaluate(data: dict, env=None, runner=None) -> Evaluation:
     cwd = data.get("cwd") or os.getcwd()
     if agy:
         transcript = data.get("agy_transcript")
-        message, done = agy_last_message(transcript), []
-        scan = session_scan(transcript, cwd, False)
+        message = agy_last_message(transcript)
     else:
         subagent = event == "SubagentStop"
-        transcript = (data.get("agent_transcript_path") if subagent else None) or data.get("transcript_path")
+        transcript = data.get("agent_transcript_path") if subagent else data.get("transcript_path")
         msg = data.get("last_assistant_message")
         message = msg if isinstance(msg, str) else ("" if subagent else last_message(data))
-        scan = session_scan(transcript, cwd, subagent)
-        done = [d for d in done_paths_this_turn(transcript, subagent) if _done_written(d, cwd, scan.turn_started)]
+    scan = session_scan(transcript, cwd, event == "SubagentStop")
+    done = [d for d in scan.done_paths if _done_written(d, cwd, scan.turn_started)]
+    if scan.has_transcript and not scan.turn_wrote and not done:
+        ev.result = Result()
+        return ev
     ev.result = check(
         message,
         cwd=cwd,
@@ -1209,7 +1179,7 @@ def evaluate(data: dict, env=None, runner=None) -> Evaluation:
         runner=runner,
         changed_code=scan.changed_code,
         touched_files=scan.touched if scan.has_transcript else None,
-        session_scoped=scan.has_transcript,
+        session_scoped=True,
         session_committed=scan.committed,
         last_code_write=scan.last_code_write,
         track_writes=scan.sees_writes,
@@ -1301,6 +1271,9 @@ def selftest() -> int:
         env_block = {"OMNIKIT_DONE_CHECK": "block", "OMNIKIT_STATE_DIR": str(base / "st")}
         ok("沒附回執：判定 no-receipt", "no-receipt" in rules(check("【完成待收尾】已驗證桌機與手機，errors=0", cwd=tmp)))
         ok("句中提到標籤不算完工宣稱", not check("收尾時要用【完成待收尾】這類標籤。", cwd=tmp).triggered)
+        compact = f"{LABEL}\n- 已驗：實跑 CLI\n- 結果：exit 0\n- 未驗：無"
+        ok("三行回執通過", check(compact, cwd=tmp, changed_code=True).receipt_from == "這則回覆"
+           and not rules(check(compact, cwd=tmp, changed_code=True)))
         ok("回執齊全、不在 git repo：通過", not check(RECEIPT_OK, cwd=tmp).problems)
         ok("沒有「沒驗的範圍」：判定 no-scope", "no-scope" in rules(check(RECEIPT_OK.replace("沒驗的範圍：無\n", ""), cwd=tmp)))
         static = RECEIPT_OK.replace("| 實跑觀察 |", "| 靜態 |")
@@ -1392,6 +1365,7 @@ def selftest() -> int:
                    "transcript_path": str(tr)}, env=env_block) is None)
         agy = base / "a.jsonl"
         agy.write_text(json.dumps({"type": "PLANNER_RESPONSE", "source": "MODEL", "content": bad["last_assistant_message"],
+                                   "tool_calls": [{"name": "write_file", "args": {"Path": "report.md"}}],
                                    "created_at": "2026-01-01T00:00:00Z"}, ensure_ascii=False) + "\n", encoding="utf-8")
         a = {"hookEventName": "Stop", "conversationId": "c", "transcriptPath": str(agy), "cwd": tmp,
              "terminationReason": "NO_TOOL_CALL"}

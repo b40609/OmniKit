@@ -9,8 +9,7 @@
 1. 扣除 fenced code block（CommonMark ``` / ~~~）與 OmniKit sentinel 區塊後，
    量測純散文非空行數（prose_lines）與字數（prose_chars）。
 2. 偵測結構雜訊：
-   - 5 欄以上 Markdown 表格（wide-table；若啟用 OMNIKIT_DONE_CHECK=block 且該表
-     為標準完工回執表，則免判以免與 done_check 互打）。
+   - 5 欄以上 Markdown 表格（wide-table）。
    - 純散文中以行內反引號包住的 URL 或 Markdown 連結（backticked-link）。
 3. 豁免條件：
    - 使用者本輪明確要求展開／詳細／逐條／教學／寫報告（user-requested-detail），
@@ -1174,16 +1173,6 @@ def _detect_provider(raw_data: dict[str, Any], is_agy: bool, entries: list[dict[
     return "unknown"
 
 
-def _done_check_is_block(env: dict[str, str] | os._Environ[str] | None, *, kit_done_check: str = "") -> bool:
-    e = os.environ if env is None else env
-    v = str(e.get("OMNIKIT_DONE_CHECK", "") or "").strip().lower()
-    if v == "block":
-        return True
-    if v in OFF_TOKENS or v == "log":
-        return False
-    return kit_done_check.strip().lower() == "block"
-
-
 def analyze_reply(
     reply_text: str,
     *,
@@ -1204,6 +1193,7 @@ def analyze_reply(
     prose_lines = sum(1 for ln in prose_lines_all if ln.strip())
     prose_chars = sum(len(ln.strip()) for ln in prose_lines_all)
 
+    # done_check_block 只供顯式回放舊版輸出預算，線上收尾一律用三行。
     has_done_path = bool(re.search(r"\.done(?:\b|[\s`'\"）)）])", raw))
     ignore_done_receipt = done_check_block and not has_done_path
     max_cols_found, wide_table = _detect_wide_tables(
@@ -1395,7 +1385,6 @@ def evaluate_stop(
         user_text=user_text,
         max_lines=cfg["max_lines"],
         max_chars=cfg["max_chars"],
-        done_check_block=_done_check_is_block(env, kit_done_check=str(cfg.get("kit_done_check") or "")),
     )
 
     e = os.environ if env is None else env
