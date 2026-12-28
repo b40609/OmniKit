@@ -63,6 +63,7 @@ import hook_python
 import omnikit_version
 import profiles
 import statedir
+from file_lock import atomic_write_bytes
 from fsretry import retry
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -322,9 +323,10 @@ def real_env() -> Env:
 
 def detect_agents(env: Env) -> list[str]:
     found = []
-    if (env.home / ".claude").is_dir() or env.which("claude"):
+    configured = {f.agent for f in homes.discover(env.home, env.environ) if f.writable and f.path.is_dir()}
+    if (env.home / ".claude").is_dir() or env.which("claude") or "claude-code" in configured:
         found.append("claude-code")
-    if (env.home / ".codex").is_dir() or env.which("codex"):
+    if (env.home / ".codex").is_dir() or env.which("codex") or "codex" in configured:
         found.append("codex")
     has_t3_agy = any(isinstance(i, dict) and i.get("driver") == "antigravity" for i in homes.t3_instances(env.home).values())
     if (env.home / ".gemini" / "config").is_dir() or (env.home / ".gemini" / "antigravity").is_dir() or env.which("agy") or has_t3_agy:
@@ -434,10 +436,18 @@ def sync_dir_junctions(
     check_only: bool = False,
     *,
     managed_roots: tuple[Path, ...] = (),
+    notes: list[str] | None = None,
 ) -> list[str]:
     """在 Claude 或 Codex 的 skills 目錄對帳 omnikit-*、ok、omnikit、ambitious 與已退役 ok-* 別名的 Directory Junctions。"""
     diffs = []
     wanted_set = set(wanted)
+
+    def _record_skip(msg: str) -> None:
+        if notes is not None:
+            notes.append(msg)
+        elif not check_only:
+            diffs.append(msg)
+
     if skills_dir.is_dir():
         for item in sorted(skills_dir.iterdir()):
             nm = item.name
@@ -453,21 +463,24 @@ def sync_dir_junctions(
                 else:
                     diffs.append(f"移除多餘 skill：{item}")
                     if not check_only and not remove_legacy_skill_copy(item, src_root / nm):
-                        diffs.append(f"保留含手改內容的舊複製品：{item}")
+                        _record_skip(f"保留含手改內容的舊複製品：{item}")
     for nm in wanted:
         src = src_root / nm
         dest = skills_dir / nm
         if is_link(dest) and same_path(link_target(dest), src):
             continue
         if is_link(dest) and not _is_managed_skill_link(dest, src_root, managed_roots):
-            diffs.append(f"略過非 OmniKit 的同名連結：{dest}")
+            _record_skip(f"略過非 OmniKit 的同名連結：{dest}")
+            continue
+        if not is_link(dest) and dest.exists() and not _can_remove_legacy_skill_copy(dest, src)[0]:
+            _record_skip(f"略過非 OmniKit 或已手改的實體目錄：{dest}")
             continue
         diffs.append(f"連結 skill：{dest} -> {src}")
         if not check_only:
             if is_link(dest):
                 remove_dir_link(dest)
             elif dest.exists() and not remove_legacy_skill_copy(dest, src):
-                diffs.append(f"略過非 OmniKit 或已手改的實體目錄：{dest}")
+                _record_skip(f"略過非 OmniKit 或已手改的實體目錄：{dest}")
                 continue
             make_dir_link(src, dest)
     return diffs
@@ -1058,6 +1071,12 @@ def sync_user_claude_plugins(env: Env, claude_dirs: list[Path], check_only: bool
     return diffs
 
 
+def _same_mcp_command(entry, spec):
+    """同名不代表同一個 MCP，保留使用者自訂的啟動方式。"""
+    return (isinstance(entry, dict) and entry.get("command") == spec.get("command")
+            and entry.get("args", []) == spec.get("args", []))
+
+
 def sync_claude_plugin_and_settings(env: Env, claude_dirs: list[Path], target_root: Path,
                                     servers: dict[str, dict], check_only: bool = False) -> list[str]:
     diffs = []
@@ -1122,7 +1141,7 @@ def sync_claude_plugin_and_settings(env: Env, claude_dirs: list[Path], target_ro
                 cdoc = read_json_nobom(cjson)
                 mservers = cdoc.get("mcpServers")
                 managed_names = {n for n, s in servers.items() if "claude" in (s.get("targets") or [])}
-                if isinstance(mservers, dict) and (hit := managed_names & set(mservers)):
+                if isinstance(mservers, dict) and (hit := {n for n in managed_names if _same_mcp_command(mservers.get(n), servers[n])}):
                     diffs.append(f"清理 {cjson} 舊版頂層重複 MCP：{', '.join(sorted(hit))}")
                     if not check_only:
                         for n in hit:
@@ -1228,6 +1247,7 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
     replaced = False
     inserted = False
     skipping_val = False
+    collapse_blank = False
     ml_delim: str | None = None
 
     for line in lines:
@@ -1236,6 +1256,10 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
             if ml_delim is None:
                 skipping_val = False
             continue
+        if collapse_blank:
+            collapse_blank = False
+            if not line.strip() and out and not out[-1].strip():
+                continue
         if in_top and ml_delim is None:
             tpath = _parse_toml_table_path(line)
             if tpath is not None:
@@ -1244,8 +1268,13 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
                     at = len(out)
                     while at and not out[at - 1].strip():
                         at -= 1
-                    at = at - 1 if at and out[at - 1].strip() == CODEX_MCP_BEGIN else len(out)
-                    out[at:at] = [f"{key} = {json.dumps(value)}", ""]
+                    if at and out[at - 1].strip() == CODEX_MCP_BEGIN:
+                        out[at - 1:at - 1] = [f"{key} = {json.dumps(value)}", ""]
+                    elif at < len(out):
+                        # 頂層與第一個 [table] 之間已有空行：緊接在既有頂層鍵之後插入，複用原本的空行分隔
+                        out[at:at] = [f"{key} = {json.dumps(value)}"]
+                    else:
+                        out[at:at] = [f"{key} = {json.dumps(value)}", ""]
                     inserted = True
                 in_top = False
                 out.append(line)
@@ -1258,6 +1287,8 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
                 if value is not None and not replaced:
                     out.append(f"{key} = {json.dumps(value)}")
                     replaced = True
+                elif value is None:
+                    collapse_blank = True
                 continue
         out.append(line)
         ml_delim = _advance_toml_multiline_state(line, ml_delim)
@@ -1403,7 +1434,7 @@ def sync_codex_model_verbosity(
             else:
                 record.pop("codex_model_verbosity", None)
             if record_path and json.dumps(record, sort_keys=True) != before:
-                claude_allow.save(record_path, record)
+                claude_allow.save(record_path, record, backup=False)
     return diffs
 
 
@@ -1633,6 +1664,18 @@ def _codex_hook_target(env: Env, fallback_root: Path, scripts: tuple[str, ...], 
     return fallback_scripts, None, None, []
 
 
+def _custom_codex_mcp(path: Path, servers: dict) -> set[str]:
+    """排除受管區塊外同名但指令不同的使用者設定。讀不到時也不要叫 CLI 覆寫。"""
+    try:
+        outside = CODEX_MCP_BLOCK.sub("", codex_hooks.read(path)[0])
+        tables = tomllib.loads(outside).get("mcp_servers", {})
+    except (ValueError, OSError):
+        return set(servers)
+    if not isinstance(tables, dict):
+        return set(servers)
+    return {name for name in servers.keys() & tables.keys() if not _same_mcp_command(tables[name], servers[name])}
+
+
 def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str, dict],
                              retired_mcp: set[str] = frozenset(), check_only: bool = False,
                              target_root: Path | None = None, *,
@@ -1666,12 +1709,16 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
         cenv = {"CODEX_HOME": str(cdir)}
         cfg_path = cdir / "config.toml"
         is_shadow_shared = os.path.normcase(str(homes.canonical(cdir))) in shadow_shared
+        # T3 shadow 的共用設定有獨立的舊版遷移流程。
+        custom = set() if is_shadow_shared else _custom_codex_mcp(cfg_path, servers)
         if codex_cmd:
             before_top = homes.t3_codex_top_entries(cdir) if is_shadow_shared else set()
             rc_l, out_l, _ = _run_cli(env, [*codex_cmd, "mcp", "list", "--json"], cenv)
             parsed_l = parse_json_output(out_l) if rc_l == 0 else None
             cur = {item["name"]: item for item in parsed_l if isinstance(item, dict) and "name" in item} if isinstance(parsed_l, list) else {}
             for name, spec in wanted.items():
+                if name in custom:
+                    continue
                 tr = (cur.get(name) or {}).get("transport") or {}
                 if tr.get("command") == spec["command"] and list(tr.get("args") or []) == spec["args"]:
                     continue
@@ -1700,7 +1747,7 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                     diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 Codex MCP／hook")
                     continue
                 pending_approval_diffs = []
-                for name in managed_approval_servers:
+                for name in managed_approval_servers - custom:
                     want_mode = wanted[name].get("default_tools_approval_mode")
                     cur_tbl = (doc.get("mcp_servers") or {}).get(name)
                     if not isinstance(cur_tbl, dict):
@@ -1742,7 +1789,7 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
             block = "\n".join(lines_b) + "\n"
             new_txt = CODEX_MCP_BLOCK.sub(lambda _, b=block: b, txt, count=1) if CODEX_MCP_BLOCK.search(txt) else (txt.rstrip("\n") + "\n\n" if txt.strip() else "") + block
             # 若區塊外已有受管 server，也同步其 default_tools_approval_mode
-            for name in managed_approval_servers & existing_outside:
+            for name in (managed_approval_servers & existing_outside) - custom:
                 new_txt = set_codex_approval_mode_toml(new_txt, name, wanted[name].get("default_tools_approval_mode"))
             if new_txt != txt:
                 mcp_diff = f"更新 Codex config.toml MCP 設定：{cfg_path}"
@@ -1994,7 +2041,7 @@ def sync_antigravity_plugins(env: Env, target_root: Path, servers: dict[str, dic
             mdoc = read_json_nobom(old_mcp)
             ms = mdoc.get("mcpServers")
             managed = {n for n, s in servers.items() if "antigravity" in (s.get("targets") or [])}
-            if isinstance(ms, dict) and (hit := managed & set(ms)):
+            if isinstance(ms, dict) and (hit := {n for n in managed if _same_mcp_command(ms.get(n), servers[n])}):
                 diffs.append(f"清理 {old_mcp} 舊版頂層重複 MCP：{', '.join(sorted(hit))}")
                 if not check_only:
                     for n in hit:
@@ -2280,6 +2327,76 @@ def refresh_t3_rule_copies(home: Path, check_only: bool = False, environ=None) -
     return out
 
 
+def _remember_format(cfg: dict, path: Path) -> None:
+    """只記空白、非空白段長度及原檔指紋，不另存設定值。重跑不可把安裝後格式當成原檔。"""
+    key = os.path.normcase(str(path))
+    formats = cfg.setdefault("original_formats", {})
+    if not isinstance(formats, dict) or key in formats or is_link(path):
+        return
+    if not path.is_file():
+        formats[key] = None
+        return
+    try:
+        raw = path.read_bytes()
+        text = raw.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return
+    # TOML 只需記住空行與換行，JSON 另有縮排及冒號、逗號前後的空白。
+    pattern = r"[^\r\n]+" if path.suffix == ".toml" else r"[^ \t\r\n]+"
+    layout = re.sub(pattern, lambda m: str(len(m[0])), text)
+    info = {"layout": layout, "bom": raw.startswith(b"\xef\xbb\xbf"), "sha256": hashlib.sha256(raw).hexdigest()}
+    if path.suffix == ".json":
+        try:
+            info["entries"] = bool(text.strip()) and "entries" in json.loads(text)
+            info["ascii"] = text.isascii()
+        except (ValueError, TypeError):
+            return
+    formats[key] = info
+
+
+def _original_format(cfg: dict, path: Path) -> dict | None:
+    formats = cfg.get("original_formats")
+    info = formats.get(os.path.normcase(str(path))) if isinstance(formats, dict) else None
+    return info if isinstance(info, dict) and isinstance(info.get("layout"), str) else None
+
+
+def _restore_format(cfg: dict, path: Path) -> None:
+    """只有能逐位元組重建原檔且解析後內容不變時才還原，尤其不能改掉字串值中的空白。"""
+    info = _original_format(cfg, path)
+    if not info or is_link(path) or not path.is_file():
+        return
+    try:
+        current = path.read_bytes()
+        text = current.decode("utf-8-sig")
+        if path.suffix == ".toml":
+            compact = re.sub(r"[\r\n]+", "", text)
+            parsed = tomllib.loads(text)
+        else:
+            parsed = json.loads(text)
+            # 原檔可能把中文寫成 Unicode 跳脫序列。同步器把純空白檔視同空物件。
+            rendered = json.dumps(parsed, ensure_ascii=info.get("ascii", False))
+            compact = re.sub(r"[ \t\r\n]+", "", rendered) if parsed or info["layout"].strip() else ""
+        pos = 0
+
+        def fill(match):
+            nonlocal pos
+            start = pos
+            pos += int(match[0])
+            return compact[start:pos]
+
+        original = re.sub(r"[0-9]+", fill, info["layout"])
+        raw = original.encode("utf-8-sig" if info.get("bom") else "utf-8")
+        if pos != len(compact) or raw == current or hashlib.sha256(raw).hexdigest() != info.get("sha256"):
+            return
+        restored = tomllib.loads(original) if path.suffix == ".toml" else json.loads(original.strip() or "{}")
+        if restored != parsed:
+            return
+    except (ValueError, OSError):
+        return
+    if path.read_bytes() == current:
+        atomic_write_bytes(path, raw)
+
+
 def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str] | None = None,
              take_over: bool = False, do_rules: bool = True, do_skills: bool = True,
              do_mcp: bool = True, do_user_plugins: bool = True, do_projects: bool = False,
@@ -2297,17 +2414,27 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     cfg["agents"] = agents
     if not is_inside_dir(real_repo, env.state / "current"):
         cfg["repo"] = str(real_repo.resolve())
+    found = homes.discover(env.home, env.environ)
+    claude_dirs = [env.home / ".claude", *[f.path for f in found if f.agent == "claude-code" and f.writable]]
+    codex_dirs = [env.home / ".codex", *[f.path for f in found if f.agent == "codex" and f.writable]]
     if not check_only:
+        # 移除可能在另一個 shell，當時的環境變數已經不存在。只供移除使用。
+        for agent, dirs in (("claude-code", claude_dirs), ("codex", codex_dirs)):
+            if agent in agents and dirs[1:]:
+                previous = cfg.setdefault("connected_homes", {}).get(agent, [])
+                cfg["connected_homes"][agent] = list(dict.fromkeys([*previous, *map(str, dirs[1:])]))
+        if "codex" in agents and (do_mcp or do_rules):
+            for d in codex_dirs:
+                _remember_format(cfg, d / "config.toml")
+        if "antigravity" in agents and do_skills:
+            _remember_format(cfg, env.home / ".gemini/config/skills.json")
         save_config(env.state, cfg)
 
     use_dev = bool(cfg.get("dev_link")) if dev is None else bool(dev)
     target_root, clone_notes = ensure_current_clone(real_repo, env.state, dev=use_dev, check_only=check_only)
     lines = list(clone_notes)
     diffs = []
-
-    found = homes.discover(env.home, env.environ)
-    claude_dirs = [env.home / ".claude", *[f.path for f in found if f.agent == "claude-code" and f.writable]]
-    codex_dirs = [env.home / ".codex", *[f.path for f in found if f.agent == "codex" and f.writable]]
+    notes: list[str] = []
 
     if do_rules and not check_only:
         import kit as kit_mod
@@ -2377,15 +2504,15 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
         managed_skill_roots = tuple(managed_roots_list)
         if "claude-code" in agents:
             for d in claude_dirs:
-                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
+                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots, notes=notes))
             diffs.extend(sync_user_claude_skills(env.home, claude_dirs, real_repo, env.state, check_only=check_only))
         if "codex" in agents:
             for d in codex_dirs:
-                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
+                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots, notes=notes))
             # 清理舊版留在 ~/.agents/skills 的 OmniKit 複製品或連結
             old_agents_skills = env.home / ".agents" / "skills"
             if old_agents_skills.is_dir():
-                diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only, managed_roots=managed_skill_roots))
+                diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only, managed_roots=managed_skill_roots, notes=notes))
         if "antigravity" in agents:
             diffs.extend(sync_antigravity_skills(env, src_skills, skipped, check_only=check_only, managed_roots=managed_skill_roots))
 
@@ -2427,15 +2554,40 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
         diffs.extend(sync_project_bridges(env, check_only=check_only))
 
     if check_only:
-        return (1 if diffs else 0), (diffs or ["無帳本對帳通過：所有設定皆與 manifest 一致。"])
-    return 0, [*lines, *(diffs or ["skills、hooks 與 MCP 已是最新。"])]
+        if diffs:
+            return 1, [*diffs, *notes]
+        return 0, ["無帳本對帳通過：所有設定皆與 manifest 一致。", *notes]
+    body = [*diffs, *notes]
+    return 0, [*lines, *(body or ["skills、hooks 與 MCP 已是最新。"])]
+
+
+def _strip_codex_mcp_block(txt: str) -> str:
+    """移除 CODEX_MCP_BLOCK 並收斂附加區塊時加上的分隔空行，避免安裝再移除留下多餘空行。"""
+    m = CODEX_MCP_BLOCK.search(txt)
+    if not m:
+        return txt
+    before = txt[:m.start()]
+    after = txt[m.end():]
+    if not before.strip() and not after.strip():
+        return ""
+    if not after.strip():
+        return before.rstrip("\n") + "\n"
+    if not before.strip():
+        return after.lstrip("\n")
+    return before.rstrip("\n") + "\n\n" + after.lstrip("\n")
 
 
 def disconnect(env: Env) -> list[str]:
     lines = []
+    cfg = load_config(env.state)
     found = homes.discover(env.home, env.environ)
     claude_dirs = [env.home / ".claude", *[f.path for f in found if f.agent == "claude-code" and f.writable]]
     codex_dirs = [env.home / ".codex", *[f.path for f in found if f.agent == "codex" and f.writable]]
+    for agent, dirs in (("claude-code", claude_dirs), ("codex", codex_dirs)):
+        for raw in cfg.get("connected_homes", {}).get(agent, []):
+            path = Path(raw)
+            if path.is_absolute() and path.is_dir() and not is_link(path) and path not in dirs:
+                dirs.append(path)
     src_skills = env.repo / "engine" / "skills"
     # 標準安裝的連結指向 state/current（不是 env.repo）；兩邊都算自己的，才不會留下斷掉的連結
     managed_skill_roots = (env.state / "current" / "engine" / "skills", src_skills)
@@ -2472,14 +2624,15 @@ def disconnect(env: Env) -> list[str]:
             cfg_p = d / "config.toml"
             if cfg_p.is_file():
                 txt, nl = codex_hooks.read(cfg_p)
-                cleaned = CODEX_MCP_BLOCK.sub("", txt)
+                cleaned = _strip_codex_mcp_block(txt)
                 if cleaned != txt:
                     codex_hooks.write(cfg_p, cleaned, nl)
             codex_cmd = codex_cli_cmd(env)
             is_shadow_shared = os.path.normcase(str(homes.canonical(d))) in shadow_shared
             if codex_cmd and d.is_dir():
                 before_top = homes.t3_codex_top_entries(d) if is_shadow_shared else set()
-                for name in set(servers) | retired_mcp:
+                custom = set() if is_shadow_shared else _custom_codex_mcp(cfg_p, servers)
+                for name in (set(servers) | retired_mcp) - custom:
                     _run_cli(env, [*codex_cmd, "mcp", "remove", name], {"CODEX_HOME": str(d)})
                 if is_shadow_shared:
                     unexpected = homes.t3_codex_unexpected_shadow_entries(before_top, homes.t3_codex_top_entries(d))
@@ -2586,8 +2739,13 @@ def disconnect(env: Env) -> list[str]:
         if kept != orig_entries:
             was_synced_copy = inst_root is not None and _is_unmodified_t3_skills_copy(inst_root)
             has_other_keys = any(k != "entries" for k in doc)
-            if kept or has_other_keys:
-                atomic_write_json(sj, {**doc, "entries": kept})
+            original = _original_format(cfg, sj)
+            if kept or has_other_keys or original:
+                cleaned_doc = {**doc, "entries": kept}
+                if not kept and original and original.get("entries") is False:
+                    cleaned_doc.pop("entries")
+                atomic_write_json(sj, cleaned_doc)
+                _restore_format(cfg, sj)
             else:
                 retry(sj.unlink)
             if was_synced_copy and inst_root is not None and (inst_root / T3_RULE_RECORD).is_file():
@@ -2635,6 +2793,17 @@ def disconnect(env: Env) -> list[str]:
         )
     )
 
+    # 獨立的 codex_hooks.py --uninstall 只看到當下的 CODEX_HOME。
+    # 在移除設定目錄清單前，對安裝所遍歷的每一份 config.toml 套用同一個移除程序。
+    record = env.state / "install-record.json"
+    for d in codex_dirs:
+        path = d / "config.toml"
+        if path.is_file() and not is_link(path):
+            if record.is_file():
+                ns = argparse.Namespace(config=path, record=record, uninstall=True)
+                codex_hooks.apply(ns, keep_empty=_original_format(cfg, path) is not None)
+            _restore_format(cfg, path)
+
     for fname in ("config.json", "agents.json"):
         p = env.state / fname
         if p.exists():
@@ -2657,6 +2826,31 @@ def non_interactive_approval_note(env: Env) -> str | None:
             f"稍後可於控制面板工作台開關，或執行 {claude_allow.GRANT}")
 
 
+def _stdin_is_interactive() -> bool:
+    """判斷 stdin 是否真的連向可互動終端機。
+    Windows 上 NUL（subprocess.DEVNULL）屬字元裝置，sys.stdin.isatty() 會誤回 True，
+    因此額外呼叫 Win32 GetConsoleMode 確認確實連著主控台。"""
+    stream = sys.stdin
+    if stream is None or getattr(stream, "closed", False):
+        return False
+    try:
+        if not stream.isatty():
+            return False
+    except (OSError, ValueError):
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            mode = ctypes.c_uint32()
+            return bool(ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)))
+        except (AttributeError, OSError, ValueError):
+            return False
+    return True
+
+
 def approvals_cmd(env: Env, ask_fn=None, grant=(), revoke=()) -> list[str]:
     servers = load_mcp_manifest(env.repo)
     tools = sorted({edition.tool_of(r) for r in claude_allow.rules(env.repo)}
@@ -2671,7 +2865,13 @@ def approvals_cmd(env: Env, ask_fn=None, grant=(), revoke=()) -> list[str]:
     if ask_fn:
         for t in tools:
             if edition.decided(env.state, t) is None:
-                ans = ask_fn(t)
+                try:
+                    ans = ask_fn(t)
+                except EOFError:
+                    note = non_interactive_approval_note(env)
+                    if note:
+                        lines.append(note)
+                    break
                 edition.record(env.state, t, ans)
     if grant or revoke:
         _, slines = run_sync(env, do_rules=False, do_skills=False, do_mcp=True, do_user_plugins=False)
@@ -3068,7 +3268,7 @@ def main(argv=None) -> int:
             background=args.background,
         )
     elif args.command == "approvals":
-        interactive = sys.stdin.isatty()
+        interactive = _stdin_is_interactive()
         ask_fn = (lambda t: input(f"同意 {t} 免問核准嗎？(y/N)：").strip().lower() in ("y", "yes")) if args.ask and interactive else None
         lines = approvals_cmd(env, ask_fn=ask_fn, grant=args.grant, revoke=args.revoke)
         if args.ask and not interactive:

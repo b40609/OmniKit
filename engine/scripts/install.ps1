@@ -164,8 +164,8 @@ function Get-Agents {
     return $false
   }
   $found = @()
-  if (& $has @('.claude') @('claude')) { $found += 'claude-code' }
-  if (& $has @('.codex') @('codex')) { $found += 'codex' }
+  if ((& $has @('.claude') @('claude')) -or ($env:CLAUDE_CONFIG_DIR -and (Test-Path -LiteralPath $env:CLAUDE_CONFIG_DIR -PathType Container))) { $found += 'claude-code' }
+  if ((& $has @('.codex') @('codex')) -or ($env:CODEX_HOME -and (Test-Path -LiteralPath $env:CODEX_HOME -PathType Container))) { $found += 'codex' }
   if (& $has @('.gemini\config', '.gemini\antigravity') @('agy', 'antigravity')) { $found += 'antigravity' }
   return $found
 }
@@ -201,7 +201,9 @@ function Install-PinnedZip($url, $sha256, $exeNames, $dest) {
     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
     $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
     if ($hash -ne $sha256) { throw "SHA256 不符：預期 $sha256，實際 $hash" }
-    Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'x') -Force
+    # 精簡 Windows 映像可能缺少 Microsoft.PowerShell.Archive 的語系檔。
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $tmp 'x'))
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     foreach ($name in $exeNames) {
       $found = Get-ChildItem -Recurse -File (Join-Path $tmp 'x') -Filter $name | Select-Object -First 1
@@ -214,6 +216,19 @@ function Install-PinnedZip($url, $sha256, $exeNames, $dest) {
   }
 }
 
+# 安全探測既有工具版本：執行檔損毀或遭防毒攔截（Access is denied）時接住例外，避免在 Stop 模式下直接中斷
+function Test-ToolVersion([string]$exe, [string[]]$verArgs, [string]$expectedVersion) {
+  if (-not (Test-Path -LiteralPath $exe)) {
+    return [pscustomobject]@{ Exists = $false; Matched = $false; Error = $null }
+  }
+  try {
+    $out = (& $exe @verArgs 2>$null | Out-String)
+    return [pscustomobject]@{ Exists = $true; Matched = ($out -match [regex]::Escape($expectedVersion)); Error = $null }
+  } catch {
+    return [pscustomobject]@{ Exists = $true; Matched = $false; Error = $_.Exception.Message }
+  }
+}
+
 # 名冊驗證、接上 agent 等 Python 腳本用 uv 執行
 function Install-Uv {
   $onPath = Get-Command uv -ErrorAction SilentlyContinue
@@ -221,9 +236,13 @@ function Install-Uv {
     Write-Host "沿用這台已有的 uv：$($onPath.Source)"
     return
   }
-  if ((Test-Path $UvExe) -and ((& $UvExe --version 2>$null) -match [regex]::Escape($UvVersion))) {
+  $probe = Test-ToolVersion $UvExe @('--version') $UvVersion
+  if ($probe.Matched) {
     Write-Host "uv $UvVersion 已安裝：$UvExe"
     return
+  }
+  if ($probe.Error) {
+    Write-Warning "無法執行既有的 uv（$UvExe）：$($probe.Error)，嘗試重新安裝"
   }
   $triple = if ($Arch -eq 'arm64') { 'aarch64' } else { 'x86_64' }
   $url = "https://github.com/astral-sh/uv/releases/download/$UvVersion/uv-$triple-pc-windows-msvc.zip"
@@ -238,9 +257,13 @@ function Install-Gh {
     Write-Host "沿用這台已有的 gh：$($onPath.Source)"
     return
   }
-  if ((Test-Path $GhExe) -and ((& $GhExe --version 2>$null) -match [regex]::Escape($GhVersion))) {
+  $probe = Test-ToolVersion $GhExe @('--version') $GhVersion
+  if ($probe.Matched) {
     Write-Host "gh $GhVersion 已安裝：$GhExe"
     return
+  }
+  if ($probe.Error) {
+    Write-Warning "無法執行既有的 gh（$GhExe）：$($probe.Error)，嘗試重新安裝"
   }
   $url = "https://github.com/cli/cli/releases/download/v$GhVersion/gh_${GhVersion}_windows_$Arch.zip"
   Install-PinnedZip $url $GhSha256[$Arch] @('gh.exe') $GhDir
@@ -249,14 +272,29 @@ function Install-Gh {
 
 # 公開 repo 的金鑰外洩檢查：pre-commit hook 用它掃這次要 commit 的變動
 function Install-Gitleaks {
-  if ((Test-Path $GitleaksExe) -and ((& $GitleaksExe version 2>$null) -match [regex]::Escape($GitleaksVersion))) {
+  $probe = Test-ToolVersion $GitleaksExe @('version') $GitleaksVersion
+  if ($probe.Matched) {
     Write-Host "gitleaks $GitleaksVersion 已安裝：$GitleaksExe"
     return
   }
+  if ($probe.Error) {
+    Write-Warning "無法執行既有的 gitleaks（$GitleaksExe）：$($probe.Error)。若為防毒軟體攔截，請將該路徑加入放行清單；將嘗試重新安裝。"
+  }
   $platform = if ($Arch -eq 'arm64') { 'arm64' } else { 'x64' }
   $url = "https://github.com/gitleaks/gitleaks/releases/download/v$GitleaksVersion/gitleaks_${GitleaksVersion}_windows_$platform.zip"
-  Install-PinnedZip $url $GitleaksSha256[$Arch] @('gitleaks.exe') $GitleaksDir
-  Write-Host "已安裝 gitleaks $GitleaksVersion：$GitleaksExe"
+  try {
+    Install-PinnedZip $url $GitleaksSha256[$Arch] @('gitleaks.exe') $GitleaksDir
+    Write-Host "已安裝 gitleaks $GitleaksVersion：$GitleaksExe"
+  } catch {
+    $msg = "$($_.Exception.Message)"
+    $isAccessBlocked = ($_.Exception -is [UnauthorizedAccessException]) -or
+      ($msg -match 'Access.*denied|拒絕存取|being used by another process')
+    if ($isAccessBlocked -and ($msg -notmatch 'SHA256')) {
+      Write-Warning "gitleaks 寫入或覆寫遭攔截（$msg），略過 gitleaks 更新並繼續安裝；請將 $GitleaksDir 加入防毒放行清單後再重跑。"
+      return
+    }
+    throw
+  }
 }
 
 # fork 出來的 repo，看板連結與 marketplace 名稱要換成自己的；
@@ -416,13 +454,13 @@ function Clear-OldClaudeRules {
 # 標準安裝鎖定穩定發行 tag（v*），不跟著 main 開發中 commit 浮動；-Dev 開發模式維持目前工作分支。
 # 不用 2>$null：PowerShell 5.1 在 Stop 模式下會把原生指令的 stderr 當成錯誤丟出。
 function Get-LatestReleaseTag($repoPath) {
-  $tags = @(git -C $repoPath tag -l 'v*' --sort=-v:refname | Where-Object { $_ -and $_.Trim() })
+  $tags = @(git -C $repoPath tag -l 'v*' --sort=-v:refname | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' })
   if ($tags.Count -gt 0) { return $tags[0].Trim() }
   return $null
 }
 
 function Get-CurrentTag($repoPath) {
-  $tags = @(git -C $repoPath tag --points-at HEAD | Where-Object { $_ -and $_.Trim() })
+  $tags = @(git -C $repoPath tag --points-at HEAD | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' })
   if ($tags.Count -gt 0) { return $tags[0].Trim() }
   return $null
 }
@@ -858,6 +896,8 @@ function Invoke-SelfTest {
       [IO.File]::WriteAllText((Join-Path $tagRepo 'f.txt'), "dev`n", (New-Object Text.UTF8Encoding($false)))
       git -C $tagRepo commit --quiet -am 'c4-dev'
       $devBranch = (git -C $tagRepo branch --show-current).Trim()
+      git -C $tagRepo tag v1.0.0-rc.1
+      Check '自動選版排除預覽版及非發行標籤' ($null -eq (Get-CurrentTag $tagRepo) -and (Get-LatestReleaseTag $tagRepo) -eq 'v0.10.0')
       Check 'Get-LatestReleaseTag：語意版本自然排序 v0.10.0 > v0.2.0' ((Get-LatestReleaseTag $tagRepo) -eq 'v0.10.0')
       $mRes = Switch-ReleaseTag 'dev' ''
       Check 'Switch-ReleaseTag dev：維持原分支不切換' ($null -eq $mRes -and (git -C $tagRepo branch --show-current).Trim() -eq $devBranch)
@@ -932,6 +972,10 @@ if mode == "locked" or (mode == "locked-once" and runs == 1):
 if mode == "other":
     sys.stderr.buffer.write("找不到 profile「nope」（自我測試）\n".encode())
     sys.exit(1)
+if mode == "python":
+    import os
+    print(os.environ.get("UV_PYTHON", ""))
+    sys.exit(0)
 print(json.dumps(sys.argv[3:]))
 '@, $utf8)
     $UvRetrySeconds = 0  # 只在這個函式裡：自我測試不用真的等
@@ -941,6 +985,9 @@ print(json.dumps(sys.argv[3:]))
       $runs = if (Test-Path -LiteralPath $counter) { [int][IO.File]::ReadAllText($counter) } else { 0 }
       $r | Add-Member -NotePropertyName Runs -NotePropertyValue $runs -PassThru
     }
+    $r = & $runFake 'python'
+    $expectedPython = if ($env:UV_PYTHON) { $env:UV_PYTHON } else { '>=3.11,<3.15' }
+    Check '安裝子行程選用有 PyYAML wheel 的 Python，保留明確指定的版本' ($r.Code -eq 0 -and $r.Output.Trim() -eq $expectedPython)
     $r = & $runFake 'locked-once'
     Check 'uv 的暫存執行檔被防毒鎖住一次：等一下重試，第二次就成功' ($r.Code -eq 0 -and $r.Retried -and $r.Runs -eq 2)
     $r = & $runFake 'locked'

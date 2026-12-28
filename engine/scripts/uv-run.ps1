@@ -52,6 +52,8 @@ function Invoke-UvRun([string]$uv, [string[]]$arguments, [switch]$Capture) {
     $info.FileName = $uv
     $info.Arguments = ConvertTo-UvCommandLine $arguments
     $info.UseShellExecute = $false
+    # 鎖定日期前的 PyYAML 沒有 Windows CPython 3.15 wheel。只限制安裝器的子行程。
+    if (-not $env:UV_PYTHON) { $info.EnvironmentVariables['UV_PYTHON'] = '>=3.11,<3.15' }
     $info.WorkingDirectory = (Get-Location -PSProvider FileSystem).ProviderPath
     $info.RedirectStandardError = $true
     if ($Capture) {
