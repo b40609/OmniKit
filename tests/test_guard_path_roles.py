@@ -30,9 +30,6 @@ def ordinary():
         "rg -g '!.env*' key src", "grep -r --exclude-dir=build key .",
         "cp .env.example .env", "cp config.sample config.env", "cat $HOME/docs/readme.md",
         f'python -c "pass # {URL}"',
-        "python - <<'PY'\ndel dict[key]\nPY", "python3 - <<'CODE'\nif ready:\n    del cache[k]\nCODE",
-        "uv run python - <<'PY'\ndel a[0], b[1]\nPY", "python - <<'PY'\ndel item.name\nPY\necho done",
-        "python - <<'PY'\ndel a['key']\nPY", "python - <<'PY'\nitems = {}\ndel items[1:]\nPY",
     ):
         yield "Bash", {"command": cmd}
     for cmd in (
@@ -145,6 +142,9 @@ def test_sensitive(tool, inp, isolated):
 
 
 @pytest.mark.parametrize("cmd", [
+    "python - <<'PY'\ndel dict[key]\nPY", "python3 - <<'CODE'\nif ready:\n    del cache[k]\nCODE",
+    "uv run python - <<'PY'\ndel a[0], b[1]\nPY", "python - <<'PY'\ndel item.name\nPY\necho done",
+    "python - <<'PY'\ndel a['key']\nPY", "python - <<'PY'\nitems = {}\ndel items[1:]\nPY",
     "del dict[key]", "python - <<'PY'\ndel d[k]\nPY\ndel real.txt",
     "sh <<'SH'\ndel dict[key]\nSH", "python - <<'PY'\ndel d[k]\nPY\nrm important",
     "python - <<'PY'\nimport sqlite3\nsqlite3.connect('a').execute('DROP TABLE t')\nPY",
@@ -282,15 +282,13 @@ def test_no_extra_denial(cmd, isolated):
     assert hh.secret_read_reason(tool, {"command": cmd}, env=isolated) is None
 
 
-@pytest.mark.parametrize("reason,cmd", [
-    (hh.secret_read_reason, f'python -c "pass # {URL}"'),
-    (hh.destructive_reason, "python - <<'PY'\ndel cache[k]\nPY"),
-])
-def test_main_has_priority(reason, cmd, monkeypatch):
+def test_main_has_priority(monkeypatch):
     import threading
-    name = "_main_" + reason.__name__
+    reason = hh.secret_read_reason
+    cmd = f'python -c "pass # {URL}"'
+    name = "_main_secret_read_reason"
     inp = {"command": cmd}
-    hit = "blocked" if reason is hh.secret_read_reason else ("delete-file", "blocked")
+    hit = "blocked"
     original = getattr(hh, name)
     monkeypatch.setattr(hh, name, lambda *a: None)
     assert reason("Bash", inp, shell="sh") is None
@@ -318,3 +316,32 @@ def test_main_has_priority(reason, cmd, monkeypatch):
     finally:
         release.set()
     monkeypatch.setattr(hh, name, original)
+
+
+@pytest.mark.parametrize("body", ["del cache[1]", "if True:\n    del 快取[1]"])
+@pytest.mark.parametrize("suffix", [
+    'print(open(".e" + "nv").read())\nPY', 'print(open(".e" "nv").read())\nPY',
+    'p=".env"; print(open(p).read())\nPY', """PY\npython -c 'print(open(".e"+"nv").read())'""",
+    'PY\np=.env; cat "$p"', "PY\ngit show HEAD:.env",
+])
+def test_delete_guard_keeps_main_decision(body, suffix, isolated):
+    cmd = f"python - <<'PY'\n{body}\n{suffix}"
+    req = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}}
+    isolated["OMNIKIT_TRIPWIRE_LOG"] = "off"
+    for key, expected in (("turn_id", "deny"), ("prompt_id", "ask")):
+        out = hh.handle({**req, key: "example"}, env=isolated)
+        assert out["hookSpecificOutput"]["permissionDecision"] == expected
+
+
+@pytest.mark.parametrize("target,error", [
+    ("threading.Event", MemoryError), ("threading.Thread", OSError), ("threading.Thread.start", OSError),
+])
+def test_recheck_start_failure(target, error, isolated, monkeypatch):
+    def fail(*args, **kwargs):
+        raise error
+
+    inp = {"command": f'python -c "pass # {URL}"'}
+    original = hh._main_secret_read_reason("Bash", inp, env=isolated)
+    assert original
+    monkeypatch.setattr(target, fail)
+    assert hh.secret_read_reason("Bash", inp, env=isolated) == original

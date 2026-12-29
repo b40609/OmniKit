@@ -2277,26 +2277,26 @@ _RECHECK_SECONDS = 0.5
 
 def _confirm_main(hit, started, recheck):
     """main 先完整執行，只有複判在期限內明確回傳 None 才撤銷。原判斷的錯誤仍由原本的 hook 入口處理。"""
-    import threading
-    deadline = started + _RECHECK_SECONDS
-    if time.monotonic() >= deadline:
-        return hit
-    cleared = threading.Event()
-
-    def run():
-        try:
-            if recheck() is None and time.monotonic() < deadline:
-                cleared.set()
-        except Exception:  # noqa: BLE001  複判失敗不改變 main 結果
-            return
-
     try:
+        import threading
+        deadline = started + _RECHECK_SECONDS
+        if time.monotonic() >= deadline:
+            return hit
+        cleared = threading.Event()
+
+        def run():
+            try:
+                if recheck() is None and time.monotonic() < deadline:
+                    cleared.set()
+            except Exception:  # noqa: BLE001  複判失敗保留原判斷
+                return
+
         worker = threading.Thread(target=run, daemon=True)
         worker.start()
         worker.join(max(0, deadline - time.monotonic()))
-    except RuntimeError:
+        return None if cleared.is_set() else hit
+    except Exception:  # noqa: BLE001  建立、啟動或等待執行緒失敗也保留原判斷
         return hit
-    return None if cleared.is_set() else hit
 
 
 def secret_read_reason(tool: str, inp: dict, cwd: str | None = None, shell: str | None = None, env=None):
@@ -3596,59 +3596,7 @@ def _segment_destructive(toks: list[str], dynamic: bool, tool: str = "Bash", she
     return None
 
 
-def _python_delete_view(cmd: str, shell: str | None) -> str:
-    """只消去確定屬於 Python AST 的 del 關鍵字。保留 SQL、內嵌命令、結束行後的 shell 與未加引號的展開。"""
-    if "<<" not in cmd or "del" not in cmd or (shell != "sh" and not _ps_parse_fails(cmd)):
-        return cmd
-    scan = _sh_scan(cmd)
-    if not scan["complete"]:
-        return cmd
-    import ast
-    lines = cmd.split("\n")
-    for h in scan["heredocs"]:
-        frame = h["frame"]
-        if not (h["done"] and h["quoted"] and frame["parent"] is None
-                and re.fullmatch(_PY_HEAD + r"(?:\s+-)?", cmd[frame["start"]:h["op"]].strip())):
-            continue
-        start, end = h["body"]
-        body = cmd[start:end]
-        if "\r" in body.replace("\r\n", ""):  # Python 視單一 CR 為換行，shell 不會
-            continue
-        try:
-            tree = ast.parse(body)
-        except (ValueError, SyntaxError, RecursionError, OverflowError):
-            continue
-        base = cmd.count("\n", 0, start)
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Delete) and all(isinstance(t, (ast.Subscript, ast.Attribute)) for t in node.targets):
-                row = base + node.lineno - 1
-                raw = lines[row].encode()
-                col = node.col_offset
-                if raw[col:col + 3] == b"del":
-                    lines[row] = (raw[:col] + b"___" + raw[col + 3:]).decode()
-    return "\n".join(lines)
-
-
 def destructive_reason(tool: str, inp: dict, _depth: int = 0, shell: str | None = None, cwd: str | None = None):
-    # 遞迴檢查沿用原判斷，只有最外層拿完整原文複判。
-    started = time.monotonic()
-    hit = _main_destructive_reason(tool, inp, _depth, shell, cwd)
-    if _depth or not hit or hit[0] != "delete-file" or tool != "Bash" or shell == "ps":
-        return hit
-    cmd = _command_text(inp)
-    if "<<" not in cmd or "del" not in cmd:
-        return hit
-
-    def recheck():
-        view = _python_delete_view(cmd, shell)
-        if view == cmd:
-            return hit
-        return _main_destructive_reason(tool, {"command": view}, _depth, shell, cwd)
-
-    return _confirm_main(hit, started, recheck)
-
-
-def _main_destructive_reason(tool: str, inp: dict, _depth: int = 0, shell: str | None = None, cwd: str | None = None):
     """回傳 (類別 key, 說明) 或 None。Bash／PowerShell 逐段看主指令（含 bash -c、pwsh -Command、eval／iex 巢狀與 { … } 區塊，
     例如 ForEach-Object { … }）；Codex 的 apply_patch 看 `*** Delete File:`。SQL 只在「有資料庫用戶端或跑內嵌程式的直譯器」的那段
     敘述（連同它的 pipe、$(…) 與 heredoc 內文）裡比對，不拿別段的提交訊息或字串來比（R1 D4、觀察 #5）。
