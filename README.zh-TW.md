@@ -26,6 +26,10 @@ OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定�
 
 ## 快速開始
 
+> **完整安裝前請先確認版本**
+>
+> v1.0.0 安裝時可能在使用者未明確同意的情況下，記錄 Chrome DevTools MCP 的免問核准。完整安裝建議等到含[同意紀錄修正](https://github.com/b40609/OmniKit/pull/132)的版本發布後再進行。
+
 **需要：** Windows 11、[Git](https://git-scm.com/download/win)，以及 Claude Code、Codex、Antigravity 至少一個（裝 [Node.js LTS](https://nodejs.org/) 可啟用瀏覽器自動實測 MCP；沒裝也能先用規則、技能與控制面板）。**不需要 GitHub 帳號。**
 
 最省事的做法是直接跟 Claude Code、Codex 或 Antigravity 說：

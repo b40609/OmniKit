@@ -36,6 +36,10 @@ Prompt-only rules decay in long sessions, and maintaining separate rule files, s
 
 ## OpenAI Codex Integration & Quickstart
 
+> **Before a full install**
+>
+> v1.0.0 can record automatic approval for Chrome DevTools MCP during setup without an explicit choice. For full installation, wait for a release containing [the consent fix](https://github.com/b40609/OmniKit/pull/132). The v1.0.0 commands below predate that fix.
+
 ### Prerequisites
 
 - **Windows 11** (PowerShell 5.1 or PowerShell 7) and [Git](https://git-scm.com/download/win)

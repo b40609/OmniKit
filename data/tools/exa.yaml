@@ -11,12 +11,12 @@ works_with:
 - antigravity
 context_cost: 0
 decided_at: '2026-11-30'
-reason: 2026-11-30 轉正（使用者 Q3 選 1：維持匿名、不註冊金鑰）。依據：11-16 到 11-30 共 35 本真實帳本 349 組，Exa 原始 3,460 筆、被記 744 個名字，記名率 21.5%，與 github-keyword（20.9%）並列最高，多本帳本的首見貢獻前 4 名；匿名限速只在 3 本帳本出現（診斷報告 2026-11-30 第二節）。P2 實測（找能把 repo 畫成架構圖的工具，3 組關鍵字）：Exa 多出 26 個 WebSearch 與其他免費管道都沒有的名字，雜訊 3% 對 WebSearch 21%；3 組都沒找到 Archify，所以是多加一個核心管道，不取代 GitHub topic。槽位放 web-sources（product-research 的預設已是 bmad，一個槽位只留一個預設）；實際用在 omnikit-research 的 sweep.py 每組核心管道。
+reason: P2 實測中，Exa 找到 26 個 WebSearch 與免費管道沒找到的工具名稱，但未找到目標 Archify。適合補充搜尋，不取代 GitHub topic。
 baseline_eval:
-  verified_at: '2026-11-30'
-  verified_model: deterministic-search（sweep.py 直接打 hosted MCP，不經模型）
+  verified_at: '2026-11-16'
+  verified_model: deterministic-search（exa_run.py 直接打 hosted MCP，不經模型）
   verdict: scoped_beats_vanilla
-  scope_note: 只在 omnikit-research 的 sweep 管道內勝出：P2 對 WebSearch 多 26 個新名字、雜訊 3% 對 21%；349 組記名率 21.5%。單獨當網頁搜尋的替代品沒有驗過。
+  scope_note: P2 實測只比較尋找架構圖工具的情境。Exa 多找到 26 個 WebSearch 與免費管道沒找到的工具名稱，雜訊比例為 3%，WebSearch 為 21%。未驗證能否取代一般網頁搜尋。
   eval_doc: data/evals/2026-11-16-product-research-P2.md
 sources:
 - RIA:C048
