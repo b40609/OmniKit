@@ -522,12 +522,14 @@ function Clear-OldClaudeRules {
 # 標準安裝鎖定穩定發行 tag（v*），不跟著 main 開發中 commit 浮動；-Dev 開發模式維持目前工作分支。
 # 不用 2>$null：PowerShell 5.1 在 Stop 模式下會把原生指令的 stderr 當成錯誤丟出。
 function Get-LatestReleaseTag($repoPath) {
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $null }
   $tags = @(git -C $repoPath tag -l 'v*' --sort=-v:refname | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' })
   if ($tags.Count -gt 0) { return $tags[0].Trim() }
   return $null
 }
 
 function Get-CurrentTag($repoPath) {
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $null }
   $tags = @(git -C $repoPath tag --points-at HEAD | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' })
   if ($tags.Count -gt 0) { return $tags[0].Trim() }
   return $null
@@ -854,7 +856,7 @@ function Show-InstallPlan {
   if ($agents -contains 'antigravity') {
     $plan += 'Antigravity 護欄 hooks：透過 ~/.gemini/config/plugins/omnikit/hooks.json（與各 T3 實例）掛載確定性護欄'
   }
-  $hooksOn = (git -C $Repo config --get core.hooksPath) -eq '.githooks'
+  $hooksOn = if (Get-Command git -ErrorAction SilentlyContinue) { (git -C $Repo config --get core.hooksPath) -eq '.githooks' } else { $false }
   if ($mode -eq 'dev' -and -not $hooksOn) {
     $plan += '這個 repo 改用 .githooks：commit 前掃金鑰、驗證名冊；改到規則、skills、MCP 等檔案時自動同步'
   } elseif ($mode -ne 'dev' -and $hooksOn) {
@@ -1156,7 +1158,7 @@ if ($WhatIf) {
   if (-not $PreflightOk) { Write-Host '注意：安裝前檢查沒通過，照上面的處理方式處理好之前，實際安裝會停在這一步。'; Write-Host '' }
   Show-InstallPlan
   if (-not $PreflightOk -or $ProfileProblem) { exit 1 }
-  return
+  exit 0
 }
 if (-not $PreflightOk) {
   Write-Host '安裝前檢查沒通過，什麼都沒有下載或寫入。照上面的處理方式處理好再重跑。'

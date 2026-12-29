@@ -807,6 +807,9 @@ def test_language_is_loaded_by_all_three_agents(tmp_path):
 
 def _isolated_ps_env(home: Path, state: Path, *, include_git: bool = True) -> dict[str, str]:
     env = homes.isolated_environ(home)
+    for k in list(env):
+        if k.upper() == "PATH":
+            del env[k]
     env["OMNIKIT_STATE_DIR"] = str(state)
     root_win = Path(os.environ.get("SystemRoot") or r"C:\Windows")
     parts = [
@@ -1092,20 +1095,39 @@ def test_whatif_exits_nonzero_on_preflight_failure_and_detects_t3_antigravity(tm
     t3_dir = home / ".t3" / "userdata"
     t3_dir.mkdir(parents=True)
     (t3_dir / "settings.json").write_text('{"providerInstances": {"antigravity": {"driver": "antigravity"}}}\n', encoding="utf-8")
-    env = _isolated_ps_env(home, state, include_git=True)
-    # 指向無效本機連接埠讓 github/pypi preflight 必定失敗
-    env["HTTPS_PROXY"] = "http://127.0.0.1:1"
-    env["HTTP_PROXY"] = "http://127.0.0.1:1"
+    install_ps1 = str(ROOT / "engine" / "scripts" / "install.ps1").replace("'", "''")
 
+    # 1) 確定性離線觸發硬性 preflight 失敗（PATH 不含 git，略過其餘連網與系統檢查）
+    env = _isolated_ps_env(home, state, include_git=False)
+    cmd_fail = (
+        "[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); "
+        f"& '{install_ps1}' -WhatIf -SkipCheck github,pypi,npm,proxy,antivirus,policy; "
+        "exit $LASTEXITCODE"
+    )
     r = subprocess.run(
-        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
-         str(ROOT / "engine" / "scripts" / "install.ps1"), "-WhatIf"],
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd_fail],
         env=env, cwd=tmp_path, input="", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
         check=False,
     )
     out = r.stdout + r.stderr
     assert r.returncode != 0, f"preflight 失敗時 -WhatIf 應回傳非 0：{out}"
     assert "Antigravity" in out and "找不到 Claude Code、Codex 或 Antigravity" not in out, out
+
+    # 2) preflight 全數通過時，-WhatIf 回傳 0 且同樣偵測到 T3 Antigravity
+    env_ok = _isolated_ps_env(home, state, include_git=True)
+    cmd_ok = (
+        "[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false); "
+        f"& '{install_ps1}' -WhatIf -SkipCheck git,github,pypi,npm,proxy,antivirus,policy; "
+        "exit $LASTEXITCODE"
+    )
+    r_ok = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", cmd_ok],
+        env=env_ok, cwd=tmp_path, input="", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        check=False,
+    )
+    out_ok = r_ok.stdout + r_ok.stderr
+    assert r_ok.returncode == 0, f"preflight 通過時 -WhatIf 應回傳 0：{out_ok}"
+    assert "Antigravity" in out_ok and "找不到 Claude Code、Codex 或 Antigravity" not in out_ok, out_ok
 
 
 @pytest.mark.parametrize("agent,env_var,default_name", [
