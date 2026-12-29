@@ -9,7 +9,7 @@
 
 收尾用「已驗／結果／未驗」三行。讀舊紀錄時仍接受表格。已驗寫層級和指令，結果寫輸出或證據位置。
 【完成待收尾】或本回合寫出 .done 時查回執、未驗範圍、證據路徑與新鮮度，只有靜態驗證則提示。
-有對話紀錄時，唯讀回合與非完工狀態跳過。一般文字只沿用假綠燈與決策驗收提示。
+可確認唯讀的回合跳過。完工標籤或落盤的 .done 優先於進度標籤。一般文字只沿用假綠燈與決策驗收提示。
 Stop 的 git、假綠燈與考卷檢查只查本對話在 cwd 內寫過的檔案；無對話紀錄只查明確回執。
 獨立 --check 沒有對話範圍，檢查指定工作樹。「只在這台」略過未推送檢查。
 
@@ -86,7 +86,7 @@ CI_SWALLOW_LINE_RE = re.compile(r"(?:\|\|\s*true\b|^\s*continue-on-error\s*:\s*t
 TEST_FILE_NAME_RE = re.compile(r"(?:^test_|_test\.py$|\.(?:test|spec)\.[A-Za-z0-9]+$)", re.IGNORECASE)
 SHELL_WRITE_RE = re.compile(r"(?:>|\b(?:touch|cp|mv|tee|Set-Content|Out-File|Add-Content|New-Item|Copy-Item|Move-Item)\b)", re.IGNORECASE)
 PATCH_PATH = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$", re.MULTILINE)
-GIT_COMMIT_CMD_RE = re.compile(r"\bgit\b[^\n;&|]*\b(?:commit|merge|cherry-pick|am)\b")
+GIT_COMMIT_CMD_RE = re.compile(r"\bgit\b[^\n;&|]*\b(?:commit|merge|cherry-pick|revert|am)\b")
 
 PATH_EXT = re.compile(r"\.[A-Za-z][A-Za-z0-9]{1,7}$")
 LINE_SUFFIX = re.compile(r"(?::\d+(?:[-:]\d+)?|#L\d+(?:-L?\d+)?)$")
@@ -130,6 +130,7 @@ class Row:
 class Receipt:
     rows: list
     has_scope: bool
+    compact: bool = False
 
 
 @dataclass
@@ -255,7 +256,8 @@ def _compact_value(line: str, name: str) -> str | None:
 
 
 def _compact_receipt(lines: list[str]) -> Receipt | None:
-    """只取連續欄位。指令不是證據檔，未驗內容也不是已實跑的層級。"""
+    """允許 Markdown 鬆散列表，仍要求欄位依序出現，中間不能插入其他文字。"""
+    lines = [line for line in lines if line.strip()]
     for i in range(len(lines) - 1):
         level = _compact_value(lines[i], "已驗")
         if level is None:
@@ -264,7 +266,9 @@ def _compact_receipt(lines: list[str]) -> Receipt | None:
         if output is None:
             continue
         scope = i + 2 < len(lines) and _compact_value(lines[i + 2], "未驗")
-        return Receipt([Row("已驗", level, output)] if level and output else [], bool(scope))
+        if scope == "" and i + 3 < len(lines) and lines[i + 3].startswith((" ", "\t")):
+            scope = _scope_below("\n" + lines[i + 3], 0)
+        return Receipt([Row("已驗", level, output)] if level and output else [], bool(scope), compact=True)
     return None
 
 
@@ -320,6 +324,14 @@ def evidence_paths(cell: str) -> list:
                 or c.endswith(("/", "\\")) or PATH_EXT.search(c)):
             out.append(c)
     return list(dict.fromkeys(out))
+
+
+def _explicit_evidence(path: str, result: str) -> bool:
+    """結果是散文。只推定常見報告和截圖的裸檔名，其他檔案用路徑或連結明示。"""
+    return ("/" in path or "\\" in path or f"]({path}" in result or f"`{path}`" in result
+            or Path(path).suffix.lower() in {
+                ".png", ".jpg", ".jpeg", ".webp", ".log", ".txt", ".json", ".xml", ".html", ".md", ".pdf",
+            })
 
 
 def cell_paths(cell: str, base: Path) -> list:
@@ -569,6 +581,8 @@ class SessionScan:
     sees_writes: bool = False
     turn_started: float | None = None
     turn_wrote: bool = False
+    turn_shell: bool = False
+    incomplete: bool = False
     done_paths: list[str] = field(default_factory=list)
 
 
@@ -594,16 +608,21 @@ def session_scan(path: str | None, cwd: str | None = None, subagent: bool = Fals
         return SessionScan()
     lines = raw.decode("utf-8", errors="replace").splitlines()
     entries = []
+    incomplete = size > TAIL * 2
     for ln in lines:
+        if not ln.strip():
+            continue
         try:
             e = json.loads(ln)
             if isinstance(e, dict):
                 entries.append(e)
+            else:
+                incomplete = True
         except ValueError:
-            continue
+            incomplete = True
     turn_start = max((i + 1 for i, e in enumerate(entries) if _is_prompt(e, subagent)), default=0)
     base_res = Path(cwd).resolve() if cwd else None
-    scan = SessionScan(has_transcript=True)
+    scan = SessionScan(has_transcript=True, incomplete=incomplete)
     if turn_start:
         prompt = entries[turn_start - 1]
         scan.turn_started = _epoch(prompt.get("timestamp") or prompt.get("created_at"))
@@ -628,12 +647,12 @@ def session_scan(path: str | None, cwd: str | None = None, subagent: bool = Fals
             scan.last_code_write = max(scan.last_code_write or ts, ts)
 
     def record_command(command: str) -> None:
-        if in_turn and ".done" in command:
-            scan.done_paths.extend(done_in_cmd(command))
+        if in_turn:
+            scan.turn_shell = True
+            if ".done" in command:
+                scan.done_paths.extend(done_in_cmd(command))
         if GIT_COMMIT_CMD_RE.search(command):
             scan.committed = True
-            if in_turn and scan.touched:
-                scan.turn_wrote = True
 
     for idx, e in enumerate(entries):
         if e.get("isSidechain") and not subagent:
@@ -680,6 +699,7 @@ def session_scan(path: str | None, cwd: str | None = None, subagent: bool = Fals
                     record_file(target.strip())
             elif name in ("exec_command", "shell", "shell_command") and isinstance(raw, dict):
                 record_command(str(raw.get("cmd") or raw.get("command") or ""))
+    scan.incomplete |= not (turn_start or scan.sees_writes)
     scan.done_paths = list(dict.fromkeys(scan.done_paths))
     return scan
 
@@ -783,10 +803,10 @@ def check(
     env=None,
 ) -> Result:
     stripped_msg = strip_fences(message or "")
-    if NON_DONE_LABEL_LINE.search(stripped_msg) or (session_scoped and touched_files == set() and not done_paths):
-        return Result()
     r = Result(label=bool(LABEL_LINE.search(stripped_msg)), done_paths=list(done_paths))
     r.triggered = r.label or bool(r.done_paths)
+    if not r.triggered and NON_DONE_LABEL_LINE.search(stripped_msg):
+        return r
     claims_done_plain = bool(DONE_CLAIM_TEXT.search(stripped_msg))
     scope_files = (touched_files or set()) if session_scoped else touched_files
     if cwd and (r.triggered or claims_done_plain):
@@ -837,6 +857,8 @@ def check(
         for row in rc.rows:
             for raw in cell_paths(row.evidence, bases[0]):
                 has_line_anchor = bool(re.search(re.escape(raw) + r"(?::\d+|#L\d+)", row.evidence))
+                if rc.compact and not has_line_anchor and not _explicit_evidence(raw, row.evidence):
+                    continue
                 try:
                     p = next((c for c in (resolve(raw, b) for b in bases) if c.exists()), None)
                     if p is None:
@@ -1168,7 +1190,9 @@ def evaluate(data: dict, env=None, runner=None) -> Evaluation:
         message = msg if isinstance(msg, str) else ("" if subagent else last_message(data))
     scan = session_scan(transcript, cwd, event == "SubagentStop")
     done = [d for d in scan.done_paths if _done_written(d, cwd, scan.turn_started)]
-    if scan.has_transcript and not scan.turn_wrote and not done:
+    # 只有完整、可辨識且沒有執行不透明指令的回合，才能從「未見寫入」推定唯讀。
+    if (scan.has_transcript and not scan.incomplete and not scan.turn_wrote
+            and not scan.turn_shell and not scan.done_paths):
         ev.result = Result()
         return ev
     ev.result = check(
@@ -1185,6 +1209,11 @@ def evaluate(data: dict, env=None, runner=None) -> Evaluation:
         track_writes=scan.sees_writes,
         env=env,
     )
+    # shell 可能只跑查詢，不能靠指令字串認領檔案。僅有 shell 時缺回執只提醒。
+    if scan.turn_shell and not scan.touched and not scan.done_paths:
+        r = ev.result
+        if len(r.problems) == 1 and r.problems[0][0] == "no-receipt":
+            r.hints.append(r.problems.pop())
     return ev
 
 

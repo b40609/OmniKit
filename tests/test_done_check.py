@@ -1116,3 +1116,86 @@ def test_done_delivery_and_noncompletion(tmp_path, state):
     assert result.triggered and not result.problems and result.receipt_from == str(done.with_suffix(""))
     assert dc.handle({**data, "last_assistant_message": "【進行中】已完成第一步"}) is None
     assert not hits(state)
+
+
+def test_completion_wins_over_progress_and_missing_delivery(tmp_path):
+    now = time.time()
+    done = tmp_path / "delivery.md.done"
+    tr = transcript_with_writes(tmp_path, now - 60, [(str(done), now)])
+    done.write_text("", encoding="utf-8")
+    for reply in (CLAIM + "\n- 【進行中】第二項", "【進行中】第二項"):
+        data = stop(reply, cwd=str(tmp_path), transcript_path=str(tr))
+        assert "no-receipt" in rules(dc.evaluate(data, runner=no_git).result)
+    assert "no-receipt" in rules(dc.check(CLAIM + "\n- 【進行中】第二項"))
+    outside = tmp_path / "outside.done"
+    tr = transcript_with_writes(tmp_path, now - 60, [(str(outside), now)])
+    project = tmp_path / "project"
+    project.mkdir()
+    data = stop(CLAIM, cwd=str(project), transcript_path=str(tr))
+    assert rules(dc.evaluate(data).result) == {"no-receipt"}
+
+
+@pytest.mark.parametrize("body", ["", "not json", '{"type":"unknown"}', '{"type":"user","message":{"content":"x"}}\n{'])
+def test_unusable_history_checks_claim_without_git(tmp_path, body):
+    tr = tmp_path / "bad.jsonl"
+    tr.write_text(body, encoding="utf-8")
+    data = stop(CLAIM, cwd=str(tmp_path), transcript_path=str(tr))
+    result = dc.evaluate(data, runner=lambda args: pytest.fail(str(args))).result
+    assert rules(result) == {"no-receipt"}
+
+
+def test_truncated_history_cannot_prove_read_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(dc, "TAIL", 100)
+    tr = tmp_path / "partial.jsonl"
+    tr.write_text(json.dumps({"padding": "x" * 300}) + '\n{"type":"assistant","message":{"content":[]}}',
+                  encoding="utf-8")
+    result = dc.evaluate(stop(CLAIM, cwd=str(tmp_path), transcript_path=str(tr))).result
+    assert rules(result) == {"no-receipt"}
+
+
+@pytest.mark.parametrize("cmd", ["git mv app.py app2.py", "python build.py", "git status"])
+def test_shell_alone_cannot_attribute_paths(tmp_path, cmd):
+    tr = transcript_with_command(tmp_path, cmd)
+    data = stop(CLAIM, cwd=str(tmp_path), transcript_path=str(tr))
+    result = dc.evaluate(data, runner=lambda args: pytest.fail(str(args))).result
+    assert result.triggered and not result.problems and result.hints[0][0] == "no-receipt"
+    assert "decision" not in dc.handle(data, env=BLOCK)
+
+
+def test_verification_turn_retains_owned_changes(tmp_path, pushed_repo):
+    now = time.time()
+    tr = transcript_with_writes(tmp_path, now - 60, [("test_app.py", now - 30)], name="previous.jsonl")
+    (pushed_repo / "test_app.py").write_text("@" + "pytest.mark.skip\ndef test_app(): pass\n", encoding="utf-8")
+    with tr.open("a", encoding="utf-8") as stream:
+        stream.write(transcript_with_command(tmp_path, "pytest").read_text(encoding="utf-8"))
+    for reply in (CLAIM, "已經幫你把功能修好了！"):
+        result = dc.evaluate(stop(reply, cwd=str(pushed_repo), transcript_path=str(tr))).result
+        assert "fake-green" in rules(result)
+        if reply == CLAIM:
+            assert {"git-dirty", "no-receipt"} <= rules(result)
+
+
+def test_revert_checks_unpushed_owned_path(tmp_path, pushed_repo):
+    repo = pushed_repo
+    (repo / "a.txt").write_text("edit", encoding="utf-8")
+    git(repo, "commit", "-qam", "example")
+    git(repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+    git(repo, "revert", "--no-edit", "HEAD")
+    now = time.time()
+    tr = transcript_with_writes(tmp_path, now - 60, [("a.txt", now - 30)], name="edit.jsonl")
+    with tr.open("a", encoding="utf-8") as stream:
+        stream.write(transcript_with_command(tmp_path, "git revert --no-edit HEAD").read_text(encoding="utf-8"))
+    result = dc.evaluate(stop(receipt(), cwd=str(repo), transcript_path=str(tr))).result
+    assert rules(result) == {"git-unpushed"}
+
+
+@pytest.mark.parametrize("body", [
+    "- 已驗：實跑 CLI\n\n- 結果：exit 0\n\n- 未驗：無",
+    "- 已驗：實跑 CLI\n- 結果：exit 0\n- 未驗：\n  - 真機瀏覽器",
+    "- 已驗：實跑 CLI\n- 結果：升級 v1.2.rc 通過\n- 未驗：無",
+])
+def test_loose_receipts_and_prose(body, tmp_path):
+    result = dc.check(CLAIM + "\n" + body, cwd=str(tmp_path), runner=no_git)
+    assert result.triggered and result.receipt_from and not result.problems
+    assert "evidence-missing" in rules(dc.check(
+        CLAIM + "\n" + body.replace("結果：", "結果：./absent.xyz "), cwd=str(tmp_path), runner=no_git))
