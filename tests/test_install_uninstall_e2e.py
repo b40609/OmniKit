@@ -328,6 +328,7 @@ def _assert_restored(box: Sandbox, before: dict[str, str], after: dict[str, str]
     """移除後：使用者的檔案回到安裝前（_edit_after_install 加的那行要留著），沒有多出計畫外的殘留。"""
     toml = ".codex/config.toml"  # 目前會多出空行，內容要一樣
     assert _lines(box.home / toml) == [ln for ln in USER_FILES[toml].splitlines() if ln.strip()]
+    assert after.get(toml) == before[toml]
     assert (box.home / EDITED).read_text(encoding="utf-8") == USER_FILES[EDITED] + ADDED_LATER
     changed = {k for k, v in before.items() if after.get(k) != v} - {toml, EDITED} - skip
     assert changed == set(), f"移除後跟安裝前不一樣：{changed}"
@@ -438,6 +439,148 @@ def test_sync_connect_twice_then_disconnect(make_sandbox):
 # ---------- Windows：install.ps1 → uninstall.ps1 整條走一次，下面每個測試看其中一段 ----------
 
 windows_only = pytest.mark.skipif(not WINDOWS, reason="install.ps1 與 uninstall.ps1 只支援 Windows")
+
+
+def _ok(result: subprocess.CompletedProcess) -> None:
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("original", [
+    b"{}", b'{"entries":[]}', b'{"inherits":false}', b"", b"  \r\n",
+    json.dumps({"entries": [{"path": "C:/個人 skills"}]}).encode(),
+])
+def test_preserve_gemini_skills_file(make_sandbox, original):
+    box = make_sandbox()
+    path = box.home / ".gemini/config/skills.json"
+    path.write_bytes(original)
+    _ok(box.sync("connect", "--dev", "--agents", "antigravity"))
+    _ok(box.sync("disconnect"))
+    assert path.is_file() and path.read_bytes() == original
+
+
+def test_disconnect_keeps_later_edits(make_sandbox):
+    box = make_sandbox()
+    claude = box.home / ".claude/settings.json"
+    gemini = box.home / ".gemini/config/skills.json"
+    codex = box.home / ".codex/config.toml"
+    _ok(box.sync("connect", "--dev"))
+    for path, old, new in ((claude, b"sonnet", b"example"), (gemini, b"C:/my/skills", b"C:/my /skills"),
+                           (codex, b"gpt-example", b"gpt- example")):
+        path.write_bytes(path.read_bytes().replace(old, new))
+    _ok(box.sync("disconnect"))
+    _ok(box.python("claude_allow.py", "--uninstall"))
+    assert json.loads(claude.read_bytes())["model"] == "example"
+    assert json.loads(gemini.read_bytes())["entries"] == [{"path": "C:/my /skills"}]
+    assert tomllib.loads(codex.read_text("utf-8"))["model"] == "gpt- example"
+
+
+def test_disconnect_cleans_both_codex_homes_and_preserves_empty_files(make_sandbox):
+    box = make_sandbox()
+    extra = box.home / "另一個 Codex"
+    box.env["CODEX_HOME"] = str(extra)
+    originals = {
+        box.home / ".claude/settings.json": "{}",
+        box.home / ".codex/config.toml": "",
+        extra / "config.toml": '# 個人設定\r\nmodel = "extra"\r\n\r\n[features]\r\nexample = true',
+    }
+    for path, content in originals.items():
+        _write(path, content)
+    _ok(box.sync("connect", "--dev"))
+    for d in (box.home / ".codex", extra):
+        assert b"harness_hooks.py" in (d / "config.toml").read_bytes()
+    _ok(box.sync("disconnect"))
+    _ok(box.python("claude_allow.py", "--uninstall"))
+    for path, content in originals.items():
+        assert path.read_bytes() == content.encode()
+
+
+def test_skipped_invalid_codex_does_not_block_removal(make_sandbox):
+    box = make_sandbox()
+    extra = box.home / "設定有誤 Codex"
+    box.env["CODEX_HOME"] = str(extra)
+    path = extra / "config.toml"
+    _write(path, "invalid = [")
+    _ok(box.sync("connect", "--dev"))
+    _ok(box.sync("disconnect"))
+    assert path.read_bytes() == b"invalid = ["
+    assert b"harness_hooks.py" not in (box.home / ".codex/config.toml").read_bytes()
+
+
+@windows_only
+def test_update_sync_and_restore_custom_formats(make_sandbox):
+    """切到有實質變更的第二個 tag，預設與另指定的 Codex 都必須能完整移除。"""
+    box = make_sandbox()
+    box.prepare_windows()
+    box.commit_repo()
+    extra = box.home / "另一個 Codex"
+    box.env["CODEX_HOME"] = str(extra)
+    originals = {
+        box.home / ".claude/settings.json": b'\xef\xbb\xbf{"model":"sonnet"}\r\n',
+        box.home / ".gemini/config/skills.json": b'{"entries":[{"path":"C:/my/skills"}]}',
+        box.home / ".codex/config.toml": b'# custom\r\nmodel = "example"',
+        extra / "config.toml": b'model = "extra"\n',
+    }
+    for rel in (".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md"):
+        originals[box.home / rel] = "# 個人規則\r\n下一行".encode("utf-8-sig")
+    for path, raw in originals.items():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(raw)
+    _ok(box.install(zip_file=box.good_zip))
+    for d in (box.home / ".codex", extra):
+        assert b"harness_hooks.py" in (d / "config.toml").read_bytes()
+    marker = "更新測試 v0.0.2"
+    profile = box.repo / "data/profiles/default/AGENTS.md"
+    with profile.open("ab") as stream:
+        stream.write(f"\n{marker}\n".encode())
+    for args in (["add", "data/profiles/default/AGENTS.md"], ["commit", "-qm", "update"], ["tag", "v0.0.2"]):
+        subprocess.run(["git", "-C", str(box.repo), "-c", "user.name=e2e", "-c", "user.email=e2e@example.com",
+                        *args], env=box.env, check=True, capture_output=True)
+    script = box.repo / "engine/scripts/install.ps1"
+    _ok(box.powershell(f"& '{script}' -Tag v0.0.2 -SkipCheck {SKIP_CHECKS}"))
+    assert marker in (box.state / "current/data/profiles/default/AGENTS.md").read_text("utf-8")
+    for _ in range(2):
+        _ok(box.sync("sync"))
+    for rel in (".codex/AGENTS.md", ".gemini/GEMINI.md"):
+        assert (box.home / rel).read_text("utf-8").count(marker) == 1
+    _ok(box.uninstall("-Yes"))
+    _ok(box.uninstall("-Yes"))
+    changed = [str(p.relative_to(box.home)) for p, raw in originals.items() if not p.is_file() or p.read_bytes() != raw]
+    assert not changed, changed
+
+
+@windows_only
+def test_uninstall_after_partial_connect(make_sandbox):
+    box = make_sandbox()
+    box.prepare_windows()
+    box.commit_repo()
+    _write(box.home / ".gemini/GEMINI.md", "太長" * 5000)
+    before = _home_tree(box)
+    result = box.install(zip_file=box.good_zip)
+    assert result.returncode != 0 and "24,000" in result.stdout + result.stderr, result.stdout + result.stderr
+    assert BLOCK_BEGIN in (box.home / ".claude/CLAUDE.md").read_text("utf-8")
+    _ok(box.uninstall("-Yes"))
+    after = _home_tree(box)
+    assert {k: after.get(k) for k in before} == before
+
+
+@windows_only
+@pytest.mark.parametrize("missing", [".claude", ".codex", ".gemini"])
+def test_missing_agent_stays_absent(make_sandbox, monkeypatch, missing):
+    def seed(box):
+        for rel, content in USER_FILES.items():
+            if not rel.startswith(missing + "/"):
+                _write(box.home / rel, content)
+
+    monkeypatch.setattr(Sandbox, "_seed_user_files", seed)
+    box = make_sandbox()
+    box.prepare_windows()
+    box.commit_repo()
+    _ok(box.install(zip_file=box.good_zip))
+    assert not (box.home / missing).exists()
+    _ok(box.sync("sync"))
+    assert not (box.home / missing).exists()
+    _ok(box.uninstall("-Yes"))
+    assert not (box.home / missing).exists()
 
 
 def _configs(box: Sandbox) -> dict[str, dict]:
@@ -585,3 +728,26 @@ def test_uninstall_does_not_reach_outside_its_scope(journey):
     assert _tree(box.outside) == journey["outside"]
     now = {k: v for k, v in _tree(box.repo / "engine").items() if "__pycache__" not in k}
     assert now == {k: v for k, v in journey["repo"].items() if "__pycache__" not in k}
+
+@windows_only
+@pytest.mark.parametrize("agent", ["claude", "codex", "gemini"])
+def test_single_agent_custom_home(make_sandbox, monkeypatch, agent):
+    monkeypatch.setattr(Sandbox, "_seed_user_files", lambda self: None)
+    box = make_sandbox()
+    box.prepare_windows()
+    box.commit_repo()
+    directory = box.home / (".gemini" if agent == "gemini" else "自訂 " + agent)
+    if agent != "gemini":
+        box.env["CLAUDE_CONFIG_DIR" if agent == "claude" else "CODEX_HOME"] = str(directory)
+    for rel, content in USER_FILES.items():
+        if rel.startswith("." + agent + "/"):
+            _write(directory / rel.split("/", 1)[1], content)
+    before = _tree(directory)
+    _ok(box.install(zip_file=box.good_zip))
+    assert before != _tree(directory)
+    for other in {"claude", "codex", "gemini"} - {agent}:
+        assert not (box.home / ("." + other)).exists()
+    box.env.pop("CLAUDE_CONFIG_DIR", None)
+    box.env.pop("CODEX_HOME", None)
+    _ok(box.uninstall("-Yes"))
+    assert before == _tree(directory)

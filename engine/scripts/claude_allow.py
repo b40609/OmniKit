@@ -17,9 +17,11 @@
       [--state <資料夾>] [--plugin-hooks] [--uninstall] [--selftest]
 """
 import argparse
+import hashlib
 import json
 import os
 import shutil
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -30,6 +32,7 @@ import edition
 import hook_python
 import profiles
 import statedir
+from file_lock import atomic_write_bytes
 from fsretry import flaky, retry
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -84,20 +87,89 @@ def ensure_first_backup(path: Path) -> None:
         retry(shutil.copyfile, path, bak)
 
 
-def save(path: Path, data: dict) -> None:
-    newline = "\r\n" if path.exists() and b"\r\n" in path.read_bytes() else "\n"
+def _is_link_path(path: Path) -> bool:
+    """偵測路徑是否為符號連結或 Windows reparse point（含目錄 junction）。"""
+    if path.is_symlink():
+        return True
+    if os.name == "nt":
+        try:
+            st = os.lstat(path)
+            return bool(getattr(st, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+        except OSError:
+            return False
+    return False
+
+
+def _has_link_in_path(path: Path, stop_at: Path | None = None) -> bool:
+    """檢查 path 本身及其所有祖先目錄（若詞法位於 stop_at 之下則停在 stop_at 不含 stop_at）
+    是否為符號連結或 Windows reparse point（含 NTFS junction）。呼叫 _is_link_path 保持測試相容。"""
+    p = Path(os.path.abspath(str(path)))
+    stop_norm: str | None = None
+    if stop_at is not None:
+        sp = Path(os.path.abspath(str(stop_at)))
+        sp_str = os.path.normcase(str(sp)).rstrip("\\/")
+        p_str = os.path.normcase(str(p)).rstrip("\\/")
+        if p_str == sp_str or p_str.startswith(sp_str + os.sep):
+            stop_norm = sp_str
+    cur = p
+    while True:
+        cur_norm = os.path.normcase(str(cur)).rstrip("\\/")
+        if stop_norm is not None and cur_norm == stop_norm:
+            break
+        if _is_link_path(cur):
+            return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
+
+
+def cleanup_settings_backup(settings_path: Path) -> list[str]:
+    """對齊 profiles.py 的 .pre-omnikit 規則清理 settings.json.bak-omnikit：
+    僅在兩者皆為一般檔案且路徑與祖先皆非連結、且位元組完全相同時刪除備份；
+    不同、讀不到、是連結或原設定檔不存在，皆保留備份並印出提示。"""
+    bak = settings_path.with_name(settings_path.name + ".bak-omnikit")
+    if not os.path.lexists(bak):
+        return []
+    if _has_link_in_path(bak) or (os.path.lexists(settings_path) and _has_link_in_path(settings_path)):
+        return [f"  安裝前的備份還在：{bak}（偵測到連結，未自動刪除，需要的話自己處理）"]
+    if not os.path.lexists(settings_path):
+        return [f"  安裝前的備份還在：{bak}（原設定檔不存在，未自動刪除，需要的話自己還原）"]
+    try:
+        st_s = os.lstat(settings_path)
+        st_b = os.lstat(bak)
+        if not (stat.S_ISREG(st_s.st_mode) and stat.S_ISREG(st_b.st_mode)):
+            return [f"  安裝前的備份還在：{bak}（無法比對內容，未自動刪除，需要的話自己合併回去）"]
+        same = retry(settings_path.read_bytes) == retry(bak.read_bytes)
+    except OSError:
+        return [f"  安裝前的備份還在：{bak}（無法讀取比對，未自動刪除，需要的話自己合併回去）"]
+    if same:
+        try:
+            retry(bak.unlink)
+            return []
+        except OSError:
+            return [f"  安裝前的備份還在：{bak}（無法自動刪除，需要的話自己刪除）"]
+    return [f"  安裝前的備份還在：{bak}，需要的話自己合併回去"]
+
+
+def save(path: Path, data: dict, *, backup: bool = True) -> None:
+    existing = retry(path.read_bytes) if path.exists() else b""
+    newline = "\r\n" if b"\r\n" in existing else "\n"
+    has_bom = existing.startswith(b"\xef\xbb\xbf")
     rendered = json.dumps(data, ensure_ascii=False, indent=2) + "\n"
-    raw = rendered.replace("\n", newline).encode("utf-8")
-    if path.exists() and retry(path.read_bytes) == raw:
+    raw = rendered.replace("\n", newline).encode("utf-8-sig" if has_bom else "utf-8")
+    if existing == raw and path.exists():
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    ensure_first_backup(path)
+    if backup:
+        ensure_first_backup(path)
     tmp = path.with_name(path.name + ".omnikit-tmp")
     try:
         retry(tmp.write_bytes, raw)
         retry(os.replace, tmp, path)
     except OSError:
-        retry(path.write_text, rendered, encoding="utf-8", newline=newline)
+        retry(path.write_text, rendered, encoding="utf-8-sig" if has_bom else "utf-8", newline=newline)
     finally:
         if tmp.exists():
             try:
@@ -322,6 +394,7 @@ def apply_output_styles(
     wanted: str | None,
     *,
     check_only: bool = False,
+    primary_included: bool = True,
 ) -> list[str]:
     """同步多個 Claude 設定目錄的 settings.json outputStyle（check_only=True 時純唯讀比對，零寫入）。"""
     if not settings_paths:
@@ -336,14 +409,17 @@ def apply_output_styles(
     extra = _unwrap_dict(record.get("claude_extra"))
     if extra is not None:
         record["claude_extra"] = extra
-    elif len(settings_paths) > 1:
+    elif len(settings_paths) > 1 or not primary_included:
         extra = {}
         record["claude_extra"] = extra
 
     diffs: list[str] = []
     try:
         for idx, spath in enumerate(settings_paths):
-            is_primary = idx == 0
+            is_primary = primary_included and idx == 0
+            if _has_link_in_path(spath):
+                diffs.append(f"警告：{spath} 或其上層目錄為符號連結／junction，略過同步 outputStyle 以避免跨出邊界")
+                continue
             if not spath.exists() and (not wanted or not spath.parent.is_dir()):
                 if not wanted and not check_only:
                     if is_primary:
@@ -383,7 +459,7 @@ def apply_output_styles(
                 continue
             if not check_only:
                 try:
-                    save(spath, sim_settings)
+                    save(spath, sim_settings, backup=entry.get("claude_original_sha256", True) is not None)
                 except OSError as exc:
                     diffs.append(f"警告：{spath} 無法寫入 outputStyle（{exc}），已略過")
                     continue
@@ -400,7 +476,7 @@ def apply_output_styles(
                 if not record["claude_extra"]:
                     del record["claude_extra"]
             if record_path and json.dumps(record, sort_keys=True) != before:
-                save(record_path, record)
+                save(record_path, record, backup=False)
     return diffs
 
 
@@ -492,10 +568,78 @@ def extra_entries(record: dict) -> dict:
     return out
 
 
+def _restore_settings_bytes(path: Path, settings: dict, entry: dict) -> bool:
+    """只採用這次安裝前的原檔，移除受管欄位後有任何內容變動就保留使用者的新設定。"""
+    backup = path.with_name(path.name + ".bak-omnikit")
+    if (
+        not entry.get("claude_original_sha256")
+        or _has_link_in_path(path)
+        or _has_link_in_path(backup)
+        or not backup.is_file()
+    ):
+        return False
+    try:
+        raw = retry(backup.read_bytes)
+        if hashlib.sha256(raw).hexdigest() != entry["claude_original_sha256"]:
+            return False
+        # Python 的 True == 1，須區分 JSON 的型別。
+        original = json.loads(raw)
+        # 移除最後一條受管規則時會一併刪掉容器。比對前只補回原本就空的欄位。
+        candidate = dict(settings)
+        for section in ("hooks", "permissions"):
+            if isinstance(original.get(section), dict) and isinstance(candidate.get(section, {}), dict):
+                values = dict(candidate.get(section, {}))
+                for key, value in original[section].items():
+                    if value == []:
+                        values.setdefault(key, [])
+                if values or not original[section]:
+                    candidate[section] = values
+        if json.dumps(original, sort_keys=True) != json.dumps(candidate, sort_keys=True):
+            return False
+    except (OSError, ValueError):
+        return False
+    current = retry(path.read_bytes)
+    if current != raw:
+        if settings and json.loads(current) != settings:
+            return False
+        atomic_write_bytes(path, raw)
+    return True
+
+
+_MODERN_RECORD_KEYS = ("claude_original_sha256", "claude_deny", "claude_statusline", "claude_output_style")
+_LEGACY_MANAGED_KEYS = ("claude_allow", "claude_deny", "claude_hooks", "claude_statusline", "claude_output_style")
+
+
+def _preexisting_allow_from_backup(settings_path: Path) -> set[str]:
+    """若安裝前備份存在且非連結，回傳原檔原本就已存在的 permissions.allow，避免退回舊清單時誤刪。"""
+    bak = settings_path.with_name(settings_path.name + ".bak-omnikit")
+    if not os.path.lexists(bak) or _has_link_in_path(bak) or not bak.is_file():
+        return set()
+    try:
+        doc = load(bak)
+        perms = doc.get("permissions") if isinstance(doc, dict) else None
+        allow = perms.get("allow") if isinstance(perms, dict) else None
+        return {r for r in allow if isinstance(r, str)} if isinstance(allow, list) else set()
+    except (OSError, ValueError, UnicodeDecodeError):
+        return set()
+
+
 def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = ROOT) -> list:
+    if _has_link_in_path(settings_path):
+        out = [f"略過 {settings_path}：路徑或其上層目錄為符號連結／junction，避免跨出邊界"]
+        if not _has_link_in_path(settings_path.parent):
+            out.extend(cleanup_settings_backup(settings_path))
+        return out
     has_entry = isinstance(entry, dict) and bool(entry)
     entry = entry if isinstance(entry, dict) else {}
-    ours = set(entry.get("claude_allow") or (rules(repo) + retired_rules(repo)))
+    # v1.0.0 起只要納管過就會寫入 claude_deny（即使是 []）或 statusline/output_style/original_sha256，
+    # 且只有在實際新增 allow 時才記 claude_allow；若已含現代鍵卻無 claude_allow，代表未加過 allow，絕不盲刪既有權限。
+    if any(k in entry for k in _MODERN_RECORD_KEYS):
+        legacy_rules: list[str] = []
+    else:
+        preexisting = _preexisting_allow_from_backup(settings_path)
+        legacy_rules = [r for r in (rules(repo) + retired_rules(repo)) if r not in preexisting]
+    ours = set(entry.get("claude_allow") or legacy_rules)
     # 安全拒絕規則精準擁有權：只移除 OmniKit 自己曾寫入並記錄於 claude_deny 的項目；
     # 若為空陣列（代表使用者安裝前自己就有同名規則）或從未記錄此目錄（entry is None），絕不盲刪使用者自訂防護。
     has_deny_rec = "claude_deny" in entry
@@ -503,10 +647,14 @@ def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = R
     ours_deny = set(raw_rec_deny) if has_deny_rec and isinstance(raw_rec_deny, list) else set()
     try:
         settings = load(settings_path)
-    except ValueError:
-        msg = (f"{settings_path} 不是合法的 JSON，沒有動；"
+    except (ValueError, OSError, UnicodeDecodeError):
+        msg = (f"{settings_path} 不是合法的 JSON 或無法讀取，沒有動；"
                f"請自己拿掉 {', '.join(sorted(ours | ours_deny))} 與 hooks 裡的 {'、'.join(SCRIPTS)}")
-        return [msg]
+        bak = settings_path.with_name(settings_path.name + ".bak-omnikit")
+        out = [msg]
+        if os.path.lexists(bak):
+            out.append(f"  安裝前的備份還在：{bak}（原設定檔無法讀取，未自動刪除，需要的話自己合併回去）")
+        return out
     perms = settings.get("permissions") if isinstance(settings.get("permissions"), dict) else {}
     allow = perms.get("allow") if isinstance(perms.get("allow"), list) else []
     deny = perms.get("deny") if isinstance(perms.get("deny"), list) else []
@@ -522,15 +670,21 @@ def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = R
         if any(r in known for r in deny):
             lines.append(f"保留未記錄目錄的 permissions.deny（{settings_path}），避免誤刪自訂安全規則；如須移除請手動檢視")
     if not (removed or removed_deny or hook_removed or sl_removed or style_removed):
+        lines.extend(cleanup_settings_backup(settings_path))
         return lines
     if removed:
         drop_allow(settings, ours)
     if removed_deny:
         drop_deny(settings, ours_deny)
     if settings:
-        save(settings_path, settings)
+        save(settings_path, settings, backup=False)
     elif settings_path.exists():
-        settings_path.unlink()
+        # 使用者原有的空物件也要保留。
+        restored = _restore_settings_bytes(settings_path, settings, entry)
+        if not restored:
+            settings_path.unlink()
+    if settings:
+        _restore_settings_bytes(settings_path, settings, entry)
     if removed:
         lines.append(f"已移除 Claude 的權限規則（{settings_path}）：{', '.join(removed)}")
     if removed_deny:
@@ -541,6 +695,7 @@ def uninstall_one(settings_path: Path, entry: dict | None = None, repo: Path = R
         lines.append(f"已還原或移除 OmniKit 的狀態列設定（{settings_path}）")
     if style_removed:
         lines.append(f"已移除 OmniKit 設定的 Claude outputStyle（{settings_path}）")
+    lines.extend(cleanup_settings_backup(settings_path))
     return lines
 
 
@@ -565,6 +720,16 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
     settings = load(settings_path)
     if not isinstance(settings, dict):
         raise TypeError(f"{settings_path} 頂層非 JSON 物件")
+    if "claude_original_sha256" not in entry:
+        # 舊版已接管的目錄以首次備份為準。移除仍須通過內容、型別與雜湊三項比對。
+        original = settings_path
+        backup = settings_path.with_name(settings_path.name + ".bak-omnikit")
+        if any(key in entry for key in _LEGACY_MANAGED_KEYS) and backup.is_file() and not _has_link_in_path(backup):
+            original = backup
+        entry["claude_original_sha256"] = (
+            hashlib.sha256(retry(original.read_bytes)).hexdigest()
+            if original.is_file() and not _has_link_in_path(original) else None
+        )
     perms = settings.get("permissions")
     if not isinstance(perms, dict):
         perms = {}
@@ -574,7 +739,7 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
     retired_set = set(retired)
     withdrawn = [
         r for r in allow
-        if (r in retired_set) or (r in listed and r not in wanted and (r in recorded or not recorded))
+        if (r in retired_set) or (r in listed and r not in wanted and r in recorded)
     ]
     if added:
         if not isinstance(settings.get("permissions"), dict):
@@ -615,7 +780,7 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
         settings, settings_path, entry, scripts_root=scripts_root, wrap_existing=not plugin_hooks
     )
     if added or withdrawn or deny_added or deny_withdrawn or hooked or statuslined:
-        save(settings_path, settings)
+        save(settings_path, settings, backup=entry["claude_original_sha256"] is not None)
     recorded.extend(r for r in added if r not in recorded)
     entry["claude_allow"] = [r for r in recorded if r not in withdrawn]
     if not entry["claude_allow"]:
@@ -626,7 +791,7 @@ def apply_one(settings_path: Path, entry: dict, listed: list, wanted: list, reti
     return added, withdrawn, deny_added, deny_withdrawn, hooked, statuslined
 
 
-def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path = ROOT, git=edition.hooks_path,
+def apply(settings_path: Path | None, record_path: Path | None, state: Path, repo: Path = ROOT, git=edition.hooks_path,
           extra_settings=(), plugin_hooks: bool | set[str] = False, scripts_root: Path | None = None) -> list:
     try:
         record = load(record_path) if record_path else {}
@@ -654,7 +819,7 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
                                  and edition.decided(state, edition.tool_of(r)) is None))
     if pending:
         lines.append(f"免問核准：{'、'.join(pending)} 還沒問過你，Claude Code 的權限規則沒有加；要同意就執行 {GRANT}")
-    targets = [(settings_path, record, "")]
+    targets = [(settings_path, record, "")] if settings_path is not None else []
     if extra_settings:
         extra = _unwrap_dict(record.get("claude_extra"))
         if extra is None:
@@ -696,7 +861,7 @@ def apply(settings_path: Path, record_path: Path | None, state: Path, repo: Path
         if not record["claude_extra"]:
             del record["claude_extra"]
     if record_path and json.dumps(record, sort_keys=True) != before:
-        save(record_path, record)
+        save(record_path, record, backup=False)
     if not changed:
         return [LATEST, *lines]
     return [*[c for c in changed if not c.startswith("已註冊")], *lines, *[c for c in changed if c.startswith("已註冊")]]

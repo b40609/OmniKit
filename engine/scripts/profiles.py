@@ -436,9 +436,21 @@ def with_block(old, block):
     return BLOCK.sub(lambda _: block, old, count=1) if BLOCK.search(old) else block + "\n" + old
 
 
+def _write_rule(path, content, *, in_place=False):
+    """text() 解碼時會去掉 UTF-8 BOM，改寫既有規則檔時保留它。"""
+    if path.is_file():
+        raw = retry(path.read_bytes)
+        # 空檔／空白檔也屬於使用者。移除時靠備份區分它與安裝器建立的檔案。
+        if not raw.decode("utf-8-sig").strip() and BLOCK.search(content):
+            backup(path)
+        if raw.startswith(b"\xef\xbb\xbf"):
+            content = "\ufeff" + content
+    return (write_in_place if in_place else write)(path, content)
+
+
 def connect_claude(claude_md, block):
     old = text(claude_md) if claude_md.exists() else ""
-    return write(claude_md, with_block(old, block))
+    return _write_rule(claude_md, with_block(old, block))
 
 
 def expand_home(value, home):
@@ -471,7 +483,7 @@ def connect_block(path, content, take_over):
     if new == old:
         return "unchanged", None
     saved = backup(path) if take_over and old.strip() and not BLOCK.search(old) else None
-    write_in_place(path, new)
+    _write_rule(path, new, in_place=True)
     return "updated", saved
 
 
@@ -490,7 +502,12 @@ def disconnect_antigravity(gemini_md, agents_md=None):
     """拿掉 Antigravity 兩份全域規則檔（AGENTS.md 共用、GEMINI.md 個人）的受管區塊。"""
     agents_md = agents_md or gemini_md.with_name("AGENTS.md")
     lines = []
-    if agents_md.exists() and gemini_md.exists():
+    if (
+        agents_md.exists()
+        and gemini_md.exists()
+        and not homes.has_link_in_path(agents_md)
+        and not homes.has_link_in_path(gemini_md)
+    ):
         try:
             if os.path.samefile(agents_md, gemini_md):
                 retry(agents_md.unlink)
@@ -534,34 +551,41 @@ def connect_antigravity(gemini_md, shared_content, personal_content, take_over, 
         if grab_agents and old_agents.strip() and not BLOCK.search(old_agents):
             saved_a = backup(agents_md)
             saved_notes.append(f"已備份原本的 Antigravity AGENTS.md：{saved_a}")
-        write(agents_md, new_agents)
+        _write_rule(agents_md, new_agents)
     elif skip_agents:
         saved_notes.append(f"{agents_md} 已有非 OmniKit 內容且未帶受管區塊，沒有覆寫；共用規則未寫入")
     if new_gemini != old_gemini:
         if take_over and old_gemini.strip() and not BLOCK.search(old_gemini):
             saved_g = backup(gemini_md)
             saved_notes.append(f"已備份原本的 Antigravity 規則：{saved_g}")
-        write_in_place(gemini_md, new_gemini)
+        _write_rule(gemini_md, new_gemini, in_place=True)
     return ("updated" if (new_agents != old_agents or new_gemini != old_gemini) else "unchanged"), saved_notes
 def disconnect_block(path):
     """原地拿掉受管區塊，回傳訊息。只剩區塊時：有安裝前的備份就還原，沒有（OmniKit 建的）就刪掉；
-    還有別的內容時：跟備份一樣，多餘的備份也刪掉。"""
+    還有別的內容時：跟備份一樣，多餘的備份也刪掉。路徑或其祖先含符號連結／junction 時略過不穿透。"""
+    if homes.has_link_in_path(path):
+        return [f"略過 {path}：路徑或其上層目錄為符號連結／junction，避免跨出邊界"]
     if not path.exists() or not BLOCK.search(text(path)):
         return []
     rest = BLOCK.sub("", text(path), count=1)
     rest = rest.removeprefix("\n")
     saved = path.with_name(path.name + ".pre-omnikit")
+    saved_safe = saved.exists() and not homes.has_link_in_path(saved)
     if not rest.strip():
-        if saved.exists():
+        if saved_safe:
             write_in_place(path, saved.read_bytes())
             retry(saved.unlink)
             return [f"已拿掉 {path} 的 OmniKit 區塊，還原安裝前的內容"]
+        if saved.exists():
+            return [f"略過刪除 {path}：偵測到備份檔 {saved} 為連結，未自動還原或刪除"]
         retry(path.unlink)
         return [f"已刪除只剩 OmniKit 區塊的 {path}"]
-    write_in_place(path, rest)
+    _write_rule(path, rest, in_place=True)
     lines = [f"已拿掉 {path} 的 OmniKit 區塊"]
     if saved.exists():
-        if saved.read_bytes() == rest.encode("utf-8"):
+        if not saved_safe:
+            lines.append(f"  安裝前的備份還在：{saved}（偵測到連結，未自動刪除，需要的話自己處理）")
+        elif saved.read_bytes() == path.read_bytes():
             retry(saved.unlink)
         else:
             lines.append(f"  安裝前的備份還在：{saved}，需要的話自己合併回去")

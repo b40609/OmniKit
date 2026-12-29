@@ -156,17 +156,80 @@ function Get-Uv {
 
 function Get-FileText($path) { if (Test-Path $path) { [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) } else { '' } }
 
-# 跟 sync.py 的 detect_agents 一樣：看設定資料夾或 PATH 上的指令
+function Expand-UserPath([string]$raw) {
+  if (-not $raw) { return '' }
+  $v = $raw.Trim()
+  if ($v -eq '~') { return $env:USERPROFILE }
+  if ($v.StartsWith('~/') -or $v.StartsWith('~\')) { return Join-Path $env:USERPROFILE $v.Substring(2) }
+  return [Environment]::ExpandEnvironmentVariables($v)
+}
+
+# 跟 sync.py 的 detect_agents 與 homes.py 對齊：看設定資料夾、PATH 指令、環境變數、config.json 與 T3 Code 實例
 function Get-Agents {
   $has = { param($dirs, $commands)
-    foreach ($d in $dirs) { if (Test-Path (Join-Path $env:USERPROFILE $d)) { return $true } }
+    foreach ($d in $dirs) { if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE $d)) { return $true } }
     foreach ($c in $commands) { if (Get-Command $c -ErrorAction SilentlyContinue) { return $true } }
     return $false
   }
+  $configured = @{}
+  $blockedMem = [IO.Path]::GetFullPath((Join-Path $env:USERPROFILE '.claude-mem')).TrimEnd('\')
+  $addIfDir = { param($agent, $rawPath)
+    $p = Expand-UserPath $rawPath
+    if (-not $p) { return }
+    try {
+      $full = [IO.Path]::GetFullPath($p).TrimEnd('\')
+      if ($full -ieq $blockedMem) { return }
+      if (Test-Path -LiteralPath $full -PathType Container) { $configured[$agent] = $true }
+    } catch { }
+  }
+  if ($env:CLAUDE_CONFIG_DIR) { & $addIfDir 'claude-code' $env:CLAUDE_CONFIG_DIR }
+  if ($env:CODEX_HOME) { & $addIfDir 'codex' $env:CODEX_HOME }
+  $cfgPath = Join-Path $StateDir 'config.json'
+  if (Test-Path -LiteralPath $cfgPath) {
+    try {
+      $cfgDoc = Get-FileText $cfgPath | ConvertFrom-Json
+      foreach ($p in @($cfgDoc.claude_homes)) { if ($p -is [string]) { & $addIfDir 'claude-code' $p } }
+      foreach ($p in @($cfgDoc.codex_homes)) { if ($p -is [string]) { & $addIfDir 'codex' $p } }
+    } catch { }
+  }
+  $hasT3Agy = $false
+  $t3Base = if ($env:T3CODE_HOME -and $env:T3CODE_HOME.Trim()) { Expand-UserPath $env:T3CODE_HOME } else { Join-Path $env:USERPROFILE '.t3' }
+  $t3Userdata = Join-Path $t3Base 'userdata'
+  $t3Settings = Join-Path $t3Userdata 'settings.json'
+  $t3Init = (Test-Path -LiteralPath $t3Settings -PathType Leaf) -or
+    (Test-Path -LiteralPath (Join-Path $t3Userdata 'environment-id') -PathType Leaf) -or
+    (Test-Path -LiteralPath (Join-Path $t3Userdata 'providers\antigravity') -PathType Container)
+  if ($t3Init) {
+    if (Test-Path -LiteralPath $t3Settings -PathType Leaf) {
+      try {
+        $t3Doc = Get-FileText $t3Settings | ConvertFrom-Json
+        $insts = $t3Doc.providerInstances
+        $hasDefaultAgyKey = $false
+        if ($null -ne $insts -and ($insts -is [PSCustomObject])) {
+          foreach ($prop in $insts.PSObject.Properties) {
+            if ($prop.Name -eq 'antigravity') { $hasDefaultAgyKey = $true }
+            $inst = $prop.Value
+            if ($null -eq $inst) { continue }
+            $drv = [string]$inst.driver
+            if ($drv -eq 'antigravity') { $hasT3Agy = $true }
+            elseif ($drv -eq 'claudeAgent' -and $inst.config -and ($inst.config.homePath -is [string])) {
+              & $addIfDir 'claude-code' $inst.config.homePath
+            }
+            elseif ($drv -eq 'codex' -and $inst.config -and ($inst.config.homePath -is [string])) {
+              & $addIfDir 'codex' $inst.config.homePath
+            }
+          }
+        }
+        if (-not $hasDefaultAgyKey) { $hasT3Agy = $true }
+      } catch { }
+    } else {
+      $hasT3Agy = $true
+    }
+  }
   $found = @()
-  if (& $has @('.claude') @('claude')) { $found += 'claude-code' }
-  if (& $has @('.codex') @('codex')) { $found += 'codex' }
-  if (& $has @('.gemini\config', '.gemini\antigravity') @('agy', 'antigravity')) { $found += 'antigravity' }
+  if ((& $has @('.claude') @('claude')) -or $configured['claude-code']) { $found += 'claude-code' }
+  if ((& $has @('.codex') @('codex')) -or $configured['codex']) { $found += 'codex' }
+  if ((& $has @('.gemini\config', '.gemini\antigravity') @('agy', 'antigravity')) -or $hasT3Agy) { $found += 'antigravity' }
   return $found
 }
 
@@ -201,7 +264,9 @@ function Install-PinnedZip($url, $sha256, $exeNames, $dest) {
     Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
     $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
     if ($hash -ne $sha256) { throw "SHA256 不符：預期 $sha256，實際 $hash" }
-    Expand-Archive -Path $zip -DestinationPath (Join-Path $tmp 'x') -Force
+    # 精簡 Windows 映像可能缺少 Microsoft.PowerShell.Archive 的語系檔。
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, (Join-Path $tmp 'x'))
     New-Item -ItemType Directory -Force -Path $dest | Out-Null
     foreach ($name in $exeNames) {
       $found = Get-ChildItem -Recurse -File (Join-Path $tmp 'x') -Filter $name | Select-Object -First 1
@@ -214,6 +279,19 @@ function Install-PinnedZip($url, $sha256, $exeNames, $dest) {
   }
 }
 
+# 安全探測既有工具版本：執行檔損毀或遭防毒攔截（Access is denied）時接住例外，避免在 Stop 模式下直接中斷
+function Test-ToolVersion([string]$exe, [string[]]$verArgs, [string]$expectedVersion) {
+  if (-not (Test-Path -LiteralPath $exe)) {
+    return [pscustomobject]@{ Exists = $false; Matched = $false; Error = $null }
+  }
+  try {
+    $out = (& $exe @verArgs 2>$null | Out-String)
+    return [pscustomobject]@{ Exists = $true; Matched = ($out -match [regex]::Escape($expectedVersion)); Error = $null }
+  } catch {
+    return [pscustomobject]@{ Exists = $true; Matched = $false; Error = $_.Exception.Message }
+  }
+}
+
 # 名冊驗證、接上 agent 等 Python 腳本用 uv 執行
 function Install-Uv {
   $onPath = Get-Command uv -ErrorAction SilentlyContinue
@@ -221,9 +299,13 @@ function Install-Uv {
     Write-Host "沿用這台已有的 uv：$($onPath.Source)"
     return
   }
-  if ((Test-Path $UvExe) -and ((& $UvExe --version 2>$null) -match [regex]::Escape($UvVersion))) {
+  $probe = Test-ToolVersion $UvExe @('--version') $UvVersion
+  if ($probe.Matched) {
     Write-Host "uv $UvVersion 已安裝：$UvExe"
     return
+  }
+  if ($probe.Error) {
+    Write-Warning "無法執行既有的 uv（$UvExe）：$($probe.Error)，嘗試重新安裝"
   }
   $triple = if ($Arch -eq 'arm64') { 'aarch64' } else { 'x86_64' }
   $url = "https://github.com/astral-sh/uv/releases/download/$UvVersion/uv-$triple-pc-windows-msvc.zip"
@@ -238,9 +320,13 @@ function Install-Gh {
     Write-Host "沿用這台已有的 gh：$($onPath.Source)"
     return
   }
-  if ((Test-Path $GhExe) -and ((& $GhExe --version 2>$null) -match [regex]::Escape($GhVersion))) {
+  $probe = Test-ToolVersion $GhExe @('--version') $GhVersion
+  if ($probe.Matched) {
     Write-Host "gh $GhVersion 已安裝：$GhExe"
     return
+  }
+  if ($probe.Error) {
+    Write-Warning "無法執行既有的 gh（$GhExe）：$($probe.Error)，嘗試重新安裝"
   }
   $url = "https://github.com/cli/cli/releases/download/v$GhVersion/gh_${GhVersion}_windows_$Arch.zip"
   Install-PinnedZip $url $GhSha256[$Arch] @('gh.exe') $GhDir
@@ -249,14 +335,29 @@ function Install-Gh {
 
 # 公開 repo 的金鑰外洩檢查：pre-commit hook 用它掃這次要 commit 的變動
 function Install-Gitleaks {
-  if ((Test-Path $GitleaksExe) -and ((& $GitleaksExe version 2>$null) -match [regex]::Escape($GitleaksVersion))) {
+  $probe = Test-ToolVersion $GitleaksExe @('version') $GitleaksVersion
+  if ($probe.Matched) {
     Write-Host "gitleaks $GitleaksVersion 已安裝：$GitleaksExe"
     return
   }
+  if ($probe.Error) {
+    Write-Warning "無法執行既有的 gitleaks（$GitleaksExe）：$($probe.Error)。若為防毒軟體攔截，請將該路徑加入放行清單；將嘗試重新安裝。"
+  }
   $platform = if ($Arch -eq 'arm64') { 'arm64' } else { 'x64' }
   $url = "https://github.com/gitleaks/gitleaks/releases/download/v$GitleaksVersion/gitleaks_${GitleaksVersion}_windows_$platform.zip"
-  Install-PinnedZip $url $GitleaksSha256[$Arch] @('gitleaks.exe') $GitleaksDir
-  Write-Host "已安裝 gitleaks $GitleaksVersion：$GitleaksExe"
+  try {
+    Install-PinnedZip $url $GitleaksSha256[$Arch] @('gitleaks.exe') $GitleaksDir
+    Write-Host "已安裝 gitleaks $GitleaksVersion：$GitleaksExe"
+  } catch {
+    $msg = "$($_.Exception.Message)"
+    $isAccessBlocked = ($_.Exception -is [UnauthorizedAccessException]) -or
+      ($msg -match 'Access.*denied|拒絕存取|being used by another process')
+    if ($isAccessBlocked -and ($msg -notmatch 'SHA256')) {
+      Write-Warning "gitleaks 寫入或覆寫遭攔截（$msg），略過 gitleaks 更新並繼續安裝；請將 $GitleaksDir 加入防毒放行清單後再重跑。"
+      return
+    }
+    throw
+  }
 }
 
 # fork 出來的 repo，看板連結與 marketplace 名稱要換成自己的；
@@ -379,7 +480,9 @@ function Get-LegacyProfiles {
   $root = Join-Path $Repo 'data\profiles'
   if (-not (Test-Path -LiteralPath $root)) { return @() }
   # git 印出的是相對於 repo 的路徑；不轉向 stderr（PowerShell 5.1 在 Stop 模式下會當成錯誤丟出）
-  $tracked = @(git -C $Repo ls-files -- data/profiles | ForEach-Object { ($_ -split '/')[2] } | Select-Object -Unique)
+  $tracked = if (Get-Command git -ErrorAction SilentlyContinue) {
+    @(git -C $Repo ls-files -- data/profiles | ForEach-Object { ($_ -split '/')[2] } | Select-Object -Unique)
+  } else { @() }
   return @(Get-ChildItem -LiteralPath $root -Directory | Where-Object {
       $_.Name -cmatch '^[a-z0-9]+(-[a-z0-9]+)*$' -and $_.Name -notin $tracked -and
       (Test-Path -LiteralPath (Join-Path $_.FullName 'answers.json'))
@@ -405,24 +508,29 @@ function Connect-Agents($mode = 'standard') {
 
 # 只留下 OmniKit 的受管區塊；舊內容先備份
 function Clear-OldClaudeRules {
+  if (-not (Test-Path -LiteralPath $ClaudeMd)) { return }
+  $bytes = [IO.File]::ReadAllBytes($ClaudeMd)
+  $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191
   $text = [IO.File]::ReadAllText($ClaudeMd, [Text.Encoding]::UTF8)
   $block = [regex]::Match($text, $BlockPattern).Value
   if ($text.Trim() -eq $block) { return }
   $backup = Backup-File $ClaudeMd
-  [IO.File]::WriteAllText($ClaudeMd, $block + "`n", (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllText($ClaudeMd, $block + "`n", (New-Object Text.UTF8Encoding($hasBom)))
   Write-Host "已移除 CLAUDE.md 受管區塊以外的舊規則，備份在 $backup"
 }
 
 # 標準安裝鎖定穩定發行 tag（v*），不跟著 main 開發中 commit 浮動；-Dev 開發模式維持目前工作分支。
 # 不用 2>$null：PowerShell 5.1 在 Stop 模式下會把原生指令的 stderr 當成錯誤丟出。
 function Get-LatestReleaseTag($repoPath) {
-  $tags = @(git -C $repoPath tag -l 'v*' --sort=-v:refname | Where-Object { $_ -and $_.Trim() })
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $null }
+  $tags = @(git -C $repoPath tag -l 'v*' --sort=-v:refname | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' })
   if ($tags.Count -gt 0) { return $tags[0].Trim() }
   return $null
 }
 
 function Get-CurrentTag($repoPath) {
-  $tags = @(git -C $repoPath tag --points-at HEAD | Where-Object { $_ -and $_.Trim() })
+  if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return $null }
+  $tags = @(git -C $repoPath tag --points-at HEAD | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' })
   if ($tags.Count -gt 0) { return $tags[0].Trim() }
   return $null
 }
@@ -626,7 +734,7 @@ function Show-InstallPlan {
     }
   }
 
-  if ($mode -eq 'dev') {
+  if ($mode -eq 'dev' -and (Get-Command git -ErrorAction SilentlyContinue)) {
     $url = git -C $Repo remote get-url origin
     $config = [IO.File]::ReadAllText((Join-Path $Repo 'data\omnikit.yaml'), [Text.Encoding]::UTF8)
     if ($url -match 'github\.com[:/]([^/]+)/([^/]+?)(\.git)?/?$' -and $config -notmatch "(?m)^repo: $([regex]::Escape("$($Matches[1])/$($Matches[2])"))\s*$") {
@@ -748,7 +856,7 @@ function Show-InstallPlan {
   if ($agents -contains 'antigravity') {
     $plan += 'Antigravity 護欄 hooks：透過 ~/.gemini/config/plugins/omnikit/hooks.json（與各 T3 實例）掛載確定性護欄'
   }
-  $hooksOn = (git -C $Repo config --get core.hooksPath) -eq '.githooks'
+  $hooksOn = if (Get-Command git -ErrorAction SilentlyContinue) { (git -C $Repo config --get core.hooksPath) -eq '.githooks' } else { $false }
   if ($mode -eq 'dev' -and -not $hooksOn) {
     $plan += '這個 repo 改用 .githooks：commit 前掃金鑰、驗證名冊；改到規則、skills、MCP 等檔案時自動同步'
   } elseif ($mode -ne 'dev' -and $hooksOn) {
@@ -858,6 +966,8 @@ function Invoke-SelfTest {
       [IO.File]::WriteAllText((Join-Path $tagRepo 'f.txt'), "dev`n", (New-Object Text.UTF8Encoding($false)))
       git -C $tagRepo commit --quiet -am 'c4-dev'
       $devBranch = (git -C $tagRepo branch --show-current).Trim()
+      git -C $tagRepo tag v1.0.0-rc.1
+      Check '自動選版排除預覽版及非發行標籤' ($null -eq (Get-CurrentTag $tagRepo) -and (Get-LatestReleaseTag $tagRepo) -eq 'v0.10.0')
       Check 'Get-LatestReleaseTag：語意版本自然排序 v0.10.0 > v0.2.0' ((Get-LatestReleaseTag $tagRepo) -eq 'v0.10.0')
       $mRes = Switch-ReleaseTag 'dev' ''
       Check 'Switch-ReleaseTag dev：維持原分支不切換' ($null -eq $mRes -and (git -C $tagRepo branch --show-current).Trim() -eq $devBranch)
@@ -932,6 +1042,10 @@ if mode == "locked" or (mode == "locked-once" and runs == 1):
 if mode == "other":
     sys.stderr.buffer.write("找不到 profile「nope」（自我測試）\n".encode())
     sys.exit(1)
+if mode == "python":
+    import os
+    print(os.environ.get("UV_PYTHON", ""))
+    sys.exit(0)
 print(json.dumps(sys.argv[3:]))
 '@, $utf8)
     $UvRetrySeconds = 0  # 只在這個函式裡：自我測試不用真的等
@@ -941,6 +1055,9 @@ print(json.dumps(sys.argv[3:]))
       $runs = if (Test-Path -LiteralPath $counter) { [int][IO.File]::ReadAllText($counter) } else { 0 }
       $r | Add-Member -NotePropertyName Runs -NotePropertyValue $runs -PassThru
     }
+    $r = & $runFake 'python'
+    $expectedPython = if ($env:UV_PYTHON) { $env:UV_PYTHON } else { '>=3.11,<3.15' }
+    Check '安裝子行程選用有 PyYAML wheel 的 Python，保留明確指定的版本' ($r.Code -eq 0 -and $r.Output.Trim() -eq $expectedPython)
     $r = & $runFake 'locked-once'
     Check 'uv 的暫存執行檔被防毒鎖住一次：等一下重試，第二次就成功' ($r.Code -eq 0 -and $r.Retried -and $r.Runs -eq 2)
     $r = & $runFake 'locked'
@@ -1040,7 +1157,8 @@ if ($WarnOnlyNpm) {
 if ($WhatIf) {
   if (-not $PreflightOk) { Write-Host '注意：安裝前檢查沒通過，照上面的處理方式處理好之前，實際安裝會停在這一步。'; Write-Host '' }
   Show-InstallPlan
-  return
+  if (-not $PreflightOk -or $ProfileProblem) { exit 1 }
+  exit 0
 }
 if (-not $PreflightOk) {
   Write-Host '安裝前檢查沒通過，什麼都沒有下載或寫入。照上面的處理方式處理好再重跑。'

@@ -63,6 +63,7 @@ import hook_python
 import omnikit_version
 import profiles
 import statedir
+from file_lock import atomic_write_bytes
 from fsretry import retry
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -221,8 +222,18 @@ def remove_legacy_skill_copy(dest: Path, ref_src: Path | None) -> bool:
     return True
 
 
-def atomic_write_json(path: Path, doc: dict) -> bool:
-    raw = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+def atomic_write_json(path: Path, doc: dict, *, preserve_encoding: bool = False) -> bool:
+    newline = "\n"
+    has_bom = False
+    if preserve_encoding and path.is_file() and not is_link(path):
+        try:
+            existing = retry(path.read_bytes)
+            newline = "\r\n" if b"\r\n" in existing else "\n"
+            has_bom = existing.startswith(b"\xef\xbb\xbf")
+        except OSError:
+            pass
+    rendered = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+    raw = rendered.replace("\n", newline).encode("utf-8-sig" if has_bom else "utf-8")
     if path.exists() and retry(path.read_bytes) == raw:
         return False
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -322,11 +333,12 @@ def real_env() -> Env:
 
 def detect_agents(env: Env) -> list[str]:
     found = []
-    if (env.home / ".claude").is_dir() or env.which("claude"):
+    configured = {f.agent for f in homes.discover(env.home, env.environ) if f.writable and f.path.is_dir()}
+    if (env.home / ".claude").is_dir() or env.which("claude") or "claude-code" in configured:
         found.append("claude-code")
-    if (env.home / ".codex").is_dir() or env.which("codex"):
+    if (env.home / ".codex").is_dir() or env.which("codex") or "codex" in configured:
         found.append("codex")
-    has_t3_agy = any(isinstance(i, dict) and i.get("driver") == "antigravity" for i in homes.t3_instances(env.home).values())
+    has_t3_agy = any(isinstance(i, dict) and i.get("driver") == "antigravity" for i in homes.t3_instances(env.home, env.environ).values())
     if (env.home / ".gemini" / "config").is_dir() or (env.home / ".gemini" / "antigravity").is_dir() or env.which("agy") or has_t3_agy:
         found.append("antigravity")
     return found
@@ -377,8 +389,9 @@ def ensure_current_clone(repo: Path, state: Path, dev: bool = False, check_only:
             )
         except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError) as exc:
             return real_repo, [f"警告：建立 {cur} 失敗（{str(exc)[:120]}），暫時直接參照 {real_repo}"]
-        if r.returncode != 0:
-            return real_repo, [f"警告：建立 {cur} 失敗（{(r.stderr or '').strip()[:120]}），暫時直接參照 {real_repo}"]
+        if r.returncode != 0 or not _valid_current_clone(cur):
+            detail = (r.stderr or "").strip()[:120] or "克隆結果缺少必要檔案（來源倉庫可能尚無提交）"
+            return real_repo, [f"警告：建立 {cur} 失敗（{detail}），暫時直接參照 {real_repo}"]
         return cur, [f"已建立乾淨參照副本：{cur}"]
     try:
         r1 = subprocess.run(["git", "-C", str(cur), "fetch", "--quiet", str(real_repo), "HEAD"], env=git_env, capture_output=True, timeout=30, check=False)
@@ -386,7 +399,7 @@ def ensure_current_clone(repo: Path, state: Path, dev: bool = False, check_only:
                             env=git_env, capture_output=True, timeout=30, check=False) if r1.returncode == 0 else r1
     except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError) as exc:
         return real_repo, [f"警告：更新 {cur} 失敗（{str(exc)[:120]}），暫時直接參照 {real_repo}"]
-    return (cur, []) if r2.returncode == 0 else (real_repo, [f"警告：更新 {cur} 失敗，暫時直接參照 {real_repo}"])
+    return (cur, []) if (r2.returncode == 0 and _valid_current_clone(cur)) else (real_repo, [f"警告：更新 {cur} 失敗，暫時直接參照 {real_repo}"])
 
 
 def load_mcp_manifest_full(root: Path) -> tuple[dict[str, dict], set[str]]:
@@ -434,10 +447,18 @@ def sync_dir_junctions(
     check_only: bool = False,
     *,
     managed_roots: tuple[Path, ...] = (),
+    notes: list[str] | None = None,
 ) -> list[str]:
     """在 Claude 或 Codex 的 skills 目錄對帳 omnikit-*、ok、omnikit、ambitious 與已退役 ok-* 別名的 Directory Junctions。"""
     diffs = []
     wanted_set = set(wanted)
+
+    def _record_skip(msg: str) -> None:
+        if notes is not None:
+            notes.append(msg)
+        elif not check_only:
+            diffs.append(msg)
+
     if skills_dir.is_dir():
         for item in sorted(skills_dir.iterdir()):
             nm = item.name
@@ -453,21 +474,24 @@ def sync_dir_junctions(
                 else:
                     diffs.append(f"移除多餘 skill：{item}")
                     if not check_only and not remove_legacy_skill_copy(item, src_root / nm):
-                        diffs.append(f"保留含手改內容的舊複製品：{item}")
+                        _record_skip(f"保留含手改內容的舊複製品：{item}")
     for nm in wanted:
         src = src_root / nm
         dest = skills_dir / nm
         if is_link(dest) and same_path(link_target(dest), src):
             continue
         if is_link(dest) and not _is_managed_skill_link(dest, src_root, managed_roots):
-            diffs.append(f"略過非 OmniKit 的同名連結：{dest}")
+            _record_skip(f"略過非 OmniKit 的同名連結：{dest}")
+            continue
+        if not is_link(dest) and dest.exists() and not _can_remove_legacy_skill_copy(dest, src)[0]:
+            _record_skip(f"略過非 OmniKit 或已手改的實體目錄：{dest}")
             continue
         diffs.append(f"連結 skill：{dest} -> {src}")
         if not check_only:
             if is_link(dest):
                 remove_dir_link(dest)
             elif dest.exists() and not remove_legacy_skill_copy(dest, src):
-                diffs.append(f"略過非 OmniKit 或已手改的實體目錄：{dest}")
+                _record_skip(f"略過非 OmniKit 或已手改的實體目錄：{dest}")
                 continue
             make_dir_link(src, dest)
     return diffs
@@ -497,7 +521,9 @@ def discover_user_claude_skills(home: Path, repo: Path, state: Path) -> dict[str
 
 def sync_user_claude_skills(home: Path, claude_dirs: list[Path], repo: Path, state: Path, check_only: bool = False) -> list[str]:
     """無帳本鏡像 ~/.claude/skills 的使用者自裝 skill 至其他 Claude 設定目錄（如 .claude-b、.claude-c）。"""
-    extras = [d for d in claude_dirs[1:] if not same_path(d, home / ".claude")]
+    if not (home / ".claude").is_dir():
+        return []
+    extras = [d for d in claude_dirs if not same_path(d, home / ".claude")]
     if not extras:
         return []
     wanted = discover_user_claude_skills(home, repo, state)
@@ -540,7 +566,7 @@ def sync_user_claude_skills(home: Path, claude_dirs: list[Path], repo: Path, sta
 
 
 def unmirror_user_claude_skills(home: Path, claude_dirs: list[Path], repo: Path, state: Path) -> list[str]:
-    extras = [d for d in claude_dirs[1:] if not same_path(d, home / ".claude")]
+    extras = [d for d in claude_dirs if not same_path(d, home / ".claude")]
     if not extras:
         return []
     wanted = discover_user_claude_skills(home, repo, state)
@@ -548,7 +574,7 @@ def unmirror_user_claude_skills(home: Path, claude_dirs: list[Path], repo: Path,
     lines = []
     for cdir in extras:
         sdir = cdir / "skills"
-        if not sdir.is_dir():
+        if not sdir.is_dir() or homes.has_link_in_path(sdir, stop_at=cdir):
             continue
         removed = []
         for item in sorted(sdir.iterdir(), key=lambda x: x.name):
@@ -729,7 +755,7 @@ def _sync_single_agy_skills_file(
     if new_doc != doc or not has_valid_file:
         diffs.append(f"更新 {label}：{want_path}")
         if not check_only:
-            atomic_write_json(sj, new_doc)
+            atomic_write_json(sj, new_doc, preserve_encoding=True)
     return diffs, True
 
 
@@ -996,7 +1022,9 @@ def _claude_marketplace_args(source: dict) -> list[str] | None:
 
 def sync_user_claude_plugins(env: Env, claude_dirs: list[Path], check_only: bool = False) -> list[str]:
     """將 ~/.claude 啟用中的第三方 plugin（排除 omnikit@omnikit-local）鏡像補齊至其他 Claude 設定目錄。"""
-    extras = [d for d in claude_dirs[1:] if not same_path(d, env.home / ".claude")]
+    if not (env.home / ".claude").is_dir():
+        return []
+    extras = [d for d in claude_dirs if not same_path(d, env.home / ".claude")]
     if not extras:
         return []
     primary = env.home / ".claude"
@@ -1058,8 +1086,36 @@ def sync_user_claude_plugins(env: Env, claude_dirs: list[Path], check_only: bool
     return diffs
 
 
+def _same_mcp_command(entry, spec, *, agent: str | None = None):
+    """同名不代表同一個 MCP：除 command 與 args 外，若帶有自訂 env 或其他未宣告欄位，一律視為使用者自訂而保留。"""
+    if not isinstance(entry, dict) or not isinstance(spec, dict):
+        return False
+    if entry.get("command") != spec.get("command"):
+        return False
+    raw_args = entry.get("args", [])
+    if not isinstance(raw_args, list) or raw_args != list(spec.get("args") or []):
+        return False
+    spec_env = dict(spec.get("env") or {})
+    if "env" in entry:
+        if not isinstance(entry["env"], dict) or entry["env"] != spec_env:
+            return False
+    elif spec_env:
+        return False
+    codex_opts = dict((spec.get("options") or {}).get("codex") or {})
+    for k, v in entry.items():
+        if k in ("command", "args", "env"):
+            continue
+        if k == "type" and agent in (None, "claude") and v == "stdio":
+            continue
+        if agent in (None, "codex") and k in codex_opts and v == codex_opts[k]:
+            continue
+        return False
+    return True
+
+
 def sync_claude_plugin_and_settings(env: Env, claude_dirs: list[Path], target_root: Path,
-                                    servers: dict[str, dict], check_only: bool = False) -> list[str]:
+                                    servers: dict[str, dict], check_only: bool = False, *,
+                                    primary_included: bool = True) -> list[str]:
     diffs = []
     scripts_root = target_root / "engine" / "scripts"
     claude_exe = env.which("claude")
@@ -1122,7 +1178,7 @@ def sync_claude_plugin_and_settings(env: Env, claude_dirs: list[Path], target_ro
                 cdoc = read_json_nobom(cjson)
                 mservers = cdoc.get("mcpServers")
                 managed_names = {n for n, s in servers.items() if "claude" in (s.get("targets") or [])}
-                if isinstance(mservers, dict) and (hit := managed_names & set(mservers)):
+                if isinstance(mservers, dict) and (hit := {n for n in managed_names if _same_mcp_command(mservers.get(n), servers[n], agent="claude")}):
                     diffs.append(f"清理 {cjson} 舊版頂層重複 MCP：{', '.join(sorted(hit))}")
                     if not check_only:
                         for n in hit:
@@ -1130,9 +1186,13 @@ def sync_claude_plugin_and_settings(env: Env, claude_dirs: list[Path], target_ro
                         atomic_write_json(cjson, cdoc)
             except ValueError:
                 pass
-    if not check_only:
-        primary = claude_dirs[0] / "settings.json"
-        extras = [d / "settings.json" for d in claude_dirs[1:]]
+    if not check_only and claude_dirs:
+        if primary_included:
+            primary: Path | None = claude_dirs[0] / "settings.json"
+            extras = [d / "settings.json" for d in claude_dirs[1:]]
+        else:
+            primary = None
+            extras = [d / "settings.json" for d in claude_dirs]
         diffs.extend(claude_allow.apply(
             primary, env.state / "install-record.json", env.state, repo=env.repo,
             extra_settings=extras, plugin_hooks=plugin_ok_dirs, scripts_root=scripts_root,
@@ -1228,6 +1288,7 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
     replaced = False
     inserted = False
     skipping_val = False
+    collapse_blank = False
     ml_delim: str | None = None
 
     for line in lines:
@@ -1236,6 +1297,10 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
             if ml_delim is None:
                 skipping_val = False
             continue
+        if collapse_blank:
+            collapse_blank = False
+            if not line.strip() and out and not out[-1].strip():
+                continue
         if in_top and ml_delim is None:
             tpath = _parse_toml_table_path(line)
             if tpath is not None:
@@ -1244,8 +1309,13 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
                     at = len(out)
                     while at and not out[at - 1].strip():
                         at -= 1
-                    at = at - 1 if at and out[at - 1].strip() == CODEX_MCP_BEGIN else len(out)
-                    out[at:at] = [f"{key} = {json.dumps(value)}", ""]
+                    if at and out[at - 1].strip() == CODEX_MCP_BEGIN:
+                        out[at - 1:at - 1] = [f"{key} = {json.dumps(value)}", ""]
+                    elif at < len(out):
+                        # 頂層與第一個 [table] 之間已有空行：緊接在既有頂層鍵之後插入，複用原本的空行分隔
+                        out[at:at] = [f"{key} = {json.dumps(value)}"]
+                    else:
+                        out[at:at] = [f"{key} = {json.dumps(value)}", ""]
                     inserted = True
                 in_top = False
                 out.append(line)
@@ -1258,6 +1328,8 @@ def set_codex_top_level_key_toml(txt: str, key: str, value: str | None) -> str:
                 if value is not None and not replaced:
                     out.append(f"{key} = {json.dumps(value)}")
                     replaced = True
+                elif value is None:
+                    collapse_blank = True
                 continue
         out.append(line)
         ml_delim = _advance_toml_multiline_state(line, ml_delim)
@@ -1317,6 +1389,9 @@ def sync_codex_model_verbosity(
     try:
         for cdir in codex_dirs:
             cfg_path = cdir / "config.toml"
+            if homes.has_link_in_path(cfg_path):
+                diffs.append(f"警告：{cfg_path} 或其上層目錄為符號連結／junction，略過同步 model_verbosity 以避免跨出邊界")
+                continue
             norm_key = os.path.normcase(str(homes.canonical(cfg_path)))
             if not cfg_path.exists() and (not target or not cdir.is_dir()):
                 if target is None and not check_only:
@@ -1403,7 +1478,7 @@ def sync_codex_model_verbosity(
             else:
                 record.pop("codex_model_verbosity", None)
             if record_path and json.dumps(record, sort_keys=True) != before:
-                claude_allow.save(record_path, record)
+                claude_allow.save(record_path, record, backup=False)
     return diffs
 
 
@@ -1414,6 +1489,7 @@ def sync_native_output_budget(
     codex_dirs: list[Path],
     *,
     check_only: bool = False,
+    claude_primary_included: bool = True,
 ) -> list[str]:
     """對接三家原生精簡輸出設定（僅寫入經一手官方規格查證確實存在之鍵，絕不覆蓋使用者自訂）：
     - Claude Code：~/.claude/settings.json（及多帳號目錄）之 outputStyle（官方區分大小寫，預設 'Concise'）。
@@ -1432,6 +1508,7 @@ def sync_native_output_budget(
                 record_path,
                 ob["claude_output_style"],
                 check_only=check_only,
+                primary_included=claude_primary_included,
             )
         )
     if "codex" in agents:
@@ -1633,6 +1710,18 @@ def _codex_hook_target(env: Env, fallback_root: Path, scripts: tuple[str, ...], 
     return fallback_scripts, None, None, []
 
 
+def _custom_codex_mcp(path: Path, servers: dict) -> set[str]:
+    """排除受管區塊外同名但指令不同的使用者設定。讀不到時也不要叫 CLI 覆寫。"""
+    try:
+        outside = CODEX_MCP_BLOCK.sub("", codex_hooks.read(path)[0])
+        tables = tomllib.loads(outside).get("mcp_servers", {})
+    except (ValueError, OSError):
+        return set(servers)
+    if not isinstance(tables, dict):
+        return set(servers)
+    return {name for name in servers.keys() & tables.keys() if not _same_mcp_command(tables[name], servers[name], agent="codex")}
+
+
 def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str, dict],
                              retired_mcp: set[str] = frozenset(), check_only: bool = False,
                              target_root: Path | None = None, *,
@@ -1666,12 +1755,16 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
         cenv = {"CODEX_HOME": str(cdir)}
         cfg_path = cdir / "config.toml"
         is_shadow_shared = os.path.normcase(str(homes.canonical(cdir))) in shadow_shared
+        # T3 shadow 的共用設定有獨立的舊版遷移流程。
+        custom = set() if is_shadow_shared else _custom_codex_mcp(cfg_path, servers)
         if codex_cmd:
             before_top = homes.t3_codex_top_entries(cdir) if is_shadow_shared else set()
             rc_l, out_l, _ = _run_cli(env, [*codex_cmd, "mcp", "list", "--json"], cenv)
             parsed_l = parse_json_output(out_l) if rc_l == 0 else None
             cur = {item["name"]: item for item in parsed_l if isinstance(item, dict) and "name" in item} if isinstance(parsed_l, list) else {}
             for name, spec in wanted.items():
+                if name in custom:
+                    continue
                 tr = (cur.get(name) or {}).get("transport") or {}
                 if tr.get("command") == spec["command"] and list(tr.get("args") or []) == spec["args"]:
                     continue
@@ -1700,7 +1793,7 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
                     diffs.append(f"警告：{cfg_path} 無法讀取或 TOML 語法錯誤（{exc}），略過同步 Codex MCP／hook")
                     continue
                 pending_approval_diffs = []
-                for name in managed_approval_servers:
+                for name in managed_approval_servers - custom:
                     want_mode = wanted[name].get("default_tools_approval_mode")
                     cur_tbl = (doc.get("mcp_servers") or {}).get(name)
                     if not isinstance(cur_tbl, dict):
@@ -1742,7 +1835,7 @@ def sync_codex_mcp_and_hooks(env: Env, codex_dirs: list[Path], servers: dict[str
             block = "\n".join(lines_b) + "\n"
             new_txt = CODEX_MCP_BLOCK.sub(lambda _, b=block: b, txt, count=1) if CODEX_MCP_BLOCK.search(txt) else (txt.rstrip("\n") + "\n\n" if txt.strip() else "") + block
             # 若區塊外已有受管 server，也同步其 default_tools_approval_mode
-            for name in managed_approval_servers & existing_outside:
+            for name in (managed_approval_servers & existing_outside) - custom:
                 new_txt = set_codex_approval_mode_toml(new_txt, name, wanted[name].get("default_tools_approval_mode"))
             if new_txt != txt:
                 mcp_diff = f"更新 Codex config.toml MCP 設定：{cfg_path}"
@@ -1994,7 +2087,7 @@ def sync_antigravity_plugins(env: Env, target_root: Path, servers: dict[str, dic
             mdoc = read_json_nobom(old_mcp)
             ms = mdoc.get("mcpServers")
             managed = {n for n, s in servers.items() if "antigravity" in (s.get("targets") or [])}
-            if isinstance(ms, dict) and (hit := managed & set(ms)):
+            if isinstance(ms, dict) and (hit := {n for n in managed if _same_mcp_command(ms.get(n), servers[n], agent="antigravity")}):
                 diffs.append(f"清理 {old_mcp} 舊版頂層重複 MCP：{', '.join(sorted(hit))}")
                 if not check_only:
                     for n in hit:
@@ -2280,6 +2373,282 @@ def refresh_t3_rule_copies(home: Path, check_only: bool = False, environ=None) -
     return out
 
 
+_JSON_TOKEN_RE = re.compile(r'"(?:\\.|[^"\\])*"|[ \t\r\n]+|[{}\[\]:,]|[^\s"{}\[\]:,]+')
+
+
+def _json_string_escape_plan(raw_token: str) -> dict[str, list] | None:
+    """只記錄 JSON 字串內哪些字元位置原本使用 \\uXXXX（含大小寫）或 \\/，完全不儲存任何設定值或字元內容。"""
+    inner = raw_token[1:-1]
+    u_esc: list[list[int]] = []
+    slashes: list[int] = []
+    i = 0
+    val_idx = 0
+    n = len(inner)
+    while i < n:
+        if inner[i] == "\\" and i + 1 < n:
+            nxt = inner[i + 1]
+            if nxt == "u" and i + 6 <= n:
+                hx = inner[i + 2:i + 6]
+                upper = 1 if any("A" <= c <= "F" for c in hx) else 0
+                code = int(hx, 16)
+                if 0xD800 <= code <= 0xDBFF and i + 12 <= n and inner[i + 6:i + 8] == "\\u":
+                    hx2 = inner[i + 8:i + 12]
+                    upper2 = 1 if any("A" <= c <= "F" for c in hx2) else 0
+                    u_esc.append([val_idx, upper, upper2])
+                    i += 12
+                else:
+                    u_esc.append([val_idx, upper])
+                    i += 6
+                val_idx += 1
+                continue
+            if nxt == "/":
+                slashes.append(val_idx)
+            i += 2
+            val_idx += 1
+            continue
+        i += 1
+        val_idx += 1
+    out: dict[str, list] = {}
+    if u_esc:
+        out["u"] = u_esc
+    if slashes:
+        out["s"] = slashes
+    return out or None
+
+
+def _apply_json_string_escape_plan(token: str, plan: dict) -> str:
+    val = json.loads(token)
+    u_map = {item[0]: item[1:] for item in (plan.get("u") or []) if isinstance(item, list) and len(item) >= 2}
+    s_set = set(plan.get("s") or [])
+    parts = ['"']
+    for idx, ch in enumerate(val):
+        if idx in u_map:
+            flags = u_map[idx]
+            u16 = ch.encode("utf-16-be")
+            for k in range(0, len(u16), 2):
+                unit = (u16[k] << 8) | u16[k + 1]
+                is_upper = flags[k // 2] if (k // 2) < len(flags) else flags[0]
+                parts.append(f"\\u{unit:04X}" if is_upper else f"\\u{unit:04x}")
+        elif idx in s_set and ch == "/":
+            parts.append("\\/")
+        else:
+            parts.append(json.dumps(ch, ensure_ascii=False)[1:-1])
+    parts.append('"')
+    return "".join(parts)
+
+
+def _remember_format(cfg: dict, path: Path) -> None:
+    """只記空白、結構佔位與跳脫位置及原檔指紋，不另存設定值。重跑不可把安裝後格式當成原檔。"""
+    key = os.path.normcase(str(path))
+    formats = cfg.setdefault("original_formats", {})
+    if not isinstance(formats, dict) or key in formats or is_link(path):
+        return
+    if not path.is_file():
+        formats[key] = None
+        return
+    try:
+        raw = path.read_bytes()
+        text = raw.decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError):
+        return
+    if path.suffix == ".toml":
+        layout = re.sub(r"[^\r\n]+", lambda m: str(len(m[0])), text)
+        formats[key] = {"layout": layout, "bom": raw.startswith(b"\xef\xbb\xbf"), "sha256": hashlib.sha256(raw).hexdigest()}
+        return
+    if path.suffix == ".json":
+        try:
+            parsed = json.loads(text) if text.strip() else {}
+        except (ValueError, TypeError):
+            return
+        tokens = _JSON_TOKEN_RE.findall(text)
+        layout_parts: list[str] = []
+        escapes: dict[str, dict] = {}
+        str_idx = 0
+        for tok in tokens:
+            if tok[0] in " \t\r\n":
+                layout_parts.append(tok)
+            else:
+                layout_parts.append("*")
+                if tok.startswith('"'):
+                    plan = _json_string_escape_plan(tok)
+                    if plan:
+                        escapes[str(str_idx)] = plan
+                    str_idx += 1
+        info: dict = {
+            "layout": "".join(layout_parts),
+            "json_tokens": True,
+            "bom": raw.startswith(b"\xef\xbb\xbf"),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "entries": bool(text.strip()) and isinstance(parsed, dict) and "entries" in parsed,
+            "ascii": text.isascii(),
+        }
+        if escapes:
+            info["escapes"] = escapes
+        formats[key] = info
+
+
+def _original_format(cfg: dict, path: Path) -> dict | None:
+    formats = cfg.get("original_formats")
+    info = formats.get(os.path.normcase(str(path))) if isinstance(formats, dict) else None
+    return info if isinstance(info, dict) and isinstance(info.get("layout"), str) else None
+
+
+def _restore_format(cfg: dict, path: Path) -> None:
+    """只有能逐位元組重建原檔且解析後內容不變時才還原，尤其不能改掉字串值中的空白。"""
+    info = _original_format(cfg, path)
+    if not info or homes.has_link_in_path(path) or not path.is_file():
+        return
+    try:
+        current = path.read_bytes()
+        text = current.decode("utf-8-sig")
+        if path.suffix == ".toml":
+            compact = re.sub(r"[\r\n]+", "", text)
+            parsed = tomllib.loads(text)
+            pos = 0
+
+            def fill(match):
+                nonlocal pos
+                start = pos
+                pos += int(match[0])
+                return compact[start:pos]
+
+            original = re.sub(r"[0-9]+", fill, info["layout"])
+            if pos != len(compact):
+                return
+        elif info.get("json_tokens"):
+            parsed = json.loads(text)
+            if parsed or info["layout"].strip():
+                rendered = json.dumps(parsed, ensure_ascii=False, separators=(",", ":"))
+                tokens = [t for t in _JSON_TOKEN_RE.findall(rendered) if t[0] not in " \t\r\n"]
+            else:
+                tokens = []
+            escapes = info.get("escapes") if isinstance(info.get("escapes"), dict) else {}
+            t_idx = 0
+            s_idx = 0
+            out_parts: list[str] = []
+            for ch in info["layout"]:
+                if ch == "*":
+                    if t_idx >= len(tokens):
+                        return
+                    tok = tokens[t_idx]
+                    t_idx += 1
+                    if tok.startswith('"'):
+                        plan = escapes.get(str(s_idx))
+                        if isinstance(plan, dict):
+                            tok = _apply_json_string_escape_plan(tok, plan)
+                        s_idx += 1
+                    out_parts.append(tok)
+                else:
+                    out_parts.append(ch)
+            if t_idx != len(tokens):
+                return
+            original = "".join(out_parts)
+        else:
+            parsed = json.loads(text)
+            # 相容舊版 layout 格式
+            rendered = json.dumps(parsed, ensure_ascii=info.get("ascii", False))
+            compact = re.sub(r"[ \t\r\n]+", "", rendered) if parsed or info["layout"].strip() else ""
+            pos = 0
+
+            def fill_legacy(match):
+                nonlocal pos
+                start = pos
+                pos += int(match[0])
+                return compact[start:pos]
+
+            original = re.sub(r"[0-9]+", fill_legacy, info["layout"])
+            if pos != len(compact):
+                return
+        raw = original.encode("utf-8-sig" if info.get("bom") else "utf-8")
+        if raw == current or hashlib.sha256(raw).hexdigest() != info.get("sha256"):
+            return
+        restored = tomllib.loads(original) if path.suffix == ".toml" else json.loads(original.strip() or "{}")
+        if restored != parsed:
+            return
+    except (ValueError, OSError):
+        return
+    if path.read_bytes() == current:
+        atomic_write_bytes(path, raw)
+
+
+def _agent_dirs(home: Path, default_name: str, found: list[homes.Found], agent: str) -> tuple[list[Path], bool]:
+    """預設目錄存在或完全沒有額外目錄時才納入預設目錄；僅使用單一自訂 home（如只設 CODEX_HOME）時不憑空建立預設目錄。"""
+    default_dir = home / default_name
+    extras = [f.path for f in found if f.agent == agent and f.writable]
+    if default_dir.is_dir() or not extras:
+        return [default_dir, *extras], True
+    return extras, False
+
+
+def _legacy_connected_homes(env: Env) -> tuple[dict[str, list[Path]], dict[str, set[str]]]:
+    """從 v1.0.0 既有狀態（state/applied.json 與 install-record.json）回溯曾接過的自訂設定目錄。
+    僅接受無符號連結／junction 祖先的真實目錄；家目錄外的雜湊鍵另行回傳供移除時提醒。"""
+    recovered: dict[str, list[Path]] = {"claude-code": [], "codex": []}
+    unresolved_hashes: dict[str, set[str]] = {"claude-code": set(), "codex": set()}
+    defaults = {
+        "claude-code": os.path.normcase(str(homes.canonical(env.home / ".claude"))),
+        "codex": os.path.normcase(str(homes.canonical(env.home / ".codex"))),
+    }
+    seen = {"claude-code": {defaults["claude-code"]}, "codex": {defaults["codex"]}}
+
+    def _add(agent: str, cand: Path) -> None:
+        if not cand.is_absolute() or homes.has_link_in_path(cand, stop_at=env.home):
+            return
+        if not cand.is_dir():
+            return
+        norm = os.path.normcase(str(homes.canonical(cand)))
+        if norm in seen[agent]:
+            return
+        seen[agent].add(norm)
+        recovered[agent].append(cand)
+
+    applied_path = env.state / "state" / "applied.json"
+    if applied_path.is_file() and not homes.has_link_in_path(applied_path, stop_at=env.state):
+        try:
+            app_doc = read_json_nobom(applied_path)
+            files_map = app_doc.get("files") if isinstance(app_doc, dict) else None
+            if isinstance(files_map, dict):
+                for key in files_map:
+                    if not isinstance(key, str):
+                        continue
+                    for agent, prefix in (("claude-code", "rule:claude-code:"), ("codex", "rule:codex:")):
+                        if not key.startswith(prefix):
+                            continue
+                        tail = key[len(prefix):]
+                        if not tail:
+                            continue
+                        if tail.startswith("@"):
+                            unresolved_hashes[agent].add(key)
+                            continue
+                        rel_parts = Path(tail).parts
+                        if Path(tail).is_absolute() or ".." in rel_parts:
+                            continue
+                        cand = env.home / Path(tail)
+                        if is_inside_dir(cand, env.home):
+                            _add(agent, cand)
+        except (OSError, ValueError):
+            pass
+
+    rec_path = env.state / "install-record.json"
+    if rec_path.is_file() and not homes.has_link_in_path(rec_path, stop_at=env.state):
+        try:
+            rec_doc = read_json_nobom(rec_path)
+            if isinstance(rec_doc, dict):
+                for raw_p in claude_allow.extra_entries(rec_doc):
+                    _add("claude-code", Path(raw_p).parent)
+                mv_map = rec_doc.get("codex_model_verbosity")
+                if isinstance(mv_map, list) and len(mv_map) == 1 and isinstance(mv_map[0], dict):
+                    mv_map = mv_map[0]
+                if isinstance(mv_map, dict):
+                    for raw_p in mv_map:
+                        if isinstance(raw_p, str) and raw_p.strip():
+                            _add("codex", Path(raw_p).parent)
+        except (OSError, ValueError):
+            pass
+
+    return recovered, unresolved_hashes
+
+
 def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str] | None = None,
              take_over: bool = False, do_rules: bool = True, do_skills: bool = True,
              do_mcp: bool = True, do_user_plugins: bool = True, do_projects: bool = False,
@@ -2297,17 +2666,37 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
     cfg["agents"] = agents
     if not is_inside_dir(real_repo, env.state / "current"):
         cfg["repo"] = str(real_repo.resolve())
+    found = homes.discover(env.home, env.environ)
+    claude_dirs, claude_has_default = _agent_dirs(env.home, ".claude", found, "claude-code")
+    codex_dirs, codex_has_default = _agent_dirs(env.home, ".codex", found, "codex")
     if not check_only:
+        # 升級自 v1.0.0 時，先在 applied.json 被覆寫前回溯舊版曾接過的自訂設定目錄，並寫入 connected_homes 供移除使用。
+        legacy_homes, _ = _legacy_connected_homes(env)
+        for agent, default_name, dirs in (
+            ("claude-code", ".claude", claude_dirs),
+            ("codex", ".codex", codex_dirs),
+        ):
+            non_default = [d for d in dirs if not same_path(d, env.home / default_name)] if agent in agents else []
+            extra_legacy = legacy_homes.get(agent, [])
+            if non_default or extra_legacy:
+                previous = cfg.setdefault("connected_homes", {}).get(agent, [])
+                cfg["connected_homes"][agent] = list(dict.fromkeys([
+                    *previous,
+                    *map(str, non_default),
+                    *map(str, extra_legacy),
+                ]))
+        if "codex" in agents and (do_mcp or do_rules):
+            for d in codex_dirs:
+                _remember_format(cfg, d / "config.toml")
+        if "antigravity" in agents and do_skills:
+            _remember_format(cfg, env.home / ".gemini/config/skills.json")
         save_config(env.state, cfg)
 
     use_dev = bool(cfg.get("dev_link")) if dev is None else bool(dev)
     target_root, clone_notes = ensure_current_clone(real_repo, env.state, dev=use_dev, check_only=check_only)
     lines = list(clone_notes)
     diffs = []
-
-    found = homes.discover(env.home, env.environ)
-    claude_dirs = [env.home / ".claude", *[f.path for f in found if f.agent == "claude-code" and f.writable]]
-    codex_dirs = [env.home / ".codex", *[f.path for f in found if f.agent == "codex" and f.writable]]
+    notes: list[str] = []
 
     if do_rules and not check_only:
         import kit as kit_mod
@@ -2315,22 +2704,24 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
         protect = background or respect_drift
         drifted = kit_mod.drifted_rule_keys(env.state, env.home, environ=env.environ) if protect else set()
         rule_agents = list(agents)
+        claude_extra_candidates = claude_dirs[1:] if claude_has_default else claude_dirs
         claude_extra_active: list[Path] = []
-        for d in claude_dirs[1:]:
+        for d in claude_extra_candidates:
             if protect and kit_mod.extra_rule_key("claude-code", d, env.home) in drifted:
                 lines.append(f"同步保護：偵測到 Claude Code 額外規則區塊（{d / 'CLAUDE.md'}）有外部手改，已保留手改不覆寫")
             else:
                 claude_extra_active.append(d)
+        codex_extra_candidates = codex_dirs[1:] if codex_has_default else codex_dirs
         codex_extra_active: list[Path] = []
-        for d in codex_dirs[1:]:
+        for d in codex_extra_candidates:
             if protect and kit_mod.extra_rule_key("codex", d, env.home) in drifted:
                 lines.append(f"同步保護：偵測到 Codex 額外規則區塊（{d / 'AGENTS.md'}）有外部手改，已保留手改不覆寫")
             else:
                 codex_extra_active.append(d)
 
-        claude_primary: Path | None = env.home / ".claude" / "CLAUDE.md"
+        claude_primary: Path | None = (env.home / ".claude" / "CLAUDE.md") if claude_has_default else None
         claude_extra_paths = [d / "CLAUDE.md" for d in claude_extra_active]
-        codex_primary: Path | None = env.home / ".codex" / "AGENTS.md"
+        codex_primary: Path | None = (env.home / ".codex" / "AGENTS.md") if codex_has_default else None
         codex_extra_paths = [d / "AGENTS.md" for d in codex_extra_active]
 
         if protect and drifted:
@@ -2377,15 +2768,15 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
         managed_skill_roots = tuple(managed_roots_list)
         if "claude-code" in agents:
             for d in claude_dirs:
-                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
+                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots, notes=notes))
             diffs.extend(sync_user_claude_skills(env.home, claude_dirs, real_repo, env.state, check_only=check_only))
         if "codex" in agents:
             for d in codex_dirs:
-                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots))
+                diffs.extend(sync_dir_junctions(d / "skills", src_skills, wanted_skills, check_only=check_only, managed_roots=managed_skill_roots, notes=notes))
             # 清理舊版留在 ~/.agents/skills 的 OmniKit 複製品或連結
             old_agents_skills = env.home / ".agents" / "skills"
             if old_agents_skills.is_dir():
-                diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only, managed_roots=managed_skill_roots))
+                diffs.extend(sync_dir_junctions(old_agents_skills, src_skills, [], check_only=check_only, managed_roots=managed_skill_roots, notes=notes))
         if "antigravity" in agents:
             diffs.extend(sync_antigravity_skills(env, src_skills, skipped, check_only=check_only, managed_roots=managed_skill_roots))
 
@@ -2400,7 +2791,9 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
             servers = {k: v for k, v in servers.items() if k != "chrome_devtools"}
             retired_mcp = {*retired_mcp, "chrome_devtools"}
         if "claude-code" in agents:
-            diffs.extend(sync_claude_plugin_and_settings(env, claude_dirs, target_root, servers, check_only=check_only))
+            diffs.extend(sync_claude_plugin_and_settings(
+                env, claude_dirs, target_root, servers, check_only=check_only, primary_included=claude_has_default,
+            ))
             if do_user_plugins:
                 diffs.extend(sync_user_claude_plugins(env, claude_dirs, check_only=check_only))
         if "codex" in agents:
@@ -2418,7 +2811,9 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
         diffs.extend(sync_mem_command_and_indexes(env, target_root, check_only=check_only))
 
     if do_rules:
-        diffs.extend(sync_native_output_budget(env, agents, claude_dirs, codex_dirs, check_only=check_only))
+        diffs.extend(sync_native_output_budget(
+            env, agents, claude_dirs, codex_dirs, check_only=check_only, claude_primary_included=claude_has_default,
+        ))
 
     if "antigravity" in agents and homes.t3_base_dir(env.home, env.environ).is_dir():
         diffs.extend(refresh_t3_rule_copies(env.home, check_only=check_only, environ=env.environ))
@@ -2427,18 +2822,90 @@ def run_sync(env: Env, *, profile: str | None = None, agents_override: list[str]
         diffs.extend(sync_project_bridges(env, check_only=check_only))
 
     if check_only:
-        return (1 if diffs else 0), (diffs or ["無帳本對帳通過：所有設定皆與 manifest 一致。"])
-    return 0, [*lines, *(diffs or ["skills、hooks 與 MCP 已是最新。"])]
+        if diffs:
+            return 1, [*diffs, *notes]
+        return 0, ["無帳本對帳通過：所有設定皆與 manifest 一致。", *notes]
+    body = [*diffs, *notes]
+    return 0, [*lines, *(body or ["skills、hooks 與 MCP 已是最新。"])]
+
+
+def _strip_codex_mcp_block(txt: str) -> str:
+    """移除 CODEX_MCP_BLOCK 並收斂附加區塊時加上的分隔空行，避免安裝再移除留下多餘空行。"""
+    m = CODEX_MCP_BLOCK.search(txt)
+    if not m:
+        return txt
+    before = txt[:m.start()]
+    after = txt[m.end():]
+    if not before.strip() and not after.strip():
+        return ""
+    if not after.strip():
+        return before.rstrip("\n") + "\n"
+    if not before.strip():
+        return after.lstrip("\n")
+    return before.rstrip("\n") + "\n\n" + after.lstrip("\n")
 
 
 def disconnect(env: Env) -> list[str]:
     lines = []
+    cfg = load_config(env.state)
     found = homes.discover(env.home, env.environ)
-    claude_dirs = [env.home / ".claude", *[f.path for f in found if f.agent == "claude-code" and f.writable]]
-    codex_dirs = [env.home / ".codex", *[f.path for f in found if f.agent == "codex" and f.writable]]
+    legacy_homes, unresolved_hashes = _legacy_connected_homes(env)
+
+    def _safe_disconnect_dirs(agent: str, default_name: str) -> tuple[list[Path], bool]:
+        default_dir = env.home / default_name
+        candidates: list[Path] = []
+        if default_dir.is_dir():
+            candidates.append(default_dir)
+        candidates.extend(f.path for f in found if f.agent == agent and f.writable)
+        for raw in cfg.get("connected_homes", {}).get(agent, []):
+            if isinstance(raw, str) and raw.strip():
+                p = Path(raw)
+                if p.is_absolute():
+                    candidates.append(p)
+        candidates.extend(legacy_homes.get(agent, []))
+        out: list[Path] = []
+        seen_norms: set[str] = set()
+        has_default = False
+        for p in candidates:
+            if homes.has_link_in_path(p, stop_at=env.home):
+                lines.append(f"警告：{p} 或其上層目錄為符號連結／junction，略過移除以避免跨出邊界")
+                continue
+            if not p.is_dir():
+                continue
+            norm = os.path.normcase(str(homes.canonical(p)))
+            if norm in seen_norms:
+                continue
+            seen_norms.add(norm)
+            out.append(p)
+            if same_path(p, default_dir):
+                has_default = True
+        return out, has_default
+
+    claude_dirs, claude_has_default = _safe_disconnect_dirs("claude-code", ".claude")
+    codex_dirs, _ = _safe_disconnect_dirs("codex", ".codex")
+    # 若 applied.json 留有無法反推路徑的家目錄外舊版雜湊鍵且未被已知目錄涵蓋，誠實提醒使用者
+    if any(unresolved_hashes.values()):
+        import kit as kit_mod
+
+        known_keys = {
+            *(kit_mod.extra_rule_key("claude-code", d, env.home) for d in claude_dirs),
+            *(kit_mod.extra_rule_key("codex", d, env.home) for d in codex_dirs),
+        }
+        for agent, keys in unresolved_hashes.items():
+            leftover = sorted(keys - known_keys)
+            if leftover:
+                var = homes.ENV_VARS.get(agent, "")
+                lines.append(
+                    f"提醒：舊版紀錄顯示曾接過家目錄外的 {agent} 設定目錄（無法反推路徑），"
+                    f"若仍保留 OmniKit 設定，請在設有 {var} 的終端重跑移除"
+                )
     src_skills = env.repo / "engine" / "skills"
-    # 標準安裝的連結指向 state/current（不是 env.repo）；兩邊都算自己的，才不會留下斷掉的連結
-    managed_skill_roots = (env.state / "current" / "engine" / "skills", src_skills)
+    # 標準安裝的連結指向 state/current（不是 env.repo）；歷史 repo 與 current 都算自己的，才不會留下斷掉的連結
+    managed_roots_list = [env.state / "current" / "engine" / "skills", src_skills]
+    cfg_repo = str(cfg.get("repo") or "").strip()
+    if cfg_repo:
+        managed_roots_list.append(Path(cfg_repo) / "engine" / "skills")
+    managed_skill_roots = tuple(managed_roots_list)
 
     lines.extend(unmirror_user_claude_skills(env.home, claude_dirs, env.repo, env.state))
     servers, retired_mcp = load_mcp_manifest_full(env.repo)
@@ -2461,25 +2928,28 @@ def disconnect(env: Env) -> list[str]:
                     curated_codex_plugins.append(pid_d)
 
     shadow_shared = homes.t3_codex_shadow_shared_keys(env.home, environ=env.environ)
-    for d in [*claude_dirs, *codex_dirs, env.home / ".agents"]:
+    agents_dir = env.home / ".agents"
+    extra_agents_dirs = [agents_dir] if agents_dir.is_dir() and not homes.has_link_in_path(agents_dir, stop_at=env.home) else []
+    for d in [*claude_dirs, *codex_dirs, *extra_agents_dirs]:
         sdir = d / "skills"
-        if sdir.is_dir():
+        if sdir.is_dir() and not homes.has_link_in_path(sdir, stop_at=d):
             lines.extend(sync_dir_junctions(sdir, src_skills, [], check_only=False, managed_roots=managed_skill_roots))
         if d in claude_dirs and d != env.home / ".claude":
             lines.extend(profiles.disconnect_block(d / "CLAUDE.md"))
         if d in codex_dirs:
             lines.extend(profiles.disconnect_block(d / "AGENTS.md"))
             cfg_p = d / "config.toml"
-            if cfg_p.is_file():
+            if cfg_p.is_file() and not homes.has_link_in_path(cfg_p, stop_at=d):
                 txt, nl = codex_hooks.read(cfg_p)
-                cleaned = CODEX_MCP_BLOCK.sub("", txt)
+                cleaned = _strip_codex_mcp_block(txt)
                 if cleaned != txt:
                     codex_hooks.write(cfg_p, cleaned, nl)
             codex_cmd = codex_cli_cmd(env)
             is_shadow_shared = os.path.normcase(str(homes.canonical(d))) in shadow_shared
             if codex_cmd and d.is_dir():
                 before_top = homes.t3_codex_top_entries(d) if is_shadow_shared else set()
-                for name in set(servers) | retired_mcp:
+                custom = set() if is_shadow_shared else _custom_codex_mcp(cfg_p, servers)
+                for name in (set(servers) | retired_mcp) - custom:
                     _run_cli(env, [*codex_cmd, "mcp", "remove", name], {"CODEX_HOME": str(d)})
                 if is_shadow_shared:
                     unexpected = homes.t3_codex_unexpected_shadow_entries(before_top, homes.t3_codex_top_entries(d))
@@ -2556,7 +3026,8 @@ def disconnect(env: Env) -> list[str]:
         *[(f.path / "config" / "skills.json", f"T3（{f.instance}）skills.json", f.path) for f in t3_inst_dirs],
     ]
     for sj, sj_label, inst_root in sj_targets:
-        if inst_root is not None and _has_link_under_root(sj, inst_root):
+        guard = inst_root if inst_root is not None else env.home
+        if homes.has_link_in_path(sj, stop_at=guard):
             continue
         if is_link(sj) or not sj.is_file():
             continue
@@ -2586,8 +3057,13 @@ def disconnect(env: Env) -> list[str]:
         if kept != orig_entries:
             was_synced_copy = inst_root is not None and _is_unmodified_t3_skills_copy(inst_root)
             has_other_keys = any(k != "entries" for k in doc)
-            if kept or has_other_keys:
-                atomic_write_json(sj, {**doc, "entries": kept})
+            original = _original_format(cfg, sj)
+            if kept or has_other_keys or original:
+                cleaned_doc = {**doc, "entries": kept}
+                if not kept and original and original.get("entries") is False:
+                    cleaned_doc.pop("entries")
+                atomic_write_json(sj, cleaned_doc, preserve_encoding=True)
+                _restore_format(cfg, sj)
             else:
                 retry(sj.unlink)
             if was_synced_copy and inst_root is not None and (inst_root / T3_RULE_RECORD).is_file():
@@ -2607,7 +3083,10 @@ def disconnect(env: Env) -> list[str]:
 
     t3_profiles, _ = homes.t3_antigravity_profiles(env.home, env.environ)
     for gdir in [env.home / ".gemini", *[f.path for f in t3_profiles if f.path.is_dir() and not is_link(f.path)]]:
-        if remove_agy_thin_plugin(gdir / "config" / "plugins" / "omnikit"):
+        if homes.has_link_in_path(gdir, stop_at=env.home):
+            continue
+        plug_p = gdir / "config" / "plugins" / "omnikit"
+        if not homes.has_link_in_path(plug_p.parent, stop_at=gdir) and remove_agy_thin_plugin(plug_p):
             lines.append(f"已移除 Antigravity 薄 plugin：{gdir}")
     lines.extend(profiles.disconnect_antigravity(env.home / ".gemini" / "GEMINI.md"))
     if homes.t3_base_dir(env.home, env.environ).is_dir():
@@ -2624,6 +3103,7 @@ def disconnect(env: Env) -> list[str]:
             env.state / "install-record.json",
             None,
             check_only=False,
+            primary_included=claude_has_default,
         )
     )
     lines.extend(
@@ -2634,6 +3114,17 @@ def disconnect(env: Env) -> list[str]:
             check_only=False,
         )
     )
+
+    # 獨立的 codex_hooks.py --uninstall 只看到當下的 CODEX_HOME。
+    # 在移除設定目錄清單前，對安裝所遍歷的每一份 config.toml 套用同一個移除程序。
+    record = env.state / "install-record.json"
+    for d in codex_dirs:
+        path = d / "config.toml"
+        if path.is_file() and not homes.has_link_in_path(path, stop_at=d):
+            if record.is_file():
+                ns = argparse.Namespace(config=path, record=record, uninstall=True)
+                codex_hooks.apply(ns, keep_empty=_original_format(cfg, path) is not None)
+            _restore_format(cfg, path)
 
     for fname in ("config.json", "agents.json"):
         p = env.state / fname
@@ -2657,6 +3148,31 @@ def non_interactive_approval_note(env: Env) -> str | None:
             f"稍後可於控制面板工作台開關，或執行 {claude_allow.GRANT}")
 
 
+def _stdin_is_interactive() -> bool:
+    """判斷 stdin 是否真的連向可互動終端機。
+    Windows 上 NUL（subprocess.DEVNULL）屬字元裝置，sys.stdin.isatty() 會誤回 True，
+    因此額外呼叫 Win32 GetConsoleMode 確認確實連著主控台。"""
+    stream = sys.stdin
+    if stream is None or getattr(stream, "closed", False):
+        return False
+    try:
+        if not stream.isatty():
+            return False
+    except (OSError, ValueError):
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+            import msvcrt
+
+            handle = msvcrt.get_osfhandle(stream.fileno())
+            mode = ctypes.c_uint32()
+            return bool(ctypes.windll.kernel32.GetConsoleMode(ctypes.c_void_p(handle), ctypes.byref(mode)))
+        except (AttributeError, OSError, ValueError):
+            return False
+    return True
+
+
 def approvals_cmd(env: Env, ask_fn=None, grant=(), revoke=()) -> list[str]:
     servers = load_mcp_manifest(env.repo)
     tools = sorted({edition.tool_of(r) for r in claude_allow.rules(env.repo)}
@@ -2671,7 +3187,13 @@ def approvals_cmd(env: Env, ask_fn=None, grant=(), revoke=()) -> list[str]:
     if ask_fn:
         for t in tools:
             if edition.decided(env.state, t) is None:
-                ans = ask_fn(t)
+                try:
+                    ans = ask_fn(t)
+                except EOFError:
+                    note = non_interactive_approval_note(env)
+                    if note:
+                        lines.append(note)
+                    break
                 edition.record(env.state, t, ans)
     if grant or revoke:
         _, slines = run_sync(env, do_rules=False, do_skills=False, do_mcp=True, do_user_plugins=False)
@@ -3068,7 +3590,7 @@ def main(argv=None) -> int:
             background=args.background,
         )
     elif args.command == "approvals":
-        interactive = sys.stdin.isatty()
+        interactive = _stdin_is_interactive()
         ask_fn = (lambda t: input(f"同意 {t} 免問核准嗎？(y/N)：").strip().lower() in ("y", "yes")) if args.ask and interactive else None
         lines = approvals_cmd(env, ask_fn=ask_fn, grant=args.grant, revoke=args.revoke)
         if args.ask and not interactive:

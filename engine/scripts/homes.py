@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import tempfile
 from dataclasses import dataclass
@@ -249,6 +250,43 @@ def _is_symlink_or_junction(path):
         return True
     except (OSError, ValueError):
         return False
+
+
+def is_link_or_reparse(path):
+    """偵測單一路徑節點是否為符號連結或 Windows reparse point（含 NTFS directory junction）。"""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return bool(
+        stat.S_ISLNK(st.st_mode)
+        or getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    )
+
+
+def has_link_in_path(path, stop_at=None):
+    """檢查 path 本身及其祖先目錄（若詞法位於 stop_at 之下則停在 stop_at 不含 stop_at，否則至根目錄）
+    是否含符號連結或 Windows reparse point（NTFS junction）。不經 resolve()，避免穿過連結後漏檢。"""
+    p = Path(os.path.abspath(str(path)))
+    stop_norm = None
+    if stop_at is not None:
+        sp = Path(os.path.abspath(str(stop_at)))
+        sp_str = os.path.normcase(str(sp)).rstrip("\\/")
+        p_str = os.path.normcase(str(p)).rstrip("\\/")
+        if p_str == sp_str or p_str.startswith(sp_str + os.sep):
+            stop_norm = sp_str
+    cur = p
+    while True:
+        cur_norm = os.path.normcase(str(cur)).rstrip("\\/")
+        if stop_norm is not None and cur_norm == stop_norm:
+            break
+        if is_link_or_reparse(cur):
+            return True
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    return False
 
 
 def t3_codex_top_entries(path):
@@ -572,6 +610,9 @@ def selftest():
         check("T3 Codex unexpected shadow entries 濾除 config.toml 與安全集，精準抓出新增 .tmp",
               t3_codex_unexpected_shadow_entries({"AGENTS.md"}, {"AGENTS.md", "config.toml", "tmp", "auth.json", "mcp-oauth-locks"}) == []
               and t3_codex_unexpected_shadow_entries({"AGENTS.md"}, {"AGENTS.md", "config.toml", ".tmp"}) == [".tmp"])
+        check("has_link_in_path：能偵測父層目錄連結，正常實體路徑不誤報",
+              has_link_in_path(b_shadow / "skills" / "nested.txt", stop_at=h)
+              and not has_link_in_path(h / ".codex-b" / "skills" / "nested.txt", stop_at=h))
 
         t3.write_text("{壞掉", encoding="utf-8")
         agy.rmdir()

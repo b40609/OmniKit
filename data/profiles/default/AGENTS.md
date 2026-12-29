@@ -5,7 +5,7 @@ profile：default
 這是 OmniKit 的預設 profile，授權偏保守。使用者想建立自己的：輸入 `/omnikit-setup`（Codex 用 `$omnikit-setup`）或 `/ok 面板` 進入設定精靈（或直接讀取 `~/.omnikit/current/engine/skills/omnikit-setup/SKILL.md` 執行簡短訪談）。
 
 ## 語言
-- 用繁體中文（台灣用語）回覆；程式碼、指令、檔名、識別字、錯誤訊息原文維持原文。
+- Reply in the user's language. 中文用台灣繁中，程式碼與錯誤訊息保留原文。
 
 ## 溝通與真機驗證
 - 先講結果，再講細節；引用程式碼時附上 file:line。

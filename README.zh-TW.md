@@ -40,9 +40,16 @@ OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定�
 
 ```powershell
 git clone https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
-cd "$env:USERPROFILE\OmniKit"
-powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf   # 只列出會改哪裡，什麼都不寫
-powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
+if ($LASTEXITCODE -ne 0) { throw "複製失敗，請確認目的資料夾是空的。" }
+Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
+$release = git tag --list 'v*' --sort=-v:refname | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' } | Select-Object -First 1
+if (-not $release) { throw "找不到穩定發行版。" }
+git checkout --detach "refs/tags/$release"
+if ($LASTEXITCODE -ne 0) { throw "無法切換到 $release。" }
+powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
+if ($LASTEXITCODE -ne 0) { throw "請先處理安裝前檢查的錯誤。" }
+powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -Tag $release
+if ($LASTEXITCODE -ne 0) { throw "安裝失敗，請檢查以上錯誤。" }
 ```
 
 裝完預設只啟用精實核心（常駐規則壓在 ~5 KB 預算棘輪內、跨三家兩級確定性護欄、跨對話記憶預設層與高頻按需 skill），不常駐、不開機自啟。需要檢視狀態或調整模式時，隨時可打開**本機控制台**（`http://127.0.0.1:3780/`：環境設定、健康診斷、記憶瀏覽三頁），或在對話輸入 `/ok 設定` 建立個人 profile。
