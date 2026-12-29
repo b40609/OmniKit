@@ -21,8 +21,8 @@ disable-model-invocation: true
 | `ambitious`、`破局`、`深挖` | 照 `ambitious` 的模式 A（四個角度調研與推薦），後面的字當題目 |
 | `audit`、`體檢` | 照 `ambitious` 的模式 C（等同 `/ambitious audit <後面的字>`）：四維度唯讀體檢，後面的字當範圍 |
 | `sweep`、`瘦身`、`降熵` | 照 `ambitious` 的模式 B（等同 `/ambitious sweep <後面的字>`） |
-| `panel`、`open`、`面板`、`控制台` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 打開本機控制面板並回報網址 |
-| `preview`、`預覽`、`樣品` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py preview list --pending` 列出待挑選預覽包；若附資料夾路徑則照 `omnikit-mobile-web` 預覽畫廊段落執行 `preview init`，再跑 `uv run ~/.omnikit/current/scripts/cockpit.py open` 開啟面板 |
+| `panel`、`open`、`面板`、`控制台` | 執行 `uv run "$HOME/.omnikit/current/scripts/cockpit.py" open`（Windows 若找不到 uv，將開頭的 `uv` 改為 `& "$env:LOCALAPPDATA\Programs\uv\uv.exe"`）打開本機控制面板並回報網址 |
+| `preview`、`預覽`、`樣品` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py preview list --pending` 列出待挑選預覽包；若附資料夾路徑則照 `omnikit-mobile-web` 預覽畫廊段落執行 `preview init`，再依上列 `panel` 步驟開啟面板 |
 | `research`、`調研` | 照 `omnikit-research` 做 |
 | `dispatch`、`分派` | 照 `omnikit-dispatch` 做 |
 | `setup`、`設定` | 照 `omnikit-setup` 做（或直接打開本機控制面板修改） |

@@ -36,9 +36,7 @@ Prompt-only rules decay in long sessions, and maintaining separate rule files, s
 
 ## OpenAI Codex Integration & Quickstart
 
-> **Before a full install**
->
-> v1.0.0 can record automatic approval for Chrome DevTools MCP during setup without an explicit choice. For full installation, wait for a release containing [the consent fix](https://github.com/b40609/OmniKit/pull/132). The v1.0.0 commands below predate that fix.
+> **Choose a version before you install.** v1.0.0 can grant Chrome DevTools MCP automatic approval without an explicit choice. It can also stop at the consent prompt in a non-interactive shell. For a stable installation, wait for a release containing [the consent fix](https://github.com/b40609/OmniKit/pull/132) and [the installer fixes](https://github.com/b40609/OmniKit/pull/141).
 
 ### Prerequisites
 
@@ -47,29 +45,31 @@ Prompt-only rules decay in long sessions, and maintaining separate rule files, s
 - Optional: [Node.js LTS](https://nodejs.org/) for the browser verification MCP (`chrome-devtools-mcp`)
 - **No GitHub account required.** `install.ps1` pins and SHA256-verifies `uv`, `gh`, and `gitleaks` into `%LOCALAPPDATA%\Programs\` (reusing existing binaries and leaving your `PATH` untouched). Python `>= 3.11` is managed automatically via PEP 723 script headers and `uv`.
 
-### 1. Install & Sync (Windows 11 PowerShell)
+### 1. Try a pinned source revision (Windows 11 PowerShell)
+
+For a **new installation** only, the following block installs an unreleased source revision with both fixes. It runs the preview and then applies the same revision if preflight succeeds. Keep the checkout in place. The clone omits tags so the installer cannot switch back to v1.0.0. Leave existing installations untouched.
+
+If the antivirus check fails because uv is missing, use an approved installation of [uv](https://docs.astral.sh/uv/getting-started/installation/) and verify that `uv --version` works in a fresh shell. Keep antivirus protection enabled. Missing npm only skips the optional browser package.
 
 ```powershell
-git clone https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
-if ($LASTEXITCODE -ne 0) { throw "Clone failed. Use an empty destination." }
-Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
+& {
+    $revision = 'e6f3da06c8b4065cb999e2b04851913989b3cb26'
+    git clone --no-tags https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
+    if ($LASTEXITCODE -ne 0) { throw "Clone failed. Use an empty destination." }
+    Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
+    git checkout --detach $revision
+    if ($LASTEXITCODE -ne 0) { throw "Could not check out the specified revision." }
 
-# Preview and install the same stable release.
-$release = git tag --list 'v*' --sort=-v:refname | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' } | Select-Object -First 1
-if (-not $release) { throw "No stable release tag found." }
-git checkout --detach "refs/tags/$release"
-if ($LASTEXITCODE -ne 0) { throw "Could not check out $release." }
-
-# Dry-run preview: runs preflight checks and prints planned changes with zero writes
-powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
-if ($LASTEXITCODE -ne 0) { throw "Resolve the preflight errors before installing." }
-
-# Apply the previewed release to the agents detected on this machine.
-powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -Tag $release
-if ($LASTEXITCODE -ne 0) { throw "Installation failed. Review the error before retrying." }
+    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
+    if ($LASTEXITCODE -ne 0) { throw "Resolve the preflight errors before installing." }
+    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
+    if ($LASTEXITCODE -ne 0) { throw "Installation failed. Check the output above." }
+}
 ```
 
-To update an existing clean checkout, run `git fetch --tags` in the OmniKit directory, then repeat the steps starting at `$release =`. Keep the previous tag for rollback. The default profile follows the language of your request. A personalized profile can specify a different language.
+If preflight stops after cloning, resolve the reported issue. From the same unchanged checkout, repeat only the preview and install commands with their exit checks. Do not fetch tags between preview and installation.
+
+For a future upgrade, wait for a release containing both fixes, then explicitly fetch tags with `git fetch --tags` and follow that release’s upgrade instructions.
 
 ### 2. Enable Hooks in Codex & Verify
 

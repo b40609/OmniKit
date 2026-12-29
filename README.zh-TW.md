@@ -26,35 +26,31 @@ OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定�
 
 ## 快速開始
 
-> **完整安裝前請先確認版本**
->
-> v1.0.0 安裝時可能在使用者未明確同意的情況下，記錄 Chrome DevTools MCP 的免問核准。完整安裝建議等到含[同意紀錄修正](https://github.com/b40609/OmniKit/pull/132)的版本發布後再進行。
+> **先選版本。** v1.0.0 可能在未明確同意時記錄 Chrome DevTools MCP 的免問核准，也可能在非互動環境因無法回答核准問題而中止。需要穩定版請等包含 [同意修正](https://github.com/b40609/OmniKit/pull/132) 和 [安裝修正](https://github.com/b40609/OmniKit/pull/141) 的新版本。
 
 **需要：** Windows 11、[Git](https://git-scm.com/download/win)，以及 Claude Code、Codex、Antigravity 至少一個（裝 [Node.js LTS](https://nodejs.org/) 可啟用瀏覽器自動實測 MCP；沒裝也能先用規則、技能與控制面板）。**不需要 GitHub 帳號。**
 
-最省事的做法是直接跟 Claude Code、Codex 或 Antigravity 說：
+**首次試裝未發行的原始碼版本**（Windows PowerShell）。以下指令固定在含兩項修正的提交，先預覽，檢查成功就接著安裝。請保留安裝目錄。複製時刻意不取 tag，以免安裝器退回 v1.0.0。已有安裝請勿直接套用。請助手代裝時，也請先確認願意試用未發行版，再照下方整段執行。
 
-```text
-幫我安裝 OmniKit：https://github.com/b40609/OmniKit
-```
-
-> **給 agent：** 照[安裝說明](docs/install.md#直接安裝不用-fork不用-github-帳號)執行 `install.ps1`（若本機已有舊 OmniKit 目錄，先 `git fetch --tags --force` 並 `git checkout <最新 tag>` 再執行，勿沿用過期副本）。裝完可按需開啟本機控制台（`http://127.0.0.1:3780/`，含環境設定、健康診斷、記憶瀏覽三頁），或讀 `engine/skills/omnikit-setup/SKILL.md` 在對話內完成個人化設定。
-
-想自己來，在 PowerShell 跑（預設鎖定最新穩定發行 tag，不受開發分支變動影響；也可加上 `-Tag <版本>` 指定版本）：
+若防毒檢查因缺少 uv 而失敗，請先透過獲准的方式安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)，在新開的 PowerShell 確認 `uv --version` 可用。保留防毒保護。缺少 npm 時只會略過選配的瀏覽器套件。
 
 ```powershell
-git clone https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
-if ($LASTEXITCODE -ne 0) { throw "複製失敗，請確認目的資料夾是空的。" }
-Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
-$release = git tag --list 'v*' --sort=-v:refname | Where-Object { $_ -cmatch '^v[0-9]+\.[0-9]+\.[0-9]+$' } | Select-Object -First 1
-if (-not $release) { throw "找不到穩定發行版。" }
-git checkout --detach "refs/tags/$release"
-if ($LASTEXITCODE -ne 0) { throw "無法切換到 $release。" }
-powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
-if ($LASTEXITCODE -ne 0) { throw "請先處理安裝前檢查的錯誤。" }
-powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -Tag $release
-if ($LASTEXITCODE -ne 0) { throw "安裝失敗，請檢查以上錯誤。" }
+& {
+    $revision = 'e6f3da06c8b4065cb999e2b04851913989b3cb26'
+    git clone --no-tags https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
+    if ($LASTEXITCODE -ne 0) { throw "請使用空的目的目錄。" }
+    Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
+    git checkout --detach $revision
+    if ($LASTEXITCODE -ne 0) { throw "無法切換到指定版本。" }
+
+    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
+    if ($LASTEXITCODE -ne 0) { throw "請先處理預覽中列出的錯誤。" }
+    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
+    if ($LASTEXITCODE -ne 0) { throw "安裝失敗，請檢查上方訊息。" }
+}
 ```
+
+若複製成功後停在預覽，處理提示的問題後，回到同一個未改動的安裝目錄，只重跑上方兩行 `powershell` 和各自的錯誤檢查。預覽和安裝之間不要抓取 tag。
 
 裝完預設只啟用精實核心（常駐規則壓在 ~5 KB 預算棘輪內、跨三家兩級確定性護欄、跨對話記憶預設層與高頻按需 skill），不常駐、不開機自啟。需要檢視狀態或調整模式時，隨時可打開**本機控制台**（`http://127.0.0.1:3780/`：環境設定、健康診斷、記憶瀏覽三頁），或在對話輸入 `/ok 設定` 建立個人 profile。
 
@@ -65,7 +61,7 @@ if ($LASTEXITCODE -ne 0) { throw "安裝失敗，請檢查以上錯誤。" }
 | AI 老是只跑假測試就說完工怎麼辦 | 內建防假完工護欄（`done_check` 預設記錄、可在控制台切換擋下 `.skip` 假綠燈與無實測宣稱）＋ `/ok 驗收` 真機瀏覽器驗收 |
 | 不想用了怎麼辦 | `engine\scripts\uninstall.ps1` 停止面板並只拿掉 OmniKit 加的東西，備份放回原位 |
 
-之後要更新到新發行版：`git fetch --tags --force; git checkout <版本>`，再跑 `install.ps1 -Tag <版本> -WhatIf` 預覽、`install.ps1 -Tag <版本>` 套用。fork 一份自己維護與每一處改動的完整清單，見[安裝說明](docs/install.md)。
+之後請等含上述修正的新版發布，再依該版[安裝說明](docs/install.md)更新。這份副本需明確執行 `git fetch --tags` 才會取得發行標籤。
 
 ## 裝好之後
 
@@ -80,7 +76,13 @@ if ($LASTEXITCODE -ne 0) { throw "安裝失敗，請檢查以上錯誤。" }
 
 其他都在背景自動跑，不用打指令：安全底線、擋讀 `.env` 與 `--no-verify` 的護欄、完工宣稱檢查、開新對話提醒、跨對話記憶，以及你說「驗收」「調研」「派子任務」等話時自動觸發的 6 個 skill。
 
-安裝完成會自動開啟本機控制面板（隨時可在對話打 `/ok 面板` 或執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 叫出來，預設按需啟動不常駐吃資源），並在對話裡提供 `/omnikit`（簡寫 `/ok`）總入口：
+若控制台沒有自動開啟，請在 PowerShell 執行下列指令。這份原始碼的安裝提示使用 `~/`，在 PowerShell 5.1 可能找不到檔案。Codex 請先在 `/hooks` 檢視並信任所需的掛鉤。
+
+```powershell
+$uv = (Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+if (!$uv) { $uv = "$env:LOCALAPPDATA\Programs\uv\uv.exe" }
+& $uv run "$env:USERPROFILE\.omnikit\current\scripts\cockpit.py" open
+```
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset=".github/assets/session-dark.svg">
@@ -171,7 +173,7 @@ if ($LASTEXITCODE -ne 0) { throw "安裝失敗，請檢查以上錯誤。" }
 <details>
 <summary><b>裝好了，要去哪裡調整設定或開關工具？</b></summary>
 
-隨時可在對話輸入 `/ok 面板`，或在任意資料夾執行 `uv run ~/.omnikit/current/scripts/cockpit.py open` 按需開啟本機控制台（`http://127.0.0.1:3780/`，檢視環境設定、健康診斷與跨對話記憶）；建立或調整個人 profile 可輸入 `/ok 設定`，啟停工具可執行 `uv run engine/scripts/kit.py toggle <工具代號> --tier resident|disabled`。改完後新開的 Agent 對話即生效。
+隨時可在對話輸入 `/ok 面板`，或在任意資料夾執行 [上方的 PowerShell 指令](#裝好之後) 按需開啟本機控制台（`http://127.0.0.1:3780/`，檢視環境設定、健康診斷與跨對話記憶）；建立或調整個人 profile 可輸入 `/ok 設定`，啟停工具可執行 `uv run engine/scripts/kit.py toggle <工具代號> --tier resident|disabled`。改完後新開的 Agent 對話即生效。
 
 </details>
 

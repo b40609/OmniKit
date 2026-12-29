@@ -12,32 +12,10 @@
 
 ## 直接安裝（不用 fork、不用 GitHub 帳號）
 
-**需要：** Windows 11、[Git](https://git-scm.com/download/win)、[Node.js LTS](https://nodejs.org/)（MCP 用）、Claude Code、Codex、Antigravity 至少一個（裝了的都會接上）。不需要 GitHub 帳號，也不用開 Actions 或 Pages。
+**需要：** Windows 11、[Git](https://git-scm.com/download/win) 與至少一個支援的助手。Node.js LTS 僅用於選配的瀏覽器 MCP。
 
-可以直接在 Claude Code、Codex 或 Antigravity 說「幫我安裝 OmniKit：https://github.com/b40609/OmniKit」，agent 會照下面的步驟做；也可以自己在 PowerShell 跑。
-
-> **給幫忙安裝的 agent：**
-> 1. 若本機已存在舊的 OmniKit 資料夾，**務必先執行 `git fetch --tags --force` 並 `git checkout <最新穩定 tag>`**（或重新 clone 到 `$env:USERPROFILE\OmniKit`）再跑 `install.ps1`，切勿直接沿用過期副本。
-> 2. 使用者已明確要求安裝或升級時，先跑 `install.ps1 -WhatIf` 確認安裝前檢查全過且無異常覆寫後，**同一輪直接接著執行 `install.ps1`** 啟動本機控制面板，不必在 `-WhatIf` 預覽後空停一輪讓使用者以為跳過了初次設定。
-> 3. 裝完印出「下一步」後，先告訴使用者本機控制面板已開啟（可一鍵勾選套用）；若在無頭環境或使用者想在對話內設定，直接讀 `engine/skills/omnikit-setup/SKILL.md` 在同一段對話接著做設定訪談並給新手導覽。
-
-1. **Clone。** 放在之後不會搬動的淺層路徑（如 `$env:USERPROFILE\OmniKit`，避免 Windows 預設長路徑上限）：規則與 skills 會連到這個資料夾。建議直接指定最新穩定發行 tag（若直接 clone 預設分支，`install.ps1` 偵測到 `v*` 發行 tag 時也會自動切過去）：
-
-   ```powershell
-   git clone https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
-   cd "$env:USERPROFILE\OmniKit"
-   # 若已知發行版號，也可直接：git clone --branch v1.0.0 https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
-   ```
-
-2. **安裝。** 先加 `-WhatIf` 預覽，什麼都不會改；確認之後拿掉 `-WhatIf` 再跑一次。開始前會先做安裝前檢查（git、連得到 GitHub、npm、PyPI、proxy、防毒、PowerShell 執行原則），任一項不通過就停下來、列出處理方式，什麼都不寫入。完整清單見[安裝會改動哪些地方](#安裝會改動哪些地方)。
-
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
-   powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
-   # 指定特定發行 tag：加上 -Tag v1.0.0
-   ```
-
-   預設為標準穩定安裝：不設 git hook，預設鎖定穩定發行 tag（不受開發分支變動影響）；免問核准權限預設皆須本人明確同意或於控制面板開關。見[標準安裝與開發模式（`-Dev`）](#標準安裝與開發模式-dev)。
+1. **選版本。** v1.0.0 缺少免問核准與非互動安裝的修正。需要穩定版請等含 #132 和 #141 的版本發布。代裝的助手應先確認使用者接受未發行的原始碼版本，勿自行切換已有的副本。
+2. **新安裝。** 依[繁中快速開始](../README.zh-TW.md#快速開始)執行完整的 PowerShell 區塊。它只在空的目的目錄複製原始碼，不抓 tag，固定提交後執行 `-WhatIf`，檢查成功再安裝。若直接用一般 clone，安裝器可能切回舊 tag。請保留安裝目錄，並先了解[安裝會改動哪些地方](#安裝會改動哪些地方)。
 
 3. **完成個人化與控制台檢查。** 安裝完成後會自動初始化本機 `NOW.md` 狀態板並按需開啟本機控制台（預設 `http://127.0.0.1:3780/`，三頁：環境設定、健康診斷、記憶瀏覽；預設不常駐、不開機自啟，無頭環境可加 `-NoBrowser` / `-NoLaunch`）。想依工作習慣建立個人規則，可在對話輸入 `/ok 設定`（見 `engine/skills/omnikit-setup/SKILL.md`）。
 

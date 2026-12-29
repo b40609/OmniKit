@@ -685,6 +685,13 @@ function New-ControlPanelShortcut {
   }
 }
 
+function Get-PanelCommand([string]$uvPath, [string]$scriptPath) {
+  # PowerShell 5.1 不會替原生程式展開 ~，而安裝器下載的 uv 也不在 PATH。
+  $exe = $uvPath.Replace("'", "''")
+  $entry = $scriptPath.Replace("'", "''")
+  return "& '$exe' run '$entry' open"
+}
+
 function Start-ControlPanelIfAllowed {
   if (-not (Test-CanLaunchServer)) { return $null }
   try {
@@ -697,7 +704,7 @@ function Start-ControlPanelIfAllowed {
       }
     }
   } catch {
-    Write-Warning "本機控制面板自動啟動略過（可隨時執行 uv run ~/.omnikit/current/scripts/cockpit.py open 開啟）"
+    Write-Warning "本機控制面板自動啟動略過。請使用下方的 PowerShell 指令。"
   }
   return $null
 }
@@ -893,7 +900,8 @@ function Show-NextSteps($mode, $panelUrl = $null) {
     Write-Host "本機控制面板已啟動：$panelUrl" -ForegroundColor Cyan
     Write-Host '  - 直接在瀏覽器勾選偏好與精選套件，一鍵套用即可（免建 GitHub 私人 repo 即可使用本機 NOW.md 狀態板）' -ForegroundColor Cyan
   } else {
-    Write-Host '開啟本機控制面板：uv run ~/.omnikit/current/scripts/cockpit.py open（或在對話輸入 /ok 面板）' -ForegroundColor Cyan
+    Write-Host '開啟本機控制面板（PowerShell）：' -ForegroundColor Cyan
+    Write-Host (Get-PanelCommand (Get-Uv) $CockpitPy) -ForegroundColor Cyan
   }
   Write-Host ''
   Write-Host '日常只要記 4 個（Codex 把 / 換成 $）：'
@@ -913,6 +921,8 @@ function Invoke-SelfTest {
   function Check($label, $ok) {
     if ($ok) { Write-Host "通過：$label" } else { Write-Host "失敗：$label"; $script:failures++ }
   }
+  $panelCommand = Get-PanelCommand "C:\User's Tools\uv.exe" "D:\專案 A\scripts\cockpit.py"
+  Check '控制面板指令保留路徑空白與單引號' ($panelCommand -ceq "& 'C:\User''s Tools\uv.exe' run 'D:\專案 A\scripts\cockpit.py' open")
   # 名稱短一點：暫存資料夾本身很深時（CI 故意用長路徑），git 物件的路徑才不會超過 260 字元
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ('okst-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
   New-Item -ItemType Directory -Path $tmp | Out-Null
