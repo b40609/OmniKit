@@ -13,8 +13,8 @@ context_cost: 0
 decided_at: '2026-11-30'
 reason: P2 實測中，Exa 找到 26 個 WebSearch 與免費管道沒找到的工具名稱，但未找到目標 Archify。適合補充搜尋，不取代 GitHub topic。
 baseline_eval:
-  verified_at: '2026-11-30'
-  verified_model: deterministic-search（sweep.py 直接打 hosted MCP，不經模型）
+  verified_at: '2026-11-16'
+  verified_model: deterministic-search（exa_run.py 直接打 hosted MCP，不經模型）
   verdict: scoped_beats_vanilla
   scope_note: P2 實測只比較尋找架構圖工具的情境。Exa 多找到 26 個 WebSearch 與免費管道沒找到的工具名稱，雜訊比例為 3%，WebSearch 為 21%。未驗證能否取代一般網頁搜尋。
   eval_doc: data/evals/2026-11-16-product-research-P2.md
