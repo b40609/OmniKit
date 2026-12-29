@@ -2265,7 +2265,59 @@ def _shell_secret_reason(cmd: str, ps_rules: bool, cwd: str | None, _extra_names
     return None
 
 
+_PY_HEAD = r"(?:uv[ \t]+run[ \t]+)?(?:py|python(?:3(?:\.\d+)?)?)(?:\.exe)?"
+# 單行、完整引號、無展開，內文只允許空白、pass 或列印整數。# 必定在字串外。
+_PY_URL_COMMENT = _lazy_re(
+    _PY_HEAD + r"""[ \t]+-c[ \t]+(['"])(?:pass|print\([0-9]+\))?[ \t]*(#[ \t]*https?://[\w./#%-]+)\1"""
+)
+
+
+_RECHECK_SECONDS = 0.5
+
+
+def _confirm_main(hit, started, recheck):
+    """main 先完整執行，只有複判在期限內明確回傳 None 才撤銷。原判斷的錯誤仍由原本的 hook 入口處理。"""
+    try:
+        import threading
+        deadline = started + _RECHECK_SECONDS
+        if time.monotonic() >= deadline:
+            return hit
+        cleared = threading.Event()
+
+        def run():
+            try:
+                if recheck() is None and time.monotonic() < deadline:
+                    cleared.set()
+            except Exception:  # noqa: BLE001  複判失敗保留原判斷
+                return
+
+        worker = threading.Thread(target=run, daemon=True)
+        worker.start()
+        worker.join(max(0, deadline - time.monotonic()))
+        return None if cleared.is_set() else hit
+    except Exception:  # noqa: BLE001  建立、啟動或等待執行緒失敗也保留原判斷
+        return hit
+
+
 def secret_read_reason(tool: str, inp: dict, cwd: str | None = None, shell: str | None = None, env=None):
+    started = time.monotonic()
+    hit = _main_secret_read_reason(tool, inp, cwd, shell, env)
+    if not hit or tool not in ("Bash", "PowerShell"):
+        return hit
+    cmd = _command_text(inp)
+    if "#" not in cmd:
+        return hit
+
+    def recheck():
+        m = _PY_URL_COMMENT.fullmatch(cmd.strip())
+        if not m:
+            return hit
+        return _main_secret_read_reason(tool, {"command": cmd.replace(m[2], "", 1)}, cwd, shell, env)
+
+    return _confirm_main(hit, started, recheck)
+
+
+def _main_secret_read_reason(tool: str, inp: dict, cwd: str | None = None, shell: str | None = None, env=None):
     """第一級：讀寫機密檔一律擋。shell＝"sh"（確定是 bash／zsh）、"ps"（確定是 PowerShell）或 None（不明，兩種規則都看）。"""
     extra = _extra_secret_filenames(env)
     if tool in ("Read", "NotebookRead"):
