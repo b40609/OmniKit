@@ -1075,7 +1075,7 @@ def test_read_only_turn_after_write_and_sidechain(tmp_path, state):
                 {"type": "tool_use", "name": "Edit", "input": {"file_path": "other.py"}}]}},
         ]:
             stream.write(json.dumps(row) + "\n")
-    data = stop(CLAIM, cwd=str(tmp_path), transcript_path=str(tr))
+    data = stop("唯讀審查，下一步請確認。", cwd=str(tmp_path), transcript_path=str(tr))
     assert dc.session_scan(str(tr), str(tmp_path)).touched == {"app.py"}
     assert not dc.evaluate(data).result.triggered
     assert dc.handle(data) is None and not hits(state)
@@ -1199,3 +1199,104 @@ def test_loose_receipts_and_prose(body, tmp_path):
     assert result.triggered and result.receipt_from and not result.problems
     assert "evidence-missing" in rules(dc.check(
         CLAIM + "\n" + body.replace("結果：", "結果：./absent.xyz "), cwd=str(tmp_path), runner=no_git))
+
+
+@pytest.mark.parametrize("reply", [CLAIM, "已經幫你把功能修好了！"])
+def test_review_no_tool_completion(tmp_path, pushed_repo, reply):
+    now = time.time()
+    tr = transcript_with_writes(tmp_path, now - 60, [("test_app.py", now - 30)])
+    with tr.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"type": "user", "message": {"content": "結果呢"}}) + "\n")
+    (pushed_repo / "test_app.py").write_text("@" + "pytest.mark.skip\ndef test_app(): pass\n", encoding="utf-8")
+    result = dc.evaluate(stop(reply, cwd=str(pushed_repo), transcript_path=str(tr))).result
+    assert "fake-green" in rules(result)
+    if reply == CLAIM:
+        assert {"git-dirty", "no-receipt"} <= rules(result)
+
+
+@pytest.mark.parametrize("output", [
+    "`pytest tests/test_done_check.py` 42 passed", "`uv run engine/scripts/done_check.py` selftest OK",
+    "`done_check.py` 通過", "GET /health 200", "POST /api/login 200", "/cockpit.html", "/ok", "dir /b",
+    "api.example.com:443", "usage.md 與 settings.json 一致",
+])
+def test_review_prose(output, tmp_path):
+    result = dc.check(f"{CLAIM}\n已驗：實跑\n結果：{output}\n未驗：無", cwd=str(tmp_path), runner=no_git)
+    assert result.triggered and not result.problems
+
+
+def _rollout(tmp_path, *items):
+    tr = tmp_path / "rollout.jsonl"
+    tr.write_text("\n".join(json.dumps({"type": "response_item", "payload": p}) for p in items), encoding="utf-8")
+    return str(tr)
+
+
+def test_review_codex_boundary(tmp_path):
+    user = {"type": "message", "role": "user", "content": []}
+    patch = {"type": "custom_tool_call", "name": "apply_patch", "input": "*** Update File: app.py\n*** Add File: report.done"}
+    tr = _rollout(tmp_path, user, patch, user)
+    scan = dc.session_scan(tr, str(tmp_path))
+    assert not scan.turn_wrote and not scan.changed_code and not scan.done_paths
+    assert not dc.evaluate(stop(CLAIM, cwd=str(tmp_path), transcript_path=_rollout(tmp_path, user))).result.triggered
+
+
+@pytest.mark.parametrize("kind", ["function_call", "local_shell_call"])
+def test_review_shell_arrays(tmp_path, kind):
+    script = "echo ok > local.done" if kind == "function_call" else "echo ok > local.done && git commit -m x"
+    action = {"type": "exec", "command": ["bash", "-lc", script]}
+    payload = {"type": kind, "action": action} if kind == "local_shell_call" else {
+        "type": kind, "name": "shell", "arguments": json.dumps(action)}
+    tr = _rollout(tmp_path, payload)
+    (tmp_path / "local.done").write_text("ok", encoding="utf-8")
+    scan = dc.session_scan(tr, str(tmp_path))
+    assert scan.turn_shell and scan.committed == (kind == "local_shell_call") and scan.done_paths == ["local.done"]
+    assert "no-receipt" in rules(dc.evaluate(stop("交付", cwd=str(tmp_path), transcript_path=tr)).result)
+
+
+def test_review_external_write(tmp_path):
+    tr = transcript_with_writes(tmp_path, time.time() - 60, [(str(tmp_path / "outside.py"), time.time())])
+    cwd = tmp_path / "project"
+    cwd.mkdir()
+    result = dc.evaluate(stop(CLAIM, cwd=str(cwd), transcript_path=str(tr)), runner=lambda args: pytest.fail(str(args))).result
+    assert rules(result) == {"no-receipt"}
+
+
+def test_review_shell_candidate(tmp_path):
+    tr = transcript_with_command(tmp_path, "test -f nonexistent && echo ok > unwritten.done")
+    result = dc.evaluate(stop(CLAIM, cwd=str(tmp_path), transcript_path=str(tr))).result
+    assert not result.problems and result.hints[0][0] == "no-receipt"
+
+
+@pytest.mark.parametrize(("body", "expected"), [
+    ("已驗：實跑\n- **結果**：**absent.png**\n未驗：無", {"evidence-missing"}),
+    ("已驗：實跑\n- **結果：absent.png**\n未驗：無", {"evidence-missing"}),
+    ("已驗：實跑\n結果：OK\n未驗：\n- 真機", set()),
+    ("已驗：實跑\n結果：OK\n未驗：\n無", set()),
+    ("已驗：實跑\n結果：OK\n未驗：\n\n\n\n  - 遠端", {"no-scope"}),
+    (dc.RECEIPT_FORMAT + "\n已驗：實跑\n結果：OK\n未驗：無", set()),
+])
+def test_review_markdown(tmp_path, body, expected):
+    assert rules(dc.check(CLAIM + "\n" + body, cwd=str(tmp_path), runner=no_git)) == expected
+
+
+@pytest.mark.parametrize("shot_name", ["shot.png", "**shot.png**"])
+def test_review_missing_patch_time(tmp_path, shot_name):
+    tr = tmp_path / "t.jsonl"
+    patch = {"type": "custom_tool_call", "name": "apply_patch", "input": "*** Update File: app.py"}
+    rows = [{"type": "session_meta", "timestamp": _iso(time.time() - 60)}, {"type": "response_item", "payload": patch}]
+    tr.write_text("\n".join(map(json.dumps, rows)), encoding="utf-8")
+    shot = tmp_path / "shot.png"
+    shot.write_bytes(b"old")
+    os.utime(shot, (100, 100))
+    data = stop(SHORT.replace("shot.png", shot_name), cwd=str(tmp_path), transcript_path=str(tr))
+    assert "evidence-stale" in rules(dc.evaluate(data, runner=no_git).result)
+
+
+def test_review_no_tool_after_unpushed_commit(tmp_path, pushed_repo):
+    (pushed_repo / "a.txt").write_text("edit", encoding="utf-8")
+    git(pushed_repo, "commit", "-qam", "example")
+    tr = transcript_with_writes(tmp_path, time.time() - 60, [("a.txt", time.time() - 30)], name="prior.jsonl")
+    with tr.open("a", encoding="utf-8") as stream:
+        stream.write(transcript_with_command(tmp_path, "git commit -m example").read_text(encoding="utf-8"))
+        stream.write(json.dumps({"type": "user", "message": {"content": "結果呢"}}) + "\n")
+    result = dc.evaluate(stop(CLAIM, cwd=str(pushed_repo), transcript_path=str(tr))).result
+    assert {"no-receipt", "git-unpushed"} <= rules(result)

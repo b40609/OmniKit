@@ -249,7 +249,7 @@ def _compact_value(line: str, name: str) -> str | None:
     match = RECEIPT_LINE.match(line)
     if not match or match[1] != name:
         return None
-    value = match[2].strip()
+    value = match[2].replace("**", "").strip()
     if not _scope_filled(value) or (value.startswith("<") and value.endswith(">")):
         return ""
     return value
@@ -257,19 +257,32 @@ def _compact_value(line: str, name: str) -> str | None:
 
 def _compact_receipt(lines: list[str]) -> Receipt | None:
     """允許 Markdown 鬆散列表，仍要求欄位依序出現，中間不能插入其他文字。"""
-    lines = [line for line in lines if line.strip()]
-    for i in range(len(lines) - 1):
-        level = _compact_value(lines[i], "已驗")
+    def following(i):
+        i += 1
+        if i < len(lines) and not lines[i].strip():
+            i += 1
+        return i
+
+    partial = None
+    for i, line in enumerate(lines):
+        level = _compact_value(line, "已驗")
         if level is None:
             continue
-        output = _compact_value(lines[i + 1], "結果")
+        j = following(i)
+        output = _compact_value(lines[j], "結果") if j < len(lines) else None
         if output is None:
             continue
-        scope = i + 2 < len(lines) and _compact_value(lines[i + 2], "未驗")
-        if scope == "" and i + 3 < len(lines) and lines[i + 3].startswith((" ", "\t")):
-            scope = _scope_below("\n" + lines[i + 3], 0)
-        return Receipt([Row("已驗", level, output)] if level and output else [], bool(scope), compact=True)
-    return None
+        k = following(j)
+        scope = _compact_value(lines[k], "未驗") if k < len(lines) else None
+        if scope == "":
+            scope = _scope_below("\n" + "\n".join(lines[k + 1:k + 3]), 0)
+        rows = [Row("已驗", level, output)] if level and output else []
+        candidate = Receipt(rows, bool(scope), compact=True)
+        if rows and scope:
+            return candidate
+        if partial is None or rows:
+            partial = candidate
+    return partial
 
 
 def parse_receipt(text: str) -> Receipt | None:
@@ -327,11 +340,12 @@ def evidence_paths(cell: str) -> list:
 
 
 def _explicit_evidence(path: str, result: str) -> bool:
-    """結果是散文。只推定常見報告和截圖的裸檔名，其他檔案用路徑或連結明示。"""
-    return ("/" in path or "\\" in path or f"]({path}" in result or f"`{path}`" in result
-            or Path(path).suffix.lower() in {
-                ".png", ".jpg", ".jpeg", ".webp", ".log", ".txt", ".json", ".xml", ".html", ".md", ".pdf",
-            })
+    """散文只認明示路徑、連結和截圖，避免把指令、路由、主機與提及的檔名當證據。"""
+    if f"]({path}" in result or path.startswith(("./", "../", "~/", ".\\", "..\\")):
+        return True
+    if path.startswith("/") or any(ch.isspace() for ch in path):
+        return False
+    return "/" in path or "\\" in path or Path(path).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}
 
 
 def cell_paths(cell: str, base: Path) -> list:
@@ -630,8 +644,10 @@ def session_scan(path: str | None, cwd: str | None = None, subagent: bool = Fals
     def record_file(raw: str) -> None:
         if not raw:
             return
-        if in_turn and raw.endswith(".done"):
-            scan.done_paths.append(raw)
+        if in_turn:
+            scan.turn_wrote = True
+            if raw.endswith(".done"):
+                scan.done_paths.append(raw)
         fp = Path(raw)
         if base_res is not None:
             try:
@@ -639,10 +655,8 @@ def session_scan(path: str | None, cwd: str | None = None, subagent: bool = Fals
             except (OSError, ValueError):
                 return  # cwd 外的暫存腳本與報告不算專案改動
             scan.touched.add(rel)
-        if in_turn:
-            scan.turn_wrote = True
-            if fp.suffix.lower() in CODE_EXTS and not TEST_FILE_NAME_RE.search(fp.name):
-                scan.changed_code = True
+        if in_turn and fp.suffix.lower() in CODE_EXTS and not TEST_FILE_NAME_RE.search(fp.name):
+            scan.changed_code = True
         if fp.suffix.lower() not in DOC_EXTS and ts is not None:
             scan.last_code_write = max(scan.last_code_write or ts, ts)
 
@@ -683,10 +697,13 @@ def session_scan(path: str | None, cwd: str | None = None, subagent: bool = Fals
                     record_command(_agy_arg(args.get("CommandLine")))
         elif e.get("type") == "response_item":
             payload = e.get("payload") or {}
-            if payload.get("type") not in ("custom_tool_call", "function_call"):
+            if payload.get("type") == "local_shell_call":
+                name, raw = "shell", payload.get("action")
+            elif payload.get("type") in ("custom_tool_call", "function_call"):
+                name = payload.get("name")
+                raw = payload.get("input") or payload.get("arguments") or ""
+            else:
                 continue
-            name = payload.get("name")
-            raw = payload.get("input") or payload.get("arguments") or ""
             if isinstance(raw, str) and raw.startswith("{"):
                 try:
                     raw = json.loads(raw)
@@ -698,7 +715,10 @@ def session_scan(path: str | None, cwd: str | None = None, subagent: bool = Fals
                 for target in PATCH_PATH.findall(str(patch)):
                     record_file(target.strip())
             elif name in ("exec_command", "shell", "shell_command") and isinstance(raw, dict):
-                record_command(str(raw.get("cmd") or raw.get("command") or ""))
+                command = raw.get("cmd") or raw.get("command") or ""
+                if isinstance(command, list):
+                    command = " ".join(str(arg) for arg in command)
+                record_command(str(command))
     scan.incomplete |= not (turn_start or scan.sees_writes)
     scan.done_paths = list(dict.fromkeys(scan.done_paths))
     return scan
@@ -857,7 +877,7 @@ def check(
         for row in rc.rows:
             for raw in cell_paths(row.evidence, bases[0]):
                 has_line_anchor = bool(re.search(re.escape(raw) + r"(?::\d+|#L\d+)", row.evidence))
-                if rc.compact and not has_line_anchor and not _explicit_evidence(raw, row.evidence):
+                if rc.compact and not _explicit_evidence(raw, row.evidence):
                     continue
                 try:
                     p = next((c for c in (resolve(raw, b) for b in bases) if c.exists()), None)
@@ -1013,6 +1033,9 @@ def done_in_cmd(cmd: str) -> list:
 
 
 def _is_prompt(e: dict, subagent: bool) -> bool:
+    if e.get("type") == "response_item":
+        payload = e.get("payload") or {}
+        return payload.get("type") == "message" and payload.get("role") == "user"
     if e.get("type") == "event_msg":
         return (e.get("payload") or {}).get("type") in ("task_started", "user_message")
     if e.get("type") == "USER_INPUT":
@@ -1191,26 +1214,30 @@ def evaluate(data: dict, env=None, runner=None) -> Evaluation:
     scan = session_scan(transcript, cwd, event == "SubagentStop")
     done = [d for d in scan.done_paths if _done_written(d, cwd, scan.turn_started)]
     # 只有完整、可辨識且沒有執行不透明指令的回合，才能從「未見寫入」推定唯讀。
-    if (scan.has_transcript and not scan.incomplete and not scan.turn_wrote
-            and not scan.turn_shell and not scan.done_paths):
+    if (scan.has_transcript and not scan.incomplete and not scan.touched and not scan.turn_wrote
+            and not scan.turn_shell and not done):
         ev.result = Result()
         return ev
+    started = session_start(transcript)
+    last_write = scan.last_code_write
+    if last_write is None and any(Path(f).suffix.lower() not in DOC_EXTS for f in scan.touched):
+        last_write = started  # 只在確實有專案改檔、但缺時間戳時退回對話開始時間
     ev.result = check(
         message,
         cwd=cwd,
-        session_start=session_start(transcript),
+        session_start=started,
         done_paths=done,
         runner=runner,
         changed_code=scan.changed_code,
         touched_files=scan.touched if scan.has_transcript else None,
         session_scoped=True,
         session_committed=scan.committed,
-        last_code_write=scan.last_code_write,
+        last_code_write=last_write,
         track_writes=scan.sees_writes,
         env=env,
     )
     # shell 可能只跑查詢，不能靠指令字串認領檔案。僅有 shell 時缺回執只提醒。
-    if scan.turn_shell and not scan.touched and not scan.done_paths:
+    if scan.turn_shell and not scan.touched and not scan.turn_wrote and not done:
         r = ev.result
         if len(r.problems) == 1 and r.problems[0][0] == "no-receipt":
             r.hints.append(r.problems.pop())
