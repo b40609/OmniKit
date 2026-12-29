@@ -389,8 +389,9 @@ def ensure_current_clone(repo: Path, state: Path, dev: bool = False, check_only:
             )
         except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError) as exc:
             return real_repo, [f"警告：建立 {cur} 失敗（{str(exc)[:120]}），暫時直接參照 {real_repo}"]
-        if r.returncode != 0:
-            return real_repo, [f"警告：建立 {cur} 失敗（{(r.stderr or '').strip()[:120]}），暫時直接參照 {real_repo}"]
+        if r.returncode != 0 or not _valid_current_clone(cur):
+            detail = (r.stderr or "").strip()[:120] or "克隆結果缺少必要檔案（來源倉庫可能尚無提交）"
+            return real_repo, [f"警告：建立 {cur} 失敗（{detail}），暫時直接參照 {real_repo}"]
         return cur, [f"已建立乾淨參照副本：{cur}"]
     try:
         r1 = subprocess.run(["git", "-C", str(cur), "fetch", "--quiet", str(real_repo), "HEAD"], env=git_env, capture_output=True, timeout=30, check=False)
@@ -398,7 +399,7 @@ def ensure_current_clone(repo: Path, state: Path, dev: bool = False, check_only:
                             env=git_env, capture_output=True, timeout=30, check=False) if r1.returncode == 0 else r1
     except (subprocess.TimeoutExpired, OSError, subprocess.SubprocessError) as exc:
         return real_repo, [f"警告：更新 {cur} 失敗（{str(exc)[:120]}），暫時直接參照 {real_repo}"]
-    return (cur, []) if r2.returncode == 0 else (real_repo, [f"警告：更新 {cur} 失敗，暫時直接參照 {real_repo}"])
+    return (cur, []) if (r2.returncode == 0 and _valid_current_clone(cur)) else (real_repo, [f"警告：更新 {cur} 失敗，暫時直接參照 {real_repo}"])
 
 
 def load_mcp_manifest_full(root: Path) -> tuple[dict[str, dict], set[str]]:
