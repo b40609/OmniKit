@@ -9,12 +9,14 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
 import sys
 import threading
+import tomllib
 from pathlib import Path
 
 import pytest
@@ -798,3 +800,394 @@ def test_language_is_loaded_by_all_three_agents(tmp_path):
     assert sync.profiles.import_line(profile) in sync.profiles.claude_block(data, state, "default")
     for compile_rules in (sync.profiles.compose, sync.profiles.compose_personal):
         assert "Reply in the user's language" in compile_rules(data, state, "default")
+
+
+# ---------- PR #141 複查報告 8 條反例之防禦性回歸測試 ----------
+
+
+def _isolated_ps_env(home: Path, state: Path, *, include_git: bool = True) -> dict[str, str]:
+    env = homes.isolated_environ(home)
+    env["OMNIKIT_STATE_DIR"] = str(state)
+    root_win = Path(os.environ.get("SystemRoot") or r"C:\Windows")
+    parts = [
+        str(root_win / "System32"),
+        str(root_win),
+        str(root_win / "System32" / "WindowsPowerShell" / "v1.0"),
+    ]
+    if include_git and shutil.which("git"):
+        parts.append(str(Path(shutil.which("git")).parent))
+    env["PATH"] = os.pathsep.join(parts)
+    return env
+
+
+@pytest.mark.skipif(not WINDOWS, reason="NTFS junction 與 uninstall.ps1 為 Windows 專屬")
+def test_parent_junction_blocked_on_disconnect_and_uninstall(tmp_path: Path):
+    """#1（R2）：移除路徑之父目錄被替換為指向外部目錄的 NTFS junction 時，
+    sync.disconnect、claude_allow.uninstall、codex_hooks、profiles.disconnect_block 與 uninstall.ps1 均不得穿透改刪外部檔案。"""
+    import _winapi
+
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    mount = tmp_path / "mount"
+    sub_c = mount / "sub_claude"
+    sub_x = mount / "sub_codex"
+    sub_c.mkdir(parents=True)
+    sub_x.mkdir(parents=True)
+    (sub_x / "AGENTS.md").write_text("# orig codex\n", encoding="utf-8")
+    (sub_x / "config.toml").write_text('model = "example"\n', encoding="utf-8")
+    (sub_c / "CLAUDE.md").write_text("# orig claude\n", encoding="utf-8")
+    (sub_c / "settings.json").write_text('{"model": "sonnet"}\n', encoding="utf-8")
+
+    iso = homes.isolated_environ(home)
+    iso["OMNIKIT_STATE_DIR"] = str(state)
+    iso["CLAUDE_CONFIG_DIR"] = str(sub_c)
+    iso["CODEX_HOME"] = str(sub_x)
+    sync.run_sync(sync.Env(home, ROOT, state, which=lambda _: None, environ=iso), agents_override=["claude-code", "codex"], take_over=True)
+
+    victim = tmp_path / "victim"
+    v_c = victim / "sub_claude"
+    v_x = victim / "sub_codex"
+    v_c.mkdir(parents=True)
+    v_x.mkdir(parents=True)
+    v_agents = v_x / "AGENTS.md"
+    v_toml = v_x / "config.toml"
+    v_claude = v_c / "CLAUDE.md"
+    v_settings = v_c / "settings.json"
+    v_agents.write_text("<!-- omnikit:rules:begin -->\nfake\n<!-- omnikit:rules:end -->\n# victim\n", encoding="utf-8")
+    v_toml.write_text('model_verbosity = "low"\nmodel = "victim"\n', encoding="utf-8")
+    v_claude.write_text("<!-- omnikit:rules:begin -->\nfake\n<!-- omnikit:rules:end -->\n# victim\n", encoding="utf-8")
+    v_settings.write_text('{"model": "victim", "outputStyle": "Concise", "permissions": {"deny": ["Read(.env)"]}}\n', encoding="utf-8")
+    before = {p: p.read_bytes() for p in (v_agents, v_toml, v_claude, v_settings)}
+
+    for sdir in (sub_c / "skills", sub_x / "skills"):
+        if sdir.is_dir():
+            for item in sdir.iterdir():
+                sync.remove_dir_link(item)
+    shutil.rmtree(mount)
+    _winapi.CreateJunction(str(victim), str(mount))
+
+    try:
+        iso2 = homes.isolated_environ(home)
+        iso2["OMNIKIT_STATE_DIR"] = str(state)
+        sync.disconnect(sync.Env(home, ROOT, state, which=lambda _: None, environ=iso2))
+        claude_allow.uninstall(home / ".claude" / "settings.json", claude_allow.load(state / "install-record.json"), repo=ROOT)
+        sync.profiles.disconnect_block(sub_c / "CLAUDE.md")
+        sync.profiles.disconnect_block(sub_x / "AGENTS.md")
+        codex_hooks.apply(
+            type("NS", (), {"config": sub_x / "config.toml", "record": state / "install-record.json", "uninstall": True})()
+        )
+        for p, raw in before.items():
+            assert p.is_file() and p.read_bytes() == raw, f"父路徑 junction 穿透改寫了外部檔案：{p}"
+    finally:
+        os.rmdir(mount)
+
+    # uninstall.ps1：$StateDir/harness 為指向外部的 junction 時不得穿透刪除外部 tripwire-hits.jsonl
+    h2 = tmp_path / "ps_home"
+    st2 = h2 / ".omnikit"
+    st2.mkdir(parents=True)
+    ext_harness = tmp_path / "ext_harness"
+    ext_harness.mkdir()
+    ext_tw = ext_harness / "tripwire-hits.jsonl"
+    ext_tw.write_text('{"external": true}\n', encoding="utf-8")
+    _winapi.CreateJunction(str(ext_harness), str(st2 / "harness"))
+    try:
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+             str(ROOT / "engine" / "scripts" / "uninstall.ps1"), "-Yes"],
+            env=_isolated_ps_env(h2, st2),
+            cwd=tmp_path,
+            input="",
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=120,
+            check=False,
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert ext_tw.is_file() and ext_tw.read_text("utf-8") == '{"external": true}\n'
+    finally:
+        os.rmdir(st2 / "harness")
+
+
+def test_codex_config_toml_with_utf8_bom_installs_hooks_mcp_and_restores(tmp_path: Path):
+    """#2（R1）：帶 UTF-8 BOM + CRLF 的 .codex/config.toml 可正常安裝全部 Codex hooks、MCP 與 model_verbosity，
+    全程保留 BOM 與換行，移除後逐位元組還原。"""
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    codex_dir = home / ".codex"
+    codex_dir.mkdir(parents=True)
+    cfg = codex_dir / "config.toml"
+    orig = b'\xef\xbb\xbf# custom\r\nmodel = "example"\r\n'
+    cfg.write_bytes(orig)
+
+    iso = homes.isolated_environ(home)
+    iso["OMNIKIT_STATE_DIR"] = str(state)
+    env = sync.Env(home, ROOT, state, which=lambda _: None, environ=iso)
+    rc, lines = sync.run_sync(env, agents_override=["codex"], take_over=True)
+    assert rc == 0, lines
+    raw = cfg.read_bytes()
+    assert raw.startswith(b"\xef\xbb\xbf"), "安裝後不應吃掉 UTF-8 BOM"
+    assert b"\r\n" in raw
+    doc = tomllib.loads(raw.decode("utf-8-sig"))
+    assert "chrome_devtools" in (doc.get("mcp_servers") or {})
+    installed_cmds = [
+        h.get("command", "")
+        for groups in (doc.get("hooks") or {}).values()
+        for g in groups
+        for h in g.get("hooks", [])
+    ]
+    for script in (*codex_hooks.SCRIPTS, claude_allow.DELEGATION):
+        assert any(script in c for c in installed_cmds), f"缺少 Codex hook：{script}"
+
+    sync.disconnect(env)
+    assert cfg.read_bytes() == orig
+
+
+@pytest.mark.skipif(not WINDOWS, reason="uninstall.ps1 只支援 Windows")
+def test_uninstall_tripwire_hits_preview_keep_audit_and_completion_notice(tmp_path: Path):
+    """#3（R8）：uninstall.ps1 對 harness/tripwire-hits.jsonl 須有明確預覽、-KeepAudit 保留政策與完成回報。"""
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    (state / "harness").mkdir(parents=True)
+    tw = state / "harness" / "tripwire-hits.jsonl"
+    tw.write_text('{"rule": "demo"}\n', encoding="utf-8")
+    env = _isolated_ps_env(home, state)
+
+    # 1) 預覽必須明列 tripwire-hits.jsonl 與 -KeepAudit 選項
+    r_prev = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "engine" / "scripts" / "uninstall.ps1")],
+        env=env, cwd=tmp_path, input="", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        check=False,
+    )
+    out_prev = r_prev.stdout + r_prev.stderr
+    assert "tripwire-hits.jsonl" in out_prev and "-KeepAudit" in out_prev, out_prev
+    assert tw.is_file()
+
+    # 2) 帶 -KeepAudit 時保留檔案並明確提示
+    r_keep = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "engine" / "scripts" / "uninstall.ps1"), "-Yes", "-KeepAudit"],
+        env=env, cwd=tmp_path, input="", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        check=False,
+    )
+    out_keep = r_keep.stdout + r_keep.stderr
+    assert r_keep.returncode == 0, out_keep
+    assert tw.is_file() and "KeepAudit" in out_keep, out_keep
+
+    # 3) 預設移除時刪除並在輸出明確回報已刪 tripwire-hits.jsonl
+    r_del = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "engine" / "scripts" / "uninstall.ps1"), "-Yes"],
+        env=env, cwd=tmp_path, input="", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        check=False,
+    )
+    out_del = r_del.stdout + r_del.stderr
+    assert r_del.returncode == 0, out_del
+    assert not tw.exists() and "tripwire-hits.jsonl" in out_del, out_del
+
+
+def test_custom_mcp_same_command_with_extra_env_preserved_all_agents(tmp_path: Path):
+    """#4（R5）：同名自訂 MCP 即使 command 與 args 與 manifest 相同，只要帶有額外 env 或自訂欄位，三端均不得誤刪。"""
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    state.mkdir(parents=True)
+    servers = sync.load_mcp_manifest(ROOT)
+    spec = servers["chrome_devtools"]
+    custom_entry = {"command": spec["command"], "args": list(spec["args"]), "env": {"MY_CUSTOM_FLAG": "1"}}
+
+    cjson = home / ".claude.json"
+    cjson_raw = (json.dumps({"mcpServers": {"chrome_devtools": custom_entry}}, indent=2) + "\n").encode("utf-8")
+    cjson.write_bytes(cjson_raw)
+
+    amcp = home / ".gemini" / "config" / "mcp_config.json"
+    amcp.parent.mkdir(parents=True)
+    amcp_raw = (json.dumps({"mcpServers": {"chrome_devtools": custom_entry}}, indent=2) + "\n").encode("utf-8")
+    amcp.write_bytes(amcp_raw)
+
+    ctoml = home / ".codex" / "config.toml"
+    ctoml.parent.mkdir(parents=True)
+    ctoml_raw = (
+        f'[mcp_servers.chrome_devtools]\ncommand = {json.dumps(spec["command"])}\n'
+        f'args = {json.dumps(spec["args"])}\n'
+        '[mcp_servers.chrome_devtools.env]\nMY_CUSTOM_FLAG = "1"\n'
+    ).encode()
+    ctoml.write_bytes(ctoml_raw)
+
+    calls: list[list[str]] = []
+
+    def fake_runner(cmd, _env):
+        calls.append(cmd)
+        return 0, "[]", ""
+
+    env = sync.Env(home, ROOT, state, which=lambda _: None, runner=fake_runner, environ=homes.isolated_environ(home))
+    sync.sync_claude_plugin_and_settings(env, [home / ".claude"], ROOT, servers)
+    sync.sync_antigravity_plugins(env, ROOT, servers)
+    assert cjson.read_bytes() == cjson_raw
+    assert amcp.read_bytes() == amcp_raw
+    assert "chrome_devtools" in sync._custom_codex_mcp(ctoml, servers)
+    sync.sync_codex_mcp_and_hooks(env, [home / ".codex"], servers)
+    sync.disconnect(env)
+    assert not any(c[1:4] in (["mcp", "add", "chrome_devtools"], ["mcp", "remove", "chrome_devtools"]) for c in calls)
+
+
+def test_v1_legacy_record_direct_uninstall_and_upgrade_hash_recovery(tmp_path: Path):
+    """#5（R4a/R4b/R4c）：v1.0.0 直接移除不誤刪既有 allow、升級補記原檔雜湊不漏鍵／falsy、
+    且舊版自訂 CODEX_HOME 即使 config.json 無 connected_homes 亦能從 applied.json 回溯並在無 env 時清乾淨。"""
+    # R4a：v1.0.0 紀錄含 claude_deny（無 claude_original_sha256 與 claude_allow），直接移除保留既有 allow
+    d4a = tmp_path / "r4a"
+    d4a.mkdir()
+    s4a = d4a / "settings.json"
+    s4a.write_text(json.dumps({"permissions": {"allow": ["mcp__chrome_devtools"], "deny": ["Read(.env)"]}}), encoding="utf-8")
+    claude_allow.uninstall_one(s4a, {"claude_deny": ["Read(.env)"], "claude_statusline": {"had_prev": False}}, repo=ROOT)
+    assert claude_allow.load(s4a)["permissions"]["allow"] == ["mcp__chrome_devtools"]
+
+    # R4b：升級補記原檔雜湊時，claude_deny: []（falsy）＋ claude_allow / claude_output_style 皆正確取用 .bak-omnikit
+    for name, entry in (
+        ("allow_empty_deny", {"claude_allow": ["mcp__chrome_devtools"], "claude_deny": []}),
+        ("output_style_only", {"claude_output_style": "Concise"}),
+    ):
+        d4b = tmp_path / f"r4b_{name}"
+        d4b.mkdir()
+        s4b = d4b / "settings.json"
+        bak4b = d4b / "settings.json.bak-omnikit"
+        orig_raw = b'{"model":"orig","permissions":{"deny":["Read(.env)"]}}\r\n'
+        bak4b.write_bytes(orig_raw)
+        s4b.write_bytes(b'{"model":"orig","outputStyle":"Concise","permissions":{"allow":["mcp__chrome_devtools"],"deny":["Read(.env)"]}}\n')
+        claude_allow.apply_one(s4b, entry, ["mcp__chrome_devtools"], ["mcp__chrome_devtools"], deny_wanted=["Read(.env)"])
+        assert entry["claude_original_sha256"] == hashlib.sha256(orig_raw).hexdigest()
+
+    # R4c：模擬 v1.0.0 安裝含自訂 CODEX_HOME（config.json 無 connected_homes，但 applied.json 有 rule:codex:v1-codex）
+    h4c = tmp_path / "r4c" / "home"
+    st4c = h4c / ".omnikit"
+    v1_codex = h4c / "v1-codex"
+    v1_codex.mkdir(parents=True)
+    (v1_codex / "AGENTS.md").write_text("# user codex\n", encoding="utf-8")
+    (v1_codex / "config.toml").write_text('model = "v1"\n', encoding="utf-8")
+    iso_v1 = homes.isolated_environ(h4c)
+    iso_v1["OMNIKIT_STATE_DIR"] = str(st4c)
+    iso_v1["CODEX_HOME"] = str(v1_codex)
+    sync.run_sync(sync.Env(h4c, ROOT, st4c, which=lambda _: None, environ=iso_v1), agents_override=["codex"], take_over=True)
+    cfg = sync.load_config(st4c)
+    cfg.pop("connected_homes", None)
+    sync.atomic_write_json(st4c / "config.json", cfg)
+
+    iso_no_env = homes.isolated_environ(h4c)
+    iso_no_env["OMNIKIT_STATE_DIR"] = str(st4c)
+    env_no_env = sync.Env(h4c, ROOT, st4c, which=lambda _: None, environ=iso_no_env)
+    sync.run_sync(env_no_env, agents_override=["codex"])
+    sync.disconnect(env_no_env)
+    assert "omnikit:rules:begin" not in (v1_codex / "AGENTS.md").read_text("utf-8")
+    assert "[[hooks." not in (v1_codex / "config.toml").read_text("utf-8")
+    assert not (v1_codex / "skills").exists() or not any((v1_codex / "skills").iterdir())
+
+
+@pytest.mark.skipif(not WINDOWS, reason="install.ps1 只支援 Windows")
+def test_whatif_exits_nonzero_on_preflight_failure_and_detects_t3_antigravity(tmp_path: Path):
+    """#6（R7）：install.ps1 -WhatIf 在 preflight 失敗時須回傳非 0（符合 README 防呆），
+    且機器僅有 T3 Antigravity 實例時須偵測到 Antigravity，不誤報找不到 agent。"""
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    t3_dir = home / ".t3" / "userdata"
+    t3_dir.mkdir(parents=True)
+    (t3_dir / "settings.json").write_text('{"providerInstances": {"antigravity": {"driver": "antigravity"}}}\n', encoding="utf-8")
+    env = _isolated_ps_env(home, state, include_git=True)
+    # 指向無效本機連接埠讓 github/pypi preflight 必定失敗
+    env["HTTPS_PROXY"] = "http://127.0.0.1:1"
+    env["HTTP_PROXY"] = "http://127.0.0.1:1"
+
+    r = subprocess.run(
+        ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+         str(ROOT / "engine" / "scripts" / "install.ps1"), "-WhatIf"],
+        env=env, cwd=tmp_path, input="", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+        check=False,
+    )
+    out = r.stdout + r.stderr
+    assert r.returncode != 0, f"preflight 失敗時 -WhatIf 應回傳非 0：{out}"
+    assert "Antigravity" in out and "找不到 Claude Code、Codex 或 Antigravity" not in out, out
+
+
+@pytest.mark.parametrize("agent,env_var,default_name", [
+    ("claude-code", "CLAUDE_CONFIG_DIR", ".claude"),
+    ("codex", "CODEX_HOME", ".codex"),
+])
+def test_single_custom_home_does_not_create_default_dir(tmp_path: Path, agent: str, env_var: str, default_name: str):
+    """#7（R3）：僅設單一自訂 CLAUDE_CONFIG_DIR 或 CODEX_HOME（無預設目錄）時，安裝與移除皆不得憑空建立預設目錄。"""
+    home = tmp_path / "home"
+    state = home / ".omnikit"
+    custom = home / f"custom-{agent}"
+    custom.mkdir(parents=True)
+    if agent == "claude-code":
+        (custom / "CLAUDE.md").write_text("# mine\n", encoding="utf-8")
+        (custom / "settings.json").write_text('{"model": "sonnet"}\n', encoding="utf-8")
+    else:
+        (custom / "AGENTS.md").write_text("# mine\n", encoding="utf-8")
+        (custom / "config.toml").write_text('model = "example"\n', encoding="utf-8")
+
+    iso = homes.isolated_environ(home)
+    iso["OMNIKIT_STATE_DIR"] = str(state)
+    iso[env_var] = str(custom)
+    rc, lines = sync.run_sync(sync.Env(home, ROOT, state, which=lambda _: None, environ=iso), take_over=True)
+    assert rc == 0, lines
+    assert not (home / default_name).exists(), f"不應憑空建立預設目錄 {default_name}"
+
+    iso_clean = homes.isolated_environ(home)
+    iso_clean["OMNIKIT_STATE_DIR"] = str(state)
+    sync.disconnect(sync.Env(home, ROOT, state, which=lambda _: None, environ=iso_clean))
+    if agent == "claude-code":
+        claude_allow.uninstall(home / ".claude" / "settings.json", claude_allow.load(state / "install-record.json"), repo=ROOT)
+    assert not (home / default_name).exists(), f"移除後不得殘留預設目錄 {default_name}"
+
+
+def test_bom_preserved_on_fresh_claude_md_edited_settings_and_mixed_escape_skills_json(tmp_path: Path):
+    """#8（R6）：settings.json 安裝後被修改移除仍保留 BOM、skills.json 混合 \\u4e2d 跳脫與非 ASCII 完整還原原格式與 BOM，
+    Windows 下帶 BOM 的 CLAUDE.md 經 -Fresh 備份再以 uninstall.ps1 還原亦保留 BOM。"""
+    # 1) settings.json 帶 BOM 且安裝後被使用者修改
+    d = tmp_path / "r6"
+    d.mkdir()
+    sj = d / "settings.json"
+    sj.write_bytes(b'\xef\xbb\xbf{"model": "sonnet"}\r\n')
+    entry: dict = {}
+    claude_allow.apply_one(sj, entry, [], [], deny_wanted=["Read(.env)"])
+    cur = claude_allow.load(sj)
+    cur["model"] = "opus"
+    claude_allow.save(sj, cur, backup=False)
+    claude_allow.uninstall_one(sj, entry, repo=ROOT)
+    after_sj = sj.read_bytes()
+    assert after_sj.startswith(b"\xef\xbb\xbf") and json.loads(after_sj.decode("utf-8-sig")) == {"model": "opus"}
+
+    # 2) skills.json 帶 BOM 且含混合 \u4e2d 跳脫與非 ASCII 字元
+    sk = d / "skills.json"
+    orig_sk = '\ufeff{"entries": [{"path": "C:/\\u4e2d文/\\u4E2D/skill"}]}\r\n'.encode("utf-8")
+    sk.write_bytes(orig_sk)
+    cfg: dict = {}
+    sync._remember_format(cfg, sk)
+    sync.atomic_write_json(sk, {"entries": [{"path": "C:/中文/中/skill"}]}, preserve_encoding=True)
+    sync._restore_format(cfg, sk)
+    assert sk.read_bytes() == orig_sk
+
+    # 3) 帶 BOM 的 CLAUDE.md 模擬 -Fresh（.pre-omnikit 內含受管區塊＋BOM）後以 uninstall.ps1 -Yes 還原保留 BOM
+    if WINDOWS:
+        home = tmp_path / "fresh_home"
+        state = home / ".omnikit"
+        claude_dir = home / ".claude"
+        claude_dir.mkdir(parents=True)
+        state.mkdir(parents=True)
+        block = "<!-- omnikit:rules:begin -->\n@C:/example/baseline.md\n<!-- omnikit:rules:end -->"
+        orig_claude = "\ufeff# my rules\r\nkeep\r\n".encode("utf-8")
+        # -Fresh 是在加上受管區塊之後才備份，並把 CLAUDE.md 清成只剩受管區塊
+        (claude_dir / "CLAUDE.md.pre-omnikit").write_bytes(
+            ("\ufeff" + block + "\n# my rules\r\nkeep\r\n").encode("utf-8")
+        )
+        (claude_dir / "CLAUDE.md").write_bytes((block + "\n").encode("utf-8"))
+        r = subprocess.run(
+            ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+             str(ROOT / "engine" / "scripts" / "uninstall.ps1"), "-Yes"],
+            env=_isolated_ps_env(home, state),
+            cwd=tmp_path, input="", capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120,
+            check=False,
+        )
+        assert r.returncode == 0, r.stdout + r.stderr
+        assert (claude_dir / "CLAUDE.md").read_bytes() == orig_claude
+

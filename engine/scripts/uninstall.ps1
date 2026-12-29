@@ -25,6 +25,8 @@ OmniKit 移除：把 install.ps1 對這台電腦做的改動還原，可以重�
 安裝前就有的工具、套件與權限規則都保留。repo 資料夾本身不刪。
 訪談產生的 profile（~/.omnikit/profiles）是你的個人資料，也不刪：重新安裝就能接著用，
 不需要的話自己刪掉。
+護欄審計／攔截紀錄（~/.omnikit/harness/tripwire-hits.jsonl）預設會隨移除一併清理並在預覽與完成輸出中明列；
+若須留存供事後稽核，請加上 -KeepAudit 保留（harness/ 內其餘檔案一律不刪）。
 
 狀態在 ~/.omnikit（engine/scripts/statedir.py）。舊版放在 %LOCALAPPDATA%\omnikit，從 Claude 桌面版這類封裝的 app
 裡跑過的還會有一份被轉存的副本（%LOCALAPPDATA%\Packages\<套件>\LocalCache\Local\omnikit）；一開始先用 statedir.py
@@ -33,11 +35,12 @@ OmniKit 移除：把 install.ps1 對這台電腦做的改動還原，可以重�
 參數：
   -Yes        不詢問，直接移除
   -KeepTools  保留工具與 npm 套件，只還原設定
+  -KeepAudit  保留護欄審計／攔截紀錄（harness/tripwire-hits.jsonl）
 
 用法（Windows PowerShell 5.1 或 PowerShell 7）：
-  powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\uninstall.ps1 [-Yes] [-KeepTools]
+  powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\uninstall.ps1 [-Yes] [-KeepTools] [-KeepAudit]
 #>
-param([switch]$Yes, [switch]$KeepTools)
+param([switch]$Yes, [switch]$KeepTools, [switch]$KeepAudit)
 
 $ErrorActionPreference = 'Stop'
 
@@ -94,6 +97,49 @@ function Get-Uv {
 }
 
 function Get-FileText($path) { if (Test-Path $path) { Read-Text $path } else { '' } }
+
+# 檢查路徑本身與所有祖先目錄（若詞法位於 $stopAt 之下則停在 $stopAt 不含 $stopAt，否則至磁碟根）
+# 是否含符號連結或 NTFS junction（ReparsePoint），避免移除時穿過父目錄連結改刪外部檔案。
+function Test-HasReparsePoint([string]$path, [string]$stopAt = '') {
+  if (-not $path) { return $false }
+  $cur = [IO.Path]::GetFullPath($path).TrimEnd('\')
+  $root = [IO.Path]::GetPathRoot($cur).TrimEnd('\')
+  $stopNorm = $null
+  if ($stopAt) {
+    $sp = [IO.Path]::GetFullPath($stopAt).TrimEnd('\')
+    if ($cur -ieq $sp -or $cur.StartsWith($sp + '\', [StringComparison]::OrdinalIgnoreCase)) {
+      $stopNorm = $sp
+    }
+  }
+  while ($cur -and ($cur -ine $root)) {
+    if ($stopNorm -and ($cur -ieq $stopNorm)) { break }
+    if (Test-Path -LiteralPath $cur) {
+      try {
+        if (([IO.File]::GetAttributes($cur) -band [IO.FileAttributes]::ReparsePoint) -ne 0) { return $true }
+      } catch { }
+    }
+    $parent = Split-Path -Parent $cur
+    if (-not $parent) { break }
+    $next = $parent.TrimEnd('\')
+    if ($next -ieq $cur) { break }
+    $cur = $next
+  }
+  return $false
+}
+
+function Remove-SafeItem([string]$path, [string]$stopAt = '', [switch]$Recurse) {
+  if (-not (Test-Path -LiteralPath $path)) { return $false }
+  if (Test-HasReparsePoint $path $stopAt) {
+    Write-Warning "偵測到符號連結或 junction，略過刪除以避免跨出邊界：$path"
+    return $false
+  }
+  if ($Recurse) {
+    Remove-Item -Recurse -Force -LiteralPath $path -ErrorAction SilentlyContinue
+  } else {
+    Remove-Item -Force -LiteralPath $path -ErrorAction SilentlyContinue
+  }
+  return $true
+}
 
 # 紀錄壞掉也不會刪到別的東西：只刪 %LOCALAPPDATA%\Programs 底下的資料夾，或 skillshare 的設定資料夾
 function Test-Deletable($path) {
@@ -154,6 +200,7 @@ $codexOurs = -not $codexHasBlock -and ((Get-FileText $CodexMd).TrimStart().Start
 $geminiHasBlock = (Get-FileText $GeminiMd) -match $BlockPattern
 $hasAgents = (Test-Path $ConfigFile) -or (Test-Path $AgentsFile) -or $legacySkillshare
 $hasEditionState = (Test-Path $EditionFile) -or (Test-Path $ConsentFile)
+$hasTripwireHits = Test-Path -LiteralPath $TripwireHitsFile
 $hooksOn = (git -C $Repo config --get core.hooksPath) -eq '.githooks'
 $npmPackages = @($record['npm'] | Where-Object { $_ })
 $paths = @($record['paths'] | Where-Object { $_ -and (Test-Path $_) })
@@ -168,8 +215,11 @@ if ($codexHasBlock) {
 if ($hasAgents) { $plan += '移除 OmniKit 的 skills 與 MCP server（Claude Code、Codex、Antigravity；不是 OmniKit 的、你改過的不碰）' }
 if ($geminiHasBlock) { $plan += '拿掉 ~/.gemini/GEMINI.md 的 OmniKit 區塊（原地改寫，硬連結不會斷）' }
 if ($legacySkillshare) { $plan += '拿掉舊版 skillshare 設定裡 OmniKit 的部分' }
-if ((Test-Path $ComposedRules) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $CockpitDir) -or (Test-Path -LiteralPath $TripwireHitsFile) -or $hasEditionState) {
+if ((Test-Path $ComposedRules) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $CockpitDir) -or $hasEditionState) {
   $plan += "停止本機控制面板並刪除接好的規則、工作台狀態檔（kit.yaml）、profile 選擇與破冰暫緩紀錄、版本與同意紀錄（$StateDir；保留專案設定 cockpit/config.json）"
+}
+if ($hasTripwireHits -and -not $KeepAudit) {
+  $plan += "刪除護欄審計／攔截紀錄：$TripwireHitsFile（保留請改加 -KeepAudit）"
 }
 if ((Test-Path -LiteralPath $PanelShortcut) -or (Test-Path -LiteralPath $AutostartShortcut) -or $record['shortcuts']) {
   $plan += '移除開始功能表與登入自啟的控制面板捷徑'
@@ -191,6 +241,9 @@ if (-not $KeepTools) {
 }
 
 if (-not $plan) {
+  if ($hasTripwireHits -and $KeepAudit) {
+    Write-Host "已依 -KeepAudit 保留護欄審計／攔截紀錄：$TripwireHitsFile"
+  }
   Write-Host 'OmniKit 沒有接在這台電腦上，不用移除。'
   return
 }
@@ -198,6 +251,7 @@ if (-not $plan) {
 Write-Host '將會：'
 $plan | ForEach-Object { Write-Host "  - $_" }
 if (Test-Path -LiteralPath $LocalProfiles) { Write-Host "  （你的 profile 不會刪：$LocalProfiles）" }
+if ($hasTripwireHits -and $KeepAudit) { Write-Host "  （護欄審計／攔截紀錄不會刪：$TripwireHitsFile）" }
 $legacyBackup = Join-Path $StateDir 'legacy'
 if (Test-Path -LiteralPath $legacyBackup) { Write-Host "  （舊位置搬過來時的備份不會刪：$legacyBackup，不需要的話自己刪）" }
 if (-not $hasRecord) {
@@ -219,27 +273,36 @@ if (-not $Yes) {
 
 function Remove-ClaudeRules {
   if (-not $claudeHasBlock) { return }
+  if (Test-HasReparsePoint $ClaudeMd $env:USERPROFILE) {
+    Write-Warning "偵測到符號連結或 junction，略過修改 CLAUDE.md：$ClaudeMd"
+    return
+  }
   $rest = [regex]::Replace((Read-Text $ClaudeMd), $BlockPattern, '')
   $backup = "$ClaudeMd.pre-omnikit"
+  $backupSafe = (Test-Path -LiteralPath $backup) -and -not (Test-HasReparsePoint $backup $env:USERPROFILE)
   if ($rest.Trim()) {
     # ReadAllText 會吃掉 BOM，寫回使用者規則時保留原本的編碼標記。
     $bytes = [IO.File]::ReadAllBytes($ClaudeMd)
     $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191
     [IO.File]::WriteAllText($ClaudeMd, $rest, (New-Object Text.UTF8Encoding($hasBom)))
     Write-Host '已拿掉 CLAUDE.md 的 OmniKit 區塊'
-    if (Test-Path $backup) { Write-Host "  安裝前的備份還在：$backup，需要的話自己合併回去" }
-  } elseif (Test-Path $backup) {
-    # -Fresh 是在加上受管區塊之後才備份的，還原時一併拿掉
+    if (Test-Path -LiteralPath $backup) { Write-Host "  安裝前的備份還在：$backup，需要的話自己合併回去" }
+  } elseif ($backupSafe) {
+    # -Fresh 是在加上受管區塊之後才備份的，還原時一併拿掉並保留原備份的 UTF-8 BOM
+    $savedBytes = [IO.File]::ReadAllBytes($backup)
+    $savedHasBom = $savedBytes.Length -ge 3 -and $savedBytes[0] -eq 239 -and $savedBytes[1] -eq 187 -and $savedBytes[2] -eq 191
     $savedText = Read-Text $backup
     if ($savedText -match $BlockPattern) {
-      [IO.File]::WriteAllText($ClaudeMd, [regex]::Replace($savedText, $BlockPattern, ''), $Utf8)
+      [IO.File]::WriteAllText($ClaudeMd, [regex]::Replace($savedText, $BlockPattern, ''), (New-Object Text.UTF8Encoding($savedHasBom)))
     } else {
-      [IO.File]::WriteAllBytes($ClaudeMd, [IO.File]::ReadAllBytes($backup))
+      [IO.File]::WriteAllBytes($ClaudeMd, $savedBytes)
     }
-    Remove-Item $backup
+    Remove-Item -LiteralPath $backup
     Write-Host '已還原安裝前的 CLAUDE.md'
+  } elseif (Test-Path -LiteralPath $backup) {
+    Write-Warning "偵測到備份檔為符號連結或 junction，未還原亦未刪除：$backup"
   } else {
-    Remove-Item $ClaudeMd
+    Remove-Item -LiteralPath $ClaudeMd
     Write-Host '已刪除只剩 OmniKit 區塊的 CLAUDE.md'
   }
 }
@@ -249,7 +312,15 @@ function Remove-ClaudeRules {
 function Remove-CodexRules {
   if ($codexHasBlock) { return }
   if (-not ($codexOurs -or (Test-Path "$CodexMd.pre-omnikit"))) { return }
+  if (Test-HasReparsePoint $CodexMd $env:USERPROFILE) {
+    Write-Warning "偵測到符號連結或 junction，略過修改 Codex 規則：$CodexMd"
+    return
+  }
   $backup = "$CodexMd.pre-omnikit"
+  if ((Test-Path -LiteralPath $backup) -and (Test-HasReparsePoint $backup $env:USERPROFILE)) {
+    Write-Warning "偵測到備份檔為符號連結或 junction，略過還原：$backup"
+    return
+  }
   $ours = Join-Path $ComposedRules 'AGENTS.md'
   $isOurCopy = (Test-Path $CodexMd) -and ($codexOurs -or ((Test-Path $ours) -and
     ((Get-FileHash $CodexMd).Hash -eq (Get-FileHash $ours).Hash)))
@@ -313,36 +384,52 @@ function Stop-CockpitAndShortcuts {
 }
 
 function Remove-ProfileState {
-  if (-not ((Test-Path $ComposedRules) -or (Test-Path $CurrentClone) -or (Test-Path $ClaudeMarketplace) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $AppliedStateDir) -or (Test-Path $CockpitDir) -or (Test-Path -LiteralPath $TripwireHitsFile) -or $hasEditionState)) { return }
-  if (Test-Path -LiteralPath $CurrentClone) {
-    $item = Get-Item -LiteralPath $CurrentClone -Force
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-      [IO.Directory]::Delete($item.FullName)
-    } else {
-      Remove-Item -Recurse -Force -LiteralPath $CurrentClone -ErrorAction SilentlyContinue
+  $hasMainState = (Test-Path $ComposedRules) -or (Test-Path $CurrentClone) -or (Test-Path $ClaudeMarketplace) -or (Test-Path $ProfileFile) -or (Test-Path $OnboardingFile) -or (Test-Path $KitFile) -or (Test-Path $AppliedStateDir) -or (Test-Path $CockpitDir) -or $hasEditionState
+  if ($hasMainState) {
+    if (Test-Path -LiteralPath $CurrentClone) {
+      if (Test-HasReparsePoint $StateDir $env:USERPROFILE) {
+        Write-Warning "偵測到狀態目錄或其上層為符號連結或 junction，略過刪除：$CurrentClone"
+      } else {
+        $item = Get-Item -LiteralPath $CurrentClone -Force
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+          [IO.Directory]::Delete($item.FullName)
+        } else {
+          Remove-Item -Recurse -Force -LiteralPath $CurrentClone -ErrorAction SilentlyContinue
+        }
+      }
+    }
+    foreach ($dir in @($ComposedRules, $ClaudeMarketplace, $AppliedStateDir, $LocksDir)) {
+      [void](Remove-SafeItem $dir $env:USERPROFILE -Recurse)
+    }
+    if (Test-Path -LiteralPath $CockpitDir) {
+      if (Test-HasReparsePoint $CockpitDir $env:USERPROFILE) {
+        Write-Warning "偵測到符號連結或 junction，略過清理控制面板執行檔：$CockpitDir"
+      } else {
+        # threads.json（主線登記）跟 config.json 一樣是個人登記，保留；快取與鎖檔一起清
+        foreach ($runtimeName in @('server.json', 'snapshot.json', 'snapshot.lock', 'thread-tags-cache.json', 'thread-tags-cache.lock', 'threads.lock',
+            'launch-on-demand.ps1', 'autostart-cockpit.ps1', 'server.log', 'server.err.log',
+            'poller-heartbeat.json', 'watchdog-state.json', 'watchdog-task.json', 'watchdog-task.xml', 'watchdog-tick.ps1', 'watchdog.log')) {
+          $rtPath = Join-Path $CockpitDir $runtimeName
+          [void](Remove-SafeItem $rtPath $env:USERPROFILE)
+        }
+        if (-not @(Get-ChildItem -LiteralPath $CockpitDir -Force -ErrorAction SilentlyContinue).Count) {
+          [void](Remove-SafeItem $CockpitDir $env:USERPROFILE)
+        }
+      }
+    }
+    foreach ($sf in @($ProfileFile, $OnboardingFile, $KitFile, $EditionFile, $ConsentFile)) {
+      [void](Remove-SafeItem $sf $env:USERPROFILE)
+    }
+    Write-Host '已刪除接好的規則、乾淨參照副本、工作台設定檔、profile 選擇與破冰暫緩紀錄、版本與免問核准同意紀錄（保留個人專案登記與狀態板）'
+  }
+  if ($hasTripwireHits -and -not $KeepAudit) {
+    if (Remove-SafeItem $TripwireHitsFile $env:USERPROFILE) {
+      Write-Host "已刪除護欄審計／攔截紀錄：$TripwireHitsFile"
+      if ((Test-Path -LiteralPath $HarnessDir) -and -not (Test-HasReparsePoint $HarnessDir $env:USERPROFILE) -and -not @(Get-ChildItem -LiteralPath $HarnessDir -Force -ErrorAction SilentlyContinue).Count) {
+        Remove-Item -Force -LiteralPath $HarnessDir -ErrorAction SilentlyContinue
+      }
     }
   }
-  Remove-Item -Recurse -Force $ComposedRules, $ClaudeMarketplace, $AppliedStateDir, $LocksDir -ErrorAction SilentlyContinue
-  if (Test-Path -LiteralPath $CockpitDir) {
-    # threads.json（主線登記）跟 config.json 一樣是個人登記，保留；快取與鎖檔一起清
-    foreach ($runtimeName in @('server.json', 'snapshot.json', 'snapshot.lock', 'thread-tags-cache.json', 'thread-tags-cache.lock', 'threads.lock',
-        'launch-on-demand.ps1', 'autostart-cockpit.ps1', 'server.log', 'server.err.log',
-        'poller-heartbeat.json', 'watchdog-state.json', 'watchdog-task.json', 'watchdog-task.xml', 'watchdog-tick.ps1', 'watchdog.log')) {
-      $rtPath = Join-Path $CockpitDir $runtimeName
-      if (Test-Path -LiteralPath $rtPath) { Remove-Item -Force -LiteralPath $rtPath -ErrorAction SilentlyContinue }
-    }
-    if (-not @(Get-ChildItem -LiteralPath $CockpitDir -Force -ErrorAction SilentlyContinue).Count) {
-      Remove-Item -Force -LiteralPath $CockpitDir -ErrorAction SilentlyContinue
-    }
-  }
-  if (Test-Path -LiteralPath $TripwireHitsFile) {
-    Remove-Item -Force -LiteralPath $TripwireHitsFile -ErrorAction SilentlyContinue
-    if ((Test-Path -LiteralPath $HarnessDir) -and -not @(Get-ChildItem -LiteralPath $HarnessDir -Force -ErrorAction SilentlyContinue).Count) {
-      Remove-Item -Force -LiteralPath $HarnessDir -ErrorAction SilentlyContinue
-    }
-  }
-  Remove-Item -Force $ProfileFile, $OnboardingFile, $KitFile, $EditionFile, $ConsentFile -ErrorAction SilentlyContinue
-  Write-Host '已刪除接好的規則、乾淨參照副本、工作台設定檔、profile 選擇與破冰暫緩紀錄、版本與免問核准同意紀錄（保留個人專案登記與狀態板）'
 }
 
 function Remove-ClaudePermissions {
@@ -416,7 +503,11 @@ function Remove-RecordedPaths {
       Write-Warning "安裝紀錄裡的 $p 不在 OmniKit 會安裝的位置，不刪"
       continue
     }
-    Remove-Item -Recurse -Force $p
+    if (Test-HasReparsePoint $p $env:USERPROFILE) {
+      Write-Warning "偵測到符號連結或 junction，略過刪除：$p"
+      continue
+    }
+    Remove-Item -Recurse -Force -LiteralPath $p
     Write-Host "已刪除 $p"
   }
 }
@@ -434,11 +525,11 @@ if (-not $KeepTools) {
   Remove-ToolLeftovers
   Remove-RecordedPaths
   if ($hasRecord) {
-    Remove-Item -Force $RecordFile -ErrorAction SilentlyContinue
+    [void](Remove-SafeItem $RecordFile $env:USERPROFILE)
     $legacyRecordBak = "$RecordFile.bak-omnikit"
-    if (Test-Path -LiteralPath $legacyRecordBak) { Remove-Item -Force -LiteralPath $legacyRecordBak -ErrorAction SilentlyContinue }
+    [void](Remove-SafeItem $legacyRecordBak $env:USERPROFILE)
     $recordDir = Split-Path $RecordFile
-    if ((Test-Path -LiteralPath $recordDir) -and -not (Get-ChildItem -Force $recordDir)) { Remove-Item $recordDir }
+    if ((Test-Path -LiteralPath $recordDir) -and -not (Test-HasReparsePoint $recordDir $env:USERPROFILE) -and -not (Get-ChildItem -Force $recordDir)) { Remove-Item -LiteralPath $recordDir }
   }
 }
 
@@ -446,3 +537,4 @@ Write-Host ''
 Write-Host 'OmniKit 已從這台電腦移除。重新開啟 Claude Code、Codex 與 Antigravity 讓設定生效。'
 Write-Host "repo 資料夾沒有刪：$Repo"
 if (Test-Path -LiteralPath $LocalProfiles) { Write-Host "你的 profile 沒有刪：$LocalProfiles（重新安裝就能接著用，不需要的話自己刪掉）" }
+if ($KeepAudit -and (Test-Path -LiteralPath $TripwireHitsFile)) { Write-Host "護欄審計／攔截紀錄沒有刪：$TripwireHitsFile（已依 -KeepAudit 保留）" }

@@ -156,17 +156,80 @@ function Get-Uv {
 
 function Get-FileText($path) { if (Test-Path $path) { [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8) } else { '' } }
 
-# 跟 sync.py 的 detect_agents 一樣：看設定資料夾或 PATH 上的指令
+function Expand-UserPath([string]$raw) {
+  if (-not $raw) { return '' }
+  $v = $raw.Trim()
+  if ($v -eq '~') { return $env:USERPROFILE }
+  if ($v.StartsWith('~/') -or $v.StartsWith('~\')) { return Join-Path $env:USERPROFILE $v.Substring(2) }
+  return [Environment]::ExpandEnvironmentVariables($v)
+}
+
+# 跟 sync.py 的 detect_agents 與 homes.py 對齊：看設定資料夾、PATH 指令、環境變數、config.json 與 T3 Code 實例
 function Get-Agents {
   $has = { param($dirs, $commands)
-    foreach ($d in $dirs) { if (Test-Path (Join-Path $env:USERPROFILE $d)) { return $true } }
+    foreach ($d in $dirs) { if (Test-Path -LiteralPath (Join-Path $env:USERPROFILE $d)) { return $true } }
     foreach ($c in $commands) { if (Get-Command $c -ErrorAction SilentlyContinue) { return $true } }
     return $false
   }
+  $configured = @{}
+  $blockedMem = [IO.Path]::GetFullPath((Join-Path $env:USERPROFILE '.claude-mem')).TrimEnd('\')
+  $addIfDir = { param($agent, $rawPath)
+    $p = Expand-UserPath $rawPath
+    if (-not $p) { return }
+    try {
+      $full = [IO.Path]::GetFullPath($p).TrimEnd('\')
+      if ($full -ieq $blockedMem) { return }
+      if (Test-Path -LiteralPath $full -PathType Container) { $configured[$agent] = $true }
+    } catch { }
+  }
+  if ($env:CLAUDE_CONFIG_DIR) { & $addIfDir 'claude-code' $env:CLAUDE_CONFIG_DIR }
+  if ($env:CODEX_HOME) { & $addIfDir 'codex' $env:CODEX_HOME }
+  $cfgPath = Join-Path $StateDir 'config.json'
+  if (Test-Path -LiteralPath $cfgPath) {
+    try {
+      $cfgDoc = Get-FileText $cfgPath | ConvertFrom-Json
+      foreach ($p in @($cfgDoc.claude_homes)) { if ($p -is [string]) { & $addIfDir 'claude-code' $p } }
+      foreach ($p in @($cfgDoc.codex_homes)) { if ($p -is [string]) { & $addIfDir 'codex' $p } }
+    } catch { }
+  }
+  $hasT3Agy = $false
+  $t3Base = if ($env:T3CODE_HOME -and $env:T3CODE_HOME.Trim()) { Expand-UserPath $env:T3CODE_HOME } else { Join-Path $env:USERPROFILE '.t3' }
+  $t3Userdata = Join-Path $t3Base 'userdata'
+  $t3Settings = Join-Path $t3Userdata 'settings.json'
+  $t3Init = (Test-Path -LiteralPath $t3Settings -PathType Leaf) -or
+    (Test-Path -LiteralPath (Join-Path $t3Userdata 'environment-id') -PathType Leaf) -or
+    (Test-Path -LiteralPath (Join-Path $t3Userdata 'providers\antigravity') -PathType Container)
+  if ($t3Init) {
+    if (Test-Path -LiteralPath $t3Settings -PathType Leaf) {
+      try {
+        $t3Doc = Get-FileText $t3Settings | ConvertFrom-Json
+        $insts = $t3Doc.providerInstances
+        $hasDefaultAgyKey = $false
+        if ($null -ne $insts -and ($insts -is [PSCustomObject])) {
+          foreach ($prop in $insts.PSObject.Properties) {
+            if ($prop.Name -eq 'antigravity') { $hasDefaultAgyKey = $true }
+            $inst = $prop.Value
+            if ($null -eq $inst) { continue }
+            $drv = [string]$inst.driver
+            if ($drv -eq 'antigravity') { $hasT3Agy = $true }
+            elseif ($drv -eq 'claudeAgent' -and $inst.config -and ($inst.config.homePath -is [string])) {
+              & $addIfDir 'claude-code' $inst.config.homePath
+            }
+            elseif ($drv -eq 'codex' -and $inst.config -and ($inst.config.homePath -is [string])) {
+              & $addIfDir 'codex' $inst.config.homePath
+            }
+          }
+        }
+        if (-not $hasDefaultAgyKey) { $hasT3Agy = $true }
+      } catch { }
+    } else {
+      $hasT3Agy = $true
+    }
+  }
   $found = @()
-  if ((& $has @('.claude') @('claude')) -or ($env:CLAUDE_CONFIG_DIR -and (Test-Path -LiteralPath $env:CLAUDE_CONFIG_DIR -PathType Container))) { $found += 'claude-code' }
-  if ((& $has @('.codex') @('codex')) -or ($env:CODEX_HOME -and (Test-Path -LiteralPath $env:CODEX_HOME -PathType Container))) { $found += 'codex' }
-  if (& $has @('.gemini\config', '.gemini\antigravity') @('agy', 'antigravity')) { $found += 'antigravity' }
+  if ((& $has @('.claude') @('claude')) -or $configured['claude-code']) { $found += 'claude-code' }
+  if ((& $has @('.codex') @('codex')) -or $configured['codex']) { $found += 'codex' }
+  if ((& $has @('.gemini\config', '.gemini\antigravity') @('agy', 'antigravity')) -or $hasT3Agy) { $found += 'antigravity' }
   return $found
 }
 
@@ -417,7 +480,9 @@ function Get-LegacyProfiles {
   $root = Join-Path $Repo 'data\profiles'
   if (-not (Test-Path -LiteralPath $root)) { return @() }
   # git 印出的是相對於 repo 的路徑；不轉向 stderr（PowerShell 5.1 在 Stop 模式下會當成錯誤丟出）
-  $tracked = @(git -C $Repo ls-files -- data/profiles | ForEach-Object { ($_ -split '/')[2] } | Select-Object -Unique)
+  $tracked = if (Get-Command git -ErrorAction SilentlyContinue) {
+    @(git -C $Repo ls-files -- data/profiles | ForEach-Object { ($_ -split '/')[2] } | Select-Object -Unique)
+  } else { @() }
   return @(Get-ChildItem -LiteralPath $root -Directory | Where-Object {
       $_.Name -cmatch '^[a-z0-9]+(-[a-z0-9]+)*$' -and $_.Name -notin $tracked -and
       (Test-Path -LiteralPath (Join-Path $_.FullName 'answers.json'))
@@ -443,11 +508,14 @@ function Connect-Agents($mode = 'standard') {
 
 # 只留下 OmniKit 的受管區塊；舊內容先備份
 function Clear-OldClaudeRules {
+  if (-not (Test-Path -LiteralPath $ClaudeMd)) { return }
+  $bytes = [IO.File]::ReadAllBytes($ClaudeMd)
+  $hasBom = $bytes.Length -ge 3 -and $bytes[0] -eq 239 -and $bytes[1] -eq 187 -and $bytes[2] -eq 191
   $text = [IO.File]::ReadAllText($ClaudeMd, [Text.Encoding]::UTF8)
   $block = [regex]::Match($text, $BlockPattern).Value
   if ($text.Trim() -eq $block) { return }
   $backup = Backup-File $ClaudeMd
-  [IO.File]::WriteAllText($ClaudeMd, $block + "`n", (New-Object Text.UTF8Encoding($false)))
+  [IO.File]::WriteAllText($ClaudeMd, $block + "`n", (New-Object Text.UTF8Encoding($hasBom)))
   Write-Host "已移除 CLAUDE.md 受管區塊以外的舊規則，備份在 $backup"
 }
 
@@ -664,7 +732,7 @@ function Show-InstallPlan {
     }
   }
 
-  if ($mode -eq 'dev') {
+  if ($mode -eq 'dev' -and (Get-Command git -ErrorAction SilentlyContinue)) {
     $url = git -C $Repo remote get-url origin
     $config = [IO.File]::ReadAllText((Join-Path $Repo 'data\omnikit.yaml'), [Text.Encoding]::UTF8)
     if ($url -match 'github\.com[:/]([^/]+)/([^/]+?)(\.git)?/?$' -and $config -notmatch "(?m)^repo: $([regex]::Escape("$($Matches[1])/$($Matches[2])"))\s*$") {
@@ -1087,6 +1155,7 @@ if ($WarnOnlyNpm) {
 if ($WhatIf) {
   if (-not $PreflightOk) { Write-Host '注意：安裝前檢查沒通過，照上面的處理方式處理好之前，實際安裝會停在這一步。'; Write-Host '' }
   Show-InstallPlan
+  if (-not $PreflightOk -or $ProfileProblem) { exit 1 }
   return
 }
 if (-not $PreflightOk) {

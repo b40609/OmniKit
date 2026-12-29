@@ -36,6 +36,7 @@ import tomllib
 from pathlib import Path
 
 import delegation_gate
+import homes
 import hook_python
 from claude_allow import (
     ANTIROT,
@@ -247,12 +248,23 @@ def remove(text: str, script: str = NUDGE) -> str | None:
 
 
 def read(path: Path) -> tuple[str, str]:
-    raw = path.read_bytes().decode("utf-8") if path.exists() else ""
+    raw = path.read_bytes().decode("utf-8-sig") if path.exists() else ""
     return raw.replace("\r\n", "\n"), ("\r\n" if "\r\n" in raw else "\n")
 
 
-def write(path: Path, text: str, newline: str) -> None:
-    retry(path.write_bytes, text.replace("\n", newline).encode("utf-8"))
+def write(path: Path, text: str, newline: str, *, bom: bool | None = None) -> None:
+    if bom is None:
+        has_bom = False
+        if path.is_file() and not homes.is_link_or_reparse(path):
+            try:
+                has_bom = retry(path.read_bytes).startswith(b"\xef\xbb\xbf")
+            except OSError:
+                has_bom = False
+    else:
+        has_bom = bool(bom)
+    clean = text.lstrip("\ufeff")
+    payload = clean.replace("\n", newline).encode("utf-8-sig" if has_bom else "utf-8")
+    retry(path.write_bytes, payload)
 
 
 def selftest() -> int:
@@ -345,6 +357,20 @@ def selftest() -> int:
         with flaky(Path, "write_bytes", times=2, match=lambda p, *_: p == config) as st:
             write(config, ours, "\r\n")
         assert st.calls == 3 and st.waits == [0.25, 0.5] and read(config) == (ours, "\r\n")
+        # 帶 UTF-8 BOM 的 config.toml：讀取時剝離 BOM 以利 tomllib 解析，寫回時自動保留原本 BOM 與 CRLF
+        bom_cfg = Path(tmp) / "bom-config.toml"
+        bom_orig = b'\xef\xbb\xbf# custom\r\nmodel = "x"\r\n'
+        bom_cfg.write_bytes(bom_orig)
+        bom_txt, bom_nl = read(bom_cfg)
+        assert not bom_txt.startswith("\ufeff") and bom_nl == "\r\n"
+        bom_added = add(bom_txt, cmd)
+        assert bom_added is not None
+        write(bom_cfg, bom_added, bom_nl)
+        assert bom_cfg.read_bytes().startswith(b"\xef\xbb\xbf") and b"\r\n" in bom_cfg.read_bytes()
+        bom_removed = remove(read(bom_cfg)[0])
+        assert bom_removed is not None
+        write(bom_cfg, bom_removed, bom_nl)
+        assert bom_cfg.read_bytes() == bom_orig
     print("codex_hooks selftest OK")
     return 0
 
@@ -406,6 +432,9 @@ def names(scripts) -> str:
 
 
 def apply(args: argparse.Namespace, *, keep_empty: bool = False) -> int:
+    if args.uninstall and homes.has_link_in_path(args.config):
+        print(f"略過移除 Codex hook：{args.config} 或其上層目錄為符號連結／junction，避免跨出邊界。")
+        return 0
     record = load(args.record)
     text, newline = read(args.config)
     if args.uninstall:

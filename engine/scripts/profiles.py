@@ -502,7 +502,12 @@ def disconnect_antigravity(gemini_md, agents_md=None):
     """拿掉 Antigravity 兩份全域規則檔（AGENTS.md 共用、GEMINI.md 個人）的受管區塊。"""
     agents_md = agents_md or gemini_md.with_name("AGENTS.md")
     lines = []
-    if agents_md.exists() and gemini_md.exists():
+    if (
+        agents_md.exists()
+        and gemini_md.exists()
+        and not homes.has_link_in_path(agents_md)
+        and not homes.has_link_in_path(gemini_md)
+    ):
         try:
             if os.path.samefile(agents_md, gemini_md):
                 retry(agents_md.unlink)
@@ -557,23 +562,30 @@ def connect_antigravity(gemini_md, shared_content, personal_content, take_over, 
     return ("updated" if (new_agents != old_agents or new_gemini != old_gemini) else "unchanged"), saved_notes
 def disconnect_block(path):
     """原地拿掉受管區塊，回傳訊息。只剩區塊時：有安裝前的備份就還原，沒有（OmniKit 建的）就刪掉；
-    還有別的內容時：跟備份一樣，多餘的備份也刪掉。"""
+    還有別的內容時：跟備份一樣，多餘的備份也刪掉。路徑或其祖先含符號連結／junction 時略過不穿透。"""
+    if homes.has_link_in_path(path):
+        return [f"略過 {path}：路徑或其上層目錄為符號連結／junction，避免跨出邊界"]
     if not path.exists() or not BLOCK.search(text(path)):
         return []
     rest = BLOCK.sub("", text(path), count=1)
     rest = rest.removeprefix("\n")
     saved = path.with_name(path.name + ".pre-omnikit")
+    saved_safe = saved.exists() and not homes.has_link_in_path(saved)
     if not rest.strip():
-        if saved.exists():
+        if saved_safe:
             write_in_place(path, saved.read_bytes())
             retry(saved.unlink)
             return [f"已拿掉 {path} 的 OmniKit 區塊，還原安裝前的內容"]
+        if saved.exists():
+            return [f"略過刪除 {path}：偵測到備份檔 {saved} 為連結，未自動還原或刪除"]
         retry(path.unlink)
         return [f"已刪除只剩 OmniKit 區塊的 {path}"]
     _write_rule(path, rest, in_place=True)
     lines = [f"已拿掉 {path} 的 OmniKit 區塊"]
     if saved.exists():
-        if saved.read_bytes() == path.read_bytes():
+        if not saved_safe:
+            lines.append(f"  安裝前的備份還在：{saved}（偵測到連結，未自動刪除，需要的話自己處理）")
+        elif saved.read_bytes() == path.read_bytes():
             retry(saved.unlink)
         else:
             lines.append(f"  安裝前的備份還在：{saved}，需要的話自己合併回去")
