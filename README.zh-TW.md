@@ -28,7 +28,7 @@ uv run engine/scripts/tool_check.py --agent codex
 
 換成 `--agent claude --slot browser` 看同一用途的不同結果。[瀏覽器實測](data/evals/2026-11-04-browser-u1.md)中，Claude 桌面版用內建瀏覽器就拿到 4/4。Codex 非互動模式下，Chrome DevTools MCP 用預設權限是 0/4，額外授權後才達 4/4。健檢不會改動權限。
 
-預設只比對 Skill 名稱，加 `--include-mcp` 才解析頂層 MCP 設定。同名不保證來源與啟用狀態。健檢不讀對話、不執行受測工具，也不自動更新。[每週比對工具建議](docs/usage.md#每週比對工具建議)
+預設逐筆列出同名 Skill 所在的標準目錄。加 `--include-mcp` 才串流掃描 MCP 伺服器鍵名，跳過設定值，僅提示命令欄位的位置。同名工具身分仍待核對。健檢不讀對話、不執行受測工具，也不自動更新。[每週比對工具建議](docs/usage.md#每週比對工具建議)
 
 <br>
 

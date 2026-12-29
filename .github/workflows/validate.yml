@@ -144,6 +144,7 @@ jobs:
       - run: uv run engine/scripts/statedir.py --selftest
       # 訪談建立 profile：掃描、依答案產生 profile，以及 skill 入口能找到 repo
       - run: uv run engine/scripts/scan.py --selftest
+      - run: uv run engine/scripts/mcp_keys.py --selftest
       - run: uv run engine/scripts/tool_check.py --selftest
       - run: uv run engine/scripts/profile_new.py --selftest
       - run: uv run engine/scripts/module_new.py --selftest

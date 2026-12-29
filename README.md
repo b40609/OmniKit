@@ -27,7 +27,7 @@ uv run engine/scripts/tool_check.py --agent codex
 
 Try `--agent claude --slot browser` to compare. In [one browser test](data/evals/2026-11-04-browser-u1.md), Claude Desktop scored 4/4 with its built-in browser. Under non-interactive Codex, Chrome DevTools MCP scored 0/4 with default permissions and 4/4 only with extra approval. The check never changes permissions.
 
-By default it checks skill directory names against the bundled roster. Add `--include-mcp` to parse top-level MCP settings locally. Matches do not verify identity or activation. No chat history, tool execution or automatic updates. uv may download dependencies. [Save a snapshot and compare next week](docs/usage.md#每週比對工具建議).
+The check lists each matching skill location separately. With `--include-mcp`, it scans local files for server keys, skipping values without decoding commands or credentials. It reports where to check a command, never its contents. A name match does not verify identity or activation. No chat history, tool execution or automatic updates. uv may download dependencies. [Compare two snapshots](docs/usage.md#每週比對工具建議).
 
 ---
 
