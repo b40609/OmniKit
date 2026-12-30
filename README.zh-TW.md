@@ -26,27 +26,25 @@ OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定�
 
 ## 快速開始
 
-> **先選版本。** v1.0.0 可能在未明確同意時記錄 Chrome DevTools MCP 的免問核准，也可能在非互動環境因無法回答核准問題而中止。需要穩定版請等包含 [同意修正](https://github.com/b40609/OmniKit/pull/132) 和 [安裝修正](https://github.com/b40609/OmniKit/pull/141) 的新版本。
+> **從 v1.0.0 升級前**，請重新檢視 Chrome DevTools MCP 的免問核准設定。舊版可能在未明確同意時開啟此權限，也可能在非互動環境中止。v1.1.0 已包含[同意修正](https://github.com/b40609/OmniKit/pull/132)和[安裝修正](https://github.com/b40609/OmniKit/pull/141)。
 
 **需要：** Windows 11、[Git](https://git-scm.com/download/win)，以及 Claude Code、Codex、Antigravity 至少一個（裝 [Node.js LTS](https://nodejs.org/) 可啟用瀏覽器自動實測 MCP；沒裝也能先用規則、技能與控制面板）。**不需要 GitHub 帳號。**
 
-**首次試裝未發行的原始碼版本**（Windows PowerShell）。以下指令固定在複製當下 `main` 的最新提交，先預覽，檢查成功再安裝同一份程式碼。請保留安裝目錄。複製時刻意不取 tag，以免安裝器退回 v1.0.0。已有安裝請勿直接套用。請助手代裝時，也請先確認願意試用未發行版，再照下方整段執行。
+**首次安裝 v1.1.0**（Windows PowerShell）。在空目錄取得 v1.1.0 標籤，先預覽，檢查成功再安裝同一版。請保留安裝目錄。已有安裝請改用[升級步驟](docs/install.md#升級至-v110)。
 
 不必先裝 uv 或 Python，安裝器會用 uv 選用或下載 Python 3.11–3.14。全新環境預覽時，防毒檢查可能顯示「待驗證」。實裝時會下載 uv、比對 SHA256 並執行 `uv --version`，成功後才接上助手。缺少 npm 時只會略過選配的瀏覽器套件。
 
 ```powershell
 & {
-    git clone --no-tags --single-branch --branch main https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
+    git clone --single-branch --branch v1.1.0 https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
     if ($LASTEXITCODE -ne 0) { throw "請使用空的目的目錄。" }
     Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
-    git checkout --detach origin/main
-    if ($LASTEXITCODE -ne 0) { throw "無法切換到指定版本。" }
-    $tags = git tag --list 'v*'
-    if ($LASTEXITCODE -ne 0 -or $tags) { throw "找到發行標籤或無法檢查標籤，已停止安裝。" }
+    git checkout --detach refs/tags/v1.1.0
+    if ($LASTEXITCODE -ne 0) { throw "無法切換至 v1.1.0 標籤。" }
 
-    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
+    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -Tag v1.1.0 -WhatIf
     if ($LASTEXITCODE -ne 0) { throw "請先處理預覽中列出的錯誤。" }
-    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -Tag v1.1.0
     if ($LASTEXITCODE -ne 0) { throw "安裝失敗，請檢查上方訊息。" }
 }
 ```
@@ -62,7 +60,7 @@ OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定�
 | AI 老是只跑假測試就說完工怎麼辦 | 內建防假完工護欄（`done_check` 預設記錄、可在控制台切換擋下 `.skip` 假綠燈與無實測宣稱）＋ `/ok 驗收` 真機瀏覽器驗收 |
 | 不想用了怎麼辦 | `engine\scripts\uninstall.ps1` 停止面板並只拿掉 OmniKit 加的東西，備份放回原位 |
 
-之後請等含上述修正的新版發布，再依該版[安裝說明](docs/install.md)更新。這份副本需明確執行 `git fetch --tags` 才會取得發行標籤。
+若要從舊版或先前的試裝副本更新，請在原安裝目錄依[升級步驟](docs/install.md#升級至-v110)操作。
 
 ## 裝好之後
 

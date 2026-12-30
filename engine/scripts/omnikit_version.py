@@ -8,7 +8,7 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-OMNIKIT_VERSION = "1.0.0"
+OMNIKIT_VERSION = "1.1.0"
 SEMVER_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+$")
 _YAML_VER_LINE_RE = re.compile(r"(?m)^version:\s*['\"]?([0-9]+\.[0-9]+\.[0-9]+)['\"]?\s*(?:#.*)?$")
 

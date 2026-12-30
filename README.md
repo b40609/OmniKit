@@ -36,7 +36,7 @@ Prompt-only rules decay in long sessions, and maintaining separate rule files, s
 
 ## OpenAI Codex Integration & Quickstart
 
-> **Choose a version before you install.** v1.0.0 can grant Chrome DevTools MCP automatic approval without an explicit choice. It can also stop at the consent prompt in a non-interactive shell. For a stable installation, wait for a release containing [the consent fix](https://github.com/b40609/OmniKit/pull/132) and [the installer fixes](https://github.com/b40609/OmniKit/pull/141).
+> **Upgrading from v1.0.0?** Review the automatic approval setting for Chrome DevTools MCP. The old installer could enable it without explicit consent or stop at a non-interactive prompt. v1.1.0 includes the [consent fix](https://github.com/b40609/OmniKit/pull/132) and [installer fixes](https://github.com/b40609/OmniKit/pull/141).
 
 ### Prerequisites
 
@@ -45,32 +45,30 @@ Prompt-only rules decay in long sessions, and maintaining separate rule files, s
 - Optional: [Node.js LTS](https://nodejs.org/) for the browser verification MCP (`chrome-devtools-mcp`)
 - **No GitHub account required.** `install.ps1` pins and SHA256-verifies `uv`, `gh`, and `gitleaks` into `%LOCALAPPDATA%\Programs\` (reusing existing binaries and leaving your `PATH` untouched). The installer uses `uv` to select or download Python 3.11–3.14.
 
-### 1. Try the current main branch (Windows 11 PowerShell)
+### 1. Install v1.1.0 (Windows 11 PowerShell)
 
-For a **new installation** only, this block checks out the commit at the tip of `main` when you clone. It previews that unreleased commit and installs the same commit if preflight succeeds. Keep the checkout in place. The clone omits tags so the installer cannot switch back to v1.0.0. Leave existing installations untouched.
+For a **new installation**, use an empty destination. The commands below check out the v1.1.0 tag and use it for both preview and installation. Keep the checkout in place. For an existing installation, follow the upgrade instructions below.
 
 You don't need to install uv first. On a clean machine, the antivirus check may show “待驗證” (pending) during preview. Installation downloads uv, verifies its SHA256 and runs `uv --version` before connecting any agents. Missing npm only skips the optional browser package.
 
 ```powershell
 & {
-    git clone --no-tags --single-branch --branch main https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
+    git clone --single-branch --branch v1.1.0 https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
     if ($LASTEXITCODE -ne 0) { throw "Clone failed. Use an empty destination." }
     Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
-    git checkout --detach origin/main
-    if ($LASTEXITCODE -ne 0) { throw "Could not check out the specified revision." }
-    $tags = git tag --list 'v*'
-    if ($LASTEXITCODE -ne 0 -or $tags) { throw "Unexpected release tags or tag check failed. Installation stopped." }
+    git checkout --detach refs/tags/v1.1.0
+    if ($LASTEXITCODE -ne 0) { throw "Could not check out tag v1.1.0." }
 
-    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
+    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -Tag v1.1.0 -WhatIf
     if ($LASTEXITCODE -ne 0) { throw "Resolve the preflight errors before installing." }
-    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1
+    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -Tag v1.1.0
     if ($LASTEXITCODE -ne 0) { throw "Installation failed. Check the output above." }
 }
 ```
 
 If antivirus blocks uv, keep protection enabled. Ask IT for an approved [uv installation](https://docs.astral.sh/uv/getting-started/installation/) and confirm `uv --version` in a new PowerShell window. After resolving a preview or uv error, return to the same checkout and repeat only the preview and install commands with their exit checks. Do not fetch tags between preview and installation.
 
-For a future upgrade, wait for a release containing both fixes, then explicitly fetch tags with `git fetch --tags` and follow that release’s upgrade instructions.
+**Upgrade an existing standard installation** from its original checkout. Back up your agent settings and check that `git status --short` is empty. Run `git fetch --no-tags origin tag v1.1.0`, then `git checkout --detach refs/tags/v1.1.0`. Stop if either fails. Run the two `powershell` commands above in order, reviewing the preview before applying. Upgrading cannot restore formatting already lost in v1.0.0.
 
 ### 2. Enable Hooks in Codex & Verify
 
@@ -134,7 +132,7 @@ OmniKit is built and maintained with deterministic CI gates rather than ad-hoc s
   - **`validate` job (Ubuntu)**: Schema & budget-ratchet validation (`engine/scripts/validate.py`), marketplace consistency (`engine/scripts/build.py --check`), AST test-tampering protection (`engine/scripts/wiring_audit.py --check-tests`), **73 offline `--selftest` scripts** (covering hooks, TOML/JSON patching, memory isolation, sync, dispatch, and eval pipelines), and **2,411 `pytest` tests** across `tests/`.
   - **`windows` job (PowerShell 5.1 & PowerShell 7 matrix)**: Re-runs the full validation suite plus `preflight.ps1 -SelfTest`, `install.ps1 -SelfTest`, and `install.ps1 -WhatIf` inside long paths containing spaces and CJK characters under simulated `cp950`.
   - **`secrets` job**: Runs pinned, SHA256-verified `gitleaks v8.30.1` against full Git history, checks privacy rules (`.github/gitleaks-tree.toml` + `engine/scripts/privacy_rules.py`), and executes real UTF-16 & commit-message secret-leak E2E regressions.
-- **Release & Feature Discipline**: Semantic releases (`v0.1.0` through `v1.0.0`), protected `main` branch with PR workflow, cross-model review with a 3-round circuit breaker (`data/rules/dispatch.md`), and a CI-enforced feature maturity manifest (`data/features.yaml`) that strictly isolates stable features from default-off experimental work.
+- **Release & Feature Discipline**: Semantic releases (`v0.1.0` through `v1.1.0`), protected `main` branch with PR workflow, cross-model review with a 3-round circuit breaker (`data/rules/dispatch.md`), and a CI-enforced feature maturity manifest (`data/features.yaml`) that strictly isolates stable features from default-off experimental work.
 - **Local Verification Commands** (run before every commit/PR):
   ```powershell
   uv run --python '>=3.11,<3.15' engine/scripts/validate.py
