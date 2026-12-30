@@ -49,14 +49,16 @@ Prompt-only rules decay in long sessions, and maintaining separate rule files, s
 
 For a **new installation** only, the following block installs an unreleased source revision with both fixes. It runs the preview and then applies the same revision if preflight succeeds. Keep the checkout in place. The clone omits tags so the installer cannot switch back to v1.0.0. Leave existing installations untouched.
 
-If the antivirus check fails because uv is missing, use an approved installation of [uv](https://docs.astral.sh/uv/getting-started/installation/) and verify that `uv --version` works in a fresh shell. Keep antivirus protection enabled. Missing npm only skips the optional browser package.
+You don't need to install uv first. On a clean machine, the antivirus check may show “待驗證” (pending) during preview. Installation downloads uv, verifies its SHA256 and runs `uv --version` before connecting any agents. Missing npm only skips the optional browser package.
 
 ```powershell
 & {
-    $revision = 'e6f3da06c8b4065cb999e2b04851913989b3cb26'
+    $revision = '22d070b4223de3cb64a52c2d19131eb40ef3a3db'
     git clone --no-tags https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
     if ($LASTEXITCODE -ne 0) { throw "Clone failed. Use an empty destination." }
     Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
+    git fetch --no-tags origin $revision
+    if ($LASTEXITCODE -ne 0) { throw "Could not fetch the specified revision. Installation stopped." }
     git checkout --detach $revision
     if ($LASTEXITCODE -ne 0) { throw "Could not check out the specified revision." }
 
@@ -67,7 +69,7 @@ If the antivirus check fails because uv is missing, use an approved installation
 }
 ```
 
-If preflight stops after cloning, resolve the reported issue. From the same unchanged checkout, repeat only the preview and install commands with their exit checks. Do not fetch tags between preview and installation.
+If antivirus blocks uv, keep protection enabled. Ask IT for an approved [uv installation](https://docs.astral.sh/uv/getting-started/installation/) and confirm `uv --version` in a new PowerShell window. After resolving a preview or uv error, return to the same checkout and repeat only the preview and install commands with their exit checks. Do not fetch tags between preview and installation.
 
 For a future upgrade, wait for a release containing both fixes, then explicitly fetch tags with `git fetch --tags` and follow that release’s upgrade instructions.
 

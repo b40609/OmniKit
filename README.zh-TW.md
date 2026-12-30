@@ -32,14 +32,16 @@ OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定�
 
 **首次試裝未發行的原始碼版本**（Windows PowerShell）。以下指令固定在含兩項修正的提交，先預覽，檢查成功就接著安裝。請保留安裝目錄。複製時刻意不取 tag，以免安裝器退回 v1.0.0。已有安裝請勿直接套用。請助手代裝時，也請先確認願意試用未發行版，再照下方整段執行。
 
-若防毒檢查因缺少 uv 而失敗，請先透過獲准的方式安裝 [uv](https://docs.astral.sh/uv/getting-started/installation/)，在新開的 PowerShell 確認 `uv --version` 可用。保留防毒保護。缺少 npm 時只會略過選配的瀏覽器套件。
+不必先裝 uv。全新環境預覽時，防毒檢查可能顯示「待驗證」。實裝時會下載 uv、比對 SHA256 並執行 `uv --version`，成功後才接上助手。缺少 npm 時只會略過選配的瀏覽器套件。
 
 ```powershell
 & {
-    $revision = 'e6f3da06c8b4065cb999e2b04851913989b3cb26'
+    $revision = '22d070b4223de3cb64a52c2d19131eb40ef3a3db'
     git clone --no-tags https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
     if ($LASTEXITCODE -ne 0) { throw "請使用空的目的目錄。" }
     Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
+    git fetch --no-tags origin $revision
+    if ($LASTEXITCODE -ne 0) { throw "無法取得指定版本，已停止安裝。" }
     git checkout --detach $revision
     if ($LASTEXITCODE -ne 0) { throw "無法切換到指定版本。" }
 
@@ -50,7 +52,7 @@ OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定�
 }
 ```
 
-若複製成功後停在預覽，處理提示的問題後，回到同一個未改動的安裝目錄，只重跑上方兩行 `powershell` 和各自的錯誤檢查。預覽和安裝之間不要抓取 tag。
+若防毒攔下 uv，請保留防毒保護，請 IT 協助安裝核准的 [uv](https://docs.astral.sh/uv/getting-started/installation/)，在新開的 PowerShell 確認 `uv --version` 可用。排除預覽或 uv 錯誤後，回到同一個未改動的安裝目錄，只重跑上方兩行 `powershell` 和各自的錯誤檢查。預覽和安裝之間不要抓取 tag。
 
 裝完預設只啟用精實核心（常駐規則壓在 ~5 KB 預算棘輪內、跨三家兩級確定性護欄、跨對話記憶預設層與高頻按需 skill），不常駐、不開機自啟。需要檢視狀態或調整模式時，隨時可打開**本機控制台**（`http://127.0.0.1:3780/`：環境設定、健康診斷、記憶瀏覽三頁），或在對話輸入 `/ok 設定` 建立個人 profile。
 
@@ -76,7 +78,7 @@ OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定�
 
 其他都在背景自動跑，不用打指令：安全底線、擋讀 `.env` 與 `--no-verify` 的護欄、完工宣稱檢查、開新對話提醒、跨對話記憶，以及你說「驗收」「調研」「派子任務」等話時自動觸發的 6 個 skill。
 
-若控制台沒有自動開啟，請在 PowerShell 執行下列指令。這份原始碼的安裝提示使用 `~/`，在 PowerShell 5.1 可能找不到檔案。Codex 請先在 `/hooks` 檢視並信任所需的掛鉤。
+若控制台沒有自動開啟，請在 PowerShell 執行下列指令。Codex 請先在 `/hooks` 檢視並信任所需的掛鉤。
 
 ```powershell
 $uv = (Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
