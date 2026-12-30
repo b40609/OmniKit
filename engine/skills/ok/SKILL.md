@@ -21,16 +21,16 @@ disable-model-invocation: true
 | `ambitious`、`破局`、`深挖` | 照 `ambitious` 的模式 A（四個角度調研與推薦），後面的字當題目 |
 | `audit`、`體檢` | 照 `ambitious` 的模式 C（等同 `/ambitious audit <後面的字>`）：四維度唯讀體檢，後面的字當範圍 |
 | `sweep`、`瘦身`、`降熵` | 照 `ambitious` 的模式 B（等同 `/ambitious sweep <後面的字>`） |
-| `panel`、`open`、`面板`、`控制台` | 執行 `uv run "$HOME/.omnikit/current/scripts/cockpit.py" open`（Windows 若找不到 uv，將開頭的 `uv` 改為 `& "$env:LOCALAPPDATA\Programs\uv\uv.exe"`）打開本機控制面板並回報網址 |
-| `preview`、`預覽`、`樣品` | 執行 `uv run ~/.omnikit/current/scripts/cockpit.py preview list --pending` 列出待挑選預覽包；若附資料夾路徑則照 `omnikit-mobile-web` 預覽畫廊段落執行 `preview init`，再依上列 `panel` 步驟開啟面板 |
+| `panel`、`open`、`面板`、`控制台` | 執行 `uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/scripts/cockpit.py" open`（Windows 若找不到 uv，將開頭的 `uv` 改為 `& "$env:LOCALAPPDATA\Programs\uv\uv.exe"`）打開本機控制面板並回報網址 |
+| `preview`、`預覽`、`樣品` | 執行 `uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/scripts/cockpit.py" preview list --pending` 列出待挑選預覽包；若附資料夾路徑則照 `omnikit-mobile-web` 預覽畫廊段落執行 `preview init`，再依上列 `panel` 步驟開啟面板 |
 | `research`、`調研` | 照 `omnikit-research` 做 |
 | `dispatch`、`分派` | 照 `omnikit-dispatch` 做 |
 | `setup`、`設定` | 照 `omnikit-setup` 做（或直接打開本機控制面板修改） |
 | `scan`、`盤點`、`掃描` | （實驗中，不列在主選單）照 `omnikit-setup` 做，交給它的字是 `盤點` 加後面的條件：本機自動盤點、列出一頁建議配置，使用者點頭才套用；開場出現「OmniKit 自動盤點」提示時用這個 |
 | `capabilities`、`清點`、`能力` | 照 `omnikit-capabilities` 做 |
-| `doctor`、`診斷` | 執行 `uv run ~/.omnikit/current/engine/scripts/doctor.py` 檢查 OmniKit 本身有沒有接好，只摘要失敗與警告項和它給的修法 |
-| `papercut`、`卡關`、`報修` | 執行 `uv run ~/.omnikit/current/engine/scripts/papercut.py log --surface <skill:.../script:...> --summary "<摘要>"` 記錄 OmniKit 真實翻車（無參數則跑 `summary` 列待處置與回歸項） |
-| `triage`、`漏斗`、`長對話` | 執行 `uv run ~/.omnikit/current/engine/scripts/thread_triage.py --scan-local` 離線篩出本機超長／已壓縮／異常中斷的高風險對話與建議分批審計清單（附 `--t3-json <檔案>` 則改讀 T3 清單） |
+| `doctor`、`診斷` | 執行 `uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/engine/scripts/doctor.py"` 檢查 OmniKit 本身有沒有接好，只摘要失敗與警告項和它給的修法 |
+| `papercut`、`卡關`、`報修` | 執行 `uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/engine/scripts/papercut.py" log --surface <skill:.../script:...> --summary "<摘要>"` 記錄 OmniKit 真實翻車（無參數則跑 `summary` 列待處置與回歸項） |
+| `triage`、`漏斗`、`長對話` | 執行 `uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/engine/scripts/thread_triage.py" --scan-local` 離線篩出本機超長／已壓縮／異常中斷的高風險對話與建議分批審計清單（附 `--t3-json <檔案>` 則改讀 T3 清單） |
 | `mem`、`記憶`、`定案` | 照 `omnikit-mem` 做 |
 | `watch`、`巡檢` | 照 `omnikit-watch` 做 |
 | `eval`、`評估` | 照 `omnikit-eval` 做（若有安裝） |

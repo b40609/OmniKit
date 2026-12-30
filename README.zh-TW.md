@@ -30,20 +30,19 @@ OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定�
 
 **需要：** Windows 11、[Git](https://git-scm.com/download/win)，以及 Claude Code、Codex、Antigravity 至少一個（裝 [Node.js LTS](https://nodejs.org/) 可啟用瀏覽器自動實測 MCP；沒裝也能先用規則、技能與控制面板）。**不需要 GitHub 帳號。**
 
-**首次試裝未發行的原始碼版本**（Windows PowerShell）。以下指令固定在含兩項修正的提交，先預覽，檢查成功就接著安裝。請保留安裝目錄。複製時刻意不取 tag，以免安裝器退回 v1.0.0。已有安裝請勿直接套用。請助手代裝時，也請先確認願意試用未發行版，再照下方整段執行。
+**首次試裝未發行的原始碼版本**（Windows PowerShell）。以下指令固定在複製當下 `main` 的最新提交，先預覽，檢查成功再安裝同一份程式碼。請保留安裝目錄。複製時刻意不取 tag，以免安裝器退回 v1.0.0。已有安裝請勿直接套用。請助手代裝時，也請先確認願意試用未發行版，再照下方整段執行。
 
-不必先裝 uv。全新環境預覽時，防毒檢查可能顯示「待驗證」。實裝時會下載 uv、比對 SHA256 並執行 `uv --version`，成功後才接上助手。缺少 npm 時只會略過選配的瀏覽器套件。
+不必先裝 uv 或 Python，安裝器會用 uv 選用或下載 Python 3.11–3.14。全新環境預覽時，防毒檢查可能顯示「待驗證」。實裝時會下載 uv、比對 SHA256 並執行 `uv --version`，成功後才接上助手。缺少 npm 時只會略過選配的瀏覽器套件。
 
 ```powershell
 & {
-    $revision = '22d070b4223de3cb64a52c2d19131eb40ef3a3db'
-    git clone --no-tags https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
+    git clone --no-tags --single-branch --branch main https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
     if ($LASTEXITCODE -ne 0) { throw "請使用空的目的目錄。" }
     Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
-    git fetch --no-tags origin $revision
-    if ($LASTEXITCODE -ne 0) { throw "無法取得指定版本，已停止安裝。" }
-    git checkout --detach $revision
+    git checkout --detach origin/main
     if ($LASTEXITCODE -ne 0) { throw "無法切換到指定版本。" }
+    $tags = git tag --list 'v*'
+    if ($LASTEXITCODE -ne 0 -or $tags) { throw "找到發行標籤或無法檢查標籤，已停止安裝。" }
 
     powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
     if ($LASTEXITCODE -ne 0) { throw "請先處理預覽中列出的錯誤。" }
@@ -83,7 +82,7 @@ OmniKit 把這些收成一套**精實常駐規則（~5 KB）＋ 跨三家確定�
 ```powershell
 $uv = (Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
 if (!$uv) { $uv = "$env:LOCALAPPDATA\Programs\uv\uv.exe" }
-& $uv run "$env:USERPROFILE\.omnikit\current\scripts\cockpit.py" open
+& $uv run --python '>=3.11,<3.15' "$env:USERPROFILE\.omnikit\current\scripts\cockpit.py" open
 ```
 
 <picture>
@@ -175,7 +174,7 @@ if (!$uv) { $uv = "$env:LOCALAPPDATA\Programs\uv\uv.exe" }
 <details>
 <summary><b>裝好了，要去哪裡調整設定或開關工具？</b></summary>
 
-隨時可在對話輸入 `/ok 面板`，或在任意資料夾執行 [上方的 PowerShell 指令](#裝好之後) 按需開啟本機控制台（`http://127.0.0.1:3780/`，檢視環境設定、健康診斷與跨對話記憶）；建立或調整個人 profile 可輸入 `/ok 設定`，啟停工具可執行 `uv run engine/scripts/kit.py toggle <工具代號> --tier resident|disabled`。改完後新開的 Agent 對話即生效。
+隨時可在對話輸入 `/ok 面板`，或在任意資料夾執行 [上方的 PowerShell 指令](#裝好之後) 按需開啟本機控制台（`http://127.0.0.1:3780/`，檢視環境設定、健康診斷與跨對話記憶）；建立或調整個人 profile 可輸入 `/ok 設定`，啟停工具可執行 `uv run --python '>=3.11,<3.15' engine/scripts/kit.py toggle <工具代號> --tier resident|disabled`。改完後新開的 Agent 對話即生效。
 
 </details>
 

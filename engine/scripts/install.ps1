@@ -674,13 +674,11 @@ function New-ControlPanelShortcut {
     if (-not (Test-Path -LiteralPath $programsMenu)) { return }
     $lnk = Join-Path $programsMenu 'OmniKit 控制面板.lnk'
     $psExe = Join-Path ($env:SystemRoot) 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $uvPath = Get-Uv
-    $escUv = "$uvPath".Replace("'", "''")
-    $escCockpit = "$CockpitPy".Replace("'", "''")
+    $panelCommand = Get-PanelCommand (Get-Uv) $CockpitPy
     $sh = New-Object -ComObject WScript.Shell
     $s = $sh.CreateShortcut($lnk)
     $s.TargetPath = $psExe
-    $s.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"& '$escUv' run '$escCockpit' open`""
+    $s.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"$panelCommand`""
     $s.WorkingDirectory = $Repo
     $s.WindowStyle = 7
     $s.Description = '開啟 OmniKit 本機控制面板'
@@ -695,7 +693,7 @@ function Get-PanelCommand([string]$uvPath, [string]$scriptPath) {
   # PowerShell 5.1 不會替原生程式展開 ~，而安裝器下載的 uv 也不在 PATH。
   $exe = $uvPath.Replace("'", "''")
   $entry = $scriptPath.Replace("'", "''")
-  return "& '$exe' run '$entry' open"
+  return "& '$exe' run --python '>=3.11,<3.15' '$entry' open"
 }
 
 function Start-ControlPanelIfAllowed {
@@ -928,7 +926,7 @@ function Invoke-SelfTest {
     if ($ok) { Write-Host "通過：$label" } else { Write-Host "失敗：$label"; $script:failures++ }
   }
   $panelCommand = Get-PanelCommand "C:\User's Tools\uv.exe" "D:\專案 A\scripts\cockpit.py"
-  Check '控制面板指令保留路徑空白與單引號' ($panelCommand -ceq "& 'C:\User''s Tools\uv.exe' run 'D:\專案 A\scripts\cockpit.py' open")
+  Check '控制面板指令保留路徑空白與單引號' ($panelCommand -ceq "& 'C:\User''s Tools\uv.exe' run --python '>=3.11,<3.15' 'D:\專案 A\scripts\cockpit.py' open")
   # 名稱短一點：暫存資料夾本身很深時（CI 故意用長路徑），git 物件的路徑才不會超過 260 字元
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ('okst-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
   New-Item -ItemType Directory -Path $tmp | Out-Null

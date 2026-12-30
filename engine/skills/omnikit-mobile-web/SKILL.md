@@ -42,11 +42,11 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
 ## 待挑選多版樣品與靜態交付物（Cockpit 預覽畫廊）
 
 - **禁止自開臨時 HTTP 伺服器**：產出多版 UI 改版樣品、前後對比頁或靜態 HTML 報告供使用者挑選時，直接輸出到專案內 `.omnikit/previews/<pack>/` 或 `outputs/<pack>/`（每版一子資料夾內含 `index.html`，或平鋪 HTML），不要另起臨時埠或手寫啟動腳本。
-- **CLI 閉環**（透過 `~/.omnikit/current/scripts/cockpit.py` 執行；`uv` 不在 PATH 時用 `%LOCALAPPDATA%\Programs\uv\uv.exe`）：
-  1. 掃描產出清單：`uv run ~/.omnikit/current/scripts/cockpit.py preview init "<pack 目錄>" --title "<標題>" --viewport phone|desktop [--baseline <基準版 id>] [--allow-google-fonts]`
-  2. 確認掛載狀態：`uv run ~/.omnikit/current/scripts/cockpit.py preview list --pending`
-  3. 同步等使用者在 Cockpit 拍板：`uv run ~/.omnikit/current/scripts/cockpit.py preview wait <project> <pack> --json`（收到拍板印 JSON 退出 0，逾時退出 124）；事後讀取用 `preview decision <project> <pack> --json`。
-  4. 僅在允許結案且已驗收時標記結案，整頓暫停期間禁止自動結案：`uv run ~/.omnikit/current/scripts/cockpit.py preview resolve <project> <pack> --expected-decided-at "<decided_at>"`（必填處理前讀到的 `decision.decided_at`，可另加 `--expected-rev <rev>`；若因使用者改選遭拒，立即停下重讀最新決策，不得改帶新時間戳強行結案）；重產新版再挑則重跑 `preview init` 或 `preview reopen <project> <pack>`。
+- **CLI 閉環**（透過 `"$HOME/.omnikit/current/scripts/cockpit.py"` 執行；`uv` 不在 PATH 時用 `%LOCALAPPDATA%\Programs\uv\uv.exe`）：
+  1. 掃描產出清單：`uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/scripts/cockpit.py" preview init "<pack 目錄>" --title "<標題>" --viewport phone|desktop [--baseline <基準版 id>] [--allow-google-fonts]`
+  2. 確認掛載狀態：`uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/scripts/cockpit.py" preview list --pending`
+  3. 同步等使用者在 Cockpit 拍板：`uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/scripts/cockpit.py" preview wait <project> <pack> --json`（收到拍板印 JSON 退出 0，逾時退出 124）；事後讀取用 `preview decision <project> <pack> --json`。
+  4. 僅在允許結案且已驗收時標記結案，整頓暫停期間禁止自動結案：`uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/scripts/cockpit.py" preview resolve <project> <pack> --expected-decided-at "<decided_at>"`（必填處理前讀到的 `decision.decided_at`，可另加 `--expected-rev <rev>`；若因使用者改選遭拒，立即停下重讀最新決策，不得改帶新時間戳強行結案）；重產新版再挑則重跑 `preview init` 或 `preview reopen <project> <pack>`。
 - **沙盒與離線邊界**：Cockpit 單埠 `:3780` 以 `CSP: sandbox`（無 `allow-same-origin`、`connect-src 'none'`）託管預覽，預設純離線零外連；同包相對路徑 JS／CSS／圖片／SVG 皆正常載入，僅在樣品確實需載入 Google Fonts 時才加 `--allow-google-fonts`。
 
 ## 錯誤恢復
@@ -55,4 +55,4 @@ description: 改前端（CSS、Vue、React、HTML）、手機版網頁、獨立 
 |---|---|
 | `playwright-cli` 或 WebKit 瀏覽器未安裝 | 改用專案內 Playwright Python／Node 腳本驗證，若仍缺 WebKit 引擎於完工回執誠實標註未驗項 |
 | 本機 Node < 22 導致 `modern-web-guidance` 無法執行 | 直接改查 MDN 與本檔行動端底線，不強升全域 Node 版本 |
-| `preview list` 看不到剛建立的預覽包 | 用 `uv run ~/.omnikit/current/scripts/cockpit.py register --name <名稱> --path <專案目錄>` 登記本機路徑（寫入 `~/.omnikit/cockpit/config.json`）；放在 `outputs/<pack>/` 的目錄須先跑 `preview init` 產生 `omnikit.preview.json` 才會收錄 |
+| `preview list` 看不到剛建立的預覽包 | 用 `uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/scripts/cockpit.py" register --name <名稱> --path <專案目錄>` 登記本機路徑（寫入 `~/.omnikit/cockpit/config.json`）；放在 `outputs/<pack>/` 的目錄須先跑 `preview init` 產生 `omnikit.preview.json` 才會收錄 |

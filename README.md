@@ -9,7 +9,7 @@
 [![CI](https://github.com/b40609/OmniKit/actions/workflows/validate.yml/badge.svg)](https://github.com/b40609/OmniKit/actions/workflows/validate.yml)
 [![Release](https://img.shields.io/github/v/release/b40609/OmniKit?color=2456d6)](https://github.com/b40609/OmniKit/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-2456d6.svg)](LICENSE)
-[![Python >=3.11](https://img.shields.io/badge/Python-%3E%3D3.11-3776ab.svg)](engine/scripts/sync.py)
+[![Python 3.11–3.14](https://img.shields.io/badge/Python-3.11--3.14-3776ab.svg)](engine/scripts/sync.py)
 [![Platform: Windows 11](https://img.shields.io/badge/Platform-Windows%2011-26251e.svg)](docs/install.md)
 [![Agents: Codex · Claude Code · Antigravity](https://img.shields.io/badge/Agents-Codex%20%C2%B7%20Claude%20Code%20%C2%B7%20Antigravity-2456d6.svg)](#cross-agent-compatibility-matrix)
 
@@ -30,7 +30,7 @@ Prompt-only rules decay in long sessions, and maintaining separate rule files, s
   - **Tier 1 (Hard Deny)**: Blocks reading/writing secret files (`.env`, `.env.local`, `*.pem`, `*.key`, `id_rsa`, `cookies*.txt`, etc., while permitting `.env.example`/`.template`), blocks hook/verification bypasses (`git commit/push --no-verify`, `HUSKY=0`, `SKIP=...`, `core.hooksPath` overrides), blocks bulk linter/gate disabling (`>= 3` ignore/skip additions in one edit), and blocks test-runner pipe false-greens (`pytest | tail` without `pipefail`/`PIPESTATUS`).
   - **Tier 2 (9 Destructive Command Classes)**: Gates file/directory wipes, `git reset --hard`, `git push -f` / `--force-with-lease`, `git clean -f`, DB `DROP` / `TRUNCATE` / unguarded `DELETE FROM` / `ALTER TABLE`, and forced branch deletion. On **Codex**, where `PreToolUse` `ask` is parsed but not enforced as an interactive prompt, OmniKit deterministically returns `deny` and requires explicit user approval via a trailing `# omnikit:user-confirmed` comment.
 - **Anti-Fake-Completion & Real-Browser Verification (`engine/scripts/done_check.py`, `engine/skills/omnikit-verify/SKILL.md`)**: Tracks `.skip` / `xit` / `@pytest.mark.skip` fake-green tests and unverified completion claims (default `log` mode; toggleable to `block` in Cockpit), paired with real-browser 0-error checks via Chrome DevTools MCP and an AST test-tampering lock (`engine/scripts/wiring_audit.py --check-tests`).
-- **On-Demand Local Cockpit (`http://127.0.0.1:3780/`)**: Launches on demand (`uv run scripts/cockpit.py open` or `$ok 面板`) with zero background daemon or login autostart by default. Provides three focused views—**Environment Settings**, **Health Diagnostics** (cross-agent reconciliation + memory round-trip checks), and **Memory Browser**—hardened with loopback binding, `SO_EXCLUSIVEADDRUSE`, Host allowlisting, and `X-OmniKit-Token` + `Origin` / `Sec-Fetch-Site` CSRF checks.
+- **On-Demand Local Cockpit (`http://127.0.0.1:3780/`)**: Launches on demand (`uv run --python '>=3.11,<3.15' scripts/cockpit.py open` or `$ok 面板`) with zero background daemon or login autostart by default. Provides three focused views—**Environment Settings**, **Health Diagnostics** (cross-agent reconciliation + memory round-trip checks), and **Memory Browser**—hardened with loopback binding, `SO_EXCLUSIVEADDRUSE`, Host allowlisting, and `X-OmniKit-Token` + `Origin` / `Sec-Fetch-Site` CSRF checks.
 - **Zero-Account `NOW.md` Handoff & Cross-Session Memory (`engine/scripts/status.py`, `engine/scripts/omnikit_mem.py`)**: Initializes a local Git state repo at `~/.omnikit/status` with a `<= 6 KB` `NOW.md` status board per project, plus a zero-dependency bilingual bigram FTS5 memory store (`search` -> `context` -> `get`) with `<= 1,000 B` session-start injection and 0-byte blind-review isolation.
 - **Vetted Tool Registry & Dual Plugin Marketplaces (`data/tools/`, `.agents/plugins/marketplace.json`)**: Maintains **36 vetted tool cards** across **26 slots** in **12 modules** (browsable on the [Slot Board](https://b40609.github.io/OmniKit/)), generating synchronized marketplaces for both **OpenAI Codex** and **Claude Code** from a single source of truth.
 
@@ -43,24 +43,23 @@ Prompt-only rules decay in long sessions, and maintaining separate rule files, s
 - **Windows 11** (PowerShell 5.1 or PowerShell 7) and [Git](https://git-scm.com/download/win)
 - At least one supported agent installed: **OpenAI Codex**, **Claude Code**, or **Antigravity**
 - Optional: [Node.js LTS](https://nodejs.org/) for the browser verification MCP (`chrome-devtools-mcp`)
-- **No GitHub account required.** `install.ps1` pins and SHA256-verifies `uv`, `gh`, and `gitleaks` into `%LOCALAPPDATA%\Programs\` (reusing existing binaries and leaving your `PATH` untouched). Python `>= 3.11` is managed automatically via PEP 723 script headers and `uv`.
+- **No GitHub account required.** `install.ps1` pins and SHA256-verifies `uv`, `gh`, and `gitleaks` into `%LOCALAPPDATA%\Programs\` (reusing existing binaries and leaving your `PATH` untouched). The installer uses `uv` to select or download Python 3.11–3.14.
 
-### 1. Try a pinned source revision (Windows 11 PowerShell)
+### 1. Try the current main branch (Windows 11 PowerShell)
 
-For a **new installation** only, the following block installs an unreleased source revision with both fixes. It runs the preview and then applies the same revision if preflight succeeds. Keep the checkout in place. The clone omits tags so the installer cannot switch back to v1.0.0. Leave existing installations untouched.
+For a **new installation** only, this block checks out the commit at the tip of `main` when you clone. It previews that unreleased commit and installs the same commit if preflight succeeds. Keep the checkout in place. The clone omits tags so the installer cannot switch back to v1.0.0. Leave existing installations untouched.
 
 You don't need to install uv first. On a clean machine, the antivirus check may show “待驗證” (pending) during preview. Installation downloads uv, verifies its SHA256 and runs `uv --version` before connecting any agents. Missing npm only skips the optional browser package.
 
 ```powershell
 & {
-    $revision = '22d070b4223de3cb64a52c2d19131eb40ef3a3db'
-    git clone --no-tags https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
+    git clone --no-tags --single-branch --branch main https://github.com/b40609/OmniKit.git "$env:USERPROFILE\OmniKit"
     if ($LASTEXITCODE -ne 0) { throw "Clone failed. Use an empty destination." }
     Set-Location -LiteralPath "$env:USERPROFILE\OmniKit" -ErrorAction Stop
-    git fetch --no-tags origin $revision
-    if ($LASTEXITCODE -ne 0) { throw "Could not fetch the specified revision. Installation stopped." }
-    git checkout --detach $revision
+    git checkout --detach origin/main
     if ($LASTEXITCODE -ne 0) { throw "Could not check out the specified revision." }
+    $tags = git tag --list 'v*'
+    if ($LASTEXITCODE -ne 0 -or $tags) { throw "Unexpected release tags or tag check failed. Installation stopped." }
 
     powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -WhatIf
     if ($LASTEXITCODE -ne 0) { throw "Resolve the preflight errors before installing." }
@@ -138,10 +137,10 @@ OmniKit is built and maintained with deterministic CI gates rather than ad-hoc s
 - **Release & Feature Discipline**: Semantic releases (`v0.1.0` through `v1.0.0`), protected `main` branch with PR workflow, cross-model review with a 3-round circuit breaker (`data/rules/dispatch.md`), and a CI-enforced feature maturity manifest (`data/features.yaml`) that strictly isolates stable features from default-off experimental work.
 - **Local Verification Commands** (run before every commit/PR):
   ```powershell
-  uv run engine/scripts/validate.py
-  uv run engine/scripts/build.py --check
-  uv run engine/scripts/wiring_audit.py --check-tests --base origin/main
-  uv run --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -p no:cacheprovider --basetemp "$env:TEMP\pytest-omnikit"
+  uv run --python '>=3.11,<3.15' engine/scripts/validate.py
+  uv run --python '>=3.11,<3.15' engine/scripts/build.py --check
+  uv run --python '>=3.11,<3.15' engine/scripts/wiring_audit.py --check-tests --base origin/main
+  uv run --python '>=3.11,<3.15' --with pytest --with pyyaml --with jsonschema python -m pytest tests -q -p no:cacheprovider --basetemp "$env:TEMP\pytest-omnikit"
   ```
 
 ### Governance & Documentation
