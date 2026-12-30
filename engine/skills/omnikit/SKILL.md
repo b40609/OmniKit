@@ -18,4 +18,4 @@ disable-model-invocation: true
 
 | 失敗情境 | 處理方式 |
 |---|---|
-| 讀不到 `../ok/SKILL.md`（例如只複製了這個資料夾） | 改讀 `~/.omnikit/current/engine/skills/ok/SKILL.md`；仍找不到就自己跑 `uv run ~/.omnikit/current/engine/scripts/doctor.py`，回報「OmniKit skills 沒同步完整」與它列出的失敗項，然後停下 |
+| 讀不到 `../ok/SKILL.md`（例如只複製了這個資料夾） | 改讀 `~/.omnikit/current/engine/skills/ok/SKILL.md`；仍找不到就自己跑 `uv run --python '>=3.11,<3.15' "$HOME/.omnikit/current/engine/scripts/doctor.py"`，回報「OmniKit skills 沒同步完整」與它列出的失敗項，然後停下 |

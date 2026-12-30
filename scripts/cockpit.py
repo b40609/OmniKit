@@ -1,5 +1,5 @@
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.11,<3.15"
 # dependencies = ["pyyaml", "jsonschema", "tzdata"]
 #
 # [tool.uv]
@@ -52,6 +52,9 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from engine.cockpit import collector, previews, probes, server
+
+# 背景程序另跑 uv，須沿用首裝可取得 PyYAML wheel 的 Python 範圍。
+UV_PYTHON_RANGE = ">=3.11,<3.15"
 
 
 def _utf8_stdio() -> None:
@@ -236,7 +239,7 @@ def build_autostart_ps1(
         "} catch {}\n"
         f"$LogDir = '{_ps_sq(log_file.parent)}'\n"
         "New-Item -ItemType Directory -Force -Path $LogDir | Out-Null\n"
-        f"Start-Process -FilePath '{_ps_sq(uv_exe)}' -ArgumentList @('run', '\"{_ps_sq(cockpit_script)}\"', '--state-dir', '\"{_ps_sq(state_dir)}\"', 'serve', '--host', $HostAddr, '--port', \"$Port\"{strict_arg}) "
+        f"Start-Process -FilePath '{_ps_sq(uv_exe)}' -ArgumentList @('run', '--python', '{UV_PYTHON_RANGE}', '\"{_ps_sq(cockpit_script)}\"', '--state-dir', '\"{_ps_sq(state_dir)}\"', 'serve', '--host', $HostAddr, '--port', \"$Port\"{strict_arg}) "
         f"-WorkingDirectory '{_ps_sq(repo_root)}' -WindowStyle Hidden -RedirectStandardOutput '{_ps_sq(log_file)}' -RedirectStandardError '{_ps_sq(err_file)}'\n"
     )
 
@@ -396,7 +399,7 @@ def launch_on_demand(
     else:
         uv_exe = shutil.which("uv")
         cmd = (
-            [uv_exe, "run", str(repo_root / "scripts" / "cockpit.py"), "--state-dir", str(state_dir), "serve", "--host", host, "--port", str(preferred_port)]
+            [uv_exe, "run", "--python", UV_PYTHON_RANGE, str(repo_root / "scripts" / "cockpit.py"), "--state-dir", str(state_dir), "serve", "--host", host, "--port", str(preferred_port)]
             if uv_exe
             else [sys.executable, str(repo_root / "scripts" / "cockpit.py"), "--state-dir", str(state_dir), "serve", "--host", host, "--port", str(preferred_port)]
         )
@@ -809,7 +812,7 @@ def build_watchdog_ps1(repo_root: Path, state_dir: Path, *, host: str = "127.0.0
         "if ($mPath -or $uPath) { $env:Path = (@($mPath, $uPath, $env:Path) | Where-Object { $_ }) -join ';' }\n"
         f"$env:OMNIKIT_STATE_DIR = '{_ps_sq(state_dir)}'\n"
         f"Set-Location -LiteralPath '{_ps_sq(repo_root)}'\n"
-        f"& '{_ps_sq(uv_exe)}' run --quiet '{_ps_sq(repo_root / 'scripts' / 'cockpit.py')}' --state-dir '{_ps_sq(state_dir)}' "
+        f"& '{_ps_sq(uv_exe)}' run --quiet --python '{UV_PYTHON_RANGE}' '{_ps_sq(repo_root / 'scripts' / 'cockpit.py')}' --state-dir '{_ps_sq(state_dir)}' "
         f"watchdog-tick --host '{_ps_sq(host)}' --port {int(port)} *> $null\n"
         "exit $LASTEXITCODE\n"
     )
@@ -1286,6 +1289,7 @@ def selftest() -> int:
         st_auto = manage_autostart(state, action="install", repo_root=ROOT, port=37809, appdata=fake_appdata, start_now=False)
         with open(_win_fs_path(Path(st_auto["script"])), encoding="utf-8") as fh_ps1:
             ps1_txt = fh_ps1.read()
+        check("背景啟動限制 Python 版本", "'--python', '>=3.11,<3.15'" in ps1_txt)
         lnk_ok = st_auto["installed"] is True and "/api/health" in ps1_txt
         if os.name == "nt" and lnk_ok:
             with open(_win_fs_path(Path(st_auto["shortcut"])), "rb") as fh_lnk:
@@ -1336,6 +1340,7 @@ def selftest() -> int:
         )
         check("不是預設狀態目錄：排程名稱帶雜湊，不會蓋掉正式安裝的那一個",
               w_in["task_name"].startswith(WATCHDOG_TASK + " ") and w_in["task_name"] != WATCHDOG_TASK)
+        check("看門狗限制 Python 版本", "--python '>=3.11,<3.15'" in wd_ps1)
         w_st = manage_autostart(wd_state, action="status", repo_root=ROOT, port=37809, appdata=fake_appdata, scheduler=fake_schtasks)["watchdog"]
         w_un = manage_autostart(wd_state, action="uninstall", repo_root=ROOT, port=37809, appdata=fake_appdata, scheduler=fake_schtasks)["watchdog"]
         check("autostart --status 查得到、--uninstall 移除排程與產生的檔案",

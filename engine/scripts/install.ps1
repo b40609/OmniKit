@@ -7,7 +7,7 @@ OmniKit 安裝：把這台 Windows 電腦接上 OmniKit，可以重複執行。
 預設為標準安裝（鎖定最新穩定發行 tag、乾淨參照副本、不設 git hook）；開發 OmniKit 本身或 fork 自建名冊時請加 -Dev。
 
 0. 安裝前檢查（engine/scripts/preflight.ps1）：git、連得到 GitHub、npm、PyPI、proxy、防毒、PowerShell 執行原則。
-   任一項不通過就停下來、列出處理方式，什麼都不下載、不寫入。結果只印在這台，不上傳。
+   必要條件不通過就停止。缺 npm 時略過選配套件；全新安裝可先取得並校驗 uv，確認能執行後才繼續。
 1. 安裝固定版本的 uv、gh 與 gitleaks：從 GitHub release
    下載 zip，比對寫死的 SHA256 後解壓；不改 PATH。這台已經有 uv 或 gh 就沿用。
 2. 開發模式（-Dev）下若為 fork 出來的 repo：把 data/omnikit.yaml 的 repo、owner、marketplace 改成 origin 指向的
@@ -294,7 +294,7 @@ function Test-ToolVersion([string]$exe, [string[]]$verArgs, [string]$expectedVer
 
 # 名冊驗證、接上 agent 等 Python 腳本用 uv 執行
 function Install-Uv {
-  $onPath = Get-Command uv -ErrorAction SilentlyContinue
+  $onPath = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
   if ($onPath) {
     Write-Host "沿用這台已有的 uv：$($onPath.Source)"
     return
@@ -310,7 +310,13 @@ function Install-Uv {
   $triple = if ($Arch -eq 'arm64') { 'aarch64' } else { 'x86_64' }
   $url = "https://github.com/astral-sh/uv/releases/download/$UvVersion/uv-$triple-pc-windows-msvc.zip"
   Install-PinnedZip $url $UvSha256[$Arch] @('uv.exe', 'uvx.exe') $UvDir
-  Write-Host "已安裝 uv $UvVersion：$UvExe"
+  Write-Host "已校驗並安裝 uv $UvVersion：$UvExe"
+}
+
+function Confirm-Uv([string]$exe) {
+  $version = & $exe --version 2>$null
+  if ($LASTEXITCODE -ne 0 -or -not $version) { throw 'uv --version 未成功回報版本。' }
+  Write-Host "uv 執行確認：$version"
 }
 
 # 建立 repo、開 GitHub Pages 這類 GitHub 操作由 agent 用 gh 完成，不必手動進網頁設定
@@ -628,9 +634,9 @@ function Test-CanOpenUi([switch]$ForceNoBrowser, [switch]$ForceNoLaunch) {
   return (Test-CanLaunchServer -ForceNoLaunch:$ForceNoLaunch)
 }
 
-# Preflight 僅缺 npm 時允許降級繼續安裝（規則、核心技能、防假完工與本機控制面板不依賴 Node.js）
+# 全新 uv 需等實裝才可執行驗證；沒有 npm 僅影響選配的瀏覽器套件。
 function Test-PreflightAllowsContinue($results) {
-  $failed = @($results | Where-Object { -not $_.ok } | ForEach-Object { $_.name })
+  $failed = @($results | Where-Object { -not $_.ok -and -not ($_.name -eq 'antivirus' -and $_.pendingUv) } | ForEach-Object { $_.name })
   if ($failed.Count -eq 0) { return @{ Ok = $true; WarnOnlyNpm = $false } }
   if ($failed.Count -eq 1 -and $failed[0] -eq 'npm') { return @{ Ok = $true; WarnOnlyNpm = $true } }
   return @{ Ok = $false; WarnOnlyNpm = $false }
@@ -668,13 +674,11 @@ function New-ControlPanelShortcut {
     if (-not (Test-Path -LiteralPath $programsMenu)) { return }
     $lnk = Join-Path $programsMenu 'OmniKit 控制面板.lnk'
     $psExe = Join-Path ($env:SystemRoot) 'System32\WindowsPowerShell\v1.0\powershell.exe'
-    $uvPath = Get-Uv
-    $escUv = "$uvPath".Replace("'", "''")
-    $escCockpit = "$CockpitPy".Replace("'", "''")
+    $panelCommand = Get-PanelCommand (Get-Uv) $CockpitPy
     $sh = New-Object -ComObject WScript.Shell
     $s = $sh.CreateShortcut($lnk)
     $s.TargetPath = $psExe
-    $s.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"& '$escUv' run '$escCockpit' open`""
+    $s.Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -Command `"$panelCommand`""
     $s.WorkingDirectory = $Repo
     $s.WindowStyle = 7
     $s.Description = '開啟 OmniKit 本機控制面板'
@@ -683,6 +687,13 @@ function New-ControlPanelShortcut {
   } catch {
     # 捷徑屬輔助入口，失敗不警告、不阻斷
   }
+}
+
+function Get-PanelCommand([string]$uvPath, [string]$scriptPath) {
+  # PowerShell 5.1 不會替原生程式展開 ~，而安裝器下載的 uv 也不在 PATH。
+  $exe = $uvPath.Replace("'", "''")
+  $entry = $scriptPath.Replace("'", "''")
+  return "& '$exe' run --python '>=3.11,<3.15' '$entry' open"
 }
 
 function Start-ControlPanelIfAllowed {
@@ -697,7 +708,7 @@ function Start-ControlPanelIfAllowed {
       }
     }
   } catch {
-    Write-Warning "本機控制面板自動啟動略過（可隨時執行 uv run ~/.omnikit/current/scripts/cockpit.py open 開啟）"
+    Write-Warning "本機控制面板自動啟動略過。請使用下方的 PowerShell 指令。"
   }
   return $null
 }
@@ -893,7 +904,8 @@ function Show-NextSteps($mode, $panelUrl = $null) {
     Write-Host "本機控制面板已啟動：$panelUrl" -ForegroundColor Cyan
     Write-Host '  - 直接在瀏覽器勾選偏好與精選套件，一鍵套用即可（免建 GitHub 私人 repo 即可使用本機 NOW.md 狀態板）' -ForegroundColor Cyan
   } else {
-    Write-Host '開啟本機控制面板：uv run ~/.omnikit/current/scripts/cockpit.py open（或在對話輸入 /ok 面板）' -ForegroundColor Cyan
+    Write-Host '開啟本機控制面板（PowerShell）：' -ForegroundColor Cyan
+    Write-Host (Get-PanelCommand (Get-Uv) $CockpitPy) -ForegroundColor Cyan
   }
   Write-Host ''
   Write-Host '日常只要記 4 個（Codex 把 / 換成 $）：'
@@ -913,6 +925,8 @@ function Invoke-SelfTest {
   function Check($label, $ok) {
     if ($ok) { Write-Host "通過：$label" } else { Write-Host "失敗：$label"; $script:failures++ }
   }
+  $panelCommand = Get-PanelCommand "C:\User's Tools\uv.exe" "D:\專案 A\scripts\cockpit.py"
+  Check '控制面板指令保留路徑空白與單引號' ($panelCommand -ceq "& 'C:\User''s Tools\uv.exe' run --python '>=3.11,<3.15' 'D:\專案 A\scripts\cockpit.py' open")
   # 名稱短一點：暫存資料夾本身很深時（CI 故意用長路徑），git 物件的路徑才不會超過 260 字元
   $tmp = Join-Path ([IO.Path]::GetTempPath()) ('okst-' + [guid]::NewGuid().ToString('N').Substring(0, 8))
   New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -1092,6 +1106,11 @@ print(json.dumps(sys.argv[3:]))
     $pfOnlyNpm = Test-PreflightAllowsContinue @([pscustomobject]@{name='git';ok=$true}, [pscustomobject]@{name='npm';ok=$false})
     $pfNoGit = Test-PreflightAllowsContinue @([pscustomobject]@{name='git';ok=$false}, [pscustomobject]@{name='npm';ok=$false})
     Check 'Test-PreflightAllowsContinue：僅缺 npm 時允許降級繼續；缺 git 等硬性條件時嚴格阻斷' ($pfOnlyNpm.Ok -and $pfOnlyNpm.WarnOnlyNpm -and -not $pfNoGit.Ok)
+    $pending = [pscustomobject]@{name='antivirus';ok=$false;pendingUv=$true}
+    $noNpm = [pscustomobject]@{name='npm';ok=$false}
+    Check '全新 uv 待驗證可與選配 npm 並存' ((Test-PreflightAllowsContinue @($pending,$noNpm)).WarnOnlyNpm)
+    Check '待驗證不能掩蓋必要條件失敗' (-not (Test-PreflightAllowsContinue @($pending,[pscustomobject]@{name='git';ok=$false})).Ok)
+    Check '已存在但無法執行的 uv 不能降級' (-not (Test-PreflightAllowsContinue @([pscustomobject]@{name='antivirus';ok=$false},$noNpm)).Ok)
 
     # 新電腦尚未設全域 Git 身分 vs 私人信箱 vs GitHub noreply 信箱
     $idRepo = Join-Path $tmp 'idrepo'
@@ -1135,20 +1154,12 @@ if ($ProfileProblem -and -not $WhatIf) {
   exit 1
 }
 
-# 安裝前檢查（FR-35）：硬性條件不通過就什麼都不下載、不寫入；僅缺 npm 時降級提示繼續安裝
-& $PreflightPs1 -Skip $SkipCheck
-$PreflightOk = ($LASTEXITCODE -eq 0)
-$WarnOnlyNpm = $false
-if (-not $PreflightOk) {
-  try {
-    $pfJson = (& $PreflightPs1 -Json -Skip $SkipCheck) | ConvertFrom-Json
-    $pfEval = Test-PreflightAllowsContinue @($pfJson)
-    if ($pfEval.Ok -and $pfEval.WarnOnlyNpm) {
-      $PreflightOk = $true
-      $WarnOnlyNpm = $true
-    }
-  } catch { }
-}
+# 顯示與決策使用同一次預檢，避免第二次連線的結果蓋過第一次失敗。
+$checks = @(& $PreflightPs1 -ForInstall -Skip $SkipCheck)
+if ($checks.Count -eq 0) { throw '安裝前檢查沒有回傳結果，已停止。' }
+$pfEval = Test-PreflightAllowsContinue $checks
+$PreflightOk = $pfEval.Ok
+$WarnOnlyNpm = $pfEval.WarnOnlyNpm
 Write-Host ''
 if ($WarnOnlyNpm) {
   Write-Host '提示：這台尚未安裝 Node.js / npm，將先安裝 OmniKit 規則、核心技能、防假完工護欄與本機控制面板；需要 Node 的 MCP 套件待安裝 Node.js LTS 後重跑即可補上。' -ForegroundColor Yellow
@@ -1165,7 +1176,15 @@ if (-not $PreflightOk) {
   exit 1
 }
 
-Install-Uv
+try {
+  Install-Uv
+  Confirm-Uv (Get-Uv)
+} catch {
+  Write-Host "無法準備或執行 uv，已停止，尚未接上助手。原因：$($_.Exception.Message)"
+  Write-Host "請確認網路及下載來源。若防毒攔截，請 IT 協助安裝核准的 uv，保留防毒保護。"
+  Write-Host ('新開 PowerShell，確認 uv --version 或 & "' + $UvExe + '" --version 成功後，在原目錄重跑預覽與安裝。')
+  exit 1
+}
 Merge-LegacyState
 Install-Gh
 $RequestedMode = Get-NormalizedEdition $Edition -DevSwitch:$Dev

@@ -13,13 +13,14 @@ OmniKit 安裝前檢查（FR-35）：在 install.ps1 下載或寫入任何東西
 
 參數：
   -Json       只輸出 JSON：[{"name": "git", "ok": true}, ...]（doctor.py 用）
-  -Skip <名稱> 已經自己處理好、要略過的項目，例如防毒已請 IT 放行：-Skip antivirus
+  -Skip <名稱> 已經自己處理好、要略過的項目
+  -ForInstall  供安裝器取得同一次檢查的結果。全新安裝可於下載並校驗 uv 後再驗證能否執行。
   -SelfTest   用假的偵測結果測判斷規則，不連網、不讀這台的設定（CI 在 Linux 的 pwsh 上也會跑）
 
 結束碼：全部通過（或略過）是 0，有不通過的是 1。
 用法：powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\preflight.ps1 [-Json] [-Skip antivirus]
 #>
-param([switch]$Json, [string[]]$Skip = @(), [switch]$SelfTest)
+param([switch]$Json, [string[]]$Skip = @(), [switch]$SelfTest, [switch]$ForInstall)
 
 $ProgressPreference = 'SilentlyContinue'
 $KnownBlockers = @('Trend Micro')  # 2026-11：會攔下未簽章的下載程式，允許通知要剛好盯著畫面才按得到
@@ -33,7 +34,7 @@ $Fixes = @{
   npm       = '安裝 Node.js LTS：winget install --id OpenJS.NodeJS.LTS -e；已經裝了就確認連得到 https://registry.npmjs.org（npm config set proxy）'
   pypi      = '確認連得到 https://pypi.org；公司網路請設定 HTTPS_PROXY，或請 IT 放行'
   proxy     = 'Windows 有設 proxy，但命令列工具讀不到：把使用者環境變數 HTTPS_PROXY 與 HTTP_PROXY 設成同一個 proxy（git 另外 git config --global http.proxy），開新的終端機再跑'
-  antivirus = '防毒可能攔下 OmniKit 下載的程式（uv、gh）。請 IT 把 %LOCALAPPDATA%\Programs 與 OmniKit 資料夾加入例外，或安裝時盯著畫面按允許；處理好後加 -Skip antivirus 重跑'
+  antivirus = '無法確認 uv 可執行。請在 PowerShell 執行 uv --version。若找不到或遭攔截，請 IT 協助安裝核准的 uv（https://docs.astral.sh/uv/getting-started/installation/）。在新視窗確認版本後，回到原目錄重跑預覽和安裝。請保留防毒保護。'
   policy    = '公司群組原則鎖住了 PowerShell 腳本（Restricted 或 AllSigned），-ExecutionPolicy Bypass 也蓋不過，請 IT 放行 OmniKit 的腳本'
 }
 
@@ -58,10 +59,12 @@ function Get-SystemProxy {
 }
 
 function Get-Facts {
-  $uv = (Get-Command uv -ErrorAction SilentlyContinue).Source
-  if (-not $uv) { $uv = Join-Path $env:LOCALAPPDATA 'Programs\uv\uv.exe' }
+  $uv = (Get-Command uv -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
+  $uvDir = Join-Path $env:LOCALAPPDATA 'Programs\uv'
+  $uvMissing = -not $uv -and -not (Test-Path -LiteralPath $uvDir)
+  if (-not $uv) { $uv = Join-Path $uvDir 'uv.exe' }
   $uvRuns = $false
-  if (Test-Path $uv) { try { & $uv --version *> $null; $uvRuns = ($LASTEXITCODE -eq 0) } catch { $uvRuns = $false } }
+  if (Test-Path -LiteralPath $uv -PathType Leaf) { try { & $uv --version *> $null; $uvRuns = ($LASTEXITCODE -eq 0) } catch { $uvRuns = $false } }
   $products = $null
   try {
     $products = @(Get-CimInstance -Namespace root/SecurityCenter2 -ClassName AntiVirusProduct -ErrorAction Stop | ForEach-Object { $_.displayName })
@@ -80,12 +83,13 @@ function Get-Facts {
     envProxy = [bool]($env:HTTPS_PROXY -or $env:https_proxy -or $env:HTTP_PROXY -or $env:http_proxy)
     antivirus = $products
     uvRuns = $uvRuns
+    uvMissing = $uvMissing
     policies = $policies
   }
 }
 
 # 判斷規則與偵測分開，自我測試只餵假的偵測結果
-function Get-Results($facts, $skip) {
+function Get-Results($facts, $skip, [switch]$Installing) {
   $blocked = @($facts.antivirus | Where-Object { $p = $_; $KnownBlockers | Where-Object { $p -like "*$_*" } })
   $locked = @($facts.policies.Values | Where-Object { $_ -in 'Restricted', 'AllSigned' })
   $ok = [ordered]@{
@@ -98,17 +102,19 @@ function Get-Results($facts, $skip) {
     policy = $locked.Count -eq 0
   }
   foreach ($name in @($ok.Keys)) {
-    [pscustomobject]@{ name = $name; ok = ($ok[$name] -or ($skip -contains $name)); skipped = ($skip -contains $name -and -not $ok[$name]) }
+    $skipped = $skip -contains $name -and -not $ok[$name]
+    $pending = $Installing -and $name -eq 'antivirus' -and -not $ok[$name] -and -not $skipped -and $facts.uvMissing
+    [pscustomobject]@{ name = $name; ok = ($ok[$name] -or $skipped); skipped = $skipped; pendingUv = $pending }
   }
 }
 
 function Show-Results($results) {
   Write-Host '安裝前檢查：'
   foreach ($r in $results) {
-    $state = if ($r.skipped) { '略過' } elseif ($r.ok) { '通過' } else { '不通過' }
+    $state = if ($r.skipped) { '略過' } elseif ($r.pendingUv) { '待驗證（安裝時先校驗並執行 uv）' } elseif ($r.ok) { '通過' } else { '不通過' }
     Write-Host ("  {0}  {1}" -f $state, $Labels[$r.name])
   }
-  $bad = @($results | Where-Object { -not $_.ok })
+  $bad = @($results | Where-Object { -not $_.ok -and -not $_.pendingUv })
   if ($bad.Count) {
     Write-Host ''
     Write-Host '處理方式：'
@@ -138,6 +144,11 @@ function Invoke-SelfTest {
   Check 'Windows 有 proxy、命令列也設了：通過' ((Failed (With @{ systemProxy = $true; envProxy = $true })).Count -eq 0)
   Check 'Trend Micro 在、uv 還不能跑：防毒不通過' ((Failed (With @{ antivirus = @('Trend Micro Apex One') })) -join ',' -eq 'antivirus')
   Check 'Trend Micro 在、uv 已經能跑：通過' ((Failed (With @{ antivirus = @('Trend Micro Apex One'); uvRuns = $true })).Count -eq 0)
+  $fresh = With @{ antivirus = @('Trend Micro'); uvMissing = $true }
+  $av = Get-Results $fresh @() -Installing | Where-Object name -eq 'antivirus'
+  Check '僅安裝器可延後全新 uv 的執行檢查，仍未通過' ($av.pendingUv -and -not $av.ok -and (Failed $fresh) -join ',' -eq 'antivirus')
+  $blockedUv = Get-Results (With @{ antivirus = @('Trend Micro'); uvMissing = $false }) @() -Installing | Where-Object name -eq 'antivirus'
+  Check '已存在但無法執行的 uv 必須擋下' (-not $blockedUv.ok -and -not $blockedUv.pendingUv)
   Check '讀不到防毒資訊（例如伺服器版 Windows）：不擋' ((Failed (With @{ antivirus = $null })).Count -eq 0)
   Check '群組原則鎖成 AllSigned：執行原則不通過' ((Failed (With @{ policies = @{ MachinePolicy = 'AllSigned'; UserPolicy = 'Undefined' } })) -join ',' -eq 'policy')
   Check '使用者自己設 RemoteSigned 不算鎖住' ((Failed (With @{ policies = @{ MachinePolicy = 'Undefined'; UserPolicy = 'RemoteSigned' } })).Count -eq 0)
@@ -154,6 +165,9 @@ function Invoke-SelfTest {
 
 if ($SelfTest) { exit (Invoke-SelfTest) }
 
-$results = @(Get-Results (Get-Facts) $Skip)
-if ($Json) { ConvertTo-ResultJson $results } else { Show-Results $results }
+$results = @(Get-Results (Get-Facts) $Skip -Installing:($ForInstall -and -not $Json))
+if ($Json) { ConvertTo-ResultJson $results } else {
+  Show-Results $results
+  if ($ForInstall) { $results }
+}
 exit $(if (@($results | Where-Object { -not $_.ok }).Count) { 1 } else { 0 })

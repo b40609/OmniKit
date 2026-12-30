@@ -16,7 +16,7 @@ disable-model-invocation: true
 - **點頭才套用**：盤點與建議都不改任何設定；寫入前一定先給預覽，使用者同意才寫。
 - 盤點只在本機統計：不上傳、不呼叫模型、不連網、不開金鑰與登入憑證檔，只輸出計數與名稱；你只讀統計與建議頁，不讀對話原文。
 - 規則檔與情境檔一律由 `setup.py` 產生（背後同步 `~/.omnikit/kit.yaml`），不要自己寫 profile 資料夾裡的檔，也不要在 repo 的 `data/profiles/` 建檔。
-- 想用瀏覽器勾選的，隨時可開本機控制面板：`uv run ~/.omnikit/current/scripts/cockpit.py open`（或 `/ok 面板`）。
+- 想用瀏覽器勾選的，請依 [選單](../ok/SKILL.md) 的 `panel` 步驟開啟本機控制面板。
 - 自動盤點目前標「實驗中」：README 與功能清單不列，過 Q21 三關才改標穩定。
 
 ## 1. 盤點（自動，不提問）
