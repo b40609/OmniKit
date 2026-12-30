@@ -1,4 +1,4 @@
-"""階段 B #9（OmniKit v1.0 封板收斂）：Q21 防半成品三條制度化、版本單一來源 1.0.0 與 P3-1 Cockpit 收斂測試。
+"""階段 B #9（OmniKit v1.0 封板收斂）：Q21 防半成品三條制度化、版本單一來源 1.1.0 與 P3-1 Cockpit 收斂測試。
 
 全程於 tmp_path 隔離沙盒與 127.0.0.1:0 臨時埠執行，零觸碰真家目錄與正式服務埠。
 """
@@ -192,25 +192,25 @@ def test_q21_readme_experimental_leak_blocked_without_false_positive(tmp_path: P
     assert clean_errs == [], clean_errs
 
 
-# ---------- (2) 版本號單一來源收斂至 1.0.0 ----------
+# ---------- (2) 版本號單一來源收斂至 1.1.0 ----------
 
-def test_single_version_source_converged_to_1_0_0(tmp_path: Path) -> None:
-    assert omnikit_version.OMNIKIT_VERSION == "1.0.0"
-    assert omnikit_version.read_yaml_version(ROOT / "data") == "1.0.0"
-    assert sync.PLUGIN_BASE_VERSION == "1.0.0"
-    assert server.SERVER_VERSION.startswith("1.0.0+")
+def test_single_version_source_converged_to_1_1_0(tmp_path: Path) -> None:
+    assert omnikit_version.OMNIKIT_VERSION == "1.1.0"
+    assert omnikit_version.read_yaml_version(ROOT / "data") == "1.1.0"
+    assert sync.PLUGIN_BASE_VERSION == "1.1.0"
+    assert server.SERVER_VERSION.startswith("1.1.0+")
     assert validate.check_version_alignment(ROOT / "data") == []
 
     for mp_rel in (".claude-plugin/marketplace.json", ".agents/plugins/marketplace.json"):
         mp_doc = json.loads((ROOT / mp_rel).read_text(encoding="utf-8"))
-        assert mp_doc.get("metadata", {}).get("version") == "1.0.0", mp_rel
+        assert mp_doc.get("metadata", {}).get("version") == "1.1.0", mp_rel
 
     # 反例：若 omnikit.yaml 版本漂移，check_version_alignment 必攔截
     bad_data = tmp_path / "data"
     bad_data.mkdir()
     (bad_data / "omnikit.yaml").write_text("version: 0.9.9\ntitle: demo\n", encoding="utf-8")
     v_errs = validate.check_version_alignment(bad_data)
-    assert any("0.9.9" in e and "1.0.0" in e for e in v_errs), v_errs
+    assert any("0.9.9" in e and "1.1.0" in e for e in v_errs), v_errs
 
 
 # ---------- (3) P3-1 Q1 Cockpit UI 自啟按鈕收斂與 chrome-devtools-mcp 單點同步 ----------

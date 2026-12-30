@@ -14,14 +14,29 @@
 
 **需要：** Windows 11、[Git](https://git-scm.com/download/win) 與至少一個支援的助手。Node.js LTS 僅用於選配的瀏覽器 MCP。
 
-1. **選版本。** v1.0.0 缺少免問核准與非互動安裝的修正。需要穩定版請等含 #132 和 #141 的版本發布。代裝的助手應先確認使用者接受未發行的原始碼版本，勿自行切換已有的副本。
-2. **新安裝。** 依[繁中快速開始](../README.zh-TW.md#快速開始)執行完整的 PowerShell 區塊。它只在空的目的目錄複製原始碼，不抓 tag，固定提交後執行 `-WhatIf`，檢查成功再安裝。若直接用一般 clone，安裝器可能切回舊 tag。請保留安裝目錄，並先了解[安裝會改動哪些地方](#安裝會改動哪些地方)。
+1. **選版本。** v1.1.0 包含免問核准與非互動安裝的修正。從 v1.0.0 升級時，請重新檢視 Chrome DevTools MCP 的免問核准設定。升級無法還原舊版已經改寫的空白與排版，請保留安裝前的備份。
+2. **新安裝。** 依[繁中快速開始](../README.zh-TW.md#快速開始)執行完整的 PowerShell 區塊。在空目錄取得 v1.1.0，預覽和安裝都指定相同標籤。請保留安裝目錄，並先了解[安裝會改動哪些地方](#安裝會改動哪些地方)。
 
 3. **完成個人化與控制台檢查。** 安裝完成後會自動初始化本機 `NOW.md` 狀態板並按需開啟本機控制台（預設 `http://127.0.0.1:3780/`，三頁：環境設定、健康診斷、記憶瀏覽；預設不常駐、不開機自啟，無頭環境可加 `-NoBrowser` / `-NoLaunch`）。想依工作習慣建立個人規則，可在對話輸入 `/ok 設定`（見 `engine/skills/omnikit-setup/SKILL.md`）。
 
 4. **確認接上了。** 在控制台切到「健康診斷」分頁查看檢查結果（等同 `doctor.py`，含記憶來回讀寫測試），或開一個新的對話問「OmniKit 規則版本與 profile 是什麼？」確認規則已生效。細節見[使用指南](usage.md#確認接上了)。
 
-之後要更新到新發行版：`git fetch --tags --force; git checkout <新版本>`，先跑 `install.ps1 -Tag <新版本> -WhatIf` 預覽，確認後跑 `install.ps1 -Tag <新版本>` 套用。`git fetch` 本身不會改任何設定。
+### 升級至 v1.1.0
+
+在原本的標準安裝來源目錄執行。先備份三家助手的設定，確認 `git status --short` 沒有輸出。若有本機變更或標籤衝突，先停下核對。請助手代為更新時，先確認使用者同意切換版本。
+
+```powershell
+& {
+    git fetch --no-tags origin tag v1.1.0
+    if ($LASTEXITCODE -ne 0) { throw "無法取得 v1.1.0，請檢查遠端與標籤。" }
+    git checkout --detach refs/tags/v1.1.0
+    if ($LASTEXITCODE -ne 0) { throw "無法切換至 v1.1.0。" }
+    powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -Tag v1.1.0 -WhatIf
+    if ($LASTEXITCODE -ne 0) { throw "請先處理預覽中列出的錯誤。" }
+}
+```
+
+確認預覽成功、變更符合預期後，在同一目錄執行 `powershell -NoProfile -ExecutionPolicy Bypass -File engine\scripts\install.ps1 -Tag v1.1.0`。安裝成功後，再依上方第 4 步檢查。
 
 ## Fork 一份自己維護（開發模式 `-Dev`）
 
@@ -121,7 +136,7 @@ OmniKit 對外只有一套產品：規則、skills、MCP、控制面板與免問
 
 | | 標準安裝（預設） | 開發模式（`-Dev`） |
 |---|---|---|
-| 版本來源 | 鎖定穩定發行 tag（`v*`）與 `~/.omnikit/current` 乾淨副本；升級時執行 `git fetch --tags --force; git checkout <版本>` 後重跑 `install.ps1 -Tag <版本>` | 直接連結本地開發工作區（`dev_link`），追蹤目前工作分支、改動即時生效 |
+| 版本來源 | 鎖定穩定發行 tag 與 `~/.omnikit/current` 乾淨副本，升級時先切到指定版本，再用同一個 `-Tag` 預覽與安裝 | 直接連結本地開發工作區（`dev_link`），追蹤目前工作分支、改動即時生效 |
 | git hook | 不設；`git pull` 或 `fetch` 不會自動改本機設定 | 啟用 `.githooks`（commit 前掃金鑰與驗證名冊；commit 或 pull 後自動同步；worktree 中不同步） |
 | 免問核准 | 統一由本人同意紀錄（`consent.json`）或控制面板工作台開關決定（`uv run engine/scripts/sync.py approvals`） | 同左（統一走個人同意／面板開關，不再依模式自動繞過同意） |
 | Repo 維護 | 不改動 repo 內檔案，保持工作區乾淨 | 檢查 repo git 身分；fork 時自動更新 `data/omnikit.yaml` 與 marketplace 清單 |
