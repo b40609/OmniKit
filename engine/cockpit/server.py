@@ -1017,7 +1017,17 @@ class CockpitApp:
         import tool_priorities
 
         result = dict(self.review_tools(project=body.get("project")))
-        priorities = tool_priorities.inspect_tools(self.home_dir, consent=body.get("count_calls") is True)
+        import yaml
+
+        policy = None if self.data_dir == collector.ROOT / "data" else self.data_dir / "tool-purposes.yaml"
+        try:
+            priorities = tool_priorities.inspect_tools(self.home_dir, consent=body.get("count_calls") is True,
+                                                       policy_path=policy)
+        except (yaml.YAMLError, ValueError, OSError, AttributeError, TypeError, KeyError, IndexError, RecursionError):
+            result.update(partial=True, warning="工具用途資料無法讀取，僅顯示名冊建議，暫不建議停用。")
+            result["rows"] = [r for r in result["rows"] if r["action"] != "disable" and "建議停用" not in r["reason"]]
+            result["changes"] = []
+            return result
         priorities["trials"] = skill_trials.listing(self.home_dir, self.state_dir, projects=self._trial_projects())
         result["priorities"] = priorities
         # Keep catalog trials and undo controls separate from local suite decisions.
@@ -1029,7 +1039,9 @@ class CockpitApp:
                 continue
             if suite["action"] == tool_priorities.COMPARE and (row.get("unrated") or row["action"] == "compare"):
                 suite["compare_id"] = row["id"]
-            if suite["action"] == tool_priorities.STOP and row.get("toggle") == "disable":
+            # Manual catalog control is independent of negative usage evidence.
+            if row.get("toggle") == "disable":
+                suite["catalog_reason"] = row["reason"]
                 suite["can_disable"] = True
         for key in ("rows", "registered"):
             result[key] = [r for r in result.get(key, [])
@@ -1050,11 +1062,11 @@ class CockpitApp:
                                        projects=self._trial_projects())
 
         if body.get("op") == "disable":
-            if body.get("count_calls") is not True:
-                raise ValueError("缺少使用紀錄佐證。")
-            report = self.panel_advice(body)["priorities"]
-            if not any(r["id"] == body.get("id") and r["action"] == "建議停用" for r in report["sets"]):
-                raise ValueError("未能確認連續 90 天未使用及替代工具。")
+            if body.get("intent") != "catalog":
+                raise ValueError("請確認名冊依據後手動停用。")
+            report = self.panel_advice({"project": body.get("project")}).get("priorities", {})
+            if not any(r["id"] == body.get("id") and r.get("can_disable") for r in report.get("sets", [])):
+                raise ValueError("停用依據已更動，請重新檢查。")
         return self.advice_action(body)
 
     def advice_action(self, body):
