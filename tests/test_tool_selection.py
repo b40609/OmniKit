@@ -304,3 +304,17 @@ def test_weekly_source_rejects_wrong_hosts_and_undated_defaults(box):
     res = check(14, fetch=fetch)
     assert "沿用" in res["source"]
     assert any(r["name"] == "unknown" and r["action"] == "compare" for r in res["rows"])
+
+
+@pytest.mark.parametrize("source", [
+    '\ufeff[plugins."claude-mem@example"]\nenabled = true',
+    '[plugins."claude-mem@example"]\nother = 42\nenabled = true',
+    '[plugins.claude-mem]\nenabled=true',
+])
+def test_codex_forms(box, source):
+    home, state, _, _ = box
+    path = put(home / ".codex/config.toml", source)
+    original = path.read_bytes()
+    for tier in ("disabled", "undo"):
+        assert kit.apply_tool_toggle("claude-mem", tier, home=home, state=state, advice_only=True)["ok"]
+    assert path.read_bytes() == original

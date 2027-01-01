@@ -34,8 +34,11 @@ def _target(home, tid):
                 if not isinstance(enabled, bool):
                     raise TypeError("沒有明確啟用旗標")
                 name = re.escape(key.encode())
+                # Stay within one table. Reparse below to reject comments and multiline lookalikes.
+                header = rb"(?:\"" + name + rb"\"|'" + name + rb"'|" + name + rb")"
                 prefix = (rb'"' + name + rb'"\s*:\s*' if claude else
-                          rb'''(?m)^\s*\[plugins\.["']''' + name + rb'''["']\][^\n]*\n(?:[ \t]*(?:#[^\n]*)?\r?\n)*[ \t]*enabled\s*=\s*''')
+                          rb"(?m)^(?:\xef\xbb\xbf)?[ \t]*\[plugins\." + header +
+                          rb"\][^\n]*\n(?:(?![ \t]*\[)[^\n]*\n)*?[ \t]*enabled\s*=\s*")
                 matches = list(re.finditer(prefix + rb"(true|false)\b", raw))
                 if len(matches) != 1:
                     raise ValueError("設定無法唯一定位")
