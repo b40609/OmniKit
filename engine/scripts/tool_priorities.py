@@ -163,10 +163,23 @@ def _inventory(home, dirs, policy):
                         add(plugin.name, ON, "plugin")
                         for path in plugin.glob("skills/*/SKILL.md"):
                             add(plugin.name, ON, "plugin", path)
+            import skill_trials
+
+            try:
+                disabled = skill_trials.disabled_names(agent, folder)
+            except (OSError, ValueError, AttributeError, TypeError, KeyError, RecursionError):
+                disabled = set()
+                partial = True
             for base in locations:
                 for path in [*base.glob("*/SKILL.md"), *base.glob("synced/*/*/SKILL.md")]:
                     child = path.parent.name
-                    add(child, flags.get(_suite(child, policy), ON), "skill", path)
+                    status = flags.get(_suite(child, policy), ON)
+                    if agent == "codex":
+                        if path in disabled or path.parent in disabled:
+                            status = OFF
+                    elif child in disabled and (agent == "claude-code" or base == folder / "config/skills"):
+                        status = OFF
+                    add(child, status, "skill", path)
                 for part in base.glob("plugin-*-*"):
                     if part.name.startswith(("plugin-install-", "plugin-backup-")):
                         residue.add(part.name)

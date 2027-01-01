@@ -210,6 +210,20 @@ async function showAdvice(panel, rows) {
     panel.open = true;
   }
 }
+function trialRow(t) {
+  const btn = (op, label) => `<button type="button" class="v2-mini-btn" data-advice-op="trial-${op}" data-id="${esc(t.key)}">${label}</button>`;
+  const ready = t.status === "ready";
+  const due = t.status === "due";
+  const state = ready ? "用途重複" : due ? "試停到期" : t.status === "kept" ? "繼續停用" : "試停中";
+  const actions = ready ? btn("start", "試停兩週") : btn("restore", "復原") +
+    (due ? btn("keep", "繼續停") + btn("extend", "再試兩週") : "");
+  return `<div class="advice-row"><span>${state}</span><strong>${esc(t.id)}</strong>
+    <span>${esc(t.agent)} · 由 ${esc(t.keeper)} 接手。${esc(t.loss)}
+    ${ready ? (t.blocked ? "" : "已核對雙方全文，本機掃描未見引用。") : "開始 " + esc(t.started)}
+    ${due ? "<strong>少了它有沒有差？</strong>" : t.due ? "回顧 " + esc(t.due) : ""}
+    ${t.blocked ? esc(t.blocked) : actions + " 重新載入技能或開新對話後生效。"}</span></div>`;
+}
+
 function renderPriorities(body, report) {
   const byId = new Map(report.sets.map(r => [r.id, r]));
   const ordered = report.top.map(id => byId.get(id));
@@ -228,6 +242,7 @@ function renderPriorities(body, report) {
       </span></div>`;
   };
   body.insertAdjacentHTML("afterbegin", `
+    ${(report.trials || []).map(trialRow).join("")}
     <strong>優先處理 ${ordered.length} 套</strong>
     ${report.partial ? "部分設定讀取失敗，暫不建議停用。" : ""}
     <div>只在本機統計最近 30／90 天的呼叫次數與最後日期，不保存或上傳對話。自動載入可能沒有紀錄。
@@ -295,11 +310,18 @@ async function loadAdvice(project = adviceProject, countCalls = false) {
           <button type="button" class="v2-mini-btn" data-advice-op="updates" data-enable="${!result.updates_enabled}">
           ${result.updates_enabled ? "關閉名冊更新" : "開啟名冊更新"}</button></div>`);
     }
+    const trials = priorities?.trials || [];
+    const dueTrials = trials.filter(t => t.status === "due");
+    if (dueTrials.length) $("#advice-summary").prepend("試停到期 " + dueTrials.length + " 套　");
     if (!partial) {
       if (countCalls) panel.open = true;
-      else await showAdvice(panel, rows.concat(priorities?.top.map(id => ({ id, action: "priority" })) || []));
+      else await showAdvice(panel, rows.concat(priorities?.top.map(id => ({ id, action: "priority" })) || [],
+        trials.map(t => ({ id: t.key, action: t.status, evidence: t.due, reason: t.blocked }))));
     }
     adviceDue = partial ? Date.now() + 3600000 : Date.parse(result.next);
+    for (const t of trials) {
+      if (t.status === "paused") adviceDue = Math.min(adviceDue, Date.parse(t.due + "T00:00:00"));
+    }
   } catch (error) {
     if (adviceProject) picker.value = adviceProject;
     $("#advice-week").textContent = "";

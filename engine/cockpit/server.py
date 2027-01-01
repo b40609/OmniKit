@@ -1009,11 +1009,16 @@ class CockpitApp:
                                       project=project, background=background, include_gui=True,
                                       last_good=self._last_advice, fetch=self._roster_fetch, compare_id=compare_id)
 
+    def _trial_projects(self):
+        return [path for _, path in recommendations._projects(self.home_dir, self.state_dir).values()]
+
     def panel_advice(self, body):
+        import skill_trials
         import tool_priorities
 
         result = dict(self.review_tools(project=body.get("project")))
         priorities = tool_priorities.inspect_tools(self.home_dir, consent=body.get("count_calls") is True)
+        priorities["trials"] = skill_trials.listing(self.home_dir, self.state_dir, projects=self._trial_projects())
         result["priorities"] = priorities
         # Keep catalog trials and undo controls separate from local suite decisions.
         local = {r["id"] for r in priorities["sets"]}
@@ -1035,6 +1040,15 @@ class CockpitApp:
         return result
 
     def panel_action(self, body):
+        if str(body.get("op")).startswith("trial-"):
+            import mem_notes
+            import skill_trials
+
+            if mem_notes.isolated(self.mem_env()):
+                raise memory_view.MemoryDenied("隔離模式暫停試停操作")
+            return skill_trials.change(self.home_dir, self.state_dir, body.get("id"), body["op"][6:],
+                                       projects=self._trial_projects())
+
         if body.get("op") == "disable":
             if body.get("count_calls") is not True:
                 raise ValueError("缺少使用紀錄佐證。")
