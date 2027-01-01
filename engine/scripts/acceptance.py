@@ -322,9 +322,37 @@ def verify(manifest, project, plan, selected, probe, report):
     return []
 
 
+def premise_hint(rows):
+    """只比較同一次除錯最後兩次修法，重送同一筆不算。"""
+    if not isinstance(rows, list) or len(rows) < 2:
+        return ""
+    a, b = rows[-2:]
+    for row in (a, b):
+        if not isinstance(row, dict) or row.get("result") != "fail":
+            return ""
+        if not all(isinstance(row.get(k), str) and row[k].strip() for k in ("check", "premise", "fix")):
+            return ""
+    if a["fix"].strip() != b["fix"].strip() and all(
+        a[k].strip() == b[k].strip() for k in ("check", "premise")
+    ):
+        return "兩次修法都依賴同一前提。再改前，先找一個能推翻它的觀察並實測。"
+    return ""
+
+
+def advise(path):
+    try:
+        require(path.suffix.lower() == ".json" and not SENSITIVE.search(path.name)
+                and not path.is_symlink(), "需要非敏感 JSON 檔")
+        hint = premise_hint(json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique))
+    except (RecursionError, *ERRORS):
+        hint = "無法讀取除錯紀錄，略過分析"
+    if hint:
+        print(hint, file=sys.stderr)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("action", choices=["resume", "observe", "verify", "release"])
+    ap.add_argument("action", choices=["diagnose", "resume", "observe", "verify", "release"])
     ap.add_argument("--live-probe", type=Path, help="另行審閱並核對指紋的正式唯讀觀察程式")
     ap.add_argument("--manifest", type=Path, default=Path("ACCEPTANCE.json"))
     ap.add_argument("--project", type=Path, help="受測目錄，預設清單所在目錄")
@@ -335,7 +363,13 @@ def main(argv=None):
     ap.add_argument("--commit")
     ap.add_argument("--before")
     ap.add_argument("--only", nargs="+", help="只驗指定決策，輸出明示範圍")
+    ap.add_argument("--attempts", type=Path, help="本次除錯的修法紀錄 JSON 陣列")
     args = ap.parse_args(argv)
+    if args.action == "diagnose":
+        if args.attempts is None:
+            ap.error("diagnose 需要 --attempts")
+        advise(args.attempts)
+        return 0
     try:
         plan = prepare(args.manifest, args.project)
         active, retired, baseline, version = plan
@@ -381,6 +415,8 @@ def main(argv=None):
             errors = live_check(args.manifest, args.project, plan, args.live_probe, args.commit)
             if not errors:
                 print("正式全案驗收通過", args.commit)
+        if errors and args.attempts:
+            advise(args.attempts)
         for problem in errors:
             print(problem)
         return int(bool(errors))
