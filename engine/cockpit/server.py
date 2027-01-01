@@ -1009,6 +1009,40 @@ class CockpitApp:
                                       project=project, background=background, include_gui=True,
                                       last_good=self._last_advice, fetch=self._roster_fetch, compare_id=compare_id)
 
+    def panel_advice(self, body):
+        import tool_priorities
+
+        result = dict(self.review_tools(project=body.get("project")))
+        priorities = tool_priorities.inspect_tools(self.home_dir, consent=body.get("count_calls") is True)
+        result["priorities"] = priorities
+        # Keep catalog trials and undo controls separate from local suite decisions.
+        local = {r["id"] for r in priorities["sets"]}
+        controls = {r["name"]: r for r in result["rows"]}
+        for suite in priorities["sets"]:
+            row = controls.get(suite["id"])
+            if not row or result["partial"] or priorities["partial"]:
+                continue
+            if suite["action"] == tool_priorities.COMPARE and (row.get("unrated") or row["action"] == "compare"):
+                suite["compare_id"] = row["id"]
+            if suite["action"] == tool_priorities.STOP and row.get("toggle") == "disable":
+                suite["can_disable"] = True
+        for key in ("rows", "registered"):
+            result[key] = [r for r in result.get(key, [])
+                           if r.get("toggle") == "undo" or
+                           (r["action"] not in ("disable", "inactive", "cached")
+                            and r["id"] not in local and not r["id"].startswith("local/"))]
+        result["changes"] = [c for c in result["changes"] if "建議停用" not in c]
+        return result
+
+    def panel_action(self, body):
+        if body.get("op") == "disable":
+            if body.get("count_calls") is not True:
+                raise ValueError("缺少使用紀錄佐證。")
+            report = self.panel_advice(body)["priorities"]
+            if not any(r["id"] == body.get("id") and r["action"] == "建議停用" for r in report["sets"]):
+                raise ValueError("未能確認連續 90 天未使用及替代工具。")
+        return self.advice_action(body)
+
     def advice_action(self, body):
         import kit
 
@@ -2013,11 +2047,11 @@ def _make_handler(app: CockpitApp):
                 body = self._read_json_body()
 
                 if path == "/api/recommendations/action":
-                    self._send_json(HTTPStatus.OK, app.advice_action(body))
+                    self._send_json(HTTPStatus.OK, app.panel_action(body))
                     return
 
                 if path == "/api/recommendations":
-                    self._send_json(HTTPStatus.OK, app.review_tools(project=body.get("project")))
+                    self._send_json(HTTPStatus.OK, app.panel_advice(body))
                     return
 
                 if path == "/api/kit/preview":
