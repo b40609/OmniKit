@@ -91,6 +91,10 @@ TS_ISO_RE = re.compile(r"(\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2})?(?:Z|[+
 
 def sanitize(text: Any, limit: int = 240) -> str:
     """遮罩疑似金鑰並壓成安全字串。"""
+    if isinstance(text, BaseException) and re.search(r"(?:[A-Za-z]:[\\/]|\\\\|(?:^|[\s'\"])/(?:[^/\s]+/))", str(text)):
+        if "名冊" in str(text):
+            return "本機名冊無法讀取，請檢查設定。"
+        return "本機檔案無法讀取或寫入，請檢查設定。"
     s = " ".join(str(text or "").split())
     for pat in SECRET_PATTERNS:
         s = pat.sub("[REDACTED]", s)

@@ -164,7 +164,7 @@ def _evidence(card):
 
 def _reason(card):
     date = card.get("decided_at", "")
-    reason = card.get("reason", card.get("summary", "")).removeprefix(date).strip()
+    reason = str(card.get("reason") or card.get("trigger_when") or card.get("summary") or "依名冊決策").removeprefix(date).strip()
     return f"{date} {reason.split('。')[0].split('；')[0]}。"
 
 
@@ -356,14 +356,19 @@ def review(home, state, data, which, *, project=None, now=None, background=False
             for row in rows + registered:
                 row["purposes"] = [catalog["slots"][s]["name"] for s in row["slots"] if s in catalog["slots"]]
             _controls(rows, home, state)
-        except (yaml.YAMLError, OSError, KeyError, ValueError, TypeError, AttributeError, IndexError):
+            # Preserve the legacy library result, but never advertise an unrated tool as a winner.
+            panel_rows = [{**r, "action": "compare"} if r.get("unrated") and r["action"] == "keep"
+                          else r for r in rows]
+            if include_gui:
+                rows = panel_rows
+        except (yaml.YAMLError, OSError, KeyError, ValueError, TypeError, AttributeError, IndexError, RecursionError):
             # YAML 例外可能夾帶路徑與設定內容。失敗時不寫入，也不可顯示別的專案的結果。
             warning = "工具名冊或 MCP 設定無法讀取，請檢查後重試。"
             if last_good is not None and selected in last_good:
                 return {**last_good[selected], "partial": True, "warning": warning + "目前顯示上次的建議。"}
             raise ValueError(warning) from None
         if due and not partial:
-            snapshot = _snapshot(rows)
+            snapshot = _snapshot(panel_rows)
             changes = _changes(prior["snapshot"], snapshot) if prior else []
             evidence = {k: _evidence(c) for k, c in catalog["cards"].items()}
             if prior and prior.get("evidence"):
