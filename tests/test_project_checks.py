@@ -68,6 +68,8 @@ print(json.dumps({k:{"kind":"state","observed":{"covered":"Zq" not in redact(key
                 [
                     "git",
                     "-c",
+                    "core.longpaths=true",
+                    "-c",
                     "user.name=example",
                     "-c",
                     "user.email=test@example.invalid",
