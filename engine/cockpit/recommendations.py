@@ -53,14 +53,14 @@ def _configured(folder, aid):
     return set()
 
 
-def _inventory(home, state, project, which):
+def _inventory(home, state, project, which, *, include_gui):
     import homes
     import scan
 
     agents, names, partial = {}, set(), False
     extra = homes.discover(home)
-    for aid, label, _, commands in scan.AGENTS:
-        if aid not in scan.SUPPORTED or not any(which(cmd) for cmd in commands):
+    for aid, label, folders, commands in scan.AGENTS:
+        if aid not in scan.SUPPORTED or not scan.agent_evidence(home, folders if include_gui else (), commands, which):
             continue
         agents[aid] = label
         for folder in scan.SKILLS[aid]:
@@ -68,11 +68,16 @@ def _inventory(home, state, project, which):
             if project:
                 names.update(scan.names_in(project / folder))
         if aid == "antigravity":
-            names.update(scan.antigravity_skills_from_manifest(home))
+            try:
+                names.update(scan.antigravity_skills_from_manifest(home, strict=True))
+            except (OSError, ValueError, TypeError):
+                partial = True
         for folder in [home / homes.DEFAULTS[aid], *homes.extra(aid, home, found=extra)]:
             try:
                 names.update(scan.names_in(folder / "skills"))
                 names.update(_configured(folder, aid))
+                if aid == "claude-code" and folder != home / homes.DEFAULTS[aid]:
+                    names.update(scan.json_mcp_names(folder / ".claude.json"))
             except (OSError, ValueError, AttributeError, TypeError):
                 partial = True
         if aid != "codex":
@@ -87,18 +92,44 @@ def _inventory(home, state, project, which):
     return agents, names, partial
 
 
+def _browser_entry(home, node, which, entry):
+    """只查可執行檔及已知入口，不執行 npm 或版本管理器。"""
+    if which("chrome-devtools-mcp"):
+        return True
+    env = os.environ if home == Path.home() else {}
+    roaming = Path(env.get("APPDATA") or home / "AppData/Roaming")
+    if entry.startswith("%APPDATA%/") and (roaming / entry.removeprefix("%APPDATA%/")).is_file():
+        return True
+    package = "node_modules/chrome-devtools-mcp/"
+    _, marker, script = entry.replace("\\", "/").partition(package)
+    if not marker or not script:
+        raise ValueError("MCP 套件入口格式不符")
+    prefixes = {home / ".npm-global", home / ".local"}
+    for key in ("npm_config_prefix", "NPM_CONFIG_PREFIX", "NVM_BIN", "NVM_SYMLINK", "FNM_MULTISHELL_PATH"):
+        if env.get(key):
+            prefixes.add(Path(env[key]))
+    volta = Path(env.get("VOLTA_HOME") or home / ".volta")
+    prefixes.add(volta / "tools/image/packages/chrome-devtools-mcp")
+    if isinstance(node, (str, os.PathLike)) and Path(node).is_absolute():
+        # nvm、fnm 的目前版本由 PATH 決定。兼顧 bin/node 與 Windows node.exe。
+        prefixes.update((Path(node).parent, Path(node).resolve().parent))
+    prefixes.update(p.parent for p in list(prefixes) if p.name.lower() == "bin")
+    return any((base / package / script).is_file()
+               for prefix in prefixes if prefix.is_absolute() for base in (prefix, prefix / "lib"))
+
+
 def _browser_gaps(home, data, which):
     import yaml
 
     # 依同步器實際使用的參數核對入口，不能只看 chrome_devtools 已登記。
     config = yaml.safe_load(collector.read_utf8(data / "mcp" / "servers.yaml"))
     args = config["servers"]["chrome_devtools"]["args"]
-    entry = next((arg for arg in args if isinstance(arg, str) and arg.startswith("%APPDATA%/")), None)
-    roaming = home / "AppData" / "Roaming"
-    if home == Path.home() and os.environ.get("APPDATA"):
-        roaming = Path(os.environ["APPDATA"])
-    missing = [] if which("node") else ["Node.js"]
-    if not entry or not (roaming / entry.removeprefix("%APPDATA%/")).is_file():
+    entry = next((arg for arg in args if isinstance(arg, str) and "node_modules/chrome-devtools-mcp/" in arg), None)
+    if not entry:
+        raise ValueError("缺少 MCP 套件入口設定")
+    node = which("node")
+    missing = [] if node else ["Node.js"]
+    if not _browser_entry(home, node, which, entry):
         missing.append("MCP 套件入口")
     return missing
 
@@ -144,7 +175,7 @@ def decide(catalog, names, gaps, today):
         if current and not exact:
             rows.append({"id": f"local/{slot}", "name": "、".join(current), "action": "keep",
                          "reason": f"可能與 {title} 用途相同，待比較。" + task})
-        if browser and gaps:
+        if browser and gaps and (existing or "Node.js" in gaps):
             action = "skip"
             reason = ("已登記，" if existing else "") + "缺少 " + "、".join(gaps) + "，目前無法按預設設定啟動。"
         elif candidate["trial_until"] and str(candidate["trial_until"]) <= today:
@@ -196,10 +227,11 @@ def _load(path, now):
     return "", {}
 
 
-def review(home, state, data, which, *, project=None, now=None, background=False):
+def review(home, state, data, which, *, project=None, now=None, background=False, include_gui=False, last_good=None):
     """首次建立基準，七天後才輪替。平常開頁仍顯示現況，不延後下次週檢。"""
     import kit
     import scan
+    import yaml
 
     now = now or datetime.now(UTC)
     path = collector.cockpit_dir(state) / "recommendations.json"
@@ -217,10 +249,17 @@ def review(home, state, data, which, *, project=None, now=None, background=False
         if selected not in projects:
             selected = next(iter(projects), "")
         _, folder = projects.get(selected, ("", None))
-        agents, names, partial = _inventory(home, state, folder, which)
-        catalog = kit.build_workbench_catalog(state, data, project_files=scan.project_names(folder),
-                                              available_agents=set(agents), require_valid=True)
-        rows = decide(catalog, names, _browser_gaps(home, data, which), now.date().isoformat())
+        agents, names, partial = _inventory(home, state, folder, which, include_gui=include_gui)
+        try:
+            catalog = kit.build_workbench_catalog(state, data, project_files=scan.project_names(folder),
+                                                  available_agents=set(agents), require_valid=True)
+            rows = decide(catalog, names, _browser_gaps(home, data, which), now.date().isoformat())
+        except (yaml.YAMLError, OSError, KeyError, ValueError, TypeError, AttributeError, IndexError):
+            # YAML 例外可能夾帶路徑與設定內容。失敗時不寫入，也不可顯示別的專案的結果。
+            warning = "工具名冊或 MCP 設定無法讀取，請檢查後重試。"
+            if last_good is not None and selected in last_good:
+                return {**last_good[selected], "partial": True, "warning": warning + "目前顯示上次的建議。"}
+            raise ValueError(warning) from None
         prior = history.get(selected)
         due = not prior or now >= datetime.fromisoformat(prior["checked"]) + WEEK
         if due and not partial:
@@ -234,10 +273,16 @@ def review(home, state, data, which, *, project=None, now=None, background=False
             doc = {"project": selected, "history": dict(list(history.items())[-32:])}
             collector.write_utf8_atomic(path, json.dumps(doc, ensure_ascii=False))
         checked = prior["checked"] if prior else None
-        return {
+        result = {
             "agents": list(agents.values()), "project": selected,
             "projects": [{"id": key, "name": value[0]} for key, value in projects.items()],
             "rows": rows, "partial": partial, "checked": checked,
             "next": (datetime.fromisoformat(checked) + WEEK).isoformat() if checked else None,
             "changes": prior["changes"] if prior else [], "compared": bool(prior and prior.get("compared")),
         }
+        if last_good is not None and not partial:
+            last_good.pop(selected, None)
+            last_good[selected] = result
+            if len(last_good) > 32:
+                last_good.pop(next(iter(last_good)))
+        return result

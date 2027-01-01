@@ -358,6 +358,8 @@ class CockpitApp:
         self._lock = threading.Lock()
         self._mutate_lock = threading.Lock()
         self._cache: dict[str, tuple[float, Any]] = {}
+        # 只在這個面板程序保留上次完整結果，避免把本機工具名稱寫到週檢檔。
+        self._last_advice: dict[str, dict[str, Any]] = {}
         self._preview_pack_cache: dict[tuple[str, str], tuple[float, Path, str, dict[str, Any]]] = {}
         # 運行態三軸：背景巡檢（start_runtime_poller，只有 serve 會開）或第一次有人來問時掃
         self.probe_system = probe_system or probes.System()
@@ -407,19 +409,11 @@ class CockpitApp:
 
     def _scoped_which(self, name: str) -> str | None:
         iso = self._is_isolated_home()
-        stem = Path(name).stem.lower()
-        if iso:
-            if stem == "claude" and not (self.home_dir / ".claude").is_dir():
-                return None
-            if stem == "codex" and not (self.home_dir / ".codex").is_dir():
-                return None
-            if stem in ("agy", "antigravity") and not (
-                (self.home_dir / ".gemini" / "config").is_dir() or (self.home_dir / ".gemini" / "antigravity").is_dir()
-            ):
-                return None
         import scan as scan_mod  # type: ignore
 
-        return scan_mod.resolve_tool_path(name, shutil.which, self.home_dir, allow_host_localappdata=not iso)
+        # 顯式隔離家目錄只能查自己的 Programs 退路，不可借用宿主 PATH。
+        which = (lambda _: None) if iso else shutil.which
+        return scan_mod.resolve_tool_path(name, which, self.home_dir, allow_host_localappdata=not iso)
 
     def _make_sync_env(self):
         import sync as sync_mod  # type: ignore
@@ -1011,7 +1005,8 @@ class CockpitApp:
         if project is not None and not isinstance(project, str):
             raise ValueError("專案代號必須是字串")
         return recommendations.review(self.home_dir, self.state_dir, self.data_dir, self._scoped_which,
-                                      project=project, background=background)
+                                      project=project, background=background, include_gui=True,
+                                      last_good=self._last_advice)
 
     def get_bootstrap(self, *, force: bool = False) -> dict[str, Any]:
         now_m = time.monotonic()
@@ -1053,10 +1048,10 @@ class CockpitApp:
             git_name=self._git_user_cache,
             project=sample_project_dir,
         )
-        available = {aid for aid, _, _, commands in scan_mod.AGENTS
-                     if aid in scan_mod.SUPPORTED and any(self._scoped_which(c) for c in commands)}
+        supported_agents = [a for a in (scan_res.get("agents") or []) if a.get("omnikit_supported")]
+        installed_agent_ids = [str(a["id"]) for a in supported_agents if a.get("found")]
         catalog = kit_mod.build_workbench_catalog(self.state_dir, self.data_dir, project_files=sample_files,
-                                                  available_agents=available)
+                                                  available_agents=set(installed_agent_ids))
         drifts = kit_mod.detect_drift(self.state_dir, self.home_dir)
         active_prof = catalog["active_profile"]
         prof_dir = profiles_mod.folder(self.data_dir, self.state_dir, active_prof)
@@ -1069,8 +1064,6 @@ class CockpitApp:
         status_mode = status_mod.detect_mode(status_mod.status_dir(self.state_dir))
         tripwire = _collect_tripwire_summary(self.state_dir)
 
-        supported_agents = [a for a in (scan_res.get("agents") or []) if a.get("omnikit_supported")]
-        installed_agent_ids = [str(a["id"]) for a in supported_agents if a.get("found")]
         codex_only = installed_agent_ids == ["codex"]
         ok_prefix = "$ok" if codex_only else "/ok"
         ok_agent_label = "Codex" if codex_only else "三端通用（Codex 輸入 $ok）"
@@ -1096,7 +1089,7 @@ class CockpitApp:
                 "desc": "動手寫程式前先互動釐清需求邊界與實作計畫，避免做白工",
             },
         ]
-        if "claude-code" in available:
+        if "claude-code" in installed_agent_ids:
             shortcuts.insert(
                 3,
                 {

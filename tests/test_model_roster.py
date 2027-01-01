@@ -79,6 +79,18 @@ def test_disabled_claude_and_exclusions_block_third_party():
     assert cands and not any(c["model"].startswith("claude-") for c in cands)
 
 
+def test_antigravity_same_bucket_uses_available_opus_version():
+    sonnet = "claude-sonnet-5-5"
+    opus = "claude-opus-5-6"
+    for available in ([opus, sonnet], ["claude-opus-5-5", opus, sonnet]):
+        status, reason = accounts.model_status(sonnet, available, {}, {}, {"gemini-4-hydrogen", opus},
+                                               driver="antigravity")
+        assert status == "filtered" and opus in reason
+    assert accounts.model_status(sonnet, [opus, sonnet], {}, {}, {sonnet}, driver="antigravity")[0] == "keep"
+    assert accounts.model_status(sonnet, [opus, sonnet], {"exclude_models": [opus]}, {}, set(),
+                                 driver="antigravity")[0] == "keep"
+
+
 def test_inventory_requires_matching_opus_version_for_undeclared_class():
     mine = profile()
     models = [{"id": "claude-opus-5-5-high"}]

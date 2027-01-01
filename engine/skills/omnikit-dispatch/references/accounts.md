@@ -30,7 +30,7 @@ uv run scripts/run.py show
 
 `run.py show` 的「帳號」段、額度用完接手順序與每個選項底下的「不派 <實例>：原因」來自 `engine/scripts/accounts.py` 與 `engine/scripts/account_pool.py`：T3 的實例清單、profile 的 `usage_scope`、`owner`、`tos_ack`、`thinking_preference`、`on_exhausted`，對照共用層規約表 `data/rules/provider-terms.md`（各家條款原文與查證日）與本機狀態檔 `~/.omnikit/dispatch/pool-state.json`。沒列在「可自動派」或正在冷卻／異常的帳號不要派；要改由使用者在 profile 決定，不要自己填 `tos_ack`。
 
-- 模型淘汰過濾：profile 的 `exclude_models`、原廠下架日已過、同帳號同額度桶已有更強模型且這個供應商沒有角色使用（例如 Antigravity 裡的 Sonnet 5.5 被同桶的 Opus 5.5 壓過）、後繼已是你分工裡的模型而且帳號就有、沒有角色使用而且已有後繼，這幾種在 show 標「已過濾」，不派也不探測；`include_models` 可以撈回。轉售平台寫的後繼只顯示「提醒（不過濾）」。
+- 模型淘汰過濾：profile 的 `exclude_models`、原廠下架日已過、同帳號同額度桶已有更強模型且這個供應商沒有角色使用（例如 Antigravity 裡的 Sonnet 5.5 被同桶的 Opus 5.6 壓過，只有 Opus 5.5 的舊帳號仍按 5.5 比對）、後繼已是你分工裡的模型而且帳號就有、沒有角色使用而且已有後繼，這幾種在 show 標「已過濾」，不派也不探測；`include_models` 可以撈回。轉售平台寫的後繼只顯示「提醒（不過濾）」。
 - 狀態與接手（`engine/scripts/account_pool.py`）：
   - `status`：看所有帳號的六維正交狀態（`paused`、`auth_expired`、`validation_required`、`tos_banned`、`hard_forbidden`、`forbidden_models`、`cooldowns`）與未解決警示。
   - `usage`（或 `run.py usage --all`）：看全部 Claude 設定目錄的狀態列快照，以及 Codex 與 Antigravity 各帳號的額度。

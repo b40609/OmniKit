@@ -1,9 +1,12 @@
 """首訪、既有工具比對與七天輪替，所有輸入都是測試家目錄下的樣本。"""
 from __future__ import annotations
 
+import json
+import shutil
 import sys
 import threading
 from datetime import UTC, datetime, timedelta
+from http.client import HTTPConnection
 from pathlib import Path
 
 import pytest
@@ -68,6 +71,118 @@ def test_first_visit_before_registration_and_unavailable_mcp(sandbox):
     raw = (state / "cockpit/recommendations.json").read_text(encoding="utf-8")
     assert "example-web" not in raw and "example-browser" not in raw and str(home) not in raw
     assert not kit.kit_path(state).exists()
+
+
+def test_gui_only_bootstrap_and_review_ignore_host_path(sandbox, monkeypatch):
+    home, _, _, _ = sandbox
+    isolated = home / "gui"
+    put(isolated / ".codex/config.toml")
+    put(isolated / "projects/example-web/package.json", "{}")
+    app = server.CockpitApp(home_dir=isolated, state_dir=isolated / ".omnikit", allowed_hosts=set(), mem_env={})
+    monkeypatch.setattr(server.shutil, "which", lambda cmd: "/host/" + cmd)
+    assert app._scoped_which("codex") is None and app._scoped_which("node") is None
+    monkeypatch.setattr(server.shutil, "which", lambda _: None)
+    boot = app.get_bootstrap()
+    assert boot["installed_agents"] == ["codex"]
+    marked = {i["id"] for i in boot["workbench"]["items"] if i["recommended_reason"]}
+    assert {"frontend-design", "chrome-devtools-mcp"} <= marked
+    assert "claude-code-setup" not in marked
+    assert app.review_tools()["agents"] == ["Codex"]
+
+
+@pytest.mark.parametrize(("target", "bad"), [("tools/gitleaks.yaml", "id: [unclosed"), ("mcp/servers.yaml", "servers: {}")])
+def test_catalog_failure_preserves_rows_and_does_not_expose_paths(sandbox, monkeypatch, target, bad):
+    home, state, tools, _ = sandbox
+    app = server.CockpitApp(home_dir=home, state_dir=state, allowed_hosts=set(), mem_env={})
+    monkeypatch.setattr(app, "_scoped_which", tools.__contains__)
+    httpd = server.create_server("127.0.0.1", 0, app=app)
+    worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+    worker.start()
+
+    def post():
+        conn = HTTPConnection(*httpd.server_address, timeout=15)
+        try:
+            conn.request("POST", "/api/recommendations", "{}", {"Content-Type": "application/json",
+                                                                 "X-OmniKit-Token": app.token})
+            res = conn.getresponse()
+            return res.status, json.loads(res.read())
+        finally:
+            conn.close()
+
+    try:
+        status, first = post()
+        assert status == 200 and first["rows"]
+        path = state / "cockpit/recommendations.json"
+        before = path.read_bytes()
+        app.data_dir = home / "private-example" / "data"
+        shutil.copytree(ROOT / "data", app.data_dir)
+        put(app.data_dir / target, bad)
+        status, result = post()
+        assert status == 200 and result["partial"] and result["rows"] == first["rows"]
+        assert "名冊" in result["warning"] and "private-example" not in str(result)
+        assert path.read_bytes() == before
+        app._last_advice.clear()
+        status, cold = post()
+        assert status == 400 and "名冊" in cold["error"] and "private-example" not in str(cold)
+        assert path.read_bytes() == before
+        app.data_dir = ROOT / "data"
+        assert post()[1]["partial"] is False
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        worker.join(timeout=5)
+
+
+@pytest.mark.parametrize("target", [".claude.json", ".gemini/config/mcp_config.json",
+                                    ".gemini/config/skills.json", ".gemini/config/plugins/badplug/mcp_config.json"])
+def test_broken_nested_config_does_not_advance_week(sandbox, target):
+    home, state, tools, review = sandbox
+    tools.update({"agy", "claude"})
+    review()
+    path = state / "cockpit/recommendations.json"
+    before = path.read_bytes()
+    put(home / target, '{"mcpServers": null}' if target in (".claude.json", ".gemini/config/mcp_config.json") else "{")
+    assert review(days=7)["partial"]
+    assert path.read_bytes() == before
+
+
+def test_claude_bom_and_extra_mcp_names(sandbox):
+    home, _, tools, review = sandbox
+    tools.add("claude")
+    put(home / ".claude.json", '\ufeff{"mcpServers":{"playwright":{}}}')
+    put(home / ".omnikit/config.json", '{"claude_homes":["~/.claude-b"]}')
+    put(home / ".claude-b/.claude.json", '{"mcpServers":{"selenium":{}}}')
+    result = review()
+    assert not result["partial"]
+    assert all(name in str(result["rows"]) for name in ("playwright", "selenium"))
+
+
+def test_fresh_browser_trial_before_install(sandbox):
+    home, _, tools, review = sandbox
+    tools.add("node")
+    put(home / ".codex/config.toml")
+    assert actions(review())["chrome-devtools-mcp"] == "try"
+
+
+@pytest.mark.parametrize("mode", ["npm_config_prefix", "nvm", "fnm", "volta", "path"])
+def test_browser_entry_outside_appdata(sandbox, monkeypatch, mode):
+    home, state, _, _ = sandbox
+    prefix = home / mode
+    commands = {"codex": "codex", "node": "node"}
+    if mode == "npm_config_prefix":
+        monkeypatch.setenv(mode, str(prefix))
+    elif mode == "volta":
+        monkeypatch.setenv("VOLTA_HOME", str(prefix))
+        prefix = prefix / "tools/image/packages/chrome-devtools-mcp"
+    elif mode == "path":
+        commands["chrome-devtools-mcp"] = "chrome-devtools-mcp"
+    else:
+        commands["node"] = str(prefix / "bin/node" if mode == "nvm" else prefix / "node.exe")
+    if mode != "path":
+        root = prefix if mode == "fnm" else prefix / "lib"
+        put(root / "node_modules/chrome-devtools-mcp/build/src/bin/chrome-devtools-mcp.js")
+    result = recommendations.review(home, state, ROOT / "data", commands.get, now=START)
+    assert actions(result)["chrome-devtools-mcp"] == "keep"
 
 
 def test_missing_cli_is_not_an_agent_and_disabled_choice_is_respected(sandbox):

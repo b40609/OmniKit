@@ -180,8 +180,9 @@ function setView(view) {
 let adviceTimer;
 let adviceDue = Infinity;
 let adviceLoading = false;
+let adviceProject;
 const adviceLabels = { keep: "保留", try: "試用", skip: "先不裝" };
-async function loadAdvice(project) {
+async function loadAdvice(project = adviceProject) {
   if (!state.writable || adviceLoading) return;
   adviceLoading = true;
   clearTimeout(adviceTimer);
@@ -196,14 +197,15 @@ async function loadAdvice(project) {
   try {
     const result = await api("/api/recommendations", { method: "POST", body: { project } });
     const { rows, agents, projects, changes, compared, partial } = result;
+    adviceProject = result.project || undefined;
     picker.replaceChildren(...projects.map(p => new Option(p.name, p.id, false, p.id === result.project)));
     $("#advice-picker").hidden = !projects.length;
     $("#advice-agents").textContent = (projects.length ? "" : "尚未找到專案 · ") +
-      (agents.join("、") || "尚未找到可執行的助手");
+      (agents.join("、") || "尚未找到助手");
     $("#advice-summary").textContent = Object.entries(adviceLabels)
       .map(([key, label]) => label + " " + rows.filter(r => r.action === key).length).join("　");
     const empty = agents.length ? "沒有適合加裝的工具，可切換參考專案再看。"
-      : "請確認 Codex、Claude Code 或 Antigravity 的指令可用，再按「重新檢查」。";
+      : "請確認 Codex、Claude Code 或 Antigravity 已完成設定，再按「重新檢查」。";
     body.innerHTML = rows.length ? rows.map(r =>
       `<div class="advice-row" data-action="${esc(r.action)}">
         <span>${adviceLabels[r.action]}</span><strong>${esc(r.name)}</strong>
@@ -212,14 +214,13 @@ async function loadAdvice(project) {
     const summary = changes.length ? changes.map(c => esc(c)).join("<br>")
       : (compared ? "這週沒有需要調整的建議。" : "已記下本週結果，供下次比較。");
     $("#advice-week").innerHTML = partial
-      ? "部分 MCP 清單讀取失敗，這次不更新週檢紀錄。請檢查設定後重試。"
+      ? esc(result.warning || "部分工具設定讀取失敗，這次不更新週檢紀錄。請檢查設定後重試。")
       : `<strong>${compared ? "本週變化" : "每週重查"}</strong> ${summary}
          <div>上次 ${day(result.checked)}　下次 ${day(result.next)} · 面板未開時，下次開啟補查。只提供建議，不會安裝或移除工具。</div>`;
     adviceDue = partial ? Date.now() + 3600000 : Date.parse(result.next);
   } catch (error) {
-    $("#advice-summary").textContent = "";
-    $("#advice-week").textContent = "";
-    body.textContent = "無法取得建議，請重新檢查。" + error.message;
+    if (adviceProject) picker.value = adviceProject;
+    $("#advice-week").textContent = "無法更新建議。" + error.message;
     adviceDue = Date.now() + 3600000;
   } finally {
     body.removeAttribute("aria-busy");
@@ -229,7 +230,7 @@ async function loadAdvice(project) {
   }
 }
 $("#advice-project").addEventListener("change", e => loadAdvice(e.target.value));
-$("#advice-refresh").addEventListener("click", () => loadAdvice());
+$("#advice-refresh").addEventListener("click", () => loadAdvice($("#advice-project").value || undefined));
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden && Date.now() >= adviceDue) loadAdvice();
 });
