@@ -1019,6 +1019,8 @@ def build_workbench_catalog(
     data_dir: Path | None = None,
     *,
     project_files: list[str] | None = None,
+    available_agents: set[str] | None = None,
+    require_valid: bool = False,
 ) -> dict[str, Any]:
     """整合名冊與 kit.yaml 狀態，產出前端工作台商店與開箱精靈需要的精選卡片清單。"""
     base = state if state is not None else statedir.state_dir()
@@ -1026,6 +1028,8 @@ def build_workbench_catalog(
     import validate as validate_mod
 
     _errs, roster = validate_mod.check(ddir, state=base, private=True)
+    if require_valid and _errs:
+        raise ValueError("名冊驗證失敗，保留上次的工具建議。請先執行 validate.py。")
     kdoc = load(base)
     act = str(kdoc.get("active_profile") or "default")
     pspec = (kdoc.get("profiles") or {}).get(act) or default_profile_spec()
@@ -1058,10 +1062,18 @@ def build_workbench_catalog(
         elif tid in ("gitleaks", "claude-code-setup") and (has_web_files or has_py_files):
             rec_reason = "偵測到程式碼專案，建議啟用"
 
+        if tid == "gitleaks" and not rec_reason and available_agents is not None:
+            rec_reason = "提交前檢查是否誤放機密"
         costs = TOOL_COSTS.get(tid) or {"claude-code": 0, "codex": 0, "antigravity": 0}
         mech = resolve_install_mechanism(tid, doc)
         raw_works = doc.get("works_with") or ["claude", "codex", "antigravity"]
+        compatible = normalize_agent_ids(raw_works)
+        disabled = isinstance(choice, dict) and choice.get("tier") == "disabled"
+        if disabled or (available_agents is not None and not available_agents.intersection(compatible)):
+            rec_reason = ""
         items.append({
+            "slots": list(doc.get("slots") or []),
+            "decided_at": str(doc.get("decided_at") or ""),
             "id": tid,
             "name": doc.get("name") or tid,
             "kind": doc.get("kind") or "tool",
@@ -1073,7 +1085,7 @@ def build_workbench_catalog(
             "needs_key": NEEDS_API_KEY.get(tid),
             "trust": infer_trust_badge(doc),
             "works_with": raw_works,
-            "compatible_agents": normalize_agent_ids(raw_works),
+            "compatible_agents": compatible,
             "has_plugin": bool(doc.get("plugin")),
             "install_mode": mech["mode"],
             "install_badge": mech["badge"],

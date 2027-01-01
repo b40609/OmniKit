@@ -69,7 +69,7 @@ def test_second_opinion_falls_back_to_codex_astra63_when_sol_forbidden():
 def test_manual_review_prefers_astra63_when_sol_model_forbidden_and_skips_filtered():
     """自動 Codex 耗盡且 codex-sol 已回報 model_forbidden 時，手動備選優先推 codex-astra63 且不推被 exclude_models 排除的模型。"""
     mine = {
-        "exclude_models": ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"],
+        "exclude_models": ["claude-fable-5-2", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5"],
         "instances": {
             "ag_main": {"driver": "antigravity", "classes": ["gemini-carbon", "gemini-pro"], "owner": "self", "tos_ack": "ok"},
             "cx_auto": {"driver": "codex", "classes": ["codex-sol", "codex-astra63", "codex-astra"], "owner": "self", "tos_ack": "ok"},
@@ -150,7 +150,7 @@ def test_inactive_instance_suppresses_non_tos_alerts_and_marks_disabled_in_views
 
 
 def test_excluded_3p_bucket_skipped_in_failover_and_usage_text(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """profile exclude_models 排除 claude-opus-5-5 時，failover 先明示已排除不接手，usage_view_text 略過 3p 冷卻倒數。"""
+    """profile exclude_models 排除新舊 Opus 時，failover 先明示已排除不接手，usage_view_text 略過 3p 冷卻倒數。"""
     env = homes.isolated_environ(tmp_path)
     home = Path(env["HOME"])
     state = tmp_path / "state"
@@ -163,7 +163,7 @@ def test_excluded_3p_bucket_skipped_in_failover_and_usage_text(tmp_path: Path, m
         resets_at=ap.iso_utc(T0 + timedelta(hours=10)), now=T0,
     )
     mine = {
-        "exclude_models": ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5"],
+        "exclude_models": ["claude-fable-5-2", "claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5"],
         "instances": {
             "ag_main": {"driver": "antigravity", "account": "Main", "classes": ["gemini-pro"], "owner": "self", "tos_ack": "ok"},
             "cl_off": {"driver": "claudeAgent", "account": "Off", "classes": [], "owner": "self"},
@@ -206,8 +206,8 @@ def test_unexcluded_opus_cooldown_reports_blocked_reason_and_registered(tmp_path
         resets_at=ap.iso_utc(T0 + timedelta(hours=6)), now=T0,
     )
     mine = {
-        "exclude_models": ["claude-opus-5-5"],
-        "include_models": ["claude-opus-5-5"],
+        "exclude_models": ["claude-opus-5-5", "claude-opus-5-6"],
+        "include_models": ["claude-opus-5-5", "claude-opus-5-6"],
         "instances": {
             "ag_main": {"driver": "antigravity", "account": "Main", "classes": ["gemini-pro", "antigravity-opus"], "owner": "self", "tos_ack": "ok"},
         },

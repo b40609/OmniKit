@@ -45,13 +45,13 @@ model_upgrades:
     evidence: "2026-12-12 使用者裁決與 OmniKit 先驗。review 為推估。docs/proposals/2026-12-12-quota-dispatch.md 第 2 節"
 model_classes:
   claude-fable:        {model: claude-fable-5-2,            driver: claudeAgent, default_thinking: high,   max_thinking: max,  opt_in: true}
-  claude-opus:         {model: claude-opus-5-5,             driver: claudeAgent, default_thinking: medium, max_thinking: max}
+  claude-opus:         {model: claude-opus-5-6,             driver: claudeAgent, default_thinking: medium, max_thinking: max}
   claude-sonnet:       {model: claude-sonnet-5-5,           driver: claudeAgent, default_thinking: high,   max_thinking: max}
   gemini-carbon:       {model: gemini-4-carbon,             driver: antigravity, default_thinking: high,   max_thinking: high}
   gemini-pro:          {model: gemini-4-neon,               driver: antigravity, default_thinking: xhigh,  max_thinking: xhigh}
   gemini-fast:         {model: gemini-4-hydrogen,           driver: antigravity, default_thinking: xhigh,  max_thinking: xhigh}
   gemini-orchestrator: {model: gemini-pro-orchestrator-neon, driver: antigravity, default_thinking: xhigh, max_thinking: xhigh}
-  antigravity-opus:    {model: claude-opus-5-5,             driver: antigravity, default_thinking: high,   max_thinking: high}
+  antigravity-opus:    {model: claude-opus-5-6,             driver: antigravity, default_thinking: high,   max_thinking: high}
 # GPT（Codex）類別（2026-11-30 Q5 選 1；依 2026-11-29 實測 40/40 格與 T3 實查）：driver codex，思考參數叫 reasoningEffort。
 #   T3 預設依實例與型號而異（2026-12-12 兩個 6.3 Astra 均列 low、default），所以派 GPT 一律顯式帶
 #   reasoningEffort 與 brief 算出的 serviceTier。類別預設 default。個人實例的 codex_priority_until 須含時區，截止點不含。
@@ -69,7 +69,7 @@ model_classes:
 #   （例如 forbid_thinking: {gemini: [low, medium], codex: [low]}，鍵是模型類別或家族鍵 gemini、codex），dispatch.py check、brief、show 與 run.py agy 會照個人層擋。
 # 背景參考（未逐一附官方原始頁 URL 的第三方網搜數據一律標【待驗證】，分派規則只寫定案後的角色與檔位）：
 # - Gemini 4 Hydrogen 對 3.8 Flash：Artificial Analysis 指數與寫程式工作階段勝出，low 表現退步（個人層禁用 low 的依據）【待驗證】。
-# - Sonnet 5.5 對 Opus 5.5：SWE-Bench Pro 與 Terminal-Bench 差異依 harness 而定【待驗證】。
+# - Opus 5.6 沿用既有職務與思考檔位。尚無本專案的 5.6 比測成績，舊版評測不轉記。
 # - Anthropic Applied AI〈When to fold subagents into your main agent loop〉（Diane Sarkis，2026-10-22，原文讀過）：
 #   單一 agent 加 skill 常比整組子代理好，成本與等待也較低；只在 context 塞到測得出變差、要平行且各要乾淨 context、
 #   或需要零錨定審查時才拆。
@@ -96,9 +96,9 @@ tasks:
 # - 日常多檔／UI 實作（ui-small、code-small）：Gemini 4 Neon xhigh，或 Claude Opus effort high。
 # - 重要統整、設計決策與核心／高風險改動（synthesis、major-change、design-decision、accounting、risk、orders）：
 #   前置 Neon xhigh，定案首選 Claude Fable 5.2 effort high 或 Gemini 4 Carbon thought_level high（依主線供應商互補）；
-#   沒有 Fable（選配沒宣告）或額度受限時由 Opus 5.5 high 接手。
+#   沒有 Fable（選配沒宣告）或額度受限時由 Opus 5.6 high 接手。
 # - 高風險獨立驗收（verify）與難題（higher）：Claude Opus effort xhigh（失敗或遇高風險架構／重要統整，有 Fable 才升 Fable 5.2 high；不預設 max）；verify 在無 Claude 時由 Gemini 4 Carbon high 接手備援，Codex Sol xhigh 為 GPT 可選備援。
-# - 重大架構兩階段盲審（architecture）：Claude Fable 5.2 effort high（死結才升 xhigh）與 Gemini 4 Carbon high 對決；沒有 Fable 用 Opus 5.5 xhigh；
+# - 重大架構兩階段盲審（architecture）：Claude Fable 5.2 effort high（死結才升 xhigh）與 Gemini 4 Carbon high 對決；沒有 Fable 用 Opus 5.6 xhigh；
 #   強制隔離跨對話記憶注入。
 # - 雙向對等跨家審查（審查者不比作者弱）：Claude 產出 → Gemini 4 Carbon high 審；Gemini（Carbon／Neon）重要產出 → Claude Fable 5.2 high 審
 #   （有 Fable 時不用 Opus 審 Carbon；沒有 Fable 才退回 Opus xhigh，回報註明審查者是備援）。
@@ -175,7 +175,7 @@ levels:
       - class: claude-opus
         thinking: high
         when: 沒有可用的 Fable 5.2（選配沒宣告，或本週用量 >= 80%），也沒有可用的 Carbon 實例
-        note: 沒有 Fable 的人高級就用這一項（Opus 5.5 high）；有 Fable 的人當額度備援
+        note: 沒有 Fable 的人高級就用這一項（Opus 5.6 high）；有 Fable 的人當額度備援
       - class: codex-astra
         thinking: high
         trial: gpt-shadow
@@ -193,7 +193,7 @@ levels:
     prework:
       - {class: gemini-pro, thinking: xhigh, role: 前置苦工：讀程式、重現錯誤、縮小範圍、列假設與證據，不改檔；交由主路由定案}
     route:
-      - {class: claude-opus, thinking: xhigh, note: 維持 Opus 5.5 xhigh（不預設 max）；仍無法收斂或遇高風險架構／重要統整時，有 Fable 才升 Fable 5.2 high}
+      - {class: claude-opus, thinking: xhigh, note: 維持 Opus 5.6 xhigh（不預設 max）；仍無法收斂或遇高風險架構／重要統整時，有 Fable 才升 Fable 5.2 high}
       - {class: codex-astra, thinking: xhigh, trial: gpt-shadow, note: 難題用 Astra xhigh，依 model_upgrades 選版}
     second_opinion:
       - {class: gemini-carbon, thinking: high, role: 跨家唯讀審查 Claude Opus 的修法（Carbon high）}
@@ -204,7 +204,7 @@ levels:
   verify:
     name: 獨立驗收
     route:
-      - {class: claude-opus, thinking: xhigh, role: 高風險主驗收（維持 Opus 5.5 xhigh；失敗或審 Gemini Carbon／Neon 重要產出時，有 Fable 才升 Fable 5.2 high）}
+      - {class: claude-opus, thinking: xhigh, role: 高風險主驗收（維持 Opus 5.6 xhigh；失敗或審 Gemini Carbon／Neon 重要產出時，有 Fable 才升 Fable 5.2 high）}
       - {class: gemini-carbon, thinking: high, role: Gemini 備援主驗收（無 Claude 或 Claude 額度見底時用 Carbon high 獨立驗收，省 Codex 額度供跨家審查；只訂 Gemini 的人用它）}
       - {class: codex-sol, thinking: xhigh, trial: gpt-shadow, role: GPT 可選備援（影子試行）：獨立驗收用 GPT-6.2-Sol xhigh；只訂 GPT 的人用它}
     second_opinion:
@@ -217,7 +217,7 @@ levels:
     name: 重大架構盲審
     route:
       - {class: claude-fable, thinking: high, role: 兩階段防迎合盲審（Stage 1 零錨定獨立設計寫盤 → Stage 2 讀提案對決；強制隔離記憶注入；死結才 xhigh）}
-      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 沒有 Fable 時的兩階段盲審（Opus 5.5 xhigh；協定與記憶隔離照 blind_review）}
+      - {class: claude-opus, thinking: xhigh, fallback_for: claude-fable, role: 沒有 Fable 時的兩階段盲審（Opus 5.6 xhigh；協定與記憶隔離照 blind_review）}
       - {class: codex-astra, thinking: xhigh, trial: gpt-shadow, role: 兩階段盲審用 Astra xhigh（協定與記憶隔離照 blind_review）}
     second_opinion:
       - {class: gemini-carbon, thinking: high, role: 跨家架構盲審（作者或主審是 Claude 時用 Carbon high；強制隔離記憶注入）}
@@ -307,7 +307,7 @@ channels:
     thinking: >-
       思考程度：在 target.options 傳 {thought_level: "xhigh"}（Claude 傳 {effort: "high"}；GPT 傳 {reasoningEffort: "high", serviceTier: "<brief 給的值>"}，
       2026-11-29 實測 gpt-6.2-sol 帶這兩個選項回傳 OK），或直接寫帶程度的代號（gemini-4-hydrogen-xhigh）。
-      T3 介面若對目錄外的代號（如 gemini-pro-orchestrator-neon、antigravity 的 claude-opus-5-5）標示未列出，後端仍正常轉送執行（2026-11-25 實測通過）。
+      T3 介面若對目錄外的代號（如 gemini-pro-orchestrator-neon）標示未列出，後端仍正常轉送執行（2026-11-25 實測通過）。
     note: >-
       現行規則：delegate_task 不能指定別的專案。【待驗證】T3 的 delegate_task 參數裡有 target.projectId，
       實際能不能把子任務開在別的專案還沒實測，驗證前照現行規則。

@@ -1128,7 +1128,8 @@ def _extract_candidates(
             continue
         drv = str(cfg.get("driver") or "")
         mid = str(cfg.get("model") or "")
-        if mine_insts and cname not in declared_classes and drv not in inv_models_by_drv:
+        # 未明列的類別須從盤點確認同款模型，不能只因同一 driver 有其他版本就加入。
+        if mine_insts and cname not in declared_classes and accounts.norm(mid) not in inv_models_by_drv.get(drv, {}):
             continue
         st, _ = accounts.model_status(mid, None, mine, rates, driver=drv)
         if st == "filtered":

@@ -21,9 +21,9 @@ SCRIPTS = ROOT / "engine" / "scripts"
 if str(SCRIPTS) not in sys.path:
     sys.path.insert(0, str(SCRIPTS))
 
-import dispatch  # noqa: E402
-import profiles  # noqa: E402
-import routing_compiler  # noqa: E402
+import dispatch
+import profiles
+import routing_compiler
 
 POL = dispatch.policy(ROOT / "data")
 T0 = datetime(2026, 11, 29, 8, 0, tzinfo=UTC)
@@ -45,38 +45,38 @@ def isolated_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 def _ns(**overrides):
-    base = dict(
-        task="docs",
-        cls="claude-sonnet",
-        thinking="medium",
-        verdict="pass",
-        first_pass=None,
-        retries=0,
-        retries_infra=None,
-        retries_quality=None,
-        escalations=0,
-        final_class=None,
-        origin=None,
-        role=None,
-        infra=None,
-        scope=None,
-        scope_capped=False,
-        unverified=False,
-        subject_pass=None,
-        model_ok=None,
-        defect=None,
-        duration_sec=None,
-        work=None,
-        eval_ref_json=None,
-        channel="native",
-        instance=None,
-        level=None,
-        project="OmniKit",
-        control=False,
-        error=None,
-        error_text=None,
-        note=None,
-    )
+    base = {
+        "task": "docs",
+        "cls": "claude-sonnet",
+        "thinking": "medium",
+        "verdict": "pass",
+        "first_pass": None,
+        "retries": 0,
+        "retries_infra": None,
+        "retries_quality": None,
+        "escalations": 0,
+        "final_class": None,
+        "origin": None,
+        "role": None,
+        "infra": None,
+        "scope": None,
+        "scope_capped": False,
+        "unverified": False,
+        "subject_pass": None,
+        "model_ok": None,
+        "defect": None,
+        "duration_sec": None,
+        "work": None,
+        "eval_ref_json": None,
+        "channel": "native",
+        "instance": None,
+        "level": None,
+        "project": "OmniKit",
+        "control": False,
+        "error": None,
+        "error_text": None,
+        "note": None,
+    }
     base.update(overrides)
     return argparse.Namespace(**base)
 
@@ -817,9 +817,9 @@ def test_trials_and_weekly_diff_denoise_quota_and_verify_catches(isolated_state:
             "level": "medium",
             "task": "docs",
             "class": "claude-opus",
-            "model": "claude-opus-5-5",
+            "model": "claude-opus-5-6",
             "thinking": "medium",
-            "judged_model": "claude-opus-5-5",
+            "judged_model": "claude-opus-5-6",
             "judged_thinking": "medium",
             "verdict": "pass" if i < 19 else "fail",
             "first_pass": i < 19,
@@ -942,7 +942,13 @@ def test_p1_1_quality_escalation_credits_initial_model_and_matches_weekly_diff(i
     st = dispatch.stats(POL, rows)
     clean_by_model = {r["model"]: r for r in st["clean_table"]}
     assert clean_by_model["claude-sonnet-5-5"]["ok"] == 20 and clean_by_model["claude-sonnet-5-5"]["n"] == 30
+    assert clean_by_model["claude-opus-5-6"]["ok"] == 10 and clean_by_model["claude-opus-5-6"]["n"] == 10
+    # 同一批輸入以舊版識別碼回放，仍須獨立計入 5.5。
+    legacy = [{**r, "model": "claude-opus-5-5", "judged_model": "claude-opus-5-5"}
+              for r in rows if r["model"] == "claude-opus-5-6"]
+    clean_by_model = {r["model"]: r for r in dispatch.stats(POL, rows + legacy)["clean_table"]}
     assert clean_by_model["claude-opus-5-5"]["ok"] == 10 and clean_by_model["claude-opus-5-5"]["n"] == 10
+    assert clean_by_model["claude-opus-5-6"]["n"] == 10
     assert st["trials"]["sonnet-trial"][0]["revert"] is True
 
     diff = routing_compiler.digest(isolated_state, ROOT / "data", {}, days=7, now=T0)

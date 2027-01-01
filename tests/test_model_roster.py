@@ -79,6 +79,21 @@ def test_disabled_claude_and_exclusions_block_third_party():
     assert cands and not any(c["model"].startswith("claude-") for c in cands)
 
 
+def test_inventory_requires_matching_opus_version_for_undeclared_class():
+    mine = profile()
+    models = [{"id": "claude-opus-5-5-high"}]
+    inv = {"instances": {"ag_main": {"driver": "antigravity", "models": models}}}
+
+    def candidates():
+        return {c["class"] for c in routing_compiler._extract_candidates(POL, mine, PRIORS, inventory=inv)}
+
+    assert "antigravity-opus" not in candidates()
+    models.append({"id": "claude-opus-5-6-high"})
+    assert "antigravity-opus" in candidates()
+    mine["exclude_models"] = ["claude-opus-5-6"]
+    assert "antigravity-opus" not in candidates()
+
+
 def test_probe_only_excludes_native_alias_compiler_and_legacy_probe():
     pol = deepcopy(POL)
     pol["model_classes"]["auto:" + MID] = {"model": MID, "driver": "codex"}
