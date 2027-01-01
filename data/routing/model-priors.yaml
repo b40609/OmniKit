@@ -17,13 +17,13 @@ allowed_licenses:
 # 模型別名正規化（大小寫不敏感，去思考後綴後比對）
 aliases:
   claude-fable: claude-fable-5-2
-  claude-opus: claude-opus-5-5
+  claude-opus: claude-opus-5-6
   claude-sonnet: claude-sonnet-5-5
   gemini-carbon: gemini-4-carbon
   gemini-pro: gemini-4-neon
   gemini-fast: gemini-4-hydrogen
   gemini-orchestrator: gemini-pro-orchestrator-neon
-  antigravity-opus: claude-opus-5-5
+  antigravity-opus: claude-opus-5-6
   codex-astra: gpt-6.2-astra
   codex-astra63: gpt-6.3-astra
   codex-sol: gpt-6.2-sol
@@ -40,6 +40,15 @@ models:
     source: omnikit-baseline
     license: MIT
     checked: "2026-12-06"
+  # 共用派工政策的初始職務分級，尚無 5.6 實測。5.5 歷史先驗與評測分開保留。
+  claude-opus-5-6:
+    family: claude
+    tiers: {coding: T1, reasoning: T1, review: T1}
+    at: xhigh
+    cost_band: high
+    source: omnikit-baseline
+    license: MIT
+    checked: "2027-01-01"
   claude-opus-5-5:
     family: claude
     tiers: {coding: T1, reasoning: T1, review: T1}

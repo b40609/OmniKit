@@ -298,24 +298,28 @@ def test_beta_posterior_three_conditions_and_plan_apply_rollback(tmp_path: Path)
     p_inc_wins = routing_compiler.plan(ROOT / "data", state, POL, mine, now=now, rows=rows)
     assert p_inc_wins["has_pending"] is False
 
-    # 挑戰者（claude-opus-5-5 high）24 筆全過勝過現任（gemini-4-neon xhigh）24 筆 10 過 14 敗 -> 滿足三條件才提案
+    # 挑戰者（claude-opus-5-6 high）24 筆全過勝過現任（gemini-4-neon xhigh）24 筆 10 過 14 敗 -> 滿足三條件才提案
     challenger_rows: list[dict] = []
     for i in range(24):
         ts = (now - timedelta(days=i % 10)).isoformat(timespec="seconds")
         challenger_rows.append({
             "schema_version": 2, "origin": "field", "role": "reviewer", "task": "code-small",
             "level": "medium", "class": "gemini-pro", "model": "gemini-4-neon", "thinking": "high",
-            "judged_model": "claude-opus-5-5", "judged_thinking": "high",
+            "judged_model": "claude-opus-5-6", "judged_thinking": "high",
             "verdict": "pass", "subject_pass": True, "review_findings": 0,
             "project": "Demo", "work_id": f"win-opus-{i}", "ts": ts,
         })
         challenger_rows.append({
             "schema_version": 2, "origin": "field", "role": "reviewer", "task": "code-small",
-            "level": "medium", "class": "claude-opus", "model": "claude-opus-5-5", "thinking": "high",
+            "level": "medium", "class": "claude-opus", "model": "claude-opus-5-6", "thinking": "high",
             "judged_model": "gemini-4-neon", "judged_thinking": "xhigh",
             "verdict": "pass", "subject_pass": (i < 10), "review_findings": 0 if i < 10 else 2,
             "project": "Demo", "work_id": f"lose-neon-{i}", "ts": ts,
         })
+    # 5.5 的勝場不得替 5.6 取得升級資格。
+    previous = [{k: ("claude-opus-5-5" if v == "claude-opus-5-6" else v) for k, v in r.items()}
+                for r in challenger_rows]
+    assert routing_compiler.plan(ROOT / "data", state, POL, mine, now=now, rows=previous)["has_pending"] is False
     p_res = routing_compiler.plan(ROOT / "data", state, POL, mine, now=now, rows=challenger_rows)
     assert p_res["has_pending"] is True and routing_compiler.pending_plan_path(state).is_file()
     assert any("claude-opus" in e["reason"] for e in p_res["evidence"])

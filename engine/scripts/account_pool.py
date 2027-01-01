@@ -1696,13 +1696,18 @@ def _is_inactive_row(row):
     return row.get("enabled") is False or row.get("in_t3") is False
 
 
-def _is_3p_excluded(mine):
+def _agy_opus(pol):
+    return (((pol or {}).get("model_classes") or {}).get("antigravity-opus") or {}).get("model")
+
+
+def _is_3p_excluded(mine, pol):
     """個人層 exclude_models 是否已明確排除 Antigravity 3p 桶的 Claude Opus 模型（且未以 include_models 加回）。"""
     if not isinstance(mine, dict):
         return False
     excl = {norm_model(m) for m in (mine.get("exclude_models") or []) if isinstance(m, str)}
     incl = {norm_model(m) for m in (mine.get("include_models") or []) if isinstance(m, str)}
-    return "claude-opus-5-5" in excl and "claude-opus-5-5" not in incl
+    model = _agy_opus(pol)
+    return model in excl and model not in incl
 
 
 def _agy_registered_buckets(pol, mine, iid, rates):
@@ -1949,9 +1954,9 @@ def failover_plan(pol, mine, rows, state_doc, quotas, *, purpose="general", now=
                           "models": opus_models, "status": "skipped",
                           "why": "跨家審查 Claude 寫的東西：跳過換成 Claude，避免失去跨家審查意義"})
         else:
-            ev_3p = _agy_bucket_dispatch_eval(r, state_doc, aq, "3p", now_dt, model="claude-opus-5-5", candidates=opus_models)
+            ev_3p = _agy_bucket_dispatch_eval(r, state_doc, aq, "3p", now_dt, model=_agy_opus(pol), candidates=opus_models)
             bstat_3p = ev_3p["bucket_status"]
-            if not opus_models and _is_3p_excluded(mine):
+            if not opus_models and _is_3p_excluded(mine, pol):
                 steps.append({"step": 2, "stage": "antigravity_3p", "instance": iid, "bucket": "3p",
                               "models": [], "status": "skipped",
                               "why": "已由 profile exclude_models 排除 Claude 第三方桶（不接手）"})
@@ -2130,7 +2135,7 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None, *, pending=None
     x_sel = select_claude_instance(rows, mine, x_quotas, doc, now=now_dt, driver="codex")
     import accounts
     rates = accounts.rates_index(Path(home) / ".t3" / "userdata" if home is not None else None)
-    excluded_3p = _is_3p_excluded(mine)
+    excluded_3p = _is_3p_excluded(mine, pol)
     agy_rows = []
     shared_agy = deskcat_agy_snapshot(home)
     pend_map = _gemini_pending_levels(pol, state=state, home=home, pending=pending) if any(r.get("driver") == "antigravity" for r in rows) else {}
@@ -2145,7 +2150,7 @@ def quota_view_data(state, pol, mine, rows, home=None, now=None, *, pending=None
         reg_models = _agy_registered_buckets(pol, mine, iid, rates)
         models = _agy_dispatch_models(pol, mine, iid, doc, now_dt, rates, home=home)
         for bk in ("gemini", "argon", "3p"):
-            ev = _agy_bucket_dispatch_eval(r, doc, aq, bk, now_dt, model=("claude-opus-5-5" if bk == "3p" else None),
+            ev = _agy_bucket_dispatch_eval(r, doc, aq, bk, now_dt, model=(_agy_opus(pol) if bk == "3p" else None),
                                            candidates=models[bk], pending=pend_map.get(iid, ()) if bk == "gemini" else ())
             ev_by_bucket[bk] = ev
             bs = ev["bucket_status"]

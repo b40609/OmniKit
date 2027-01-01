@@ -45,7 +45,16 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
-from . import collector, devmap, memory_view, previews, probes, reconciler, threads_gov
+from . import (
+    collector,
+    devmap,
+    memory_view,
+    previews,
+    probes,
+    recommendations,
+    reconciler,
+    threads_gov,
+)
 
 SCRIPTS_DIR = collector.ROOT / "engine" / "scripts"
 if str(SCRIPTS_DIR) not in sys.path:
@@ -261,6 +270,7 @@ class RuntimePoller(threading.Thread):
         self.app = app
         self.interval = interval
         self._halt = threading.Event()
+        self._next_review = 0.0
         self.rounds = 0
         self.errors = 0
         self.last_error: str | None = None
@@ -283,6 +293,13 @@ class RuntimePoller(threading.Thread):
                 self.errors += 1
                 self.last_error = collector.sanitize(f"{type(exc).__name__}: {exc}", 200)
                 sys.stderr.write(f"[cockpit-poller] 這一輪巡檢失敗：{traceback.format_exc()}\n")
+            # 與運行態心跳分開，名冊失敗不可拖垮既有巡檢。
+            if time.monotonic() >= self._next_review:
+                self._next_review = time.monotonic() + 3600
+                try:
+                    self.app.review_tools(background=True)
+                except Exception as exc:  # noqa: BLE001
+                    sys.stderr.write(f"[cockpit] 工具週檢未完成，下輪重試（{type(exc).__name__}）\n")
             # 專案多或離線時，慢輪次也留出休息時間，避免連續重掃。
             self._halt.wait(max(0.2, wait_s / 4, wait_s - (time.monotonic() - started)))
 
@@ -341,6 +358,8 @@ class CockpitApp:
         self._lock = threading.Lock()
         self._mutate_lock = threading.Lock()
         self._cache: dict[str, tuple[float, Any]] = {}
+        # 只在這個面板程序保留上次完整結果，避免把本機工具名稱寫到週檢檔。
+        self._last_advice: dict[str, dict[str, Any]] = {}
         self._preview_pack_cache: dict[tuple[str, str], tuple[float, Path, str, dict[str, Any]]] = {}
         # 運行態三軸：背景巡檢（start_runtime_poller，只有 serve 會開）或第一次有人來問時掃
         self.probe_system = probe_system or probes.System()
@@ -390,19 +409,11 @@ class CockpitApp:
 
     def _scoped_which(self, name: str) -> str | None:
         iso = self._is_isolated_home()
-        stem = Path(name).stem.lower()
-        if iso:
-            if stem == "claude" and not (self.home_dir / ".claude").is_dir():
-                return None
-            if stem == "codex" and not (self.home_dir / ".codex").is_dir():
-                return None
-            if stem in ("agy", "antigravity") and not (
-                (self.home_dir / ".gemini" / "config").is_dir() or (self.home_dir / ".gemini" / "antigravity").is_dir()
-            ):
-                return None
         import scan as scan_mod  # type: ignore
 
-        return scan_mod.resolve_tool_path(name, shutil.which, self.home_dir, allow_host_localappdata=not iso)
+        # 顯式隔離家目錄只能查自己的 Programs 退路，不可借用宿主 PATH。
+        which = (lambda _: None) if iso else shutil.which
+        return scan_mod.resolve_tool_path(name, which, self.home_dir, allow_host_localappdata=not iso)
 
     def _make_sync_env(self):
         import sync as sync_mod  # type: ignore
@@ -984,6 +995,19 @@ class CockpitApp:
             self._cache["accounts"] = (time.monotonic(), data)
         return data
 
+    def review_tools(self, *, project=None, background=False):
+        import mem_notes
+
+        if mem_notes.isolated(self.mem_env()):
+            if background:
+                return None
+            raise memory_view.MemoryDenied("隔離模式暫停個人化推薦")
+        if project is not None and not isinstance(project, str):
+            raise ValueError("專案代號必須是字串")
+        return recommendations.review(self.home_dir, self.state_dir, self.data_dir, self._scoped_which,
+                                      project=project, background=background, include_gui=True,
+                                      last_good=self._last_advice)
+
     def get_bootstrap(self, *, force: bool = False) -> dict[str, Any]:
         now_m = time.monotonic()
         if not force:
@@ -1024,7 +1048,10 @@ class CockpitApp:
             git_name=self._git_user_cache,
             project=sample_project_dir,
         )
-        catalog = kit_mod.build_workbench_catalog(self.state_dir, self.data_dir, project_files=sample_files)
+        supported_agents = [a for a in (scan_res.get("agents") or []) if a.get("omnikit_supported")]
+        installed_agent_ids = [str(a["id"]) for a in supported_agents if a.get("found")]
+        catalog = kit_mod.build_workbench_catalog(self.state_dir, self.data_dir, project_files=sample_files,
+                                                  available_agents=set(installed_agent_ids))
         drifts = kit_mod.detect_drift(self.state_dir, self.home_dir)
         active_prof = catalog["active_profile"]
         prof_dir = profiles_mod.folder(self.data_dir, self.state_dir, active_prof)
@@ -1037,8 +1064,6 @@ class CockpitApp:
         status_mode = status_mod.detect_mode(status_mod.status_dir(self.state_dir))
         tripwire = _collect_tripwire_summary(self.state_dir)
 
-        supported_agents = [a for a in (scan_res.get("agents") or []) if a.get("omnikit_supported")]
-        installed_agent_ids = [str(a["id"]) for a in supported_agents if a.get("found")]
         codex_only = installed_agent_ids == ["codex"]
         ok_prefix = "$ok" if codex_only else "/ok"
         ok_agent_label = "Codex" if codex_only else "三端通用（Codex 輸入 $ok）"
@@ -1064,7 +1089,7 @@ class CockpitApp:
                 "desc": "動手寫程式前先互動釐清需求邊界與實作計畫，避免做白工",
             },
         ]
-        if not codex_only:
+        if "claude-code" in installed_agent_ids:
             shortcuts.insert(
                 3,
                 {
@@ -1962,6 +1987,10 @@ def _make_handler(app: CockpitApp):
                 import kit as kit_mod  # type: ignore
 
                 body = self._read_json_body()
+
+                if path == "/api/recommendations":
+                    self._send_json(HTTPStatus.OK, app.review_tools(project=body.get("project")))
+                    return
 
                 if path == "/api/kit/preview":
                     self._send_json(HTTPStatus.OK, app.preview_kit(body))

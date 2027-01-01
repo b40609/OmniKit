@@ -2536,13 +2536,15 @@ def _resolve_judged_pair(row, pol=None, infra_issue=None):
     raw_model = row.get("model")
     raw_th = row.get("thinking")
     classes = (pol or {}).get("model_classes") or {}
+    # v1 舊紀錄未填接手模型時，依當時的類別回推，避免將舊評測歸給現役版本。
+    legacy = LEGACY_CLASS_MODELS if _safe_int(row.get("schema_version"), 0) < 2 else {}
     # 僅在基礎設施觸發換手（infra_issue 非空）時才指向接手的 final_class；
     # 品質升級（infra_issue 為空）代表初始模型未過關，judged_* 應留在初始模型免得誤扣接手模型。
     if not final_cls or final_cls == cls or infra_issue is None:
-        jm = raw_model or (classes.get(cls) or {}).get("model") or LEGACY_CLASS_MODELS.get(cls) or cls
+        jm = raw_model or legacy.get(cls) or (classes.get(cls) or {}).get("model") or LEGACY_CLASS_MODELS.get(cls) or cls
         return jm, raw_th, False
     t_spec = classes.get(final_cls) or {}
-    jm = t_spec.get("model") or LEGACY_CLASS_MODELS.get(final_cls) or raw_model or final_cls
+    jm = legacy.get(final_cls) or t_spec.get("model") or LEGACY_CLASS_MODELS.get(final_cls) or raw_model or final_cls
     note = str(row.get("note") or "")
     matches = _NOTE_THINKING_RE.findall(note)
     if matches:
@@ -6073,7 +6075,11 @@ def selftest():
        agy_model(pol, "gemini-pro", "xhigh") == "gemini-4-neon-xhigh"
        and agy_model(pol, "gemini-fast", "xhigh") == "gemini-4-hydrogen-xhigh"
        and agy_model(pol, "gemini-carbon", "high") == "gemini-4-carbon-high"
-       and agy_model(pol, "antigravity-opus", "high") == "claude-opus-5-5-high")
+       and agy_model(pol, "antigravity-opus", "high") == "claude-opus-5-6-high"
+       and pol["model_classes"]["claude-opus"]["model"] == "claude-opus-5-6")
+    legacy_ag = {"model_classes": {"antigravity-opus": {"driver": "antigravity", "model": "claude-opus-5-5"}}}
+    ok("agy：舊政策仍可解析原本的 Opus 代號",
+       agy_model(legacy_ag, "antigravity-opus", "high") == "claude-opus-5-5-high")
     ok("agy：不合政策的不派（Claude Code 的類別、禁用的 low、超過 Carbon 上限 xhigh、沒寫思考程度）",
        fails(lambda: agy_model(pol, "claude-opus", "high")) and fails(lambda: agy_model(pol, "gemini-pro", "low", sample))
        and fails(lambda: agy_model(pol, "gemini-carbon", "xhigh")) and fails(lambda: agy_model(pol, "gemini-pro", None)))

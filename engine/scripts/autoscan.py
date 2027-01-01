@@ -779,7 +779,7 @@ KEEP_VALUES = {
     ("agents", "codex", "config_dirs", "sandbox_mode"): _in(CODEX_SANDBOX_NAMES),
     ("agents", "antigravity", "permission_preset"): _in(AGY_PERMISSION_PRESETS),
     **{p: _is_public_model for p in (("models", "available"), ("models", "routing_known"), ("models", "unknown_to_routing"),
-                                     ("t3", "selections", "model"), ("issues", "model"),
+                                     ("t3", "selections", "model"), ("issues", "model"), ("fingerprint", "unknown_models"),
                                      ("agents", "*", "config_dirs", "default_model"))},
 }
 
@@ -930,7 +930,8 @@ def scan(home: Path, environ: dict, *, history=True, days=60, recent=30, t3_task
     out["unverified"] = UNVERIFIED
     out["elapsed_seconds"] = round(time.perf_counter() - t0, 2)
     red, info = make_redactor(home, environ)
-    out = sanitize(out, red, public_models=acct["models"]["routing_known"])
+    # 舊版公開代號仍會出現在歷史統計。保留完整名稱，但不當成現役路由。
+    out = sanitize(out, red, public_models=[*acct["models"]["routing_known"], "claude-opus-5-5"])
     out["redaction"] = info
     return out
 

@@ -902,12 +902,12 @@ function Show-NextSteps($mode, $panelUrl = $null) {
   Write-Host ''
   if ($panelUrl) {
     Write-Host "本機控制面板已啟動：$panelUrl" -ForegroundColor Cyan
-    Write-Host '  - 直接在瀏覽器勾選偏好與精選套件，一鍵套用即可（免建 GitHub 私人 repo 即可使用本機 NOW.md 狀態板）' -ForegroundColor Cyan
   } else {
     Write-Host '開啟本機控制面板（PowerShell）：' -ForegroundColor Cyan
     Write-Host (Get-PanelCommand (Get-Uv) $CockpitPy) -ForegroundColor Cyan
   }
   Write-Host ''
+  Write-Host '首頁會依專案和已有工具列出保留、試用與先不裝的理由。每七天在面板重查，不會自動安裝或移除。' -ForegroundColor Cyan
   Write-Host '日常只要記 4 個（Codex 把 / 換成 $）：'
   Write-Host '  - 看全部功能：在對話輸入 /omnikit（簡寫 /ok；/ok 面板 開控制面板）'
   Write-Host '  - 卡關或大題目：/ambitious <題目>（/ambitious audit 替專案做四維度體檢）'

@@ -158,6 +158,11 @@ def test_gpt_author_with_fable_and_no_carbon_gets_opus_xhigh(task):
     r = b["review"]
     assert (r["source"], r["class"], r["thinking"]) == ("cross_vendor", "claude-opus", "xhigh"), (task, r)
     assert r["instance"] == "native" and "c_f" in r["instances"]
+    assert "審查（作者 codex-sol）：claude-opus（claude-opus-5-6）effort xhigh" in dispatch.brief_text({**b, "profile": "t"})
+    # 已簽核的舊政策仍按原代號顯示，不能把舊路由改標為 5.6。
+    legacy = {**POL, "model_classes": {**POL["model_classes"],
+              "claude-opus": {**POL["model_classes"]["claude-opus"], "model": "claude-opus-5-5"}}}
+    b = dispatch.brief_pick(legacy, FABLE_GPT, dispatch.resolved(legacy, FABLE_GPT, "claude"), None, task, "gpt")
     assert "審查（作者 codex-sol）：claude-opus（claude-opus-5-5）effort xhigh" in dispatch.brief_text({**b, "profile": "t"})
     # Gemini 作者照舊由 Fable 審（有 Fable 時不退回 Opus）
     g = dispatch.brief_pick(POL, FABLE_GPT, t, None, task, "gemini")["review"]

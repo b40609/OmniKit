@@ -62,6 +62,19 @@
 
       <!-- 預設首頁：CatOS v2 煙燻玻璃開發地圖 -->
       <section id="view-devmap" class="devmap-view" aria-label="開發地圖工作台">
+        <details class="v2-leaf tool-advice" id="tool-advice" hidden>
+          <summary>給你的工具建議 <span id="advice-summary"></span><span id="advice-warning" role="alert"></span></summary>
+          <div class="advice-controls">
+            <label id="advice-picker" hidden>參考專案
+              <select class="v2-proj-select" id="advice-project"></select>
+            </label>
+            <span id="advice-agents"></span>
+            <button type="button" class="v2-tool-btn" id="advice-refresh">重新檢查</button>
+          </div>
+          <div id="advice-body" role="status" aria-live="polite"></div>
+          <div id="advice-week"></div>
+        </details>
+
         <!-- Zoom 0 跨專案今日焦點條 -->
         <div class="v2-focus-bar" id="focus-bar" aria-label="跨專案今日焦點">
           <div class="v2-focus-summary" id="focus-summary">正在讀取本機唯讀開發地圖投影…</div>
@@ -69,7 +82,7 @@
         </div>
 
         <!-- 主透感煙燻玻璃葉卡：2C 固定能力版圖 × 多視角旅程 -->
-        <section class="v2-leaf" aria-label="能力版圖與多視角旅程">
+        <section id="map-board" class="v2-leaf" aria-label="能力版圖與多視角旅程">
           <div class="v2-card-head">
             <div class="v2-head-left">
               <h1 class="v2-head-title" id="board-title">能力版圖</h1>

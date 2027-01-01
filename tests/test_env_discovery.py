@@ -234,6 +234,13 @@ def test_no_t3_codex_local_and_claude_local(tmp_path: Path, monkeypatch: pytest.
     cx_m = inv["instances"]["codex"]["models"][0]
     assert cx_m["id"] == "gpt-6.2-astra" and cx_m["max_thinking"] == "xhigh" and cx_m["default_thinking"] == "low"
     cl_ids = {m["id"] for m in inv["instances"]["claudeAgent"]["models"]}
+    assert "claude-opus-5-6" in cl_ids and "claude-fable-5-2" not in cl_ids
+    assert "claude-opus-5-5" not in cl_ids
+    # 另驗使用者仍採用舊版政策時的離線發現。
+    legacy = dispatch.policy(ROOT / "data")
+    legacy["model_classes"]["claude-opus"]["model"] = "claude-opus-5-5"
+    old = accounts.discover_env_models(home=home, state=state, data=ROOT / "data", environ={}, pol=legacy)
+    cl_ids = {m["id"] for m in old["instances"]["claudeAgent"]["models"]}
     assert "claude-opus-5-5" in cl_ids and "claude-fable-5-2" not in cl_ids
 
 

@@ -1204,3 +1204,65 @@ body.is-readonly p.readonly-only { display: block; }
   .field { flex: 1 1 100%; }
   input, select, textarea { font-size: 16px; }
 }
+
+/* 首頁工具建議沿用工作台色票。空地圖保留重整與更多選單。 */
+.empty-map :is(#devmap-proj-wrap, #surface-seg, #density-btn) { display: none; }
+.tool-advice { color: var(--v2-fg); font-size: 14px; line-height: 1.6; }
+.tool-advice summary {
+  cursor: pointer;
+  padding: 13px 20px;
+  font-size: 17px;
+  font-weight: 650;
+}
+.tool-advice summary::marker { color: var(--v2-accent); }
+.tool-advice summary:hover { background: var(--hover); }
+#advice-summary {
+  margin-inline-start: 12px;
+  color: var(--v2-muted);
+  font-weight: 500;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+.advice-controls, #advice-picker { display: flex; align-items: center; gap: 10px; }
+.advice-controls { flex-wrap: wrap; padding: 0 20px 14px; color: var(--text-2); }
+#advice-picker { min-width: 0; }
+#advice-project { max-width: min(300px, 60vw); text-overflow: ellipsis; }
+#advice-refresh { margin-inline-start: auto; }
+#advice-body { margin: 0 20px; overflow-wrap: anywhere; }
+.advice-row {
+  display: grid;
+  grid-template-columns: 64px minmax(150px, 22%) 1fr;
+  align-items: baseline;
+  gap: 12px;
+  padding: 13px 0;
+  border-top: 1px solid var(--line);
+}
+.advice-row > :first-child { font-weight: 600; color: var(--v2-accent-bright); }
+.advice-row[data-action="keep"] > :first-child { color: var(--v2-up-bright); }
+.advice-row[data-action="skip"] > :first-child { color: var(--v2-amber-bright); }
+.advice-row > :last-child { color: #c0c7d2; }
+#advice-week {
+  background: var(--surface-2);
+  padding: 13px 20px;
+  color: var(--text-2);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#advice-warning:not(:empty) {
+  display: block;
+  color: var(--v2-amber-bright);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+#advice-week:empty { display: none; }
+#advice-week strong { margin-inline-end: 8px; color: var(--v2-fg); }
+#advice-week div { margin-top: 3px; font-variant-numeric: tabular-nums; }
+@media (max-width: 720px) {
+  .tool-advice summary, .advice-controls, #advice-week { padding-inline: 14px; }
+  #advice-summary { margin-inline-start: 4px; }
+  #advice-picker { flex: 1 1 100%; }
+  #advice-project { flex: 1; min-width: 0; max-width: none; }
+  #advice-body { margin: 0 14px; }
+  .advice-row { grid-template-columns: 54px 1fr; gap: 4px 8px; }
+  .advice-row > :last-child { grid-column: 1 / -1; }
+}

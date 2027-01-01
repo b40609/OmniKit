@@ -118,20 +118,26 @@ def _win_json_path(raw):
     return Path(s)
 
 
-def antigravity_skills_from_manifest(home):
+def antigravity_skills_from_manifest(home, *, strict=False):
     """讀取 ~/.gemini/config/skills.json 原生參照的 skill 目錄（扣除 exclude）。"""
     manifest = home / ".gemini" / "config" / "skills.json"
     if not manifest.is_file():
         return []
     try:
         doc = json.loads(manifest.read_bytes().decode("utf-8-sig"))
-    except (OSError, ValueError):
+        if not isinstance(doc, dict) or not isinstance(doc.get("entries", []), list):
+            raise TypeError("skills.json 格式不符")
+    except (OSError, ValueError, TypeError):
+        if strict:
+            raise
         return []
     found = set()
     entries_raw = doc.get("entries") if isinstance(doc, dict) else None
     for entry in entries_raw if isinstance(entries_raw, list) else []:
         raw_p = entry.get("path") if isinstance(entry, dict) else None
         if not isinstance(raw_p, str) or not raw_p.strip():
+            if strict:
+                raise ValueError("skills.json 缺少目錄")
             continue
         raw_excl = entry.get("exclude")
         excluded = {x for x in raw_excl if isinstance(x, str)} if isinstance(raw_excl, list) else set()
@@ -182,6 +188,16 @@ def _claude_plugin_mcp_names(home, state=None):
     return sorted(servers)
 
 
+def json_mcp_names(path):
+    """缺檔代表未登記。格式不符（含 null）須保留週檢基準。"""
+    if not path.exists():
+        return set()
+    doc = json.loads(path.read_text(encoding="utf-8-sig"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("mcpServers", {}), dict):
+        raise TypeError("MCP 設定格式不符")
+    return set(doc.get("mcpServers", {}))
+
+
 def _antigravity_plugin_mcp_names(home):
     """讀取 ~/.gemini/config/plugins/*/mcp_config.json 薄 plugin 的 MCP server 名稱。"""
     plugins_dir = home / ".gemini" / "config" / "plugins"
@@ -191,12 +207,7 @@ def _antigravity_plugin_mcp_names(home):
     for child in plugins_dir.iterdir():
         mcp_file = child / "mcp_config.json"
         if child.is_dir() and mcp_file.is_file():
-            try:
-                doc = json.loads(mcp_file.read_bytes().decode("utf-8-sig"))
-                if isinstance(doc, dict) and isinstance(doc.get("mcpServers"), dict):
-                    servers.update(doc["mcpServers"].keys())
-            except (OSError, ValueError):
-                pass
+            servers.update(json_mcp_names(mcp_file))
     return sorted(servers)
 
 
@@ -205,19 +216,19 @@ def mcp_names(agent, home, state=None):
     try:
         if agent == "claude-code":
             path = home / ".claude.json"
-            top = set(json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {})) if path.exists() else set()
+            top = json_mcp_names(path)
             return sorted(top | set(_claude_plugin_mcp_names(home, state)))
         if agent == "codex":
             path = home / ".codex" / "config.toml"
             return sorted(tomllib.loads(path.read_text(encoding="utf-8")).get("mcp_servers", {})) if path.exists() else []
         if agent == "antigravity":
             path = home / ".gemini" / "config" / "mcp_config.json"
-            top = set(json.loads(path.read_bytes().decode("utf-8-sig")).get("mcpServers", {})) if path.exists() else set()
+            top = json_mcp_names(path)
             return sorted(top | set(_antigravity_plugin_mcp_names(home)))
         if agent == "gemini-cli":
             path = home / ".gemini" / "settings.json"
-            return sorted(json.loads(path.read_bytes().decode("utf-8-sig")).get("mcpServers", {})) if path.exists() else []
-    except (OSError, ValueError, tomllib.TOMLDecodeError, AttributeError):
+            return sorted(json_mcp_names(path))
+    except (OSError, ValueError, TypeError, AttributeError):
         return {"error": "讀不到或格式不對"}
     return None
 
@@ -333,11 +344,16 @@ def omnikit_state(data, state, tracked=None):
     }
 
 
+def agent_evidence(home, folders, commands, which):
+    evidence = [f"~/{f}" for f in folders if (home / f).is_dir()]
+    evidence += [f"{c} 在 PATH 上" for c in commands if which(c)]
+    return evidence
+
+
 def scan(home, data, state, which=shutil.which, run=run_version, login=None, git_name=None, tracked=None, project=None):
     agents = []
     for agent_id, name, folders, commands in AGENTS:
-        evidence = [f"~/{f}" for f in folders if (home / f).is_dir()]
-        evidence += [f"{c} 在 PATH 上" for c in commands if which(c)]
+        evidence = agent_evidence(home, folders, commands, which)
         entry = {"id": agent_id, "name": name, "found": bool(evidence), "evidence": evidence,
                  "omnikit_supported": agent_id in SUPPORTED}
         if evidence:

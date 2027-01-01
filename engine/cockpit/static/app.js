@@ -166,6 +166,7 @@ function setView(view) {
     if (!state.loaded.devmap) {
       state.loaded.devmap = true;
       loadDevmap();
+      if (state.writable) loadAdvice();
     } else {
       requestAnimationFrame(renderWires);
     }
@@ -174,6 +175,99 @@ function setView(view) {
     ({ settings: loadSettings, health: loadHealth, memory: loadMemoryProjects })[view]();
   }
 }
+
+// 本機工具建議與開發地圖分開載入。只有本機面板能建立週檢紀錄。
+let adviceTimer;
+let adviceDue = Infinity;
+let adviceLoading = false;
+let adviceProject;
+const adviceLabels = { keep: "保留", try: "試用", skip: "先不裝" };
+// 只在完整建議實際可見後記住摘要，避免保存本機工具名稱。
+let adviceObserver;
+const adviceBody = $("#advice-body");
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) adviceObserver?.disconnect();
+  else adviceObserver?.observe(adviceBody);
+});
+async function showAdvice(panel, rows) {
+  try {
+    const key = "omnikit.advice.seen";
+    const items = rows.map(({ id, name, action, reason, evidence }) =>
+      JSON.stringify([id, name, action, reason, evidence])).sort();
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(items)));
+    const signature = Array.from(new Uint8Array(digest)).join(".");
+    panel.open = localStorage.getItem(key) !== signature;
+    if (!panel.open) return;
+    adviceObserver = new IntersectionObserver(([entry], observer) => {
+      if (observer !== adviceObserver || !entry.isIntersecting) return;
+      if (document.hidden || !panel.open || !adviceBody.getClientRects().length) return;
+      observer.disconnect();
+      adviceObserver = null;
+      try { localStorage.setItem(key, signature); } catch { /* 保持展開 */ }
+    });
+    if (!document.hidden) adviceObserver.observe(adviceBody);
+  } catch {
+    panel.open = true;
+  }
+}
+async function loadAdvice(project = adviceProject) {
+  if (!state.writable || adviceLoading) return;
+  adviceLoading = true;
+  adviceObserver?.disconnect();
+  adviceObserver = null;
+  clearTimeout(adviceTimer);
+  const panel = $("#tool-advice");
+  const picker = $("#advice-project");
+  const button = $("#advice-refresh");
+  const body = adviceBody;
+  const warning = $("#advice-warning");
+  panel.hidden = false;
+  button.disabled = picker.disabled = true;
+  button.textContent = "檢查中…";
+  body.setAttribute("aria-busy", "true");
+  try {
+    const result = await api("/api/recommendations", { method: "POST", body: { project } });
+    const { rows, agents, projects, changes, compared, partial } = result;
+    adviceProject = result.project || undefined;
+    picker.replaceChildren(...projects.map(p => new Option(p.name, p.id, false, p.id === result.project)));
+    $("#advice-picker").hidden = !projects.length;
+    $("#advice-agents").textContent = (projects.length ? "" : "尚未找到專案 · ") +
+      (agents.join("、") || "尚未找到助手");
+    $("#advice-summary").textContent = Object.entries(adviceLabels)
+      .map(([key, label]) => label + " " + rows.filter(r => r.action === key).length).join("　");
+    const empty = agents.length ? "沒有適合加裝的工具，可切換參考專案再看。"
+      : "請確認 Codex、Claude Code 或 Antigravity 已完成設定，再按「重新檢查」。";
+    body.innerHTML = rows.length ? rows.map(r =>
+      `<div class="advice-row" data-action="${esc(r.action)}">
+        <span>${adviceLabels[r.action]}</span><strong>${esc(r.name)}</strong>
+        <span>${esc(r.reason)}</span></div>`).join("") : `<p>${empty}</p>`;
+    const day = value => new Date(value).toLocaleDateString("zh-TW");
+    const summary = changes.length ? changes.map(c => esc(c)).join("<br>")
+      : (compared ? "這週沒有需要調整的建議。" : "已記下本週結果，供下次比較。");
+    warning.textContent = partial
+      ? result.warning || "部分工具設定讀取失敗，這次不更新週檢紀錄。請檢查設定後重試。"
+      : "";
+    $("#advice-week").innerHTML = partial ? "" : `<strong>${compared ? "本週變化" : "每週重查"}</strong> ${summary}
+         <div>上次 ${day(result.checked)}　下次 ${day(result.next)} · 面板未開時，下次開啟補查。只提供建議，不會安裝或移除工具。</div>`;
+    if (!partial) await showAdvice(panel, rows);
+    adviceDue = partial ? Date.now() + 3600000 : Date.parse(result.next);
+  } catch (error) {
+    if (adviceProject) picker.value = adviceProject;
+    $("#advice-week").textContent = "";
+    warning.textContent = "無法更新建議。" + error.message;
+    adviceDue = Date.now() + 3600000;
+  } finally {
+    body.removeAttribute("aria-busy");
+    button.disabled = picker.disabled = adviceLoading = false;
+    button.textContent = "重新檢查";
+    adviceTimer = setTimeout(() => loadAdvice(), Math.max(60000, adviceDue - Date.now()));
+  }
+}
+$("#advice-project").addEventListener("change", e => loadAdvice(e.target.value));
+$("#advice-refresh").addEventListener("click", () => loadAdvice($("#advice-project").value || undefined));
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && Date.now() >= adviceDue) loadAdvice();
+});
 
 // ---------- 開發地圖：資料載入與純唯讀預演試算 ----------
 function currentProjectMap() {
@@ -1134,10 +1228,14 @@ function syncDevmapUI() {
 
   const pmap = currentProjectMap();
   $("#stage").hidden = !pmap;
+  $("#map-board").hidden = !pmap;
+  $("#focus-bar").hidden = !pmap;
+  $("#view-devmap").classList.toggle("no-project", !pmap);
+  document.body.classList.toggle("empty-map", !pmap);
   if (!pmap) {
     $("#head-meta").textContent = "尚無登記專案";
     $("#board-title").textContent = "能力版圖";
-    $("#inspector").innerHTML = '<div class="v2-ins-desc">尚無已登記專案。在 OmniKit 資料夾執行 <code>uv run scripts/cockpit.py register --name 專案名稱 --path 專案資料夾</code>，再按「重整」。</div>';
+    $("#inspector").innerHTML = '<div class="v2-ins-desc">工具建議不需登記。若要使用開發地圖，請在 OmniKit 資料夾執行 <code>uv run scripts/cockpit.py register --name 專案名稱 --path 專案資料夾</code>，再按「重整」。</div>';
     return;
   }
 

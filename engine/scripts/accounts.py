@@ -1057,12 +1057,12 @@ def superseded_by_newer_version(model_id: str, reference_models) -> list[str]:
 
 FIRST_PARTY = ("", "gemini", "vertex_ai", "anthropic", "openai")  # 原廠自己的條目；其他是轉售平台（Azure、Copilot 等）
 # 同帳號、同額度桶內明確的「同家族上下位」能力關係（規則 2）：
-# 2026-11-23 agy -p /usage 一手證實：Antigravity 帳號的「Claude and GPT models」桶共用 Opus 5.5 與 Sonnet 5.5，
+# 2026-11-23 的同桶實測為 Opus 5.5 與 Sonnet 5.5。現役政策優先 5.6，舊帳號按可用型號比對。
 # 且共用政策裡 antigravity 沒有任何角色使用 Sonnet；同帳號同桶已有 Opus 時，Sonnet 被壓過而過濾。
 # Claude Code 原生實例（claudeAgent）有 claude-sonnet 角色（中級／Sonnet 試行），不受此條過濾。
 SAME_BUCKET_SUPERIOR = {
     "antigravity": {
-        "claude-sonnet-5-5": ("claude-opus-5-5", "Claude and GPT models"),
+        "claude-sonnet-5-5": (("claude-opus-5-6", "claude-opus-5-5"), "Claude and GPT models"),
     },
 }
 
@@ -1131,8 +1131,9 @@ def model_status(model, available, mine, rates, role_models=None, driver=None):
     # 規則 2：同帳號同額度桶內被更強模型完全壓過，而且這個供應商沒有角色使用它
     sup = (SAME_BUCKET_SUPERIOR.get(driver) or {}).get(m)
     if sup and (roles is None or m not in roles):
-        better, bucket_name = sup
-        if have is None or better in have:
+        candidates, bucket_name = sup
+        better = next((c for c in candidates if c not in (exc - inc) and (have is None or c in have)), None)
+        if better:
             return "filtered", f"同帳號同額度桶（{bucket_name}）已有更強的 {better}，且這個供應商沒有角色使用"
     if not all_succ:
         if roles is not None and m not in roles:
@@ -1616,7 +1617,7 @@ def filtered_summary(pol, mine, state, rates):
             out.append(f"{m}（{why}）")
         elif why.startswith("提醒"):
             hints.append(f"{m}：{why[3:]}")
-    # 補上供應商限定的同桶壓過（例如 Antigravity 裡的 Sonnet 5.5 被同桶 Opus 5.5 壓過）
+    # 補上供應商限定的同桶壓過（例如 Antigravity 裡的 Sonnet 5.5 被同桶 Opus 壓過）
     for drv, rules in SAME_BUCKET_SUPERIOR.items():
         drv_roles = role_models(pol, drv)
         for m in sorted(rules):

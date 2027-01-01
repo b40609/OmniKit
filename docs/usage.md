@@ -22,7 +22,7 @@
 
 **背景自動、不用打指令**：安全底線、護欄 hook（擋讀 `.env`、`--no-verify` 等繞過捷徑）、完工宣稱檢查、開新對話提醒、跨對話記憶熱頭，以及你說「驗收」「調研」「派子任務」「做不到」「評估這個工具」「改手機版」時自動觸發的 6 個 skill。手動入口只在你打指令時才動，平常不佔開場 Context。
 
-安裝完成後可按需開啟**本機網頁控制台**（獨立控制台預設在 `http://127.0.0.1:3780/`，收斂為環境設定、健康診斷、記憶瀏覽三個分頁，預設不常駐、不開機自啟；若搭配 DeskCat，整合指揮台入口在 `http://127.0.0.1:8765/cockpit.html`），同時為你電腦上的 Agent 接上 ~5 KB 精實安全底線與跨三家兩級確定性護欄、13 個內建 skill（6 個高頻／護欄自動觸發 skill：`omnikit-verify`、`omnikit-dispatch`、`omnikit-research`、`omnikit-capabilities`、`omnikit-eval`、`omnikit-mobile-web`，加上 7 個零常駐描述的純手動斜線入口：`/omnikit` 與 `/ok`（同一個總選單）、`/ambitious`、`/omnikit-handoff`、`/omnikit-setup`、`/omnikit-mem`、`/omnikit-watch`），以及免金鑰精選工作台套件。**已經開著的對話不會重讀規則，新開的對話立即生效。**
+安裝完成後可按需開啟**本機網頁控制台**（獨立控制台預設在 `http://127.0.0.1:3780/`，首頁可直接看[個人化工具建議與每週變化](install.md#首頁工具建議與每週重查)，「更多」可進入環境設定、健康診斷與記憶瀏覽，預設不常駐、不開機自啟；若搭配 DeskCat，整合指揮台入口在 `http://127.0.0.1:8765/cockpit.html`），同時為你電腦上的 Agent 接上 ~5 KB 精實安全底線與跨三家兩級確定性護欄、13 個內建 skill（6 個高頻／護欄自動觸發 skill：`omnikit-verify`、`omnikit-dispatch`、`omnikit-research`、`omnikit-capabilities`、`omnikit-eval`、`omnikit-mobile-web`，加上 7 個零常駐描述的純手動斜線入口：`/omnikit` 與 `/ok`（同一個總選單）、`/ambitious`、`/omnikit-handoff`、`/omnikit-setup`、`/omnikit-mem`、`/omnikit-watch`），以及免金鑰精選工作台套件。**已經開著的對話不會重讀規則，新開的對話立即生效。**
 
 - **個人化與工作台管理**：在對話輸入 `/ok 設定` 建立個人 profile，或用 `uv run engine/scripts/kit.py` 調整精選工具開關（設定寫入單一事實來源 `~/.omnikit/kit.yaml` 並同步到已安裝的 Agent）；安裝即自動初始化免建 GitHub 帳號的本機 `NOW.md` 狀態板。
 - **對話內指令**：隨時可在對話輸入 `/ok 面板`（或在任意目錄執行 [快速開始的 PowerShell 指令](../README.zh-TW.md#裝好之後)）按需打開本機控制台；功能做完準備收尾前，輸入 `/ok 驗收` 執行防假完工真機與真瀏覽器檢查。
