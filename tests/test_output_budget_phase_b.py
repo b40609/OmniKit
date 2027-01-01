@@ -83,7 +83,7 @@ def test_strip_fenced_code_blocks_and_prose_metrics() -> None:
     assert "prose-chars" in m_dense["violations"]
 
 
-def test_wide_table_and_backticked_links_and_done_check_compat() -> None:
+def test_wide_table_and_backticked_links_and_done_check_compat(tmp_path: Path) -> None:
     ok_tbl = "| a | b | c | d |\n| --- | :---: | ---: | --- |\n| 1 | 2 | 3 | 4 |\n"
     assert output_budget.analyze_reply(ok_tbl)["violations"] == []
 
@@ -92,7 +92,7 @@ def test_wide_table_and_backticked_links_and_done_check_compat() -> None:
     assert m_wide["max_table_cols"] == 5
     assert "wide-table" in m_wide["violations"]
 
-    # done_check=block 且無 .done 路徑時，標準 5 欄完工回執表免判 wide-table
+    # 舊版分析參數保留供回放，實際 Stop 一律遵守三行格式。
     receipt_tbl = (
         "| 驗證層級 | 範圍 | 指令 | 結果 | 證據位置 |\n"
         "| --- | --- | --- | --- | --- |\n"
@@ -101,7 +101,13 @@ def test_wide_table_and_backticked_links_and_done_check_compat() -> None:
     )
     assert "wide-table" not in output_budget.analyze_reply(receipt_tbl, done_check_block=True)["violations"]
     assert "wide-table" in output_budget.analyze_reply(receipt_tbl, done_check_block=False)["violations"]
-    # 若已有 .done 路徑，標準回執應放交付檔，對話貼 5 欄表仍應標記
+    _, _, env = _iso(tmp_path, OMNIKIT_OUTPUT_BUDGET="log")
+    for mode in ("block", "log"):
+        result = output_budget.evaluate_stop(
+            {"hook_event_name": "Stop"}, reply_text=receipt_tbl,
+            env={**env, "OMNIKIT_DONE_CHECK": mode},
+        )
+        assert "wide-table" in result["metrics"]["violations"]
     assert "wide-table" in output_budget.analyze_reply(receipt_tbl + "\n已完成 report.md.done", done_check_block=True)["violations"]
 
     # 裸 URL / Markdown 連結包反引號觸發；一般指令與識別字不誤報
