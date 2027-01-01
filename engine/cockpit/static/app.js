@@ -181,7 +181,7 @@ let adviceTimer;
 let adviceDue = Infinity;
 let adviceLoading = false;
 let adviceProject;
-const adviceLabels = { keep: "保留", try: "試用", skip: "先不裝" };
+const adviceLabels = { cached: "僅快取", disable: "建議停用", compare: "還沒比過", inactive: "已停用", keep: "保留", try: "試用", skip: "先不裝" };
 async function loadAdvice(project = adviceProject) {
   if (!state.writable || adviceLoading) return;
   adviceLoading = true;
@@ -196,20 +196,26 @@ async function loadAdvice(project = adviceProject) {
   body.setAttribute("aria-busy", "true");
   try {
     const result = await api("/api/recommendations", { method: "POST", body: { project } });
-    const { rows, agents, projects, changes, compared, partial } = result;
+    const { agents, projects, changes, compared, partial } = result;
+    const rows = [...result.rows, ...(result.registered || [])].map(r =>
+      r.unrated && r.action === "keep" ? { ...r, action: "compare" } : r);
     adviceProject = result.project || undefined;
     picker.replaceChildren(...projects.map(p => new Option(p.name, p.id, false, p.id === result.project)));
     $("#advice-picker").hidden = !projects.length;
     $("#advice-agents").textContent = (projects.length ? "" : "尚未找到專案 · ") +
       (agents.join("、") || "尚未找到助手");
     $("#advice-summary").textContent = Object.entries(adviceLabels)
+      .filter(([key]) => rows.some(r => r.action === key))
       .map(([key, label]) => label + " " + rows.filter(r => r.action === key).length).join("　");
     const empty = agents.length ? "沒有適合加裝的工具，可切換參考專案再看。"
       : "請確認 Codex、Claude Code 或 Antigravity 已完成設定，再按「重新檢查」。";
     body.innerHTML = rows.length ? rows.map(r =>
       `<div class="advice-row" data-action="${esc(r.action)}">
         <span>${adviceLabels[r.action]}</span><strong>${esc(r.name)}</strong>
-        <span>${esc(r.reason)}</span></div>`).join("") : `<p>${empty}</p>`;
+        <span>${esc([r.state, ...r.purposes, r.reason].filter(Boolean).join(" · "))}
+          ${partial ? "" : r.toggle ? `<button type="button" class="v2-mini-btn" data-advice-op="${esc(r.toggle)}" data-id="${esc(r.id)}">${r.toggle === "undo" ? "復原" : "停用"}</button>`
+            : r.action === "compare" ? `<button type="button" class="v2-mini-btn" data-advice-op="compare" data-id="${esc(r.id)}">比較（0 額度）</button>` : ""}
+        </span></div>`).join("") : `<p>${empty}</p>`;
     const day = value => new Date(value).toLocaleDateString("zh-TW");
     const summary = changes.length ? changes.map(c => esc(c)).join("<br>")
       : (compared ? "這週沒有需要調整的建議。" : "已記下本週結果，供下次比較。");
@@ -217,6 +223,12 @@ async function loadAdvice(project = adviceProject) {
       ? esc(result.warning || "部分工具設定讀取失敗，這次不更新週檢紀錄。請檢查設定後重試。")
       : `<strong>${compared ? "本週變化" : "每週重查"}</strong> ${summary}
          <div>上次 ${day(result.checked)}　下次 ${day(result.next)} · 面板未開時，下次開啟補查。只提供建議，不會安裝或移除工具。</div>`;
+    if (!partial) {
+      $("#advice-week").insertAdjacentHTML("beforeend",
+        `<div>${esc(result.source)} · 每週只讀官方公開名冊，不傳本機清單。
+          <button type="button" class="v2-mini-btn" data-advice-op="updates" data-enable="${!result.updates_enabled}">
+          ${result.updates_enabled ? "關閉名冊更新" : "開啟名冊更新"}</button></div>`);
+    }
     adviceDue = partial ? Date.now() + 3600000 : Date.parse(result.next);
   } catch (error) {
     if (adviceProject) picker.value = adviceProject;
@@ -229,6 +241,26 @@ async function loadAdvice(project = adviceProject) {
     adviceTimer = setTimeout(() => loadAdvice(), Math.max(60000, adviceDue - Date.now()));
   }
 }
+$("#tool-advice").addEventListener("click", async e => {
+  const button = e.target.closest("[data-advice-op]");
+  if (!button || adviceLoading || button.disabled) return;
+  const { adviceOp: op, id, enable } = button.dataset;
+  button.disabled = true;
+  try {
+    const reply = await api("/api/recommendations/action", {
+      method: "POST", body: { project: adviceProject, op, id, enabled: enable === "true" }
+    });
+    if (op === "compare") {
+      button.replaceWith(...reply.comparison.split("\n").flatMap(line => [document.createElement("br"), line]));
+    } else {
+      await loadAdvice();
+    }
+  } catch (error) {
+    $("#advice-week").textContent = "操作未完成。" + error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
 $("#advice-project").addEventListener("change", e => loadAdvice(e.target.value));
 $("#advice-refresh").addEventListener("click", () => loadAdvice($("#advice-project").value || undefined));
 document.addEventListener("visibilitychange", () => {
