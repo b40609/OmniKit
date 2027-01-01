@@ -188,9 +188,16 @@ def _counts(calls, verified, today):
     return sum((today - d).days < 30 for d in calls), len(calls), max(calls).isoformat() if calls else None
 
 
-def inspect_tools(home, *, consent=False, now=None):
+def inspect_tools(home, *, consent=False, now=None, policy_path=None):
     now = now or datetime.now().astimezone()
-    policy = yaml.safe_load(POLICY.read_text(encoding="utf-8-sig"))
+    policy = yaml.safe_load((policy_path or POLICY).read_text(encoding="utf-8-sig"))
+    if not isinstance(policy, dict) or not all(isinstance(policy.get(k), dict) and policy[k]
+                                               for k in ("aliases", "series", "groups")):
+        raise ValueError("用途資料不完整")
+    for rules in policy["groups"].values():
+        for field in ("ids", "text"):
+            if not isinstance(rules[field], list) or not all(isinstance(v, str) and v for v in rules[field]):
+                raise ValueError("用途資料格式有誤")
     dirs = sources(home)
     rows, aliases, residue, partial = _inventory(home, dirs, policy)
     hits, complete = tool_usage.summarize(dirs, aliases, now) if consent is True else ({}, set())
@@ -202,7 +209,7 @@ def inspect_tools(home, *, consent=False, now=None):
         n30, n90, last = _counts(hits.get(tid, []), verified, now.date())
         costs = [sum(x.values()) for x in row["cost"].values() if None not in x.values()]
         tokens = max(costs) if costs and len(costs) == len(row["cost"]) else None
-        usage = "無法判斷使用情況" if n90 is None else (
+        usage = "無法判斷使用情況（無法確認）" if n90 is None else (
             f"近 30 天 {n30} 次、90 天 {n90} 次" + (f"，最後 {last}" if last else ""))
         if n90 and not verified:
             usage += "（僅計可辨識呼叫，無法判斷自動載入）"

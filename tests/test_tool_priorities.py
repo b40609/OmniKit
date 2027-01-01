@@ -167,3 +167,86 @@ def test_mixed_installations_and_partial_config(box):
     report = inspect(box, True)
     assert set(by_id(report)["pack"]["states"]) == {"關著", "開著"}
     assert report["partial"] and by_id(report)["pack"]["action"] != "建議停用"
+
+
+def test_slash_subagents_and_unknown_coverage(box):
+    for n in ("peer", "slash", "child", "missing"):
+        skill(box / ".claude/skills", n, manual=True)
+    root = box / ".claude/projects/demo"
+    events = [event(d, "peer", str(d)) for d in range(90)]
+    for d in range(90):
+        events.append(json.dumps({"type": "user", "timestamp": (NOW - timedelta(days=d)).isoformat(),
+                                  "message": {"content": "<command-name>/slash</command-name>"}}))
+    put(root / "main.jsonl", "\n".join(events))
+    sub = put(root / "main/subagents/agent-1.jsonl", event(1, "child", "nested"))
+    r = by_id(inspect(box, True))
+    for n, count in (("slash", 90), ("child", 1)):
+        assert r[n]["calls90"] == count and r[n]["action"] == "留著"
+    assert r["slash"]["calls30"] == 30
+    put(sub, '{"type":"user","message":{"content":"<command-name>/missing</command-name>"}}')
+    assert by_id(inspect(box, True))["missing"]["calls90"] is None
+
+
+@pytest.fixture
+def panel_post(box):
+    import threading
+    from http.client import HTTPConnection
+
+    from engine.cockpit import server
+
+    put(box / ".claude/settings.json", '{"enabledPlugins":{"claude-mem@demo":true}}')
+    app = server.CockpitApp(home_dir=box, state_dir=box / ".omnikit", allowed_hosts=set(), mem_env={})
+    httpd = server.create_server("127.0.0.1", 0, app=app)
+    worker = threading.Thread(target=httpd.serve_forever, daemon=True)
+    worker.start()
+
+    def post(**body):
+        conn = HTTPConnection(*httpd.server_address, timeout=15)
+        try:
+            conn.request("POST", "/api/recommendations" + ("/action" if "op" in body else ""),
+                         json.dumps(body), {"Content-Type": "application/json", "X-OmniKit-Token": app.token})
+            res = conn.getresponse()
+            return res.status, json.loads(res.read())
+        finally:
+            conn.close()
+
+    try:
+        yield app, post
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        worker.join(timeout=5)
+
+
+@pytest.mark.parametrize("bad", [None, "", "groups: [unclosed", "{}", "groups: null"])
+def test_http_purpose_failure(box, panel_post, bad):
+    import shutil
+
+    app, post = panel_post
+    app.data_dir = box / "private-example/data"
+    shutil.copytree(ROOT / "data", app.data_dir)
+    path = app.data_dir / "tool-purposes.yaml"
+    if bad is None:
+        path.rename(path.with_suffix(".fixture"))
+    else:
+        put(path, bad)
+    status, result = post()
+    assert status == 200 and result["rows"] and "用途" in result["warning"]
+    assert "private-example" not in str(result) and not result.get("priorities")
+    assert not any(r.get("toggle") == "disable" or r["action"] == "disable" for r in result["rows"])
+    assert post(op="disable", id="claude-mem", intent="catalog")[0] == 400
+
+
+def test_http_explicit_plugin_toggle_without_history(box, panel_post, monkeypatch):
+    import tool_usage
+
+    monkeypatch.setattr(tool_usage, "summarize", lambda *_: pytest.fail("unexpected consent"))
+    _, post = panel_post
+    path = box / ".claude/settings.json"
+    before = path.read_bytes()
+    status, result = post()
+    assert status == 200 and by_id(result["priorities"])["claude-mem"]["can_disable"]
+    assert post(op="disable", id="claude-mem", intent="catalog")[0] == 200
+    assert b"false" in path.read_bytes()
+    assert post(op="undo", id="claude-mem")[0] == 200
+    assert before == path.read_bytes()

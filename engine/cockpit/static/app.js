@@ -223,7 +223,7 @@ function renderPriorities(body, report) {
       ${r.action === "留著" ? "" : "<br>" + esc(r.usage)}
       ${details ? `<details><summary>每次開場 ${cost(r.tokens)}</summary>${details}</details>` : ""}
       ${r.compare_id ? `<button type="button" class="v2-mini-btn" data-advice-op="compare" data-id="${esc(r.compare_id)}">比較（0 額度）</button>` : ""}
-      ${r.can_disable ? `<button type="button" class="v2-mini-btn" data-advice-op="disable" data-id="${esc(r.id)}">重新核對次數並停用</button>`
+      ${r.can_disable ? `<br>名冊依據 · ${esc(r.catalog_reason)} <button type="button" class="v2-mini-btn" data-advice-op="disable" data-id="${esc(r.id)}">依名冊手動停用</button>`
         : r.action === "建議停用" ? "請在助手設定手動關閉，保留檔案。" : ""}
       </span></div>`;
   };
@@ -320,7 +320,7 @@ $("#tool-advice").addEventListener("click", async e => {
   button.disabled = true;
   try {
     const reply = await api("/api/recommendations/action", {
-      method: "POST", body: { project: adviceProject, op, id, count_calls: op === "disable", enabled: enable === "true" }
+      method: "POST", body: { project: adviceProject, op, id, intent: op === "disable" ? "catalog" : undefined, enabled: enable === "true" }
     });
     if (op === "compare") {
       button.replaceWith(...reply.comparison.split("\n").flatMap(line => [document.createElement("br"), line]));

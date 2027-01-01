@@ -1,13 +1,26 @@
 """Only explicit calls with event timestamps and stable identifiers. No prompts or arguments leave the parser."""
 import json
+import os
 from collections import defaultdict
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import autoscan_history as hist
 
 
 def _events(agent, record):
-    if agent == "claude-code" and record.get("type") == "assistant":
+    if agent == "claude-code" and record.get("type") == "user":
+        content = record.get("message", {}).get("content", "")
+        if isinstance(content, list):
+            content = "\n".join(b["text"] for b in content if b.get("type") == "text")
+        if isinstance(content, str) and "<command-name>" in content:
+            match = hist.SLASH_RE.match(content.lstrip())
+            if not match:
+                raise ValueError("unknown slash command format")
+            skill = match[1]
+            uid = record.get("uuid") or record["timestamp"] + "/" + skill
+            yield "slash:" + uid, "Skill", skill
+    elif agent == "claude-code" and record.get("type") == "assistant":
         for block in record["message"]["content"]:
             if block.get("type") != "tool_use":
                 continue
@@ -47,14 +60,22 @@ def summarize(sources, aliases, now):
     for agent, roots in sources.items():
         for index, root in enumerate(roots):
             origin = (agent, index)
-            for _, path, _, _ in hist.transcript_files({agent: [root]}, 0):
+            if agent == "claude-code":
+                # Session totals intentionally ignore subagents. Skill counts must include them.
+                files = []
+                directory = Path(root) / "projects"
+                for base, _, names in os.walk(directory, onerror=lambda _, source=origin: incomplete.add(source)):
+                    for filename in names:
+                        path = Path(base) / filename
+                        if path.suffix == ".jsonl":
+                            files.append(path)
+            else:
+                files = [p for _, p, _, _ in hist.transcript_files({agent: [root]}, 0)]
+            for path in files:
                 try:
                     with hist.guarded_open(path) as stream:
                         for raw in stream:
                             if agent != "claude-code" and b"mcp__" not in raw:
-                                continue
-                            if agent == "claude-code" and b"tool_use" not in raw and b'"type":"user"' in raw:
-                                # Plain user messages provide no call evidence.
                                 continue
                             try:
                                 record = json.loads(raw)
@@ -70,6 +91,9 @@ def summarize(sources, aliases, now):
                                     if day < start:
                                         continue
                                     if name == "Skill" and not isinstance(skill, str):
+                                        incomplete.add(origin)
+                                        continue
+                                    if name == "Skill" and not skill.strip():
                                         incomplete.add(origin)
                                         continue
                                     dates[origin].add(day)
