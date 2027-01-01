@@ -1248,12 +1248,18 @@ body.is-readonly p.readonly-only { display: block; }
   font-size: 13px;
   overflow-wrap: anywhere;
 }
+#advice-warning:not(:empty) {
+  display: block;
+  color: var(--v2-amber-bright);
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
 #advice-week:empty { display: none; }
 #advice-week strong { margin-inline-end: 8px; color: var(--v2-fg); }
 #advice-week div { margin-top: 3px; font-variant-numeric: tabular-nums; }
 @media (max-width: 720px) {
   .tool-advice summary, .advice-controls, #advice-week { padding-inline: 14px; }
-  #advice-summary { display: block; margin: 4px 0 0; }
+  #advice-summary { margin-inline-start: 4px; }
   #advice-picker { flex: 1 1 100%; }
   #advice-project { flex: 1; min-width: 0; max-width: none; }
   #advice-body { margin: 0 14px; }
