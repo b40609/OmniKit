@@ -53,3 +53,8 @@ read.json 每個原件都須有摘要和所讀版本，例如
 真人證據另加在 proof.json 的 observations。human 除 kind 和 observed 外要有 firstUse 與 unassisted 皆 true、participant 代號及 notes。spec 要有 reviewer 代號、對應原件行號 source 和 notes。先封存首用紀錄再提供規格，兩者不可共用受測人。工具只核對紀錄一致性，無法證明真人身分或是否真正讀懂原件。驗收時另核原始紀錄，不用自動化代填。
 
 本人明確糾正才跑 `papercut.py log --surface script:example --summary "重複建立" --repro "同請求連送兩次" --correction-out cases`。把回傳的 PC 編號加入對應案例的 correction，審閱後固定新基準。observe 另傳 `--before <失敗版完整SHA> --commit <修補版完整SHA>`，須為同一 Git 歷史的祖先與目前 HEAD，兩版均需有列出的檔案，工作檔須逐位元組等於修補版。每次重跑同一觀察程式，舊版要失敗、新版要通過。最後用 `papercut.py resolve <PC編號> --commit <修補版完整SHA> --manifest ACCEPTANCE.json --baseline <指紋> --probe measure.py --report proof.json`，範圍含該糾正所有有效決策。手動產題只產生骨架，仍需對應可重跑的測試。
+
+## 同一驗收反覆失敗時
+
+每次修正後在本次除錯的 attempts.json 陣列追加一筆。以穩定代號表示檢查、不同修法和共同假設，例如 [{"check":"ready","fix":"wait","premise":"started","result":"fail"},{"check":"ready","fix":"retry","premise":"started","result":"fail"}]。逾時記 timeout，成功記 pass。每次執行 python engine/scripts/acceptance.py diagnose --attempts attempts.json。若提醒，先查程序有沒有真正啟動，再決定是否繼續調等待時間。只提供建議，不改驗收結果。靈感來自 cursor/plugins 6806285 的 principle-attack-the-premise，獨立實作。
+已有驗收報告時直接在 verify 命令附加 --attempts attempts.json，驗收失敗才會分析，原結束碼不變。

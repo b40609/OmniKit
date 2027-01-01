@@ -1,0 +1,18 @@
+id: ponytail
+name: Ponytail
+kind: skill
+slots: [dev-workflow]
+status: on_demand
+disposition: adopt_or_integrate
+trigger_when: 使用者明確要求 Ponytail，想在小型改碼任務一併取得測試草稿時才參照固定版 full 文字。
+url: https://github.com/DietrichGebert/ponytail/blob/c01848810e995f356b91dfcf5d1d24fa8c5dda67/skills/ponytail/SKILL.md
+works_with: [claude, codex]
+context_cost: 0
+added: '2027-01-01'
+decided_at: '2027-01-01'
+sources:
+- data/evals/2027-01-01-ponytail.md
+reason: 兩模型各 18 次都附測試，裸模型各 0 次。只列選配，不安裝、不常駐。
+notes: >-
+  MIT。六題太簡單，正確率沒有分出高下。Astra 前端三份測試無法直接執行。
+  大型多檔專案未測。若重跑後可執行測試沒有增加，或漏掉更多回歸錯誤，改判不收。
