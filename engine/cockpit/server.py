@@ -329,6 +329,7 @@ class CockpitApp:
     ):
         self.state_dir = state_dir if state_dir is not None else collector.default_state_dir()
         self.data_dir = data_dir if data_dir is not None else (collector.ROOT / "data")
+        self._roster_fetch = recommendations.public_roster.download if home_dir is None else None
         self.home_dir = home_dir if home_dir is not None else Path.home()
         self.repo_root = self.data_dir.parent if (self.data_dir.parent / "engine").is_dir() else collector.ROOT
         self.default_repo_root = default_repo_root
@@ -995,7 +996,7 @@ class CockpitApp:
             self._cache["accounts"] = (time.monotonic(), data)
         return data
 
-    def review_tools(self, *, project=None, background=False):
+    def review_tools(self, *, project=None, background=False, compare_id=None):
         import mem_notes
 
         if mem_notes.isolated(self.mem_env()):
@@ -1006,7 +1007,30 @@ class CockpitApp:
             raise ValueError("專案代號必須是字串")
         return recommendations.review(self.home_dir, self.state_dir, self.data_dir, self._scoped_which,
                                       project=project, background=background, include_gui=True,
-                                      last_good=self._last_advice)
+                                      last_good=self._last_advice, fetch=self._roster_fetch, compare_id=compare_id)
+
+    def advice_action(self, body):
+        import kit
+
+        op, tid, project = body.get("op"), body.get("id"), body.get("project")
+        if op == "updates":
+            import mem_notes
+
+            if mem_notes.isolated(self.mem_env()):
+                raise memory_view.MemoryDenied("隔離模式暫停個人化推薦")
+            recommendations.public_roster.set_enabled(self.state_dir, body.get("enabled"))
+            return {"ok": True}
+        if not isinstance(tid, str) or op not in ("compare", "disable", "undo"):
+            raise ValueError("請指定有效操作")
+        result = self.review_tools(project=project, compare_id=tid if op == "compare" else None)
+        if result["partial"]:
+            raise ValueError("盤點不完整，請先重新檢查。")
+        if op == "compare":
+            return {"comparison": result["comparison"]}
+        if not any(row["id"] == tid and row.get("toggle") == op for row in result["rows"]):
+            raise ValueError("建議已變更，請重新檢查。")
+        return kit.apply_tool_toggle(tid, "disabled" if op == "disable" else "undo",
+                                     state=self.state_dir, home=self.home_dir, advice_only=True)
 
     def get_bootstrap(self, *, force: bool = False) -> dict[str, Any]:
         now_m = time.monotonic()
@@ -1987,6 +2011,10 @@ def _make_handler(app: CockpitApp):
                 import kit as kit_mod  # type: ignore
 
                 body = self._read_json_body()
+
+                if path == "/api/recommendations/action":
+                    self._send_json(HTTPStatus.OK, app.advice_action(body))
+                    return
 
                 if path == "/api/recommendations":
                     self._send_json(HTTPStatus.OK, app.review_tools(project=body.get("project")))

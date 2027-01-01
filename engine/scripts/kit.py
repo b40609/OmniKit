@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 from datetime import datetime, timedelta
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
@@ -1021,6 +1022,7 @@ def build_workbench_catalog(
     project_files: list[str] | None = None,
     available_agents: set[str] | None = None,
     require_valid: bool = False,
+    for_advice: bool = False,
 ) -> dict[str, Any]:
     """整合名冊與 kit.yaml 狀態，產出前端工作台商店與開箱精靈需要的精選卡片清單。"""
     base = state if state is not None else statedir.state_dir()
@@ -1037,8 +1039,15 @@ def build_workbench_catalog(
 
     slots_by_id = {s["id"]: s for s in roster.get("slots") or []}
     pfiles = {f.lower() for f in (project_files or [])}
-    has_web_files = bool(pfiles & {"package.json", "vite.config.ts", "vite.config.js", "next.config.js", "index.html", "tsconfig.json"})
-    has_py_files = bool(pfiles & {"pyproject.toml", "requirements.txt", "setup.py"})
+    # 自訂 --repo-root 可能只有工具卡。舊名冊保持可用，不混入別的倉庫的推薦規則。
+    policy_file = ddir / "tool-selection.yaml"
+    policy = yaml.safe_load(policy_file.read_text(encoding="utf-8-sig")) if policy_file.exists() else {}
+    if not isinstance(policy, dict):
+        raise TypeError("工具比對規則格式不符")
+    relevant = {slot: pattern for slot, patterns in policy.get("project_files", {}).items()
+                for pattern in patterns if any(fnmatchcase(name, pattern) for name in pfiles)}
+    if available_agents is not None:
+        relevant.update(dict.fromkeys(policy.get("always", []), ""))
 
     items: list[dict[str, Any]] = []
     enabled_ids: list[str] = []
@@ -1057,13 +1066,11 @@ def build_workbench_catalog(
             enabled_ids.append(tid)
 
         rec_reason = ""
-        if tid in ("frontend-design", "impeccable", "chrome-devtools-mcp") and has_web_files:
-            rec_reason = "偵測到前端專案檔案（package.json／HTML）"
-        elif tid in ("gitleaks", "claude-code-setup") and (has_web_files or has_py_files):
-            rec_reason = "偵測到程式碼專案，建議啟用"
-
-        if tid == "gitleaks" and not rec_reason and available_agents is not None:
-            rec_reason = "提交前檢查是否誤放機密"
+        for slot in doc.get("slots") or []:
+            if slot in relevant:
+                marker = relevant[slot]
+                rec_reason = f"專案有 {marker}，適合檢查這項需求" if marker else "提交前檢查是否誤放機密"
+                break
         costs = TOOL_COSTS.get(tid) or {"claude-code": 0, "codex": 0, "antigravity": 0}
         mech = resolve_install_mechanism(tid, doc)
         raw_works = doc.get("works_with") or ["claude", "codex", "antigravity"]
@@ -1109,6 +1116,10 @@ def build_workbench_catalog(
         "presets": list(GOAL_PRESETS.values()),
         "items": items,
         "budget": compute_context_budget(enabled_ids),
+        **({"policy": policy, "cards": roster["tools"], "slots": slots_by_id,
+            "agents": available_agents, "relevant": relevant,
+            "off": {k for k, v in tool_choices.items() if isinstance(v, dict) and v.get("tier") == "disabled"}}
+           if for_advice else {}),
     }
 
 
@@ -1121,9 +1132,16 @@ def apply_tool_toggle(
     repo_root: Path = ROOT,
     runner=None,
     record_consent: bool = True,
+    advice_only: bool = False,
 ) -> dict[str, Any]:
     """更新 kit.yaml 內的單項工具狀態，並實際對本機已安裝的 Agent 同步啟用或停用（指向本機鎖定版本 marketplace）。
     record_consent=False：不是本人操作（安裝時的預設啟用），不動免問核准的同意紀錄。"""
+    if advice_only:
+        import plugin_flags
+
+        base = state if state is not None else statedir.state_dir()
+        with kit_lock(base):
+            return plugin_flags.change(home or Path.home(), base, tool_id, tier, _atomic_write_bytes)
     if tier not in ("resident", "on_demand", "disabled"):
         raise ValueError(f"不合法的 tier：{tier}")
     clean_tid = str(tool_id or "").strip()

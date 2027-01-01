@@ -1,0 +1,36 @@
+# 卡片 slots 是唯一用途歸屬。以下只補檔名線索、確切別名和沒有現任工具時的人工替代。
+project_files:
+  frontend-design: [package.json, vite.config.ts, vite.config.js, next.config.js, index.html, tsconfig.json]
+  browser: [package.json, vite.config.ts, vite.config.js, next.config.js, index.html, tsconfig.json]
+  tool-discovery: [package.json, index.html, pyproject.toml, requirements.txt, setup.py, go.mod, cargo.toml, "*.csproj", pom.xml]
+  skill-authoring: [skill.md]
+  media-convert: ["*.docx", "*.pptx", "*.pdf"]
+  figures-reports: ["*.ipynb", "*.rmd"]
+  web-sources: ["*.bib"]
+  dev-workflow: [go.mod, cargo.toml, "*.csproj", pom.xml]
+always: [git-security-gate]
+aliases:
+  chrome-devtools: chrome-devtools-mcp
+  claude-automation-recommender: claude-code-setup
+  grill-me: mattpocock-grill-me
+commands: [betterleaks, trufflehog, playwright, playwright-cli]
+# 這裡的線索只用來提出比較問題，不作勝負依據。
+hints:
+  browser: [browser, playwright, puppeteer, devtools, selenium]
+  frontend-design: [ui-design]
+  git-security-gate: [betterleaks, trufflehog]
+tasks:
+  browser: 以同一頁面截圖，核對畫面與主控台錯誤。
+  frontend-design: 用同一個元件比較手機版排版。
+  git-security-gate: 在範例專案比較提交前掃描結果。
+  tool-discovery: 核對它能否指出這個專案缺少的自動化。
+alternatives:
+  memory: 內建 omnikit-mem（本機記憶與交接）
+  product-research: 內建 omnikit-research
+  review: 內建 omnikit-verify
+  dev-workflow: mattpocock-skills 的手動訪談
+# 僅當兩張卡仍符合這次決策且都在本機時才建議停用常駐。
+on_demand_pairs:
+  impeccable:
+    keep: frontend-design
+    decision: "2026-12-16"

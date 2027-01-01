@@ -362,3 +362,18 @@ def test_advice_disclosure_in_browser(tmp_path):
         page.add_init_script("Object.defineProperty(window, 'localStorage', {get() { throw Error() }})")
         assert visit() and page.locator("#advice-body").is_visible()
         browser.close()
+
+
+def test_deep_card_http(sandbox, monkeypatch):
+    test_catalog_failure_preserves_rows_and_does_not_expose_paths(
+        sandbox, monkeypatch, "tools/gitleaks.yaml", "[" * 1200 + "]" * 1200)
+
+
+def test_advice_labels_and_error_paths(sandbox):
+    home, state, _, _ = sandbox
+    put(home / ".claude/skills/example-browser/SKILL.md", "sample")
+    app = server.CockpitApp(home_dir=home, state_dir=state, allowed_hosts=set(), mem_env={})
+    assert actions(app.review_tools())["local/browser"] == "compare"
+    assert "試用時" in recommendations._reason({"decided_at": "2026-10-10", "trigger_when": "試用時"})
+    for path in [r"C:\private-example\config.yaml", "/home/private-example/file"]:
+        assert "private-example" not in collector.sanitize(FileNotFoundError(path))
