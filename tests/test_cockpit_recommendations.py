@@ -294,3 +294,71 @@ def test_card_evidence_update_and_expiry_without_installation(sandbox):
     item["trial_until"] = "2027-01-01"
     assert recommendations._changes(updated, snapshot()) == ["frontend-design · 試用 → 先不裝"]
     assert not kit.kit_path(state).exists()
+
+
+def test_advice_disclosure_in_browser(tmp_path):
+    """以真實 details 操作驗證已讀時機，所有請求只用假資料。"""
+    pw = pytest.importorskip("playwright.sync_api")
+    static = ROOT / "engine/cockpit/static"
+    row = {"id": "example", "name": "Example", "action": "try", "reason": "示範", "evidence": "a"}
+    result = {"rows": [row], "projects": [], "agents": ["Codex"], "changes": [],
+                  "checked": "2027-01-01", "next": "2027-01-08"}
+    responses = {"/api/session": {"writable": True}, "/api/devmap": {"projects": {}},
+                 "/api/recommendations": result}
+
+    def respond(route):
+        path = route.request.url.split("?")[0].removeprefix("http://localhost")
+        if path in ("/", "/app.js", "/style.css"):
+            route.fulfill(path=static / (path[1:] or "index.html"))
+        elif path in responses:
+            route.fulfill(json=responses[path], status=500 if "error" in responses[path] else 200)
+        else:
+            route.abort()
+
+    with pw.sync_playwright() as runner:
+        if not Path(runner.chromium.executable_path).exists():
+            pytest.skip("需要本機 Chromium")
+        browser = runner.chromium.launch(env=homes.isolated_environ(tmp_path), channel="chromium")
+        page = browser.new_page(service_workers="block")
+        page.route("**/*", respond)
+        page.set_default_timeout(5000)
+        panel = page.locator("#tool-advice")
+        summary = panel.locator("summary")
+        warning = page.locator("#advice-warning")
+        seen = "localStorage.getItem('omnikit.advice.seen')"
+
+        def visit():
+            page.goto("http://localhost/")
+            panel.wait_for()
+            page.wait_for_function("!document.querySelector('#advice-refresh').disabled")
+            return panel.evaluate("p => p.open")
+
+        result["error"] = "讀取失敗"
+        assert not visit() and warning.is_visible() and page.evaluate(seen) is None
+        result.pop("error")
+        result["partial"] = True
+        assert not visit() and warning.is_visible() and page.evaluate(seen) is None
+        result["partial"] = False
+        page.locator("#view-devmap").evaluate("v => v.hidden = true")
+        page.evaluate("loadAdvice()")
+        page.evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))")
+        assert page.evaluate(seen) is None
+        assert visit()
+        page.wait_for_function(seen)
+        assert not visit()
+        summary.press("Enter")
+        assert page.locator("#advice-body").is_visible()
+        summary.press("Space")
+        assert not page.locator("#advice-body").is_visible()
+        result.update(checked="2027-01-08", next="2027-01-15", compared=True)
+        assert not visit()
+        for field, value in [("action", "keep"), ("id", "other"), ("evidence", "b"), ("reason", "更新")]:
+            previous = page.evaluate(seen)
+            row[field] = value
+            page.evaluate("loadAdvice()")
+            assert panel.evaluate("p => p.open")
+            page.wait_for_function(f"old => {seen} !== old", arg=previous)
+            assert not visit()
+        page.add_init_script("Object.defineProperty(window, 'localStorage', {get() { throw Error() }})")
+        assert visit() and page.locator("#advice-body").is_visible()
+        browser.close()

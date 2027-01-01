@@ -182,14 +182,45 @@ let adviceDue = Infinity;
 let adviceLoading = false;
 let adviceProject;
 const adviceLabels = { keep: "保留", try: "試用", skip: "先不裝" };
+// 只在完整建議實際可見後記住摘要，避免保存本機工具名稱。
+let adviceObserver;
+const adviceBody = $("#advice-body");
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) adviceObserver?.disconnect();
+  else adviceObserver?.observe(adviceBody);
+});
+async function showAdvice(panel, rows) {
+  try {
+    const key = "omnikit.advice.seen";
+    const items = rows.map(({ id, name, action, reason, evidence }) =>
+      JSON.stringify([id, name, action, reason, evidence])).sort();
+    const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(items)));
+    const signature = Array.from(new Uint8Array(digest)).join(".");
+    panel.open = localStorage.getItem(key) !== signature;
+    if (!panel.open) return;
+    adviceObserver = new IntersectionObserver(([entry], observer) => {
+      if (observer !== adviceObserver || !entry.isIntersecting) return;
+      if (document.hidden || !panel.open || !adviceBody.getClientRects().length) return;
+      observer.disconnect();
+      adviceObserver = null;
+      try { localStorage.setItem(key, signature); } catch { /* 保持展開 */ }
+    });
+    if (!document.hidden) adviceObserver.observe(adviceBody);
+  } catch {
+    panel.open = true;
+  }
+}
 async function loadAdvice(project = adviceProject) {
   if (!state.writable || adviceLoading) return;
   adviceLoading = true;
+  adviceObserver?.disconnect();
+  adviceObserver = null;
   clearTimeout(adviceTimer);
   const panel = $("#tool-advice");
   const picker = $("#advice-project");
   const button = $("#advice-refresh");
-  const body = $("#advice-body");
+  const body = adviceBody;
+  const warning = $("#advice-warning");
   panel.hidden = false;
   button.disabled = picker.disabled = true;
   button.textContent = "檢查中…";
@@ -213,14 +244,17 @@ async function loadAdvice(project = adviceProject) {
     const day = value => new Date(value).toLocaleDateString("zh-TW");
     const summary = changes.length ? changes.map(c => esc(c)).join("<br>")
       : (compared ? "這週沒有需要調整的建議。" : "已記下本週結果，供下次比較。");
-    $("#advice-week").innerHTML = partial
-      ? esc(result.warning || "部分工具設定讀取失敗，這次不更新週檢紀錄。請檢查設定後重試。")
-      : `<strong>${compared ? "本週變化" : "每週重查"}</strong> ${summary}
+    warning.textContent = partial
+      ? result.warning || "部分工具設定讀取失敗，這次不更新週檢紀錄。請檢查設定後重試。"
+      : "";
+    $("#advice-week").innerHTML = partial ? "" : `<strong>${compared ? "本週變化" : "每週重查"}</strong> ${summary}
          <div>上次 ${day(result.checked)}　下次 ${day(result.next)} · 面板未開時，下次開啟補查。只提供建議，不會安裝或移除工具。</div>`;
+    if (!partial) await showAdvice(panel, rows);
     adviceDue = partial ? Date.now() + 3600000 : Date.parse(result.next);
   } catch (error) {
     if (adviceProject) picker.value = adviceProject;
-    $("#advice-week").textContent = "無法更新建議。" + error.message;
+    $("#advice-week").textContent = "";
+    warning.textContent = "無法更新建議。" + error.message;
     adviceDue = Date.now() + 3600000;
   } finally {
     body.removeAttribute("aria-busy");
