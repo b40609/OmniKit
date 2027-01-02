@@ -14,6 +14,7 @@
 import sys
 
 import _omnikit
+from eval_peers import peers
 
 
 def main():
@@ -25,8 +26,11 @@ def main():
     if slot is None:
         sys.exit(f"找不到槽位「{slot_id}」，可用的有：{'、'.join(s['id'] for s in roster['slots'])}")
 
-    tools = [t for t in roster["tools"].values() if slot_id in t["slots"]]
-    pick = lambda *statuses: [_omnikit.card_summary(t) for t in tools if t["status"] in statuses]  # noqa: E731
+    tools = peers(roster["tools"], slot_id)
+
+    def pick(*statuses):
+        return [_omnikit.card_summary(t) for t in tools if t["status"] in statuses]
+
     _omnikit.emit({
         "layer": "peers",
         "omnikit_root": str(_omnikit.ROOT),
