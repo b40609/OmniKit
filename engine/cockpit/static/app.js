@@ -210,7 +210,38 @@ async function showAdvice(panel, rows) {
     panel.open = true;
   }
 }
-async function loadAdvice(project = adviceProject) {
+function renderPriorities(body, report) {
+  const byId = new Map(report.sets.map(r => [r.id, r]));
+  const ordered = report.top.map(id => byId.get(id));
+  const cost = n => n == null ? "未能估算" : "約 " + n + " token";
+  const entry = r => {
+    const details = r.skills.filter(s => s.state === "開著").map(s =>
+      esc(s.name + " · " + s.chars + " 字 · " + cost(s.tokens))).join("<br>");
+    return `<div class="advice-row">
+      <span>${esc(r.action)}</span><strong>${esc(r.id)}</strong>
+      <span>${esc([r.states.join("／"), r.group, r.reason].filter(Boolean).join(" · "))}
+      ${r.action === "留著" ? "" : "<br>" + esc(r.usage)}
+      <span class="advice-cost">
+      ${details ? `<details><summary>每次開場 ${cost(r.tokens)}</summary>${details}</details>` : ""}
+      ${r.compare_id ? `<button type="button" class="v2-mini-btn" data-advice-op="compare" data-id="${esc(r.compare_id)}">比較（0 額度）</button>` : ""}
+      </span>
+      ${r.can_disable ? `<br>名冊依據 · ${esc(r.catalog_reason)} <button type="button" class="v2-mini-btn" data-advice-op="disable" data-id="${esc(r.id)}">依名冊手動停用</button>`
+        : r.action === "建議停用" ? "請在助手設定手動關閉，保留檔案。" : ""}
+      </span></div>`;
+  };
+  body.insertAdjacentHTML("afterbegin", `
+    <strong>優先處理 ${ordered.length} 套</strong>
+    ${report.partial ? "部分設定讀取失敗，暫不建議停用。" : ""}
+    <div>只在本機統計最近 30／90 天的呼叫次數與最後日期，不保存或上傳對話。自動載入可能沒有紀錄。
+      <button type="button" class="v2-mini-btn" data-advice-op="counts" data-count="${report.consent ? "no" : "yes"}">${report.consent ? "清除本次統計" : "同意讀取紀錄，只統計這一次"}</button></div>
+    <div>描述成本取單一設定目錄最高估值。用途相近只代表值得比較。</div>
+    ${ordered.map(entry).join("")}
+    <details><summary>其餘 ${report.sets.length - ordered.length} 套 · 暫存殘留 ${report.residue.length} 項</summary>
+      ${report.sets.filter(r => !report.top.includes(r.id)).map(entry).join("")}
+      ${esc(report.residue.join("、"))}</details>`);
+}
+
+async function loadAdvice(project = adviceProject, countCalls = false) {
   if (!state.writable || adviceLoading) return;
   adviceLoading = true;
   adviceObserver?.disconnect();
@@ -226,7 +257,7 @@ async function loadAdvice(project = adviceProject) {
   button.textContent = "檢查中…";
   body.setAttribute("aria-busy", "true");
   try {
-    const result = await api("/api/recommendations", { method: "POST", body: { project } });
+    const result = await api("/api/recommendations", { method: "POST", body: { project, count_calls: countCalls } });
     const { agents, projects, changes, compared, partial } = result;
     const rows = [...result.rows, ...(result.registered || [])].map(r =>
       r.unrated && r.action === "keep" ? { ...r, action: "compare" } : r);
@@ -247,6 +278,11 @@ async function loadAdvice(project = adviceProject) {
           ${partial ? "" : r.toggle ? `<button type="button" class="v2-mini-btn" data-advice-op="${esc(r.toggle)}" data-id="${esc(r.id)}">${r.toggle === "undo" ? "復原" : "停用"}</button>`
             : r.action === "compare" ? `<button type="button" class="v2-mini-btn" data-advice-op="compare" data-id="${esc(r.id)}">比較（0 額度）</button>` : ""}
         </span></div>`).join("") : `<p>${empty}</p>`;
+    const priorities = result.priorities;
+    if (priorities) {
+      renderPriorities(body, priorities);
+      $("#advice-summary").textContent = "優先處理 " + priorities.top.length + " 套　" + $("#advice-summary").textContent;
+    }
     const day = value => new Date(value).toLocaleDateString("zh-TW");
     const summary = changes.length ? changes.map(c => esc(c)).join("<br>")
       : (compared ? "這週沒有需要調整的建議。" : "已記下本週結果，供下次比較。");
@@ -261,7 +297,10 @@ async function loadAdvice(project = adviceProject) {
           <button type="button" class="v2-mini-btn" data-advice-op="updates" data-enable="${!result.updates_enabled}">
           ${result.updates_enabled ? "關閉名冊更新" : "開啟名冊更新"}</button></div>`);
     }
-    if (!partial) await showAdvice(panel, rows);
+    if (!partial) {
+      if (countCalls) panel.open = true;
+      else await showAdvice(panel, rows.concat(priorities?.top.map(id => ({ id, action: "priority" })) || []));
+    }
     adviceDue = partial ? Date.now() + 3600000 : Date.parse(result.next);
   } catch (error) {
     if (adviceProject) picker.value = adviceProject;
@@ -279,10 +318,11 @@ $("#tool-advice").addEventListener("click", async e => {
   const button = e.target.closest("[data-advice-op]");
   if (!button || adviceLoading || button.disabled) return;
   const { adviceOp: op, id, enable } = button.dataset;
+  if (op === "counts") return loadAdvice(adviceProject, button.dataset.count === "yes");
   button.disabled = true;
   try {
     const reply = await api("/api/recommendations/action", {
-      method: "POST", body: { project: adviceProject, op, id, enabled: enable === "true" }
+      method: "POST", body: { project: adviceProject, op, id, intent: op === "disable" ? "catalog" : undefined, enabled: enable === "true" }
     });
     if (op === "compare") {
       button.replaceWith(...reply.comparison.split("\n").flatMap(line => [document.createElement("br"), line]));
