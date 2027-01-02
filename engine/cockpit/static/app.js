@@ -221,8 +221,10 @@ function renderPriorities(body, report) {
       <span>${esc(r.action)}</span><strong>${esc(r.id)}</strong>
       <span>${esc([r.states.join("／"), r.group, r.reason].filter(Boolean).join(" · "))}
       ${r.action === "留著" ? "" : "<br>" + esc(r.usage)}
+      <span class="advice-cost">
       ${details ? `<details><summary>每次開場 ${cost(r.tokens)}</summary>${details}</details>` : ""}
       ${r.compare_id ? `<button type="button" class="v2-mini-btn" data-advice-op="compare" data-id="${esc(r.compare_id)}">比較（0 額度）</button>` : ""}
+      </span>
       ${r.can_disable ? `<br>名冊依據 · ${esc(r.catalog_reason)} <button type="button" class="v2-mini-btn" data-advice-op="disable" data-id="${esc(r.id)}">依名冊手動停用</button>`
         : r.action === "建議停用" ? "請在助手設定手動關閉，保留檔案。" : ""}
       </span></div>`;
