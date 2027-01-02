@@ -14,5 +14,8 @@ sources:
 - data/evals/2027-01-01-ponytail.md
 reason: 兩模型各 18 次都附測試，裸模型各 0 次。只列選配，不安裝、不常駐。
 notes: >-
-  MIT。六題太簡單，正確率沒有分出高下。Astra 前端三份測試無法直接執行。
+  作者 DietrichGebert。MIT，Copyright (c) 2026 DietrichGebert。
+  複製或散布實質內容時須保留著作權與授權聲明，全文見
+  https://github.com/DietrichGebert/ponytail/blob/c01848810e995f356b91dfcf5d1d24fa8c5dda67/LICENSE
+  六題太簡單，正確率沒有分出高下。Astra 前端三份測試無法直接執行。
   大型多檔專案未測。若重跑後可執行測試沒有增加，或漏掉更多回歸錯誤，改判不收。

@@ -433,6 +433,20 @@ if __name__ == "__main__":
         assert grade(plan, report)
         report["observations"]["submit"] = {"kind": "state", "observed": {"count": 1}}
         assert not grade(plan, report)
+        from contextlib import redirect_stderr
+        from io import StringIO
+
+        with TemporaryDirectory() as folder:
+            attempts = Path(folder) / "attempts.json"
+            failed = {"check": "ready", "premise": "started", "result": "fail"}
+            attempts.write_text(json.dumps([dict(failed, fix=f) for f in ("retry", "wait")]), encoding="utf8")
+            with redirect_stderr(StringIO()) as messages:
+                assert main(["diagnose", "--attempts", str(attempts)]) == 0
+                assert "推翻" in messages.getvalue()
+            attempts.write_text("[", encoding="utf8")
+            with redirect_stderr(StringIO()) as messages:
+                assert main(["diagnose", "--attempts", str(attempts)]) == 0
+                assert "略過分析" in messages.getvalue()
         print("acceptance selftest OK")
     else:
         sys.exit(main())

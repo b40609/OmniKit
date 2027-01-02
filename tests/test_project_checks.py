@@ -1,3 +1,4 @@
+import ast
 import json
 import os
 import subprocess
@@ -185,6 +186,12 @@ print(json.dumps({k:{"kind":"state","observed":{"covered":"Zq" not in redact(key
         )
 
     assert run().returncode == 0
+    pair = Path("tests") / f"test_correction_{b'pair'.hex()}.py"
+    backup = pair.with_suffix(".disabled")
+    original = pair.read_bytes()
+    assert checks.main(["disable", "--confirm", "pair"]) == 0
+    assert checks.main(["enable", *args, "--confirm", "pair"]) == 0
+    assert backup.read_bytes() == original
     source.write_text(fixed + "\nother = 1", encoding="utf8")
     assert run().returncode == 0
     source.write_text(old, encoding="utf8")
@@ -192,5 +199,10 @@ print(json.dumps({k:{"kind":"state","observed":{"covered":"Zq" not in redact(key
     assert result.returncode and b"failures=2" in result.stderr
     assert checks.main(["disable", "--confirm", "pair"]) == 0
     assert b"failures=1" in run().stderr
+    assert backup.read_bytes() == original
+    assert pair.with_suffix(".1.disabled").read_bytes() == original
     assert checks.main(["disable", "--confirm", "phrase"]) == 0
     assert run().returncode == 0
+    statements = ast.parse(original).body
+    first_assignment = next(i for i, node in enumerate(statements) if isinstance(node, ast.Assign))
+    assert not any(isinstance(node, (ast.Import, ast.ImportFrom)) for node in statements[first_assignment:])
