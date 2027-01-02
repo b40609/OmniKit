@@ -50,6 +50,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# CASE CONFIG
 
 class Regression(unittest.TestCase):
     def test_correction(self):
@@ -105,12 +106,11 @@ def main(argv=None):
             acc.require(not path.is_symlink(), "拒絕連結")
             if args.action == "disable":
                 disabled = path.with_suffix(".disabled")
-                acc.require(
-                    path.read_text(encoding="utf8").startswith(MARK)
-                    and not disabled.exists()
-                    and not disabled.is_symlink(),
-                    "非產生檔或已有停用備份",
-                )
+                acc.require(path.read_text(encoding="utf8").startswith(MARK), "非產生檔")
+                index = 0
+                while disabled.exists() or disabled.is_symlink():
+                    index += 1
+                    disabled = path.with_suffix(f".{index}.disabled")
                 path.rename(disabled)
                 return 0
         acc.require(args.state and args.probe, "請指定 --state 和已審閱的 --probe")
@@ -146,7 +146,8 @@ def main(argv=None):
             "INPUTS": doc["inputs"],
             "EXPECTED": expected,
         }
-        code = MARK + "".join(f"{k} = {v!r}\n" for k, v in config.items()) + TEMPLATE
+        assignments = "".join(f"{k} = {v!r}\n" for k, v in config.items())
+        code = MARK + TEMPLATE.replace("# CASE CONFIG", assignments)
         with path.open("x", encoding="utf8") as stream:
             stream.write(code)
         print(path.name)

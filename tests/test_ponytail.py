@@ -16,6 +16,8 @@ def test_pinned_opt_in():
     assert "c01848810e995f356b91dfcf5d1d24fa8c5dda67" in card["url"]
     assert (ROOT / card["sources"][0]).is_file()
     assert "無法直接執行" in card["notes"]
+    assert "Copyright (c) 2026 DietrichGebert" in card["notes"]
+    assert card["url"].split("/skills/")[0] + "/LICENSE" in card["notes"]
 
 
 @pytest.mark.parametrize("second,result,expected", [
