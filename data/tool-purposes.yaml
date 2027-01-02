@@ -1,0 +1,45 @@
+# 系列與外掛入口用精確別名合併。描述詞只用來安排比較，不能用於判優劣。
+series:
+  caveman: [caveman, megacave, ultracave, cavecrew]
+  omnikeep: [omnikeep]
+  okx: [okx]
+  ponytail: [ponytail]
+aliases:
+  chrome_devtools: chrome-devtools-mcp
+  built-in-browser: browser
+  chrome-browser: chrome
+  rea: reverse-engineer-anything
+  docs: documents
+  pptx: presentations
+  xlsx: spreadsheets
+groups:
+  少寫程式:
+    ids: [caveman, ponytail, lean-build, surgical-patch, safe-refactor]
+    text: [overbuilding, code simplification, narrowest responsible layer, minimal patch, terse mode, simplify code, 精簡程式]
+  先查再做:
+    ids: [investigate-first, search-first, ria, agent-reach, deep-research]
+    text: [research-before-coding, research existing solutions, diagnose ambiguous, web research, deep research, 先查再做]
+  找技能:
+    ids: [skill-discovery, find-skills]
+    text: [find reusable skills, discover skills, search reusable, find skills, 找技能]
+  逆向工程:
+    ids: [reverse-engineer-anything, reverse-engineer, competitors-analysis]
+    text: [reverse engineer, competitor repositories, tear down a competitor, 逆向工程]
+  安全檢查:
+    ids: [security-audit, codex-security, gitleaks]
+    text: [security audit, security guidance, security review, 安全檢查]
+  瀏覽器:
+    ids: [browser, chrome, chrome-devtools-mcp, computer-use]
+    text: [browser automation, control the browser, web browser, interact with browser, 瀏覽器操作]
+  介面設計:
+    ids: [impeccable, unslop, frontend-design, taste-skill]
+    text: [frontend design, redesign, web design, 介面設計]
+  架構整理:
+    ids: [archify, graphify]
+    text: [architecture diagram, data-flow]
+  記憶與交接:
+    ids: [claude-mem, import-memory]
+    text: [conversation memory, 交接摘要]
+  工作規劃:
+    ids: [grilling, plan]
+    text: [stress-test a plan, implementation plan]
